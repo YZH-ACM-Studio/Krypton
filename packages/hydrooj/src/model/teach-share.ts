@@ -59,14 +59,27 @@ export interface TeachShareState {
     othersHiddenUnshared: Array<{ docId: number; pid: string; title: string; ownerName: string }>;
 }
 
-interface ShareProblem {
+export interface ShareProblem {
     docId: number;
     pid: string;
     title: string;
     owner: number;
     hidden: boolean;
     authoringMode: 'managed' | undefined;
+    archivedAt: unknown;
     schoolBank: unknown;
+}
+
+export interface ShareCodeUnshareableProblem extends ShareProblem {
+    reason: 'managed' | 'other_owner' | 'archived';
+}
+
+export interface ClassifiedShareCodeProblems {
+    pids: number[];
+    found: Map<number, ShareProblem>;
+    ownGrantable: ShareProblem[];
+    unshareable: ShareCodeUnshareableProblem[];
+    missing: number[];
 }
 
 interface ClassifiedProblems {
@@ -173,6 +186,7 @@ function readShareProblem(raw: unknown): ShareProblem {
         owner: raw.owner,
         hidden: raw.hidden === true,
         authoringMode: raw.authoringMode === 'managed' ? 'managed' : undefined,
+        archivedAt: raw.archivedAt,
         schoolBank: raw.schoolBank,
     };
 }
@@ -221,6 +235,43 @@ async function classifyProblems(domainId: string, actor: TeachActor, type: Teach
         else others.push(problem);
     }
     return { own, others, missing };
+}
+
+/**
+ * Classifies container hidden problems for copy-mode share codes.
+ * Unlike school-bank sharing, only non-managed, non-archived hidden problems
+ * strictly owned by `actor._id` may enter `grantOwnHiddenPids`. Managed hidden
+ * problems and problems owned by others (including via `problem.shareGrants`)
+ * are strictly classified as unshareable to block cascading re-shares.
+ */
+export async function classifyShareCodeProblems(
+    domainId: string,
+    actor: Pick<TeachActor, '_id'>,
+    type: TeachType,
+    doc: TeachDoc,
+): Promise<ClassifiedShareCodeProblems> {
+    const pids = containerPids(type, doc);
+    const { found, missing } = await loadProblems(domainId, pids);
+    const ownGrantable: ShareProblem[] = [];
+    const unshareable: ShareCodeUnshareableProblem[] = [];
+    for (const docId of pids) {
+        const problem = found.get(docId);
+        if (!problem || !problem.hidden || problemInSchoolBank(problem.schoolBank)) continue;
+        if (problem.archivedAt != null) {
+            unshareable.push({ ...problem, reason: 'archived' });
+            continue;
+        }
+        if (problem.authoringMode === 'managed') {
+            unshareable.push({ ...problem, reason: 'managed' });
+            continue;
+        }
+        if (problem.owner === actor._id) {
+            ownGrantable.push(problem);
+        } else {
+            unshareable.push({ ...problem, reason: 'other_owner' });
+        }
+    }
+    return { pids, found, ownGrantable, unshareable, missing };
 }
 
 async function namesFor(domainId: string, uids: readonly number[]): Promise<Map<number, string>> {

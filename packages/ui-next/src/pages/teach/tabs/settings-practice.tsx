@@ -198,7 +198,13 @@ export function SettingsPracticeTab({
         )}
       </Panel>
       <TeachCollaboratorsPanel type="practice" id={payload.container.id} noun={PRACTICE_NOUN} />
-      <SharePanel type="practice" id={payload.container.id} canShare={payload.capabilities.canShare} />
+      <SharePanel
+        type="practice"
+        id={payload.container.id}
+        canShare={payload.capabilities.canShare}
+        canGenerateCopyShareCode={payload.capabilities.canGenerateCopyShareCode}
+        canGenerateCollabShareCode={payload.capabilities.canGenerateCollabShareCode}
+      />
       <DangerPanel
         type="practice"
         id={payload.container.id}

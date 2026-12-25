@@ -1212,6 +1212,9 @@ declare module './service/db' {
         'exam.preloginTickets': import('./model/exam-prelogin').ExamPreloginTicketDoc;
         'vigil.client_sessions': VigilClientSessionDoc;
         'teach.collaborators': import('./model/teach-collaborator').TeachCollaboratorDoc;
+        'teach.shareCodes': import('./model/teach-share-code').TeachShareCodeDoc;
+        'teach.shareCodeClaims': import('./model/teach-share-code').TeachShareCodeClaimDoc;
+        'problem.shareGrants': import('./model/problem-share-grant').ProblemShareGrantDoc;
         lock: LockDoc;
     }
 }
@@ -1265,6 +1268,8 @@ export interface Model {
     token: typeof import('./model/token').default;
     training: typeof import('./model/training');
     teachCollaborator: typeof import('./model/teach-collaborator').default;
+    teachShareCode: typeof import('./model/teach-share-code').default;
+    problemShareGrant: typeof import('./model/problem-share-grant').default;
     practiceIntegrity: Pick<
         typeof import('./model/practice-integrity'),
         | 'assertTrustedPracticeContextBinding'

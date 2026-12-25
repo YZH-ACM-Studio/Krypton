@@ -570,12 +570,41 @@ export async function attachContestToCourseChapter(domainId: string, tid: Object
     return result.matchedCount === 1;
 }
 
+async function cleanupShareCodesForTraining(domainId: string, tid: ObjectId): Promise<void> {
+    const mounted = (global.Hydro?.model as {
+        teachShareCode?: {
+            deleteForContainer?: (
+                d: string,
+                docType: teachCollaborator.TeachCollaboratorDocType,
+                docId: ObjectId,
+            ) => Promise<unknown>;
+        };
+    } | undefined)?.teachShareCode;
+    if (typeof mounted?.deleteForContainer === 'function') {
+        await mounted.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid);
+        return;
+    }
+    const mod = require('./teach-share-code') as {
+        deleteForContainer?: (
+            d: string,
+            docType: teachCollaborator.TeachCollaboratorDocType,
+            docId: ObjectId,
+        ) => Promise<unknown>;
+    };
+    if (typeof mod?.deleteForContainer === 'function') {
+        await mod.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid);
+    }
+}
+
 export async function del(domainId: string, tid: ObjectId) {
-    // training.del has no bus event; clean up teach.collaborators and derived problem.permitSources explicitly.
-    await teachCollaborator.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid, {
-        revokeProblemVerifiers: true,
-        requestId: `training-delete:${domainId}:${tid.toHexString()}`,
-    });
+    // training.del has no bus event; clean up teach.collaborators, teach.shareCodes, and derived problem.permitSources explicitly.
+    await Promise.all([
+        teachCollaborator.deleteForContainer(domainId, teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING, tid, {
+            revokeProblemVerifiers: true,
+            requestId: `training-delete:${domainId}:${tid.toHexString()}`,
+        }),
+        cleanupShareCodesForTraining(domainId, tid),
+    ]);
     return Promise.all([
         document.deleteOne(domainId, document.TYPE_TRAINING, tid),
         document.deleteMultiStatus(domainId, document.TYPE_TRAINING, { docId: tid }),

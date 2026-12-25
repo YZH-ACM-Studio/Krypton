@@ -204,6 +204,7 @@ const LegacyEditRedirectPage = lazyPage(loadLegacyRedirect, 'LegacyEditRedirectP
 const TeachListPage = lazyPage(() => import('@/pages/teach/list'), 'TeachListPage');
 const TeachNewPage = lazyPage(() => import('@/pages/teach/new'), 'TeachNewPage');
 const TeachPaperPrintPage = lazyPage(() => import('@/pages/teach/paper-print'), 'TeachPaperPrintPage');
+const TeachShareClaimPage = lazyPage(() => import('@/pages/teach/share-claim'), 'TeachShareClaimPage');
 const TeachWorkbenchPage = lazyPage(() => import('@/pages/teach/workbench'), 'TeachWorkbenchPage');
 const ProblemSetRosterPage = lazyPage(() => import('@/pages/problem-set-roster'), 'ProblemSetRosterPage');
 const StudentSetsPage = lazyPage(() => import('@/pages/problem-sets/list'), 'StudentSetsPage');
@@ -321,6 +322,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
   'teach_compose.html': TeachComposePage,
   'teach_courses.html': TeachCourseListPage,
   'teach_paper_print.html': TeachPaperPrintPage,
+  'teach_share_claim.html': TeachShareClaimPage,
   'problem_set_files.html': ProblemSetFilesPage,
   'problem_set_roster.html': ProblemSetRosterPage,
 

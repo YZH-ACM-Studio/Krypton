@@ -548,11 +548,46 @@ class TeachHandlerBase {
     }
 }
 
+const teachCollaboratorApi = {
+    TEACH_COLLAB_DOC_TYPE_CONTEST: TYPE_CONTEST,
+    TEACH_COLLAB_DOC_TYPE_TRAINING: TYPE_TRAINING,
+    teachCollaboratorDocTypeFor(type: string) {
+        return type === 'practice' ? TYPE_TRAINING : TYPE_CONTEST;
+    },
+    async getForUser(nextDomainId: string, docType: number, docId: ObjectId, uid: number) {
+        if (nextDomainId !== DOMAIN) return null;
+        const doc = docType === TYPE_TRAINING ? trainings.get(idText(docId)) : contests.get(idText(docId));
+        if (!doc || !Array.isArray(doc.maintainer) || !doc.maintainer.includes(uid)) return null;
+        return {
+            _id: new ObjectId(),
+            domainId: nextDomainId,
+            docType,
+            docId,
+            uid,
+            active: true,
+            preset: 'manager',
+            capabilities: [
+                'view_set', 'view_grades', 'view_roster', 'view_code',
+                'export_answers', 'verify_set', 'grade_manual',
+                'rejudge_records', 'operate_runtime', 'edit_content',
+            ],
+            syncProblemVerify: false,
+            source: 'direct',
+            revision: 1,
+            grantedBy: OWNER,
+            grantedAt: new Date(),
+            updatedBy: OWNER,
+            updatedAt: new Date(),
+        };
+    },
+};
+
 installStub('../src/model/contest.ts', { __esModule: true, ...contestApi, default: contestApi });
 installStub('../src/model/training.ts', { __esModule: true, ...trainingApi, default: trainingApi });
 installStub('../src/model/document.ts', { __esModule: true, ...documentApi, default: documentApi });
 installStub('../src/model/user.ts', { __esModule: true, ...userApi, default: userApi });
 installStub('../src/model/problem.ts', { __esModule: true, ...problemApi, default: problemApi });
+installStub('../src/model/teach-collaborator.ts', { __esModule: true, ...teachCollaboratorApi, default: teachCollaboratorApi });
 installStub('../src/service/server.ts', {
     __esModule: true,
     Handler: TeachHandlerBase,
@@ -623,7 +658,7 @@ const copier = teacher(
     [PRIV.PRIV_USER_PROFILE],
     true,
 );
-const maintainer = teacher(MAINTAINER, [PERM.PERM_EDIT_HOMEWORK_SELF], [PRIV.PRIV_USER_PROFILE]);
+const maintainer = teacher(MAINTAINER, [PERM.PERM_EDIT_HOMEWORK_SELF, PERM.PERM_CREATE_HOMEWORK], [PRIV.PRIV_USER_PROFILE]);
 const practiceOnly = teacher(PRACTICE_ONLY, [PERM.PERM_CREATE_TRAINING], [PRIV.PRIV_USER_PROFILE]);
 const practiceOwner = teacher(
     COPIER,

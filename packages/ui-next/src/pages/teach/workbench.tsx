@@ -31,7 +31,7 @@ import type { SettingsResponse } from './tabs/set-settings-model';
 import { StudentsTab } from './tabs/students';
 import { postJson } from './api';
 import { teachSetTypeLabel } from './shared-preview-dialog';
-import { LegacySnapshotProvider, WorkbenchDirtyProvider, useWorkbenchDirty, useLegacySnapshot } from './settings-kit';
+import { LegacySnapshotProvider, SharePanel, WorkbenchDirtyProvider, useWorkbenchDirty, useLegacySnapshot } from './settings-kit';
 import {
   effectiveTeachCapabilities,
   formatTeachWindow,
@@ -166,7 +166,14 @@ function visibleTabsFor(type: TeachType, caps: EffectiveTeachCapabilities): Teac
   return teachTabsFor(type).filter((tab) => {
     if (tab === 'overview' || tab === 'problems') return true;
     if (tab === 'students') return caps.canEditContent;
-    if (tab === 'settings') return caps.canEditContent || caps.canManageCollaborators || caps.canShare || caps.canDelete;
+    if (tab === 'settings') {
+      return caps.canEditContent
+        || caps.canManageCollaborators
+        || caps.canShare
+        || caps.canDelete
+        || caps.canGenerateCopyShareCode
+        || caps.canGenerateCollabShareCode;
+    }
     if (tab === 'grades') return caps.canViewGrades || caps.canGrade || caps.canViewRoster;
     if (tab === 'records') return caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
     if (tab === 'management') return caps.canOperateRuntime || caps.canViewCode;
@@ -181,6 +188,13 @@ function SettingsTab(props: TeachTabProps) {
     return (
       <div className="flex max-w-3xl flex-col gap-6">
         <TeachCollaboratorsPanel type={props.payload.container.type} id={props.payload.container.id} />
+        <SharePanel
+          type={props.payload.container.type}
+          id={props.payload.container.id}
+          canShare={caps.canShare}
+          canGenerateCopyShareCode={caps.canGenerateCopyShareCode}
+          canGenerateCollabShareCode={caps.canGenerateCollabShareCode}
+        />
       </div>
     );
   }

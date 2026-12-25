@@ -36,6 +36,7 @@ import {
 } from './problem-pid-namespace';
 import type { ProblemDoc } from './problem';
 import { isProblemInSchoolBank } from './problem-school-bank';
+import * as problemShareGrant from './problem-share-grant';
 import { canonicalizeStructuredKnowledgePatch, touchesCanonicalProblemFields } from './structured-problem-metadata';
 
 /**
@@ -60,6 +61,7 @@ export type ProblemAclUser = PidNamespaceAclUser & {
     _problemCapabilitiesByPid?: Map<number, ReadonlySet<ProblemCapability>>;
     _aclFencedPids?: Set<number>;
     _ownsLegacyProblems?: boolean;
+    _shareGrantPids?: Set<number>;
     _managedContainerPids?: Set<number>;
     _managedContainerPidsLoaded?: boolean;
     _problemAclDomainId?: string;
@@ -342,6 +344,7 @@ function denyProblemAcl(user: ProblemAclUser): void {
     user._problemCapabilitiesByPid = new Map<number, ReadonlySet<ProblemCapability>>();
     user._aclFencedPids = new Set<number>();
     user._ownsLegacyProblems = false;
+    user._shareGrantPids = new Set<number>();
     user._managedContainerPids = new Set<number>();
     user._managedContainerPidsLoaded = false;
     user._problemAclDomainId = undefined;
@@ -763,7 +766,14 @@ export async function refreshProblemAcl(
         if (typeof permits?.loadAclForUser !== 'function') {
             throw new TypeError('permits.loadAclForUser is unavailable');
         }
-        const [loaded, namespaceAcl, managedContainerPids] = await Promise.all([
+        const shareGrantModel = (global.Hydro?.model as any)?.problemShareGrant;
+        const loadShareGrants =
+            typeof shareGrantModel?.loadActiveGrantedPidsForUser === 'function'
+                ? () => shareGrantModel.loadActiveGrantedPidsForUser(authoritativeDomainId, user._id)
+                : problemShareGrant.isCollectionAvailable()
+                    ? () => problemShareGrant.loadActiveGrantedPidsForUser(authoritativeDomainId, user._id)
+                    : null;
+        const [loaded, namespaceAcl, managedContainerPids, explicitShareGrantPids] = await Promise.all([
             permits.loadAclForUser(authoritativeDomainId, user._id),
             (async () => {
                 const pidNamespaces = (global.Hydro?.model as any)?.pidNamespaces;
@@ -773,6 +783,7 @@ export async function refreshProblemAcl(
                 return pidNamespaces.loadAclForUser(authoritativeDomainId, user._id);
             })(),
             includeManagedContainers ? loadManagedContainerPids(user, authoritativeDomainId) : Promise.resolve(new Set<number>()),
+            loadShareGrants ? loadShareGrants() : Promise.resolve(undefined),
         ]);
         if (
             !(loaded?.permitPids instanceof Set) ||
@@ -782,7 +793,8 @@ export async function refreshProblemAcl(
             !(loaded?.tagContributionPids instanceof Set) ||
             !(loaded?.fencedPids instanceof Set) ||
             typeof loaded?.ownsLegacyProblems !== 'boolean' ||
-            (loaded?.problemCapabilitiesByPid !== undefined && !(loaded.problemCapabilitiesByPid instanceof Map))
+            (loaded?.problemCapabilitiesByPid !== undefined && !(loaded.problemCapabilitiesByPid instanceof Map)) ||
+            (loaded?.shareGrantPids !== undefined && !(loaded.shareGrantPids instanceof Set))
         ) {
             throw new TypeError('permits.loadAclForUser returned an invalid ACL snapshot');
         }
@@ -793,6 +805,10 @@ export async function refreshProblemAcl(
         ) {
             throw new TypeError('pidNamespaces.loadAclForUser returned an invalid ACL snapshot');
         }
+        const shareGrantPids = loadShareGrants ? explicitShareGrantPids : (loaded.shareGrantPids ?? new Set<number>());
+        if (!(shareGrantPids instanceof Set)) {
+            throw new TypeError('problemShareGrant.loadActiveGrantedPidsForUser returned an invalid ACL snapshot');
+        }
         user._permitPids = loaded.permitPids;
         user._authoredPids = loaded.authoredPids;
         user._maintainedPids = loaded.maintainedPids;
@@ -801,6 +817,7 @@ export async function refreshProblemAcl(
         user._problemCapabilitiesByPid = loaded.problemCapabilitiesByPid ?? new Map<number, ReadonlySet<ProblemCapability>>();
         user._aclFencedPids = loaded.fencedPids;
         user._ownsLegacyProblems = loaded.ownsLegacyProblems;
+        user._shareGrantPids = shareGrantPids;
         user._managedContainerPids = includeManagedContainers
             ? managedContainerPids
             : (existingManagedContainerPids ?? new Set<number>());
@@ -1931,7 +1948,8 @@ function evaluateCanViewProblem(
         return hasDirectHiddenGrant || hasManagedContainerGrant;
     }
     if (pdoc.owner === user._id) return true;
-    return hasDirectHiddenGrant || hasManagedContainerGrant;
+    const hasShareGrant = user._shareGrantPids?.has(pdoc.docId) === true;
+    return hasDirectHiddenGrant || hasManagedContainerGrant || hasShareGrant;
 }
 
 function needsLocalManagedContainerCheck(

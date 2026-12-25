@@ -505,4 +505,60 @@ describe('problem ACL preload', () => {
         expect([...user._pidNamespaceManagerIds]).to.deep.equal(['custom:algo']);
         expect([...user._pidNamespaceEditAllIds]).to.deep.equal(['custom:ds']);
     });
+
+    it('loads _shareGrantPids alongside permits and fails closed when loadShareGrantPids throws or returns non-Set', async () => {
+        const user: any = { _id: 14, _shareGrantPids: new Set([999]) };
+        await preloadProblemAcl(
+            user,
+            'system',
+            async () => ({
+                permitPids: new Set([1]),
+                authoredPids: new Set(),
+                maintainedPids: new Set(),
+                dataContributionPids: new Set(),
+                tagContributionPids: new Set(),
+                fencedPids: new Set(),
+                ownsLegacyProblems: false,
+            }),
+            emptyPidNamespaceAcl,
+            (error) => {
+                throw error;
+            },
+            emptyManagedContainers,
+            {
+                loadShareGrantPids: async () => new Set([301, 302]),
+            },
+        );
+
+        expect(user._problemAclLoaded).to.equal(true);
+        expect([...user._shareGrantPids]).to.deep.equal([301, 302]);
+
+        const errors: unknown[] = [];
+        await preloadProblemAcl(
+            user,
+            'system',
+            async () => ({
+                permitPids: new Set([1]),
+                authoredPids: new Set(),
+                maintainedPids: new Set(),
+                dataContributionPids: new Set(),
+                tagContributionPids: new Set(),
+                fencedPids: new Set(),
+                ownsLegacyProblems: false,
+            }),
+            emptyPidNamespaceAcl,
+            (error) => errors.push(error),
+            emptyManagedContainers,
+            {
+                loadShareGrantPids: async () => [301] as any,
+            },
+        );
+
+        expect(user._problemAclLoaded).to.equal(false);
+        expect([...user._shareGrantPids]).to.deep.equal([]);
+        expect(errors[0]).to.be.instanceOf(TypeError);
+
+        resetProblemAcl(user);
+        expect([...user._shareGrantPids]).to.deep.equal([]);
+    });
 });

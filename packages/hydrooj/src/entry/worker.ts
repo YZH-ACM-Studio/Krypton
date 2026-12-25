@@ -58,8 +58,12 @@ export async function apply(ctx: Context) {
             resolve(c);
         });
     });
-    const loadDir = async (dir: string) =>
-        Promise.all((await fs.readdir(dir)).filter((i) => i.endsWith('.ts')).map((h) => ctx.loader.reloadPlugin(path.resolve(dir, h), '')));
+    const loadDir = async (dir: string) => {
+        const files = (await fs.readdir(dir)).filter((i) => i.endsWith('.ts')).sort();
+        for (const h of files) {
+            await ctx.loader.reloadPlugin(path.resolve(dir, h), '');
+        }
+    };
     await loadDir(path.resolve(__dirname, '..', 'handler'));
     await ctx.plugin(require('../service/migration').default);
     await addon(pending, fail, ctx);

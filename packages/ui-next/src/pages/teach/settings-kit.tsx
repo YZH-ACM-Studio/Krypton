@@ -46,6 +46,7 @@ import {
   type PracticeSnapshot,
 } from './legacy-forms';
 import { parseTeachShareState, type TeachShareState } from './model';
+import { ShareCodePanel } from './share-code-panel';
 
 const SNAPSHOT_LOAD_FAILED = '题目集设置没有加载出来。';
 const SNAPSHOT_SAVE_FAILED = '保存失败。';
@@ -567,11 +568,17 @@ export function SharePanel({
   type,
   id,
   canShare,
+  canGenerateCopyShareCode,
+  canGenerateCollabShareCode,
 }: {
   type: TeachType;
   id: string;
   canShare: boolean;
+  canGenerateCopyShareCode?: boolean;
+  canGenerateCollabShareCode?: boolean;
 }): ReactElement {
+  const allowCopyCode = canGenerateCopyShareCode ?? canShare;
+  const allowCollabCode = canGenerateCollabShareCode ?? canShare;
   const switchId = useId();
   const [attempt, setAttempt] = useState(0);
   const [phase, setPhase] = useState<SharePhase>({ phase: 'loading' });
@@ -766,7 +773,14 @@ export function SharePanel({
   const otherProblems = prompt?.kind === 'others' ? prompt.problems : [];
 
   return (
-    <Panel title="学校内共享" description={SHARE_DESCRIPTION}>
+    <div className="flex flex-col gap-6">
+      <ShareCodePanel
+        type={type}
+        id={id}
+        canGenerateCopy={allowCopyCode}
+        canGenerateCollaborate={allowCollabCode}
+      />
+      <Panel title="学校内共享" description={SHARE_DESCRIPTION}>
       {phase.phase === 'loading' ? <Skeleton className="h-12 w-full" /> : null}
       {phase.phase === 'error' ? (
         <div className="flex flex-col items-start gap-3">
@@ -894,7 +908,8 @@ export function SharePanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </Panel>
+      </Panel>
+    </div>
   );
 }
 

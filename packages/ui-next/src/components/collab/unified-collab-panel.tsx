@@ -279,7 +279,7 @@ export function UnifiedCollabPanel<TCapability extends string, TPreset extends s
                   {member.capabilityLabels.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5">
                       {member.capabilityLabels.map((label) => (
-                        <span key={label} className="rounded bg-surface-sunken px-2 py-0.5 text-2xs text-fg-muted">
+                        <span key={label} className="rounded-sm bg-surface-sunken px-2 py-0.5 text-2xs text-fg-muted">
                           {label}
                         </span>
                       ))}
@@ -347,32 +347,34 @@ export function UnifiedCollabPanel<TCapability extends string, TPreset extends s
                   {presets.map((option) => {
                     const active = selectedPreset === option.value;
                     return (
-                      <button
+                      <Button
                         key={option.value}
                         type="button"
+                        variant="ghost"
                         disabled={option.disabled || grantBusy}
                         aria-pressed={active}
                         onClick={() => handleSelectPreset(option)}
                         className={cn(
-                          'flex flex-col items-start gap-1 rounded-md border px-3 py-2.5 text-left transition-colors',
-                          active ? 'border-brand bg-brand-soft/60 text-fg' : 'border-line bg-surface text-fg hover:bg-surface-hover',
+                          'h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal rounded-md border px-3 py-2.5 text-left font-normal transition-colors',
+                          active ? 'border-brand bg-brand-soft/60 text-fg hover:bg-brand-soft/60' : 'border-line bg-surface text-fg hover:bg-surface-hover',
                           option.disabled && 'cursor-not-allowed opacity-50 hover:bg-surface',
                         )}
                       >
                         <span className="text-sm font-medium">{option.label}</span>
                         <span className="text-xs text-fg-subtle">{option.disabled && option.disabledReason ? option.disabledReason : option.description}</span>
-                      </button>
+                      </Button>
                     );
                   })}
                 </div>
               </fieldset>
 
               <div className="rounded-md border border-line">
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
                   aria-expanded={advancedOpen}
                   onClick={() => setAdvancedOpen((value) => !value)}
-                  className="flex w-full items-center justify-between px-3 py-2.5 text-left text-xs font-medium text-fg hover:bg-surface-hover"
+                  className="h-auto w-full justify-between whitespace-normal px-3 py-2.5 text-left text-xs font-medium text-fg hover:bg-surface-hover"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     {advancedOpen ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
@@ -383,7 +385,7 @@ export function UnifiedCollabPanel<TCapability extends string, TPreset extends s
                       自定义组合
                     </Badge>
                   ) : null}
-                </button>
+                </Button>
                 {advancedOpen ? (
                   <div className="grid gap-2.5 border-t border-line p-3 sm:grid-cols-2">
                     {capabilities.map((cap) => {

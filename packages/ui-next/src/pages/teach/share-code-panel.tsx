@@ -639,7 +639,7 @@ export function ShareCodePanel({
                               <Badge variant="soft" tone={item.mode === 'copy' ? 'info' : 'brand'} size="sm">
                                 {item.mode === 'copy' ? '复制草稿' : '邀请协作'}
                               </Badge>
-                              <code className="rounded bg-surface-sunken px-1.5 py-0.5 font-mono text-xs text-fg">
+                              <code className="rounded-sm bg-surface-sunken px-1.5 py-0.5 font-mono text-xs text-fg">
                                 {`···${item.hint}`}
                               </code>
                               <Badge variant="soft" tone={statusBadge.tone} size="sm">
@@ -755,14 +755,15 @@ export function ShareCodePanel({
               <div className="space-y-2">
                 <p className="text-xs font-medium text-fg">分享模式</p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
                     disabled={!allowCopy || createBusy}
                     onClick={() => setMode('copy')}
                     className={cn(
-                      'flex flex-col items-start gap-1 rounded-md border px-3 py-2.5 text-left transition-colors',
+                      'h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal rounded-md border px-3 py-2.5 text-left font-normal transition-colors',
                       mode === 'copy'
-                        ? 'border-brand bg-brand-soft/40 text-fg'
+                        ? 'border-brand bg-brand-soft/40 text-fg hover:bg-brand-soft/40'
                         : 'border-line-subtle bg-surface text-fg-muted hover:bg-surface-hover',
                       (!allowCopy || createBusy) && 'cursor-not-allowed opacity-50',
                     )}
@@ -774,15 +775,16 @@ export function ShareCodePanel({
                     <span className="text-xs text-fg-subtle">
                       接收老师复制一份独立草稿，时间、受众与权限全部清空。
                     </span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
+                    variant="ghost"
                     disabled={!allowCollab || createBusy}
                     onClick={() => setMode('collaborate')}
                     className={cn(
-                      'flex flex-col items-start gap-1 rounded-md border px-3 py-2.5 text-left transition-colors',
+                      'h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal rounded-md border px-3 py-2.5 text-left font-normal transition-colors',
                       mode === 'collaborate'
-                        ? 'border-brand bg-brand-soft/40 text-fg'
+                        ? 'border-brand bg-brand-soft/40 text-fg hover:bg-brand-soft/40'
                         : 'border-line-subtle bg-surface text-fg-muted hover:bg-surface-hover',
                       (!allowCollab || createBusy) && 'cursor-not-allowed opacity-50',
                     )}
@@ -794,7 +796,7 @@ export function ShareCodePanel({
                     <span className="text-xs text-fg-subtle">
                       接收人预览预设与权限后确认加入本题集协作（可含助教/验题人）。
                     </span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -924,15 +926,16 @@ export function ShareCodePanel({
                         const caps = TEACH_COLLABORATOR_PRESETS[presetName];
                         const allowed = caps.every((cap) => grantableSet.has(cap));
                         return (
-                          <button
+                          <Button
                             key={presetName}
                             type="button"
+                            variant="ghost"
                             disabled={!allowed || createBusy}
                             onClick={() => handleSelectPreset(presetName)}
                             className={cn(
-                              'rounded-md border px-3 py-2 text-left text-xs transition-colors',
+                              'h-auto w-full flex-col items-start justify-start whitespace-normal rounded-md border px-3 py-2 text-left text-xs font-normal transition-colors',
                               collabPreset === presetName
-                                ? 'border-brand bg-brand-soft/40 text-fg'
+                                ? 'border-brand bg-brand-soft/40 text-fg hover:bg-brand-soft/40'
                                 : 'border-line-subtle bg-surface text-fg-muted hover:bg-surface-hover',
                               (!allowed || createBusy) && 'cursor-not-allowed opacity-50',
                             )}
@@ -943,7 +946,7 @@ export function ShareCodePanel({
                             <span className="mt-0.5 block text-fg-subtle">
                               {allowed ? `${caps.length} 项权限` : '包含您未持有的能力'}
                             </span>
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>

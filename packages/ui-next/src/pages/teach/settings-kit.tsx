@@ -20,6 +20,7 @@ import {
 } from '@/components/domain-user-search';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   confirmDialog,
   Dialog,
@@ -822,11 +823,10 @@ export function SharePanel({
               <div className="flex flex-wrap gap-3">
                 {panelState.availableSchools.map((school) => (
                   <label key={school.id} className="flex items-center gap-1.5 text-sm text-fg">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={selectedSchoolIds.includes(school.id)}
                       disabled={ready.busy || prompt !== null}
-                      onChange={() => toggleSchool(school.id)}
+                      onCheckedChange={() => toggleSchool(school.id)}
                     />
                     <span>{school.name}</span>
                   </label>

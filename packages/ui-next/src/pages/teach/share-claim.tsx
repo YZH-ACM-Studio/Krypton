@@ -372,7 +372,7 @@ export function ShareClaimFlow({
                   {teachSetTypeLabel(preview.type, preview.rule, preview.setPurpose)}
                 </Badge>
               </div>
-              <h3 className="text-base font-semibold text-fg">{preview.title}</h3>
+              <h3 className="text-md font-semibold text-fg">{preview.title}</h3>
               <p className="text-xs text-fg-subtle">
                 {`所有者：${preview.ownerName} · 分享者：${preview.createdByName} · 剩余可用 ${preview.remainingUses} 次 · 有效期：${formatExpiry(preview.expiresAt)}`}
               </p>

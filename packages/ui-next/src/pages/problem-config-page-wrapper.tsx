@@ -14,9 +14,11 @@ interface ProblemConfigDocument {
 }
 
 interface ProblemAuthoringCapabilities {
+  canViewData?: boolean;
   canEditContent?: boolean;
   canEditTags?: boolean;
   canEditData?: boolean;
+  canEditMetadataTags?: boolean;
   canSubmitProblem?: boolean;
   canManageCollaborators?: boolean;
   canManageContributions?: boolean;
@@ -49,14 +51,19 @@ export function ProblemConfigPage() {
     data.selfCheckEnabled !== false && (capabilities.canViewSelfCheck === true || data.selfCheckEnabled === true);
   const selfCheckSummary = selfCheckEnabled ? parseSelfCheckSummary(data.selfCheckSummary) : null;
 
+  const canEditData = capabilities.canEditData === true;
+  const canViewData = canEditData || capabilities.canViewData === true;
+
   return (
     <ProblemEditorWorkspace
       page="config"
       problemUrl={problemUrl}
       title={pdoc.title || String(pid)}
       pid={String(pid)}
-      editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true}
-      dataEnabled={capabilities.canEditData === true}
+      editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true || capabilities.canEditMetadataTags === true}
+      dataEnabled={canViewData}
+      dataReadOnly={!canEditData && canViewData}
+      additionalFilesEnabled={canViewData || capabilities.canEditContent === true}
       selfCheckEnabled={selfCheckEnabled}
       selfCheckSummary={selfCheckSummary}
       collaborationEnabled={
@@ -64,7 +71,15 @@ export function ProblemConfigPage() {
       }
       canSubmit={capabilities.canSubmitProblem === true}
     >
-      <ProblemConfigEditor problemUrl={problemUrl} pdoc={pdoc} files={testdata} initialYaml={config} dataWriteGuard={data.dataWriteGuard} embedded />
+      <ProblemConfigEditor
+        problemUrl={problemUrl}
+        pdoc={pdoc}
+        files={testdata}
+        initialYaml={config}
+        dataWriteGuard={data.dataWriteGuard}
+        readOnly={!canEditData}
+        embedded
+      />
     </ProblemEditorWorkspace>
   );
 }

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Filter } from 'mongodb';
+import type { ProblemCapability } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import {
     getLocalizedErrorMetadata,
@@ -55,6 +56,7 @@ export type ProblemAclUser = PidNamespaceAclUser & {
     _maintainedPids?: Set<number>;
     _dataContributionPids?: Set<number>;
     _tagContributionPids?: Set<number>;
+    _problemCapabilitiesByPid?: Map<number, ReadonlySet<ProblemCapability>>;
     _aclFencedPids?: Set<number>;
     _ownsLegacyProblems?: boolean;
     _managedContainerPids?: Set<number>;
@@ -71,6 +73,7 @@ export type ProblemWriteCapability =
     | 'contributions'
     | 'data'
     | 'tag'
+    | 'reference'
     | 'publish'
     | 'formal-title'
     | 'archive'
@@ -88,6 +91,8 @@ export interface ProblemWriteClaim {
     capability: ProblemWriteCapability;
     /** Author-only claim acquired while the managed problem is still a hidden draft. */
     managedAuthorDraftOnly?: true;
+    /** Narrow metadata/tag-only claim when actor lacks edit_statement capability. */
+    narrowMetadataOnly?: true;
     /** Present only when the write depends on a live namespace-scoped grant. */
     pidNamespaceId?: string;
     pidNamespaceGrant?: 'manager' | 'editAll';
@@ -102,9 +107,38 @@ const logger = new Logger('problem-access');
 export const PROBLEM_ACL_INTERNAL_FIELDS = new Set(['aclMutationRevision', 'aclMutationLocks', 'aclWriteClaim']);
 /** Author/reviewer-only self-check fields isolated from public projections and generic edits. */
 export const PROBLEM_SELF_CHECK_PRIVATE_FIELDS = new Set(['referenceSolution', 'authorSelfCheck']);
+const STATEMENT_ONLY_FIELDS = new Set(['content', 'statementFormat', 'programmingStatement', 'antiAiMarkers', 'additional_file', 'html']);
+const STRUCTURED_STATEMENT_FIELDS = new Set([
+    'content',
+    'statementFormat',
+    'programmingStatement',
+    'antiAiMarkers',
+    'additional_file',
+    'html',
+    'config',
+    'problemKind',
+    'codeEvaluationStatus',
+]);
+const METADATA_ONLY_FIELDS = new Set(['title', 'difficulty', 'tag', 'knowledgeMapId', 'knowledgeNodeIds', 'managedAuthoring']);
+const AUTHOR_METADATA_FIELDS = new Set([
+    'title',
+    'difficulty',
+    'tag',
+    'knowledgeMapId',
+    'knowledgeNodeIds',
+    'managedAuthoring',
+    'content',
+    'statementFormat',
+    'programmingStatement',
+    'antiAiMarkers',
+    'html',
+]);
 const NARROW_CAPABILITY_FIELDS: Partial<Record<ProblemWriteCapability, ReadonlySet<string>>> = {
+    content: STATEMENT_ONLY_FIELDS,
+    metadata: AUTHOR_METADATA_FIELDS,
     data: new Set(['config', 'data', 'additional_file', 'codeEvaluationStatus']),
     tag: new Set(['tag', 'knowledgeMapId', 'knowledgeNodeIds', 'managedAuthoring.selectedMindmapNodeIds']),
+    reference: new Set(['referenceSolution']),
     contributions: new Set(),
 };
 const PID_NAMESPACE_EDIT_ALL_FIELDS = new Set([
@@ -300,6 +334,7 @@ function denyProblemAcl(user: ProblemAclUser): void {
     user._maintainedPids = new Set<number>();
     user._dataContributionPids = new Set<number>();
     user._tagContributionPids = new Set<number>();
+    user._problemCapabilitiesByPid = new Map<number, ReadonlySet<ProblemCapability>>();
     user._aclFencedPids = new Set<number>();
     user._ownsLegacyProblems = false;
     user._managedContainerPids = new Set<number>();
@@ -692,7 +727,8 @@ export async function refreshProblemAcl(
             !(loaded?.dataContributionPids instanceof Set) ||
             !(loaded?.tagContributionPids instanceof Set) ||
             !(loaded?.fencedPids instanceof Set) ||
-            typeof loaded?.ownsLegacyProblems !== 'boolean'
+            typeof loaded?.ownsLegacyProblems !== 'boolean' ||
+            (loaded?.problemCapabilitiesByPid !== undefined && !(loaded.problemCapabilitiesByPid instanceof Map))
         ) {
             throw new TypeError('permits.loadAclForUser returned an invalid ACL snapshot');
         }
@@ -708,6 +744,7 @@ export async function refreshProblemAcl(
         user._maintainedPids = loaded.maintainedPids;
         user._dataContributionPids = loaded.dataContributionPids;
         user._tagContributionPids = loaded.tagContributionPids;
+        user._problemCapabilitiesByPid = loaded.problemCapabilitiesByPid ?? new Map<number, ReadonlySet<ProblemCapability>>();
         user._aclFencedPids = loaded.fencedPids;
         user._ownsLegacyProblems = loaded.ownsLegacyProblems;
         user._managedContainerPids = includeManagedContainers
@@ -770,6 +807,7 @@ function claimFilter(claim: ProblemWriteClaim): Record<string, unknown> {
         'aclWriteClaim.capability': claim.capability,
         'aclWriteClaim.state': 'active',
         ...(claim.managedAuthorDraftOnly ? { 'aclWriteClaim.managedAuthorDraftOnly': true } : {}),
+        ...(claim.narrowMetadataOnly ? { 'aclWriteClaim.narrowMetadataOnly': true } : {}),
         ...(claim.pidNamespaceId ? { 'aclWriteClaim.pidNamespaceId': claim.pidNamespaceId } : {}),
         ...(claim.pidNamespaceGrant ? { 'aclWriteClaim.pidNamespaceGrant': claim.pidNamespaceGrant } : {}),
     };
@@ -936,6 +974,12 @@ export async function acquireProblemWriteClaim(
     const pidNamespaceGrant = requiredManagerGrant ? 'manager' : scopedGrant === 'manager' || scopedGrant === 'editAll' ? scopedGrant : undefined;
     const pidNamespaceId = pidNamespaceGrant ? authorizedPdoc.pidNamespaceId : undefined;
     if (pidNamespaceGrant && !pidNamespaceId) return null;
+    const narrowMetadataOnly =
+        !selfRevoke &&
+        capability === 'metadata' &&
+        !pidNamespaceGrant &&
+        !isProblemBankAdmin(user) &&
+        !canEditProblemContent(user, authorizedPdoc);
 
     const timestamp = options.now || new Date();
     const stored = {
@@ -944,6 +988,7 @@ export async function acquireProblemWriteClaim(
         operation: operation.trim(),
         capability,
         ...(managedAuthorDraftOnly ? { managedAuthorDraftOnly: true as const } : {}),
+        ...(narrowMetadataOnly ? { narrowMetadataOnly: true as const } : {}),
         ...(pidNamespaceId ? { pidNamespaceId } : {}),
         ...(pidNamespaceGrant ? { pidNamespaceGrant } : {}),
         state: 'active' as const,
@@ -1003,14 +1048,21 @@ export async function acquireProblemWriteClaim(
     return claim;
 }
 
-/** Reject every field outside a narrow contribution claim before mutation. */
-export function assertProblemWriteClaimFieldScope(claim: ProblemWriteClaim, fields: string[]): void {
+/** Reject every field outside a narrow capability claim before mutation. */
+export function assertProblemWriteClaimFieldScope(claim: ProblemWriteClaim, fields: string[], problemKind?: string): void {
     const allowed =
         claim.pidNamespaceGrant === 'manager' && claim.capability === 'metadata'
             ? new Set(['title', 'difficulty', 'tag', 'knowledgeMapId', 'knowledgeNodeIds', 'managedAuthoring', 'pidNamespaceReview'])
             : claim.pidNamespaceGrant === 'editAll' && ['content', 'metadata'].includes(claim.capability)
               ? PID_NAMESPACE_EDIT_ALL_FIELDS
-              : NARROW_CAPABILITY_FIELDS[claim.capability];
+              : claim.capability === 'metadata' && claim.narrowMetadataOnly
+                ? METADATA_ONLY_FIELDS
+                : claim.capability === 'content' &&
+                    problemKind &&
+                    problemKind !== 'programming' &&
+                    ['structure-save', 'code-evaluation-complete'].includes(claim.operation)
+                  ? STRUCTURED_STATEMENT_FIELDS
+                  : NARROW_CAPABILITY_FIELDS[claim.capability];
     if (!allowed) return;
     const denied = fields.filter((field) => !allowed.has(field) && !allowed.has(field.split('.')[0]));
     if (denied.length) {
@@ -1055,7 +1107,11 @@ export async function commitProblemWriteClaimUpdate(
     if (!problemWriteCapabilityAllows(claim.capability, requiredCapability)) {
         throw new TypeError(`problem write claim capability ${claim.capability} cannot perform ${requiredCapability}`);
     }
-    assertProblemWriteClaimFieldScope(claim, requestedFields);
+    const deferStructuredContentFieldCheck =
+        claim.capability === 'content' && ['structure-save', 'code-evaluation-complete'].includes(claim.operation);
+    if (!deferStructuredContentFieldCheck) {
+        assertProblemWriteClaimFieldScope(claim, requestedFields);
+    }
     let filter: Filter<ProblemDoc> = {
         ...claimFilter(claim),
         ...(options.expectedStructureRevision === undefined
@@ -1101,6 +1157,9 @@ export async function commitProblemWriteClaimUpdate(
         },
     });
     if (!current) return null;
+    if (deferStructuredContentFieldCheck) {
+        assertProblemWriteClaimFieldScope(claim, requestedFields, current.problemKind);
+    }
     const managedAuthorDraftOnly = (current as any).aclWriteClaim?.managedAuthorDraftOnly === true;
     if (
         managedAuthorDraftOnly &&
@@ -1310,20 +1369,33 @@ export function canAuthorProblem(user: ProblemAclUser, pdoc: ProblemDoc): boolea
     return user._authoredPids?.has(pdoc.docId) === true;
 }
 
+function hasExplicitProblemCapability(user: ProblemAclUser, pid: number, capability: ProblemCapability): boolean | null {
+    const caps = user._problemCapabilitiesByPid?.get(pid);
+    if (!caps) return null;
+    return caps.has(capability);
+}
+
 /**
  * Direct submission/testing capability.
  *
  * The ordinary domain permission remains authoritative for normal and
  * container submissions. Direct problem pages additionally honor the existing
  * per-problem testing roles: a hidden-problem verifier, a data contributor, a
- * tag contributor, or the assigned author of an active hidden managed draft.
- * The handler never carries these narrow grants into a contest or homework
- * context.
+ * tag contributor, an explicit `submit_verify` collaborator, or the assigned
+ * author of an active hidden managed draft.
  */
 export function canSubmitProblem(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     if (user.hasPerm(PERM.PERM_SUBMIT_PROBLEM)) return true;
     if (pdoc.archivedAt || !hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
     if (user._dataContributionPids?.has(pdoc.docId) === true || user._tagContributionPids?.has(pdoc.docId) === true) return true;
+    const explicitSubmit = hasExplicitProblemCapability(user, pdoc.docId, 'submit_verify');
+    if (explicitSubmit !== null) {
+        if (!explicitSubmit) return false;
+        const isPurePermitOrDraftAuthor =
+            pdoc.hidden === true ||
+            (user._authoredPids?.has(pdoc.docId) !== true && user._maintainedPids?.has(pdoc.docId) !== true);
+        return isPurePermitOrDraftAuthor;
+    }
     const hasVerifierPermit =
         user._permitPids?.has(pdoc.docId) === true && user._authoredPids?.has(pdoc.docId) !== true && user._maintainedPids?.has(pdoc.docId) !== true;
     if (pdoc.hidden === true && hasVerifierPermit) return true;
@@ -1340,16 +1412,39 @@ function isManagedAuthorEditableState(pdoc: ProblemDoc): boolean {
 }
 
 function canEditProblemContentByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    if (isProblemBankAdmin(user)) return true;
+    if (pdoc.authoringMode !== 'managed' && pdoc.owner === user._id) return true;
+    const explicit = hasExplicitProblemCapability(user, pdoc.docId, 'edit_statement');
+    if (explicit !== null) {
+        if (!explicit) return false;
+        if (pdoc.authoringMode === 'managed' && !canMaintainProblem(user, pdoc)) {
+            return isManagedAuthorEditableState(pdoc);
+        }
+        return true;
+    }
     if (pdoc.authoringMode !== 'managed') return canMaintainProblem(user, pdoc);
     if (canMaintainProblem(user, pdoc)) return true;
     return isManagedAuthorEditableState(pdoc) && canAuthorProblem(user, pdoc);
 }
 
 function canEditProblemMetadataByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
-    if (pdoc.authoringMode !== 'managed') return canMaintainProblem(user, pdoc);
     if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
     if (isProblemBankAdmin(user)) return true;
-    if (canMaintainProblem(user, pdoc)) return pdoc.managedAuthoring?.metadataStatus !== 'confirmed';
+    if (pdoc.authoringMode !== 'managed' && pdoc.owner === user._id) return true;
+    if (user._tagContributionPids?.has(pdoc.docId) === true) return true;
+    const explicit = hasExplicitProblemCapability(user, pdoc.docId, 'edit_metadata_tags');
+    if (explicit !== null) {
+        if (!explicit) return false;
+        if (pdoc.authoringMode === 'managed' && !canMaintainProblem(user, pdoc)) {
+            return isManagedAuthorEditableState(pdoc);
+        }
+        return true;
+    }
+    if (pdoc.authoringMode !== 'managed') return canMaintainProblem(user, pdoc);
+    // Confirmed managed maintainers share operational metadata (difficulty)
+    // capability with the author; formalTitle stays strictly PRIV_EDIT_SYSTEM.
+    if (canMaintainProblem(user, pdoc)) return true;
     return isManagedAuthorEditableState(pdoc) && canAuthorProblem(user, pdoc);
 }
 
@@ -1364,7 +1459,12 @@ export function canEditProblemMetadata(user: ProblemAclUser, pdoc: ProblemDoc): 
 /** Testdata, judge configuration and other evaluation-only fields. */
 function canEditProblemDataByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
-    return canMaintainProblem(user, pdoc) || canAuthorProblem(user, pdoc) || user._dataContributionPids?.has(pdoc.docId) === true;
+    if (isProblemBankAdmin(user)) return true;
+    if (pdoc.authoringMode !== 'managed' && pdoc.owner === user._id) return true;
+    if (user._dataContributionPids?.has(pdoc.docId) === true) return true;
+    const explicit = hasExplicitProblemCapability(user, pdoc.docId, 'edit_data');
+    if (explicit !== null) return explicit;
+    return canMaintainProblem(user, pdoc) || canAuthorProblem(user, pdoc);
 }
 
 export function canEditProblemData(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
@@ -1377,27 +1477,64 @@ function isPidNamespaceManagerForProblem(user: ProblemAclUser, pdoc: ProblemDoc)
 }
 
 /**
- * Self-check visibility: allowed for `data` editors (owner/maintainer/author/data-contributor/editAll/admin)
- * and namespace `manager` reviewing hidden managed problems. Pure `verifier` permits are explicitly excluded.
+ * Read-only access to testdata files, judge config, and self-check view/run.
+ * Explicitly granted by `view_data` (including default `verifier` permits),
+ * `edit_data`, data contributions, and namespace `manager`. Never implies
+ * write access to testdata, config.yaml, or referenceSolution.
  */
-export function canViewProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+export function canViewProblemData(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
-    return canEditProblemData(user, pdoc) || isPidNamespaceManagerForProblem(user, pdoc);
+    if (isProblemBankAdmin(user)) return true;
+    if (canEditProblemData(user, pdoc)) return true;
+    if (isPidNamespaceManagerForProblem(user, pdoc)) return true;
+    if (pdoc.authoringMode !== 'managed' && pdoc.owner === user._id) return true;
+    if (user._dataContributionPids?.has(pdoc.docId) === true) return true;
+    const explicit = hasExplicitProblemCapability(user, pdoc.docId, 'view_data');
+    if (explicit !== null) return explicit;
+    return user._permitPids?.has(pdoc.docId) === true;
 }
 
 /**
- * Reference solution write access: strictly programming problems (non-referenced) with `data` capability.
- * Namespace managers without `data` capability stay read-only and may only trigger `run_self_check`.
+ * Self-check visibility: allowed for `view_data` (including `verifier`), `edit_data`,
+ * `edit_reference`, and namespace `manager`. Pure statement `viewer`, `statement_editor`,
+ * `tag_contributor`, and students remain strictly denied.
  */
+export function canViewProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    return (
+        canViewProblemData(user, pdoc) ||
+        canEditProblemData(user, pdoc) ||
+        canEditProblemReferenceSolution(user, pdoc) ||
+        isPidNamespaceManagerForProblem(user, pdoc)
+    );
+}
+
+/**
+ * Reference solution write access: strictly programming problems (non-referenced)
+ * with explicit `edit_reference` capability (or owner/maintainer/author/data-contributor/editAll/admin).
+ * Strictly excludes `view_data`-only (`verifier`), namespace `manager`, and `edit_data`-only grants.
+ */
+function canEditProblemReferenceSolutionByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    if (pdoc.reference) return false;
+    if (pdoc.problemKind !== undefined && pdoc.problemKind !== 'programming') return false;
+    if (isProblemBankAdmin(user)) return true;
+    if (pdoc.authoringMode !== 'managed' && pdoc.owner === user._id) return true;
+    if (user._dataContributionPids?.has(pdoc.docId) === true) return true;
+    const explicit = hasExplicitProblemCapability(user, pdoc.docId, 'edit_reference');
+    if (explicit !== null) return explicit;
+    return canMaintainProblem(user, pdoc) || canAuthorProblem(user, pdoc);
+}
+
 export function canEditProblemReferenceSolution(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
     if (pdoc.reference) return false;
     if (pdoc.problemKind !== undefined && pdoc.problemKind !== 'programming') return false;
-    return canEditProblemData(user, pdoc);
+    return canEditProblemReferenceSolutionByProblemRole(user, pdoc) || pidNamespaceCapabilityForProblem(user, pdoc, 'data') === 'editAll';
 }
 
 /**
- * Self-check execution access: `data` editors and namespace `manager`, explicitly excluding pure `verifier`.
+ * Self-check execution access: `view_data`, `edit_data`, `edit_reference`, and namespace `manager`.
  */
 export function canRunProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     return canViewProblemSelfCheck(user, pdoc);
@@ -1405,8 +1542,7 @@ export function canRunProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc): 
 
 /** Mindmap selection plus its canonical materialized tags, and nothing else. */
 function canEditProblemTagsByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
-    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
-    return canEditProblemContentByProblemRole(user, pdoc) || user._tagContributionPids?.has(pdoc.docId) === true;
+    return canEditProblemMetadataByProblemRole(user, pdoc);
 }
 
 export function canEditProblemTags(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
@@ -1414,27 +1550,36 @@ export function canEditProblemTags(user: ProblemAclUser, pdoc: ProblemDoc): bool
 }
 
 export function canManageProblemCollaborators(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
+    if (isProblemBankAdmin(user)) return true;
+    if (pdoc.authoringMode !== 'managed' && pdoc.owner === user._id) return true;
+    const explicit = hasExplicitProblemCapability(user, pdoc.docId, 'manage_collaborators');
+    if (explicit !== null) return explicit;
     if (pdoc.authoringMode !== 'managed') return canMaintainProblem(user, pdoc);
     return canMaintainProblem(user, pdoc) || canAuthorProblem(user, pdoc);
 }
 
 export function canManageProblemContributions(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
-    if (canMaintainProblem(user, pdoc)) return true;
-    return pdoc.authoringMode === 'managed' && canAuthorProblem(user, pdoc);
+    return canManageProblemCollaborators(user, pdoc);
 }
 
 export function canOpenProblemWorkspace(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
     return (
         canEditProblemContent(user, pdoc) ||
         canEditProblemData(user, pdoc) ||
+        canViewProblemData(user, pdoc) ||
+        canEditProblemReferenceSolution(user, pdoc) ||
         canEditProblemTags(user, pdoc) ||
+        canEditProblemMetadata(user, pdoc) ||
+        canManageProblemCollaborators(user, pdoc) ||
         canManageProblemContributions(user, pdoc)
     );
 }
 
 export function canManageProblemMaintainers(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+    if (!hasLoadedAclForProblem(user, pdoc) || isAclFenced(user, pdoc.docId)) return false;
     if (pdoc.authoringMode !== 'managed') return canMaintainProblem(user, pdoc);
-    return canAuthorProblem(user, pdoc);
+    return isProblemBankAdmin(user);
 }
 
 function canPublishProblemByProblemRole(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
@@ -1476,6 +1621,7 @@ export function canUseProblemWriteCapability(user: ProblemAclUser, pdoc: Problem
     if (capability === 'contributions') return canManageProblemContributions(user, pdoc);
     if (capability === 'data') return canEditProblemData(user, pdoc);
     if (capability === 'tag') return canEditProblemTags(user, pdoc);
+    if (capability === 'reference') return canEditProblemReferenceSolution(user, pdoc);
     if (capability === 'publish') return canPublishProblem(user, pdoc);
     if (capability === 'formal-title') return canEditManagedFormalTitle(user, pdoc);
     if (capability === 'archive') return canArchiveProblem(user, pdoc);
@@ -1491,6 +1637,7 @@ function canUseProblemWriteCapabilityByProblemRole(user: ProblemAclUser, pdoc: P
     if (capability === 'contributions') return canManageProblemContributions(user, pdoc);
     if (capability === 'data') return canEditProblemDataByProblemRole(user, pdoc);
     if (capability === 'tag') return canEditProblemTagsByProblemRole(user, pdoc);
+    if (capability === 'reference') return canEditProblemReferenceSolutionByProblemRole(user, pdoc);
     if (capability === 'publish') return canPublishProblemByProblemRole(user, pdoc);
     if (capability === 'formal-title') return canEditManagedFormalTitle(user, pdoc);
     if (capability === 'archive') {
@@ -1508,15 +1655,15 @@ function canUseProblemWriteCapabilityByProblemRole(user: ProblemAclUser, pdoc: P
 
 /**
  * Capabilities are bound into the durable claim and checked again at the
- * final mutation. Only the small, explicit implication graph needed by the
- * current managed-authoring workflow is allowed.
+ * final mutation. Implied edges from `content` or `metadata` into `data`/`tag`
+ * are deliberately absent so atomic capabilities cannot silently escalate.
  */
 export function problemWriteCapabilityAllows(granted: ProblemWriteCapability, required: ProblemWriteCapability): boolean {
     if (granted === required) return true;
-    if (granted === 'maintain') return ['content', 'metadata', 'collaborators', 'contributions', 'data', 'tag'].includes(required);
-    if (granted === 'content') return ['data', 'tag'].includes(required);
-    if (granted === 'metadata') return ['content', 'data', 'tag'].includes(required);
-    if (granted === 'publish') return ['content', 'metadata', 'data', 'tag'].includes(required);
+    if (granted === 'maintain') {
+        return ['content', 'metadata', 'collaborators', 'contributions', 'data', 'tag', 'reference'].includes(required);
+    }
+    if (granted === 'publish') return ['content', 'metadata', 'data', 'tag', 'reference'].includes(required);
     if (granted === 'formal-title') return ['content', 'metadata', 'data', 'tag'].includes(required);
     return false;
 }
@@ -1534,6 +1681,16 @@ export function problemWriteClaimAllowsTestdataMutation(claim: ProblemWriteClaim
     );
 }
 
+const FINE_GRAINED_WRITE_CAPABILITIES = new Set<ProblemWriteCapability>([
+    'content',
+    'metadata',
+    'data',
+    'tag',
+    'reference',
+    'collaborators',
+    'contributions',
+]);
+
 function applyCapabilityIdentityFilter(
     filter: Record<string, unknown>,
     user: ProblemAclUser,
@@ -1547,13 +1704,32 @@ function applyCapabilityIdentityFilter(
         return;
     }
     if (
-        capability === 'data' &&
+        ['data', 'reference'].includes(capability) &&
         !canMaintainProblem(user, pdoc) &&
-        (canAuthorProblem(user, pdoc) || user._dataContributionPids?.has(pdoc.docId) === true)
+        (canAuthorProblem(user, pdoc) ||
+            user._dataContributionPids?.has(pdoc.docId) === true ||
+            user._problemCapabilitiesByPid?.has(pdoc.docId) === true)
     ) {
         return;
     }
-    if (capability === 'tag' && user._tagContributionPids?.has(pdoc.docId) && !canEditProblemContent(user, pdoc)) return;
+    if (['tag', 'metadata'].includes(capability) && user._tagContributionPids?.has(pdoc.docId) && !canMaintainProblem(user, pdoc)) {
+        if (isManagedAuthorDraftOnly(user, pdoc, capability)) {
+            filter.hidden = true;
+            filter['managedAuthoring.metadataStatus'] = 'draft';
+        }
+        return;
+    }
+    if (
+        FINE_GRAINED_WRITE_CAPABILITIES.has(capability) &&
+        !canMaintainProblem(user, pdoc) &&
+        user._problemCapabilitiesByPid?.has(pdoc.docId) === true
+    ) {
+        if (isManagedAuthorDraftOnly(user, pdoc, capability)) {
+            filter.hidden = true;
+            filter['managedAuthoring.metadataStatus'] = 'draft';
+        }
+        return;
+    }
     if (
         ['collaborators', 'contributions'].includes(capability) &&
         pdoc.authoringMode === 'managed' &&
@@ -1580,8 +1756,8 @@ function isManagedAuthorOnly(user: ProblemAclUser, pdoc: ProblemDoc, capability:
     return (
         ['content', 'metadata', 'tag'].includes(capability) &&
         pdoc.authoringMode === 'managed' &&
-        canAuthorProblem(user, pdoc) &&
-        !canMaintainProblem(user, pdoc)
+        !canMaintainProblem(user, pdoc) &&
+        (canAuthorProblem(user, pdoc) || user._problemCapabilitiesByPid?.has(pdoc.docId) === true)
     );
 }
 
@@ -2130,7 +2306,44 @@ export async function readStableEditableProblem(
     return readStableProblemWithCapability(authoritativeDomainId, user, read, 'content', attempts);
 }
 
-/** Stable sensitive read for self-check routes (`data` capability or namespace `manager`). */
+/** Stable sensitive read for read-only testdata & judge-config viewing (`view_data`). */
+export async function readStableViewDataProblem(
+    authoritativeDomainId: string,
+    user: ProblemAclUser,
+    read: StableProblemRead,
+    attempts = 2,
+): Promise<ProblemDoc | null> {
+    if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 2) {
+        throw new TypeError('stable problem reads support one or two attempts');
+    }
+    for (let attempt = 0; attempt < attempts; attempt++) {
+        const initial = await read();
+        if (!initial || initial.domainId !== authoritativeDomainId) return null;
+
+        await refreshProblemAcl(user, authoritativeDomainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
+        if (!canViewProblemData(user, initial)) return null;
+
+        const filter: any = problemAclRevisionFilter(authoritativeDomainId, user, initial);
+        if (!isProblemBankAdmin(user)) {
+            if (canEditProblemData(user, initial)) {
+                applyCapabilityIdentityFilter(filter, user, initial, 'data');
+            } else if (isPidNamespaceManagerForProblem(user, initial)) {
+                applyCapabilityIdentityFilter(filter, user, initial, 'publish');
+            }
+        }
+
+        const stable = await read(filter);
+        if (!stable) continue;
+        if (!canViewProblemData(user, stable)) return null;
+        return stripProblemAclInternalFields(stable);
+    }
+    return null;
+}
+
+/** Stable sensitive read for self-check routes (`view_data`, `edit_data`, `edit_reference`, or namespace `manager`). */
 export async function readStableSelfCheckProblem(
     authoritativeDomainId: string,
     user: ProblemAclUser,
@@ -2154,10 +2367,10 @@ export async function readStableSelfCheckProblem(
         if (!isProblemBankAdmin(user)) {
             if (canEditProblemData(user, initial)) {
                 applyCapabilityIdentityFilter(filter, user, initial, 'data');
+            } else if (canEditProblemReferenceSolution(user, initial)) {
+                applyCapabilityIdentityFilter(filter, user, initial, 'reference');
             } else if (isPidNamespaceManagerForProblem(user, initial)) {
                 applyCapabilityIdentityFilter(filter, user, initial, 'publish');
-            } else {
-                return null;
             }
         }
 

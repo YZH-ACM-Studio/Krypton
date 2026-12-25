@@ -172,6 +172,7 @@ export function ProblemConfigEditor({
   initialYaml,
   dataWriteGuard,
   embedded = false,
+  readOnly = false,
 }: {
   problemUrl: string;
   pdoc: ProblemDocSummary;
@@ -180,6 +181,7 @@ export function ProblemConfigEditor({
   initialYaml: string;
   dataWriteGuard?: ProblemDataWriteGuardState;
   embedded?: boolean;
+  readOnly?: boolean;
 }) {
   // `data.testdata` entries are Hydro `FileInfo` objects (always named); the
   // payload is untyped upstream, so narrow once here and keep the rest of the
@@ -242,15 +244,17 @@ export function ProblemConfigEditor({
   const newPairs = useMemo(() => autoPair([...fileSet].filter((name) => !usedInPairs.has(name))).pairs, [fileSet, usedInPairs]);
 
   const onYamlChange = useCallback((next: string) => {
+    if (readOnly) return;
     editVersion.current += 1;
     setSaveError('');
     setSaveMsg(null);
     setViewMode('yaml');
     const parsed = parseJudgeConfig(next);
     setDraft({ ...parsed, yaml: next, error: next.trim() ? parsed.error : '请填写评测配置。' });
-  }, []);
+  }, [readOnly]);
 
   const updateConfig = useCallback((mut: (c: JudgeConfig) => JudgeConfig) => {
+    if (readOnly) return;
     editVersion.current += 1;
     setSaveError('');
     setSaveMsg(null);
@@ -258,7 +262,7 @@ export function ProblemConfigEditor({
       const next = mut(previous.config);
       return { config: next, yaml: serializeJudgeConfig(next, { preserveSource: previous.yaml }) };
     });
-  }, []);
+  }, [readOnly]);
 
   const dirty = currentYaml !== savedYaml;
   const navigationGuard = useUnsavedChangesGuard(dirty || saving);
@@ -272,7 +276,7 @@ export function ProblemConfigEditor({
 
   // --- save ---
   const handleSave = useCallback(async () => {
-    if (saving || errorCount) return;
+    if (readOnly || saving || errorCount) return;
     const savedVersion = editVersion.current;
     const submittedYaml = currentYaml;
     const confirmation = await dataGuard.confirm('保存评测配置', 'files-upload');
@@ -429,8 +433,13 @@ export function ProblemConfigEditor({
         {!embedded ? <span className="min-w-0 truncate text-xs text-fg-muted">{pdoc.title || pdoc.pid || '题目'}</span> : null}
         <div className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-2 sm:ml-auto sm:w-auto">
           <span aria-live="polite" className="min-w-0 text-xs text-pretty text-fg-subtle">
-            {saving ? '保存中' : saveError ? '保存失败' : dirty ? '有未保存修改' : saveMsg || '已载入服务器版本'}
+            {readOnly ? '只读模式' : saving ? '保存中' : saveError ? '保存失败' : dirty ? '有未保存修改' : saveMsg || '已载入服务器版本'}
           </span>
+          {readOnly ? (
+            <Badge tone="neutral" variant="soft" size="sm">
+              只读
+            </Badge>
+          ) : null}
           {errorCount > 0 ? (
             <Badge tone="danger" size="sm">
               <AlertTriangle />
@@ -447,15 +456,20 @@ export function ProblemConfigEditor({
               OK
             </Badge>
           )}
-          <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={saving || errorCount > 0}>
-            <Save />
-            {saving ? '保存中…' : dirty ? '保存修改' : '保存'}
-          </Button>
+          {!readOnly ? (
+            <Button type="button" variant="primary" size="sm" onClick={handleSave} disabled={saving || errorCount > 0}>
+              <Save />
+              {saving ? '保存中…' : dirty ? '保存修改' : '保存'}
+            </Button>
+          ) : null}
         </div>
       </Toolbar>
 
       <div className={cn('flex min-w-0 max-w-full flex-col gap-3 p-3', !embedded && 'min-h-0 flex-1 overflow-y-auto')}>
-      {dataGuard.notice}
+      {readOnly ? (
+        <Alert tone="info">当前为测试数据只读权限：可查看评测配置、原始 YAML 及预览/下载测试数据文件，不能修改、上传或保存。</Alert>
+      ) : null}
+      {!readOnly ? dataGuard.notice : null}
 
       {saveError ? (
         <p role="alert" className="shrink-0 rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-sm text-danger-fg">
@@ -503,7 +517,7 @@ export function ProblemConfigEditor({
           as="div"
           flush
           className="flex min-h-0 flex-1 flex-col [&>div]:flex [&>div]:min-h-0 [&>div]:flex-1 [&>div]:flex-col"
-          footer="修改 YAML 会同步回左侧可视化；可视化变更也会重新格式化此处（注释会尽量保留）。"
+          footer={readOnly ? '当前为只读 YAML 视图，不能保存修改。' : '修改 YAML 会同步回左侧可视化；可视化变更也会重新格式化此处（注释会尽量保留）。'}
         >
           {yamlError ? <Alert tone="danger" className="m-3 shrink-0">⚠ {yamlError}</Alert> : null}
           <div className="min-h-0 flex-1 overflow-hidden">
@@ -512,6 +526,7 @@ export function ProblemConfigEditor({
                 <Textarea
                   aria-label="YAML"
                   value={currentYaml}
+                  readOnly={readOnly}
                   onChange={(e) => onYamlChange(e.target.value)}
                   className="h-full min-h-96 resize-none rounded-none border-0 font-mono text-sm shadow-none"
                   spellCheck={false}
@@ -519,11 +534,11 @@ export function ProblemConfigEditor({
               )}
             >
               <KryptonIDE
-                mode="simple"
+                mode={readOnly ? 'readonly' : 'simple'}
                 langs={[]}
                 defaultLang="yaml"
                 value={currentYaml}
-                onValueChange={onYamlChange}
+                onValueChange={readOnly ? undefined : onYamlChange}
                 minHeight={420}
                 className="h-full rounded-none border-0"
               />
@@ -533,14 +548,14 @@ export function ProblemConfigEditor({
       ) : (
         <>
           {/* Basic config strip */}
-          <div className="shrink-0">
+          <fieldset disabled={readOnly} className="shrink-0">
             <BasicConfigStrip config={config} updateConfig={updateConfig} files={files} />
-          </div>
+          </fieldset>
 
           <Panel className="shrink-0 sm:hidden">
             <div className="space-y-2 text-sm text-fg-muted">
               <p>当前为小屏只读视图。如需配置测试点、拖拽用例，请使用桌面端。</p>
-              <p>可切到「原始 YAML」标签直接编辑。</p>
+              <p>{readOnly ? '可切到「原始 YAML」标签只读查看。' : '可切到「原始 YAML」标签直接编辑。'}</p>
             </div>
           </Panel>
 
@@ -565,6 +580,7 @@ export function ProblemConfigEditor({
                       onOpenFile={setEditingFile}
                       onFileUploaded={handleFileUploaded}
                       confirmWrite={dataGuard.confirm}
+                      readOnly={readOnly}
                     />
                   ) : (
                     <CasesColumn
@@ -574,7 +590,8 @@ export function ProblemConfigEditor({
                       removeCase={removeCase}
                       updateCase={updateCase}
                       addSubtaskFromCases={addSubtaskFromCases}
-                      autoPairUnused={newPairs.length
+                      readOnly={readOnly}
+                      autoPairUnused={!readOnly && newPairs.length
                         ? () => updateConfig((cfg) => ({ ...cfg, cases: [...(cfg.cases || []), ...newPairs] }))
                         : undefined}
                     />
@@ -589,6 +606,7 @@ export function ProblemConfigEditor({
                 addSubtask={addSubtask}
                 removeCase={removeCase}
                 updateCase={updateCase}
+                readOnly={readOnly}
               />
             </div>
 
@@ -600,7 +618,13 @@ export function ProblemConfigEditor({
 
       {editingFile ? (
         <Suspense fallback={null}>
-          <ProblemTestdataFileDialog file={editingFile} problemUrl={problemUrl} onClose={() => setEditingFile(null)} confirmWrite={dataGuard.confirm} />
+          <ProblemTestdataFileDialog
+            file={editingFile}
+            problemUrl={problemUrl}
+            onClose={() => setEditingFile(null)}
+            confirmWrite={dataGuard.confirm}
+            readOnly={readOnly}
+          />
         </Suspense>
       ) : null}
       {dataGuard.dialog}
@@ -1097,6 +1121,7 @@ function FilesColumn({
   onOpenFile,
   onFileUploaded,
   confirmWrite,
+  readOnly = false,
 }: {
   files: ProblemFileEntry[];
   usedInPairs: Set<string>;
@@ -1105,6 +1130,7 @@ function FilesColumn({
   onOpenFile: (file: ProblemFileEntry) => void;
   onFileUploaded: (filename: string, body?: Record<string, unknown>) => void;
   confirmWrite: (action: string, operation?: ProblemDataWriteOperation) => Promise<ProblemDataWriteConfirmationResult>;
+  readOnly?: boolean;
 }) {
   const [filter, setFilter] = useState('');
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -1153,10 +1179,12 @@ function FilesColumn({
         </span>
       }
       actions={
-        <Button type="button" size="sm" variant="secondary" onClick={() => void openUpload()}>
-          <Upload />
-          上传
-        </Button>
+        !readOnly ? (
+          <Button type="button" size="sm" variant="secondary" onClick={() => void openUpload()}>
+            <Upload />
+            上传
+          </Button>
+        ) : undefined
       }
     >
       <div className="flex shrink-0 flex-col gap-2 border-b border-line-subtle px-3 py-2">
@@ -1292,6 +1320,7 @@ function CasesColumn({
   updateCase,
   addSubtaskFromCases,
   autoPairUnused,
+  readOnly = false,
 }: {
   config: JudgeConfig;
   fileSet: Set<string>;
@@ -1300,6 +1329,7 @@ function CasesColumn({
   updateCase: (idx: number, patch: Partial<JudgeCase>, stid?: number) => void;
   addSubtaskFromCases: (cases: JudgeCase[]) => void;
   autoPairUnused?: () => void;
+  readOnly?: boolean;
 }) {
   const flatCases = config.cases || [];
   const hasSubtasks = (config.subtasks?.length || 0) > 0;
@@ -1336,25 +1366,27 @@ function CasesColumn({
         </span>
       }
       actions={
-        <>
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            onClick={autoPairUnused}
-            disabled={!autoPairUnused}
-            title={autoPairUnused ? '只配对未使用的文件' : '没有可配对的未使用文件'}
-          >
-            自动配对
-          </Button>
-          <Button type="button" size="sm" variant="secondary" onClick={() => addCase({ input: '', output: '' })}>
-            <Plus />
-            空对
-          </Button>
-        </>
+        !readOnly ? (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              onClick={autoPairUnused}
+              disabled={!autoPairUnused}
+              title={autoPairUnused ? '只配对未使用的文件' : '没有可配对的未使用文件'}
+            >
+              自动配对
+            </Button>
+            <Button type="button" size="sm" variant="secondary" onClick={() => addCase({ input: '', output: '' })}>
+              <Plus />
+              空对
+            </Button>
+          </>
+        ) : undefined
       }
     >
-      {selected.size > 0 ? (
+      {!readOnly && selected.size > 0 ? (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line-subtle px-3 py-2 text-xs">
           <span className="text-fg-subtle">{selected.size} 已选</span>
           <Button
@@ -1572,6 +1604,7 @@ function SubtasksColumn({
   addSubtask,
   removeCase,
   updateCase,
+  readOnly = false,
 }: {
   config: JudgeConfig;
   fileSet: Set<string>;
@@ -1580,6 +1613,7 @@ function SubtasksColumn({
   addSubtask: () => void;
   removeCase: (idx: number, stid?: number) => void;
   updateCase: (idx: number, patch: Partial<JudgeCase>, stid?: number) => void;
+  readOnly?: boolean;
 }) {
   const subtasks = config.subtasks || [];
   return (
@@ -1589,10 +1623,12 @@ function SubtasksColumn({
           <Grid3X3 className="size-4 shrink-0" />
           <span className="truncate">测试点 ({subtasks.length})</span>
         </span>
-        <Button type="button" size="sm" variant="secondary" onClick={addSubtask}>
-          <Plus />
-          新建
-        </Button>
+        {!readOnly ? (
+          <Button type="button" size="sm" variant="secondary" onClick={addSubtask}>
+            <Plus />
+            新建
+          </Button>
+        ) : null}
       </div>
       <ScrollArea
         viewportLayout="flex"
@@ -1603,24 +1639,28 @@ function SubtasksColumn({
         {subtasks.length === 0 ? (
           <div className="rounded-md border border-dashed border-line bg-surface-sunken p-6 text-center text-xs text-fg-muted">
             <p className="mb-2">还没有测试点</p>
-            <Button type="button" size="sm" variant="secondary" onClick={addSubtask}>
-              <Plus />
-              新建第一个测试点
-            </Button>
+            {!readOnly ? (
+              <Button type="button" size="sm" variant="secondary" onClick={addSubtask}>
+                <Plus />
+                新建第一个测试点
+              </Button>
+            ) : null}
           </div>
         ) : (
-          subtasks.map((s) => (
-            <SubtaskEditor
-              key={s.id}
-              subtask={s}
-              fileSet={fileSet}
-              allIds={subtasks.map((x) => x.id!).filter((id) => id !== s.id)}
-              onUpdate={(patch) => updateSubtask(s.id!, patch)}
-              onRemove={() => removeSubtask(s.id!)}
-              onUpdateCase={(idx, patch) => updateCase(idx, patch, s.id)}
-              onRemoveCase={(idx) => removeCase(idx, s.id)}
-            />
-          ))
+          <fieldset disabled={readOnly} className="space-y-2">
+            {subtasks.map((s) => (
+              <SubtaskEditor
+                key={s.id}
+                subtask={s}
+                fileSet={fileSet}
+                allIds={subtasks.map((x) => x.id!).filter((id) => id !== s.id)}
+                onUpdate={(patch) => updateSubtask(s.id!, patch)}
+                onRemove={() => removeSubtask(s.id!)}
+                onUpdateCase={(idx, patch) => updateCase(idx, patch, s.id)}
+                onRemoveCase={(idx) => removeCase(idx, s.id)}
+              />
+            ))}
+          </fieldset>
         )}
       </ScrollArea>
     </section>

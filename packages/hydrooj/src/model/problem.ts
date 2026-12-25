@@ -10,7 +10,7 @@ import fs from 'fs-extra';
 import yaml from 'js-yaml';
 import { cloneDeep, isEqual, keyBy, pick } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { effectiveProblemKind, parseProblemKind, ProblemConfigFile, type ProblemKind } from '@hydrooj/common';
+import { effectiveProblemKind, isPureVerifierPermit, parseProblemKind, ProblemConfigFile, type ProblemKind } from '@hydrooj/common';
 import { extractZip, Logger, size } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
 import {
@@ -18,6 +18,7 @@ import {
     localizeErrorParameter,
     localizedErrorText,
     FileUploadError,
+    ForbiddenError,
     ManagedProblemMetadataConflictError,
     NotFoundError,
     PermissionError,
@@ -112,6 +113,7 @@ import {
     canPublishProblem as canPublishProblemAccess,
     canRunProblemSelfCheck as canRunProblemSelfCheckAccess,
     canSubmitProblem as canSubmitProblemAccess,
+    canViewProblemData as canViewProblemDataAccess,
     canViewProblemSelfCheck as canViewProblemSelfCheckAccess,
     canImportProblems as canImportProblemsAccess,
     canUseProblemWriteCapability,
@@ -140,6 +142,7 @@ import {
     readStableSelfCheckProblem,
     readStableViewableProblem,
     readStableViewableProblems,
+    readStableViewDataProblem,
     refreshProblemAcl as refreshProblemAclAccess,
 } from './problem-access';
 import { withPidNamespaceBoundary, ensurePidNamespaceIndexes, reservePidForNamespace, withLivePidNamespaceGrant } from './problem-pid-namespace';
@@ -866,7 +869,7 @@ async function prepareManagedPublish(
         );
         throw new ManagedProblemMetadataConflictError(localizedErrorText`发布前必须存在唯一有效出题人`);
     }
-    return [...new Set<number>(rows.filter((row: any) => row.role === 'verifier').map((row: any) => row.uid))].sort((a, b) => a - b);
+    return [...new Set<number>(rows.filter((row: any) => isPureVerifierPermit(row)).map((row: any) => row.uid))].sort((a, b) => a - b);
 }
 
 async function finalizeManagedPublishAcl(claim: ProblemWriteClaim, verifierUids: number[]): Promise<void> {
@@ -1161,6 +1164,10 @@ export class ProblemModel {
 
     static canEditProblemData(user: ProblemAclUser, pdoc: ProblemDoc) {
         return canEditProblemDataAccess(user, pdoc);
+    }
+
+    static canViewProblemData(user: ProblemAclUser, pdoc: ProblemDoc) {
+        return canViewProblemDataAccess(user, pdoc);
     }
 
     static canViewProblemSelfCheck(user: ProblemAclUser, pdoc: ProblemDoc) {
@@ -3144,10 +3151,16 @@ export class ProblemModel {
         expectedProblemKind: ProblemKind;
         expectedStructureRevision?: number;
         activeContainerConfirmation?: ProblemDataWriteConfirmation;
+        capability?: ProblemWriteCapability;
         validateSnapshot?: (before: ProblemDoc, nextConfig: unknown) => void;
     }): Promise<{ before: ProblemDoc; result: ProblemDoc; auditedFields: string[] }> {
         const auditedFields = problemEditAuditedFields(input.$set as Record<string, unknown>);
-        return ProblemModel.withAuthorizedWriteClaim(input.domainId, input.pid, input.user, input.operation, async (claim) => {
+        return ProblemModel.withAuthorizedWriteClaim(
+            input.domainId,
+            input.pid,
+            input.user,
+            input.operation,
+            async (claim) => {
             const projection = Object.fromEntries(
                 [
                     ...new Set([
@@ -3245,7 +3258,9 @@ export class ProblemModel {
                 },
             );
             return { before, result, auditedFields };
-        });
+            },
+            { ...(input.capability ? { capability: input.capability } : {}) },
+        );
     }
 
     static async saveStructuredProblem(input: {
@@ -3266,7 +3281,7 @@ export class ProblemModel {
         const problemKind = parseProblemKind(input.problemKind);
         const lifecycle = await document.coll.findOne(
             { domainId: input.domainId, docType: document.TYPE_PROBLEM, docId: input.pid },
-            { projection: { problemKind: 1, codeEvaluationStatus: 1, config: 1 } },
+            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, problemKind: 1, codeEvaluationStatus: 1, config: 1, title: 1, pid: 1, hidden: 1, difficulty: 1, lockHidden: 1, tag: 1, knowledgeMapId: 1, knowledgeNodeIds: 1, pidNamespaceId: 1, managedAuthoring: 1 } },
         );
         if (!lifecycle) throw new ProblemNotFoundError(input.domainId, input.pid);
         if (parseProblemKind(lifecycle.problemKind) !== problemKind) throw new ValidationError('problemKind');
@@ -3315,6 +3330,22 @@ export class ProblemModel {
                 input.expectedStructureRevision,
             );
         }
+        const metadataTouchesMaintainerFields =
+            !!input.metadata &&
+            (['pid', 'hidden', 'lockHidden'] as const).some(
+                (field) => Object.hasOwn(input.metadata!, field) && !isEqual((lifecycle as any)[field], input.metadata![field]),
+            );
+        const metadataTouchesMetadataFields =
+            !!input.metadata &&
+            (['title', 'difficulty', 'tag', 'knowledgeMapId', 'knowledgeNodeIds'] as const).some(
+                (field) => Object.hasOwn(input.metadata!, field) && !isEqual((lifecycle as any)[field], input.metadata![field]),
+            );
+        const saveCapability: ProblemWriteCapability =
+            canMaintainProblemAccess(input.user, lifecycle as ProblemDoc) || metadataTouchesMaintainerFields || completing
+                ? 'maintain'
+                : metadataTouchesMetadataFields
+                  ? 'metadata'
+                  : 'content';
         let snapshot: Awaited<ReturnType<typeof ProblemModel.editAuthorizedWithSnapshot>>;
         try {
             snapshot = await ProblemModel.editAuthorizedWithSnapshot({
@@ -3326,6 +3357,7 @@ export class ProblemModel {
                 expectedProblemKind: problemKind,
                 expectedStructureRevision: input.expectedStructureRevision,
                 activeContainerConfirmation: input.activeContainerConfirmation,
+                capability: saveCapability,
                 validateSnapshot: (before, nextConfig) => {
                     if (!codeEvaluation) return;
                     assertCodeEvaluationStatusInvariant(problemKind, nextConfig, before.codeEvaluationStatus);
@@ -3402,13 +3434,139 @@ export class ProblemModel {
         return result;
     }
 
+    /**
+     * Narrow `edit_data`-only write path for compiled structured-code test cases
+     * (`program_fill` compile mode and `function`). Updates only `config.main.cases`
+     * under an `edit_data` write claim + `expectedStructureRevision` CAS, preserving
+     * source template, regions, language, mode, and statement untouched.
+     */
+    static async saveStructuredCodeCases(input: {
+        domainId: string;
+        pid: number;
+        actor: number;
+        user: ProblemAclUser;
+        problemKind: ProblemKind;
+        expectedStructureRevision: number;
+        cases: unknown;
+        activeContainerConfirmation?: ProblemDataWriteConfirmation;
+    }): Promise<ProblemDoc> {
+        const problemKind = parseProblemKind(input.problemKind);
+        if (problemKind !== 'program_fill' && problemKind !== 'function') {
+            throw new ValidationError('problemKind', null, localizedErrorText`只有编译型结构化代码题支持测试点映射保存`);
+        }
+        assertStructureRevision(input.expectedStructureRevision);
+        if (!Array.isArray(input.cases)) {
+            throw new ValidationError('cases', null, localizedErrorText`测试点列表必须是数组`);
+        }
+        return ProblemModel.withAuthorizedDataWriteClaim(
+            input.domainId,
+            input.pid,
+            input.user,
+            'structured-cases-save',
+            async (claim) => {
+                const before = (await document.coll.findOne(
+                    {
+                        domainId: input.domainId,
+                        docType: document.TYPE_PROBLEM,
+                        docId: input.pid,
+                        'aclWriteClaim.requestId': claim.requestId,
+                        'aclWriteClaim.actor': claim.actor,
+                        'aclWriteClaim.operation': claim.operation,
+                        'aclWriteClaim.capability': 'data',
+                        'aclWriteClaim.state': 'active',
+                    },
+                    {
+                        projection: {
+                            domainId: 1,
+                            docId: 1,
+                            pid: 1,
+                            problemKind: 1,
+                            codeEvaluationStatus: 1,
+                            structureRevision: 1,
+                            structureLockedAt: 1,
+                            archivedAt: 1,
+                            config: 1,
+                            data: 1,
+                        },
+                    },
+                )) as ProblemDoc | null;
+                if (!before) throw new Error(`problem write claim ownership lost before structured-cases-save: ${claim.requestId}`);
+                if (parseProblemKind(before.problemKind) !== problemKind) throw new ValidationError('problemKind');
+                if (!isCodeEvaluationProblem(problemKind, before.config)) {
+                    throw new ValidationError('problemKind', null, localizedErrorText`当前题型不支持测试数据映射`);
+                }
+                if (before.archivedAt) throw new ValidationError('archivedAt', null, localizedErrorText`已归档题目不能修改测试点映射`);
+                if (before.structureLockedAt || (await ProblemModel.materializeStartedContainerLock(input.domainId, input.pid))) {
+                    throw new ProblemStructureConflictError(input.pid);
+                }
+                if (before.structureRevision !== input.expectedStructureRevision) {
+                    throw new ProblemStructureConflictError(input.pid);
+                }
+
+                const existingConfig = parseProblemConfigObject(before) as Record<string, unknown>;
+                const existingEditor = structuredProblemConfigForEditor(problemKind, existingConfig);
+                const existingMain = (existingEditor.main && typeof existingEditor.main === 'object' ? existingEditor.main : {}) as Record<
+                    string,
+                    unknown
+                >;
+                const candidateConfig = {
+                    ...existingEditor,
+                    main: {
+                        ...existingMain,
+                        cases: input.cases,
+                    },
+                };
+                const nextConfig =
+                    before.codeEvaluationStatus === 'draft'
+                        ? normalizeCodeEvaluationDraftConfig(problemKind, candidateConfig, before.config)
+                        : normalizeStructuredProblemConfig(problemKind, candidateConfig, before.config);
+
+                assertCodeEvaluationStatusInvariant(problemKind, nextConfig, before.codeEvaluationStatus);
+                if (before.codeEvaluationStatus === 'draft') {
+                    assertCodeEvaluationMappingsExistWithTrace(before, nextConfig, {
+                        actor: input.actor,
+                        stage: 'draft-cases-save-mapping',
+                    });
+                } else {
+                    if (before.codeEvaluationStatus !== 'ready') {
+                        throw new ValidationError('codeEvaluationStatus', null, localizedErrorText`代码评测题缺少有效生命周期状态`);
+                    }
+                    assertProblemReadyForUseWithTrace({ ...before, config: nextConfig as any }, { actor: input.actor, stage: 'ready-cases-save' });
+                }
+
+                const result = await commitProblemWriteClaimUpdate(claim, { config: nextConfig as any }, {}, 'data', {
+                    expectedStructureRevision: input.expectedStructureRevision,
+                });
+                if (!result) throw new ProblemStructureConflictError(input.pid);
+                await syncUnstartedSetRawMaxForProblem(input.domainId, input.pid);
+                bus.emit('problem/edit', result, claim.requestId, { hidden: before.hidden });
+                await OplogModel.add({
+                    type: 'problem.structure.cases.save',
+                    domainId: input.domainId,
+                    operator: input.actor,
+                    problemId: input.pid,
+                    problemKind,
+                    revision: result.structureRevision,
+                    changedFields: ['config'],
+                    time: new Date(),
+                } as any);
+                return result;
+            },
+            {
+                activeContainerConfirmation: input.activeContainerConfirmation,
+                bumpStructureRevision: false,
+            },
+        );
+    }
+
     static async saveStructuredProblemMetadata(input: {
         domainId: string;
         pid: number;
         actor: number;
         user: ProblemAclUser;
         problemKind: ProblemKind;
-        metadata: Pick<ProblemDoc, 'title' | 'hidden' | 'difficulty'> & Partial<Pick<ProblemDoc, 'tag' | 'knowledgeMapId' | 'knowledgeNodeIds'>>;
+        metadata: Partial<Pick<ProblemDoc, 'title' | 'hidden' | 'difficulty'>> &
+            Partial<Pick<ProblemDoc, 'tag' | 'knowledgeMapId' | 'knowledgeNodeIds'>>;
     }): Promise<ProblemDoc> {
         const problemKind = parseProblemKind(input.problemKind);
         if (problemKind === 'programming') throw new ValidationError('problemKind');
@@ -3416,6 +3574,14 @@ export class ProblemModel {
         if (editsKnowledge && !input.metadata.knowledgeNodeIds?.length) {
             throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`显式标签编辑必须选择至少一个知识节点`);
         }
+        const preliminary = await document.coll.findOne(
+            { domainId: input.domainId, docType: document.TYPE_PROBLEM, docId: input.pid },
+            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, hidden: 1, pidNamespaceId: 1, managedAuthoring: 1 } },
+        );
+        if (!preliminary) throw new ProblemNotFoundError(input.domainId, input.pid);
+        const changesHidden = Object.hasOwn(input.metadata, 'hidden') && input.metadata.hidden !== preliminary.hidden;
+        const metadataCapability: ProblemWriteCapability =
+            changesHidden || canMaintainProblemAccess(input.user, preliminary as ProblemDoc) ? 'maintain' : 'metadata';
         const { before, result, auditedFields } = await ProblemModel.editAuthorizedWithSnapshot({
             domainId: input.domainId,
             pid: input.pid,
@@ -3423,6 +3589,7 @@ export class ProblemModel {
             operation: 'metadata-save',
             $set: input.metadata,
             expectedProblemKind: problemKind,
+            capability: metadataCapability,
         });
         const changedFields = auditedFields.filter((field) => !isEqual(before[field], result[field]));
         await OplogModel.add({
@@ -3773,7 +3940,59 @@ export class ProblemModel {
         return ProblemModel.getCapabilityAuthorized(domainId, pid, user, 'content', projection, rawConfig);
     }
 
-    /** Linearized self-check read (`data` or namespace `manager`), the only authorized read exposing `referenceSolution`/`authorSelfCheck`. */
+    /** Linearized read-only testdata & judge-config read (`view_data`). */
+    static async getViewDataAuthorized(
+        domainId: string,
+        pid: string | number,
+        user: User & ProblemAclUser,
+        projection: Projection<ProblemDoc> = ProblemModel.PROJECTION_PUBLIC,
+        rawConfig = false,
+    ): Promise<ProblemDoc | null> {
+        const safeProjection = stripSelfCheckFieldsFromProjection(projection);
+        const requestedFields = new Set<string>(safeProjection as string[]);
+        const authorizationFields = [
+            'domainId',
+            'docId',
+            'owner',
+            'maintainer',
+            'authoringMode',
+            'hidden',
+            'archivedAt',
+            'pidNamespaceId',
+            'managedAuthoring',
+        ] as Field[];
+        const identityProjection = Array.from(
+            new Set([...authorizationFields, ...(Array.from(PROBLEM_ACL_INTERNAL_FIELDS) as Field[])]),
+        ) as Projection<ProblemDoc>;
+        const readProjection = Array.from(new Set([...(safeProjection as Field[]), ...identityProjection])) as Projection<ProblemDoc>;
+
+        const read = async (filter?: Filter<ProblemDoc>) => {
+            if (!filter) return ProblemModel.get(domainId, pid, identityProjection, true);
+            const [res] = await document
+                .getMulti(domainId, document.TYPE_PROBLEM, filter)
+                .project<ProblemDoc>(buildProjection(readProjection))
+                .limit(1)
+                .toArray();
+            if (!res) return null;
+            try {
+                if (!rawConfig && readProjection.includes('config')) {
+                    res.config = await parseConfig(res.config as string | ProblemConfigFile, res.data?.map((i) => i.name) || []);
+                }
+            } catch (e) {
+                res.config = `Cannot parse: ${e.message}`;
+            }
+            return res;
+        };
+
+        const pdoc = await readStableViewDataProblem(domainId, user, read);
+        if (!pdoc) return null;
+        for (const field of authorizationFields) {
+            if (!requestedFields.has(field)) delete (pdoc as any)[field];
+        }
+        return stripSelfCheckFields(pdoc);
+    }
+
+    /** Linearized self-check read (`view_data`, `edit_data`, `edit_reference`, or namespace `manager`), the only authorized read exposing `referenceSolution`/`authorSelfCheck`. */
     static async getSelfCheckAuthorized(
         domainId: string,
         pid: string | number,
@@ -4152,6 +4371,7 @@ export class ProblemModel {
             if (
                 error instanceof ValidationError ||
                 error instanceof PermissionError ||
+                error instanceof ForbiddenError ||
                 error instanceof ProblemContributionConflictError ||
                 error instanceof ProblemDataActiveContainerError ||
                 error instanceof ProblemStructureConflictError ||
@@ -4457,6 +4677,95 @@ export class ProblemModel {
                 return liveResult.result;
             },
             { requestId: options.requestId, capability: 'data' },
+        );
+    }
+
+    /**
+     * Additional-file write path (`edit_statement || edit_data`).
+     * Uses `data` when the actor holds `edit_data`, otherwise `content` (`edit_statement`).
+     * Never grants access to `testdata` or `config.yaml`.
+     */
+    static async withAuthorizedAdditionalFileWriteClaim<T>(
+        domainId: string,
+        pid: number,
+        user: ProblemAclUser,
+        operation: string,
+        work: (claim: ProblemWriteClaim) => Promise<T>,
+        options: {
+            requestId?: string;
+            activeContainerConfirmation?: ProblemDataWriteConfirmation;
+            confirmationOperation?: ProblemDataWriteOperation;
+            bumpStructureRevision?: boolean;
+        } = {},
+    ): Promise<T> {
+        await ProblemModel.refreshProblemAcl(user, domainId);
+        const preliminary = await document.coll.findOne(
+            { domainId, docType: document.TYPE_PROBLEM, docId: pid },
+            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, hidden: 1, managedAuthoring: 1, pidNamespaceId: 1 } },
+        );
+        if (!preliminary) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+        const capability: 'data' | 'content' = canEditProblemDataAccess(user, preliminary as ProblemDoc) ? 'data' : 'content';
+        return ProblemModel.withAuthorizedWriteClaim(
+            domainId,
+            pid,
+            user,
+            operation,
+            async (claim) => {
+                const liveResult = await withLivePidNamespaceGrant(claim, async () => {
+                    const current = await document.coll.findOne(
+                        {
+                            domainId,
+                            docType: document.TYPE_PROBLEM,
+                            docId: pid,
+                            'aclWriteClaim.requestId': claim.requestId,
+                            'aclWriteClaim.actor': claim.actor,
+                            'aclWriteClaim.operation': claim.operation,
+                            'aclWriteClaim.capability': capability,
+                            'aclWriteClaim.state': 'active',
+                        },
+                        {
+                            projection: {
+                                domainId: 1,
+                                docId: 1,
+                                owner: 1,
+                                maintainer: 1,
+                                authoringMode: 1,
+                                hidden: 1,
+                                managedAuthoring: 1,
+                                problemKind: 1,
+                                structureRevision: 1,
+                                structureLockedAt: 1,
+                                archivedAt: 1,
+                            },
+                        },
+                    );
+                    if (!current) throw new Error(`problem write claim ownership lost before ${operation}: ${claim.requestId}`);
+                    if (current.archivedAt) throw new ValidationError('archivedAt', null, localizedErrorText`已归档题目不能修改附加文件`);
+                    if (claim.pidNamespaceGrant === 'editAll' && current.structureLockedAt) {
+                        throw new ProblemStructureConflictError(pid);
+                    }
+                    await ProblemModel.assertActiveContainerWriteAllowed(
+                        current,
+                        user,
+                        options.confirmationOperation || (operation as ProblemDataWriteOperation),
+                        claim.requestId,
+                        options.activeContainerConfirmation,
+                        capability === 'content' ? 'statement' : 'data',
+                    );
+                    const result = await work(claim);
+                    if (current.problemKind !== undefined && options.bumpStructureRevision !== false) {
+                        assertStructureRevision(current.structureRevision);
+                        const bumped = await document.coll.updateOne(dataRevisionClaimFilter(claim, current.structureRevision), {
+                            $inc: { structureRevision: 1 },
+                        });
+                        if (bumped.matchedCount !== 1) throw new ProblemStructureConflictError(pid);
+                    }
+                    return { result };
+                });
+                if (!liveResult) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+                return liveResult.result;
+            },
+            { requestId: options.requestId, capability },
         );
     }
 
@@ -5034,13 +5343,11 @@ export class ProblemModel {
             if (preliminary.authoringMode !== 'managed' || preliminary.problemKind !== 'programming') throw new ValidationError('trainingId');
             assertStructureRevision(options.expectedStructureRevision);
         }
-        const legacyNamespaceEditAll =
-            preliminary.authoringMode !== 'managed' &&
-            !canMaintainProblemAccess(user, preliminary) &&
-            canUseProblemWriteCapability(user, preliminary, 'metadata');
+        const legacyNonMaintainer = preliminary.authoringMode !== 'managed' && !canMaintainProblemAccess(user, preliminary);
+        const legacyNamespaceEditAll = legacyNonMaintainer && canUseProblemWriteCapability(user, preliminary, 'metadata');
         let authorizedSet = $set;
         let authorizedUnset = requestedUnset;
-        if (legacyNamespaceEditAll) {
+        if (legacyNonMaintainer) {
             authorizedSet = { ...$set };
             authorizedUnset = { ...requestedUnset };
             if (Object.hasOwn(authorizedSet, 'managedAuthoring') || Object.hasOwn(authorizedUnset, 'managedAuthoring')) {
@@ -5052,6 +5359,14 @@ export class ProblemModel {
                 }
                 if (Object.hasOwn(authorizedUnset, field) && preliminary[field] === undefined) {
                     delete authorizedUnset[field];
+                }
+            }
+            // Strip unchanged title/difficulty when actor lacks metadata capability (pure edit_statement).
+            if (!canEditProblemMetadataAccess(user, preliminary)) {
+                for (const field of ['title', 'difficulty'] as const) {
+                    if (Object.hasOwn(authorizedSet, field) && isEqual(preliminary[field], authorizedSet[field])) {
+                        delete authorizedSet[field];
+                    }
                 }
             }
         }
@@ -5079,10 +5394,22 @@ export class ProblemModel {
             }
             throw new ValidationError('authoringMode', null, localizedErrorText`题目授权模式创建后不可修改`);
         }
+        const legacyRequestedFields = [...new Set([...Object.keys(authorizedSet), ...Object.keys(authorizedUnset)])];
+        const legacyStatementOnlyFields = new Set(['content', 'statementFormat', 'programmingStatement', 'antiAiMarkers', 'html']);
+        const legacyMetadataOnlyFields = new Set(['title', 'difficulty', 'tag', 'knowledgeMapId', 'knowledgeNodeIds']);
+        const legacyCapability: ProblemWriteCapability = !legacyNonMaintainer
+            ? 'maintain'
+            : legacyRequestedFields.length > 0 && legacyRequestedFields.every((field) => legacyStatementOnlyFields.has(field))
+              ? 'content'
+              : legacyRequestedFields.length > 0 && legacyRequestedFields.every((field) => legacyMetadataOnlyFields.has(field))
+                ? 'metadata'
+                : legacyNamespaceEditAll
+                  ? 'metadata'
+                  : 'maintain';
         const initialGuard =
             preliminary.authoringMode === 'managed'
                 ? managedProblemPatchCapability(preliminary, authorizedSet, authorizedUnset)
-                : { capability: legacyNamespaceEditAll ? ('metadata' as const) : ('maintain' as const) };
+                : { capability: legacyCapability };
         return ProblemModel.withAuthorizedWriteClaim(
             domainId,
             _id,
@@ -5853,6 +6180,7 @@ export class ProblemModel {
     static async addAdditionalFileWithClaim(claim: ProblemWriteClaim, name: string, f: Readable | Buffer | string, operator = 1) {
         name = name.trim();
         if (!name) throw new ValidationError('name');
+        const requiredCapability: ProblemWriteCapability = claim.capability === 'content' ? 'content' : 'data';
         const current = (await ProblemModel.getClaimedProblemFiles(claim, 'additional_file')).doc.additional_file;
         await storage.put(`problem/${claim.domainId}/${claim.pid}/additional_file/${name}`, f, operator);
         const meta = await storage.getMeta(`problem/${claim.domainId}/${claim.pid}/additional_file/${name}`);
@@ -5860,7 +6188,7 @@ export class ProblemModel {
         const payload = { name, ...pick(meta, ['size', 'lastModified', 'etag']) } as any;
         const next = current.filter((item) => item.name !== name);
         next.push({ _id: name, ...payload });
-        if (!(await commitProblemWriteClaimUpdate(claim, { additional_file: next } as any, {}, 'data'))) {
+        if (!(await commitProblemWriteClaimUpdate(claim, { additional_file: next } as any, {}, requiredCapability))) {
             throw new Error(`problem write claim ownership lost after additional-file upload: ${claim.requestId}`);
         }
         await bus.emit('problem/addAdditionalFile', claim.domainId, claim.pid, name, payload, claim);
@@ -5869,6 +6197,7 @@ export class ProblemModel {
     static async renameAdditionalFileWithClaim(claim: ProblemWriteClaim, file: string, newName: string, operator = 1) {
         newName = newName.trim();
         if (file === newName) return;
+        const requiredCapability: ProblemWriteCapability = claim.capability === 'content' ? 'content' : 'data';
         const current = (await ProblemModel.getClaimedProblemFiles(claim, 'additional_file')).doc.additional_file;
         assertProblemFileRename(current, [file], [newName], 'additional_file');
         await storage.rename(
@@ -5877,7 +6206,7 @@ export class ProblemModel {
             operator,
         );
         const next = current.map((item) => (item.name === file ? { ...item, _id: newName, name: newName, lastModified: new Date() } : item));
-        if (!(await commitProblemWriteClaimUpdate(claim, { additional_file: next } as any, {}, 'data'))) {
+        if (!(await commitProblemWriteClaimUpdate(claim, { additional_file: next } as any, {}, requiredCapability))) {
             throw new Error(`problem write claim ownership lost after additional-file rename: ${claim.requestId}`);
         }
         await bus.emit('problem/renameAdditionalFile', claim.domainId, claim.pid, file, newName, claim);
@@ -5885,6 +6214,7 @@ export class ProblemModel {
 
     static async delAdditionalFileWithClaim(claim: ProblemWriteClaim, name: MaybeArray<string>, operator = 1) {
         const names = name instanceof Array ? name : [name];
+        const requiredCapability: ProblemWriteCapability = claim.capability === 'content' ? 'content' : 'data';
         const current = (await ProblemModel.getClaimedProblemFiles(claim, 'additional_file')).doc.additional_file;
         await storage.del(
             names.map((item) => `problem/${claim.domainId}/${claim.pid}/additional_file/${item}`),
@@ -5895,7 +6225,7 @@ export class ProblemModel {
                 claim,
                 { additional_file: current.filter((item) => !names.includes(item.name)) } as any,
                 {},
-                'data',
+                requiredCapability,
             ))
         ) {
             throw new Error(`problem write claim ownership lost after additional-file delete: ${claim.requestId}`);

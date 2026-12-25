@@ -4,7 +4,8 @@
  */
 
 import { AlertCircle, Archive, ArrowRight, CheckCircle2, Download, Eye, EyeOff, Loader2, Lock, Save, Tag, Trash2 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
 import { type ContentValue, MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
 import { ManagedProgrammingAuthorControl, ManagedProgrammingTrainingControl, ManagedReviewPanel } from '@/components/managed-programming-authority';
@@ -26,22 +27,18 @@ import {
 } from '@/components/problem-data-write-guard';
 import { useFormDirtyState, useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { Alert } from '@/components/ui/alert';
-import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { Badge } from '@/components/ui/badge';
 import { Page, PageHeader } from '@/components/ui/page';
 import { DIFFICULTY_LEVELS } from '@/components/ui/verdict';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { confirmDialog, confirmFormSubmit, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
-import { useContributionBatch } from '@/hooks/use-contribution-batch';
 import { useBootstrap } from '@/lib/bootstrap';
-import { domainPath } from '@/lib/domain-path';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { replaceRouteTokens } from '@/lib/format';
 import { downloadProblemPackage } from '@/lib/problem-package';
@@ -51,7 +48,6 @@ import type { ManagedSourceMetaView, ManagedSourceTemplateOption, ManagedSourceT
 import { ProblemEditConflict, problemUploadRevision, readStatementImageUpload, saveProblemForm } from '@/lib/problem-save-response';
 import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 import { requiresLegacyProgrammingTagNormalization, type ProgrammingTagState } from '@/lib/programming-tag-state';
-import { createRequestId } from '@/lib/request-id';
 
 interface ManagedMindmapOption {
   id: string;
@@ -106,10 +102,12 @@ interface ProblemEditDocument {
 interface ProblemAuthoringCapabilities {
   canArchive?: boolean;
   canDelete?: boolean;
+  canViewData?: boolean;
   canEditContent?: boolean;
   canEditData?: boolean;
   canEditDraftMetadata?: boolean;
   canEditFormalTitle?: boolean;
+  canEditMetadataTags?: boolean;
   canEditTags?: boolean;
   canSubmitProblem?: boolean;
   canManageCollaborators?: boolean;
@@ -333,592 +331,6 @@ function sameControlledSnapshot(left: ControlledEditorSnapshot, right: Controlle
   );
 }
 
-/* ---------- Permits panel ---------- */
-
-interface PermitRow {
-  _id: string;
-  pid: number;
-  uid: number;
-  role: 'verifier' | 'author' | 'maintainer';
-  grantedBy: number;
-  grantedAt: string;
-  viaContest: string | null;
-  note: string;
-}
-
-interface ContributionRow {
-  _id: string;
-  pid: number;
-  uid: number;
-  scope: 'data' | 'tag';
-  active: boolean;
-  status: 'pending' | 'completed';
-  note?: string;
-  assignedBy: number;
-  assignedAt: string;
-  updatedBy: number;
-  updatedAt: string;
-  firstCompletedAt?: string;
-}
-
-type PermitRole = PermitRow['role'];
-
-const PERMIT_ROLE_LABELS: Record<PermitRole, string> = {
-  verifier: '验题人',
-  author: '出题人',
-  maintainer: '维护者',
-};
-
-function PermitsPanel({ pid, pdocId }: { pid: string; pdocId?: number }) {
-  const bs = useBootstrap();
-  const [permits, setPermits] = useState<PermitRow[]>([]);
-  const [udict, setUdict] = useState<Record<string, { _id: number; uname: string }>>({});
-  const [loaded, setLoaded] = useState(false);
-  const [loadError, setLoadError] = useState('');
-  const [open, setOpen] = useState(false);
-  const [revokeTarget, setRevokeTarget] = useState<PermitRow | null>(null);
-  const [revokeBusy, setRevokeBusy] = useState(false);
-  const [selectedUsers, setSelectedUsers] = useState<DomainUserOption[]>([]);
-  const [inviteBusy, setInviteBusy] = useState(false);
-  const [inviteError, setInviteError] = useState('');
-  const [grantableRoles, setGrantableRoles] = useState<PermitRole[]>([]);
-  const [canManageMaintainers, setCanManageMaintainers] = useState(false);
-  const [selectedRole, setSelectedRole] = useState<PermitRole>('verifier');
-  const apiPid = String(pdocId || pid);
-
-  const refresh = useCallback(async () => {
-    setLoadError('');
-    setLoaded(false);
-    try {
-      const r = await fetchHydroResponse(domainPath(`/p/${apiPid}/permits`), { credentials: 'include', headers: { Accept: 'application/json' } });
-      if (!r.ok) throw new Error(await readHydroResponseError(r, '权限列表加载失败'));
-      const j = await r.json();
-      if (!Array.isArray(j?.permits)) throw new Error('权限列表响应格式错误');
-      setPermits(j.permits || []);
-      setUdict(j.udict || {});
-      const roles: PermitRole[] = Array.isArray(j.grantableRoles)
-        ? j.grantableRoles.filter((role: unknown): role is PermitRole => typeof role === 'string' && role in PERMIT_ROLE_LABELS)
-        : [];
-      setGrantableRoles(roles);
-      setCanManageMaintainers(j.canManageMaintainers === true);
-      setSelectedRole((current) => (roles.includes(current) ? current : roles[0] || 'verifier'));
-      setLoaded(true);
-    } catch (error) {
-      console.error('Failed to load problem permits', error);
-      setLoadError(error instanceof Error ? error.message : '权限列表加载失败');
-      setLoaded(true);
-    }
-  }, [apiPid]);
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const searchUsers = useCallback(
-    async (query: string): Promise<DomainUserOption[]> => {
-      setInviteError('');
-      try {
-        return await loadDomainUsers(bs.domain?.id || 'system', query);
-      } catch (error) {
-        console.error('Failed to search problem collaborators', error);
-        setInviteError(error instanceof Error ? error.message : '用户搜索失败');
-        throw error;
-      }
-    },
-    [bs.domain?.id],
-  );
-
-  async function revoke() {
-    if (!revokeTarget) return;
-    setRevokeBusy(true);
-    setLoadError('');
-    const fd = new FormData();
-    fd.set('permitId', revokeTarget._id);
-    try {
-      const r = await fetchHydroResponse(domainPath(`/p/${apiPid}/permits/revoke`), {
-        method: 'POST',
-        body: fd,
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (!r.ok) {
-        setLoadError(await readHydroResponseError(r, '撤销权限失败'));
-        return;
-      }
-      setRevokeTarget(null);
-      await refresh();
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : '撤销权限失败');
-    } finally {
-      setRevokeBusy(false);
-    }
-  }
-
-  async function submitInvite(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    setInviteError('');
-    if (!selectedUsers.length) {
-      setInviteError('请选择至少一个用户');
-      return;
-    }
-    setInviteBusy(true);
-    try {
-      const fd = new FormData(e.currentTarget);
-      fd.set('uids', selectedUsers.map((u) => String(u._id)).join(','));
-      const r = await fetchHydroResponse(domainPath(`/p/${apiPid}/permits`), {
-        method: 'POST',
-        body: fd,
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (!r.ok) {
-        setInviteError(await readHydroResponseError(r, '发送邀请失败'));
-        return;
-      }
-      setSelectedUsers([]);
-      setOpen(false);
-      await refresh();
-    } catch (error) {
-      setInviteError(error instanceof Error ? error.message : '发送邀请失败');
-    } finally {
-      setInviteBusy(false);
-    }
-  }
-
-  return (
-    <Panel
-      title={<span id="collaboration-heading">出题协作</span>}
-      description="管理出题人、验题人与维护者；所有变更仍由服务端能力校验。"
-      actions={(
-        <>
-          <Button asChild type="button" size="sm" variant="ghost">
-            <a href={domainPath('/permits/inbox')}>我的验题任务</a>
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            onClick={() => setOpen(true)}
-            disabled={!loaded || !grantableRoles.length}
-          >
-            添加协作者
-          </Button>
-        </>
-      )}
-    >
-      <div className="space-y-2" aria-labelledby="collaboration-heading">
-        {loadError ? (
-          <Alert tone="danger">{loadError}</Alert>
-        ) : !loaded ? (
-          <p className="text-xs text-fg-subtle">加载中…</p>
-        ) : permits.length === 0 ? (
-          <EmptyState compact title="还没有协作者" />
-        ) : (
-          <ul className="divide-y divide-line-subtle">
-            {permits.map((p) => (
-              <li key={p._id} className="flex min-w-0 items-center justify-between gap-2 py-2 text-sm">
-                <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="min-w-0 truncate font-medium">{udict[p.uid]?.uname || `uid:${p.uid}`}</span>
-                    <Badge variant={p.role === 'maintainer' ? 'outline' : 'soft'} tone="neutral" size="sm">
-                      {PERMIT_ROLE_LABELS[p.role]}
-                    </Badge>
-                    {p.viaContest ? (
-                      <Badge variant="outline" size="sm">
-                        通过比赛邀请
-                      </Badge>
-                    ) : null}
-                  </div>
-                  <p className="break-words text-xs text-fg-subtle">
-                    由 {udict[p.grantedBy]?.uname || `uid:${p.grantedBy}`} 邀请于 {new Date(p.grantedAt).toLocaleString('zh-CN')}
-                    {p.note ? ` · ${p.note}` : ''}
-                  </p>
-                </div>
-                {p.role !== 'maintainer' || canManageMaintainers ? (
-                  <Button type="button" size="sm" variant="ghost" onClick={() => setRevokeTarget(p)}>
-                    撤销
-                  </Button>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-
-      <Dialog
-        open={open}
-        onOpenChange={(v) => {
-          setOpen(v);
-          if (!v) setInviteError('');
-        }}
-      >
-        <DialogContent size="lg" className="overflow-visible" onClose={() => setOpen(false)}>
-          <DialogHeader>
-            <DialogTitle>添加题目协作者</DialogTitle>
-          </DialogHeader>
-          <form method="post" action={domainPath(`/p/${apiPid}/permits`)} onSubmit={submitInvite}>
-            <DialogBody className="space-y-4 p-5">
-            <div className="space-y-1.5">
-              <label className="text-xs text-fg-subtle">用户 UID</label>
-              <MultiSelect<DomainUserOption>
-                value={selectedUsers}
-                onChange={(next) => {
-                  setSelectedUsers(next);
-                  if (next.length) setInviteError('');
-                }}
-                loadOptions={searchUsers}
-                getKey={(u) => String(u._id)}
-                getLabel={domainUserSearchLabel}
-                renderChip={(u) => (
-                  <span className="inline-flex items-center gap-1">
-                    <span className="font-medium">{u.uname || `uid:${u._id}`}</span>
-                    <span className="font-mono text-2xs text-fg-subtle">#{u._id}</span>
-                  </span>
-                )}
-                renderOption={(u) => <DomainUserSearchOption user={u} />}
-                name="uids"
-                placeholder="输入 UID / 用户名 / 邮箱搜索"
-                emptyText="没有找到用户"
-                minHeight={44}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs text-fg-subtle" htmlFor="permit-role">
-                角色
-              </label>
-              <SimpleSelect
-                id="permit-role"
-                name="role"
-                value={selectedRole}
-                onValueChange={(value) => setSelectedRole(value as PermitRole)}
-                options={grantableRoles.map((role) => ({ value: role, label: PERMIT_ROLE_LABELS[role] }))}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs text-fg-subtle" htmlFor="permit-note">
-                附言（可选，会附在通知里）
-              </label>
-              <Input id="permit-note" name="note" placeholder="例：帮我测一下边界数据" />
-            </div>
-            {inviteError ? (
-              <Alert tone="danger">{inviteError}</Alert>
-            ) : null}
-            </DialogBody>
-            <DialogFooter>
-              <Button type="button" variant="ghost" onClick={() => setOpen(false)} disabled={inviteBusy}>
-                取消
-              </Button>
-              <Button variant="primary" type="submit" disabled={inviteBusy || selectedUsers.length === 0}>
-                {inviteBusy ? '发送中…' : '发送邀请'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-      <Dialog
-        open={revokeTarget !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen && !revokeBusy) setRevokeTarget(null);
-        }}
-      >
-        <DialogContent size="md" onClose={() => !revokeBusy && setRevokeTarget(null)}>
-          <DialogHeader>
-            <DialogTitle>确认撤销协作权限</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4 p-5">
-            <p className="text-sm leading-6 text-fg-muted">
-              确定撤销
-              <span className="mx-1 font-medium text-fg">
-                {revokeTarget ? udict[revokeTarget.uid]?.uname || `uid:${revokeTarget.uid}` : ''}
-              </span>
-              的{revokeTarget ? PERMIT_ROLE_LABELS[revokeTarget.role] : '协作'}权限？
-            </p>
-            {loadError ? (
-              <Alert tone="danger">{loadError}</Alert>
-            ) : null}
-          </DialogBody>
-          <DialogFooter>
-              <Button type="button" variant="secondary" disabled={revokeBusy} onClick={() => setRevokeTarget(null)}>
-                取消
-              </Button>
-              <Button type="button" variant="danger" disabled={revokeBusy} onClick={revoke}>
-                {revokeBusy ? <Loader2 className="mr-1 size-4 animate-spin motion-reduce:animate-none" /> : null}
-                确认撤销
-              </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </Panel>
-  );
-}
-
-function ContributionsPanel({ pdocId, structureRevision }: { pdocId: number; structureRevision?: number }) {
-  const bs = useBootstrap();
-  const contributions = useContributionBatch();
-  const [rows, setRows] = useState<ContributionRow[]>([]);
-  const [udict, setUdict] = useState<Record<string, { _id: number; uname: string }>>({});
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState('');
-  const [assignOpen, setAssignOpen] = useState(false);
-  const [selectedUser, setSelectedUser] = useState<DomainUserOption[]>([]);
-  const [dataScope, setDataScope] = useState(true);
-  const [tagScope, setTagScope] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [revokeTarget, setRevokeTarget] = useState<ContributionRow | null>(null);
-
-  const refresh = useCallback(async () => {
-    setLoaded(false);
-    setError('');
-    try {
-      const response = await fetchHydroResponse(domainPath(`/p/${pdocId}/contributions`), { credentials: 'include', headers: { Accept: 'application/json' } });
-      if (!response.ok) throw new Error(await readHydroResponseError(response, '贡献分工加载失败'));
-      const body = await response.json();
-      if (!Array.isArray(body?.contributions)) throw new Error('贡献分工响应格式错误');
-      setRows(body.contributions);
-      setUdict(body.udict || {});
-    } catch (cause) {
-      console.error('Failed to load problem contributions', cause);
-      setError(cause instanceof Error ? cause.message : '贡献分工加载失败');
-    } finally {
-      setLoaded(true);
-    }
-  }, [pdocId]);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const searchUsers = useCallback(
-    async (query: string) => {
-      try {
-        return await loadDomainUsers(bs.domain?.id || 'system', query);
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : '用户搜索失败');
-        throw cause;
-      }
-    },
-    [bs.domain?.id],
-  );
-
-  function closeAssignment() {
-    if (busy) return;
-    setAssignOpen(false);
-    if (contributions.retry) {
-      contributions.clear();
-      setSelectedUser([]);
-      void refresh();
-    }
-  }
-
-  async function assign(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    if (!selectedUser[0] || (!dataScope && !tagScope)) {
-      setError('请选择一个用户和至少一项贡献范围');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    try {
-      const partial = await contributions.assign({
-        problems: [{ docId: pdocId, structureRevision }],
-        uid: selectedUser[0]._id,
-        data: dataScope,
-        tag: tagScope,
-        note: String(new FormData(event.currentTarget).get('note') || ''),
-      });
-      if (partial) {
-        setDataScope(partial.items[0].scopes.includes('data'));
-        setTagScope(partial.items[0].scopes.includes('tag'));
-        setError(partial.message);
-        return;
-      }
-      setSelectedUser([]);
-      setDataScope(true);
-      setTagScope(false);
-      setAssignOpen(false);
-      await refresh();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '分配贡献任务失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function mutate(row: ContributionRow, operation: 'reopen' | 'revoke') {
-    setBusy(true);
-    setError('');
-    try {
-      const form = new FormData();
-      form.set('uid', String(row.uid));
-      form.set('scope', row.scope);
-      form.set('requestId', createRequestId());
-      if (operation === 'reopen') form.set('status', 'pending');
-      const response = await fetchHydroResponse(domainPath(operation === 'reopen' ? `/p/${pdocId}/contributions/status` : `/p/${pdocId}/contributions/revoke`), {
-        method: 'POST',
-        body: form,
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) throw new Error(await readHydroResponseError(response, operation === 'reopen' ? '重开任务失败' : '撤销贡献范围失败'));
-      setRevokeTarget(null);
-      await refresh();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : operation === 'reopen' ? '重开任务失败' : '撤销贡献范围失败');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Panel
-      title={<span id="contribution-heading">数据与标签协作</span>}
-      description="贡献范围彼此独立；完成只记录进度，不会撤销权限或触发发布。"
-      actions={(
-        <>
-          <Button asChild type="button" size="sm" variant="ghost">
-            <a href={domainPath('/permits/inbox')}>我的出题协作</a>
-          </Button>
-          <Button type="button" size="sm" variant="secondary" onClick={() => setAssignOpen(true)} disabled={!loaded}>
-            分配贡献任务
-          </Button>
-        </>
-      )}
-    >
-      <div className="space-y-3" aria-labelledby="contribution-heading">
-        {error ? (
-          <Alert tone="danger">{error}</Alert>
-        ) : null}
-        {!loaded ? (
-          <p className="text-xs text-fg-subtle">加载中…</p>
-        ) : rows.length > 0 ? (
-          <ul className="divide-y divide-line-subtle">
-            {rows.map((row) => (
-              <li key={row._id} className="flex min-w-0 flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <span className="min-w-0 max-w-full truncate font-medium">{udict[row.uid]?.uname || `uid:${row.uid}`}</span>
-                    <Badge variant="secondary">{row.scope === 'data' ? '数据贡献者' : '标签贡献者'}</Badge>
-                    <Badge variant={row.active && row.status === 'pending' ? 'outline' : 'secondary'}>
-                      {!row.active ? '已撤销' : row.status === 'completed' ? '已完成' : '待完成'}
-                    </Badge>
-                  </div>
-                  <p className="mt-1 break-words text-xs text-fg-subtle">
-                    由 {udict[row.assignedBy]?.uname || `uid:${row.assignedBy}`} 分配于 {new Date(row.assignedAt).toLocaleString('zh-CN')}
-                    {row.note ? ` · ${row.note}` : ''}
-                  </p>
-                  {row.firstCompletedAt ? (
-                    <p className="mt-1 text-xs text-fg-subtle">首次完成于 {new Date(row.firstCompletedAt).toLocaleString('zh-CN')}</p>
-                  ) : null}
-                </div>
-                {row.active ? (
-                  <div className="flex shrink-0 gap-2">
-                    {row.status === 'completed' ? (
-                      <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={() => mutate(row, 'reopen')}>
-                        重开
-                      </Button>
-                    ) : null}
-                    <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setRevokeTarget(row)}>
-                      撤销
-                    </Button>
-                  </div>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        ) : error ? null : (
-          <EmptyState compact title="还没有数据或标签贡献分工" />
-        )}
-      </div>
-
-      <Dialog open={assignOpen} onOpenChange={(open) => !open && closeAssignment()}>
-        <DialogContent size="lg" onClose={closeAssignment}>
-          <DialogHeader>
-            <DialogTitle>分配数据 / 标签贡献任务</DialogTitle>
-          </DialogHeader>
-          <form onSubmit={assign}>
-            <DialogBody className="space-y-4 p-5">
-            {error ? (
-              // Alert tone="danger" already sets role="alert".
-              <Alert tone="danger">{error}</Alert>
-            ) : null}
-            <div className="space-y-1.5">
-              <label className="text-xs text-fg-subtle">目标用户</label>
-              <MultiSelect<DomainUserOption>
-                value={selectedUser}
-                disabled={busy || !!contributions.retry}
-                onChange={(next) => setSelectedUser(next.length ? [next[next.length - 1]] : [])}
-                loadOptions={searchUsers}
-                getKey={(user) => String(user._id)}
-                getLabel={domainUserSearchLabel}
-                renderChip={(user) => `${user.uname || `uid:${user._id}`} · UID ${user._id}`}
-                renderOption={(user) => <DomainUserSearchOption user={user} />}
-                placeholder="输入 UID / 用户名 / 邮箱搜索"
-                emptyText="没有找到用户"
-              />
-            </div>
-            <fieldset className="space-y-2" disabled={busy || !!contributions.retry}>
-              <legend className="text-xs text-fg-subtle">贡献范围</legend>
-              <label className="flex items-center gap-2 text-sm">
-                <Checkbox checked={dataScope} onCheckedChange={setDataScope} />
-                数据贡献者
-              </label>
-              <label className="flex items-center gap-2 text-sm">
-                <Checkbox checked={tagScope} onCheckedChange={setTagScope} />
-                标签贡献者
-              </label>
-            </fieldset>
-            <div className="space-y-1.5">
-              <label htmlFor="contribution-note" className="text-xs text-fg-subtle">
-                备注（可选，会进入任务箱和站内信）
-              </label>
-              <Input id="contribution-note" name="note" readOnly={busy || !!contributions.retry} placeholder="例：补齐边界数据并跑一遍验证程序" />
-            </div>
-            </DialogBody>
-            <DialogFooter>
-              <Button type="button" variant="ghost" disabled={busy} onClick={closeAssignment}>
-                取消
-              </Button>
-              <Button variant="primary" type="submit" disabled={busy || !selectedUser[0] || (!dataScope && !tagScope)}>
-                {busy ? <Loader2 className="mr-1 size-4 animate-spin motion-reduce:animate-none" /> : null}
-                {contributions.retry ? '重试失败项' : '确认分配'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={revokeTarget !== null} onOpenChange={(open) => !open && !busy && setRevokeTarget(null)}>
-        <DialogContent size="md" onClose={() => !busy && setRevokeTarget(null)}>
-          <DialogHeader>
-            <DialogTitle>确认撤销贡献范围</DialogTitle>
-          </DialogHeader>
-          <DialogBody className="space-y-4 p-5">
-            <p className="text-sm leading-6 text-fg-muted">撤销后将立即停止后续写权限；已经记录的首次完成署名仍会保留。</p>
-            {error ? (
-              // Alert tone="danger" already sets role="alert".
-              <Alert tone="danger">{error}</Alert>
-            ) : null}
-          </DialogBody>
-          <DialogFooter>
-              <Button type="button" variant="secondary" disabled={busy} onClick={() => setRevokeTarget(null)}>
-                取消
-              </Button>
-              <Button
-                type="button"
-                variant="danger"
-                disabled={busy || !revokeTarget}
-                onClick={() => revokeTarget && mutate(revokeTarget, 'revoke')}
-              >
-                {busy ? <Loader2 className="mr-1 size-4 animate-spin motion-reduce:animate-none" /> : null}
-                确认撤销
-              </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </Panel>
-  );
-}
-
 function ManagedNamespaceCorrection({
   pdoc,
   action,
@@ -1074,6 +486,7 @@ export function ProblemEditPage() {
   const testdataFiles = data.testdata || pdoc.data || EMPTY_FILES;
   const canEditContent = isCreate || capabilities.canEditContent === true;
   const canEditData = !isCreate && capabilities.canEditData === true;
+  const canViewData = canEditData || (!isCreate && capabilities.canViewData === true);
   const canEditTags = !isCreate && capabilities.canEditTags === true;
   const canSubmitProblem = !isCreate && capabilities.canSubmitProblem === true;
   const canEditDraftMetadata = isCreate || capabilities.canEditDraftMetadata === true;
@@ -1743,8 +1156,10 @@ export function ProblemEditPage() {
         title={(managed && managedMetadataDraft && pdoc.managedAuthoring?.workingTitle) || pdoc.title || '新建编程题'}
         pid={String(pid)}
         isCreate={isCreate}
-        editEnabled={isCreate || canEditContent || canEditTags}
-        dataEnabled={canEditData}
+        editEnabled={isCreate || canEditContent || canEditTags || canEditDraftMetadata}
+        dataEnabled={canViewData}
+        dataReadOnly={!canEditData && canViewData}
+        additionalFilesEnabled={canViewData || canEditContent}
         selfCheckEnabled={selfCheckEnabled}
         selfCheckSummary={selfCheckSummary}
         collaborationEnabled={collaborationEnabled}
@@ -1754,8 +1169,15 @@ export function ProblemEditPage() {
       >
       {showCollaboration ? (
         <div className="space-y-6">
-          {canManageCollaborators ? <PermitsPanel pid={String(pid)} pdocId={pdoc.docId} /> : null}
-          {canManageContributions && pdoc.docId ? <ContributionsPanel pdocId={pdoc.docId} structureRevision={persistedStructureRevision} /> : null}
+          {canManageCollaborators || canManageContributions ? (
+            <ProblemUnifiedCollabPanel
+              pid={String(pid)}
+              pdocId={pdoc.docId}
+              structureRevision={persistedStructureRevision}
+              canManageCollaborators={canManageCollaborators}
+              canManageContributions={canManageContributions}
+            />
+          ) : null}
           {canReviewManaged ? (
             <ManagedReviewPanel
               pdoc={pdoc}

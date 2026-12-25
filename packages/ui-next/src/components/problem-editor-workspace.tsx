@@ -2,6 +2,7 @@ import { ArrowLeft, Code2, FileArchive, FileText, FlaskConical, FolderInput, Sen
 import { type ReactNode, useMemo } from 'react';
 import { SendProblemToCph } from '@/components/competitive-companion-bridge';
 import { ProblemSelfCheckBadge } from '@/components/problem-self-check-badge';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 import type { ProblemSelfCheckSummaryView } from '@/lib/problem-self-check';
@@ -29,6 +30,8 @@ export function ProblemEditorWorkspace({
   fileSection = 'testdata',
   editEnabled = true,
   dataEnabled = true,
+  dataReadOnly = false,
+  additionalFilesEnabled,
   selfCheckEnabled = false,
   selfCheckSummary,
   collaborationEnabled = true,
@@ -45,6 +48,8 @@ export function ProblemEditorWorkspace({
   fileSection?: ProblemEditorFileSection;
   editEnabled?: boolean;
   dataEnabled?: boolean;
+  dataReadOnly?: boolean;
+  additionalFilesEnabled?: boolean;
   selfCheckEnabled?: boolean;
   selfCheckSummary?: ProblemSelfCheckSummaryView | null;
   collaborationEnabled?: boolean;
@@ -53,6 +58,7 @@ export function ProblemEditorWorkspace({
   actions?: ReactNode;
   children: ReactNode;
 }) {
+  const canOpenAdditional = additionalFilesEnabled ?? (dataEnabled || editEnabled);
   const items = useMemo<WorkspaceItem[]>(() => {
     const editUrl = isCreate ? (typeof window === 'undefined' ? '/problem/create/programming' : window.location.pathname) : `${problemUrl}/edit`;
     const createDisabledReason = '创建题目后可用';
@@ -69,20 +75,22 @@ export function ProblemEditorWorkspace({
       {
         key: 'config',
         label: '评测配置',
-        description: '语言、时空限制、用例与子任务',
+        description: dataReadOnly ? '只读查看语言、时空限制、用例与子任务' : '语言、时空限制、用例与子任务',
         href: `${problemUrl}/config`,
         icon: Settings2,
         disabled: isCreate || !dataEnabled,
         disabledReason: isCreate ? createDisabledReason : '当前角色没有评测数据权限',
+        badge: !isCreate && dataReadOnly ? <Badge tone="neutral" variant="soft" size="sm">只读</Badge> : null,
       },
       {
         key: 'testdata',
         label: '测试数据',
-        description: '输入、输出、生成器与标程',
+        description: dataReadOnly ? '只读查看与下载输入输出文件' : '输入、输出、生成器与标程',
         href: `${problemUrl}/files?section=testdata`,
         icon: FolderInput,
         disabled: isCreate || !dataEnabled,
         disabledReason: isCreate ? createDisabledReason : '当前角色没有评测数据权限',
+        badge: !isCreate && dataReadOnly ? <Badge tone="neutral" variant="soft" size="sm">只读</Badge> : null,
       },
       {
         key: 'self-check',
@@ -103,20 +111,20 @@ export function ProblemEditorWorkspace({
         description: '题面图片与选手可下载文件',
         href: `${problemUrl}/files?section=additional`,
         icon: FileArchive,
-        disabled: isCreate || !dataEnabled,
-        disabledReason: isCreate ? createDisabledReason : '当前角色没有评测数据权限',
+        disabled: isCreate || !canOpenAdditional,
+        disabledReason: isCreate ? createDisabledReason : '当前角色没有附加文件权限',
       },
       {
         key: 'collaboration',
         label: '权限与协作',
-        description: '出题人、贡献者、验题人、维护者与审核发布',
+        description: '协作者、原子能力、贡献待办与审核发布',
         href: `${editUrl}?section=collaboration`,
         icon: ShieldCheck,
         disabled: isCreate || !collaborationEnabled,
         disabledReason: isCreate ? createDisabledReason : '当前角色无协作管理权限',
       },
     ];
-  }, [collaborationEnabled, dataEnabled, editEnabled, isCreate, problemUrl, selfCheckEnabled, selfCheckSummary]);
+  }, [canOpenAdditional, collaborationEnabled, dataEnabled, dataReadOnly, editEnabled, isCreate, problemUrl, selfCheckEnabled, selfCheckSummary]);
 
   const activeKey = page === 'config' ? 'config' : page === 'files' ? fileSection : page;
 

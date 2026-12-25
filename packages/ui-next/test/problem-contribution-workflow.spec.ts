@@ -10,15 +10,15 @@ const read = (path: string) => readFileSync(resolve(workspaceRoot, path), 'utf8'
 describe('p2.25 contribution assignment and task UI', () => {
   it('uses HTTP-compatible request IDs inside each mutation cleanup boundary', () => {
     const problems = read('packages/ui-next/src/pages/problems.tsx');
-    const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
+    const collab = read('packages/ui-next/src/components/collab/unified-collab-panel.tsx');
     const contributions = read('packages/ui-next/src/hooks/use-contribution-batch.ts');
     const inbox = read('packages/ui-next/src/pages/permits/inbox.tsx');
     const finallyGuardedSections = [
       problems.slice(problems.indexOf('async function submitContributionBatch'), problems.indexOf('const showBankNav')),
-      edit.slice(edit.indexOf('async function mutate'), edit.indexOf('\n\n  return (', edit.indexOf('async function mutate'))),
+      collab.slice(collab.indexOf('const mutateContribution = useCallback('), collab.indexOf('const memberRows = useMemo')),
     ];
-    const assign = edit.slice(edit.indexOf('async function assign'), edit.indexOf('async function mutate'));
-    expect(assign).to.match(/try \{[\s\S]*await contributions\.assign\([\s\S]*finally \{/);
+    expect(collab).to.include('createRequestId()');
+    expect(collab).not.to.include('crypto.randomUUID');
     expect(contributions).to.include('requestId: createRequestId()');
     const reloadGuardedSection = inbox.slice(
       inbox.indexOf('async function complete'),
@@ -43,12 +43,12 @@ describe('p2.25 contribution assignment and task UI', () => {
 
   it('surfaces contribution mutation errors inside active dialogs', () => {
     const problems = read('packages/ui-next/src/pages/problems.tsx');
-    const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
+    const collab = read('packages/ui-next/src/components/collab/unified-collab-panel.tsx');
     const batchDialog = problems.slice(problems.indexOf('<Dialog open={batchOpen}'), problems.indexOf('</Dialog>', problems.indexOf('<Dialog open={batchOpen}')));
-    const assignDialog = edit.slice(edit.indexOf('<Dialog open={assignOpen}'), edit.indexOf('<Dialog open={revokeTarget'));
-    const revokeDialog = edit.slice(
-      edit.indexOf('<Dialog open={revokeTarget'),
-      edit.indexOf('</section>', edit.indexOf('<Dialog open={revokeTarget')),
+    const grantDialog = collab.slice(collab.indexOf('<Dialog open={grantOpen}'), collab.indexOf('<Dialog open={!!revokeTarget}'));
+    const revokeDialog = collab.slice(
+      collab.indexOf('<Dialog open={!!revokeTarget}'),
+      collab.indexOf('</Panel>', collab.indexOf('<Dialog open={!!revokeTarget}')),
     );
 
     expect(batchDialog).to.include('role="alert"');
@@ -56,10 +56,8 @@ describe('p2.25 contribution assignment and task UI', () => {
     expect(batchDialog).to.include('<DialogBody');
     expect(batchDialog).to.include('<DialogFooter');
     expect(batchDialog.indexOf('<DialogFooter')).to.be.greaterThan(batchDialog.indexOf('逐题结果'));
-    expect(assignDialog).to.include('role="alert"');
-    expect(assignDialog).to.include('{error}');
-    expect(revokeDialog).to.include('role="alert"');
-    expect(revokeDialog).to.include('{error}');
+    expect(grantDialog).to.include('<Alert tone="danger">{grantError}</Alert>');
+    expect(revokeDialog).to.include('<Alert tone="danger">{revokeError}</Alert>');
   });
 
   it('uses explicit current-page selection and one bounded batch request', () => {
@@ -87,13 +85,14 @@ describe('p2.25 contribution assignment and task UI', () => {
     expect(source).to.match(/onChange=\{\(next\) => \{\s+setBatchVerifierResults\(null\);\s+setBatchError\(''\);\s+setBatchMessage\(''\);/);
   });
 
-  it('keeps per-problem contribution management separate from legacy roles', () => {
-    const source = read('packages/ui-next/src/pages/problem-edit.tsx');
-    expect(source).to.include('capabilities.canManageContributions === true');
-    expect(source).to.include('<ContributionsPanel');
-    expect(source).to.include('await contributions.assign(');
-    expect(source).to.include("operation === 'reopen'");
-    expect(source).to.include('/contributions/revoke');
+  it('unifies per-problem collaboration and contribution tasks inside ProblemUnifiedCollabPanel', () => {
+    const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
+    const collab = read('packages/ui-next/src/components/collab/unified-collab-panel.tsx');
+    expect(edit).to.include('capabilities.canManageContributions === true');
+    expect(edit).to.include('<ProblemUnifiedCollabPanel');
+    expect(collab).to.include('/collaborators');
+    expect(collab).to.include("operation === 'reopen'");
+    expect(collab).to.include('/contributions/revoke');
   });
 
   it('lets data and tag testers open the problem IDE and submit from the inbox', () => {

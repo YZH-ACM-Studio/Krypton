@@ -1,4 +1,11 @@
 import {
+    isPureVerifierPermit,
+    resolveEffectiveProblemCapabilities,
+    sameProblemCapabilities,
+    type ProblemCapability,
+    type ProblemCollabPreset,
+} from '@hydrooj/common';
+import {
     type AclMutationFence,
     type AclPair,
     type AclRepository,
@@ -109,7 +116,13 @@ function sortPairs<T extends AclPair>(rows: T[]): T[] {
 
 function canonicalMatches(actual: CanonicalPermit | null, expected: CanonicalPermit | null): boolean {
     if (!actual || !expected) return actual === expected;
-    return actual.active === true && actual.role === expected.role && actual.viaContest === expected.viaContest;
+    return (
+        actual.active === true &&
+        actual.role === expected.role &&
+        actual.viaContest === expected.viaContest &&
+        sameProblemCapabilities(actual.capabilities, expected.capabilities) &&
+        (actual.preset ?? null) === (expected.preset ?? null)
+    );
 }
 
 function errorText(error: unknown): string {
@@ -129,6 +142,7 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         requestId: string,
         note = '',
         writeClaimRequestId?: string,
+        extra?: { capabilities?: ProblemCapability[]; preset?: ProblemCollabPreset },
     ) {
         return coordinator.mutate({
             domainId,
@@ -141,6 +155,8 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
             sourceType: 'direct',
             sourceId: 'direct',
             writeClaimRequestId,
+            ...(extra?.capabilities ? { capabilities: extra.capabilities } : {}),
+            ...(extra?.preset ? { preset: extra.preset } : {}),
         });
     }
 
@@ -154,6 +170,7 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         requestId: string,
         note = '',
         writeClaimRequestId?: string,
+        extra?: { capabilities?: ProblemCapability[]; preset?: ProblemCollabPreset },
     ) {
         if (!contestId) throw new Error('contest sourceId is required');
         if (role === 'author') throw new Error('author role is direct-problem only');
@@ -171,6 +188,8 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
             sourceType: 'contest',
             sourceId: contestId,
             writeClaimRequestId,
+            ...(extra?.capabilities ? { capabilities: extra.capabilities } : {}),
+            ...(extra?.preset ? { preset: extra.preset } : {}),
         });
     }
 
@@ -231,6 +250,8 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
             role: fence.intent.role,
             grantedBy: fence.intent.grantedBy,
             note: fence.intent.note,
+            ...(fence.intent.capabilities ? { capabilities: fence.intent.capabilities } : {}),
+            ...(fence.intent.preset ? { preset: fence.intent.preset } : {}),
             reconcileOnly: fence.intent.action === 'reconcile',
             writeClaimRequestId: fence.writeClaimRequestId || undefined,
         });
@@ -247,6 +268,8 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
             role: lock.intent.role,
             grantedBy: lock.intent.grantedBy,
             note: lock.intent.note,
+            ...(lock.intent.capabilities ? { capabilities: lock.intent.capabilities } : {}),
+            ...(lock.intent.preset ? { preset: lock.intent.preset } : {}),
             reconcileOnly: lock.intent.action === 'reconcile',
             writeClaimRequestId: lock.writeClaimRequestId || undefined,
         });
@@ -480,13 +503,13 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         await resumeFencesForProblem(domainId, pid);
         const sources = await repo.listSourcesForProblem(domainId, pid);
         const removed = await removeSources(
-            sources.filter((source) => source.active && source.role === 'verifier'),
+            sources.filter((source) => source.active && isPureVerifierPermit(source)),
             requestId,
             actor,
             writeClaimRequestId,
         );
         const staleCanonical = (await repo.listCanonicalForProblem(domainId, pid)).filter(
-            (permit) => permit.active === true && permit.role === 'verifier',
+            (permit) => permit.active === true && isPureVerifierPermit(permit),
         );
         for (const permit of staleCanonical.sort((a, b) => a.uid - b.uid)) {
             await reconcilePair({ domainId, pid, uid: permit.uid }, `${requestId}:canonical-verifier:${permit.uid}`, actor, writeClaimRequestId);
@@ -496,8 +519,8 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
             repo.listCanonicalForProblem(domainId, pid),
         ]);
         if (
-            verifierSources.some((source) => source.active === true && source.role === 'verifier') ||
-            verifierCanonical.some((permit) => permit.active === true && permit.role === 'verifier')
+            verifierSources.some((source) => source.active === true && isPureVerifierPermit(source)) ||
+            verifierCanonical.some((permit) => permit.active === true && isPureVerifierPermit(permit))
         ) {
             throw new Error(`publish verifier cleanup incomplete for ${domainId}/${pid}`);
         }
@@ -696,10 +719,15 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
         ]);
         const fencedPids = new Set([...fences.map((fence) => fence.pid), ...problemLocks.map((lock) => lock.pid)]);
         const active = canonical.filter((permit) => permit.active === true && !fencedPids.has(permit.pid));
+        const problemCapabilitiesByPid = new Map<number, ReadonlySet<ProblemCapability>>();
+        for (const permit of active) {
+            problemCapabilitiesByPid.set(permit.pid, new Set(resolveEffectiveProblemCapabilities(permit)));
+        }
         return {
             permitPids: new Set(active.map((permit) => permit.pid)),
             authoredPids: new Set(active.filter((permit) => permit.role === 'author').map((permit) => permit.pid)),
             maintainedPids: new Set(active.filter((permit) => permit.role === 'maintainer').map((permit) => permit.pid)),
+            problemCapabilitiesByPid,
             fencedPids,
             ownsLegacyProblems,
         };
@@ -717,9 +745,13 @@ export function createAclService(repo: AclServiceRepository, options: { now?: ()
             throw new Error('legacy canonical repair refused because source rows already exist');
         }
         const grantedBy = Number.isSafeInteger(canonical.grantedBy) && canonical.grantedBy > 0 ? canonical.grantedBy : actor;
+        const extra =
+            canonical.capabilities || canonical.preset
+                ? { ...(canonical.capabilities ? { capabilities: canonical.capabilities } : {}), ...(canonical.preset ? { preset: canonical.preset } : {}) }
+                : undefined;
         const repaired = canonical.viaContest
-            ? await grantContest(pair.domainId, pair.pid, pair.uid, canonical.role, grantedBy, canonical.viaContest, requestId, canonical.note)
-            : await grantDirect(pair.domainId, pair.pid, pair.uid, canonical.role, grantedBy, requestId, canonical.note);
+            ? await grantContest(pair.domainId, pair.pid, pair.uid, canonical.role, grantedBy, canonical.viaContest, requestId, canonical.note, undefined, extra)
+            : await grantDirect(pair.domainId, pair.pid, pair.uid, canonical.role, grantedBy, requestId, canonical.note, undefined, extra);
         if (!repaired) throw new Error('legacy canonical repair produced no active canonical row');
         return repaired;
     }

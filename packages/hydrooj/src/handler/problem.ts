@@ -155,6 +155,7 @@ import problem from '../model/problem';
 import {
     canEditProblemReferenceSolution,
     canRunProblemSelfCheck,
+    canViewProblemData,
     canViewProblemSelfCheck,
     type ProblemAclUser,
 } from '../model/problem-access';
@@ -728,13 +729,53 @@ function handlerTranslator(handler: Handler): (message: string) => string {
     return typeof handler.translate === 'function' ? (message: string) => handler.translate(message) : (message: string) => message;
 }
 
+function canViewDataForProblem(udoc: User, pdoc: ProblemDoc): boolean {
+    if (typeof problem.canViewProblemData === 'function') return problem.canViewProblemData(udoc, pdoc);
+    if (typeof canViewProblemData === 'function') {
+        return problem.canEditProblemData(udoc, pdoc) || canViewProblemData(udoc, pdoc);
+    }
+    return problem.canEditProblemData(udoc, pdoc);
+}
+
+async function getViewDataAuthorizedForProblem(
+    domainId: string,
+    pid: string | number,
+    udoc: User,
+    projection?: any,
+    rawConfig?: boolean,
+): Promise<ProblemDoc | null> {
+    if (typeof problem.getViewDataAuthorized === 'function') {
+        return projection === undefined && rawConfig === undefined
+            ? problem.getViewDataAuthorized(domainId, pid, udoc)
+            : problem.getViewDataAuthorized(domainId, pid, udoc, projection, rawConfig);
+    }
+    return projection === undefined && rawConfig === undefined
+        ? problem.getCapabilityAuthorized(domainId, pid, udoc, 'data')
+        : problem.getCapabilityAuthorized(domainId, pid, udoc, 'data', projection, rawConfig);
+}
+
 function problemAuthoringCapabilities(udoc: User, pdoc: ProblemDoc) {
+    const canEditContent = problem.canEditProblemContent(udoc, pdoc);
+    const canEditData = problem.canEditProblemData(udoc, pdoc);
+    const canViewData = canViewDataForProblem(udoc, pdoc);
+    const canEditTags = problem.canEditProblemTags(udoc, pdoc);
+    const canEditDraftMetadata = problem.canEditProblemMetadata(udoc, pdoc);
+    const canEditReferenceSolution =
+        typeof problem.canEditProblemReferenceSolution === 'function'
+            ? problem.canEditProblemReferenceSolution(udoc, pdoc)
+            : typeof canEditProblemReferenceSolution === 'function'
+              ? canEditProblemReferenceSolution(udoc, pdoc)
+              : false;
     return {
         managed: pdoc.authoringMode === 'managed',
-        canEditContent: problem.canEditProblemContent(udoc, pdoc),
-        canEditData: problem.canEditProblemData(udoc, pdoc),
-        canEditTags: problem.canEditProblemTags(udoc, pdoc),
-        canEditDraftMetadata: problem.canEditProblemMetadata(udoc, pdoc),
+        canViewData,
+        canEditContent,
+        canEditStatement: canEditContent,
+        canEditData,
+        canEditReference: canEditReferenceSolution,
+        canEditTags,
+        canEditMetadataTags: canEditTags || canEditDraftMetadata,
+        canEditDraftMetadata,
         canEditFormalTitle: problem.canEditManagedFormalTitle(udoc, pdoc),
         canSubmitProblem: problem.canSubmitProblem(udoc, pdoc),
         canManageCollaborators: problem.canManageProblemCollaborators(udoc, pdoc),
@@ -750,12 +791,7 @@ function problemAuthoringCapabilities(udoc: User, pdoc: ProblemDoc) {
                 : typeof canViewProblemSelfCheck === 'function'
                   ? canViewProblemSelfCheck(udoc, pdoc)
                   : false,
-        canEditReferenceSolution:
-            typeof problem.canEditProblemReferenceSolution === 'function'
-                ? problem.canEditProblemReferenceSolution(udoc, pdoc)
-                : typeof canEditProblemReferenceSolution === 'function'
-                  ? canEditProblemReferenceSolution(udoc, pdoc)
-                  : false,
+        canEditReferenceSolution,
         canRunSelfCheck:
             typeof problem.canRunProblemSelfCheck === 'function'
                 ? problem.canRunProblemSelfCheck(udoc, pdoc)
@@ -835,11 +871,22 @@ export function resolveManagedReviewReturnTo(handler: Pick<Handler, 'url'>, doma
 async function requireStableCapabilityProblem(
     udoc: User,
     pdoc: ProblemDoc,
-    capability: 'content' | 'data' | 'tag' | 'contributions',
+    capability: 'content' | 'data' | 'tag' | 'metadata' | 'collaborators' | 'contributions',
     projection: any = problem.PROJECTION_PUBLIC,
     rawConfig = false,
 ): Promise<ProblemDoc> {
     const stable = await problem.getCapabilityAuthorized(pdoc.domainId, pdoc.docId, udoc, capability, projection, rawConfig);
+    if (!stable) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+    return stable;
+}
+
+async function requireStableViewDataProblem(
+    udoc: User,
+    pdoc: ProblemDoc,
+    projection: any = problem.PROJECTION_PUBLIC,
+    rawConfig = false,
+): Promise<ProblemDoc> {
+    const stable = await getViewDataAuthorizedForProblem(pdoc.domainId, pdoc.docId, udoc, projection, rawConfig);
     if (!stable) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
     return stable;
 }
@@ -882,7 +929,10 @@ const PROBLEM_TAG_WORKSPACE_PROJECTION = [
     'managedAuthoring.selectedMindmapNodeIds',
 ] as any;
 
-function problemWorkspaceProjection(capability: 'content' | 'data' | 'tag' | 'contributions', canEditTags: boolean) {
+function problemWorkspaceProjection(
+    capability: 'content' | 'data' | 'tag' | 'metadata' | 'collaborators' | 'contributions',
+    canEditTags: boolean,
+) {
     if (capability === 'content') return problem.PROJECTION_MANAGED_EDITOR;
     if (capability === 'data') {
         return canEditTags
@@ -2562,7 +2612,12 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 this.canEditLoadedProblem ||
                 problem.canEditProblemData(this.user, this.pdoc) ||
                 problem.canEditProblemTags(this.user, this.pdoc) ||
+                problem.canEditProblemMetadata(this.user, this.pdoc) ||
+                problem.canManageProblemCollaborators(this.user, this.pdoc) ||
                 problem.canManageProblemContributions(this.user, this.pdoc),
+            canViewProblemData: canViewDataForProblem(this.user, this.pdoc),
+            canViewSelfCheck:
+                typeof problem.canViewProblemSelfCheck === 'function' ? problem.canViewProblemSelfCheck(this.user, this.pdoc) : false,
             canArchiveProblem: !tid && !this.virtualAttempt && problem.canArchiveProblem(this.user, this.pdoc),
             ...(this.practicePageContext ? { practiceIntegrity: this.practicePageContext } : {}),
             ...(inheritedPracticeEnforcementIsActive(this.practiceEnforcement) ? { practiceEnforcement: this.practiceEnforcement } : {}),
@@ -3418,9 +3473,13 @@ export class ProblemManageHandler extends ProblemDetailHandler {
               ? 'data'
               : problem.canEditProblemTags(this.user, this.pdoc)
                 ? 'tag'
-                : problem.canManageProblemContributions(this.user, this.pdoc)
-                  ? 'contributions'
-                  : null;
+                : problem.canEditProblemMetadata(this.user, this.pdoc)
+                  ? 'metadata'
+                  : problem.canManageProblemCollaborators(this.user, this.pdoc)
+                    ? 'collaborators'
+                    : problem.canManageProblemContributions(this.user, this.pdoc)
+                      ? 'contributions'
+                      : null;
         if (!capability) throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
         this.pdoc = await requireStableCapabilityProblem(
             this.user,
@@ -3443,14 +3502,17 @@ export class ProblemManageHandler extends ProblemDetailHandler {
 export class ProblemEditHandler extends ProblemManageHandler {
     async get() {
         const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        this.response.body.problemAuthoringCapabilities = capabilities;
         if (capabilities.canViewSelfCheck) {
             const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
                 translate: handlerTranslator(this),
             });
             if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
         }
-        if (capabilities.canEditData) {
+        if (capabilities.canEditData || capabilities.canViewData) {
             this.response.body.testdata = sortFiles(this.pdoc.data || []);
+            this.response.body.additional_file = sortFiles(this.pdoc.additional_file || []);
+        } else if (capabilities.canEditContent) {
             this.response.body.additional_file = sortFiles(this.pdoc.additional_file || []);
         }
         if (capabilities.canEditContent) {
@@ -3523,6 +3585,92 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 programmingTagState: await programmingTagEditorState(this.pdoc, knowledgeMaps, knowledgeMindmapOptions),
             });
         }
+        // Dedicated structured kinds keep their dedicated editor template even
+        // when the collaborator holds only `edit_data`, `edit_metadata_tags`,
+        // or `manage_collaborators` (e.g. structured-code `cases` maintenance).
+        if (isDedicatedStructuredEditorKind(problemKind)) {
+            const projection = [...problem.PROJECTION_MANAGED_EDITOR, 'config', ...(this.canEditLoadedProblem ? ['antiAiMarkers'] : [])] as any;
+            const rawPdoc =
+                !this.canEditLoadedProblem &&
+                !capabilities.canEditData &&
+                !capabilities.canEditTags &&
+                !capabilities.canEditDraftMetadata &&
+                !capabilities.canManageCollaborators &&
+                !capabilities.canManageContributions &&
+                capabilities.canViewData
+                    ? await requireStableViewDataProblem(this.user, this.pdoc, projection, true)
+                    : await requireStableCapabilityProblem(
+                          this.user,
+                          this.pdoc,
+                          this.canEditLoadedProblem
+                              ? 'content'
+                              : capabilities.canEditData
+                                ? 'data'
+                                : capabilities.canEditTags
+                                  ? 'tag'
+                                  : capabilities.canEditDraftMetadata
+                                    ? 'metadata'
+                                    : capabilities.canManageCollaborators
+                                      ? 'collaborators'
+                                      : 'contributions',
+                          projection,
+                          true,
+                      );
+            if (this.canEditLoadedProblem && rawPdoc.antiAiMarkers !== undefined) {
+                try {
+                    this.response.body.pdoc.antiAiMarkers = assertStoredAntiAiMarkers(rawPdoc.antiAiMarkers, rawPdoc);
+                } catch (error) {
+                    logger.error(
+                        'Anti AI marker authoring load rejected domain=%s pid=%d actor=%d stage=author-load result=denied error=%o',
+                        rawPdoc.domainId,
+                        rawPdoc.docId,
+                        this.user._id,
+                        error,
+                    );
+                    throw new ValidationError('antiAiMarkers', null, localizedErrorText`防 AI 标记数据无效，已阻止题面编辑`);
+                }
+            }
+            const config = parseProblemConfigObject(rawPdoc);
+            const fullEditorConfig = structuredProblemConfigForEditor(problemKind, config);
+            if (!fullEditorConfig.main || typeof fullEditorConfig.main !== 'object') {
+                throw new ValidationError('config', null, localizedErrorText`结构化题缺少 main 配置`);
+            }
+            const fullMain = fullEditorConfig.main as Record<string, unknown>;
+            const canSeePrivateStructure =
+                this.canEditLoadedProblem ||
+                ([PROGRAM_FILL_KIND, FUNCTION_KIND].includes(problemKind as any) && (capabilities.canEditData || capabilities.canViewData));
+            const editorConfig = canSeePrivateStructure
+                ? fullEditorConfig
+                : [PROGRAM_FILL_KIND, FUNCTION_KIND].includes(problemKind as any)
+                  ? {
+                        main: {
+                            ...(fullMain.mode !== undefined ? { mode: fullMain.mode } : {}),
+                            ...(fullMain.lang !== undefined ? { lang: fullMain.lang } : {}),
+                            source: '',
+                            regions: [],
+                        },
+                    }
+                  : defaultDedicatedConfig(problemKind);
+            this.response.body.editorProblemKind = problemKind;
+            this.response.body.structuredConfig = editorConfig;
+            if (!this.response.body.knowledgeMaps || !this.response.body.knowledgeMindmapOptions) {
+                const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([
+                    listKnowledgeMapsForProblemSelection(),
+                    listKnowledgeMindmapOptions(),
+                ]);
+                this.response.body.knowledgeMaps = knowledgeMaps;
+                this.response.body.knowledgeMindmapOptions = knowledgeMindmapOptions;
+            }
+            this.response.body.canUseCustomPid = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+            if ([PROGRAM_FILL_KIND, FUNCTION_KIND].includes(problemKind as any)) {
+                this.response.body.langRange = structuredCodeLanguageRange(this.domain);
+                if (capabilities.canEditData) {
+                    this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc, 'data');
+                }
+            }
+            this.response.template = structuredEditorTemplate(problemKind);
+            return;
+        }
         // 原始 config YAML（本页 gated by ProblemManageHandler）：前端类型
         // 编辑器直接从页面数据初始化。此前前端 fetch 文件下载路由读取——
         // 该路由对缺失文件不返回 404（照签跳转链接），新题/无 config 题的
@@ -3573,27 +3721,6 @@ export class ProblemEditHandler extends ProblemManageHandler {
         if (problemKind === 'programming') {
             this.response.body.programmingStatementLimits = programmingStatementLimits(rawPdoc.config);
         }
-        if (isDedicatedStructuredEditorKind(problemKind)) {
-            const config = parseProblemConfigObject(rawPdoc);
-            const editorConfig = structuredProblemConfigForEditor(problemKind, config);
-            if (!editorConfig.main || typeof editorConfig.main !== 'object') {
-                throw new ValidationError('config', null, localizedErrorText`结构化题缺少 main 配置`);
-            }
-            this.response.body.editorProblemKind = problemKind;
-            this.response.body.structuredConfig = editorConfig;
-            const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([
-                listKnowledgeMapsForProblemSelection(),
-                listKnowledgeMindmapOptions(),
-            ]);
-            this.response.body.knowledgeMaps = knowledgeMaps;
-            this.response.body.knowledgeMindmapOptions = knowledgeMindmapOptions;
-            this.response.body.canUseCustomPid = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
-            if ([PROGRAM_FILL_KIND, FUNCTION_KIND].includes(problemKind as any)) {
-                this.response.body.langRange = structuredCodeLanguageRange(this.domain);
-            }
-            this.response.template = structuredEditorTemplate(problemKind);
-            return;
-        }
         this.response.body.configRaw = typeof rawPdoc?.config === 'string' ? rawPdoc.config : '';
         this.response.template = 'problem_edit.html';
     }
@@ -3605,6 +3732,63 @@ export class ProblemEditHandler extends ProblemManageHandler {
             throw new ValidationError('writeOperation', null, localizedErrorText`题面编辑页仅支持准备题面修改确认`);
         }
         this.response.body = await dataWriteGuardState(this, this.pdoc, 'statement', 'statement-edit');
+    }
+
+    @route('pid', Types.ProblemId)
+    @post('editorProblemKind', Types.String)
+    @post('cases', Types.Content)
+    @post('expectedStructureRevision', Types.UnsignedInt)
+    @post('activeContainerConfirmation', Types.String, true)
+    async postSaveStructuredCases(
+        _domainId: string,
+        _pid: string | number,
+        editorProblemKind: string,
+        casesRaw: string,
+        expectedStructureRevision: number,
+        activeContainerConfirmation?: string,
+    ) {
+        const body = this.request.body || {};
+        const allowedFields = new Set(['operation', 'editorProblemKind', 'cases', 'expectedStructureRevision', 'activeContainerConfirmation']);
+        const unknownFields = Object.keys(body).filter((field) => !allowedFields.has(field));
+        if (unknownFields.length) {
+            throw new ValidationError('fields', null, localizedErrorText`测试点映射保存不接受字段：${unknownFields.join(', ')}`);
+        }
+        const problemKind = effectiveProblemKind(this.pdoc);
+        if (
+            !isDedicatedStructuredEditorKind(problemKind) ||
+            ![PROGRAM_FILL_KIND, FUNCTION_KIND].includes(problemKind as any) ||
+            editorProblemKind !== problemKind
+        ) {
+            throw new ValidationError('editorProblemKind', null, localizedErrorText`只有编译型结构化代码题支持测试点映射保存`);
+        }
+        await assertProblemWriteCapability(this, this.pdoc, problem.canEditProblemData(this.user, this.pdoc), 'save_structured_cases', 'data');
+        let parsedCases: unknown;
+        try {
+            parsedCases = JSON.parse(casesRaw);
+        } catch {
+            throw new ValidationError('cases', null, localizedErrorText`测试点映射 JSON 无效`);
+        }
+        if (!Array.isArray(parsedCases)) {
+            throw new ValidationError('cases', null, localizedErrorText`测试点映射必须是数组`);
+        }
+        const confirmation = await resolveDataWriteConfirmation(this, this.pdoc, 'files-upload', activeContainerConfirmation);
+        const updated = await problem.saveStructuredCodeCases({
+            domainId: this.pdoc.domainId,
+            pid: this.pdoc.docId,
+            actor: this.user._id,
+            user: this.user,
+            problemKind,
+            expectedStructureRevision,
+            cases: parsedCases,
+            activeContainerConfirmation: confirmation,
+        });
+        const responsePid = updated.pid || updated.docId;
+        this.response.body = {
+            ok: true,
+            pid: responsePid,
+            problemKind,
+            structureRevision: updated.structureRevision,
+        };
     }
 
     @route('pid', Types.ProblemId)
@@ -3657,19 +3841,52 @@ export class ProblemEditHandler extends ProblemManageHandler {
         chapterId?: string,
     ) {
         // The framework invokes post before the operation-specific handler.
-        if (this.request.body?.operation === 'delete' || this.request.body?.operation === 'prepare_data_write') return;
-        await assertProblemWriteCapability(this, this.pdoc, this.canEditLoadedProblem, 'edit', 'content');
+        if (
+            this.request.body?.operation === 'delete' ||
+            this.request.body?.operation === 'prepare_data_write' ||
+            this.request.body?.operation === 'save_structured_cases'
+        ) {
+            return;
+        }
         const domainId = this.pdoc.domainId;
         const problemKind = effectiveProblemKind(this.pdoc);
         const managed = this.pdoc.authoringMode === 'managed';
         const body = this.request.body || {};
+        const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        const bodyKeys = Object.keys(body);
+        const programmingMetadataOnlyFields = new Set(['title', 'difficulty', 'knowledgeNodeIds', 'expectedStructureRevision']);
+        const isProgrammingMetadataOnly =
+            !this.canEditLoadedProblem &&
+            problemKind === 'programming' &&
+            !metadataOnly &&
+            bodyKeys.length > 0 &&
+            bodyKeys.every((field) => programmingMetadataOnlyFields.has(field)) &&
+            (Object.hasOwn(body, 'title') || Object.hasOwn(body, 'difficulty') || Object.hasOwn(body, 'knowledgeNodeIds'));
+        const isStructuredMetadataOnly = !this.canEditLoadedProblem && metadataOnly && isDedicatedStructuredEditorKind(problemKind);
+        if (isProgrammingMetadataOnly || isStructuredMetadataOnly) {
+            await assertProblemWriteCapability(
+                this,
+                this.pdoc,
+                capabilities.canEditMetadataTags || capabilities.canEditDraftMetadata || capabilities.canEditTags,
+                'edit',
+                'metadata',
+            );
+        } else {
+            await assertProblemWriteCapability(this, this.pdoc, this.canEditLoadedProblem, 'edit', 'content');
+        }
         const conversionUnclassified = Object.hasOwn(body, 'conversionUnclassified') ? (parsedConversionUnclassified ?? '') : undefined;
         const dedicatedStructured = isDedicatedStructuredEditorKind(problemKind);
         const legacyProgramming = !managed && problemKind === 'programming';
         let structuredKnowledge: Awaited<ReturnType<typeof materializeKnowledgeMindmapTags>> | null = null;
         let managedKnowledge: Awaited<ReturnType<typeof materializeKnowledgeMindmapTags>> | null = null;
         let draftPlacement: DraftTrainingChange | undefined;
-        if (!managed && title === undefined) throw new ValidationError('title');
+        if (!managed && title === undefined) {
+            if (isProgrammingMetadataOnly || (this.canEditLoadedProblem && !capabilities.canEditDraftMetadata)) {
+                title = this.pdoc.title;
+            } else {
+                throw new ValidationError('title');
+            }
+        }
         if (managed) {
             const allowed = new Set([
                 'title',
@@ -3722,14 +3939,15 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 await auditManagedWriteDenied(this, this.pdoc, 'edit', 'fields', canonicalFields);
                 throw new ValidationError('fields', null, localizedErrorText`托管题字段只能由服务端派生：${canonicalFields.join(', ')}`);
             }
-            const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
             const metadataFields = ['title', 'difficulty'].filter((field) => Object.hasOwn(body, field));
             const publishFields = ['hidden', 'lockHidden'].filter((field) => Object.hasOwn(body, field));
             const knowledgeFields = Object.hasOwn(body, 'knowledgeNodeIds') ? ['knowledgeNodeIds'] : [];
             const forbiddenFields = [
                 ...(!capabilities.canEditDraftMetadata ? metadataFields : []),
                 ...(!capabilities.canPublish ? publishFields : []),
-                ...(!capabilities.canEditContent || this.pdoc.managedAuthoring?.metadataStatus !== 'draft' ? knowledgeFields : []),
+                ...((!capabilities.canEditContent && !capabilities.canEditTags) || this.pdoc.managedAuthoring?.metadataStatus !== 'draft'
+                    ? knowledgeFields
+                    : []),
             ];
             if (forbiddenFields.length) {
                 await auditManagedWriteDenied(this, this.pdoc, 'edit', 'fields', forbiddenFields);
@@ -3833,6 +4051,9 @@ export class ProblemEditHandler extends ProblemManageHandler {
             ) {
                 throw new ValidationError('metadataOnly');
             }
+            if (isStructuredMetadataOnly && Object.hasOwn(body, 'hidden') && hidden !== !!this.pdoc.hidden && !capabilities.canPublish) {
+                throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+            }
             const pdoc = await problem.saveStructuredProblemMetadata({
                 domainId,
                 pid: this.pdoc.docId,
@@ -3853,6 +4074,38 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 },
             });
             const responsePid = this.pdoc.pid || pdoc.docId;
+            this.response.body = { ok: true, pid: responsePid, problemKind };
+            this.response.redirect = this.url('problem_detail', { pid: responsePid });
+            return;
+        }
+        if (isProgrammingMetadataOnly) {
+            const $metaUpdate: Partial<ProblemDoc> = {};
+            if (!managed) {
+                if (Object.hasOwn(body, 'title')) $metaUpdate.title = title;
+                if (Object.hasOwn(body, 'difficulty')) $metaUpdate.difficulty = difficulty ?? 0;
+            } else {
+                let nextManagedAuthoring = this.pdoc.managedAuthoring;
+                if (Object.hasOwn(body, 'title')) {
+                    if (this.pdoc.managedAuthoring?.metadataStatus !== 'draft') {
+                        await auditManagedWriteDenied(this, this.pdoc, 'edit', 'fields', ['title']);
+                        throw new ValidationError('title', null, localizedErrorText`正式标题只能从统一题库审核入口确认`);
+                    }
+                    const workingTitle = title?.trim();
+                    if (!workingTitle) throw new ValidationError('title');
+                    $metaUpdate.title = `待审核 · ${workingTitle}`;
+                    nextManagedAuthoring = { ...nextManagedAuthoring!, workingTitle };
+                }
+                if (managedKnowledge) {
+                    nextManagedAuthoring = {
+                        ...nextManagedAuthoring!,
+                        selectedMindmapNodeIds: managedKnowledge.nodeIds,
+                    };
+                }
+                if (nextManagedAuthoring !== this.pdoc.managedAuthoring) $metaUpdate.managedAuthoring = nextManagedAuthoring;
+                if (Object.hasOwn(body, 'difficulty')) $metaUpdate.difficulty = difficulty ?? 0;
+            }
+            const pdoc = await problem.editAuthorized(domainId, this.pdoc.docId, $metaUpdate, this.user, {}, { expectedStructureRevision });
+            const responsePid = pdoc.pid || pdoc.docId;
             this.response.body = { ok: true, pid: responsePid, problemKind };
             this.response.redirect = this.url('problem_detail', { pid: responsePid });
             return;
@@ -3885,21 +4138,37 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 throw new ValidationError('antiAiMarkers', null, localizedErrorText`防 AI 标记 JSON 无效`);
             }
         }
+        const statementOnlyEditor =
+            capabilities.canEditContent &&
+            !capabilities.canEditDraftMetadata &&
+            !capabilities.canPublish &&
+            !problem.canMaintainProblem(this.user, this.pdoc);
         if (!managed) {
-            Object.assign($update, {
-                title,
-                pid: newPid,
-                ...(Object.hasOwn(body, 'hidden') ? { hidden } : {}),
-                ...(Object.hasOwn(body, 'difficulty') ? { difficulty: difficulty ?? 0 } : {}),
-                ...(Object.hasOwn(body, 'lockHidden') ? { lockHidden: !!lockHidden } : {}),
-                ...(structuredKnowledge
-                    ? {
-                          tag: structuredKnowledge.tags,
-                          knowledgeMapId: structuredKnowledge.mapId,
-                          knowledgeNodeIds: structuredKnowledge.nodeIds,
-                      }
-                    : {}),
-            });
+            if (statementOnlyEditor) {
+                const titleChanged = Object.hasOwn(body, 'title') && title !== this.pdoc.title;
+                const difficultyChanged = Object.hasOwn(body, 'difficulty') && (difficulty ?? 0) !== (this.pdoc.difficulty ?? 0);
+                const hiddenChanged = Object.hasOwn(body, 'hidden') && hidden !== !!this.pdoc.hidden;
+                const lockHiddenChanged = Object.hasOwn(body, 'lockHidden') && !!lockHidden !== !!this.pdoc.lockHidden;
+                const pidChanged = Object.hasOwn(body, 'pid') && newPid !== (this.pdoc.pid || '');
+                if (titleChanged || difficultyChanged || hiddenChanged || lockHiddenChanged || pidChanged || structuredKnowledge) {
+                    throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+                }
+            } else {
+                Object.assign($update, {
+                    title,
+                    pid: newPid,
+                    ...(Object.hasOwn(body, 'hidden') ? { hidden } : {}),
+                    ...(Object.hasOwn(body, 'difficulty') ? { difficulty: difficulty ?? 0 } : {}),
+                    ...(Object.hasOwn(body, 'lockHidden') ? { lockHidden: !!lockHidden } : {}),
+                    ...(structuredKnowledge
+                        ? {
+                              tag: structuredKnowledge.tags,
+                              knowledgeMapId: structuredKnowledge.mapId,
+                              knowledgeNodeIds: structuredKnowledge.nodeIds,
+                          }
+                        : {}),
+                });
+            }
         } else {
             let nextManagedAuthoring = this.pdoc.managedAuthoring;
             if (Object.hasOwn(body, 'title')) {
@@ -4298,16 +4567,31 @@ export class ProblemCreateFunctionHandler extends DedicatedStructuredCreateHandl
 }
 
 export class ProblemConfigHandler extends ProblemManageHandler {
+    async prepare() {
+        if (this.tdoc) throw new ContestNotEndedError();
+        this.pdoc = await requireStableViewDataProblem(this.user, this.pdoc, problem.PROJECTION_MANAGED_EDITOR);
+        this.canEditLoadedProblem = problem.canEditProblemContent(this.user, this.pdoc);
+        if (this.response.body) {
+            this.response.body.pdoc = this.pdoc;
+            this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+            this.response.body.canEditProblem = this.canEditLoadedProblem;
+            this.response.body.canDeleteProblem = problem.canDeleteProblem(this.user, this.pdoc);
+        }
+    }
+
     async get() {
-        this.pdoc = await requireStableCapabilityProblem(this.user, this.pdoc, 'data', problem.PROJECTION_MANAGED_EDITOR);
+        this.pdoc = await requireStableViewDataProblem(this.user, this.pdoc, problem.PROJECTION_MANAGED_EDITOR);
         if (this.pdoc.reference) throw new ProblemIsReferencedError(localizedErrorText`edit config`);
+        const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
         this.response.body.pdoc = this.pdoc;
-        this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
-        const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
-            translate: handlerTranslator(this),
-        });
-        if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
-        this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
+        this.response.body.problemAuthoringCapabilities = capabilities;
+        if (capabilities.canViewSelfCheck) {
+            const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
+                translate: handlerTranslator(this),
+            });
+            if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
+        }
+        this.response.body.dataWriteGuard = capabilities.canEditData ? await dataWriteGuardState(this, this.pdoc) : { active: [], canOverride: false };
         this.response.body.testdata = sortFiles(this.pdoc.data || []);
         const configFile = testdataConfigName(this.pdoc.data || []);
         this.response.body.config = '';
@@ -4431,23 +4715,35 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
     @param('sidebar', Types.Boolean)
     async get({}, d = ['testdata', 'additional_file'], sidebar = false) {
         if (this.tdoc) throw new ContestNotEndedError();
-        this.pdoc = await requireStableCapabilityProblem(this.user, this.pdoc, 'data', problem.PROJECTION_MANAGED_EDITOR);
-        this.canEditLoadedProblem = problem.canEditProblemData(this.user, this.pdoc);
+        const canViewData = canViewDataForProblem(this.user, this.pdoc);
+        const canEditContent = problem.canEditProblemContent(this.user, this.pdoc);
+        if (!canViewData && canEditContent) {
+            this.pdoc = await requireStableCapabilityProblem(this.user, this.pdoc, 'content', problem.PROJECTION_MANAGED_EDITOR);
+        } else {
+            this.pdoc = await requireStableViewDataProblem(this.user, this.pdoc, problem.PROJECTION_MANAGED_EDITOR);
+        }
+        const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        const canEditData = capabilities.canEditData;
+        const canEditAdditional = canEditData || capabilities.canEditContent;
+        this.canEditLoadedProblem = canEditData;
         // The files page shares the editor workspace but does not inherit
         // ProblemManageHandler. Publish the same server-computed capability
-        // contract so managed authors, maintainers and administrators do not
-        // get different navigation merely because they changed routes.
-        this.response.body.pdoc = this.pdoc;
-        this.response.body.problemAuthoringCapabilities = problemAuthoringCapabilities(this.user, this.pdoc);
-        const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
-            translate: handlerTranslator(this),
-        });
-        if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
-        this.response.body.dataWriteGuard = await dataWriteGuardState(this, this.pdoc);
-        this.response.body.testdata = sortFiles(this.pdoc.data || []);
+        // contract so managed authors, maintainers, verifiers and administrators
+        // see consistent navigation and read-only states.
+        const responsePdoc = capabilities.canViewData ? this.pdoc : { ...this.pdoc, data: [] };
+        this.response.body.pdoc = responsePdoc;
+        this.response.body.problemAuthoringCapabilities = capabilities;
+        if (capabilities.canViewSelfCheck) {
+            const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
+                translate: handlerTranslator(this),
+            });
+            if (selfCheckSummary) this.response.body.selfCheckSummary = selfCheckSummary;
+        }
+        this.response.body.dataWriteGuard = canEditAdditional ? await dataWriteGuardState(this, this.pdoc) : { active: [], canOverride: false };
+        this.response.body.testdata = capabilities.canViewData ? sortFiles(this.pdoc.data || []) : [];
         this.response.body.additional_file = sortFiles(this.pdoc.additional_file || []);
         this.response.body.reference = this.pdoc.reference;
-        this.response.pjax = d.map((i) => ['partials/problem_files.html', { filetype: i, sidebar, can_edit: true }]);
+        this.response.pjax = d.map((i) => ['partials/problem_files.html', { filetype: i, sidebar, can_edit: i === 'testdata' ? canEditData : canEditAdditional }]);
         if (!sidebar) this.response.pjax.push(['partials/problem-sidebar-information.html', {}]);
         this.response.template = 'problem_files.html';
     }
@@ -4455,20 +4751,34 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
     async post() {
         if (this.args.operation === 'get_links') return;
         await assertManagedFileWriteBody(this, this.pdoc);
+        const body = (this.request?.body || {}) as Record<string, unknown>;
+        const operation = String(this.args.operation || body.operation || '');
+        const rawType = String(body.type ?? (this.args as any)?.type ?? 'testdata');
+        const isAdditionalFileOp =
+            ['upload_file', 'rename_files', 'delete_files'].includes(operation) && rawType === 'additional_file';
+        const isPrepareAttachmentOp =
+            operation === 'prepare_data_write' &&
+            String(body.writeOperation || '') !== 'generate-testdata-request';
+        const allowsContentFallback = isAdditionalFileOp || isPrepareAttachmentOp;
+        const canEditData = problem.canEditProblemData(this.user, this.pdoc);
+        const requiredCapability: 'data' | 'content' =
+            allowsContentFallback && !canEditData && problem.canEditProblemContent(this.user, this.pdoc) ? 'content' : 'data';
         // File-write policy must inspect the canonical lifecycle config. The
         // normal editor projection parses config into a client-safe view, and
         // incomplete code-evaluation drafts intentionally cannot be rendered
         // through that view yet. Using it here made a valid compile-mode
         // program-fill draft look as if it did not support testdata.
-        this.pdoc = await requireStableCapabilityProblem(this.user, this.pdoc, 'data', problem.PROJECTION_MANAGED_EDITOR, true);
-        this.canEditLoadedProblem = problem.canEditProblemData(this.user, this.pdoc);
+        this.pdoc = await requireStableCapabilityProblem(this.user, this.pdoc, requiredCapability, problem.PROJECTION_MANAGED_EDITOR, true);
+        this.canEditLoadedProblem =
+            requiredCapability === 'data' ? problem.canEditProblemData(this.user, this.pdoc) : problem.canEditProblemContent(this.user, this.pdoc);
         if (this.pdoc.reference) throw new ProblemIsReferencedError(localizedErrorText`edit files`);
-        await assertProblemWriteCapability(this, this.pdoc, this.canEditLoadedProblem, 'files', 'data');
+        await assertProblemWriteCapability(this, this.pdoc, this.canEditLoadedProblem, 'files', requiredCapability);
     }
 
     @post('writeOperation', Types.Range(DATA_WRITE_CONFIRMATION_OPERATIONS))
     async postPrepareDataWrite(_domainId: string, writeOperation: ProblemDataWriteOperation) {
-        this.response.body = await dataWriteGuardState(this, this.pdoc, 'data', writeOperation);
+        const scope = problem.canEditProblemData(this.user, this.pdoc) ? 'data' : 'statement';
+        this.response.body = await dataWriteGuardState(this, this.pdoc, scope, writeOperation);
     }
 
     @post('files', Types.Set)
@@ -4478,8 +4788,8 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
             throw new ProblemIsReferencedError(localizedErrorText`download testdata.`);
         }
         if (type === 'testdata') {
-            const editable = await problem.getCapabilityAuthorized(this.pdoc.domainId, this.pdoc.docId, this.user, 'data');
-            if (editable) this.pdoc = editable;
+            const dataViewable = await getViewDataAuthorizedForProblem(this.pdoc.domainId, this.pdoc.docId, this.user);
+            if (dataViewable) this.pdoc = dataViewable;
             else {
                 if (!this.user.hasPriv(PRIV.PRIV_READ_PROBLEM_DATA)) this.checkPerm(PERM.PERM_READ_PROBLEM_DATA);
                 if (this.tdoc && !contest.isDone(this.tdoc)) throw new ContestNotEndedError(this.tdoc.domainId, this.tdoc.docId);
@@ -4606,7 +4916,11 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
                     throw new FileLimitExceededError('size');
                 }
             }
-            await problem.withAuthorizedDataWriteClaim(
+            const runFileClaim =
+                type === 'additional_file' && typeof problem.withAuthorizedAdditionalFileWriteClaim === 'function'
+                    ? problem.withAuthorizedAdditionalFileWriteClaim.bind(problem)
+                    : problem.withAuthorizedDataWriteClaim.bind(problem);
+            await runFileClaim(
                 domainId,
                 this.pdoc.docId,
                 this.user,
@@ -4682,7 +4996,11 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
         if (files.length !== newNames.length) throw new ValidationError('files', 'newNames');
         const existing = type === 'testdata' ? this.pdoc.data : this.pdoc.additional_file;
         assertProblemFileRename(existing || [], files, newNames, type);
-        await problem.withAuthorizedDataWriteClaim(
+        const runRenameClaim =
+            type === 'additional_file' && typeof problem.withAuthorizedAdditionalFileWriteClaim === 'function'
+                ? problem.withAuthorizedAdditionalFileWriteClaim.bind(problem)
+                : problem.withAuthorizedDataWriteClaim.bind(problem);
+        await runRenameClaim(
             domainId,
             this.pdoc.docId,
             this.user,
@@ -4719,7 +5037,11 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
         ) {
             throw new ValidationError('files');
         }
-        await problem.withAuthorizedDataWriteClaim(
+        const runDeleteClaim =
+            type === 'additional_file' && typeof problem.withAuthorizedAdditionalFileWriteClaim === 'function'
+                ? problem.withAuthorizedAdditionalFileWriteClaim.bind(problem)
+                : problem.withAuthorizedDataWriteClaim.bind(problem);
+        await runDeleteClaim(
             domainId,
             this.pdoc.docId,
             this.user,
@@ -4808,6 +5130,7 @@ export class ProblemSelfCheckHandler extends ProblemDetailHandler {
 
         const selfCheck = await buildProblemSelfCheckPageView(this.selfCheckPdoc, this.domain, {
             translate: handlerTranslator(this),
+            includeTestdataCodeFiles: capabilities.canViewData,
         });
 
         this.response.body.pdoc = safePdoc;
@@ -4903,7 +5226,7 @@ export class ProblemFileDownloadHandler extends ProblemDetailHandler {
             if (!this.pdoc) throw localizeError(new ProblemNotFoundError(), 'Problem {0} not found.', reference.pid);
         }
         if (type === 'testdata') {
-            const dataAuthorized = await problem.getCapabilityAuthorized(this.pdoc.domainId, this.pdoc.docId, this.user, 'data');
+            const dataAuthorized = await getViewDataAuthorizedForProblem(this.pdoc.domainId, this.pdoc.docId, this.user);
             if (dataAuthorized) this.pdoc = dataAuthorized;
             else {
                 if (!this.user.hasPriv(PRIV.PRIV_READ_PROBLEM_DATA)) this.checkPerm(PERM.PERM_READ_PROBLEM_DATA);

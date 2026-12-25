@@ -72,11 +72,12 @@ describe('p3.15 programming editor workspace correction', () => {
 
   it('restores a capability-gated collaboration view and the existing managed review service', () => {
     const edit = read('packages/ui-next/src/pages/problem-edit.tsx');
+    const collab = read('packages/ui-next/src/components/collab/unified-collab-panel.tsx');
     expect(edit).to.include("new URLSearchParams(window.location.search).get('section')");
     expect(edit).to.include("requestedSection === 'collaboration' && collaborationEnabled");
-    expect(edit).to.include('<PermitsPanel');
-    expect(edit).to.include('/permits/inbox');
-    for (const role of ['出题人', '验题人', '维护者']) expect(edit).to.include(role);
+    expect(edit).to.include('<ProblemUnifiedCollabPanel');
+    expect(collab).to.include('/permits/inbox');
+    for (const role of ['出题人', '验题人', '维护者']) expect(collab).to.include(role);
     expect(edit).to.include('<ManagedReviewPanel');
     expect(edit).to.include('{!isCreate && persistedStructureRevision != null ? (');
     expect(edit).to.include("if (!pdoc.problemKind) fd.set('expectedStructureRevision', String(persistedStructureRevision ?? 0))");
@@ -242,7 +243,7 @@ describe('p3.15 programming editor workspace correction', () => {
     expect(edit).to.include('problemSaveError(error)');
     expect(responseErrors).to.include('presentHydroErrorEnvelope');
     expect(responseErrors).not.to.match(/error\?\.message\s*\|\|\s*body\?\.message/);
-    expect(edit).to.include('role="alert"');
+    expect(edit).to.include('<Alert tone="danger">');
     expect(edit).not.to.include('alert(');
     expect(config).to.include('const [savedYaml, setSavedYaml] = useState(initialSubmittedYaml)');
     expect(config).to.include('const dirty = currentYaml !== savedYaml');

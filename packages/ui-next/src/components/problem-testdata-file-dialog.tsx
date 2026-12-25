@@ -42,11 +42,13 @@ export function ProblemTestdataFileDialog({
   problemUrl,
   onClose,
   confirmWrite,
+  readOnly = false,
 }: {
   file: ProblemFile;
   problemUrl: string;
   onClose: () => void;
   confirmWrite?: (action: string, operation: ProblemDataWriteOperation) => Promise<ProblemDataWriteConfirmationResult>;
+  readOnly?: boolean;
 }) {
   const filename = String(file.name || '');
   const size = Number(file.size) || 0;
@@ -59,7 +61,8 @@ export function ProblemTestdataFileDialog({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<{ text: string; tone: 'success' | 'danger' } | null>(null);
-  const [readonly, setReadonly] = useState(tooBig);
+  const [readonly, setReadonly] = useState(tooBig || readOnly);
+  const effectiveReadonly = readOnly || readonly || tooBig;
 
   useEffect(() => {
     let cancelled = false;
@@ -117,7 +120,7 @@ export function ProblemTestdataFileDialog({
   const dirty = content != null && content !== originalContent;
 
   const handleSave = useCallback(async () => {
-    if (content == null) return;
+    if (readOnly || content == null) return;
     const confirmation = confirmWrite ? await confirmWrite(`保存测试数据文件 ${filename}`, 'files-upload') : true;
     if (!confirmation) return;
     setSaving(true);
@@ -151,7 +154,7 @@ export function ProblemTestdataFileDialog({
     } finally {
       setSaving(false);
     }
-  }, [confirmWrite, content, filename, problemUrl]);
+  }, [confirmWrite, content, filename, problemUrl, readOnly]);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -197,11 +200,11 @@ export function ProblemTestdataFileDialog({
             <div className="min-h-0 flex-1 overflow-hidden rounded-md border border-line">
               <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-fg-muted">加载中…</div>}>
                 <KryptonIDE
-                  mode={readonly ? 'readonly' : 'simple'}
+                  mode={effectiveReadonly ? 'readonly' : 'simple'}
                   langs={[]}
                   defaultLang={language}
                   value={content}
-                  onValueChange={setContent}
+                  onValueChange={effectiveReadonly ? undefined : setContent}
                   minHeight={0}
                   className="h-full min-h-0"
                 />
@@ -211,7 +214,9 @@ export function ProblemTestdataFileDialog({
         </DialogBody>
         <DialogFooter className="sm:justify-between">
           <div className="flex min-w-0 flex-col items-start gap-1">
-            {!tooBig && content != null ? (
+            {readOnly ? (
+              <span className="text-xs text-fg-subtle">当前为测试数据只读权限，仅支持预览与下载。</span>
+            ) : !tooBig && content != null ? (
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-fg-subtle">
                 <Checkbox checked={readonly} onChange={() => setReadonly(!readonly)} />
                 只读
@@ -224,13 +229,21 @@ export function ProblemTestdataFileDialog({
             ) : null}
           </div>
           <div className="flex items-center gap-2">
+            <Button asChild variant="secondary" size="sm">
+              <a href={downloadUrl} download={filename}>
+                <Download />
+                下载
+              </a>
+            </Button>
             <Button type="button" variant="secondary" onClick={onClose}>
               关闭
             </Button>
-            <Button type="button" variant="primary" onClick={handleSave} disabled={!dirty || saving || readonly || tooBig}>
-              <Save />
-              {saving ? '保存中…' : '保存'}
-            </Button>
+            {!readOnly ? (
+              <Button type="button" variant="primary" onClick={handleSave} disabled={!dirty || saving || effectiveReadonly}>
+                <Save />
+                {saving ? '保存中…' : '保存'}
+              </Button>
+            ) : null}
           </div>
         </DialogFooter>
       </DialogContent>

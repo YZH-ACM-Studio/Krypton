@@ -248,11 +248,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
             ]),
         { label: '任务', href: '/tasks', icon: ListChecks, templates: ['tasks_center.html', 'tasks_my.html', 'tasks_detail.html'] },
         { label: '文件收集', href: '/collect', icon: FolderUp, templates: ['collect_main.html', 'collect_detail.html'] },
-        ...(teacherRole
-          ? []
-          : [
-              { label: '协作', href: '/permits/inbox', icon: ShieldCheck, templates: ['my_verify_inbox.html'] },
-            ]),
+        { label: '协作', href: '/permits/inbox', icon: ShieldCheck, templates: ['my_verify_inbox.html'] },
         ...(bs.user.canViewDiscussion === true
           ? [
               {

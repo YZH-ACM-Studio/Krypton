@@ -20,8 +20,11 @@
  * `pdoc.maintainer[]` array is a compatibility mirror and never grants access
  * by itself. Missing preload data and durable mutation fences fail closed.
  */
+import type { ProblemCapability, ProblemCollabPreset } from '@hydrooj/common';
 import type { ObjectId } from 'hydrooj';
 import type { AclMutationFence, PermitSource, ProblemAclMutationLock } from './coordinator';
+
+export type { ProblemCapability, ProblemCollabPreset };
 
 export const ACTIVE_WRITE_CLAIM_RECOVERY_CONFIRMATION = 'PROCESS_QUIESCED_AND_PARTIAL_WRITE_INSPECTED';
 
@@ -74,7 +77,9 @@ export interface ProblemWriteClaimMarker {
         | 'contributions'
         | 'data'
         | 'tag'
+        | 'reference'
         | 'publish'
+        | 'formal-title'
         | 'archive'
         | 'hard-delete'
         | 'clone';
@@ -120,6 +125,10 @@ export interface PermitDoc {
     viaContest: ObjectId | null;
     /** Optional admin note shown alongside the permit in the list UI. */
     note: string;
+    /** Optional explicit atomic capabilities; omitted on legacy rows and projected deterministically at read time. */
+    capabilities?: ProblemCapability[];
+    /** Optional preset tier label for unified collaboration UI display. */
+    preset?: ProblemCollabPreset;
 }
 
 declare module 'hydrooj' {

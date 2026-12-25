@@ -23,11 +23,10 @@ const MANAGED_CONTENT_FIELDS = new Set([
     'statementFormat',
     'programmingStatement',
     'antiAiMarkers',
-    'config',
-    'data',
     'additional_file',
     'html',
 ]);
+const MANAGED_DATA_FIELDS = new Set(['config', 'data', 'additional_file']);
 const MANAGED_DRAFT_METADATA_FIELDS = new Set(['title', 'difficulty', 'managedAuthoring', 'pidNamespaceReview']);
 /** Editor fields that may accompany a direct formal-title correction. */
 const MANAGED_FORMAL_TITLE_PATCH_FIELDS = new Set(['title', 'difficulty', 'hidden', 'lockHidden']);
@@ -109,6 +108,10 @@ export function managedProblemPatchCapability(
     const contentPatch = !requestedFields.length || requestedFields.every((field) => MANAGED_CONTENT_FIELDS.has(field));
     if (contentPatch) {
         return { capability: 'content', requestedFields, changedFields, immutableFields, publishes };
+    }
+    const dataPatch = requestedFields.every((field) => MANAGED_DATA_FIELDS.has(field));
+    if (dataPatch) {
+        return { capability: 'data', requestedFields, changedFields, immutableFields, publishes };
     }
     const confirmedOperationalMetadata =
         current.managedAuthoring?.metadataStatus === 'confirmed' &&

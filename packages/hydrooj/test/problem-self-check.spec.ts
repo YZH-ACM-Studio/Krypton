@@ -49,11 +49,42 @@ function keyOf(domainId: string, docId: number) {
 }
 
 function getNestedValue(doc: Record<string, any>, path: string): unknown {
-    return path.split('.').reduce<any>((acc, part) => (acc && typeof acc === 'object' ? acc[part] : undefined), doc);
+    const parts = path.split('.');
+    let current: any = doc;
+    for (const part of parts) {
+        if (current === null || current === undefined) return undefined;
+        if (Array.isArray(current)) {
+            current = current.map((item) => (item && typeof item === 'object' ? item[part] : undefined));
+        } else if (typeof current === 'object') {
+            current = current[part];
+        } else {
+            return undefined;
+        }
+    }
+    return current;
+}
+
+function setNestedValue(doc: Record<string, any>, path: string, value: unknown): void {
+    const parts = path.split('.');
+    let current: Record<string, any> = doc;
+    for (let index = 0; index < parts.length - 1; index++) {
+        const part = parts[index];
+        if (!current[part] || typeof current[part] !== 'object') current[part] = {};
+        current = current[part];
+    }
+    current[parts[parts.length - 1]] = value;
 }
 
 function matchesFilter(doc: Record<string, any>, filter: Record<string, any>): boolean {
     for (const [key, expected] of Object.entries(filter)) {
+        if (key === '$and' && Array.isArray(expected)) {
+            if (!expected.every((clause) => matchesFilter(doc, clause))) return false;
+            continue;
+        }
+        if (key === '$or' && Array.isArray(expected)) {
+            if (!expected.some((clause) => matchesFilter(doc, clause))) return false;
+            continue;
+        }
         const actual = getNestedValue(doc, key);
         if (expected && typeof expected === 'object' && !Array.isArray(expected) && !(expected instanceof ObjectId)) {
             if ('$in' in expected) {
@@ -74,7 +105,11 @@ function matchesFilter(doc: Record<string, any>, filter: Record<string, any>): b
                 continue;
             }
             if ('$ne' in expected) {
-                if (actual === expected.$ne) return false;
+                if (Array.isArray(actual)) {
+                    if (actual.includes(expected.$ne)) return false;
+                } else if (actual === expected.$ne) {
+                    return false;
+                }
                 continue;
             }
         }
@@ -178,7 +213,7 @@ const fakeDocumentColl = {
         if (!target) return { matchedCount: 0, modifiedCount: 0 };
         if (update.$set) {
             for (const [field, value] of Object.entries(update.$set)) {
-                target[field] = cloneValue(value);
+                setNestedValue(target, field, cloneValue(value));
             }
         }
         if (update.$unset) {
@@ -193,10 +228,26 @@ const fakeDocumentColl = {
         }
         return { matchedCount: 1, modifiedCount: 1 };
     },
-    async findOneAndUpdate(filter: Record<string, any>, update: Record<string, any>) {
-        const res = await fakeDocumentColl.updateOne(filter, update);
-        if (!res.matchedCount) return null;
-        return fakeDocumentColl.findOne(filter);
+    async findOneAndUpdate(filter: Record<string, any>, update: Record<string, any>, options?: { projection?: Record<string, number> }) {
+        updateOneCalls.push({ filter: cloneValue(filter), update: cloneValue(update) });
+        const target = [...problemStore.values()].find((doc) => matchesFilter(doc, filter));
+        if (!target) return null;
+        if (update.$set) {
+            for (const [field, value] of Object.entries(update.$set)) {
+                setNestedValue(target, field, cloneValue(value));
+            }
+        }
+        if (update.$unset) {
+            for (const field of Object.keys(update.$unset)) {
+                delete target[field];
+            }
+        }
+        if (update.$inc) {
+            for (const [field, delta] of Object.entries(update.$inc)) {
+                target[field] = (Number(target[field]) || 0) + Number(delta);
+            }
+        }
+        return applyProjection(target, options?.projection);
     },
 };
 
@@ -506,6 +557,34 @@ describe('problem-self-check backend', () => {
         updateOneCalls.length = 0;
         userStore.set(100, { _id: 100, uname: 'author100' });
         userStore.set(200, { _id: 200, uname: 'manager200' });
+        (global as any).Hydro = (global as any).Hydro || {};
+        (global as any).Hydro.model = (global as any).Hydro.model || {};
+        (global as any).Hydro.model.permits = {
+            async prepareProblemWriteClaim() {
+                return undefined;
+            },
+            async loadAclForUser(_domainId: string, uid: number) {
+                return {
+                    permitPids: new Set(uid === 100 || uid === 300 ? [1001] : []),
+                    authoredPids: new Set(uid === 100 ? [1001] : []),
+                    maintainedPids: new Set<number>(),
+                    dataContributionPids: new Set(uid === 101 ? [1001] : []),
+                    tagContributionPids: new Set(uid === 301 ? [1001] : []),
+                    problemCapabilitiesByPid: new Map(),
+                    fencedPids: new Set<number>(),
+                    ownsLegacyProblems: false,
+                };
+            },
+        };
+        (global as any).Hydro.model.pidNamespaces = {
+            async loadAclForUser(_domainId: string, uid: number) {
+                return {
+                    authorNamespaceIds: new Set(uid === 100 ? ['builtin:self'] : []),
+                    managerNamespaceIds: new Set(uid === 200 ? ['builtin:self'] : []),
+                    editAllNamespaceIds: new Set(uid === 102 ? ['builtin:self'] : []),
+                };
+            },
+        };
     });
 
     describe('shared @hydrooj/common sample extraction', () => {
@@ -548,7 +627,12 @@ describe('problem-self-check backend', () => {
             const dataContributor = makeActor({ _id: 101, _dataContributionPids: new Set([1001]) });
             const namespaceEditAll = makeActor({ _id: 102, _pidNamespaceEditAllIds: new Set(['builtin:self']) });
             const namespaceManager = makeActor({ _id: 200, _pidNamespaceManagerIds: new Set(['builtin:self']) });
-            const pureVerifier = makeActor({ _id: 300, _permitPids: new Set([1001]) });
+            const verifier = makeActor({ _id: 300, _permitPids: new Set([1001]) });
+            const viewerOnly = makeActor({
+                _id: 302,
+                _permitPids: new Set([1001]),
+                _problemCapabilitiesByPid: new Map([[1001, new Set(['view_statement'])]]),
+            });
             const tagContributor = makeActor({ _id: 301, _tagContributionPids: new Set([1001]) });
             const student = makeActor({ _id: 400, hasPerm: (p) => p === PERM.PERM_VIEW_PROBLEM || p === PERM.PERM_SUBMIT_PROBLEM });
 
@@ -558,13 +642,15 @@ describe('problem-self-check backend', () => {
                 assert.equal(problemAccessMod.canRunProblemSelfCheck(editor, pdoc), true);
             }
 
-            // Namespace manager: read-only + run_self_check only
-            assert.equal(problemAccessMod.canViewProblemSelfCheck(namespaceManager, pdoc), true);
-            assert.equal(problemAccessMod.canEditProblemReferenceSolution(namespaceManager, pdoc), false);
-            assert.equal(problemAccessMod.canRunProblemSelfCheck(namespaceManager, pdoc), true);
+            // Namespace manager and verifier (view_data): read-only + run_self_check only, never edit referenceSolution
+            for (const readOnlyRunner of [namespaceManager, verifier]) {
+                assert.equal(problemAccessMod.canViewProblemSelfCheck(readOnlyRunner, pdoc), true);
+                assert.equal(problemAccessMod.canEditProblemReferenceSolution(readOnlyRunner, pdoc), false);
+                assert.equal(problemAccessMod.canRunProblemSelfCheck(readOnlyRunner, pdoc), true);
+            }
 
-            // Pure verifier, tag-only contributor, student: strictly denied
-            for (const denied of [pureVerifier, tagContributor, student]) {
+            // Statement-only viewer, tag-only contributor, student: strictly denied
+            for (const denied of [viewerOnly, tagContributor, student]) {
                 assert.equal(problemAccessMod.canViewProblemSelfCheck(denied, pdoc), false);
                 assert.equal(problemAccessMod.canEditProblemReferenceSolution(denied, pdoc), false);
                 assert.equal(problemAccessMod.canRunProblemSelfCheck(denied, pdoc), false);
@@ -1303,6 +1389,20 @@ describe('problem-self-check backend', () => {
                         maintainedPids: new Set<number>(),
                         dataContributionPids: new Set<number>(),
                         tagContributionPids: new Set<number>(),
+                        problemCapabilitiesByPid: new Map([[1001, new Set(['view_statement'])]]),
+                        fencedPids: new Set<number>(),
+                        ownsLegacyProblems: false,
+                    },
+                ],
+                [
+                    305,
+                    {
+                        permitPids: new Set([1001]),
+                        authoredPids: new Set<number>(),
+                        maintainedPids: new Set<number>(),
+                        dataContributionPids: new Set<number>(),
+                        tagContributionPids: new Set<number>(),
+                        problemCapabilitiesByPid: new Map([[1001, new Set(['view_statement', 'view_data', 'submit_verify'])]]),
                         fencedPids: new Set<number>(),
                         ownsLegacyProblems: false,
                     },
@@ -1312,8 +1412,12 @@ describe('problem-self-check backend', () => {
                 [100, { authorNamespaceIds: new Set(['builtin:self']), managerNamespaceIds: new Set<string>(), editAllNamespaceIds: new Set<string>() }],
                 [200, { authorNamespaceIds: new Set<string>(), managerNamespaceIds: new Set(['builtin:self']), editAllNamespaceIds: new Set<string>() }],
                 [300, { authorNamespaceIds: new Set<string>(), managerNamespaceIds: new Set<string>(), editAllNamespaceIds: new Set<string>() }],
+                [305, { authorNamespaceIds: new Set<string>(), managerNamespaceIds: new Set<string>(), editAllNamespaceIds: new Set<string>() }],
             ]);
             (global as any).Hydro.model.permits = {
+                async prepareProblemWriteClaim() {
+                return undefined;
+            },
                 async loadAclForUser(_domainId: string, uid: number) {
                     return aclByUid.get(uid);
                 },
@@ -1343,10 +1447,28 @@ describe('problem-self-check backend', () => {
                 return inst;
             };
 
-            // Pure verifier is denied on both ProblemSelfCheckHandler and ProblemSelfCheckStatusHandler
-            const verifier = makeActor({ _id: 300, _permitPids: new Set([1001]) });
-            await assert.rejects(() => makeHandlerInstance(handlerMod.ProblemSelfCheckHandler, verifier).prepare());
-            await assert.rejects(() => makeHandlerInstance(handlerMod.ProblemSelfCheckStatusHandler, verifier).prepare());
+            // Statement-only viewer is denied on both ProblemSelfCheckHandler and ProblemSelfCheckStatusHandler
+            const viewerOnly = makeActor({
+                _id: 300,
+                _permitPids: new Set([1001]),
+                _problemCapabilitiesByPid: new Map([[1001, new Set(['view_statement'])]]),
+            });
+            await assert.rejects(() => makeHandlerInstance(handlerMod.ProblemSelfCheckHandler, viewerOnly).prepare());
+            await assert.rejects(() => makeHandlerInstance(handlerMod.ProblemSelfCheckStatusHandler, viewerOnly).prepare());
+
+            // Verifier (view_data) can view and run self-check, cannot save referenceSolution
+            const verifier = makeActor({
+                _id: 305,
+                _permitPids: new Set([1001]),
+                _problemCapabilitiesByPid: new Map([[1001, new Set(['view_statement', 'view_data', 'submit_verify'])]]),
+            });
+            const verifierHandler = makeHandlerInstance(handlerMod.ProblemSelfCheckHandler, verifier);
+            await verifierHandler.prepare();
+            await verifierHandler.get();
+            assert.equal(verifierHandler.response.body.problemAuthoringCapabilities.canViewSelfCheck, true);
+            assert.equal(verifierHandler.response.body.problemAuthoringCapabilities.canRunSelfCheck, true);
+            assert.equal(verifierHandler.response.body.problemAuthoringCapabilities.canEditReferenceSolution, false);
+            await assert.rejects(() => verifierHandler.postSaveReferenceSolution('cc.cc17o2', 'int main(){return 1;}'));
 
             // Author succeeds on GET /p/:pid/self-check; response.body.pdoc has NO referenceSolution/authorSelfCheck
             const author = makeActor({ _id: 100, _authoredPids: new Set([1001]) });

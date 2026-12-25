@@ -319,7 +319,7 @@ describe('sidebar entry gates', () => {
     expect(within(mainGroup()).getByRole('link', { name: '讨论' })).toHaveAttribute('href', '/discuss');
   });
 
-  it('hides 组队批次 and 协作 from a teacher and keeps the teaching entries', () => {
+  it('hides 组队批次 from a teacher while keeping 协作 and the teaching entries', () => {
     renderSidebar(true, 'main.html');
     const teaching = groupAt(0);
     expect(teaching.querySelector('p')?.textContent).toBe('教学');
@@ -329,8 +329,7 @@ describe('sidebar entry gates', () => {
     expect(within(teaching).getByRole('link', { name: '我的用户组' })).toHaveAttribute('href', '/user-groups');
     const nav = screen.getByRole('navigation', { name: '主导航' });
     expect(within(nav).queryByRole('link', { name: '组队批次' })).toBeNull();
-    expect(within(mainGroup()).queryByRole('link', { name: '协作' })).toBeNull();
-    expect(within(nav).queryByRole('link', { name: '协作' })).toBeNull();
+    expect(within(mainGroup()).getByRole('link', { name: '协作' })).toHaveAttribute('href', '/permits/inbox');
   });
 
   it('keeps 协作 for a student who is not a teacher', () => {

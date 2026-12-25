@@ -15,6 +15,18 @@
  *   - Anyone can view their own inbox (`PRIV_USER_PROFILE`).
  *   - Verifier-targeted users can revoke their own permit ("退出验题").
  */
+import {
+    inferProblemCollabPreset,
+    isProblemCollabPreset,
+    normalizeProblemCapabilities,
+    PROBLEM_CAPABILITIES,
+    PROBLEM_COLLAB_PRESET_CAPABILITIES,
+    resolveEffectiveProblemCapabilities,
+    resolvePermitRoleForPreset,
+    unionProblemCapabilities,
+    type ProblemCapability,
+    type ProblemCollabPreset,
+} from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { Context } from 'hydrooj';
 import {
@@ -98,7 +110,11 @@ function contestNotFound() {
 }
 
 function grantableProblemRoles(user: any, pdoc: any): PermitRole[] {
-    if (pdoc.authoringMode !== 'managed') return ProblemModel.canMaintainProblem(user, pdoc) ? ['verifier', 'maintainer'] : [];
+    if (pdoc.authoringMode !== 'managed') {
+        if (ProblemModel.canMaintainProblem(user, pdoc)) return ['verifier', 'maintainer'];
+        if (ProblemModel.canManageProblemCollaborators(user, pdoc)) return ['verifier'];
+        return [];
+    }
     if (ProblemModel.canManageProblemMaintainers(user, pdoc)) return [...PROBLEM_ROLES];
     if (ProblemModel.canManageProblemCollaborators(user, pdoc)) return ['verifier', 'author'];
     return [];
@@ -109,9 +125,100 @@ function canBulkAssignVerifier(user: any, pdoc: any): boolean {
 }
 
 function canRevokeProblemRole(user: any, pdoc: any, role: PermitRole): boolean {
-    if (pdoc.authoringMode !== 'managed') return ProblemModel.canMaintainProblem(user, pdoc);
     if (role === 'maintainer') return ProblemModel.canManageProblemMaintainers(user, pdoc);
     return ProblemModel.canManageProblemCollaborators(user, pdoc);
+}
+
+function parseOptionalCapabilitiesInput(
+    rawCapabilities: unknown,
+    rawPreset: unknown,
+    options: { requireSelection?: boolean; roleFallback?: PermitRole } = {},
+): { capabilities?: ProblemCapability[]; preset?: ProblemCollabPreset } {
+    const hasCaps =
+        rawCapabilities !== undefined &&
+        rawCapabilities !== null &&
+        (typeof rawCapabilities !== 'string' || rawCapabilities.trim() !== '');
+    const presetText = typeof rawPreset === 'string' ? rawPreset.trim() : '';
+    const hasPreset = presetText.length > 0;
+    if (!hasCaps && !hasPreset) {
+        if (options.requireSelection) {
+            throw new ValidationError('capabilities', null, localizedErrorText`请选择协作权限预设或至少一项原子能力`);
+        }
+        return {};
+    }
+    let preset: ProblemCollabPreset | undefined;
+    if (hasPreset) {
+        if (!isProblemCollabPreset(presetText)) {
+            throw new ValidationError('preset', null, localizedErrorText`无效的协作预设档位：${presetText}`);
+        }
+        preset = presetText;
+    }
+    let capabilities: ProblemCapability[];
+    if (hasCaps) {
+        let parsed: unknown = rawCapabilities;
+        if (typeof rawCapabilities === 'string') {
+            const trimmed = rawCapabilities.trim();
+            if (trimmed.startsWith('[')) {
+                try {
+                    parsed = JSON.parse(trimmed);
+                } catch {
+                    throw new ValidationError('capabilities', null, localizedErrorText`capabilities 必须是合法的能力数组`);
+                }
+            } else {
+                parsed = trimmed
+                    .split(',')
+                    .map((item) => item.trim())
+                    .filter(Boolean);
+            }
+        }
+        try {
+            capabilities = normalizeProblemCapabilities(parsed);
+        } catch (error) {
+            throw new ValidationError(
+                'capabilities',
+                null,
+                localizedErrorText`无效的题目协作能力：${error instanceof Error ? error.message : String(error)}`,
+            );
+        }
+    } else if (preset && preset !== 'custom') {
+        capabilities = [...PROBLEM_COLLAB_PRESET_CAPABILITIES[preset]];
+    } else {
+        throw new ValidationError('capabilities', null, localizedErrorText`自定义权限必须选择至少一项原子能力`);
+    }
+    const inferred = inferProblemCollabPreset(
+        capabilities,
+        preset === 'author' ? 'author' : preset === 'maintainer' ? 'maintainer' : options.roleFallback,
+    );
+    return { capabilities, preset: inferred };
+}
+
+async function hasOtherManagedAuthor(domainId: string, pid: number, targetUids: readonly number[]): Promise<boolean> {
+    const targetSet = new Set(targetUids);
+    const [canonical, sources] = await Promise.all([
+        permitsColl
+            .find({ domainId, pid, role: 'author', active: canonicalActiveFilter() })
+            .project({ uid: 1 })
+            .toArray(),
+        permitSourcesColl
+            .find({ domainId, pid, role: 'author', active: true })
+            .project({ uid: 1 })
+            .toArray(),
+    ]);
+    return [...canonical, ...sources].some((row) => !targetSet.has(row.uid));
+}
+
+function grantableProblemPresets(user: any, pdoc: any, hasActiveAuthor: boolean): ProblemCollabPreset[] {
+    const roles = grantableProblemRoles(user, pdoc);
+    if (!roles.length) return [];
+    const presets: ProblemCollabPreset[] = ['viewer', 'verifier', 'statement_editor', 'data_contributor', 'tag_contributor'];
+    if (pdoc.authoringMode === 'managed' && roles.includes('author') && !hasActiveAuthor) {
+        presets.push('author');
+    }
+    if (roles.includes('maintainer')) {
+        presets.push('maintainer');
+    }
+    presets.push('custom');
+    return presets;
 }
 
 /** Managed maintainer changes are accepted only under a publish claim. */
@@ -227,6 +334,8 @@ class ProblemPermitGrantHandler extends Handler {
     @param('role', Types.String)
     @param('note', Types.String, true)
     @param('requestId', Types.String, true)
+    @param('capabilities', Types.Any, true)
+    @param('preset', Types.String, true)
     async post(
         args: { domainId?: unknown },
         pid: number,
@@ -235,11 +344,17 @@ class ProblemPermitGrantHandler extends Handler {
         role: string,
         note: string,
         requestId: string | undefined,
+        rawCapabilities?: unknown,
+        rawPreset?: string,
     ) {
         const domainId = authoritativeDomainId(this, args);
         if (!PROBLEM_ROLES.includes(role as PermitRole)) {
             throw new ValidationError('role', null, localizedErrorText`role 必须是 verifier、author 或 maintainer`);
         }
+        const parsedCapSelection = parseOptionalCapabilitiesInput(rawCapabilities, rawPreset, {
+            requireSelection: false,
+            roleFallback: role as PermitRole,
+        });
         const targetUids = Array.from(
             new Set([...(uid ? [uid] : []), ...(uids || []).map((i) => +i)].filter((i) => Number.isSafeInteger(i) && i > 0)),
         ).sort((a, b) => a - b);
@@ -250,7 +365,7 @@ class ProblemPermitGrantHandler extends Handler {
             throw new ValidationError('uids', null, localizedErrorText`每次最多授予 ${MAX_PERMIT_GRANT_BATCH_SIZE} 个目标用户`);
         }
         const pdoc = await loadPermitProblem(domainId, pid, this.user);
-        assertManagedPermitBody(this, pdoc, ['uid', 'uids', 'role', 'note', 'requestId']);
+        assertManagedPermitBody(this, pdoc, ['uid', 'uids', 'role', 'note', 'requestId', 'capabilities', 'preset']);
         if (pdoc.authoringMode === 'managed' && targetUids.length !== 1) {
             await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new ValidationError('uids', null, localizedErrorText`托管题每次只能变更一个用户的角色`);
@@ -266,6 +381,13 @@ class ProblemPermitGrantHandler extends Handler {
             if (pdoc.authoringMode !== 'managed' && targetUid === pdoc.owner) {
                 throw new ValidationError('uid', null, localizedErrorText`不能给作者自己授权`);
             }
+        }
+        if (pdoc.authoringMode === 'managed' && role === 'author' && (await hasOtherManagedAuthor(domainId, pdoc.docId, targetUids))) {
+            throw new ValidationError(
+                'role',
+                null,
+                localizedErrorText`托管题仅允许存在唯一主创出题人，如需多人协作请授予细粒度编辑权限或由管理员先调整原出题人`,
+            );
         }
         const initialMaintainerInvolved =
             pdoc.authoringMode === 'managed' && (role === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, targetUids)));
@@ -287,6 +409,7 @@ class ProblemPermitGrantHandler extends Handler {
             targetUids.join(','),
         );
         let deniedInsideClaim = false;
+        let duplicateAuthorInsideClaim = false;
         await ProblemModel.withAuthorizedWriteClaim(
             domainId,
             pdoc.docId,
@@ -306,12 +429,22 @@ class ProblemPermitGrantHandler extends Handler {
                     deniedInsideClaim = true;
                     return;
                 }
+                if (
+                    currentPdoc.authoringMode === 'managed' &&
+                    role === 'author' &&
+                    (await hasOtherManagedAuthor(domainId, currentPdoc.docId, targetUids))
+                ) {
+                    duplicateAuthorInsideClaim = true;
+                    return;
+                }
                 // Persist the audit intent before the ACL mutation. A failed
                 // Oplog write must never leave a newly active role behind.
                 await OplogModel.log(this as any, 'problem.permit.grant', {
                     problemId: pdoc.docId,
                     targetUids,
                     role,
+                    ...(parsedCapSelection.preset ? { preset: parsedCapSelection.preset } : {}),
+                    ...(parsedCapSelection.capabilities ? { capabilities: parsedCapSelection.capabilities } : {}),
                     action: 'grant',
                     result: 'attempt',
                     requestId: mutationId,
@@ -321,6 +454,8 @@ class ProblemPermitGrantHandler extends Handler {
                 for (const targetUid of targetUids) {
                     await permitsModel.grant(domainId, pdoc.docId, targetUid, role as PermitRole, this.user._id, {
                         note,
+                        ...(parsedCapSelection.capabilities ? { capabilities: parsedCapSelection.capabilities } : {}),
+                        ...(parsedCapSelection.preset ? { preset: parsedCapSelection.preset } : {}),
                         requestId: `${mutationId}:${targetUid}`,
                         writeClaimRequestId: claim.requestId,
                     });
@@ -336,6 +471,13 @@ class ProblemPermitGrantHandler extends Handler {
             },
             { requestId: mutationId, capability: permitWriteCapability(initialMaintainerInvolved) },
         );
+        if (duplicateAuthorInsideClaim) {
+            throw new ValidationError(
+                'role',
+                null,
+                localizedErrorText`托管题仅允许存在唯一主创出题人，如需多人协作请授予细粒度编辑权限或由管理员先调整原出题人`,
+            );
+        }
         if (deniedInsideClaim) {
             await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new PermissionError(localizedErrorText`无权授予或覆盖该题目角色`);
@@ -1336,7 +1478,488 @@ class MyVerifyInboxHandler extends Handler {
     }
 }
 
+class ProblemCollaboratorsHandler extends Handler {
+    @param('pid', Types.UnsignedInt)
+    async get(args: { domainId?: unknown }, pid: number) {
+        const domainId = authoritativeDomainId(this, args);
+        const pdoc = await loadPermitProblem(domainId, pid, this.user);
+        const canManageCollaborators = ProblemModel.canManageProblemCollaborators(this.user, pdoc);
+        const canManageContributions = ProblemModel.canManageProblemContributions(this.user, pdoc);
+        const canManageMaintainers = ProblemModel.canManageProblemMaintainers(this.user, pdoc);
+        const [permits, contributions] = await Promise.all([
+            permitsModel.listForProblem(domainId, pdoc.docId),
+            permitsModel.listContributionsForProblem(domainId, pdoc.docId),
+        ]);
+        const isMember =
+            permits.some((row) => row.uid === this.user._id) ||
+            contributions.some((row) => row.uid === this.user._id && row.active);
+        const canViewList =
+            canManageCollaborators ||
+            canManageContributions ||
+            ProblemModel.canMaintainProblem(this.user, pdoc) ||
+            ProblemModel.canAuthorProblem(this.user, pdoc) ||
+            ProblemModel.canPublishProblem(this.user, pdoc) ||
+            isMember;
+        if (!canViewList) {
+            throw new PermissionError(localizedErrorText`无权查看此题目的协作者列表`);
+        }
+
+        const permitByUid = new Map(permits.map((row) => [row.uid, row]));
+        const contribByUid = new Map<number, typeof contributions>();
+        for (const row of contributions) {
+            const list = contribByUid.get(row.uid) || [];
+            list.push(row);
+            contribByUid.set(row.uid, list);
+        }
+        const memberUids = Array.from(new Set([...permitByUid.keys(), ...contribByUid.keys()])).sort((a, b) => a - b);
+        const collaborators = memberUids.map((memberUid) => {
+            const permit = permitByUid.get(memberUid) || null;
+            const memberContribs = contribByUid.get(memberUid) || [];
+            const activeScopes = memberContribs.filter((row) => row.active).map((row) => row.scope);
+            const effectiveCapabilities = resolveEffectiveProblemCapabilities(permit, activeScopes);
+            const preset: ProblemCollabPreset =
+                permit?.preset && !activeScopes.length
+                    ? permit.preset
+                    : inferProblemCollabPreset(effectiveCapabilities, permit?.role);
+            const isSelf = memberUid === this.user._id;
+            const canSelfRevoke = isSelf && !!permit && (pdoc.authoringMode !== 'managed' || permit.role !== 'maintainer');
+            const canRevokePermit = permit ? canRevokeProblemRole(this.user, pdoc, permit.role) : false;
+            const hasActiveContributions = activeScopes.length > 0;
+            const canRevoke = canRevokePermit || (hasActiveContributions && canManageContributions);
+            const latestGrant = permit
+                ? { grantedBy: permit.grantedBy, grantedAt: permit.grantedAt, note: permit.note || '' }
+                : {
+                      grantedBy: memberContribs[0]?.assignedBy || 0,
+                      grantedAt: memberContribs[0]?.assignedAt || new Date(0),
+                      note: memberContribs[0]?.note || '',
+                  };
+            return {
+                uid: memberUid,
+                permitId: permit ? String(permit._id) : null,
+                role: permit?.role || null,
+                preset,
+                capabilities: effectiveCapabilities,
+                viaContest: permit?.viaContest ? String(permit.viaContest) : null,
+                note: latestGrant.note,
+                grantedBy: latestGrant.grantedBy,
+                grantedAt: latestGrant.grantedAt,
+                canRevoke,
+                canSelfRevoke,
+                contributions: memberContribs.map((row) => ({
+                    _id: String(row._id),
+                    scope: row.scope,
+                    active: row.active,
+                    status: row.status,
+                    note: row.note || '',
+                    assignedBy: row.assignedBy,
+                    assignedAt: row.assignedAt,
+                    ...(row.firstCompletedAt ? { firstCompletedAt: row.firstCompletedAt } : {}),
+                    ...(row.lastCompletedAt ? { lastCompletedAt: row.lastCompletedAt } : {}),
+                })),
+            };
+        });
+
+        const hasActiveAuthor = permits.some((row) => row.role === 'author');
+        const grantableRoles = grantableProblemRoles(this.user, pdoc);
+        const grantablePresets = grantableProblemPresets(this.user, pdoc, hasActiveAuthor);
+        const uids = Array.from(
+            new Set([
+                ...permits.flatMap((row) => [row.uid, row.grantedBy]),
+                ...contributions.flatMap((row) => [row.uid, row.assignedBy, row.updatedBy]),
+            ]),
+        ).filter((id) => Number.isSafeInteger(id) && id > 0);
+        const udict = await UserModel.getList(domainId, uids);
+
+        this.response.body = {
+            collaborators,
+            permits,
+            contributions,
+            udict,
+            grantableRoles,
+            grantablePresets,
+            grantableCapabilities: [...PROBLEM_CAPABILITIES],
+            canManageCollaborators,
+            canManageContributions,
+            canManageMaintainers,
+            managed: pdoc.authoringMode === 'managed',
+            hasActiveAuthor,
+            structureRevision: pdoc.structureRevision,
+        };
+    }
+
+    @param('pid', Types.UnsignedInt)
+    @param('uid', Types.PositiveInt, true)
+    @param('uids', Types.CommaSeperatedArray, true)
+    @param('preset', Types.String, true)
+    @param('capabilities', Types.Any, true)
+    @param('contributionScopes', Types.String, true)
+    @param('note', Types.String, true)
+    @param('requestId', Types.String, true)
+    async post(
+        args: { domainId?: unknown },
+        pid: number,
+        uid: number | undefined,
+        uids: string[] | undefined,
+        rawPreset: string | undefined,
+        rawCapabilities: unknown,
+        rawContributionScopes: string | undefined,
+        note = '',
+        requestId?: string,
+    ) {
+        const domainId = authoritativeDomainId(this, args);
+        const pdoc = await loadPermitProblem(domainId, pid, this.user);
+        const managed = pdoc.authoringMode === 'managed';
+        assertManagedPermitBody(this, pdoc, ['uid', 'uids', 'preset', 'capabilities', 'contributionScopes', 'note', 'requestId']);
+        const targetUids = Array.from(
+            new Set([...(uid ? [uid] : []), ...(uids || []).map((i) => +i)].filter((i) => Number.isSafeInteger(i) && i > 0)),
+        ).sort((a, b) => a - b);
+        if (!targetUids.length) {
+            throw new ValidationError('uid', null, localizedErrorText`请选择至少一个目标用户`);
+        }
+        if (targetUids.length > MAX_PERMIT_GRANT_BATCH_SIZE) {
+            throw new ValidationError('uids', null, localizedErrorText`每次最多授予 ${MAX_PERMIT_GRANT_BATCH_SIZE} 个目标用户`);
+        }
+        if (managed && targetUids.length !== 1) {
+            throw new ValidationError('uids', null, localizedErrorText`托管题每次只能变更一个用户的协作权限`);
+        }
+
+        const requestedScopes = rawContributionScopes?.trim() ? parseContributionScopes(rawContributionScopes) : [];
+        if (requestedScopes.length && !ProblemModel.canManageProblemContributions(this.user, pdoc)) {
+            throw new PermissionError(localizedErrorText`无权分配此题目的贡献任务`);
+        }
+        const parsedSelection = parseOptionalCapabilitiesInput(rawCapabilities, rawPreset, { requireSelection: true });
+        let effectiveCapabilities = parsedSelection.capabilities!;
+        if (requestedScopes.includes('data')) {
+            effectiveCapabilities = unionProblemCapabilities([
+                effectiveCapabilities,
+                ['view_statement', 'view_data', 'submit_verify', 'edit_data'],
+            ]);
+        }
+        if (requestedScopes.includes('tag')) {
+            effectiveCapabilities = unionProblemCapabilities([effectiveCapabilities, ['view_statement', 'edit_metadata_tags']]);
+        }
+
+        const requestedPreset = parsedSelection.preset;
+        if (requestedPreset === 'author' && !managed) {
+            throw new ValidationError('preset', null, localizedErrorText`非托管题不支持主创出题人预设`);
+        }
+        const targetRole = resolvePermitRoleForPreset(requestedPreset, { managed });
+        const finalPreset: ProblemCollabPreset =
+            requestedPreset === 'author' || requestedPreset === 'maintainer'
+                ? requestedPreset
+                : inferProblemCollabPreset(effectiveCapabilities, targetRole);
+
+        const allowedRoles = grantableProblemRoles(this.user, pdoc);
+        if (!allowedRoles.includes(targetRole)) {
+            if (managed) await logManagedPermitDenied(this, pdoc, 'grant', targetRole);
+            throw new PermissionError(localizedErrorText`无权授予该题目协作权限`);
+        }
+        const targets = await UserModel.getList(domainId, targetUids);
+        for (const targetUid of targetUids) {
+            if (!targets[targetUid]) throw new ValidationError('uid', null, localizedErrorText`目标用户 ${targetUid} 不存在`);
+            if (!managed && targetUid === pdoc.owner) {
+                throw new ValidationError('uid', null, localizedErrorText`不能给作者自己授权`);
+            }
+        }
+        if (managed && targetRole === 'author' && (await hasOtherManagedAuthor(domainId, pdoc.docId, targetUids))) {
+            throw new ValidationError(
+                'preset',
+                null,
+                localizedErrorText`托管题仅允许存在唯一主创出题人，如需多人协作请授予细粒度编辑权限或由管理员先调整原出题人`,
+            );
+        }
+
+        const initialMaintainerInvolved =
+            managed && (targetRole === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, targetUids)));
+        if (
+            initialMaintainerInvolved &&
+            (!ProblemModel.canManageProblemMaintainers(this.user, pdoc) || !ProblemModel.canPublishProblem(this.user, pdoc))
+        ) {
+            await logManagedPermitDenied(this, pdoc, 'grant', targetRole);
+            throw new PermissionError(localizedErrorText`无权授予或覆盖该题目维护者权限`);
+        }
+
+        const mutationId = deriveAclRequestId(
+            requestId,
+            'problem-collaborator-grant',
+            domainId,
+            pdoc.docId,
+            targetRole,
+            finalPreset,
+            effectiveCapabilities.join(','),
+            targetUids.join(','),
+        );
+        let deniedInsideClaim = false;
+        let duplicateAuthorInsideClaim = false;
+        await ProblemModel.withAuthorizedWriteClaim(
+            domainId,
+            pdoc.docId,
+            this.user,
+            'permit-grant',
+            async (claim) => {
+                const currentPdoc = await ProblemModel.get(domainId, pdoc.docId);
+                if (!currentPdoc) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during collaborator grant`);
+                const currentAllowed = grantableProblemRoles(this.user, currentPdoc);
+                const maintainerInvolved = targetRole === 'maintainer' || (await targetHasMaintainerSource(domainId, currentPdoc.docId, targetUids));
+                if (
+                    !currentAllowed.includes(targetRole) ||
+                    (currentPdoc.authoringMode === 'managed' &&
+                        maintainerInvolved &&
+                        (!ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) || claim.capability !== 'publish'))
+                ) {
+                    deniedInsideClaim = true;
+                    return;
+                }
+                if (
+                    currentPdoc.authoringMode === 'managed' &&
+                    targetRole === 'author' &&
+                    (await hasOtherManagedAuthor(domainId, currentPdoc.docId, targetUids))
+                ) {
+                    duplicateAuthorInsideClaim = true;
+                    return;
+                }
+                await OplogModel.log(this as any, 'problem.permit.grant', {
+                    problemId: pdoc.docId,
+                    targetUids,
+                    role: targetRole,
+                    preset: finalPreset,
+                    capabilities: effectiveCapabilities,
+                    action: 'grant',
+                    result: 'attempt',
+                    requestId: mutationId,
+                });
+                for (const targetUid of targetUids) {
+                    await permitsModel.grant(domainId, pdoc.docId, targetUid, targetRole, this.user._id, {
+                        note,
+                        capabilities: effectiveCapabilities,
+                        preset: finalPreset,
+                        requestId: `${mutationId}:${targetUid}`,
+                        writeClaimRequestId: claim.requestId,
+                    });
+                }
+            },
+            { requestId: mutationId, capability: permitWriteCapability(initialMaintainerInvolved) },
+        );
+        if (duplicateAuthorInsideClaim) {
+            throw new ValidationError(
+                'preset',
+                null,
+                localizedErrorText`托管题仅允许存在唯一主创出题人，如需多人协作请授予细粒度编辑权限或由管理员先调整原出题人`,
+            );
+        }
+        if (deniedInsideClaim) {
+            if (managed) await logManagedPermitDenied(this, pdoc, 'grant', targetRole);
+            throw new PermissionError(localizedErrorText`无权授予或覆盖该题目协作权限`);
+        }
+
+        if (requestedScopes.length) {
+            const contribMutationBase = deriveContributionMutationId(
+                mutationId,
+                'problem-contribution-assign-collab',
+                domainId,
+                pdoc.docId,
+                targetUids.join(','),
+                requestedScopes.join(','),
+            );
+            await ProblemModel.withAuthorizedWriteClaim(
+                domainId,
+                pdoc.docId,
+                this.user,
+                'contribution-assign',
+                async (claim) => {
+                    const current = await ProblemModel.get(domainId, pdoc.docId);
+                    if (!current || !ProblemModel.canManageProblemContributions(this.user, current)) {
+                        throw new PermissionError(localizedErrorText`无权分配此题目的贡献任务`);
+                    }
+                    for (const targetUid of targetUids) {
+                        for (const scope of requestedScopes) {
+                            const scopeMutationId = `${contribMutationBase}:${targetUid}:${scope}`;
+                            await OplogModel.log(this as any, 'problem.contribution.assign', {
+                                problemId: pdoc.docId,
+                                targetUid,
+                                scope,
+                                note: note || '',
+                                requestId: scopeMutationId,
+                                result: 'attempt',
+                            });
+                            await permitsModel.assignContributionWithResult({
+                                domainId,
+                                pid: pdoc.docId,
+                                uid: targetUid,
+                                scope,
+                                actor: this.user._id,
+                                note,
+                                requestId: scopeMutationId,
+                                writeClaimRequestId: claim.requestId,
+                            });
+                        }
+                    }
+                },
+                { requestId: contribMutationBase, capability: 'contributions' },
+            );
+        }
+
+        const link = `/p/${pdoc.pid || pdoc.docId}`;
+        await runBounded(targetUids, MAX_PERMIT_NOTIFICATION_CONCURRENCY, async (targetUid) => {
+            const msg = `[krypton] 你被 ${this.user.uname} 邀请参与题目 ${pdoc.title} 协作（${finalPreset}）：${link}${note ? `\n附言：${note}` : ''}`;
+            try {
+                await MessageModel.send(this.user._id, targetUid, msg, MessageModel.FLAG_UNREAD);
+            } catch (error) {
+                logger.error(
+                    'collaborator notification failed requestId=%s domain=%s pid=%d uid=%d error=%s',
+                    mutationId,
+                    domainId,
+                    pdoc.docId,
+                    targetUid,
+                    error,
+                );
+            }
+        });
+
+        this.response.body = {
+            success: true,
+            count: targetUids.length,
+            requestId: mutationId,
+            role: targetRole,
+            preset: finalPreset,
+            capabilities: effectiveCapabilities,
+            contributionScopes: requestedScopes,
+        };
+    }
+}
+
+class ProblemCollaboratorsRevokeHandler extends Handler {
+    @param('pid', Types.UnsignedInt)
+    @param('uid', Types.PositiveInt)
+    @param('permitId', Types.ObjectId, true)
+    @param('revokeContributions', Types.Boolean, true)
+    @param('requestId', Types.String, true)
+    async post(
+        args: { domainId?: unknown },
+        pid: number,
+        uid: number,
+        permitId: ObjectId | undefined,
+        revokeContributions = true,
+        requestId?: string,
+    ) {
+        const domainId = authoritativeDomainId(this, args);
+        const pdoc = await loadPermitProblem(domainId, pid, this.user);
+        assertManagedPermitBody(this, pdoc, ['uid', 'permitId', 'revokeContributions', 'requestId']);
+        const row = permitId
+            ? await permitsColl.findOne({ domainId, _id: permitId, pid: pdoc.docId, uid, active: canonicalActiveFilter() })
+            : await permitsColl.findOne({ domainId, pid: pdoc.docId, uid, active: canonicalActiveFilter() });
+        const allContributions = await permitsModel.listContributionsForProblem(domainId, pdoc.docId);
+        const activeContributions = allContributions.filter((item) => item.uid === uid && item.active);
+        if (!row && !activeContributions.length) throw permitNotFound();
+        if (!row && (!revokeContributions || !ProblemModel.canManageProblemContributions(this.user, pdoc))) {
+            throw new PermissionError(localizedErrorText`无权撤销此题目的贡献任务`);
+        }
+
+        const isSelf = uid === this.user._id;
+        const mutationId = deriveAclRequestId(requestId, 'problem-collaborator-revoke', domainId, pdoc.docId, uid);
+
+        if (row) {
+            const canSelfRevoke = isSelf && (pdoc.authoringMode !== 'managed' || row.role !== 'maintainer');
+            const initialMaintainerInvolved = pdoc.authoringMode === 'managed' && (await targetHasMaintainerSource(domainId, pdoc.docId, [row.uid]));
+            const canManageInitialRole = initialMaintainerInvolved
+                ? ProblemModel.canManageProblemMaintainers(this.user, pdoc)
+                : canSelfRevoke || canRevokeProblemRole(this.user, pdoc, row.role);
+            if (!canManageInitialRole || (initialMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc))) {
+                if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'revoke', row.role);
+                throw new PermissionError(localizedErrorText`无权撤销该协作者权限`);
+            }
+            let deniedInsideClaim: PermitRole | null = null;
+            await ProblemModel.withAuthorizedWriteClaim(
+                domainId,
+                pdoc.docId,
+                this.user,
+                'permit-revoke',
+                async (claim) => {
+                    const [currentPdoc, currentRow] = await Promise.all([
+                        ProblemModel.get(domainId, pdoc.docId),
+                        permitsColl.findOne({ domainId, _id: row._id, pid: pdoc.docId, active: canonicalActiveFilter() }),
+                    ]);
+                    if (!currentPdoc) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during collaborator revoke`);
+                    if (!currentRow) return;
+                    const currentCanSelf = currentRow.uid === this.user._id && (currentPdoc.authoringMode !== 'managed' || currentRow.role !== 'maintainer');
+                    const maintainerInvolved = await targetHasMaintainerSource(domainId, currentPdoc.docId, [currentRow.uid]);
+                    const allowed =
+                        currentPdoc.authoringMode === 'managed' && maintainerInvolved
+                            ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) && claim.capability === 'publish'
+                            : currentCanSelf || canRevokeProblemRole(this.user, currentPdoc, currentRow.role);
+                    if (!allowed) {
+                        deniedInsideClaim = currentRow.role;
+                        return;
+                    }
+                    await OplogModel.log(this as any, 'problem.permit.revoke', {
+                        problemId: pdoc.docId,
+                        targetUid: currentRow.uid,
+                        role: currentRow.role,
+                        action: 'revoke',
+                        result: 'attempt',
+                        requestId: mutationId,
+                    });
+                    await permitsModel.revoke(domainId, currentRow._id, {
+                        requestId: mutationId,
+                        actor: this.user._id,
+                        writeClaimRequestId: claim.requestId,
+                    });
+                },
+                {
+                    requestId: mutationId,
+                    selfRevokeUid: canSelfRevoke && !initialMaintainerInvolved ? row.uid : undefined,
+                    capability: permitWriteCapability(initialMaintainerInvolved),
+                },
+            );
+            if (deniedInsideClaim) {
+                if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'revoke', deniedInsideClaim);
+                throw new PermissionError(localizedErrorText`无权撤销该协作者权限`);
+            }
+        }
+
+        if (revokeContributions && activeContributions.length && ProblemModel.canManageProblemContributions(this.user, pdoc)) {
+            const contribRevokeId = deriveContributionMutationId(mutationId, 'problem-contribution-revoke-collab', domainId, pdoc.docId, uid);
+            await ProblemModel.withAuthorizedWriteClaim(
+                domainId,
+                pdoc.docId,
+                this.user,
+                'contribution-revoke',
+                async (claim) => {
+                    const current = await ProblemModel.get(domainId, pdoc.docId);
+                    if (!current || !ProblemModel.canManageProblemContributions(this.user, current)) {
+                        throw new PermissionError(localizedErrorText`无权撤销此题目的贡献任务`);
+                    }
+                    for (const item of activeContributions) {
+                        const scopeRevokeId = `${contribRevokeId}:${item.scope}`;
+                        await OplogModel.log(this as any, 'problem.contribution.revoke', {
+                            problemId: pdoc.docId,
+                            targetUid: uid,
+                            scope: item.scope,
+                            requestId: scopeRevokeId,
+                            result: 'attempt',
+                        });
+                        await permitsModel.revokeContribution({
+                            domainId,
+                            pid: pdoc.docId,
+                            uid,
+                            scope: item.scope,
+                            actor: this.user._id,
+                            requestId: scopeRevokeId,
+                            writeClaimRequestId: claim.requestId,
+                        });
+                    }
+                },
+                { requestId: contribRevokeId, capability: 'contributions' },
+            );
+        }
+
+        this.response.body = { success: true, requestId: mutationId };
+    }
+}
+
 export function applyHandlers(ctx: Context) {
+    ctx.Route('problem_collaborators', '/p/:pid/collaborators', ProblemCollaboratorsHandler);
+    ctx.Route('problem_collaborators_revoke', '/p/:pid/collaborators/revoke', ProblemCollaboratorsRevokeHandler);
     ctx.Route('problem_permit_grant', '/p/:pid/permits', ProblemPermitGrantHandler);
     ctx.Route('problem_permit_revoke', '/p/:pid/permits/revoke', ProblemPermitRevokeHandler);
     ctx.Route('problem_contribution', '/p/:pid/contributions', ProblemContributionHandler);

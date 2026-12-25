@@ -8,6 +8,7 @@ export * from './lang';
 export * from './object-guards';
 export * from './objective';
 export * from './permission';
+export * from './problem-collaboration';
 export * from './problem-kind';
 export * from './problem-source';
 export * from './pta';

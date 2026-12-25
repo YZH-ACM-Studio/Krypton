@@ -62,9 +62,11 @@ interface ProblemManageDocument {
 }
 
 interface ProblemManageCapabilities {
+  canViewData?: boolean;
   canEditContent?: boolean;
   canEditData?: boolean;
   canEditTags?: boolean;
+  canEditMetadataTags?: boolean;
   canSubmitProblem?: boolean;
   canManageCollaborators?: boolean;
   canManageContributions?: boolean;
@@ -172,6 +174,7 @@ interface ProblemFileSectionProps {
   uploadConfirmationRequestId: string;
   setPreviewingTestdataFile: (file: ProblemManagedFile) => void;
   locale: string;
+  canEdit: boolean;
 }
 
 function FileSection({
@@ -192,6 +195,7 @@ function FileSection({
   uploadConfirmationRequestId,
   setPreviewingTestdataFile,
   locale,
+  canEdit,
 }: ProblemFileSectionProps) {
   return (
     <section id={type === 'testdata' ? 'testdata' : 'additional-files'} className="scroll-mt-24">
@@ -202,11 +206,16 @@ function FileSection({
             <FolderOpen className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
             <span className="min-w-0 truncate">{title}</span>
             <span className="shrink-0 text-fg-subtle tabular">({files.length})</span>
+            {!canEdit ? (
+              <Badge tone="neutral" variant="soft" size="sm">
+                只读
+              </Badge>
+            ) : null}
           </span>
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            {!reference && (
+            {canEdit && !reference && (
               <Button
                 type="button"
                 size="sm"
@@ -230,13 +239,13 @@ function FileSection({
                   <Download />
                   {downloadingType === type ? '准备下载…' : `下载 (${selected.size})`}
                 </Button>
-                {!reference && (
+                {canEdit && !reference && (
                   <Button size="sm" variant="secondary" onClick={() => startRename(selected, type)}>
                     <Pencil />
                     重命名
                   </Button>
                 )}
-                {!reference && (
+                {canEdit && !reference && (
                   <form method="post" onSubmit={(event) => guardedSubmit(event, `删除 ${selected.size} 个文件`, 'files-delete')}>
                     <input type="hidden" name="operation" value="delete_files" />
                     <input type="hidden" name="type" value={type} />
@@ -259,7 +268,7 @@ function FileSection({
             <Alert tone="danger">下载失败：{downloadError}</Alert>
           </div>
         ) : null}
-        {uploadTarget === type ? (
+        {canEdit && uploadTarget === type ? (
           <div className="border-t border-line-subtle p-4">
             <FileUploader
               endpoint={`${problemUrl}/files`}
@@ -341,6 +350,9 @@ export function ProblemFilesPage() {
   const problemUrl = replaceRouteTokens(bs.urls.problemDetail, { PID: String(pid) });
   const fileSection =
     typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('section') === 'additional' ? 'additional' : 'testdata';
+  const canEditData = capabilities.canEditData === true;
+  const canViewData = canEditData || capabilities.canViewData === true;
+  const canEditAdditional = canEditData || capabilities.canEditContent === true;
   const collaborationEnabled =
     capabilities.canManageCollaborators === true || capabilities.canManageContributions === true || capabilities.canPublish === true;
   const selfCheckEnabled =
@@ -426,8 +438,10 @@ export function ProblemFilesPage() {
       title={pdoc.title || String(pid)}
       pid={String(pid)}
       fileSection={fileSection}
-      editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true}
-      dataEnabled={capabilities.canEditData === true}
+      editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true || capabilities.canEditMetadataTags === true}
+      dataEnabled={canViewData}
+      dataReadOnly={!canEditData && canViewData}
+      additionalFilesEnabled={canViewData || capabilities.canEditContent === true}
       selfCheckEnabled={selfCheckEnabled}
       selfCheckSummary={selfCheckSummary}
       collaborationEnabled={collaborationEnabled}
@@ -487,6 +501,13 @@ export function ProblemFilesPage() {
 
         {reference ? <Alert tone="warning">此题目引用自其他题目，文件由源题目管理。</Alert> : null}
 
+        {fileSection === 'testdata' && !canEditData ? (
+          <Alert tone="info">当前为测试数据只读权限：可预览与下载测试数据文件，不能上传、重命名、删除或生成数据。</Alert>
+        ) : null}
+        {fileSection === 'additional' && !canEditAdditional ? (
+          <Alert tone="info">当前为附加文件只读权限：仅支持下载，不能上传、重命名或删除。</Alert>
+        ) : null}
+
         {fileSection === 'testdata' ? (
           <FileSection
             title="测试数据"
@@ -506,6 +527,7 @@ export function ProblemFilesPage() {
             uploadConfirmationRequestId={uploadConfirmationRequestId}
             setPreviewingTestdataFile={setPreviewingTestdataFile}
             locale={bs.locale}
+            canEdit={canEditData}
           />
         ) : (
           <FileSection
@@ -526,10 +548,11 @@ export function ProblemFilesPage() {
             uploadConfirmationRequestId={uploadConfirmationRequestId}
             setPreviewingTestdataFile={setPreviewingTestdataFile}
             locale={bs.locale}
+            canEdit={canEditAdditional}
           />
         )}
 
-        {fileSection === 'testdata' && !reference && testdata.length > 0 ? (
+        {fileSection === 'testdata' && canEditData && !reference && testdata.length > 0 ? (
           <Panel
             flush
             title={
@@ -596,6 +619,7 @@ export function ProblemFilesPage() {
             problemUrl={problemUrl}
             onClose={() => setPreviewingTestdataFile(null)}
             confirmWrite={dataGuard.confirm}
+            readOnly={!canEditData}
           />
         </Suspense>
       ) : null}

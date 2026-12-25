@@ -62,6 +62,8 @@ function sourceFromDoc(doc: any): PermitSource {
         grantedBy: doc.grantedBy,
         grantedAt: doc.grantedAt,
         note: doc.note || '',
+        ...(Array.isArray(doc.capabilities) ? { capabilities: doc.capabilities } : {}),
+        ...(doc.preset ? { preset: doc.preset } : {}),
     } as PermitSource;
 }
 
@@ -78,6 +80,8 @@ function canonicalFromDoc(doc: any): CanonicalPermit {
         grantedAt: normalized.grantedAt,
         viaContest,
         note: normalized.note || '',
+        ...(Array.isArray(normalized.capabilities) ? { capabilities: normalized.capabilities } : {}),
+        ...(normalized.preset ? { preset: normalized.preset } : {}),
     } as CanonicalPermit;
 }
 
@@ -267,15 +271,22 @@ export class MongoAclRepository implements AclServiceRepository {
             await permitSourcesColl.deleteOne(identity, this.options());
             return;
         }
+        const $set: Record<string, unknown> = {
+            role: fence.intent.role,
+            active: true,
+            grantedBy: fence.intent.grantedBy,
+            note: fence.intent.note,
+        };
+        const $unset: Record<string, ''> = {};
+        if (fence.intent.capabilities?.length) $set.capabilities = fence.intent.capabilities;
+        else $unset.capabilities = '';
+        if (fence.intent.preset) $set.preset = fence.intent.preset;
+        else $unset.preset = '';
         await permitSourcesColl.updateOne(
             identity,
             {
-                $set: {
-                    role: fence.intent.role,
-                    active: true,
-                    grantedBy: fence.intent.grantedBy,
-                    note: fence.intent.note,
-                },
+                $set,
+                ...(Object.keys($unset).length ? { $unset } : {}),
                 $setOnInsert: {
                     _id: new ObjectId(),
                     ...identity,
@@ -292,17 +303,24 @@ export class MongoAclRepository implements AclServiceRepository {
             await permitsColl.deleteOne(filter, this.options());
             return;
         }
+        const $set: Record<string, unknown> = {
+            role: expected.role,
+            active: true,
+            grantedBy: expected.grantedBy,
+            grantedAt: expected.grantedAt,
+            viaContest: expected.viaContest ? new ObjectId(expected.viaContest) : null,
+            note: expected.note,
+        };
+        const $unset: Record<string, ''> = {};
+        if (expected.capabilities?.length) $set.capabilities = expected.capabilities;
+        else $unset.capabilities = '';
+        if (expected.preset) $set.preset = expected.preset;
+        else $unset.preset = '';
         await permitsColl.updateOne(
             filter,
             {
-                $set: {
-                    role: expected.role,
-                    active: true,
-                    grantedBy: expected.grantedBy,
-                    grantedAt: expected.grantedAt,
-                    viaContest: expected.viaContest ? new ObjectId(expected.viaContest) : null,
-                    note: expected.note,
-                },
+                $set,
+                ...(Object.keys($unset).length ? { $unset } : {}),
                 $setOnInsert: { _id: new ObjectId(), ...filter },
             },
             { ...this.options(), upsert: true },
@@ -385,7 +403,7 @@ export class MongoAclRepository implements AclServiceRepository {
         const docs = await permitsColl
             .find(
                 { domainId, uid, active: canonicalActiveFilter() },
-                { ...this.options(), projection: { _id: 0, domainId: 1, uid: 1, active: 1, role: 1, pid: 1 } },
+                { ...this.options(), projection: { _id: 0, domainId: 1, uid: 1, active: 1, role: 1, pid: 1, capabilities: 1, preset: 1 } },
             )
             .toArray();
         return docs.map(canonicalFromDoc);

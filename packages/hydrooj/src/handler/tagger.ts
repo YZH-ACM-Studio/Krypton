@@ -191,6 +191,7 @@ function denyProblemAcl(user: any) {
         _maintainedPids: new Set<number>(),
         _dataContributionPids: new Set<number>(),
         _tagContributionPids: new Set<number>(),
+        _problemCapabilitiesByPid: new Map(),
         _aclFencedPids: new Set<number>(),
         _ownsLegacyProblems: false,
         _managedContainerPids: new Set<number>(),
@@ -271,9 +272,11 @@ function isConfirmedManagedProblem(pdoc: { authoringMode?: unknown; managedAutho
 
 /** Title apply uses the same actor split as problem edit, not a second title field. */
 function canApplyTaggerTitle(user: unknown, pdoc: Parameters<typeof problem.canMaintainProblem>[1]): boolean {
-    return isConfirmedManagedProblem(pdoc)
-        ? problem.canEditManagedFormalTitle(user as any, pdoc)
-        : problem.canMaintainProblem(user as any, pdoc);
+    if (isConfirmedManagedProblem(pdoc)) {
+        return problem.canEditManagedFormalTitle(user as any, pdoc);
+    }
+    if (problem.canMaintainProblem(user as any, pdoc)) return true;
+    return typeof problem.canEditProblemMetadata === 'function' ? problem.canEditProblemMetadata(user as any, pdoc) : false;
 }
 
 function canonicalProblemFields(pdoc: any) {

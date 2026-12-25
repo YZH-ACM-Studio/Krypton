@@ -1,3 +1,5 @@
+import type { ProblemCapability } from '@hydrooj/common';
+
 export interface LoadedProblemAcl {
     permitPids: Set<number>;
     authoredPids: Set<number>;
@@ -6,6 +8,7 @@ export interface LoadedProblemAcl {
     tagContributionPids: Set<number>;
     fencedPids: Set<number>;
     ownsLegacyProblems: boolean;
+    problemCapabilitiesByPid?: Map<number, ReadonlySet<ProblemCapability>>;
 }
 
 export interface LoadedPidNamespaceAcl {
@@ -97,6 +100,7 @@ export function resetProblemAcl(user: any): void {
     user._maintainedPids = new Set<number>();
     user._dataContributionPids = new Set<number>();
     user._tagContributionPids = new Set<number>();
+    user._problemCapabilitiesByPid = new Map<number, ReadonlySet<ProblemCapability>>();
     user._aclFencedPids = new Set<number>();
     user._ownsLegacyProblems = false;
     user._managedContainerPids = new Set<number>();
@@ -148,7 +152,8 @@ export async function preloadProblemAcl(
             !(loaded?.dataContributionPids instanceof Set) ||
             !(loaded?.tagContributionPids instanceof Set) ||
             !(loaded?.fencedPids instanceof Set) ||
-            typeof loaded?.ownsLegacyProblems !== 'boolean'
+            typeof loaded?.ownsLegacyProblems !== 'boolean' ||
+            (loaded?.problemCapabilitiesByPid !== undefined && !(loaded.problemCapabilitiesByPid instanceof Map))
         ) {
             throw new TypeError('ACL preload returned an invalid snapshot');
         }
@@ -167,6 +172,7 @@ export async function preloadProblemAcl(
         user._maintainedPids = loaded.maintainedPids;
         user._dataContributionPids = loaded.dataContributionPids;
         user._tagContributionPids = loaded.tagContributionPids;
+        user._problemCapabilitiesByPid = loaded.problemCapabilitiesByPid ?? new Map<number, ReadonlySet<ProblemCapability>>();
         user._aclFencedPids = loaded.fencedPids;
         user._ownsLegacyProblems = loaded.ownsLegacyProblems;
         user._managedContainerPids = managedContainerPids;

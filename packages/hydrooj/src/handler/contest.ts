@@ -160,6 +160,23 @@ function unrankRosterRule(tdoc: Tdoc): string {
     return config ? contest.usesAcmScoring(tdoc) ? 'acm' : 'ioi' : tdoc.rule;
 }
 
+function assertContestAuthorizationGroupsInScope(
+    setConfig: ReturnType<typeof storedSetConfigOrNull>,
+    participantScopeMode: 'none' | 'groups' | 'schools',
+    participantGroupIds: readonly ObjectId[],
+): void {
+    const authGroups = setConfig?.settings.authorization?.groups;
+    if (!setConfig || participantScopeMode !== 'groups' || !authGroups?.length) return;
+    const allowed = new Set(participantGroupIds.map((gid) => gid.toHexString()));
+    if (authGroups.some((entry) => !allowed.has(entry.groupId))) {
+        throw new ValidationError(
+            'authorization.groups',
+            null,
+            localizedErrorText`分组权限中包含不在参与范围内的用户组，请先清理后再保存。`,
+        );
+    }
+}
+
 type ProjectStudentPdict = (
     handler: Handler,
     pdict: Record<string | number, Record<string, unknown>>,
@@ -2103,6 +2120,9 @@ export class ContestEditHandler extends Handler {
                 next: gids,
                 unrestricted,
             });
+        }
+        if (!creatingContest && setConfig) {
+            assertContestAuthorizationGroupsInScope(setConfig, participantScopeMode, gids);
         }
 
         const audience = { _code, participantScopeMode, participantSchoolIds: sids, participantGroupIds: gids };

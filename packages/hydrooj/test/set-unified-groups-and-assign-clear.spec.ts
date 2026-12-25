@@ -2,7 +2,7 @@ import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { after, beforeEach, describe, it } from 'node:test';
 import { createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
-import { ValidationError } from '../src/error';
+import { PermissionError, ValidationError } from '../src/error';
 import type { Tdoc } from '../src/interface';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
 import { withStudentDirectory, type StudentDirectoryGroup, type StudentDirectorySchool } from '../src/service/student-directory';
@@ -57,10 +57,14 @@ const teachWorkbenchLibTarget = require.resolve('../src/lib/teach-workbench.ts')
 const busPath = require.resolve('../src/service/bus.ts');
 const dbPath = require.resolve('../src/service/db.ts');
 const contestModelPath = require.resolve('../src/model/contest.ts');
+const contestTeamBatchPath = require.resolve('../src/model/contest-team-batch.ts');
 
 let currentDoc: Tdoc;
 const editWrites: Array<Partial<Tdoc>> = [];
 const oplogCalls: Array<{ type: string; data: unknown }> = [];
+const plannedBatchCalls: Array<{ domainId: string; contestId: ObjectId; nextBatchId: ObjectId | null; expectedBatchId: ObjectId | null }> = [];
+const clearBatchCalls: Array<{ domainId: string; contestId: ObjectId }> = [];
+let allowManageTeamBatches = true;
 
 const busStub = {
     parallel: async () => undefined,
@@ -306,9 +310,36 @@ async function capture(work: Promise<unknown>): Promise<unknown> {
     }
 }
 
+after(() => {
+    Module._load = originalLoad;
+    delete require.cache[contestTeamBatchPath];
+});
+
 beforeEach(() => {
     editWrites.length = 0;
     oplogCalls.length = 0;
+    plannedBatchCalls.length = 0;
+    clearBatchCalls.length = 0;
+    allowManageTeamBatches = true;
+    require.cache[contestTeamBatchPath] = {
+        id: contestTeamBatchPath,
+        filename: contestTeamBatchPath,
+        loaded: true,
+        exports: {
+            canManageTeamBatches: () => allowManageTeamBatches,
+            async setContestPlannedBatch(
+                d: string,
+                cid: ObjectId,
+                nextBatchId: ObjectId | null,
+                expectedBatchId: ObjectId | null,
+            ) {
+                plannedBatchCalls.push({ domainId: d, contestId: cid, nextBatchId, expectedBatchId });
+            },
+            async clearContestTeamBatchPointers(d: string, cid: ObjectId) {
+                clearBatchCalls.push({ domainId: d, contestId: cid });
+            },
+        },
+    } as NodeModule;
     currentDoc = {
         _id: setId,
         docId: setId,
@@ -576,6 +607,82 @@ describe('Unified set-settings audience + authorization, school scope, legacyAss
                 origin: 'classsignin',
             });
             expect(tBody.groups).to.deep.equal(sg);
+        });
+    });
+
+    it('blocks switching participationMode to team when unrankRoster is enabled on SetSettingsHandler', async () => {
+        await withStudentDirectory(makeDirectory(), async () => {
+            const acmConfig = createDraftConfig('contest');
+            acmConfig.settings.codePolicy = 'acm';
+            currentDoc.rule = 'contest';
+            currentDoc.setConfig = acmConfig;
+            currentDoc.unrankRosterEnabled = true;
+            currentDoc.unrankRosterUids = [studentUid];
+
+            const err = await capture(makeSettingsHandler('set_settings', {
+                expectedRevision: 1,
+                settings: acmConfig.settings,
+                audience: {
+                    participantScopeMode: 'groups',
+                    participantGroupIds: [ownGroupId.toHexString()],
+                    participationMode: 'team',
+                    participationRevision: 0,
+                },
+            }).post(domainId, 'exam', setId.toHexString()));
+
+            expect(err).to.be.instanceOf(ValidationError);
+            expect((err as InstanceType<typeof ValidationError>).params[0]).to.equal('rule');
+            expect(String((err as InstanceType<typeof ValidationError>).params[2])).to.include('指定打星名单');
+            expect(editWrites).to.have.length(0);
+        });
+    });
+
+    it('checks canManageTeamBatches and unbinds plannedTeamBatchId when switching from team back to individual via SetSettingsHandler', async () => {
+        await withStudentDirectory(makeDirectory(), async () => {
+            const plannedBatchId = new ObjectId('66d290000000000000000001');
+            const acmConfig = createDraftConfig('contest');
+            acmConfig.settings.codePolicy = 'acm';
+            currentDoc.rule = 'contest';
+            currentDoc.setConfig = acmConfig;
+            currentDoc.participationMode = 'team';
+            currentDoc.plannedTeamBatchId = plannedBatchId;
+            delete currentDoc.teamBatchId;
+
+            // 1. Actor without canManageTeamBatches is rejected BEFORE any contest.edit write
+            allowManageTeamBatches = false;
+            const errPerm = await capture(makeSettingsHandler('set_settings', {
+                expectedRevision: 1,
+                settings: acmConfig.settings,
+                audience: {
+                    participantScopeMode: 'groups',
+                    participantGroupIds: [ownGroupId.toHexString()],
+                    participationMode: 'individual',
+                    participationRevision: 0,
+                },
+            }).post(domainId, 'exam', setId.toHexString()));
+            expect(errPerm).to.be.instanceOf(PermissionError);
+            expect(editWrites).to.have.length(0);
+            expect(plannedBatchCalls).to.have.length(0);
+
+            // 2. Actor with canManageTeamBatches succeeds and unbinds plannedTeamBatchId
+            allowManageTeamBatches = true;
+            await makeSettingsHandler('set_settings', {
+                expectedRevision: 1,
+                settings: acmConfig.settings,
+                audience: {
+                    participantScopeMode: 'groups',
+                    participantGroupIds: [ownGroupId.toHexString()],
+                    participationMode: 'individual',
+                    participationRevision: 0,
+                },
+            }).post(domainId, 'exam', setId.toHexString());
+            expect(editWrites).to.have.length(1);
+            expect(clearBatchCalls).to.have.length(0);
+            expect(plannedBatchCalls).to.have.length(1);
+            expect(plannedBatchCalls[0].domainId).to.equal(domainId);
+            expect(plannedBatchCalls[0].contestId.equals(setId)).to.equal(true);
+            expect(plannedBatchCalls[0].nextBatchId).to.equal(null);
+            expect(plannedBatchCalls[0].expectedBatchId?.equals(plannedBatchId)).to.equal(true);
         });
     });
 });

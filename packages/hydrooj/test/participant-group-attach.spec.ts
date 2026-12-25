@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
+import { createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
 import type { StudentDirectoryGroup, StudentDirectorySchool } from '../src/service/student-directory';
@@ -807,6 +808,76 @@ describe('Participant group attach', { concurrency: false }, () => {
             caught = error;
         }
         expect((caught as Error).name).to.equal('StudentDirectoryUnavailableError');
+    });
+
+    it('rejects removing a group still referenced by setConfig.settings.authorization.groups on both legacy contest edit paths', async () => {
+        const draftConfig = createDraftConfig('exam');
+        draftConfig.settings.authorization = {
+            defaults: SET_DEFAULT_PERMISSIONS,
+            groups: [{ ...SET_DEFAULT_PERMISSIONS, groupId: otherId.toHexString(), records: 'list' }],
+        };
+        const contest = contestDocument([ownId, otherId], {
+            rule: 'exam',
+            setConfig: draftConfig,
+        } as unknown as Partial<ContestDocument>);
+        storedDocs.set(String(contest.docId), contest);
+
+        // 1. audienceOnly=true rejects stray authorization.groups
+        const errAudienceOnly = await rejection(() =>
+            using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({
+                domainId: 'forged-domain',
+                tid: contest.docId.toHexString(),
+                beginAtDate: '2099-01-01',
+                beginAtTime: '08:00',
+                duration: 2,
+                title: 'Contest',
+                content: 'Body',
+                rule: 'exam',
+                audienceOnly: true,
+                participantScopeMode: 'groups',
+                participantSchoolIds: [],
+                participantGroupIds: [ownId.toHexString()],
+            })),
+        );
+        expect(errAudienceOnly.params[0]).to.equal('authorization.groups');
+        expect(groupWrites).to.deep.equal([]);
+
+        // 2. Full postUpdate (audienceOnly=false) also rejects stray authorization.groups
+        const errFull = await rejection(() =>
+            using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({
+                domainId: 'forged-domain',
+                tid: contest.docId.toHexString(),
+                beginAtDate: '2099-01-01',
+                beginAtTime: '08:00',
+                duration: 2,
+                title: 'Contest',
+                content: 'Body',
+                rule: 'exam',
+                audienceOnly: false,
+                participantScopeMode: 'groups',
+                participantSchoolIds: [],
+                participantGroupIds: [ownId.toHexString()],
+            })),
+        );
+        expect(errFull.params[0]).to.equal('authorization.groups');
+        expect(groupWrites).to.deep.equal([]);
+
+        // 3. Keeping the authorized group succeeds
+        await using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({
+            domainId: 'forged-domain',
+            tid: contest.docId.toHexString(),
+            beginAtDate: '2099-01-01',
+            beginAtTime: '08:00',
+            duration: 2,
+            title: 'Contest',
+            content: 'Body',
+            rule: 'exam',
+            audienceOnly: true,
+            participantScopeMode: 'groups',
+            participantSchoolIds: [],
+            participantGroupIds: [ownId.toHexString(), otherId.toHexString()],
+        }));
+        expectGroups('edit', [ownId, otherId]);
     });
 
     it('stats and seat catalog still load the full group list and contest validates schools against staff scope', () => {

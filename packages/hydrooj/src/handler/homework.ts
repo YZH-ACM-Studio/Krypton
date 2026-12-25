@@ -315,6 +315,23 @@ function normalizeParticipantGroups(
     return { participantScopeMode: 'groups', participantGroupIds };
 }
 
+function assertHomeworkAuthorizationGroupsInScope(
+    setConfig: ReturnType<typeof storedSetConfigOrNull>,
+    participantScopeMode: 'none' | 'groups',
+    participantGroupIds: readonly ObjectId[],
+): void {
+    const authGroups = setConfig?.settings.authorization?.groups;
+    if (!setConfig || participantScopeMode !== 'groups' || !authGroups?.length) return;
+    const allowed = new Set(participantGroupIds.map((gid) => gid.toHexString()));
+    if (authGroups.some((entry) => !allowed.has(entry.groupId))) {
+        throw new ValidationError(
+            'authorization.groups',
+            null,
+            localizedErrorText`分组权限中包含不在参与范围内的用户组，请先清理后再保存。`,
+        );
+    }
+}
+
 async function checkedHomeworkParticipantGroups(
     domainId: string,
     actor: AttachActor & { hasPriv(...priv: number[]): boolean; hasPerm(...perm: bigint[]): boolean },
@@ -1224,6 +1241,7 @@ class HomeworkEditHandler extends Handler {
         if (setConfig && !endAtDate) {
             if (extensionDays !== 0) throw new ValidationError('endAtDate', 'endAtTime');
             const scope = await checkedHomeworkParticipantGroups(authoritativeDomainId, this.user, tdoc, participantScopeMode, participantGroupIds);
+            assertHomeworkAuthorizationGroupsInScope(setConfig, scope.participantScopeMode, scope.participantGroupIds);
             await assertSetBasicEdit(tdoc, scope);
             await contest.edit(authoritativeDomainId, tid, { ...scope, setAudienceConfirmed: true });
             logger.info('Homework audience updated domain=%s uid=%s tid=%s mode=%s groups=%d',
@@ -1269,6 +1287,9 @@ class HomeworkEditHandler extends Handler {
                   participantScopeMode,
                   participantGroupIds,
               );
+        if (tid && setConfig) {
+            assertHomeworkAuthorizationGroupsInScope(setConfig, participantScope.participantScopeMode, participantScope.participantGroupIds);
+        }
         if (!tid) {
             tid = await contest.add(authoritativeDomainId, title, content, this.user._id, 'homework', beginAt.toDate(), endAt.toDate(), pids, rated, {
                 penaltySince: penaltySince.toDate(),

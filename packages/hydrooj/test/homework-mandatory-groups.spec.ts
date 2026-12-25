@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { after, beforeEach, describe, it } from 'node:test';
-import { assertSetPublishable, createDraftConfig } from '@hydrooj/common';
+import { assertSetPublishable, createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
 import { withStudentDirectory, type StudentDirectoryGroup, type StudentDirectorySchool } from '../src/service/student-directory';
@@ -251,7 +251,7 @@ function makeTeacherHandler<T extends HandlerStub>(Ctor: new () => T, body: Reco
         _problemAclDomainId: domainId,
         _pidNamespaceAclLoaded: true,
         _pidNamespaceAclDomainId: domainId,
-        hasPerm: (...perms) => perms.every((perm) => perm === PERM.PERM_CREATE_HOMEWORK),
+        hasPerm: (...perms) => perms.every((perm) => perm === PERM.PERM_CREATE_HOMEWORK || perm === PERM.PERM_EDIT_HOMEWORK_SELF),
         hasPriv: () => false,
         own: (doc) => doc.owner === teacherUid,
     };
@@ -413,5 +413,63 @@ describe('Homework mandatory user groups and publish gate', () => {
         await publishOk.post!(domainId, 'homework', homeworkId.toHexString());
         expect(editCalls).to.have.length(1);
         expect(publishOk.response.body.publication).to.equal('published');
+    });
+
+    it('rejects removing a group still referenced by setConfig.settings.authorization.groups on both legacy homework edit paths', async () => {
+        await withStudentDirectory(makeDirectory(), async () => {
+            const draftConfig = createDraftConfig('homework');
+            draftConfig.settings.authorization = {
+                defaults: SET_DEFAULT_PERMISSIONS,
+                groups: [{ ...SET_DEFAULT_PERMISSIONS, groupId: otherGroupId.toHexString(), records: 'list' }],
+            };
+            currentHomework = {
+                _id: homeworkId,
+                docId: homeworkId,
+                domainId,
+                docType: 30,
+                owner: teacherUid,
+                maintainer: [],
+                rule: 'homework',
+                title: '带分组授权作业',
+                content: '',
+                beginAt: new Date('2099-10-10T08:00:00Z'),
+                endAt: new Date('2099-10-12T08:00:00Z'),
+                penaltySince: new Date('2099-10-12T08:00:00Z'),
+                penaltyRules: {},
+                pids: [],
+                assign: [],
+                participantScopeMode: 'groups',
+                participantGroupIds: [ownGroupId, otherGroupId],
+                setConfig: draftConfig,
+            };
+
+            const editor = makeTeacherHandler(hwRoutes.homework_edit);
+
+            // 1. Audience-only path (setConfig && !endAtDate) rejects stray authorization group
+            const errAudienceOnly = await capture(editor.postUpdate!(
+                domainId, homeworkId, '2099-10-10', '08:00', '2099-10-12', '23:59', 0, {},
+                '带分组授权作业', '', '', false, [], undefined, [], 'groups', [ownGroupId.toHexString()], undefined, 0,
+            ));
+            expect(errAudienceOnly).to.be.instanceOf(ValidationError);
+            expect((errAudienceOnly as InstanceType<typeof ValidationError>).params[0]).to.equal('authorization.groups');
+            expect(editCalls).to.have.length(0);
+
+            // 2. Full update path (with endAtDate/endAtTime) also rejects stray authorization group
+            const errFull = await capture(editor.postUpdate!(
+                domainId, homeworkId, '2099-10-10', '08:00', '2099-10-12', '23:59', 0, {},
+                '带分组授权作业', '', '', false, [], undefined, [], 'groups', [ownGroupId.toHexString()], undefined, 0,
+                undefined, undefined, undefined, false, '2099-10-12', '23:59',
+            ));
+            expect(errFull).to.be.instanceOf(ValidationError);
+            expect((errFull as InstanceType<typeof ValidationError>).params[0]).to.equal('authorization.groups');
+            expect(editCalls).to.have.length(0);
+
+            // 3. Keeping the authorized group succeeds
+            await editor.postUpdate!(
+                domainId, homeworkId, '2099-10-10', '08:00', '2099-10-12', '23:59', 0, {},
+                '带分组授权作业', '', '', false, [], undefined, [], 'groups', [ownGroupId.toHexString(), otherGroupId.toHexString()], undefined, 0,
+            );
+            expect(editCalls).to.have.length(1);
+        });
     });
 });

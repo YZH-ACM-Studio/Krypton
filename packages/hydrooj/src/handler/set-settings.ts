@@ -10,7 +10,8 @@ import {
 import { randomUUID } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
-import { localizedErrorText, ValidationError } from '../error';
+import { localizedErrorText, PermissionError, ValidationError } from '../error';
+import { assertUnrankRosterCanEnable, readUnrankRoster } from '../lib/contest-unrank-roster';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import {
@@ -630,6 +631,31 @@ class SetSettingsHandler extends Handler {
         const lockChanged = (loaded.tdoc.lockAt?.getTime() ?? null) !== (lockAt?.getTime() ?? null);
         const participationChanged = parsedAudience?.participationMode !== undefined
             && parsedAudience.participationMode !== getParticipationMode(loaded.tdoc);
+        if (readUnrankRoster(loaded.tdoc).kind !== 'off') {
+            const effectiveRosterRule = result.setConfig.settings.codePolicy === 'acm' ? 'acm' : 'ioi';
+            try {
+                assertUnrankRosterCanEnable(effectiveRosterRule, effectiveParticipationMode);
+            } catch (error) {
+                if (error instanceof ValidationError) {
+                    throw new ValidationError('rule', null, localizedErrorText`这场比赛已打开指定打星名单，请先关闭后再修改赛制或参赛方式。`);
+                }
+                throw error;
+            }
+        }
+        const existingTeamBatchId = loaded.tdoc.teamBatchId ? new ObjectId(loaded.tdoc.teamBatchId) : null;
+        const existingPlannedTeamBatchId = loaded.tdoc.plannedTeamBatchId ? new ObjectId(loaded.tdoc.plannedTeamBatchId) : null;
+        const shouldUnbindPlannedTeamBatch = Boolean(
+            participationChanged
+            && parsedAudience?.participationMode === 'individual'
+            && !existingTeamBatchId
+            && existingPlannedTeamBatchId,
+        );
+        if (shouldUnbindPlannedTeamBatch) {
+            const contestTeamBatch = require('../model/contest-team-batch') as typeof import('../model/contest-team-batch');
+            if (!contestTeamBatch.canManageTeamBatches(this.user)) {
+                throw new PermissionError(PERM.PERM_EDIT_CONTEST);
+            }
+        }
         const patch = {
             ...basicPatch,
             ...audiencePatch,
@@ -651,9 +677,16 @@ class SetSettingsHandler extends Handler {
                 : {}),
         };
         await contest.edit(loaded.domainId, loaded.id, patch, editOptions);
-        if (participationChanged && parsedAudience?.participationMode === 'individual' && loaded.tdoc.teamBatchId) {
-            const contestTeamBatch = require('../model/contest-team-batch') as typeof import('../model/contest-team-batch');
-            await contestTeamBatch.clearContestTeamBatchPointers(loaded.domainId, loaded.id, { user: this.user });
+        if (participationChanged && parsedAudience?.participationMode === 'individual') {
+            if (existingTeamBatchId) {
+                const contestTeamBatch = require('../model/contest-team-batch') as typeof import('../model/contest-team-batch');
+                await contestTeamBatch.clearContestTeamBatchPointers(loaded.domainId, loaded.id, { user: this.user });
+            } else if (existingPlannedTeamBatchId) {
+                const contestTeamBatch = require('../model/contest-team-batch') as typeof import('../model/contest-team-batch');
+                await contestTeamBatch.setContestPlannedBatch(loaded.domainId, loaded.id, null, existingPlannedTeamBatchId, {
+                    user: this.user,
+                });
+            }
         }
         if ((basic || candidate.endAt?.getTime() !== loaded.tdoc.endAt?.getTime()) && candidate.autoHide && candidate.endAt instanceof Date) {
             try {

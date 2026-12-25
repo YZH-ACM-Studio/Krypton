@@ -1,10 +1,24 @@
 import { isRecord, teachDocKind, type TeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
-import { localizeError, localizedErrorText, type LocalizedErrorText, PermissionError, ValidationError } from '../error';
+import {
+    CreateError as Err,
+    localizeError,
+    localizedErrorText,
+    type LocalizedErrorText,
+    PermissionError,
+    ValidationError,
+} from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
+import { resolveStaffSchoolScope, type StaffScopeActor } from '../lib/staff-school-scope';
 import { assertTeachManage, type TeachActor, type TeachDoc } from '../lib/teach-access';
-import { readProblemSchoolBank, readSchoolShared, type TeachSchoolShared } from '../lib/teach-fields';
+import {
+    normalizeSchoolShareIds,
+    parseTeachSchoolShared,
+    readProblemSchoolBank,
+    type TeachSchoolShared,
+} from '../lib/teach-fields';
 import { Logger } from '../logger';
+import { studentDirectory, type StudentDirectorySchool } from '../service/student-directory';
 import { PRIV } from './builtin';
 import * as document from './document';
 import { canToggleProblemSchoolBank, isProblemInSchoolBank, setProblemSchoolBank } from './problem-school-bank';
@@ -12,10 +26,35 @@ import user from './user';
 
 const logger = new Logger('teach-share');
 const DELETED_USER_NAME = '已删除的用户';
+const DELETED_SCHOOL_NAME = '已删除的学校';
+const OBJECT_ID_HEX = /^[0-9a-f]{24}$/i;
+
+export const NO_STAFF_SCHOOL_FOR_SHARE = 'NO_STAFF_SCHOOL_FOR_SHARE' as const;
+export const NO_STAFF_SCHOOL_FOR_SHARE_MESSAGE = '您尚未绑定所属学校，请改用『手动分享码』发给指定老师';
+
+export const NoStaffSchoolForShareError = Err(
+    NO_STAFF_SCHOOL_FOR_SHARE,
+    ValidationError,
+    NO_STAFF_SCHOOL_FOR_SHARE_MESSAGE,
+);
+
+export interface TeachShareSchoolOption {
+    id: string;
+    name: string;
+}
 
 export interface TeachShareState {
-    shared: { sharedAt: string; sharedByName: string } | null;
+    shared: {
+        sharedAt: string;
+        sharedByName: string;
+        schoolIds: string[];
+        schoolNames: string[];
+        legacyUnscoped: boolean;
+    } | null;
     canShare: boolean;
+    actorHasSchool: boolean;
+    isSystemAdmin: boolean;
+    availableSchools: TeachShareSchoolOption[];
     ownHiddenUnshared: Array<{ docId: number; pid: string; title: string }>;
     othersHiddenUnshared: Array<{ docId: number; pid: string; title: string; ownerName: string }>;
 }
@@ -40,6 +79,17 @@ interface ShareCommand {
     shared: boolean;
     shareOwnProblems: boolean | undefined;
     expectedOwnDocIds: number[] | undefined;
+    schoolIds: ObjectId[] | undefined;
+}
+
+type ScopedTeachActor = TeachActor & { parentSchoolId?: ObjectId[] };
+
+function staffActorOf(actor: TeachActor): StaffScopeActor {
+    const scoped = actor as ScopedTeachActor;
+    return {
+        _id: actor._id,
+        ...(Array.isArray(scoped.parentSchoolId) ? { parentSchoolId: scoped.parentSchoolId } : {}),
+    };
 }
 
 function teacherValidation(field: string, detail: LocalizedErrorText): never {
@@ -52,7 +102,7 @@ function positiveId(value: unknown): value is number {
 
 function readContainerShare(raw: unknown): TeachSchoolShared | null {
     try {
-        return readSchoolShared(raw);
+        return parseTeachSchoolShared(raw);
     } catch (error) {
         if (error instanceof TypeError && error.message === 'teach_school_shared_invalid') {
             teacherValidation('schoolShared', localizedErrorText`题目集的学校共享数据无效。`);
@@ -197,6 +247,11 @@ function sameIdSet(expected: readonly number[] | undefined, actual: readonly num
     return left.every((id, index) => id === right[index]);
 }
 
+function sameObjectIdList(left: readonly ObjectId[] | undefined, right: readonly ObjectId[]): boolean {
+    if (!left || left.length !== right.length) return false;
+    return left.every((id, index) => id.equals(right[index]));
+}
+
 function readExpectedDocIds(raw: unknown): number[] {
     if (!Array.isArray(raw)) teacherValidation('expectedOwnDocIds', localizedErrorText`题目集里的题刚刚有变化，请重新打开共享`);
     const ids: number[] = [];
@@ -205,6 +260,24 @@ function readExpectedDocIds(raw: unknown): number[] {
         ids.push(item);
     }
     return ids;
+}
+
+function readRequestedSchoolIds(raw: unknown): ObjectId[] {
+    if (!Array.isArray(raw)) teacherValidation('schoolIds', localizedErrorText`学校参数无效`);
+    if (raw.length === 0) teacherValidation('schoolIds', localizedErrorText`请至少选择一个要共享到的学校。`);
+    const ids: ObjectId[] = [];
+    for (const item of raw) {
+        if (item instanceof ObjectId) {
+            ids.push(item);
+            continue;
+        }
+        if (typeof item === 'string' && OBJECT_ID_HEX.test(item)) {
+            ids.push(new ObjectId(item));
+            continue;
+        }
+        teacherValidation('schoolIds', localizedErrorText`学校参数无效`);
+    }
+    return normalizeSchoolShareIds(ids, 'teach_school_shared_invalid');
 }
 
 function readCommand(body: unknown): ShareCommand {
@@ -218,7 +291,11 @@ function readCommand(body: unknown): ShareCommand {
     if (Object.hasOwn(body, 'expectedOwnDocIds') && body.expectedOwnDocIds !== undefined) {
         expectedOwnDocIds = readExpectedDocIds(body.expectedOwnDocIds);
     }
-    return { shared: body.shared, shareOwnProblems, expectedOwnDocIds };
+    let schoolIds: ObjectId[] | undefined;
+    if (Object.hasOwn(body, 'schoolIds') && body.schoolIds !== undefined) {
+        schoolIds = readRequestedSchoolIds(body.schoolIds);
+    }
+    return { shared: body.shared, shareOwnProblems, expectedOwnDocIds, schoolIds };
 }
 
 function othersList(problems: readonly ShareProblem[]): string {
@@ -237,30 +314,129 @@ async function clearSchoolShared(domainId: string, type: TeachType, id: ObjectId
     else await document.set(domainId, document.TYPE_CONTEST, id, undefined, unset);
 }
 
-function logShare(domainId: string, actorId: number, id: ObjectId, shared: boolean, stage: string, bankCount: number): void {
+function logShare(
+    domainId: string,
+    actorId: number,
+    id: ObjectId,
+    shared: boolean,
+    stage: string,
+    bankCount: number,
+    schoolCount = 0,
+): void {
     logger.info(
-        'Teach container school share domain=%s actor=%d id=%s shared=%s bankCount=%d stage=%s result=ok',
+        'Teach container school share domain=%s actor=%d id=%s shared=%s bankCount=%d schoolCount=%d stage=%s result=ok',
         domainId,
         actorId,
         id.toHexString(),
         shared,
         bankCount,
+        schoolCount,
         stage,
     );
 }
 
+async function loadSchoolContext(
+    domainId: string,
+    actor: TeachActor,
+): Promise<{
+    schools: StudentDirectorySchool[];
+    schoolNameByHex: Map<string, string>;
+    actorScope: ObjectId[];
+    isSystemAdmin: boolean;
+}> {
+    const listed = await studentDirectory().listSchools(domainId);
+    if (!Array.isArray(listed)) teacherValidation('schoolIds', localizedErrorText`学校数据无效。`);
+    const schools = listed
+        .filter((school) => school.domainId === domainId && school._id instanceof ObjectId)
+        .sort((left, right) => {
+            const leftHex = left._id.toHexString();
+            const rightHex = right._id.toHexString();
+            if (leftHex < rightHex) return -1;
+            if (leftHex > rightHex) return 1;
+            return 0;
+        });
+    const schoolNameByHex = new Map<string, string>();
+    for (const school of schools) schoolNameByHex.set(school._id.toHexString(), school.name);
+    const actorScope = await resolveStaffSchoolScope(domainId, staffActorOf(actor), { schools });
+    return {
+        schools,
+        schoolNameByHex,
+        actorScope,
+        isSystemAdmin: actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+    };
+}
+
+function resolveTargetSchoolIds(
+    context: {
+        schoolNameByHex: Map<string, string>;
+        actorScope: ObjectId[];
+        isSystemAdmin: boolean;
+    },
+    requested: ObjectId[] | undefined,
+): ObjectId[] {
+    if (!context.isSystemAdmin) {
+        if (context.actorScope.length === 0) {
+            throw new NoStaffSchoolForShareError('schoolIds');
+        }
+        if (requested === undefined) {
+            return normalizeSchoolShareIds(context.actorScope, 'teach_school_shared_invalid');
+        }
+        const allowed = new Set(context.actorScope.map((id) => id.toHexString()));
+        for (const id of requested) {
+            if (!allowed.has(id.toHexString())) {
+                teacherValidation('schoolIds', localizedErrorText`只能选择本人所属学校进行共享。`);
+            }
+        }
+        return requested;
+    }
+    if (!requested || requested.length === 0) {
+        teacherValidation('schoolIds', localizedErrorText`请至少选择一个要共享到的学校。`);
+    }
+    for (const id of requested) {
+        if (!context.schoolNameByHex.has(id.toHexString())) {
+            teacherValidation('schoolIds', localizedErrorText`学校不存在`);
+        }
+    }
+    return requested;
+}
+
 async function stateFor(domainId: string, actor: TeachActor, type: TeachType, doc: TeachDoc): Promise<TeachShareState> {
     const shared = readContainerShare(doc.schoolShared);
-    const classified = await classifyProblems(domainId, actor, type, doc);
+    const [classified, schoolContext] = await Promise.all([
+        classifyProblems(domainId, actor, type, doc),
+        loadSchoolContext(domainId, actor),
+    ]);
     const names = await namesFor(domainId, [
         ...classified.others.map((problem) => problem.owner),
         ...(shared ? [shared.sharedBy] : []),
     ]);
     const sharedByName = shared ? names.get(shared.sharedBy) : undefined;
     if (shared && !sharedByName) teacherValidation('schoolShared', localizedErrorText`题目集的学校共享数据无效。`);
+    const availableSchools: TeachShareSchoolOption[] = schoolContext.isSystemAdmin
+        ? schoolContext.schools.map((school) => ({ id: school._id.toHexString(), name: school.name }))
+        : schoolContext.actorScope
+            .map((schoolId) => {
+                const id = schoolId.toHexString();
+                const name = schoolContext.schoolNameByHex.get(id);
+                return name ? { id, name } : null;
+            })
+            .filter((item): item is TeachShareSchoolOption => item !== null);
+    const sharedSchoolIds = shared?.schoolIds ? shared.schoolIds.map((schoolId) => schoolId.toHexString()) : [];
+    const sharedSchoolNames = sharedSchoolIds.map((hex) => schoolContext.schoolNameByHex.get(hex) ?? DELETED_SCHOOL_NAME);
     return {
-        shared: shared && sharedByName ? { sharedAt: shared.sharedAt.toISOString(), sharedByName } : null,
+        shared: shared && sharedByName
+            ? {
+                sharedAt: shared.sharedAt.toISOString(),
+                sharedByName,
+                schoolIds: sharedSchoolIds,
+                schoolNames: sharedSchoolNames,
+                legacyUnscoped: shared.schoolIds === undefined,
+            }
+            : null,
         canShare: canShareContainer(actor, doc),
+        actorHasSchool: schoolContext.actorScope.length > 0,
+        isSystemAdmin: schoolContext.isSystemAdmin,
+        availableSchools,
         ownHiddenUnshared: classified.own.map((problem) => ({ docId: problem.docId, pid: problem.pid, title: problem.title })),
         othersHiddenUnshared: classified.others.map((problem) => ({
             docId: problem.docId,
@@ -295,6 +471,9 @@ export async function updateTeachShare(
         return loadTeachShareState(domainId, actor, type, id);
     }
 
+    const schoolContext = await loadSchoolContext(domainId, actor);
+    const targetSchoolIds = resolveTargetSchoolIds(schoolContext, command.schoolIds);
+
     const classified = await classifyProblems(domainId, actor, type, doc);
     if (classified.missing.length) teacherValidation('pids', localizedErrorText`题目不存在或已删除：${classified.missing.join('、')}`);
     if (classified.others.length) {
@@ -309,9 +488,14 @@ export async function updateTeachShare(
         teacherValidation('expectedOwnDocIds', localizedErrorText`题目集里的题刚刚有变化，请重新打开共享`);
     }
     if (ownDocIds.length) await setProblemSchoolBank(domainId, actor, ownDocIds, true);
-    if (!existing) {
+    const shouldWriteShare = !existing || !sameObjectIdList(existing.schoolIds, targetSchoolIds);
+    if (shouldWriteShare) {
         try {
-            await writeSchoolShared(domainId, type, id, { sharedBy: actor._id, sharedAt: new Date() });
+            await writeSchoolShared(domainId, type, id, {
+                sharedBy: actor._id,
+                sharedAt: new Date(),
+                schoolIds: targetSchoolIds,
+            });
         } catch (error) {
             logger.error(
                 'Teach container school share write failed domain=%s actor=%d id=%s docIds=%s pids=%s',
@@ -323,7 +507,9 @@ export async function updateTeachShare(
             );
             throw error;
         }
-        logShare(domainId, actor._id, id, true, 'set', ownDocIds.length);
-    } else if (ownDocIds.length) logShare(domainId, actor._id, id, true, 'bank', ownDocIds.length);
+        logShare(domainId, actor._id, id, true, existing ? 'update_scope' : 'set', ownDocIds.length, targetSchoolIds.length);
+    } else if (ownDocIds.length) {
+        logShare(domainId, actor._id, id, true, 'bank', ownDocIds.length, targetSchoolIds.length);
+    }
     return loadTeachShareState(domainId, actor, type, id);
 }

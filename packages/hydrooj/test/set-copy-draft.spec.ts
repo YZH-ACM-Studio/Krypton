@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
-import { assertSetCreateAllowed, legacyRuleCreateKind } from '@hydrooj/common';
+import { createRequire, type Module as NodeModule } from 'node:module';
+import { after, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { ObjectId } from 'mongodb';
+import { assertSetCreateAllowed, createDraftConfig, legacyRuleCreateKind, PERM, PRIV } from '@hydrooj/common';
+import { compileProgrammingStatement } from '../src/lib/programming-statement';
+import { templateSourceHash } from '../src/lib/problem-config';
 import { copiedDraftUpdate, selectCopiedDraftFields } from '../src/lib/set-publication';
+import { teachRoutes } from './helpers/teach-routes';
+
+const __filename = fileURLToPath(import.meta.url);
+const requireFromTest = createRequire(__filename);
+const hydroHost = global as unknown as { Hydro?: { model?: Record<string, unknown> } };
+hydroHost.Hydro ||= { model: {} };
+hydroHost.Hydro.model ||= {};
 
 const legacyHomework = {
     rule: 'homework',
@@ -113,5 +125,388 @@ describe('legacyRuleCreateKind', () => {
             () => assertSetCreateAllowed(rights, 'practice'),
             (error: unknown) => error instanceof TypeError && error.message === 'set_create_kind_forbidden',
         );
+    });
+});
+
+describe('SetDraftCreateHandler copy sanitization, ready gate, and setPoints cleanup', { concurrency: false }, () => {
+    const DOMAIN = 'set-draft-domain';
+    const SCHOOL_A = new ObjectId('64b0000000000000000000a1');
+    const SCHOOL_B = new ObjectId('64b0000000000000000000b2');
+    const OWNER = 7;
+    const COPIER_A = 9;
+    const COPIER_B = 10;
+
+    const contests = new Map<string, Record<string, unknown>>();
+    const problems = new Map<number, Record<string, unknown>>();
+    const editedPatches: Array<{ docId: ObjectId; patch: Record<string, unknown> }> = [];
+    const bankSelectionCalls: Array<{ domainId: string; pids: number[]; grandfathered: number[] }> = [];
+    let bankSelectionFailure: Error | null = null;
+    let addDraftCount = 0;
+
+    const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
+
+    function installStub(relativePath: string, exports: Record<string, unknown>): void {
+        const resolved = requireFromTest.resolve(relativePath);
+        replaced.push({ resolved, previous: requireFromTest.cache[resolved] });
+        requireFromTest.cache[resolved] = {
+            id: resolved,
+            filename: resolved,
+            loaded: true,
+            exports,
+        } as NodeModule;
+    }
+
+    function clearModule(relativePath: string): void {
+        const resolved = requireFromTest.resolve(relativePath);
+        replaced.push({ resolved, previous: requireFromTest.cache[resolved] });
+        delete requireFromTest.cache[resolved];
+    }
+
+    class DraftTestHandler {
+        user: Record<string, unknown> = {};
+        domain = { _id: DOMAIN };
+        response: { body?: unknown } = {};
+        checkPriv(...privs: number[]) {
+            const hasPriv = this.user.hasPriv as ((...p: number[]) => boolean) | undefined;
+            if (!hasPriv?.(...privs)) throw new Error('PrivilegeError');
+        }
+    }
+
+    const contestApi = {
+        RULES: { homework: { hidden: true }, exam: {}, acm: {}, oi: {} },
+        async get(domainId: string, id: ObjectId) {
+            const doc = contests.get(id.toHexString());
+            if (!doc || doc.domainId !== domainId) return null;
+            return doc;
+        },
+        async addDraft(domainId: string, owner: number, kind: string, title: unknown) {
+            addDraftCount += 1;
+            const docId = new ObjectId();
+            contests.set(docId.toHexString(), { domainId, docId, _id: docId, owner, rule: kind, title });
+            return docId;
+        },
+        async edit(domainId: string, docId: ObjectId, patch: Record<string, unknown>) {
+            editedPatches.push({ docId, patch });
+            const existing = contests.get(docId.toHexString());
+            if (existing && existing.domainId === domainId) Object.assign(existing, patch);
+            return existing ?? null;
+        },
+    };
+
+    const documentApi = {
+        TYPE_PROBLEM: 10,
+        TYPE_CONTEST: 30,
+        TYPE_TRAINING: 40,
+        getMulti(domainId: string, docType: number, query: Record<string, unknown>) {
+            const rows = docType === 10
+                ? [...problems.values()].filter((row) => {
+                    if (row.domainId !== domainId) return false;
+                    if (row.archivedAt) return false;
+                    const andList = Array.isArray(query.$and) ? query.$and : [];
+                    const idClause = andList.find((item) => item && typeof item === 'object' && 'docId' in item) as
+                        | { docId?: { $in?: number[] } }
+                        | undefined;
+                    if (idClause?.docId?.$in && !idClause.docId.$in.includes(Number(row.docId))) return false;
+                    return true;
+                })
+                : [];
+            return { async toArray() { return rows.map((row) => ({ ...row })); } };
+        },
+    };
+
+    const directoryApi = {
+        async listSchools(domainId: string) {
+            return domainId === DOMAIN
+                ? [
+                    { _id: SCHOOL_A, domainId: DOMAIN, name: '第一中学', staffUids: [OWNER, COPIER_A] },
+                    { _id: SCHOOL_B, domainId: DOMAIN, name: '第二中学', staffUids: [COPIER_B] },
+                ]
+                : [];
+        },
+        async findStudentByUserId() { return null; },
+    };
+
+    installStub('../src/model/contest.ts', { __esModule: true, ...contestApi, default: contestApi });
+    installStub('../src/model/document.ts', { __esModule: true, ...documentApi, default: documentApi });
+    installStub('../src/model/problem.ts', { __esModule: true, default: {} });
+    installStub('../src/model/training.ts', { __esModule: true });
+    installStub('../src/model/user.ts', { __esModule: true, default: {} });
+    installStub('../src/model/problem-access.ts', {
+        __esModule: true,
+        async assertProblemBankSelection(domainId: string, pids: number[], _user: unknown, grandfathered: number[] = []) {
+            bankSelectionCalls.push({ domainId, pids: [...pids], grandfathered: [...grandfathered] });
+            if (bankSelectionFailure) {
+                const err = bankSelectionFailure;
+                bankSelectionFailure = null;
+                throw err;
+            }
+        },
+    });
+    installStub('../src/service/student-directory.ts', {
+        __esModule: true,
+        studentDirectory: () => directoryApi,
+    });
+    installStub('../src/service/server.ts', {
+        __esModule: true,
+        Handler: DraftTestHandler,
+    });
+
+    clearModule('../src/lib/staff-school-scope.ts');
+    clearModule('../src/lib/teach-copy.ts');
+    clearModule('../src/handler/set-draft.ts');
+
+    const { routeNamed } = teachRoutes<DraftTestHandler & { post: (raw: unknown) => Promise<void> }>(
+        requireFromTest('../src/handler/set-draft.ts'),
+    );
+
+    after(() => {
+        for (const item of replaced.reverse()) {
+            if (item.previous) requireFromTest.cache[item.resolved] = item.previous;
+            else delete requireFromTest.cache[item.resolved];
+        }
+    });
+
+    beforeEach(() => {
+        contests.clear();
+        problems.clear();
+        editedPatches.length = 0;
+        bankSelectionCalls.length = 0;
+        bankSelectionFailure = null;
+        addDraftCount = 0;
+    });
+
+    function makeActor(uid: number) {
+        const perms = new Set<bigint>([
+            PERM.PERM_CREATE_HOMEWORK,
+            PERM.PERM_CREATE_CONTEST,
+            PERM.PERM_CREATE_PROBLEM,
+            PERM.PERM_VIEW_PROBLEM_BANK,
+        ]);
+        const privs = new Set<number>([PRIV.PRIV_USER_PROFILE]);
+        return {
+            _id: uid,
+            hasPerm: (...wanted: bigint[]) => wanted.some((perm) => perms.has(perm)),
+            hasPriv: (...wanted: number[]) => wanted.some((priv) => privs.has(priv)),
+            own: (doc: { owner: number; maintainer?: number[] }, exact?: boolean) =>
+                exact === true ? doc.owner === uid : doc.owner === uid || (doc.maintainer ?? []).includes(uid),
+            _problemAclLoaded: true,
+            _pidNamespaceAclLoaded: true,
+            _problemAclDomainId: DOMAIN,
+            _pidNamespaceAclDomainId: DOMAIN,
+            _aclFencedPids: new Set<number>(),
+            _maintainedPids: new Set<number>(),
+            _authoredPids: new Set<number>(),
+            _dataContributionPids: new Set<number>(),
+            _tagContributionPids: new Set<number>(),
+            _pidNamespaceManagerIds: new Set<string>(),
+            _pidNamespaceEditAllIds: new Set<string>(),
+            _ownsLegacyProblems: false,
+        };
+    }
+
+    async function postDraft(uid: number, raw: Record<string, unknown>) {
+        const route = routeNamed('set_draft_create');
+        const handler = new route.HandlerClass();
+        handler.user = makeActor(uid);
+        handler.domain = { _id: DOMAIN };
+        await handler.post(raw);
+        return handler.response.body as { id: string; kind: string };
+    }
+
+    it('pre-filters codeEvaluationStatus=draft, incomplete structured-v1, and excluded setPoints, calls assertProblemBankSelection, and sanitizes setConfig', async () => {
+        const fnSource = ['int solve() {', '  return 1;', '}', 'int main() { return solve(); }'].join('\n');
+        const completeStmt = {
+            schemaVersion: 1,
+            locale: 'zh-CN',
+            background: { state: 'absent', content: '' },
+            description: { state: 'present', content: '求和。' },
+            input: { state: 'present', content: '两个整数。' },
+            output: { state: 'present', content: '一个整数。' },
+            examples: { state: 'absent', items: [] },
+            hints: { state: 'absent', content: '' },
+        } as const;
+
+        problems.set(1, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 1,
+            pid: 'P1',
+            title: '完整结构化题',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: completeStmt,
+            content: compileProgrammingStatement(completeStmt),
+            config: { time: '1000ms', memory: '256m' },
+        });
+        problems.set(2, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 2,
+            pid: 'P2',
+            title: '函数草稿题',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'function',
+            codeEvaluationStatus: 'draft',
+            config: {
+                type: 'function',
+                score: 100,
+                langs: ['cc.cc17'],
+                template: {
+                    lang: 'cc.cc17',
+                    source: fnSource,
+                    sourceHash: templateSourceHash(fnSource),
+                    publicRanges: [{ startLine: 3, endLine: 4 }],
+                    regions: [{ id: 'r_draftfunc00000001', startLine: 0, endLine: 3, title: 'solve' }],
+                },
+                cases: [{ input: '1.in', output: '1.out' }],
+            },
+            data: [{ name: '1.in' }, { name: '1.out' }],
+        });
+        problems.set(3, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 3,
+            pid: 'P3',
+            title: '未完结结构化题',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: { ...completeStmt, background: { state: 'undecided', content: '' } },
+            content: 'raw',
+            config: { time: '1000ms', memory: '256m' },
+        });
+        problems.set(4, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 4,
+            pid: 'P4',
+            title: '原卷已剔除题',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'programming',
+        });
+
+        const base = createDraftConfig('homework');
+        const sourceId = new ObjectId();
+        contests.set(sourceId.toHexString(), {
+            domainId: DOMAIN,
+            docType: 30,
+            _id: sourceId,
+            docId: sourceId,
+            owner: OWNER,
+            rule: 'homework',
+            title: '原作业',
+            content: '原始说明',
+            pids: [1, 2, 3, 4],
+            schoolShared: { sharedBy: OWNER, sharedAt: new Date('2026-10-01T00:00:00.000Z'), schoolIds: [SCHOOL_A] },
+            setConfig: {
+                ...base,
+                publication: 'published',
+                revision: 5,
+                settings: {
+                    ...base.settings,
+                    authorization: {
+                        defaults: { problems: 'answer', records: 'self', scoreboard: true, afterEnd: true },
+                        groups: [
+                            {
+                                groupId: '64b0000000000000000000bb',
+                                problems: 'hidden',
+                                records: 'self',
+                                scoreboard: false,
+                                afterEnd: false,
+                            },
+                        ],
+                    },
+                    experience: {
+                        announcement: '原班级公告',
+                        discussion: true,
+                        allowSelfTest: false,
+                        autoSaveBeforeEnd: false,
+                        prohibitCodePaste: true,
+                        showDisplayName: false,
+                        showDifficulty: false,
+                        hideTestCases: false,
+                        hideTotalScore: false,
+                    },
+                    feedback: { ...base.settings.feedback, gradesReleased: true },
+                    late: {
+                        enabled: true,
+                        onTimeAt: new Date('2026-10-15T00:00:00.000Z'),
+                        rules: { 24: 0.5 },
+                    },
+                },
+            },
+            setPoints: {
+                1: { points: 40, rawMax: 100 },
+                2: { points: 20, rawMax: 100 },
+                3: { points: 20, rawMax: 100 },
+                4: { points: 20, rawMax: 100, excluded: true },
+            },
+            setTargetScore: 100,
+        });
+
+        // Cross-school teacher B cannot copy School A's shared set via /teach/draft.
+        await assert.rejects(
+            () => postDraft(COPIER_B, { kind: 'homework', title: '跨校复制', sourceId: sourceId.toHexString() }),
+            (error: unknown) => error instanceof Error && error.name === 'ValidationError',
+        );
+        assert.equal(addDraftCount, 0);
+
+        // Same-school teacher A copies cleanly.
+        const created = await postDraft(COPIER_A, { kind: 'homework', title: '副本作业', sourceId: sourceId.toHexString() });
+        assert.equal(created.kind, 'homework');
+        assert.equal(bankSelectionCalls.length, 1);
+        assert.deepEqual(bankSelectionCalls[0], { domainId: DOMAIN, pids: [1], grandfathered: [] });
+        assert.equal(editedPatches.length, 1);
+
+        const patch = editedPatches[0].patch;
+        assert.deepEqual(patch.pids, [1]);
+        assert.deepEqual(patch.setPoints, { 1: { points: 40, rawMax: 100 } });
+        assert.equal(Object.values(patch.setPoints as Record<string, unknown>).includes(undefined), false);
+
+        const copiedConfig = patch.setConfig as import('@hydrooj/common').SetConfig;
+        assert.equal(Object.hasOwn(copiedConfig.settings, 'authorization'), false);
+        assert.equal(copiedConfig.settings.feedback.gradesReleased, false);
+        assert.deepEqual(copiedConfig.settings.late, { enabled: false });
+        assert.equal(copiedConfig.settings.experience?.announcement, '');
+        assert.equal(copiedConfig.settings.experience?.prohibitCodePaste, true);
+    });
+
+    it('aborts before creating a draft if assertProblemBankSelection fails', async () => {
+        problems.set(1, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 1,
+            pid: 'P1',
+            title: '普通题',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'programming',
+        });
+        const sourceId = new ObjectId();
+        contests.set(sourceId.toHexString(), {
+            domainId: DOMAIN,
+            docType: 30,
+            _id: sourceId,
+            docId: sourceId,
+            owner: OWNER,
+            rule: 'homework',
+            title: '原作业',
+            content: '',
+            pids: [1],
+            setConfig: createDraftConfig('homework'),
+            schoolShared: { sharedBy: OWNER, sharedAt: new Date('2026-10-01T00:00:00.000Z'), schoolIds: [SCHOOL_A] },
+        });
+        bankSelectionFailure = new Error('selection-gate-failed');
+        await assert.rejects(
+            () => postDraft(COPIER_A, { kind: 'homework', title: '副本', sourceId: sourceId.toHexString() }),
+            /selection-gate-failed/,
+        );
+        assert.equal(addDraftCount, 0);
+        assert.equal(editedPatches.length, 0);
     });
 });

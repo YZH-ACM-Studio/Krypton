@@ -303,6 +303,46 @@ describe('teach field readers', () => {
             copiedAt,
         }), 'teach_copied_from_invalid', 'string object title');
     });
+
+    it('parses scoped schoolIds in hex ascending unique order while preserving legacy 2-key shape without backfill', () => {
+        const sharedAt = new Date('2026-10-16T00:00:00.000Z');
+        const schoolB = new ObjectId('64b0000000000000000000b2');
+        const schoolA = new ObjectId('64b0000000000000000000a1');
+
+        const legacy = fields.parseTeachSchoolShared({ sharedBy: 3, sharedAt });
+        expect(legacy).to.deep.equal({ sharedBy: 3, sharedAt });
+        expect(Object.hasOwn(legacy ?? {}, 'schoolIds')).to.equal(false);
+
+        const scoped = fields.parseTeachSchoolShared({
+            sharedBy: 3,
+            sharedAt,
+            schoolIds: [schoolB, schoolA, new ObjectId(schoolA.toHexString())],
+        });
+        expect(scoped?.sharedBy).to.equal(3);
+        expect(scoped?.sharedAt).to.equal(sharedAt);
+        expect(scoped?.schoolIds?.map((id) => id.toHexString())).to.deep.equal([
+            schoolA.toHexString(),
+            schoolB.toHexString(),
+        ]);
+
+        const invalidSamples: InvalidSample[] = [
+            { label: 'empty schoolIds', value: { sharedBy: 3, sharedAt, schoolIds: [] } },
+            { label: 'undefined schoolIds key', value: { sharedBy: 3, sharedAt, schoolIds: undefined } },
+            { label: 'string schoolId', value: { sharedBy: 3, sharedAt, schoolIds: [schoolA.toHexString()] } },
+            { label: 'null schoolId item', value: { sharedBy: 3, sharedAt, schoolIds: [null] } },
+            { label: 'extra key with schoolIds', value: { sharedBy: 3, sharedAt, schoolIds: [schoolA], extra: true } },
+        ];
+        for (const sample of invalidSamples) {
+            expectInvalid(() => fields.parseTeachSchoolShared(sample.value), 'teach_school_shared_invalid', sample.label);
+        }
+
+        // Problem schoolBank still allows only the 2-key shape.
+        expectInvalid(
+            () => fields.readProblemSchoolBank({ sharedBy: 3, sharedAt, schoolIds: [schoolA] }),
+            'problem_school_bank_invalid',
+            'problem schoolBank rejects schoolIds',
+        );
+    });
 });
 
 describe('teach container access', () => {

@@ -15,6 +15,8 @@ import {
     type HydroError,
 } from '../src/error';
 import { readCopiedFrom } from '../src/lib/teach-fields';
+import { templateSourceHash } from '../src/lib/problem-config';
+import { compileProgrammingStatement } from '../src/lib/programming-statement';
 import { teachRoutes } from './helpers/teach-routes';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -733,6 +735,28 @@ function putCourse(fields: Record<string, unknown> = {}): ObjectId {
     });
 }
 
+const READY_FUNCTION_SOURCE = ['int solve() {', '  return 1;', '}', 'int main() { return solve(); }'].join('\n');
+function readyFunctionFixture(): Record<string, unknown> {
+    return {
+        problemKind: 'function',
+        codeEvaluationStatus: 'ready',
+        config: {
+            type: 'function',
+            score: 100,
+            langs: ['cc.cc17'],
+            template: {
+                lang: 'cc.cc17',
+                source: READY_FUNCTION_SOURCE,
+                sourceHash: templateSourceHash(READY_FUNCTION_SOURCE),
+                publicRanges: [{ startLine: 3, endLine: 4 }],
+                regions: [{ id: 'r_readyfunc00000001', startLine: 0, endLine: 3, title: 'solve' }],
+            },
+            cases: [{ input: '1.in', output: '1.out' }],
+        },
+        data: [{ name: '1.in' }, { name: '1.out' }],
+    };
+}
+
 function putProblem(docId: number, fields: Record<string, unknown>): void {
     const doc: Record<string, unknown> = {
         pid: `P${docId}`,
@@ -1043,7 +1067,13 @@ describe('teach copy', () => {
             owner: OWNER,
             schoolBank: { sharedBy: OWNER, sharedAt: SHARED_AT },
         });
-        putProblem(104, { pid: 'E104', title: '自己的隐藏题', problemKind: 'function', hidden: true, owner: COPIER });
+        putProblem(104, {
+            pid: 'E104',
+            title: '自己的隐藏题',
+            hidden: true,
+            owner: COPIER,
+            ...readyFunctionFixture(),
+        });
         const id = putContest({
             ...privateFields(),
             rule: 'exam',
@@ -1619,5 +1649,66 @@ describe('teach copy', () => {
         }));
         expect(errorName(badPracticeChapter)).to.equal('ValidationError');
         expect(writes.length).to.equal(0);
+    });
+
+    it('marks code-evaluation drafts and incomplete structured-v1 problems as unusable in practice and contest copy', async () => {
+        const completeStatement = {
+            schemaVersion: 1,
+            locale: 'zh-CN',
+            background: { state: 'absent', content: '' },
+            description: { state: 'present', content: '计算 A + B。' },
+            input: { state: 'present', content: '输入两个整数。' },
+            output: { state: 'present', content: '输出它们的和。' },
+            examples: { state: 'absent', items: [] },
+            hints: { state: 'absent', content: '' },
+        } as const;
+        const incompleteStatement = {
+            ...completeStatement,
+            background: { state: 'undecided', content: '' },
+        };
+        putProblem(301, {
+            pid: 'F301',
+            title: '未完成函数草稿',
+            owner: COPIER,
+            ...readyFunctionFixture(),
+            codeEvaluationStatus: 'draft',
+        });
+        putProblem(302, {
+            pid: 'S302',
+            title: '未完结结构化题面',
+            owner: COPIER,
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: incompleteStatement,
+            content: 'placeholder',
+            config: { time: '1000ms', memory: '256m' },
+        });
+        putProblem(303, {
+            pid: 'S303',
+            title: '完整结构化题面',
+            owner: COPIER,
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: completeStatement,
+            content: compileProgrammingStatement(completeStatement),
+            config: { time: '1000ms', memory: '256m' },
+        });
+        putProblem(304, {
+            pid: 'S304',
+            title: '投影不一致的结构化题',
+            owner: COPIER,
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: completeStatement,
+            content: 'stale content',
+            config: { time: '1000ms', memory: '256m' },
+        });
+        const id = putTraining({
+            owner: COPIER,
+            title: '就绪校验练习',
+            dag: [{ _id: 1, title: '阶段一', requireNids: [], pids: [301, 302, 303, 304] }],
+        });
+        const body = await readCopyable(practiceOwner, 'practice', id);
+        expectNumberSet(body.unusablePids, [301, 302, 304], 'unusablePids');
     });
 });

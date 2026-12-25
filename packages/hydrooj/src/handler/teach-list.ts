@@ -5,6 +5,7 @@ import { Logger } from '@hydrooj/utils';
 import { localizeError, localizedErrorText, type LocalizedErrorText, PermissionError, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { canCreateTeachType, type TeachActor } from '../lib/teach-access';
+import { resolveStaffSchoolScope, type StaffScopeActor } from '../lib/staff-school-scope';
 import {
     TEACH_LIST_PAGE_SIZE,
     teachListRow,
@@ -174,6 +175,25 @@ function windowClause(status: TeachListStatusFilter, now: Date): Record<string, 
     return {};
 }
 
+function sharedSchoolClause(schoolScope: readonly ObjectId[] | null): Record<string, unknown> {
+    if (schoolScope === null) return {};
+    if (schoolScope.length === 0) return { 'schoolShared.schoolIds': { $exists: false } };
+    return {
+        $or: [
+            { 'schoolShared.schoolIds': { $exists: false } },
+            { 'schoolShared.schoolIds': { $in: [...schoolScope] } },
+        ],
+    };
+}
+
+function staffActorOf(actor: TeachActor): StaffScopeActor {
+    const scoped = actor as TeachActor & { parentSchoolId?: ObjectId[] };
+    return {
+        _id: actor._id,
+        ...(Array.isArray(scoped.parentSchoolId) ? { parentSchoolId: scoped.parentSchoolId } : {}),
+    };
+}
+
 function scopeClause(scope: TeachListScope, uid: number): Record<string, unknown> {
     // Contest mine includes maintainers. Practice mine is owner-only and does not use this clause.
     if (scope === 'mine') return { $or: [{ owner: uid }, { maintainer: uid }] };
@@ -190,6 +210,7 @@ function contestFilter(
     rules: readonly string[],
     allowContestPurpose: boolean,
     type: TeachListTypeFilter,
+    sharedSchoolScope: readonly ObjectId[] | null,
 ): Filter<Tdoc> | null {
     if (!rules.length || status === 'open' || type === 'practice') return null;
     const choices: Record<string, unknown>[] = [{ rule: { $in: rules.filter((rule) => rule !== 'contest') } }];
@@ -201,6 +222,7 @@ function contestFilter(
             windowClause(status, now),
             purposeClause(type),
             { $or: choices },
+            ...(scope === 'shared' && sharedSchoolScope !== null ? [sharedSchoolClause(sharedSchoolScope)] : []),
             ...(!allowContestPurpose ? [{ $or: [{ setConfig: { $exists: false } }, { 'setConfig.purpose': { $in: ['homework', 'exam'] } }] }] : []),
         ],
     } as Filter<Tdoc>;
@@ -212,6 +234,7 @@ function practiceFilter(
     status: TeachListStatusFilter,
     q: string,
     include: boolean,
+    sharedSchoolScope: readonly ObjectId[] | null,
 ): Filter<TrainingDoc> | null {
     if (!include || (status !== 'all' && status !== 'open')) return null;
     const filter: Record<string, unknown> = { ...titleClause(q) };
@@ -219,6 +242,9 @@ function practiceFilter(
     if (scope === 'shared') {
         filter.owner = { $ne: uid };
         filter['schoolShared.sharedAt'] = { $exists: true };
+        if (sharedSchoolScope !== null) {
+            filter.$and = [sharedSchoolClause(sharedSchoolScope)];
+        }
     }
     return withProblemSetKind(filter) as Filter<TrainingDoc>;
 }
@@ -329,6 +355,10 @@ class TeachListHandler extends Handler {
         const now = new Date();
         const visibleRules = rulesForContestTypes(contestTypesFor(scope, actor));
         const allowContestPurpose = scope !== 'shared' || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const sharedSchoolScope: readonly ObjectId[] | null =
+            scope === 'shared' && !actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+                ? await resolveStaffSchoolScope(domainId, staffActorOf(actor))
+                : null;
         if (args.view !== undefined && args.view !== '') {
             if (args.view === 'home') {
                 if (scope === 'shared') invalid('scope', localizedErrorText`首页题目集视图不支持共享范围。`);
@@ -336,7 +366,7 @@ class TeachListHandler extends Handler {
                     invalid('status', localizedErrorText`首页题目集视图仅支持进行中或即将开始状态。`);
                 }
                 const homeLimit = readHomeLimit(args.limit);
-                const baseFilter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
+                const baseFilter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope);
                 const filter: Filter<Tdoc> | null =
                     baseFilter && status === 'upcoming'
                         ? ({
@@ -369,7 +399,7 @@ class TeachListHandler extends Handler {
             }
             if (args.view !== 'calendar') invalid('view', localizedErrorText`题目集视图无效。`);
             const { from, to } = calendarRange(args, domainId, uid);
-            const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
+            const filter = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope);
             const docs = filter ? await contest.getMulti(domainId, {
                 $and: [filter, { beginAt: { $lt: to }, endAt: { $gt: from } }],
             }).sort({ beginAt: 1, docId: 1 }).toArray() : [];
@@ -390,12 +420,12 @@ class TeachListHandler extends Handler {
             return;
         }
         const showPractice = practiceVisible(scope, actor);
-        const countPractice = practiceFilter(scope, uid, status, q, showPractice);
+        const countPractice = practiceFilter(scope, uid, status, q, showPractice, sharedSchoolScope);
         const [practiceTotal, homeworkTotal, examTotal, contestTotal] = await Promise.all([
             countPractices(domainId, countPractice),
-            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'homework')),
-            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'exam')),
-            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'contest')),
+            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'homework', sharedSchoolScope)),
+            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'exam', sharedSchoolScope)),
+            countContests(domainId, contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, 'contest', sharedSchoolScope)),
         ]);
         const typeCounts = {
             all: practiceTotal + homeworkTotal + examTotal + contestTotal,
@@ -408,8 +438,8 @@ class TeachListHandler extends Handler {
         const pageCount = Math.max(1, Math.ceil(total / TEACH_LIST_PAGE_SIZE));
         // The newest K rows overall sit inside the newest K of each collection.
         const limit = Math.min(page * TEACH_LIST_PAGE_SIZE, total);
-        const listContest = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type);
-        const listPractice = practiceFilter(scope, uid, status, q, showPractice && (type === 'all' || type === 'practice'));
+        const listContest = contestFilter(scope, uid, status, q, now, visibleRules, allowContestPurpose, type, sharedSchoolScope);
+        const listPractice = practiceFilter(scope, uid, status, q, showPractice && (type === 'all' || type === 'practice'), sharedSchoolScope);
         const [contestDocs, practiceDocs] = limit === 0
             ? [[], []] as [Tdoc[], TrainingDoc[]]
             : await Promise.all([

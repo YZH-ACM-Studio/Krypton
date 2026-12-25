@@ -51,13 +51,18 @@ const SNAPSHOT_LOAD_FAILED = '题目集设置没有加载出来。';
 const SNAPSHOT_SAVE_FAILED = '保存失败。';
 const SHARE_LOAD_FAILED = '学校内共享状态没有加载出来。';
 const SHARE_FAILED = '学校内共享失败。';
-const SHARE_DESCRIPTION = '共享后，其他老师可以在「学校共享」里复制一份去用（题目、分值、设置），时间和学生由他们自己填。学生永远看不到。';
+const SHARE_DESCRIPTION = '共享后，本校老师可以在「学校共享」里复制一份去用（题目、分值、设置），时间和学生由他们自己填。学生永远看不到。';
 const SHARE_LABEL = '在学校内共享';
 const SHARE_ON = '正在共享。关掉后已经复制走的不受影响。';
 const SHARE_OFF = '没有共享。';
 const SHARE_DISABLED = '只有所有者能共享这个题目集。';
+const SHARE_NO_SCHOOL_DISABLED = '您尚未绑定所属学校，请改用「手动分享码」发给指定老师。';
+const SHARE_ADMIN_NO_SCHOOL_DISABLED = '当前域暂无可选学校，请改用「手动分享码」发给指定老师。';
+const SHARE_SELECT_SCHOOL_REQUIRED = '请至少选择一个要共享到的学校。';
+const SHARE_LEGACY_UNSCOPED_NOTE = '当前为历史共享记录，尚未限定具体学校范围；建议确认下方学校范围后重新保存。';
 const SHARE_STOPPED = '已停止共享，已经复制走的不受影响';
-const OWN_NOTE = '共享后所有老师都能预览、选用这些题，但不能修改；学生在题目集外仍然看不到。题目集里如果有别人的、没共享的隐藏题，这里会列出来，并且不能共享（D49）。';
+const SHARE_SCOPE_UPDATED = '已更新共享学校范围';
+const OWN_NOTE = '共享后所有老师都能预览、选用这些题，但不能修改；学生在题目集外仍然看不到。题目集里如果有别人的、没共享的隐藏题，这里会列出来，并且不能共享。';
 const OTHERS_TITLE = '这个题目集还不能共享';
 const OTHERS_NOTE = '这些是别人的隐藏题，需要他们先共享到学校题库。';
 const DELETE_WARNING = '删除后不能恢复。';
@@ -94,17 +99,32 @@ interface HiddenProblemRow {
   ownerName?: string;
 }
 
+interface ShareSchoolOption {
+  id: string;
+  name: string;
+}
+
+interface SharePanelState {
+  share: TeachShareState;
+  sharedSchoolIds: string[];
+  sharedSchoolNames: string[];
+  legacyUnscoped: boolean;
+  actorHasSchool: boolean | null;
+  isSystemAdmin: boolean;
+  availableSchools: ShareSchoolOption[];
+}
+
 type OwnHiddenProblem = TeachShareState['ownHiddenUnshared'][number];
 type OtherHiddenProblem = TeachShareState['othersHiddenUnshared'][number];
 
 type SharePrompt =
-  | { kind: 'own'; problems: OwnHiddenProblem[] }
+  | { kind: 'own'; problems: OwnHiddenProblem[]; schoolIds?: string[]; isScopeUpdate?: boolean }
   | { kind: 'others'; problems: OtherHiddenProblem[] };
 
 type SharePhase =
   | { phase: 'loading' }
   | { phase: 'error'; message: string }
-  | { phase: 'ready'; share: TeachShareState; error: string | null; busy: boolean };
+  | { phase: 'ready'; state: SharePanelState; error: string | null; busy: boolean };
 
 const LegacySnapshotContext = createContext<LegacySnapshotController | null>(null);
 const WorkbenchDirtyContext = createContext<DirtyController | null>(null);
@@ -159,13 +179,98 @@ function deletePath(type: TeachType, id: string): string {
   }
 }
 
-function shareRequest(shared: boolean, ownDocIds?: readonly number[]): Record<string, unknown> {
+function shareRequest(
+  shared: boolean,
+  ownDocIds?: readonly number[],
+  schoolIds?: readonly string[],
+): Record<string, unknown> {
   const body: Record<string, unknown> = { shared };
   if (ownDocIds !== undefined) {
     body.shareOwnProblems = true;
     body.expectedOwnDocIds = [...ownDocIds];
   }
+  if (shared && schoolIds !== undefined && schoolIds.length > 0) {
+    body.schoolIds = [...schoolIds];
+  }
   return body;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readOptionalStringList(record: Record<string, unknown>, key: string): string[] {
+  if (!Object.hasOwn(record, key) || record[key] === undefined) return [];
+  const value = record[key];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw new TypeError(`teach_share_invalid:${key}`);
+  }
+  return value.slice();
+}
+
+function readOptionalSchoolOptions(record: Record<string, unknown>): ShareSchoolOption[] {
+  if (!Object.hasOwn(record, 'availableSchools') || record.availableSchools === undefined) return [];
+  const value = record.availableSchools;
+  if (!Array.isArray(value)) throw new TypeError('teach_share_invalid:availableSchools');
+  return value.map((item) => {
+    if (!isPlainRecord(item) || typeof item.id !== 'string' || typeof item.name !== 'string') {
+      throw new TypeError('teach_share_invalid:availableSchools');
+    }
+    return { id: item.id, name: item.name };
+  });
+}
+
+function parseSharePanelState(raw: unknown): SharePanelState {
+  const share = parseTeachShareState(raw);
+  if (!isPlainRecord(raw)) throw new TypeError('teach_share_invalid');
+  let actorHasSchool: boolean | null = null;
+  if (Object.hasOwn(raw, 'actorHasSchool') && raw.actorHasSchool !== undefined) {
+    if (typeof raw.actorHasSchool !== 'boolean') throw new TypeError('teach_share_invalid:actorHasSchool');
+    actorHasSchool = raw.actorHasSchool;
+  }
+  let isSystemAdmin = false;
+  if (Object.hasOwn(raw, 'isSystemAdmin') && raw.isSystemAdmin !== undefined) {
+    if (typeof raw.isSystemAdmin !== 'boolean') throw new TypeError('teach_share_invalid:isSystemAdmin');
+    isSystemAdmin = raw.isSystemAdmin;
+  }
+  const availableSchools = readOptionalSchoolOptions(raw);
+  let sharedSchoolIds: string[] = [];
+  let sharedSchoolNames: string[] = [];
+  let legacyUnscoped = false;
+  if (share.shared !== null && isPlainRecord(raw.shared)) {
+    sharedSchoolIds = readOptionalStringList(raw.shared, 'schoolIds');
+    sharedSchoolNames = readOptionalStringList(raw.shared, 'schoolNames');
+    if (Object.hasOwn(raw.shared, 'legacyUnscoped') && raw.shared.legacyUnscoped !== undefined) {
+      if (typeof raw.shared.legacyUnscoped !== 'boolean') throw new TypeError('teach_share_invalid:legacyUnscoped');
+      legacyUnscoped = raw.shared.legacyUnscoped;
+    }
+  }
+  return {
+    share,
+    sharedSchoolIds,
+    sharedSchoolNames,
+    legacyUnscoped,
+    actorHasSchool,
+    isSystemAdmin,
+    availableSchools,
+  };
+}
+
+function initialSelectedSchoolIds(state: SharePanelState): string[] {
+  const availableIds = new Set(state.availableSchools.map((school) => school.id));
+  if (state.share.shared !== null && state.sharedSchoolIds.length > 0) {
+    const matched = state.sharedSchoolIds.filter((id) => availableIds.has(id));
+    if (matched.length > 0) return matched;
+  }
+  if (!state.isSystemAdmin) return state.availableSchools.map((school) => school.id);
+  return [];
+}
+
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((item, index) => item === b[index]);
 }
 
 function collaboratorIds(value: readonly number[]): number[] {
@@ -463,6 +568,7 @@ export function SharePanel({
   const switchId = useId();
   const [attempt, setAttempt] = useState(0);
   const [phase, setPhase] = useState<SharePhase>({ phase: 'loading' });
+  const [selectedSchoolIds, setSelectedSchoolIds] = useState<string[]>([]);
   const [prompt, setPrompt] = useState<SharePrompt | null>(null);
   const busyRef = useRef(false);
   const refreshRef = useRef(false);
@@ -473,6 +579,7 @@ export function SharePanel({
     if (!id) {
       busyRef.current = false;
       refreshRef.current = false;
+      setSelectedSchoolIds([]);
       setPhase({ phase: 'error', message: '题目集编号无效。' });
       return undefined;
     }
@@ -480,11 +587,14 @@ export function SharePanel({
     busyRef.current = false;
     refreshRef.current = false;
     setPhase({ phase: 'loading' });
+    setSelectedSchoolIds([]);
     setPrompt(null);
     getJson(teachApi.share(type, id), SHARE_LOAD_FAILED)
       .then((raw) => {
         if (cancelled) return;
-        setPhase({ phase: 'ready', share: parseTeachShareState(raw), error: null, busy: false });
+        const parsed = parseSharePanelState(raw);
+        setSelectedSchoolIds(initialSelectedSchoolIds(parsed));
+        setPhase({ phase: 'ready', state: parsed, error: null, busy: false });
       })
       .catch((error: unknown) => {
         console.error('teach share load failed', { type, id, error });
@@ -496,7 +606,12 @@ export function SharePanel({
     };
   }, [type, id, attempt]);
 
-  const commit = useCallback(async (shared: boolean, ownDocIds?: readonly number[]) => {
+  const commit = useCallback(async (
+    shared: boolean,
+    ownDocIds?: readonly number[],
+    targetSchoolIds?: readonly string[],
+    notifyScopeUpdate = false,
+  ) => {
     const savedType = type;
     const savedId = id;
     const stillHere = () => identityRef.current.type === savedType && identityRef.current.id === savedId;
@@ -504,20 +619,26 @@ export function SharePanel({
     busyRef.current = true;
     setPhase((current) => (current.phase === 'ready' ? { ...current, busy: true, error: null } : current));
     try {
-      const raw = await postJson(teachApi.share(savedType, savedId), shareRequest(shared, ownDocIds), SHARE_FAILED);
+      const raw = await postJson(
+        teachApi.share(savedType, savedId),
+        shareRequest(shared, ownDocIds, targetSchoolIds),
+        SHARE_FAILED,
+      );
       if (!stillHere()) return;
-      const share = parseTeachShareState(raw);
-      const applied = (share.shared !== null) === shared;
+      const parsed = parseSharePanelState(raw);
+      const applied = (parsed.share.shared !== null) === shared;
       if (!applied) {
         if (shared) refreshRef.current = true;
         setPrompt(null);
-        setPhase({ phase: 'ready', share, error: SHARE_FAILED, busy: false });
+        setPhase({ phase: 'ready', state: parsed, error: SHARE_FAILED, busy: false });
         return;
       }
       refreshRef.current = false;
       setPrompt(null);
-      setPhase({ phase: 'ready', share, error: null, busy: false });
+      setSelectedSchoolIds(initialSelectedSchoolIds(parsed));
+      setPhase({ phase: 'ready', state: parsed, error: null, busy: false });
       if (!shared) toast.success(SHARE_STOPPED);
+      else if (notifyScopeUpdate) toast.success(SHARE_SCOPE_UPDATED);
     } catch (error) {
       console.error('teach share update failed', { type: savedType, id: savedId, shared, error });
       if (!stillHere()) return;
@@ -538,22 +659,27 @@ export function SharePanel({
     setPrompt(null);
   }
 
-  async function requestShare(next: boolean) {
+  async function requestEnableOrUpdate(isScopeUpdate: boolean) {
     const savedType = type;
     const savedId = id;
     const stillHere = () => identityRef.current.type === savedType && identityRef.current.id === savedId;
     if (busyRef.current || !stillHere() || phase.phase !== 'ready' || phase.busy || !canShare || prompt !== null) return;
-    if (next === (phase.share.shared !== null)) return;
-    if (!next) {
-      void commit(false);
+    let currentState = phase.state;
+    const needsSchools = currentState.availableSchools.length > 0 || currentState.isSystemAdmin;
+    const schoolIdsToSend = needsSchools ? selectedSchoolIds : undefined;
+    if (needsSchools && selectedSchoolIds.length === 0) {
+      setPhase((current) => (
+        current.phase === 'ready'
+          ? { ...current, error: SHARE_SELECT_SCHOOL_REQUIRED }
+          : current
+      ));
       return;
     }
-    let share = phase.share;
     if (refreshRef.current) {
       busyRef.current = true;
       setPhase((current) => (current.phase === 'ready' ? { ...current, busy: true, error: null } : current));
       try {
-        share = parseTeachShareState(await getJson(teachApi.share(savedType, savedId), SHARE_LOAD_FAILED));
+        currentState = parseSharePanelState(await getJson(teachApi.share(savedType, savedId), SHARE_LOAD_FAILED));
         if (!stillHere()) return;
         refreshRef.current = false;
       } catch (error) {
@@ -569,23 +695,66 @@ export function SharePanel({
         if (stillHere()) busyRef.current = false;
       }
       if (!stillHere()) return;
-      setPhase({ phase: 'ready', share, error: null, busy: false });
-      if (share.shared !== null) return;
+      setPhase({ phase: 'ready', state: currentState, error: null, busy: false });
+      if (!isScopeUpdate && currentState.share.shared !== null) return;
     }
-    if (share.othersHiddenUnshared.length > 0) {
+    if (currentState.share.othersHiddenUnshared.length > 0) {
       refreshRef.current = true;
-      setPrompt({ kind: 'others', problems: share.othersHiddenUnshared });
+      setPrompt({ kind: 'others', problems: currentState.share.othersHiddenUnshared });
       return;
     }
-    if (share.ownHiddenUnshared.length > 0) {
-      setPrompt({ kind: 'own', problems: share.ownHiddenUnshared });
+    if (currentState.share.ownHiddenUnshared.length > 0) {
+      setPrompt({
+        kind: 'own',
+        problems: currentState.share.ownHiddenUnshared,
+        ...(schoolIdsToSend ? { schoolIds: schoolIdsToSend } : {}),
+        isScopeUpdate,
+      });
       return;
     }
-    void commit(true);
+    void commit(true, undefined, schoolIdsToSend, isScopeUpdate);
+  }
+
+  async function requestShare(next: boolean) {
+    if (phase.phase !== 'ready') return;
+    if (next === (phase.state.share.shared !== null)) return;
+    if (!next) {
+      void commit(false);
+      return;
+    }
+    await requestEnableOrUpdate(false);
+  }
+
+  function toggleSchool(schoolId: string) {
+    setSelectedSchoolIds((current) => (
+      current.includes(schoolId)
+        ? current.filter((item) => item !== schoolId)
+        : [...current, schoolId]
+    ));
   }
 
   const ready = phase.phase === 'ready' ? phase : null;
-  const shared = ready?.share.shared !== null;
+  const panelState = ready?.state ?? null;
+  const shared = panelState?.share.shared !== null;
+  const noBoundSchool = panelState !== null && !panelState.isSystemAdmin && panelState.actorHasSchool === false;
+  const adminNoSchools = panelState !== null && panelState.isSystemAdmin && panelState.availableSchools.length === 0;
+  const enableBlockedReason = !canShare
+    ? SHARE_DISABLED
+    : noBoundSchool && !shared
+      ? SHARE_NO_SCHOOL_DISABLED
+      : adminNoSchools && !shared
+        ? SHARE_ADMIN_NO_SCHOOL_DISABLED
+        : null;
+  const switchDisabled = enableBlockedReason !== null || (ready?.busy ?? false) || prompt !== null;
+  const showSchoolChecklist = panelState !== null
+    && canShare
+    && (panelState.isSystemAdmin ? panelState.availableSchools.length > 0 : panelState.availableSchools.length > 1);
+  const scopeDirty = panelState !== null
+    && shared
+    && (panelState.legacyUnscoped || !sameStringList(panelState.sharedSchoolIds, selectedSchoolIds));
+  const singleSchool = panelState !== null && !panelState.isSystemAdmin && panelState.availableSchools.length === 1
+    ? panelState.availableSchools[0]
+    : null;
   const ownProblems = prompt?.kind === 'own' ? prompt.problems : [];
   const otherProblems = prompt?.kind === 'others' ? prompt.problems : [];
 
@@ -598,18 +767,78 @@ export function SharePanel({
           <Button type="button" variant="secondary" onClick={() => setAttempt((current) => current + 1)}>重试</Button>
         </div>
       ) : null}
-      {ready ? (
+      {ready && panelState ? (
         <div className="flex flex-col gap-3">
           {ready.error ? <Alert tone="danger">{ready.error}</Alert> : null}
+          {canShare && noBoundSchool && shared ? (
+            <Alert tone="warning">{SHARE_NO_SCHOOL_DISABLED}</Alert>
+          ) : null}
+          {shared && panelState.legacyUnscoped ? (
+            <Alert tone="warning">{SHARE_LEGACY_UNSCOPED_NOTE}</Alert>
+          ) : null}
           <SwitchRow
             id={switchId}
             label={SHARE_LABEL}
             description={shared ? SHARE_ON : SHARE_OFF}
             checked={shared}
-            disabled={!canShare || ready.busy || prompt !== null}
-            disabledReason={canShare ? null : SHARE_DISABLED}
+            disabled={switchDisabled}
+            disabledReason={enableBlockedReason}
             onCheckedChange={requestShare}
           />
+          {shared && panelState.sharedSchoolNames.length > 0 ? (
+            <p className="text-xs text-fg-subtle">
+              {`当前共享范围：${panelState.sharedSchoolNames.join('、')}`}
+            </p>
+          ) : null}
+          {!shared && singleSchool ? (
+            <p className="text-xs text-fg-subtle">
+              {`所属学校范围：${singleSchool.name}`}
+            </p>
+          ) : null}
+          {showSchoolChecklist ? (
+            <div className="flex flex-col gap-2 rounded-md border border-line-subtle bg-surface-subtle p-3">
+              <p className="text-xs font-medium text-fg">共享学校范围</p>
+              <div className="flex flex-wrap gap-3">
+                {panelState.availableSchools.map((school) => (
+                  <label key={school.id} className="flex items-center gap-1.5 text-sm text-fg">
+                    <input
+                      type="checkbox"
+                      checked={selectedSchoolIds.includes(school.id)}
+                      disabled={ready.busy || prompt !== null}
+                      onChange={() => toggleSchool(school.id)}
+                    />
+                    <span>{school.name}</span>
+                  </label>
+                ))}
+              </div>
+              {scopeDirty ? (
+                <div className="pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={ready.busy || prompt !== null || selectedSchoolIds.length === 0}
+                    onClick={() => { void requestEnableOrUpdate(true); }}
+                  >
+                    {panelState.legacyUnscoped ? '确认学校范围' : '更新共享范围'}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {shared && panelState.legacyUnscoped && singleSchool && canShare ? (
+            <div>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={ready.busy || prompt !== null}
+                onClick={() => { void requestEnableOrUpdate(true); }}
+              >
+                {`确认共享到「${singleSchool.name}」`}
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : null}
       <Dialog open={prompt?.kind === 'own'} onOpenChange={dismissPrompt}>
@@ -630,7 +859,14 @@ export function SharePanel({
               type="button"
               variant="primary"
               disabled={ready?.busy === true}
-              onClick={() => { void commit(true, ownProblems.map((problem) => problem.docId)); }}
+              onClick={() => {
+                void commit(
+                  true,
+                  ownProblems.map((problem) => problem.docId),
+                  prompt?.kind === 'own' ? prompt.schoolIds : undefined,
+                  prompt?.kind === 'own' && prompt.isScopeUpdate === true,
+                );
+              }}
             >
               一并共享并开启
             </Button>

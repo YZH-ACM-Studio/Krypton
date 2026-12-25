@@ -292,3 +292,102 @@ describe('shared teach constants', () => {
         }
     });
 });
+
+describe('teach collaboration and share code contracts', () => {
+    it('exports collaborator presets and enforces view_set and manager boundaries', () => {
+        const collab = requireFromTest('../teach-collaboration') as typeof import('../teach-collaboration');
+        const entry = requireFromTest('../index') as Record<string, unknown>;
+        expect(entry.TEACH_COLLABORATOR_PRESETS).to.equal(collab.TEACH_COLLABORATOR_PRESETS);
+        expect(entry.normalizeTeachCollaboratorCapabilities).to.equal(collab.normalizeTeachCollaboratorCapabilities);
+
+        expect([...collab.TEACH_COLLABORATOR_PRESETS.viewer]).to.deep.equal(['view_set', 'view_grades', 'view_roster']);
+        expect([...collab.TEACH_COLLABORATOR_PRESETS.verifier]).to.deep.equal(['view_set', 'verify_set']);
+        expect([...collab.TEACH_COLLABORATOR_PRESETS.ta]).to.deep.equal([
+            'view_set',
+            'view_grades',
+            'view_roster',
+            'view_code',
+            'grade_manual',
+            'operate_runtime',
+        ]);
+        expect(collab.TEACH_COLLABORATOR_PRESETS.manager.includes('manage_collaborators')).to.equal(false);
+        expect(collab.TEACH_COLLABORATOR_PRESETS.manager.includes('edit_content')).to.equal(true);
+
+        expect(collab.normalizeTeachCollaboratorCapabilities(['edit_content', 'view_set', 'edit_content'])).to.deep.equal([
+            'view_set',
+            'edit_content',
+        ]);
+        expect(collab.normalizeTeachCollaboratorCapabilities(['verify_set'], { ensureViewSet: true })).to.deep.equal([
+            'view_set',
+            'verify_set',
+        ]);
+        expect(() => collab.normalizeTeachCollaboratorCapabilities(['edit_content'])).to.throw(TypeError, 'teach_collaborator_view_set_required');
+        expect(() => collab.normalizeTeachCollaboratorCapabilities(['delete_set'])).to.throw(TypeError, 'teach_collaborator_capability_invalid');
+
+        expect(collab.detectTeachCollaboratorPreset(['view_set', 'verify_set'])).to.equal('verifier');
+        expect(collab.detectTeachCollaboratorPreset(['view_set', 'edit_content'])).to.equal('custom');
+        expect(collab.normalizeTeachCollaboratorGrant({ preset: 'viewer' })).to.deep.equal({
+            preset: 'viewer',
+            capabilities: ['view_set', 'view_grades', 'view_roster'],
+        });
+        expect(() => collab.normalizeTeachCollaboratorGrant({ preset: 'custom' })).to.throw(TypeError, 'teach_collaborator_capabilities_invalid');
+        expect(collab.mergeTeachCollaboratorCapabilities(['view_set', 'verify_set'], ['view_set', 'view_code'])).to.deep.equal([
+            'view_set',
+            'view_code',
+            'verify_set',
+        ]);
+        expect(collab.isSubsetTeachCapabilities(['view_set', 'view_code'], ['view_set', 'view_code', 'edit_content'])).to.equal(true);
+        expect(collab.isSubsetTeachCapabilities(['view_set', 'edit_content'], ['view_set', 'view_code'])).to.equal(false);
+    });
+
+    it('normalizes share codes, validates digests/hints/collab configs, and checks share code permissions', () => {
+        const shareCode = requireFromTest('../teach-share-code') as typeof import('../teach-share-code');
+        const entry = requireFromTest('../index') as Record<string, unknown>;
+        expect(entry.TEACH_SHARE_CODE_MODES).to.equal(shareCode.TEACH_SHARE_CODE_MODES);
+        expect(entry.normalizeTeachShareCode).to.equal(shareCode.normalizeTeachShareCode);
+
+        expect(shareCode.normalizeTeachShareCode('  kt-ab12-cd34-ef56-gh78  ')).to.equal('KT-AB12-CD34-EF56-GH78');
+        expect(shareCode.normalizeTeachShareCode('ktab12cd34ef56gh78')).to.equal('KT-AB12-CD34-EF56-GH78');
+        expect(shareCode.normalizeTeachShareCode(shareCode.normalizeTeachShareCode('kt-ab12-cd34-ef56'))).to.equal('KT-AB12-CD34-EF56');
+        for (const bad of ['', '   ', 'KT-123', 'KT-AB12--CD34', 'KT-AB12\nCD34', 'KT-AB12 CD34', 'KT-AB12_CD34', 123]) {
+            expect(() => shareCode.normalizeTeachShareCode(bad), String(bad)).to.throw(TypeError, 'teach_share_code_invalid');
+        }
+
+        const digest = `${'a'.repeat(56)}01234567`;
+        expect(shareCode.isValidTeachShareCodeDigest(digest)).to.equal(true);
+        expect(shareCode.isValidTeachShareCodeDigest('A'.repeat(64))).to.equal(false);
+        expect(shareCode.teachShareCodeHintFromDigest(digest)).to.equal('01234567');
+        expect(shareCode.isValidTeachShareCodeHint('01234567')).to.equal(true);
+        expect(shareCode.isValidTeachShareCodeHint('0123')).to.equal(false);
+        expect(shareCode.parseTeachShareCodeMaxUses(1)).to.equal(1);
+        expect(shareCode.parseTeachShareCodeMaxUses(1000)).to.equal(1000);
+        expect(() => shareCode.parseTeachShareCodeMaxUses(0)).to.throw(TypeError, 'teach_share_code_max_uses_invalid');
+        expect(() => shareCode.parseTeachShareCodeMaxUses(1001)).to.throw(TypeError, 'teach_share_code_max_uses_invalid');
+
+        expect(shareCode.parseTeachShareCodeCollabConfig({ preset: 'verifier', syncProblemVerify: true })).to.deep.equal({
+            preset: 'verifier',
+            capabilities: ['view_set', 'verify_set'],
+            syncProblemVerify: true,
+        });
+        expect(() => shareCode.parseTeachShareCodeCollabConfig({ preset: 'verifier', syncProblemVerify: true, extra: 1 })).to.throw(
+            TypeError,
+            'teach_share_code_collab_config_invalid',
+        );
+
+        expect(shareCode.canManageTeachShareCodeMode({ isOwner: false, isAdmin: false, capabilities: ['view_set', 'edit_content'] }, 'copy')).to.equal(true);
+        expect(shareCode.canManageTeachShareCodeMode({ isOwner: false, isAdmin: false, capabilities: ['view_set', 'edit_content'] }, 'collaborate')).to.equal(false);
+        expect(shareCode.canManageTeachShareCodeMode({ isOwner: false, isAdmin: false, capabilities: ['view_set', 'manage_collaborators'] }, 'collaborate')).to.equal(true);
+        expect(shareCode.canGrantTeachShareCodeCapabilities(
+            { isOwner: false, isAdmin: false, capabilities: ['view_set', 'view_grades', 'manage_collaborators'] },
+            ['view_set', 'view_grades'],
+        )).to.equal(true);
+        expect(shareCode.canGrantTeachShareCodeCapabilities(
+            { isOwner: false, isAdmin: false, capabilities: ['view_set', 'view_grades', 'manage_collaborators'] },
+            ['view_set', 'edit_content'],
+        )).to.equal(false);
+        expect(shareCode.canGrantTeachShareCodeCapabilities(
+            { isOwner: true, isAdmin: false, capabilities: [] },
+            ['view_set', 'edit_content', 'manage_collaborators'],
+        )).to.equal(true);
+    });
+});

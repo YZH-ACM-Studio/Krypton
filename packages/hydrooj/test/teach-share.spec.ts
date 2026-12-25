@@ -462,12 +462,62 @@ function published(api: Record<string, unknown>): Record<string, unknown> {
     return { ...api, __esModule: true, default: api };
 }
 
+const ownerSchoolId = new ObjectId('64b0000000000000000000e1');
+const directorySchools = [
+    { _id: ownerSchoolId, domainId, name: '民航大学', staffUids: [ownerUid] },
+];
+
+const directoryApi = {
+    async listSchools(nextDomainId: string) {
+        return directorySchools.filter((school) => school.domainId === nextDomainId);
+    },
+    async getSchool(nextDomainId: string, id: ObjectId) {
+        return directorySchools.find((school) => school.domainId === nextDomainId && school._id.equals(id)) ?? null;
+    },
+    async listUserGroups() {
+        return [];
+    },
+    async findStudentByUserId() {
+        return null;
+    },
+    async findStudentsByUserIds() {
+        return {};
+    },
+    async searchBoundStudents() {
+        return [];
+    },
+    async findBoundStudentsByGroupIds() {
+        return [];
+    },
+    async findStudentsByGroupIds() {
+        return [];
+    },
+    async loadExamRosterUserbindSnapshot() {
+        throw new Error('not used in teach-share test');
+    },
+    async lookupStudent() {
+        return { found: false, eligibleContestIds: [] as ObjectId[] };
+    },
+};
+
+const directoryExports = {
+    __esModule: true,
+    studentDirectory: () => directoryApi,
+    registerStudentDirectory() {
+        return undefined;
+    },
+    async withStudentDirectory(_adapter: unknown, fn: () => Promise<unknown>) {
+        return fn();
+    },
+};
+
 installStub('../src/model/contest.ts', published(contestApi));
 installStub('../src/model/training.ts', published(trainingApi));
 installStub('../src/model/document.ts', published(documentApi));
 installStub('../src/model/problem.ts', published(problemApi));
 installStub('../src/model/problem-school-bank.ts', published(schoolBankApi));
 installStub('../src/model/user.ts', published(userApi));
+installStub('../src/service/student-directory.ts', directoryExports);
 installStub('../src/logger.ts', { Logger: CapturingLogger, logger: new CapturingLogger(), __esModule: true, default: CapturingLogger });
 installStub('../src/service/server.ts', serverApi);
 
@@ -805,7 +855,10 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
         const value = expectRecord(written?.value, 'schoolShared');
         expect(value.sharedBy).to.equal(ownerUid);
         expect(value.sharedAt instanceof Date).to.equal(true);
-        expect(Object.keys(value).sort()).to.deep.equal(['sharedAt', 'sharedBy']);
+        expect(Object.keys(value).sort()).to.deep.equal(['schoolIds', 'sharedAt', 'sharedBy']);
+        expect(Array.isArray(value.schoolIds) && value.schoolIds.map((id) => idText(id))).to.deep.equal([
+            ownerSchoolId.toHexString(),
+        ]);
         expect(state.canShare).to.equal(true);
         expect(docIdsOf(rowsOf(state.ownHiddenUnshared, 'ownHiddenUnshared'))).to.deep.equal([]);
         expect(docIdsOf(rowsOf(state.othersHiddenUnshared, 'othersHiddenUnshared'))).to.deep.equal([]);
@@ -868,10 +921,10 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
         expect(second.shared).to.equal(null);
     });
 
-    it('does not rewrite schoolShared when the container is already shared', async () => {
+    it('does not rewrite schoolShared when the container is already shared with the same school scope', async () => {
         putProblem(61, { pid: 'H61', title: ownHiddenTitle, owner: ownerUid, hidden: true });
         const tid = putHomework([61], {
-            schoolShared: { sharedBy: ownerUid, sharedAt: storedSharedAt },
+            schoolShared: { sharedBy: ownerUid, sharedAt: storedSharedAt, schoolIds: [ownerSchoolId] },
         });
         const state = stateOf(await callShare('post', homeworkOwner, 'homework', tid, {
             shared: true,

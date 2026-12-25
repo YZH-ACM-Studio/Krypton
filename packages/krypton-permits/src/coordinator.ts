@@ -1,3 +1,12 @@
+import {
+    deriveLegacyRoleCapabilities,
+    inferProblemCollabPreset,
+    normalizeProblemCapabilities,
+    sameProblemCapabilities,
+    unionProblemCapabilities,
+    type ProblemCapability,
+    type ProblemCollabPreset,
+} from '@hydrooj/common';
 import { ManagedProblemMetadataConflictError } from 'hydrooj/src/error';
 import type { PermitRole } from './types';
 
@@ -18,6 +27,8 @@ export interface PermitSource extends AclPair {
     grantedBy: number;
     grantedAt: Date;
     note: string;
+    capabilities?: ProblemCapability[];
+    preset?: ProblemCollabPreset;
 }
 
 export interface CanonicalPermit extends AclPair {
@@ -27,6 +38,8 @@ export interface CanonicalPermit extends AclPair {
     grantedAt: Date;
     viaContest: string | null;
     note: string;
+    capabilities?: ProblemCapability[];
+    preset?: ProblemCollabPreset;
 }
 
 export interface AclMutationIntent {
@@ -36,6 +49,8 @@ export interface AclMutationIntent {
     role: PermitRole | null;
     grantedBy: number;
     note: string;
+    capabilities?: ProblemCapability[];
+    preset?: ProblemCollabPreset;
 }
 
 export interface AclMutationFence extends AclPair {
@@ -73,6 +88,8 @@ export interface AclMutationInput extends AclPair {
     role: PermitRole | null;
     grantedBy: number;
     note?: string;
+    capabilities?: ProblemCapability[];
+    preset?: ProblemCollabPreset;
     reconcileOnly?: boolean;
     writeClaimRequestId?: string;
 }
@@ -129,7 +146,9 @@ export function sameAclMutationIntent(a: AclMutationIntent, b: AclMutationIntent
         a.sourceId === b.sourceId &&
         a.role === b.role &&
         a.grantedBy === b.grantedBy &&
-        a.note === b.note
+        a.note === b.note &&
+        sameProblemCapabilities(a.capabilities, b.capabilities) &&
+        (a.preset ?? null) === (b.preset ?? null)
     );
 }
 
@@ -151,6 +170,8 @@ export function applyIntentToSources(sources: PermitSource[], pair: AclPair, int
             grantedBy: intent.grantedBy,
             grantedAt: now,
             note: intent.note,
+            ...(intent.capabilities?.length ? { capabilities: normalizeProblemCapabilities(intent.capabilities) } : {}),
+            ...(intent.preset ? { preset: intent.preset } : {}),
         });
     }
     return next;
@@ -163,10 +184,31 @@ function sourceRank(source: PermitSource): number {
 }
 
 export function deriveCanonicalPermit(pair: AclPair, sources: PermitSource[]): CanonicalPermit | null {
-    const selected = sources
+    const activeSources = sources
         .filter((source) => source.active === true)
-        .sort((a, b) => sourceRank(b) - sourceRank(a) || sourceIdentity(a).localeCompare(sourceIdentity(b)))[0];
+        .sort((a, b) => sourceRank(b) - sourceRank(a) || sourceIdentity(a).localeCompare(sourceIdentity(b)));
+    const selected = activeSources[0];
     if (!selected) return null;
+    const hasExplicitCapabilities = activeSources.some((source) => (source.capabilities && source.capabilities.length > 0) || source.preset !== undefined);
+    if (!hasExplicitCapabilities) {
+        return {
+            ...pair,
+            role: selected.role,
+            active: true,
+            grantedBy: selected.grantedBy,
+            grantedAt: selected.grantedAt,
+            viaContest: selected.sourceType === 'contest' ? selected.sourceId : null,
+            note: selected.note,
+        };
+    }
+    const capabilities = unionProblemCapabilities(
+        activeSources.map((source) =>
+            source.capabilities && source.capabilities.length > 0
+                ? normalizeProblemCapabilities(source.capabilities)
+                : deriveLegacyRoleCapabilities(source.role),
+        ),
+    );
+    const preset = activeSources.length === 1 && selected.preset ? selected.preset : inferProblemCollabPreset(capabilities, selected.role);
     return {
         ...pair,
         role: selected.role,
@@ -175,6 +217,8 @@ export function deriveCanonicalPermit(pair: AclPair, sources: PermitSource[]): C
         grantedAt: selected.grantedAt,
         viaContest: selected.sourceType === 'contest' ? selected.sourceId : null,
         note: selected.note,
+        capabilities,
+        preset,
     };
 }
 
@@ -188,7 +232,9 @@ function canonicalMatches(actual: CanonicalPermit | null, expected: CanonicalPer
         actual.role === expected.role &&
         actual.grantedBy === expected.grantedBy &&
         actual.viaContest === expected.viaContest &&
-        actual.note === expected.note
+        actual.note === expected.note &&
+        sameProblemCapabilities(actual.capabilities, expected.capabilities) &&
+        (actual.preset ?? null) === (expected.preset ?? null)
     );
 }
 
@@ -201,6 +247,8 @@ export function createAclCoordinator(repo: AclRepository, options: { now?: () =>
 
     async function createOrResumeFence(input: AclMutationInput): Promise<AclMutationFence> {
         const pair: AclPair = { domainId: input.domainId, pid: input.pid, uid: input.uid };
+        const normalizedCapabilities =
+            input.role && input.capabilities?.length ? normalizeProblemCapabilities(input.capabilities) : undefined;
         const intent: AclMutationIntent = {
             action: input.reconcileOnly ? 'reconcile' : 'set-source',
             sourceType: input.sourceType,
@@ -208,6 +256,8 @@ export function createAclCoordinator(repo: AclRepository, options: { now?: () =>
             role: input.role,
             grantedBy: input.grantedBy,
             note: input.note || '',
+            ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}),
+            ...(input.role && input.preset ? { preset: input.preset } : {}),
         };
         let [existing, problemLock] = await Promise.all([repo.getFence(pair), repo.getProblemAclMutationLock(pair)]);
         const validateOwnerAndIntent = (marker: Pick<AclMutationFence, 'requestId' | 'intent' | 'writeClaimRequestId'>) => {

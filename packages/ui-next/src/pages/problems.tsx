@@ -685,7 +685,7 @@ function BatchContributionDialog({
                 />
                 <span>
                   <span className="block">只读验题人</span>
-                  <span className="block text-xs text-fg-subtle">可查看题面、测试数据和提交记录，不能编辑题目。</span>
+                  <span className="block text-xs text-fg-subtle">可查看题面、只读查看/下载测试数据与评测配置、提交验题并运行标程自检，不能修改或删除题目。</span>
                 </span>
               </label>
             </fieldset>

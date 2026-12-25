@@ -65,6 +65,7 @@ function createDeferredModel<T>(load: () => T): () => T {
 
 const documentModel = createDeferredModel(() => require('../model/document') as typeof import('../model/document'));
 const problemAccessModel = createDeferredModel(() => require('../model/problem-access') as typeof import('../model/problem-access'));
+const problemModel = createDeferredModel(() => unwrapDefault<typeof import('../model/problem').default>(require('../model/problem')));
 const recordModel = createDeferredModel(() => unwrapDefault<typeof import('../model/record').default>(require('../model/record')));
 const settingModel = createDeferredModel(() => require('../model/setting') as typeof import('../model/setting'));
 const storageModel = createDeferredModel(() => unwrapDefault<typeof import('../model/storage').default>(require('../model/storage')));
@@ -1497,6 +1498,7 @@ export async function buildProblemSelfCheckPageView(
         support?: ProblemSelfCheckSupportInfo;
         currentSamples?: SampleCase[];
         extractedTemplate?: ExtractedStructuredTemplateSolution | null;
+        includeTestdataCodeFiles?: boolean;
     } = {},
 ): Promise<ProblemSelfCheckPageView> {
     const rawConfig = options.rawConfig !== undefined ? options.rawConfig : pdoc.reference ? null : parseProblemConfigObject(pdoc);
@@ -1559,7 +1561,10 @@ export async function buildProblemSelfCheckPageView(
                   regions: extractedTemplate.regions,
               }
             : null,
-        testdataCodeFiles: support.supported && support.solutionSource === 'reference_solution' ? listTestdataCodeFiles(pdoc) : [],
+        testdataCodeFiles:
+            options.includeTestdataCodeFiles !== false && support.supported && support.solutionSource === 'reference_solution'
+                ? listTestdataCodeFiles(pdoc)
+                : [],
         currentSamples,
         hasTestdata: support.supported ? hasTestdata : false,
         testdataCount: support.supported ? testdataCount : 0,
@@ -1704,11 +1709,36 @@ export async function saveProblemReferenceSolution(input: {
     const document = documentModel();
     let nextPdoc: ProblemDoc;
 
-    if (wantsClear) {
-        await document.coll.updateOne(
-            { domainId: pdoc.domainId, docType: document.TYPE_PROBLEM, docId: pdoc.docId },
-            { $unset: { referenceSolution: '' } },
+    const persistReferenceWithClaim = async (update: Record<string, unknown>): Promise<void> => {
+        await problemModel().withAuthorizedWriteClaim(
+            pdoc.domainId,
+            pdoc.docId,
+            actor,
+            'self-check-reference-save',
+            async (claim) => {
+                const result = await document.coll.updateOne(
+                    {
+                        domainId: pdoc.domainId,
+                        docType: document.TYPE_PROBLEM,
+                        docId: pdoc.docId,
+                        'aclWriteClaim.requestId': claim.requestId,
+                        'aclWriteClaim.actor': claim.actor,
+                        'aclWriteClaim.operation': claim.operation,
+                        'aclWriteClaim.capability': 'reference',
+                        'aclWriteClaim.state': 'active',
+                    },
+                    update,
+                );
+                if (result.matchedCount !== 1) {
+                    throw new Error(`problem write claim ownership lost during reference solution save: ${claim.requestId}`);
+                }
+            },
+            { capability: 'reference' },
         );
+    };
+
+    if (wantsClear) {
+        await persistReferenceWithClaim({ $unset: { referenceSolution: '' } });
         nextPdoc = { ...pdoc };
         delete nextPdoc.referenceSolution;
         logger.info(
@@ -1727,10 +1757,7 @@ export async function saveProblemReferenceSolution(input: {
             updatedAt: new Date(),
             updatedBy: actor._id,
         };
-        await document.coll.updateOne(
-            { domainId: pdoc.domainId, docType: document.TYPE_PROBLEM, docId: pdoc.docId },
-            { $set: { referenceSolution } },
-        );
+        await persistReferenceWithClaim({ $set: { referenceSolution } });
         nextPdoc = { ...pdoc, referenceSolution };
         logger.info(
             'Self-check reference solution saved domain=%s pid=%d actor=%d lang=%s bytes=%d stage=save result=ok',
@@ -1810,6 +1837,15 @@ export async function loadReferenceSolutionFromTestdata(input: {
             actor._id,
         );
         throw new ForbiddenError(localizedErrorText`当前角色无权修改标程`);
+    }
+    if (!problemAccessModel().canViewProblemData(actor, pdoc)) {
+        logger.warn(
+            'Self-check load-from-testdata rejected domain=%s pid=%d actor=%d stage=load-testdata reason=no-view-data result=denied',
+            pdoc.domainId,
+            pdoc.docId,
+            actor._id,
+        );
+        throw new ForbiddenError(localizedErrorText`当前角色无权读取测试数据文件`);
     }
 
     const filename = validateSingleLevelTestdataFilename(input.filename);
@@ -1998,9 +2034,30 @@ export async function runProblemSelfCheck(input: {
     const document = documentModel();
     const record = recordModel();
     if (pendingReferenceSolution) {
-        await document.coll.updateOne(
-            { domainId: pdoc.domainId, docType: document.TYPE_PROBLEM, docId: pdoc.docId },
-            { $set: { referenceSolution: pendingReferenceSolution } },
+        await problemModel().withAuthorizedWriteClaim(
+            pdoc.domainId,
+            pdoc.docId,
+            actor,
+            'self-check-reference-save',
+            async (claim) => {
+                const result = await document.coll.updateOne(
+                    {
+                        domainId: pdoc.domainId,
+                        docType: document.TYPE_PROBLEM,
+                        docId: pdoc.docId,
+                        'aclWriteClaim.requestId': claim.requestId,
+                        'aclWriteClaim.actor': claim.actor,
+                        'aclWriteClaim.operation': claim.operation,
+                        'aclWriteClaim.capability': 'reference',
+                        'aclWriteClaim.state': 'active',
+                    },
+                    { $set: { referenceSolution: pendingReferenceSolution } },
+                );
+                if (result.matchedCount !== 1) {
+                    throw new Error(`problem write claim ownership lost during self-check reference save: ${claim.requestId}`);
+                }
+            },
+            { capability: 'reference' },
         );
         workingPdoc = { ...workingPdoc, referenceSolution: pendingReferenceSolution };
     }

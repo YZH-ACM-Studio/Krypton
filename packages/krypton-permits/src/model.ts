@@ -4,6 +4,12 @@
  * contest source independently. Every mutation is delegated to the durable
  * fence coordinator in service.ts.
  */
+import {
+    resolveEffectiveProblemCapabilities,
+    unionProblemCapabilities,
+    type ProblemCapability,
+    type ProblemCollabPreset,
+} from '@hydrooj/common';
 import { ObjectId, type ObjectId as ObjectIdType } from 'hydrooj';
 import {
     assignContribution,
@@ -78,6 +84,8 @@ export async function grant(
     opts: {
         viaContest?: ObjectIdType;
         note?: string;
+        capabilities?: ProblemCapability[];
+        preset?: ProblemCollabPreset;
         requestId?: string;
         writeClaimRequestId?: string;
     } = {},
@@ -93,6 +101,10 @@ export async function grant(
         managed,
     );
     const requestId = newRequestId('grant', opts.requestId);
+    const extra =
+        opts.capabilities || opts.preset
+            ? { ...(opts.capabilities ? { capabilities: opts.capabilities } : {}), ...(opts.preset ? { preset: opts.preset } : {}) }
+            : undefined;
     if (opts.viaContest) {
         await aclService.grantContest(
             domainId,
@@ -104,9 +116,10 @@ export async function grant(
             requestId,
             opts.note || '',
             opts.writeClaimRequestId,
+            extra,
         );
     } else {
-        await aclService.grantDirect(domainId, pid, uid, role, grantedBy, requestId, opts.note || '', opts.writeClaimRequestId);
+        await aclService.grantDirect(domainId, pid, uid, role, grantedBy, requestId, opts.note || '', opts.writeClaimRequestId, extra);
     }
     const canonical = await permitsColl.findOne({
         domainId,
@@ -538,12 +551,27 @@ export async function loadAclForUser(domainId: string, uid: number) {
             maintainedPids: new Set<number>(),
             dataContributionPids: new Set<number>(),
             tagContributionPids: new Set<number>(),
+            problemCapabilitiesByPid: new Map<number, ReadonlySet<ProblemCapability>>(),
             fencedPids: new Set<number>(),
             ownsLegacyProblems: false,
         };
     }
     const [acl, contributions] = await Promise.all([aclService.loadUserAcl(domainId, uid), loadActiveContributionPids(domainId, uid)]);
-    return { ...acl, ...contributions };
+    const problemCapabilitiesByPid = new Map<number, ReadonlySet<ProblemCapability>>(acl.problemCapabilitiesByPid);
+    const contributionPids = new Set<number>([...contributions.dataContributionPids, ...contributions.tagContributionPids]);
+    for (const pid of contributionPids) {
+        if (acl.fencedPids.has(pid)) continue;
+        const scopes: Array<'data' | 'tag'> = [];
+        if (contributions.dataContributionPids.has(pid)) scopes.push('data');
+        if (contributions.tagContributionPids.has(pid)) scopes.push('tag');
+        const fromContributions = resolveEffectiveProblemCapabilities(null, scopes);
+        const existing = problemCapabilitiesByPid.get(pid);
+        problemCapabilitiesByPid.set(
+            pid,
+            new Set(existing ? unionProblemCapabilities([[...existing], fromContributions]) : fromContributions),
+        );
+    }
+    return { ...acl, ...contributions, problemCapabilitiesByPid };
 }
 
 export async function loadPermittedPidsFor(domainId: string, uid: number): Promise<Set<number>> {

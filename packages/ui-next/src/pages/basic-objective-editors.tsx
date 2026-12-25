@@ -1,6 +1,7 @@
 import { Archive, ArrowLeft, CheckCircle2, CircleDot, ListChecks, Plus, Save, TextCursorInput, Trash2 } from 'lucide-react';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { BASIC_OBJECTIVE_KIND, type BasicObjectiveKind } from '@hydrooj/common';
+import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import { type ProblemDataWriteGuardState, problemSaveError, useProblemStatementGuard } from '@/components/problem-data-write-guard';
 import {
@@ -46,7 +47,11 @@ interface ObjectiveEditorPageData {
   knowledgeMindmapOptions?: KnowledgeMindmapOption[];
   canUseCustomPid?: boolean;
   structuredConfig?: { main?: StoredObjectiveMain };
-  problemAuthoringCapabilities?: { canArchive?: boolean };
+  problemAuthoringCapabilities?: {
+    canArchive?: boolean;
+    canManageCollaborators?: boolean;
+    canManageContributions?: boolean;
+  };
 }
 
 interface ObjectiveEditorConfig {
@@ -93,6 +98,8 @@ function ObjectiveEditorShell({
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
   const locked = !!pdoc.structureLockedAt;
   const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
+  const canManageCollaborators = !isCreate && data.problemAuthoringCapabilities?.canManageCollaborators === true;
+  const canManageContributions = !isCreate && data.problemAuthoringCapabilities?.canManageContributions === true;
   const configKey = JSON.stringify({ config, antiAiMarkers });
   const dirtyState = useFormDirtyState(formRef, configKey);
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || saving);
@@ -241,6 +248,15 @@ function ObjectiveEditorShell({
           onMetadataChange={dirtyState.recompute}
         />
       </form>
+      {!isCreate && (canManageCollaborators || canManageContributions) ? (
+        <ProblemUnifiedCollabPanel
+          pid={pid}
+          pdocId={typeof pdoc.docId === 'number' ? pdoc.docId : undefined}
+          structureRevision={pdoc.structureRevision}
+          canManageCollaborators={canManageCollaborators}
+          canManageContributions={canManageContributions}
+        />
+      ) : null}
       {!isCreate && canArchive ? (
         <form
           method="post"

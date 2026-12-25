@@ -1055,6 +1055,7 @@ describe('permit handler authoritative domain boundary', () => {
         const deniedHandler = makeHandler('problem_permit_grant');
         rawProblemResults = [pdoc];
         maintainResults = [false];
+        manageCollaboratorResults = [false];
         const deniedError = await capture(() => deniedHandler.get({ domainId: 'system' }, 42));
         expect(deniedError?.name).to.equal('PermissionError');
         expect(deniedHandler.response.body).to.equal(undefined);

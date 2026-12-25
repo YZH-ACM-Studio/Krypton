@@ -1,6 +1,7 @@
 import { buildClientStructuredCodeSurface, type ClientStructuredCodeSegment } from '@hydrooj/common';
 import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, FlaskConical, PencilLine, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import {
   prepareProblemDataWrite,
@@ -102,6 +103,11 @@ interface StructuredEditorPageData {
   problemAuthoringCapabilities?: {
     canArchive?: boolean;
     canDelete?: boolean;
+    canEditContent?: boolean;
+    canEditData?: boolean;
+    canViewData?: boolean;
+    canManageCollaborators?: boolean;
+    canManageContributions?: boolean;
     canViewSelfCheck?: boolean;
     canEditReferenceSolution?: boolean;
     canRunSelfCheck?: boolean;
@@ -329,8 +335,12 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
     selectedKnowledgeCount: Array.isArray(pdoc.knowledgeNodeIds) ? pdoc.knowledgeNodeIds.length : 0,
     hasInvalidKnowledge: false,
   });
+  const capabilities = data.problemAuthoringCapabilities;
+  const dataOnlyMode =
+    !isCreate && compileMode && capabilities?.canEditData === true && capabilities?.canEditContent === false;
   const [completionIssues, setCompletionIssues] = useState<StructuredCodeCompletionIssue[]>([]);
-  const [activeStage, setActiveStage] = useState<StructuredAuthorStage>('metadata');
+  const [activeStage, setActiveStage] = useState<StructuredAuthorStage>(() => (dataOnlyMode ? 'testdata' : 'metadata'));
+  const [casesSavedNotice, setCasesSavedNotice] = useState('');
   const [previewOpen, setPreviewOpen] = useState(false);
   const stages = useMemo<{ id: StructuredAuthorStage; label: string }[]>(
     () =>
@@ -348,13 +358,15 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
     0,
     stages.findIndex((stage) => stage.id === activeStage),
   );
-  const canDelete = !isCreate && data.problemAuthoringCapabilities?.canDelete === true;
-  const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
+  const canDelete = !isCreate && capabilities?.canDelete === true;
+  const canArchive = !isCreate && capabilities?.canArchive === true && !pdoc.archivedAt;
+  const canManageCollaborators = !isCreate && capabilities?.canManageCollaborators === true;
+  const canManageContributions = !isCreate && capabilities?.canManageContributions === true;
   const selfCheckEnabled =
     !isCreate &&
     compileMode &&
     data.selfCheckEnabled !== false &&
-    (data.problemAuthoringCapabilities?.canViewSelfCheck === true || data.selfCheckEnabled === true);
+    (capabilities?.canViewSelfCheck === true || data.selfCheckEnabled === true);
   const selfCheckSummary = selfCheckEnabled ? parseSelfCheckSummary(data.selfCheckSummary) : null;
 
   const structuredConfig = useMemo(
@@ -554,6 +566,48 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (saveDisabled || cloning || deleting) return;
+    if (dataOnlyMode) {
+      if (locked) {
+        setError('该题已有提交，测试点映射已锁定。');
+        return;
+      }
+      if (!structureRevision.current) {
+        setError('缺少题目版本信息，请刷新页面重试。');
+        return;
+      }
+      const confirmation = await dataGuard.confirm('保存测试点映射', 'files-upload');
+      if (!confirmation) return;
+      setSaving(true);
+      setError('');
+      setCasesSavedNotice('');
+      try {
+        const body = new URLSearchParams({
+          operation: 'save_structured_cases',
+          editorProblemKind: kind,
+          cases: JSON.stringify(cases),
+          expectedStructureRevision: String(structureRevision.current),
+          ...(typeof confirmation === 'string' ? { activeContainerConfirmation: confirmation } : {}),
+        });
+        const response = await fetchHydroResponse(window.location.pathname, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+          body,
+        });
+        if (!response.ok) throw new Error(await readHydroResponseError(response, '保存测试点映射失败'));
+        const result: unknown = await response.json();
+        if (result && typeof result === 'object' && 'structureRevision' in result && typeof result.structureRevision === 'number') {
+          structureRevision.current = result.structureRevision;
+        }
+        dirtyState.markClean();
+        setCasesSavedNotice('测试点映射已保存。');
+      } catch (caught) {
+        setError(problemSaveError(caught));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     const form = event.currentTarget;
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
     const completing = submitter?.value === 'complete';
@@ -749,6 +803,16 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       {codeEvaluationDraft ? (
         <p className="border-y border-info-line bg-info-soft px-3 py-3 text-sm text-info-fg">
           草稿仅供编辑。可随时保存，配置齐全后点「完成配置」即可。
+        </p>
+      ) : null}
+      {dataOnlyMode ? (
+        <p className="border-y border-info-line bg-info-soft px-3 py-3 text-sm text-info-fg">
+          当前为测试数据协作权限：可上传测试数据并保存测试点映射，题面与模板保持只读。
+        </p>
+      ) : null}
+      {casesSavedNotice ? (
+        <p role="status" className="border-y border-success-line bg-success-soft px-3 py-3 text-sm text-success-fg">
+          {casesSavedNotice}
         </p>
       ) : null}
       {uploadConflict || error ? (
@@ -1177,6 +1241,15 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           ) : null}
         </div>
       </form>
+      {!isCreate && (canManageCollaborators || canManageContributions) ? (
+        <ProblemUnifiedCollabPanel
+          pid={pid}
+          pdocId={typeof pdoc.docId === 'number' ? pdoc.docId : Number(pdoc.docId) || undefined}
+          structureRevision={pdoc.structureRevision}
+          canManageCollaborators={canManageCollaborators}
+          canManageContributions={canManageContributions}
+        />
+      ) : null}
       {!isCreate && canArchive ? (
         <form
           method="post"

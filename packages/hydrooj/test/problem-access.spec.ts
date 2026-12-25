@@ -759,7 +759,7 @@ describe('P2.13 managed programming authoring matrix', () => {
         expect(canEditProblemContent(author, draft)).to.equal(true);
         expect(canEditProblemMetadata(author, draft)).to.equal(true);
         expect(canManageProblemCollaborators(author, draft)).to.equal(true);
-        expect(canManageProblemMaintainers(author, draft)).to.equal(true);
+        expect(canManageProblemMaintainers(author, draft)).to.equal(false);
         expect(canPublishProblem(author, draft)).to.equal(false);
         expect(canArchiveProblem(author, draft)).to.equal(false);
         expect(canDeleteProblem(author, draft)).to.equal(false);
@@ -801,7 +801,7 @@ describe('P2.13 managed programming authoring matrix', () => {
         expect(canEditProblemMetadata(author, { ...draft, managedAuthoring: undefined })).to.equal(false);
         expect(canEditProblemContent(maintainer, confirmed)).to.equal(true);
         expect(canEditProblemContent(admin, confirmed)).to.equal(true);
-        expect(canEditProblemMetadata(maintainer, confirmed)).to.equal(false);
+        expect(canEditProblemMetadata(maintainer, confirmed)).to.equal(true);
 
         const legacy = pdoc(200, legacyOwner._id);
         expect(canEditProblemContent(legacyOwner, legacy)).to.equal(true);
@@ -1450,7 +1450,7 @@ describe('P2.11 durable global problem write claim', () => {
             requestId: `claim-${operation}`,
             actor: 42,
             operation,
-            capability: 'content',
+            capability: 'data',
             state: 'active',
             lastError: null,
             createdAt: new Date(),
@@ -1474,6 +1474,7 @@ describe('P2.11 durable global problem write claim', () => {
             ['crawler-testdata-replace', 'rename', {}],
             ['metadata-edit', 'upload', {}],
             ['files-upload', 'upload', { state: 'error' }],
+            ['files-upload', 'upload', { capability: 'content' }],
             ['files-upload', 'upload', { capability: 'archive' }],
         ] as const) {
             expect(allows(claim(operation, overrides), mutation), `${operation}:${mutation}:${JSON.stringify(overrides)}`).to.equal(false);
@@ -1490,11 +1491,11 @@ describe('P2.11 durable global problem write claim', () => {
             data: [],
         };
         const actualClaim = await acquire(user, structuredClone(liveProblem), 'operation-bound', 'metadata-edit', {
-            capability: 'content',
+            capability: 'data',
         });
         const forgedClaim = { ...actualClaim, operation: 'files-upload' };
 
-        const result = await commit(forgedClaim, { data: [{ _id: '1.in', name: '1.in', size: 1 }] }, {}, 'content', {
+        const result = await commit(forgedClaim, { data: [{ _id: '1.in', name: '1.in', size: 1 }] }, {}, 'data', {
             expectedData: { state: 'array', value: [] },
         });
 
@@ -1697,11 +1698,11 @@ describe('P2.11 durable global problem write claim', () => {
             aclMutationLocks: [],
             data: [{ _id: '1.in', name: '1.in', size: 2 }],
         };
-        const claim = await acquire(user, structuredClone(liveProblem), 'legacy-files-upload', 'files-upload', { capability: 'content' });
+        const claim = await acquire(user, structuredClone(liveProblem), 'legacy-files-upload', 'files-upload', { capability: 'data' });
         const previousData = structuredClone(liveProblem.data);
         const nextData = [...previousData, { _id: '1.out', name: '1.out', size: 2 }];
 
-        const result = await commit(claim, { data: nextData }, {}, 'content', {
+        const result = await commit(claim, { data: nextData }, {}, 'data', {
             expectedData: { state: 'array', value: previousData },
         });
 
@@ -1721,13 +1722,13 @@ describe('P2.11 durable global problem write claim', () => {
             aclMutationLocks: [],
             data: [{ _id: '1.in', name: '1.in', size: 2 }],
         };
-        const claim = await acquire(user, structuredClone(liveProblem), 'legacy-files-delete', 'files-delete', { capability: 'content' });
+        const claim = await acquire(user, structuredClone(liveProblem), 'legacy-files-delete', 'files-delete', { capability: 'data' });
         const previousData = structuredClone(liveProblem.data);
         beforeFindOneAndUpdate = () => {
             liveProblem.data = [...previousData, { _id: 'raced.out', name: 'raced.out', size: 3 }];
         };
 
-        const result = await commit(claim, { data: [] }, {}, 'content', {
+        const result = await commit(claim, { data: [] }, {}, 'data', {
             expectedData: { state: 'array', value: previousData },
         });
 
@@ -1743,10 +1744,10 @@ describe('P2.11 durable global problem write claim', () => {
             aclMutationRevision: 0,
             aclMutationLocks: [],
         };
-        const claim = await acquire(user, structuredClone(liveProblem), 'legacy-first-file', 'files-upload', { capability: 'content' });
+        const claim = await acquire(user, structuredClone(liveProblem), 'legacy-first-file', 'files-upload', { capability: 'data' });
         const nextData = [{ _id: 'config.yaml', name: 'config.yaml', size: 14 }];
 
-        const result = await commit(claim, { data: nextData }, {}, 'content', { expectedData: { state: 'missing' } });
+        const result = await commit(claim, { data: nextData }, {}, 'data', { expectedData: { state: 'missing' } });
 
         expect(result?.data).to.deep.equal(nextData);
         expect(guardedUpdateCalls.at(-1)?.filter.data).to.deep.equal({ $exists: false });
@@ -1762,11 +1763,11 @@ describe('P2.11 durable global problem write claim', () => {
             data: null,
         };
         const claim = await acquire(user, structuredClone(liveProblem), 'legacy-null-first-file', 'files-upload', {
-            capability: 'content',
+            capability: 'data',
         });
         const nextData = [{ _id: 'config.yaml', name: 'config.yaml', size: 14 }];
 
-        const result = await commit(claim, { data: nextData }, {}, 'content', { expectedData: { state: 'null' } });
+        const result = await commit(claim, { data: nextData }, {}, 'data', { expectedData: { state: 'null' } });
 
         expect(result?.data).to.deep.equal(nextData);
         expect(guardedUpdateCalls.at(-1)?.filter.$and).to.deep.equal([
@@ -1787,13 +1788,13 @@ describe('P2.11 durable global problem write claim', () => {
                 data: [],
             };
             const claim = await acquire(user, structuredClone(liveProblem), requestId, 'files-upload', {
-                capability: 'content',
+                capability: 'data',
             });
             beforeFindOneAndUpdate = () => {
                 liveProblem.data = structuredClone(racedData);
             };
 
-            const result = await commit(claim, { data: [{ _id: '1.in', name: '1.in', size: 1 }] }, {}, 'content', {
+            const result = await commit(claim, { data: [{ _id: '1.in', name: '1.in', size: 1 }] }, {}, 'data', {
                 expectedData: { state: 'array', value: [] },
             });
 

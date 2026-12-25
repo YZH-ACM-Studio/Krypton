@@ -1,6 +1,7 @@
 import { Archive, ArrowLeft, Save } from 'lucide-react';
 import { useRef, useState, type ReactNode } from 'react';
 import { PROBLEM_KIND_TO_SLUG } from '@hydrooj/common';
+import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import { type ProblemDataWriteGuardState, problemSaveError, useProblemStatementGuard } from '@/components/problem-data-write-guard';
 import {
@@ -35,7 +36,11 @@ interface SubjectiveEditorPageData {
   knowledgeMaps?: KnowledgeMapOption[];
   knowledgeMindmapOptions?: KnowledgeMindmapOption[];
   canUseCustomPid?: boolean;
-  problemAuthoringCapabilities?: { canArchive?: boolean };
+  problemAuthoringCapabilities?: {
+    canArchive?: boolean;
+    canManageCollaborators?: boolean;
+    canManageContributions?: boolean;
+  };
 }
 
 export function SubjectiveProblemEditorPage() {
@@ -45,6 +50,8 @@ export function SubjectiveProblemEditorPage() {
   const isCreate = String(data.page_name || '').startsWith('problem_create_');
   const locked = !!pdoc.structureLockedAt;
   const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
+  const canManageCollaborators = !isCreate && data.problemAuthoringCapabilities?.canManageCollaborators === true;
+  const canManageContributions = !isCreate && data.problemAuthoringCapabilities?.canManageContributions === true;
   const pid = String(pdoc.pid || pdoc.docId || '');
   const [instructions, setInstructions] = useState(String(data.structuredConfig?.main?.gradingInstructions || ''));
   const [saving, setSaving] = useState(false);
@@ -183,6 +190,15 @@ export function SubjectiveProblemEditorPage() {
           onMetadataChange={dirtyState.recompute}
         />
       </form>
+      {!isCreate && (canManageCollaborators || canManageContributions) ? (
+        <ProblemUnifiedCollabPanel
+          pid={pid}
+          pdocId={typeof pdoc.docId === 'number' ? pdoc.docId : undefined}
+          structureRevision={pdoc.structureRevision}
+          canManageCollaborators={canManageCollaborators}
+          canManageContributions={canManageContributions}
+        />
+      ) : null}
       {!isCreate && canArchive ? (
         <form
           method="post"

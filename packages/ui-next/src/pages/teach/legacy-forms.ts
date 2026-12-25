@@ -3,9 +3,10 @@
  * Contest dates use the old editor's local split. Homework dates use the handler's pre-split texts.
  */
 import { readStoredSetConfig, TEACH_SCORED_CONTEST_RULES, TEACH_TYPES, type ProblemKind, type SetCodePolicy, type TeachType } from '@hydrooj/common';
+import { parseGroupRefOptions, type GroupRefOption } from '@/components/teach/group-ref-picker';
 
 export interface LegacyCatalogs {
-  groups: Array<{ id: string; name: string; archived: boolean }>;
+  groups: GroupRefOption[];
   schools: Array<{ id: string; name: string }>;
 }
 
@@ -176,7 +177,7 @@ export interface HomeworkSnapshot {
   tid: string | null;
   state: HomeworkFormState;
   catalogs: LegacyCatalogs;
-  courseContext: { courseTitle: string; chapterTitle: string } | null;
+  courseContext: { courseTitle: string; chapterTitle: string; groupsLocked?: boolean } | null;
 }
 
 export interface PracticeSnapshot {
@@ -526,15 +527,12 @@ function readSchools(value: unknown, path: string): LegacyCatalogs['schools'] {
 }
 
 function readGroups(value: unknown, path: string): LegacyCatalogs['groups'] {
-  if (!Array.isArray(value)) throw invalid(path);
-  return value.map((item, index) => {
-    const row = asRecord(item, `${path}[${index}]`);
-    const id = requireString(row._id, path);
-    const name = requireString(row.name, path);
-    if (!id) throw invalid(path);
-    const archived = hasOwn(row, 'archivedAt') && row.archivedAt != null && row.archivedAt !== '';
-    return { id, name, archived };
-  });
+  try {
+    return parseGroupRefOptions(value, path);
+  } catch (error) {
+    if (error instanceof TypeError && error.message.startsWith('group_ref_invalid:')) throw invalid(path);
+    throw error;
+  }
 }
 
 function readTeamBatches(value: unknown): ContestSnapshot['extras']['teamBatches'] {
@@ -671,9 +669,13 @@ function postedPin(state: PracticeFormState): string {
 function readCourseContext(value: unknown): HomeworkSnapshot['courseContext'] {
   if (value == null) return null;
   const record = asRecord(value, 'courseContext');
+  const groupsLocked = hasOwn(record, 'groupsLocked') && record.groupsLocked !== undefined
+    ? requireBoolean(record.groupsLocked, 'courseContext.groupsLocked')
+    : undefined;
   return {
     courseTitle: requireString(record.courseTitle, 'courseContext'),
     chapterTitle: requireString(record.chapterTitle, 'courseContext'),
+    ...(groupsLocked !== undefined ? { groupsLocked } : {}),
   };
 }
 
@@ -886,7 +888,7 @@ function readSeatGroups(value: unknown): ContestSeatGroup[] {
   return value.map((item, index) => {
     const row = asRecord(item, `scopeGroups[${index}]`);
     const id = requireString(row._id, 'scopeGroups');
-    const name = requireString(row.name, 'scopeGroups');
+    const name = row.name === null ? '已删除的组' : requireString(row.name, 'scopeGroups');
     if (!id) throw invalid('scopeGroups');
     const group: ContestSeatGroup = { _id: id, name };
     if (hasOwn(row, 'schoolId')) group.schoolId = row.schoolId;
@@ -1055,7 +1057,6 @@ export function contestFormBody(state: ContestFormState, audienceOnly = false): 
   body.set('rated', flag(state.rated));
   body.set('code', state.code);
   body.set('autoHide', flag(state.autoHide));
-  body.set('assign', joinCsv(state.assign));
   body.set('hidden', flag(state.hidden));
   body.set('lock', state.lockMinutes === null ? '' : String(state.lockMinutes));
   body.set('contestDuration', state.personalHours === null ? '' : formatDecimal(state.personalHours, 'personalHours'));
@@ -1126,7 +1127,6 @@ export function homeworkFormBody(state: HomeworkFormState): URLSearchParams {
   body.set('pids', joinCsv(state.pids));
   body.set('rated', flag(state.rated));
   body.set('maintainer', joinCsv(state.maintainer));
-  body.set('assign', joinCsv(state.assign));
   body.set('langs', joinCsv(state.langs));
   body.set('participantScopeMode', state.participantScopeMode);
   body.set('participantGroupIds', joinCsv(state.participantGroupIds));

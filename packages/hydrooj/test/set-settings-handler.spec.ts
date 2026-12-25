@@ -45,11 +45,17 @@ Module._load = function load(request, parent, isMain) {
 }
     if (request === '../lib/teach-access') return { assertTeachManage: async () => current };
     if (request === '../lib/user-group-attach') {
- return { listAttachableGroups: async () => [], describeGroupRefs: async () => [], assertGroupsAttachable: async (...args: unknown[]) => {
- groupChecks.push(args);
-      if (rejectGroups) throw new Error('group forbidden');
-      } };
-}
+        return {
+            listAttachableGroups: async () => [],
+            describeGroupRefs: async () => [],
+            parseGroupIdList: (_field: string, raw: readonly string[] | undefined) => (raw ?? []).map((groupId) => new ObjectId(groupId)),
+            assertGroupsAttachable: async (...args: unknown[]) => {
+                groupChecks.push(args);
+                if (rejectGroups) throw new Error('group forbidden');
+            },
+        };
+    }
+    if (request === '../model/oplog') return { log: async () => undefined };
     if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
     if (request === '../lib/set-publish-facts') {
  return { loadSetPublishFacts: async (doc: Tdoc) => ({
@@ -80,7 +86,11 @@ Module._load = function load(request, parent, isMain) {
 };
 try {
     const module = require(target) as { apply: (ctx: { Route: (...args: unknown[]) => void }) => Promise<void> };
-    void module.apply({ Route: (_name, _path, ctor) => { HandlerClass = ctor as new () => SettingsHandler; } });
+    void module.apply({
+        Route: (name, _path, ctor) => {
+            if (name === 'set_settings') HandlerClass = ctor as new () => SettingsHandler;
+        },
+    });
 } finally {
     Module._load = originalLoad;
 }

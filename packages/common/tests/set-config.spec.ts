@@ -38,6 +38,8 @@ function publishFacts(overrides: Record<string, unknown> = {}) {
         endAt: end,
         problemCount: 1,
         audienceConfirmed: true,
+        participantScopeMode: 'groups' as const,
+        participantGroupIds: ['64b000000000000000000001'],
         problems: [{ kind: 'programming' as ProblemKind, judged: true }],
         paperMax: 100,
         ...overrides,
@@ -166,6 +168,29 @@ describe('problem set configuration', () => {
         expect(codeOf(() => assertSetPublishable(draft, publishFacts({ audienceConfirmed: false })))).to.equal(
             'set_config_audience_required',
         );
+        expect(codeOf(() => assertSetPublishable(draft, publishFacts({ participantScopeMode: 'none', participantGroupIds: [] })))).to.equal(
+            'set_config_homework_groups_required',
+        );
+        expect(codeOf(() => assertSetPublishable(draft, publishFacts({ participantScopeMode: 'groups', participantGroupIds: [] })))).to.equal(
+            'set_config_homework_groups_required',
+        );
+        expect(codeOf(() => assertSetPublishable(draft, publishFacts({ participantScopeMode: undefined, participantGroupIds: undefined })))).to.equal(
+            'set_config_homework_groups_required',
+        );
+        expect(
+            codeOf(() =>
+                assertSetPublishable(
+                    parseSetConfig({ ...draft, publication: 'published' }),
+                    publishFacts({ participantScopeMode: 'none', participantGroupIds: [] }),
+                ),
+            ),
+        ).to.equal('set_config_homework_groups_required');
+        expect(() =>
+            assertSetPublishable(
+                createDraftConfig('exam'),
+                publishFacts({ participantScopeMode: 'none', participantGroupIds: [] }),
+            ),
+        ).not.to.throw();
         expect(codeOf(() => assertSetPublishable(draft, publishFacts({ endAt: begin })))).to.equal('set_config_schedule_invalid');
         const passing = parseSetConfig({
             ...draft,

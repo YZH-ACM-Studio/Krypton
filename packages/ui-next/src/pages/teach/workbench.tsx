@@ -43,7 +43,7 @@ import type { TeachAudienceSummary, TeachWorkbenchPayload } from './model';
 const TAB_LABEL: Record<TeachTab, string> = {
   overview: '概况',
   problems: '题目',
-  students: '学生',
+  students: '学生与权限',
   settings: '设置',
   grades: '成绩',
   records: '提交',
@@ -64,6 +64,11 @@ function draftNotice(beginAt: string | null, now: number): string {
   return '已保存为草稿，尚未发布。学生还不能进入。';
 }
 
+function homeworkMissingGroups(container: TeachWorkbenchPayload['container']): boolean {
+  return container.type === 'homework'
+    && (container.audience.mode !== 'groups' || container.audience.groupNames.length === 0);
+}
+
 function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload; clock: ExamServerClock }) {
   const now = useClockNow(clock);
   const container = payload.container;
@@ -71,6 +76,7 @@ function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload;
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
   const begun = container.beginAt !== null && Date.parse(container.beginAt) <= now;
+  const missingGroups = homeworkMissingGroups(container);
   return (
     <Alert
       tone={begun ? 'danger' : 'warning'}
@@ -80,7 +86,7 @@ function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload;
           variant="primary"
           size="sm"
           loading={publishing}
-          disabled={!confirmAudience || publishing}
+          disabled={missingGroups || !confirmAudience || publishing}
           onClick={() => {
             setPublishing(true);
             setPublishError(null);
@@ -98,9 +104,13 @@ function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload;
     >
       <span className="block">{draftNotice(container.beginAt, now)}</span>
       {container.setSummary ? <span className="mt-1 block">{container.setSummary}</span> : null}
+      {missingGroups ? (
+        <span className="mt-1 block text-xs">作业尚未指定用户组，请先在「学生与权限」页签选择至少一个用户组后再发布。</span>
+      ) : null}
       <label className="mt-2 flex items-center gap-2 text-sm">
         <Checkbox
           checked={confirmAudience}
+          disabled={missingGroups}
           onChange={(event) => setConfirmAudience(event.target.checked)}
         />
         我已确认给谁做
@@ -121,7 +131,10 @@ function namedList(names: readonly string[], empty: string): string {
   return names.join('、');
 }
 
-function audienceSummary(audience: TeachAudienceSummary): string {
+function audienceSummary(audience: TeachAudienceSummary, type: TeachType): string {
+  if (type === 'homework' && (audience.mode !== 'groups' || audience.groupNames.length === 0)) {
+    return '尚未指定用户组';
+  }
   if (audience.mode === 'all') return '所有人';
   if (audience.mode === 'redeem_only') return '仅兑换码';
   if (audience.mode === 'groups') return namedList(audience.groupNames, '未选择用户组');
@@ -200,7 +213,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   const clock = useExamClock(generatedAt);
   const [saved, setPayload] = useState(initialPayload);
   const legacy = useLegacySnapshot();
-  const latest = legacy.snapshot?.kind === 'contest' ? legacy.snapshot.value : null;
+  const latest = saved.container.setPurpose ? null : (legacy.snapshot?.kind === 'contest' ? legacy.snapshot.value : null);
   const payload = latest?.tid === saved.container.id && latest.state.participationMode !== saved.container.participationMode
     ? { ...saved, container: {
       ...saved.container,
@@ -216,11 +229,58 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   const onSettingsSaved = (result: SettingsResponse) => {
     legacyStale.current = true;
     const now = clock.now();
-    setPayload((current) => ({ ...current, container: { ...current.container,
-      ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
-      durationMinutes: result.settings.personalLimit.hours === null ? null : Math.round(result.settings.personalLimit.hours * 60),
-      setCodePolicy: result.settings.codePolicy, setSummary: summarizeSetSettings(result.settings), lockAt: result.lockAt,
-    } }));
+    setPayload((current) => {
+      const nextCodePolicy = result.settings.codePolicy;
+      const nextParticipation = result.audience?.participationMode ?? current.container.participationMode;
+      const nextAudience = result.audience
+        ? result.audience.participantScopeMode === 'groups'
+          ? {
+              mode: 'groups' as const,
+              groupNames: result.audience.participantGroupIds.map((gid) => {
+                const found = result.groups.find((group) => group.id === gid);
+                return found?.name ?? '已删除的组';
+              }),
+              schoolNames: [],
+              boundStudentCount: current.container.audience.boundStudentCount,
+            }
+          : result.audience.participantScopeMode === 'schools'
+            ? {
+                mode: 'schools' as const,
+                groupNames: [],
+                schoolNames: result.audience.participantSchoolIds.map((sid) => {
+                  const found = result.schools.find((school) => school.id === sid);
+                  return found?.name ?? sid;
+                }),
+                boundStudentCount: null,
+              }
+            : {
+                mode: 'all' as const,
+                groupNames: [],
+                schoolNames: [],
+                boundStudentCount: null,
+              }
+        : current.container.audience;
+      return {
+        ...current,
+        legacyAssign: result.legacyAssign,
+        container: {
+          ...current.container,
+          ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
+          durationMinutes: result.settings.personalLimit.hours === null ? null : Math.round(result.settings.personalLimit.hours * 60),
+          setCodePolicy: nextCodePolicy,
+          setSummary: summarizeSetSettings(result.settings),
+          lockAt: result.lockAt,
+          participationMode: nextParticipation,
+          audience: nextAudience,
+          links: {
+            ...current.container.links,
+            teams: nextParticipation === 'team' && usesAcmScoring({ setCodePolicy: nextCodePolicy, rule: current.container.rule })
+              ? domainPath(`/contest/${current.container.id}/teams`)
+              : null,
+          },
+        },
+      };
+    });
   };
   const { dirtyTabs } = useWorkbenchDirty();
   const container = payload.container;
@@ -248,7 +308,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       }
       if (!discard || tabRef.current !== current) return;
     }
-    if ((next === 'advanced' || next === 'students') && legacyStale.current) {
+    if ((next === 'advanced' || (next === 'students' && !container.setPurpose)) && legacyStale.current) {
       switching.current = true;
       setNavigationError('');
       try {
@@ -297,7 +357,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
               durationMinutes={container.durationMinutes}
               clock={clock}
             />
-            <span className="max-w-full min-w-0">{`· ${audienceSummary(container.audience)}`}</span>
+            <span className="max-w-full min-w-0">{`· ${audienceSummary(container.audience, container.type)}`}</span>
           </>
         )}
         actions={(

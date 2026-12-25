@@ -25,9 +25,22 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
     const paperRange = drawnPaperRange(problems.map((problem, i) => ({ kind: problem.kind, points: score[pids[i]] })), quotas ?? null);
     const maximum = config.settings.codePolicy === 'acm' ? quotas ? examPaperQuotaTotal(quotas) : pids.length
         : paperRange && paperRange.min === paperRange.max ? paperRange.min : null;
+    const participantScopeMode = doc.participantScopeMode === 'groups'
+        || doc.participantScopeMode === 'schools'
+        || doc.participantScopeMode === 'none'
+        ? doc.participantScopeMode
+        : undefined;
+    const participantGroupIds = Array.isArray(doc.participantGroupIds)
+        ? (doc.participantGroupIds as ReadonlyArray<unknown>)
+            .map((groupId) => (typeof groupId === 'string' ? groupId.trim() : groupId != null ? String(groupId) : ''))
+            .filter((groupId) => groupId.length > 0)
+        : undefined;
     return {
         beginAt: doc.beginAt, endAt: doc.endAt, problemCount: pids.length,
-        audienceConfirmed: setAudienceConfirmed(doc), problems, poolPids: pids, poolKinds, score, paperRange: config.settings.codePolicy === 'acm' ? undefined : paperRange,
+        audienceConfirmed: setAudienceConfirmed(doc),
+        ...(participantScopeMode !== undefined ? { participantScopeMode } : {}),
+        ...(participantGroupIds !== undefined ? { participantGroupIds } : {}),
+        problems, poolPids: pids, poolKinds, score, paperRange: config.settings.codePolicy === 'acm' ? undefined : paperRange,
         paperMax: maximum === null ? null : roundPaperPoints(maximum),
     };
 }

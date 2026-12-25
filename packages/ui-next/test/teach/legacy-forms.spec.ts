@@ -308,13 +308,14 @@ describe('contest form body', () => {
     const state = examBodyState();
     const body = contestFormBody(state);
     const names = postUpdateParamNames(sourceText('packages/hydrooj/src/handler/contest.ts'), 'ContestEditHandler').filter(
-      (name) => name !== 'tid',
+      (name) => name !== 'tid' && name !== 'assign',
     );
     expect(names).toContain('plannedTeamBatchId');
     expect(names).toContain('examScores');
     for (const name of names) {
       expect(body.has(name), name).toBe(true);
     }
+    expect(body.has('assign')).toBe(false);
     expect(body.get('operation')).toBe('update');
     expect(body.get('audienceOnly')).toBe('false');
     expect(body.get('rule')).toBe('exam');
@@ -330,7 +331,6 @@ describe('contest form body', () => {
     expect(body.get('pids')).toBe('8,9');
     expect(body.getAll('pids')).toEqual(['8,9']);
     expect(body.get('maintainer')).toBe('3,4');
-    expect(body.get('assign')).toBe('class-a,class-b');
     expect(body.get('participantGroupIds')).toBe('g1,g2');
     expect(body.get('participantSchoolIds')).toBe('');
     expect(body.getAll('rated')).toEqual(['true']);
@@ -481,13 +481,14 @@ describe('homework form body', () => {
     expect(old.has('deadlineRevision')).toBe(false);
     expect(old.has('deadlinePractice')).toBe(false);
     const names = postUpdateParamNames(sourceText('packages/hydrooj/src/handler/homework.ts'), 'HomeworkEditHandler').filter(
-      (name) => !['tid', 'fromCourse', 'chapter', 'endAtDate', 'endAtTime'].includes(name) && (name !== 'problemScores' || state.scores !== null),
+      (name) => !['tid', 'fromCourse', 'chapter', 'endAtDate', 'endAtTime', 'assign'].includes(name) && (name !== 'problemScores' || state.scores !== null),
     );
     expect(names).toContain('penaltyRules');
     expect(names).toContain('participantGroupIds');
     for (const name of names) {
       expect(body.has(name), name).toBe(true);
     }
+    expect(body.has('assign')).toBe(false);
     expect(body.get('beginAtDate')).toBe(state.beginDate);
     expect(body.get('beginAtTime')).toBe(state.beginTime);
     expect(body.get('penaltySinceDate')).toBe(state.deadlineDate);
@@ -497,7 +498,6 @@ describe('homework form body', () => {
     expect(body.get('content')).toBe(state.content);
     expect(body.get('pids')).toBe('3,4');
     expect(body.get('maintainer')).toBe('7,8');
-    expect(body.get('assign')).toBe('class-a');
     expect(body.get('langs')).toBe('cc.cc14o2');
     expect(body.get('participantScopeMode')).toBe('groups');
     expect(body.get('participantGroupIds')).toBe('g1,g2');
@@ -627,8 +627,8 @@ describe('contest snapshot parser', () => {
     });
     expect(parsed.catalogs.schools).toEqual([{ id: 'school-1', name: '一中' }]);
     expect(parsed.catalogs.groups).toEqual([
-      { id: 'group-open', name: '一班', archived: false },
-      { id: 'group-old', name: '旧班', archived: true },
+      { id: 'group-open', name: '一班', schoolName: null, state: 'active', kind: 'unknown', attachable: true },
+      { id: 'group-old', name: '旧班', schoolName: null, state: 'archived', kind: 'unknown', attachable: true },
     ]);
     const { participationRevision: _dropped, ...broken } = raw;
     expect(() => parseContestSnapshot(broken)).toThrow(TypeError);

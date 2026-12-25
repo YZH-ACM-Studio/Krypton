@@ -335,7 +335,25 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
   const writes: Record<string, unknown>[] = [];
   const audienceWrites: URLSearchParams[] = [];
   const visibilityReads: boolean[] = [];
-  let saved: Record<string, unknown> = { basic, settings, revision: 3, lockAt: null };
+  let saved: Record<string, unknown> = {
+    basic,
+    settings,
+    revision: 3,
+    lockAt: null,
+    groups: [{ _id: 'a', name: '甲班', schoolName: null, state: 'active', kind: 'own', attachable: true }],
+    schools: [],
+    audience: {
+      participantScopeMode: 'none',
+      participantGroupIds: [],
+      participantSchoolIds: [],
+      _code: '',
+      participationMode: 'individual',
+      participationRevision: 1,
+      activeTeamCount: 0,
+      teamModeClearConfirmation: '',
+    },
+    legacyAssign: [],
+  };
   let fail = false;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
@@ -347,7 +365,15 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
         if (!posted || typeof posted !== 'object' || !('expectedRevision' in posted) || typeof posted.expectedRevision !== 'number') throw new Error('bad settings request');
         writes.push({ ...posted });
         if (fail) throw new Error('保存失败');
-        saved = { ...posted, revision: posted.expectedRevision + 1 };
+        const nextAudience = 'audience' in posted && posted.audience && typeof posted.audience === 'object'
+          ? { ...(saved.audience as Record<string, unknown>), ...(posted.audience as Record<string, unknown>) }
+          : saved.audience;
+        saved = {
+          ...saved,
+          ...posted,
+          audience: nextAudience,
+          revision: posted.expectedRevision + 1,
+        };
       }
       body = saved;
     } else if (path === `/contest/${EXAM_ID}/edit` && purpose !== 'homework') {
@@ -564,7 +590,8 @@ describe('teach workbench page', () => {
     const dialog = await screen.findByRole('dialog', { name: '改成组队参赛？' });
     await user.click(within(dialog).getByRole('button', { name: '改成组队参赛' }));
     await user.click(screen.getByRole('button', { name: '保存' }));
-    await waitFor(() => expect(fixture.visibilityReads).toHaveLength(3));
+    await waitFor(() => expect(fixture.writes).toHaveLength(1));
+    expect(fixture.writes[0]).toMatchObject({ expectedRevision: 3, audience: { participationMode: 'team' } });
     await user.click(tabNamed('管理'));
     await user.click(await screen.findByRole('tab', { name: '队伍' }));
     expect(await screen.findByText('本场还没有有效队伍')).toBeVisible();
@@ -576,16 +603,17 @@ describe('teach workbench page', () => {
     const { user } = renderWorkbench(fixture.data, 'settings');
     await user.click(await screen.findByRole('switch', { name: '不在学生列表中显示' }));
     await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
-    await user.click(tabNamed('学生'));
+    await user.click(tabNamed('学生与权限'));
     await user.click(await screen.findByRole('radio', { name: /指定用户组/ }));
-    expect(fixture.visibilityReads).toEqual([false, true]);
     await user.click(screen.getByPlaceholderText('搜索用户组'));
-    await user.click(screen.getByRole('button', { name: '甲班' }));
+    await user.click(screen.getByRole('button', { name: /甲班/ }));
     await user.click(screen.getByRole('button', { name: '保存' }));
-    await waitFor(() => expect(fixture.visibilityReads).toEqual([false, true, true, true]));
-    expect(fixture.audienceWrites).toHaveLength(1);
-    expect(fixture.audienceWrites[0]?.get('participantGroupIds')).toBe('a');
-    expect(fixture.audienceWrites[0]?.get('hidden')).toBe('true');
+    await waitFor(() => expect(fixture.writes).toHaveLength(2));
+    expect(fixture.writes[0]).toMatchObject({ expectedRevision: 3, basic: { hidden: true } });
+    expect(fixture.writes[1]).toMatchObject({
+      expectedRevision: 4,
+      audience: { participantScopeMode: 'groups', participantGroupIds: ['a'] },
+    });
   });
 
   it('saves an unscheduled draft then initializes its window', async () => {

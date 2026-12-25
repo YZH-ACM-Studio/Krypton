@@ -29,6 +29,7 @@ const HOMEWORK_GROUP = new ObjectId('64b0000000000000000000c1');
 
 registerStudentDirectory(
     new InMemoryStudentDirectory({
+        groups: [{ _id: HOMEWORK_GROUP, domainId: DOMAIN, schoolId: new ObjectId('64b0000000000000000000d1'), name: '测试班', ownerUid: UID }],
         students: [studentRecord({ domainId: DOMAIN, boundUserId: UID, groupIds: [HOMEWORK_GROUP] })],
     }),
 );
@@ -615,8 +616,8 @@ function saveArgs(input: SaveInput): unknown[] {
         [],
         [],
         [],
-        'none',
-        [],
+        'groups',
+        [HOMEWORK_GROUP.toHexString()],
         undefined,
         0,
         input.contestDuration,
@@ -680,7 +681,11 @@ describe('homework personal limit', { concurrency: false }, () => {
                 Reflect.deleteProperty(currentHomework, 'endAt');
             }
             await makeEditor().postUpdate(...saveArgs({ tid: homeworkId, pids: '3' }));
-            expect(edits.map((edit) => edit[2])).to.deep.equal([{ participantScopeMode: 'none', participantGroupIds: [] }]);
+            expect(edits.map((edit) => edit[2])).to.deep.equal([{
+                participantScopeMode: 'groups',
+                participantGroupIds: [HOMEWORK_GROUP],
+                setAudienceConfirmed: true,
+            }]);
             expect(recalcIds).to.deep.equal([]);
         });
     });

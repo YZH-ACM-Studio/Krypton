@@ -1,15 +1,23 @@
 import { useMemo, useState } from 'react';
+import {
+  GroupRefPicker,
+  normalizeGroupRefOption,
+  type GroupRefKind,
+  type GroupRefOption,
+  type GroupRefOrigin,
+  type GroupRefState,
+} from '@/components/teach/group-ref-picker';
 import { Button } from '@/components/ui/button';
-import { MultiSelect } from '@/components/ui/multi-select';
 
 export interface StatsGroupChoice {
   _id: string;
   name: string;
+  schoolName?: string | null;
   archivedAt?: string | null;
-}
-
-function groupLabel(group: StatsGroupChoice): string {
-  return group.archivedAt ? `${group.name}（已归档）` : group.name;
+  state?: GroupRefState;
+  kind?: GroupRefKind;
+  attachable?: boolean;
+  origin?: GroupRefOrigin;
 }
 
 export function StatsGroupFields({
@@ -21,12 +29,20 @@ export function StatsGroupFields({
   selectedIds: string[];
   hint: string;
 }) {
-  const options = useMemo(
-    () => [...groups].sort((left, right) => left.name.localeCompare(right.name, 'zh-CN') || left._id.localeCompare(right._id)),
+  const options = useMemo<GroupRefOption[]>(
+    () =>
+      [...groups]
+        .sort((left, right) => {
+          const leftSchool = left.schoolName ?? '';
+          const rightSchool = right.schoolName ?? '';
+          if (leftSchool !== rightSchool) return leftSchool.localeCompare(rightSchool, 'zh-CN');
+          return left.name.localeCompare(right.name, 'zh-CN') || left._id.localeCompare(right._id);
+        })
+        .map((group) => normalizeGroupRefOption(group)),
     [groups],
   );
-  const [selected, setSelected] = useState(() => {
-    const byId = new Map(options.map((group) => [group._id, group]));
+  const [selected, setSelected] = useState<GroupRefOption[]>(() => {
+    const byId = new Map(options.map((group) => [group.id, group]));
     return selectedIds.flatMap((id) => {
       const group = byId.get(id);
       return group ? [group] : [];
@@ -37,12 +53,10 @@ export function StatsGroupFields({
     <div className="min-w-0 flex-1 space-y-1.5" role="group" aria-label="用户组">
       <p className="text-xs text-fg-subtle">用户组</p>
       {options.length ? (
-        <MultiSelect
+        <GroupRefPicker
           options={options}
           value={selected}
           onChange={setSelected}
-          getKey={(group) => group._id}
-          getLabel={groupLabel}
           name="groupIds"
           placeholder="搜索用户组"
           emptyText="没有匹配的用户组"

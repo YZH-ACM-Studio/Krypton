@@ -627,4 +627,50 @@ describe('User group attach rules', { concurrency: false }, () => {
         expect(directory.calls).to.deep.equal({ listUserGroups: 4, listSchools: 8, findStudentByUserId: 4, getSchool: 0 });
         expect(directory.listUserGroupSchoolArgs).to.deep.equal(['', '', '', '']);
     });
+
+    it('透出用户组的 origin（local / classsignin）来源字段', async () => {
+        const syncedId = new ObjectId('66d2100000000000000000e1');
+        const localId = new ObjectId('66d2100000000000000000e2');
+        const directory = mainDirectory();
+        directory.groups.push(
+            {
+                _id: syncedId,
+                domainId,
+                schoolId: schoolParent,
+                name: 'synced-class',
+                teacherAttachable: true,
+                origin: 'classsignin',
+            },
+            {
+                _id: localId,
+                domainId,
+                schoolId: schoolParent,
+                name: 'local-own',
+                ownerUid: teacherId,
+                origin: 'local',
+            },
+        );
+        const actor = teacher();
+        const listed = await using(directory, () => listAttachableGroups(domainId, actor, { unrestricted: false }));
+        const synced = listed.find((view) => view._id === syncedId.toHexString());
+        const local = listed.find((view) => view._id === localId.toHexString());
+        expect(synced).to.deep.equal({
+            _id: syncedId.toHexString(),
+            name: 'synced-class',
+            schoolName: 'Parent',
+            state: 'active',
+            kind: 'school',
+            attachable: true,
+            origin: 'classsignin',
+        });
+        expect(local).to.deep.equal({
+            _id: localId.toHexString(),
+            name: 'local-own',
+            schoolName: 'Parent',
+            state: 'active',
+            kind: 'own',
+            attachable: true,
+            origin: 'local',
+        });
+    });
 });

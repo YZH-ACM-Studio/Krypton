@@ -111,7 +111,15 @@ function problemDetail(payload: TeachWorkbenchPayload): string {
   return summary.startsWith(prefix) ? summary.slice(prefix.length) : summary;
 }
 
-function audienceItem(audience: TeachAudienceSummary): ReadinessItem {
+function audienceItem(audience: TeachAudienceSummary, type: TeachContainerSummary['type']): ReadinessItem {
+  if (type === 'homework' && (audience.mode !== 'groups' || audience.groupNames.length === 0)) {
+    return {
+      state: 'todo',
+      title: '尚未指定用户组',
+      detail: '作业必须指定至少一个用户组，学生才能看到',
+      tab: 'students',
+    };
+  }
   if (audience.mode === 'all') {
     return { state: 'ok', title: '给谁做：所有人', detail: '登录即可看到', tab: null };
   }
@@ -195,7 +203,7 @@ export function readinessItems(payload: TeachWorkbenchPayload): ReadinessItem[] 
     count === 0
       ? { state: 'todo', title: '还没有题目', detail: NO_PROBLEM_DETAIL, tab: 'problems' }
       : { state: 'ok', title: `已添加 ${count} 道题`, detail: problemDetail(payload), tab: null },
-    audienceItem(container.audience),
+    audienceItem(container.audience, container.type),
   ];
   if (container.type === 'exam') items.push(passItem(container));
   if (container.type === 'exam' || container.type === 'acm' || container.type === 'oi') items.push(vigilItem(container));

@@ -480,14 +480,28 @@ describe('readiness items', () => {
       durationMinutes: 90,
       penaltySince: at(0),
       endAt,
-      audienceMode: 'all',
+      audienceMode: 'groups',
     });
     expect(addedDetail(payload)).toBe('满分 25');
     expect(readinessItems(payload)).toEqual([
       { state: 'ok', title: '已添加 2 道题', detail: '满分 25', tab: null },
-      { state: 'ok', title: '给谁做：所有人', detail: '登录即可看到', tab: null },
+      { state: 'ok', title: '已指定 1 个用户组', detail: `${GROUP_NAME} · 共 41 名已绑定学生`, tab: null },
       { state: 'ok', title: '个人限时 90 分钟', detail: PERSONAL_DETAIL, tab: null },
     ]);
+  });
+
+  it('marks homework without groups as a students todo', () => {
+    const items = readinessItems(build({
+      type: 'homework',
+      audienceMode: 'all',
+      groupNames: [],
+    }));
+    expect(items[1]).toEqual({
+      state: 'todo',
+      title: '尚未指定用户组',
+      detail: '作业必须指定至少一个用户组，学生才能看到',
+      tab: 'students',
+    });
   });
 
   it('counts late hours from the penalty start to the end', async () => {
@@ -647,7 +661,7 @@ describe('overview readiness', () => {
   it('hides the action when a row has no tab', async () => {
     renderOverview(build({
       type: 'homework',
-      audienceMode: 'all',
+      audienceMode: 'groups',
       durationMinutes: null,
       penaltySince: null,
     }));

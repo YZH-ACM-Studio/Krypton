@@ -55,6 +55,7 @@ import {
     listAttachableGroups,
     parseGroupIdList,
     type AttachActor,
+    type GroupRefView,
 } from '../lib/user-group-attach';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
@@ -263,52 +264,23 @@ function storedParticipantGroupIds(raw: unknown): ObjectId[] {
     });
 }
 
-interface ParticipantScopeGroupRow {
-    _id: ObjectId;
-    name: string;
-    schoolId?: ObjectId;
-    archivedAt?: Date | null;
-}
-
-function participantScopeGroupRows(
-    attachable: ReadonlyArray<{ _id: string }>,
-    described: ReadonlyArray<{ _id: string }>,
-    groups: ReadonlyArray<{ _id: ObjectId; name: string; schoolId: ObjectId; archivedAt?: Date | null }>,
-    savedIds: readonly ObjectId[],
-): ParticipantScopeGroupRow[] {
-    const byHex = new Map(groups.map((group) => [group._id.toHexString(), group]));
-    const savedByHex = new Map(savedIds.map((id) => [id.toHexString(), id]));
-    const order: string[] = [];
+function mergeGroupRefViews(
+    attachable: readonly GroupRefView[],
+    described: readonly GroupRefView[],
+): GroupRefView[] {
+    const merged: GroupRefView[] = [];
     const seen = new Set<string>();
     for (const view of attachable) {
         if (seen.has(view._id)) continue;
         seen.add(view._id);
-        order.push(view._id);
+        merged.push(view);
     }
     for (const view of described) {
         if (seen.has(view._id)) continue;
         seen.add(view._id);
-        order.push(view._id);
+        merged.push(view);
     }
-    return order.map((hex) => {
-        const group = byHex.get(hex);
-        if (!group) {
-            const saved = savedByHex.get(hex);
-            if (!saved) throw new Error(`homework scope catalog missing saved group ${hex}`);
-            return { _id: saved, name: '已删除的组' };
-        }
-        const row: ParticipantScopeGroupRow = {
-            _id: group._id,
-            name: group.name,
-            schoolId: group.schoolId,
-        };
-        if (group.archivedAt != null) row.archivedAt = group.archivedAt;
-        return row;
-    });
-}
-
-async function listScopeDirectoryGroups(domainId: string) {
-    return studentDirectory().listUserGroups(domainId);
+    return merged;
 }
 
 async function homeworkEditScopeGroups(
@@ -316,14 +288,13 @@ async function homeworkEditScopeGroups(
     actor: AttachActor,
     savedIds: readonly ObjectId[],
     unrestricted: boolean,
-): Promise<ParticipantScopeGroupRow[]> {
+): Promise<GroupRefView[]> {
     try {
-        const [attachable, described, groups] = await Promise.all([
+        const [attachable, described] = await Promise.all([
             listAttachableGroups(domainId, actor, { unrestricted }),
             describeGroupRefs(domainId, actor, savedIds, { unrestricted }),
-            listScopeDirectoryGroups(domainId),
         ]);
-        return participantScopeGroupRows(attachable, described, groups, savedIds);
+        return mergeGroupRefViews(attachable, described);
     } catch (error) {
         logger.error('Homework group catalog lookup failed domain=%s error=%o', domainId, error);
         throw error;
@@ -333,10 +304,14 @@ async function homeworkEditScopeGroups(
 function normalizeParticipantGroups(
     mode: 'none' | 'groups',
     rawGroupIds: string[],
-): { participantScopeMode: 'none' | 'groups'; participantGroupIds: ObjectId[] } {
-    if (mode === 'none') return { participantScopeMode: 'none', participantGroupIds: [] };
+): { participantScopeMode: 'groups'; participantGroupIds: ObjectId[] } {
+    if (mode !== 'groups') {
+        throw new ValidationError('participantGroupIds', null, localizedErrorText`作业必须指定至少一个用户组`);
+    }
     const participantGroupIds = parseGroupIdList('participantGroupIds', rawGroupIds);
-    if (!participantGroupIds.length) throw new ValidationError('participantGroupIds');
+    if (!participantGroupIds.length) {
+        throw new ValidationError('participantGroupIds', null, localizedErrorText`作业必须指定至少一个用户组`);
+    }
     return { participantScopeMode: 'groups', participantGroupIds };
 }
 
@@ -347,8 +322,8 @@ async function checkedHomeworkParticipantGroups(
     mode: 'none' | 'groups',
     rawGroupIds: string[],
 ) {
-    const scope = normalizeParticipantGroups(mode, rawGroupIds);
     const previous = tdoc ? storedParticipantGroupIds(tdoc.participantGroupIds) : [];
+    const scope = normalizeParticipantGroups(mode, rawGroupIds);
     await assertGroupsAttachable(domainId, actor, {
         field: 'participantGroupIds',
         previous,
@@ -1075,16 +1050,16 @@ class HomeworkEditHandler extends Handler {
         let quizContext: { course: TrainingDoc; chapter: TrainingNode } | null = null;
         if (fromCourse) quizContext = await loadCourseQuizContext(authoritativeDomainId, fromCourse, chapter, this.user);
         if (!fromCourse && chapter) throw new ValidationError('chapter');
-        // 测验还没写入作业时，页面用课程上的组做只读展示，候选里要能解析这些组的名字。
+        // 测验还没写入作业时，若课程指定了班级则只读跟随课程组；全站课程（courseGroupIds 为空）解除只读锁强制选组。
         const storedIds = tdoc ? storedParticipantGroupIds(tdoc.participantGroupIds) : [];
         const courseGroupIds = quizContext ? storedParticipantGroupIds(quizContext.course.courseGroupIds) : [];
         const participantScopeMode = quizContext
-            ? courseGroupIds.length
-                ? 'groups'
-                : 'none'
-            : tdoc?.participantScopeMode === 'groups'
-              ? 'groups'
-              : 'none';
+            ? 'groups'
+            : tdoc
+              ? tdoc.participantScopeMode === 'groups'
+                  ? 'groups'
+                  : 'none'
+              : 'groups';
         const participantGroupIds = (quizContext ? courseGroupIds : storedIds).map((groupId) => groupId.toHexString());
         const scopeGroups = await homeworkEditScopeGroups(
             authoritativeDomainId,
@@ -1127,6 +1102,7 @@ class HomeworkEditHandler extends Handler {
                 ? {
                       courseTitle: quizContext.course.title,
                       chapterTitle: quizContext.chapter.title,
+                      groupsLocked: courseGroupIds.length > 0,
                   }
                 : null,
         };
@@ -1201,7 +1177,7 @@ class HomeworkEditHandler extends Handler {
         _pids = '',
         rated = false,
         maintainer: number[] = [],
-        assign: string[] = [],
+        assign: string[] | undefined = undefined,
         langs: string[] = [],
         participantScopeMode: 'none' | 'groups' = 'none',
         participantGroupIds: string[] = [],
@@ -1249,9 +1225,9 @@ class HomeworkEditHandler extends Handler {
             if (extensionDays !== 0) throw new ValidationError('endAtDate', 'endAtTime');
             const scope = await checkedHomeworkParticipantGroups(authoritativeDomainId, this.user, tdoc, participantScopeMode, participantGroupIds);
             await assertSetBasicEdit(tdoc, scope);
-            await contest.edit(authoritativeDomainId, tid, scope);
+            await contest.edit(authoritativeDomainId, tid, { ...scope, setAudienceConfirmed: true });
             logger.info('Homework audience updated domain=%s uid=%s tid=%s mode=%s groups=%d',
-                authoritativeDomainId, this.user._id, tid, participantScopeMode, scope.participantGroupIds.length);
+                authoritativeDomainId, this.user._id, tid, scope.participantScopeMode, scope.participantGroupIds.length);
             this.response.body = { tid };
             this.response.redirect = this.url('homework_detail', { tid });
             return;
@@ -1279,11 +1255,12 @@ class HomeworkEditHandler extends Handler {
         await assertHomeworkProblemKinds(authoritativeDomainId, pids, tdoc?.pids ?? []);
         const quizContext = fromCourse ? await loadCourseQuizContext(authoritativeDomainId, fromCourse, chapter, this.user) : null;
         if (!fromCourse && chapter) throw new ValidationError('chapter');
-        // 课程测验的组来自课程文档。课程保存时已经校验过，这里不解析客户端提交，也不做可挂校验。
-        const participantScope = quizContext
+        // 课程测验若课程已绑定班级，直接跟随课程组；全站课程（courseGroupIds 为空）必须由教师显式选组并校验可挂权限。
+        const quizCourseGroupIds = quizContext ? storedParticipantGroupIds(quizContext.course.courseGroupIds) : [];
+        const participantScope = quizContext && quizCourseGroupIds.length > 0
             ? {
-                  participantScopeMode: quizContext.course.courseGroupIds?.length ? ('groups' as const) : ('none' as const),
-                  participantGroupIds: quizContext.course.courseGroupIds || [],
+                  participantScopeMode: 'groups' as const,
+                  participantGroupIds: quizCourseGroupIds,
               }
             : await checkedHomeworkParticipantGroups(
                   authoritativeDomainId,
@@ -1296,7 +1273,7 @@ class HomeworkEditHandler extends Handler {
             tid = await contest.add(authoritativeDomainId, title, content, this.user._id, 'homework', beginAt.toDate(), endAt.toDate(), pids, rated, {
                 penaltySince: penaltySince.toDate(),
                 penaltyRules,
-                assign,
+                assign: assign ?? [],
                 duration: durationHours,
                 ...(nextScores ? { score: nextScores } : {}),
                 ...(homeworkShowObjectiveVerdict === false ? { homeworkShowObjectiveVerdict: false } : {}),
@@ -1378,7 +1355,7 @@ class HomeworkEditHandler extends Handler {
                 ...(!setConfig ? { penaltySince: penaltySince.toDate(), penaltyRules, ...deadlinePatch } : {}),
                 rated,
                 maintainer,
-                assign,
+                ...(assign !== undefined ? { assign } : {}),
                 langs,
                 ...(!setConfig ? { duration: durationHours } : {}),
                 ...(nextScores ? { score: nextScores } : {}),

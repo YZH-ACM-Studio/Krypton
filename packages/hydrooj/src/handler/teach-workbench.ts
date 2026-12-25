@@ -46,6 +46,16 @@ class TeachPublishHandler extends Handler {
         }
         const doc = await assertTeachManage(domainId, this.user, type, id) as Tdoc;
         const body = isRecord(this.request.body) ? this.request.body : this.args;
+        if (
+            type === 'homework'
+            && (
+                doc.participantScopeMode !== 'groups'
+                || !Array.isArray(doc.participantGroupIds)
+                || doc.participantGroupIds.length === 0
+            )
+        ) {
+            throw new ValidationError('audience', null, localizedErrorText`作业发布前必须指定至少一个用户组。`);
+        }
         const confirmed = setAudienceConfirmed(doc) || body.confirmAudience === true;
         if (!confirmed) throw new ValidationError('audience', null, localizedErrorText`请先确认给谁做。`);
         let next;

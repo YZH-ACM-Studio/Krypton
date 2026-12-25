@@ -1,8 +1,9 @@
-import type { TeachTab, TeachType } from '@hydrooj/common';
-import { useEffect, useId, useRef, useState } from 'react';
-import { KeyRound, Users } from 'lucide-react';
+import type { SetAuthorization, TeachTab, TeachType } from '@hydrooj/common';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, KeyRound, ShieldCheck, Users } from 'lucide-react';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { AudienceField, audienceErrors, type AudienceValue } from '@/components/teach/audience-field';
+import { groupRefDisplayTitle } from '@/components/teach/group-ref-picker';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { confirmDialog } from '@/components/ui/dialog';
@@ -10,6 +11,7 @@ import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
 import { toast } from '@/components/ui/toast';
+import { getJson, postJson } from '../api';
 import {
   contestFormBody,
   homeworkFormBody,
@@ -26,9 +28,10 @@ import {
   useWorkbenchDirty,
   type AnyLegacySnapshot,
 } from '../settings-kit';
+import { SetGroupPermissions } from './set-group-permissions';
+import { parseResponse, type SetAudienceState, type SettingsResponse } from './set-settings-model';
 
 const PRACTICE_AUDIENCE = '看到并能开始这个练习的人。';
-const REDEEM_ONLY = '现在只能通过兑换码进入。';
 const LIVE_AUDIENCE = '能看到并参加的人。名单按用户组实时计算：学生进组立刻能做，退组就看不到。';
 const HIDDEN_DESCRIPTION = '学生在列表和首页看不到；拿到链接、或通过课程结业入口仍然能进。';
 const INVITE_DESCRIPTION = '报名时要输入邀请码。';
@@ -38,10 +41,12 @@ const INVITE_REQUIRED = '请填写邀请码';
 const SAVE_FAILED = '保存失败。';
 const LOAD_FAILED = '题目集设置没有加载出来。';
 const SAVING_LOCK = '正在保存。';
+const CLEAR_ASSIGN_FAILED = '清空历史旧分配失败。';
 
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
+  onSettingsSaved?: (result: SettingsResponse) => void;
 }
 
 interface StudentsDraft {
@@ -51,6 +56,15 @@ interface StudentsDraft {
   code: string;
   participationMode: 'individual' | 'team';
   teamModeClearConfirmation: string;
+}
+
+interface ConfiguredStudentsDraft {
+  audience: AudienceValue;
+  inviteOn: boolean;
+  code: string;
+  participationMode: 'individual' | 'team';
+  teamModeClearConfirmation: string;
+  authorization?: SetAuthorization;
 }
 
 function isContestFamily(type: TeachType): boolean {
@@ -79,14 +93,23 @@ function audienceFromContest(state: ContestFormState): AudienceValue {
 
 function audienceFromHomework(state: HomeworkFormState): AudienceValue {
   const groupIds = copyIds(state.participantGroupIds);
-  if (state.participantScopeMode === 'groups') return { mode: 'groups', groupIds, schoolIds: [] };
-  return { mode: 'all', groupIds, schoolIds: [] };
+  return { mode: 'groups', groupIds, schoolIds: [] };
 }
 
 function audienceFromPractice(state: PracticeFormState): AudienceValue {
   const groupIds = copyIds(state.audienceGroupIds);
-  if (!state.audiencePublic) return { mode: 'groups', groupIds, schoolIds: [] };
-  return { mode: 'all', groupIds, schoolIds: [] };
+  if (state.audiencePublic) return { mode: 'all', groupIds, schoolIds: [] };
+  if (groupIds.length === 0) return { mode: 'redeem_only', groupIds: [], schoolIds: [] };
+  return { mode: 'groups', groupIds, schoolIds: [] };
+}
+
+function audienceFromConfigured(type: TeachType, state: SetAudienceState | undefined): AudienceValue {
+  const groupIds = copyIds(state?.participantGroupIds ?? []);
+  const schoolIds = copyIds(state?.participantSchoolIds ?? []);
+  if (type === 'homework') return { mode: 'groups', groupIds, schoolIds: [] };
+  if (state?.participantScopeMode === 'groups') return { mode: 'groups', groupIds, schoolIds };
+  if (state?.participantScopeMode === 'schools') return { mode: 'schools', groupIds, schoolIds };
+  return { mode: 'all', groupIds, schoolIds };
 }
 
 function draftFrom(snapshot: AnyLegacySnapshot): StudentsDraft {
@@ -122,13 +145,28 @@ function draftFrom(snapshot: AnyLegacySnapshot): StudentsDraft {
   };
 }
 
-function postedCode(draft: StudentsDraft): string {
+function configuredDraftFrom(type: TeachType, response: SettingsResponse): ConfiguredStudentsDraft {
+  const code = response.audience?._code ?? '';
+  return {
+    audience: audienceFromConfigured(type, response.audience),
+    inviteOn: code.trim() !== '',
+    code,
+    participationMode: response.audience?.participationMode ?? 'individual',
+    teamModeClearConfirmation: '',
+    authorization: response.settings.authorization,
+  };
+}
+
+function postedCode(draft: { inviteOn: boolean; code: string }): string {
   return draft.inviteOn ? draft.code : '';
 }
 
 function countDirty(snapshot: AnyLegacySnapshot, draft: StudentsDraft): number {
   const base = draftFrom(snapshot);
   let count = sameAudience(base.audience, draft.audience) ? 0 : 1;
+  if (snapshot.kind === 'homework' && snapshot.value.state.participantScopeMode !== 'groups' && draft.audience.groupIds.length > 0) {
+    count = Math.max(count, 1);
+  }
   if (snapshot.kind !== 'contest') return count;
   if (base.hidden !== draft.hidden) count += 1;
   if (base.inviteOn !== draft.inviteOn || (draft.inviteOn && draft.code !== base.code)) count += 1;
@@ -136,13 +174,17 @@ function countDirty(snapshot: AnyLegacySnapshot, draft: StudentsDraft): number {
   return count;
 }
 
-function audienceDescription(type: TeachType, snapshot: AnyLegacySnapshot, audience: AudienceValue): string {
-  if (type !== 'practice') return LIVE_AUDIENCE;
-  const savedRedeemOnly = snapshot.kind === 'practice'
-    && !snapshot.value.state.audiencePublic
-    && snapshot.value.state.audienceGroupIds.length === 0;
-  const draftStillEmpty = audience.mode === 'groups' && audience.groupIds.length === 0;
-  return savedRedeemOnly && draftStillEmpty ? `${PRACTICE_AUDIENCE}${REDEEM_ONLY}` : PRACTICE_AUDIENCE;
+function countConfiguredDirty(type: TeachType, response: SettingsResponse, draft: ConfiguredStudentsDraft): number {
+  const base = configuredDraftFrom(type, response);
+  let count = sameAudience(base.audience, draft.audience) ? 0 : 1;
+  if (type === 'homework' && response.audience?.participantScopeMode !== 'groups' && draft.audience.groupIds.length > 0) {
+    count = Math.max(count, 1);
+  }
+  if (JSON.stringify(base.authorization) !== JSON.stringify(draft.authorization)) count += 1;
+  if (!isContestFamily(type)) return count;
+  if (base.inviteOn !== draft.inviteOn || (draft.inviteOn && draft.code !== base.code)) count += 1;
+  if (base.participationMode !== draft.participationMode) count += 1;
+  return count;
 }
 
 function allDescription(type: TeachType): string {
@@ -151,12 +193,12 @@ function allDescription(type: TeachType): string {
 
 function homeworkAudience(value: AudienceValue): Pick<HomeworkFormState, 'participantScopeMode' | 'participantGroupIds'> {
   if (value.mode === 'groups') return { participantScopeMode: 'groups', participantGroupIds: value.groupIds };
-  if (value.mode === 'all') return { participantScopeMode: 'none', participantGroupIds: value.groupIds };
   throw new TypeError(`audience_mode_invalid:${String(value.mode)}`);
 }
 
 function practiceAudience(value: AudienceValue): Pick<PracticeFormState, 'audiencePublic' | 'audienceGroupIds'> {
-  if (value.mode === 'all') return { audiencePublic: true, audienceGroupIds: value.groupIds };
+  if (value.mode === 'all') return { audiencePublic: true, audienceGroupIds: [] };
+  if (value.mode === 'redeem_only') return { audiencePublic: false, audienceGroupIds: [] };
   if (value.mode === 'groups') return { audiencePublic: false, audienceGroupIds: value.groupIds };
   throw new TypeError(`audience_mode_invalid:${String(value.mode)}`);
 }
@@ -168,21 +210,21 @@ function contestAudience(
     return {
       participantScopeMode: 'groups',
       participantGroupIds: value.groupIds,
-      participantSchoolIds: value.schoolIds,
+      participantSchoolIds: [],
     };
   }
   if (value.mode === 'schools') {
     return {
       participantScopeMode: 'schools',
-      participantGroupIds: value.groupIds,
+      participantGroupIds: [],
       participantSchoolIds: value.schoolIds,
     };
   }
   if (value.mode === 'all') {
     return {
       participantScopeMode: 'none',
-      participantGroupIds: value.groupIds,
-      participantSchoolIds: value.schoolIds,
+      participantGroupIds: [],
+      participantSchoolIds: [],
     };
   }
   throw new TypeError(`audience_mode_invalid:${String(value.mode)}`);
@@ -196,9 +238,7 @@ function buildBody(type: TeachType, latest: AnyLegacySnapshot, draft: StudentsDr
   if (type === 'practice') {
     if (latest.kind !== 'practice') throw new TypeError('teach_snapshot_kind_invalid');
     const body = practiceFormBody({ ...latest.value.state, ...practiceAudience(draft.audience) });
-    // Draft group ids stay so switching back to groups keeps the selection. An empty
-    // audienceGroupIds value is parsed as [''], so all mode must omit the key.
-    if (draft.audience.mode === 'all') body.delete('audienceGroupIds');
+    if (draft.audience.mode === 'all' || draft.audience.mode === 'redeem_only') body.delete('audienceGroupIds');
     return body;
   }
   if (latest.kind !== 'contest' || basedOn.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
@@ -220,6 +260,71 @@ function buildBody(type: TeachType, latest: AnyLegacySnapshot, draft: StudentsDr
 function messageOf(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim() !== '') return error.message;
   return fallback;
+}
+
+function LegacyAssignWarning({
+  type,
+  id,
+  legacyAssign,
+  onCleared,
+}: {
+  type: TeachType;
+  id: string;
+  legacyAssign: readonly string[];
+  onCleared: () => void;
+}) {
+  const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
+  if (type === 'practice' || legacyAssign.length === 0) return null;
+
+  async function onClear() {
+    if (clearing) return;
+    const confirmed = await confirmDialog(
+      `将清空旧分配组（${legacyAssign.join('、')}）并记录操作日志。清空后请使用下方用户组设置参与范围。`,
+      {
+        title: '清空历史旧分配？',
+        confirmLabel: '确认清空',
+        destructive: true,
+      },
+    );
+    if (!confirmed) return;
+    setClearing(true);
+    setClearError(null);
+    try {
+      await postJson(`/teach/${type}/${id}/clear-legacy-assign`, {}, CLEAR_ASSIGN_FAILED);
+      toast.success('已清空历史旧分配');
+      onCleared();
+    } catch (caught) {
+      console.error('clear legacy assign failed', { type, id, error: caught });
+      setClearError(messageOf(caught, CLEAR_ASSIGN_FAILED));
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <Alert
+        tone="warning"
+        action={(
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={clearing}
+            disabled={clearing}
+            onClick={() => { void onClear(); }}
+          >
+            一键清空旧分配
+          </Button>
+        )}
+      >
+        <span className="block font-medium">检测到历史旧分配（assign）：{legacyAssign.join('、')}</span>
+        <span className="mt-1 block text-xs">旧分配字段已退场，可能与下方用户组叠加限制学生访问，建议一键清空。</span>
+      </Alert>
+      {clearError ? <Alert tone="danger">{clearError}</Alert> : null}
+    </div>
+  );
 }
 
 function AccessNote({ type, onNavigateTab }: { type: TeachType; onNavigateTab: (tab: TeachTab) => void }) {
@@ -259,7 +364,381 @@ function AccessNote({ type, onNavigateTab }: { type: TeachType; onNavigateTab: (
   );
 }
 
-export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
+function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: TeachTabProps) {
+  const type = payload.container.type;
+  const id = payload.container.id;
+  const contest = isContestFamily(type);
+  const { setTabDirty } = useWorkbenchDirty();
+  const inviteId = useId();
+  const teamId = useId();
+  const codeId = useId();
+  const [loaded, setLoaded] = useState<SettingsResponse | null>(null);
+  const [draft, setDraft] = useState<ConfiguredStudentsDraft | null>(null);
+  const [clearedAssign, setClearedAssign] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [permissionsExpanded, setPermissionsExpanded] = useState(false);
+  const [audienceError, setAudienceError] = useState<string | null>(null);
+  const [codeError, setCodeError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const teamConfirmRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError(null);
+    getJson(`/teach/${type}/${id}/set-settings`, LOAD_FAILED)
+      .then((raw) => {
+        const parsed = parseResponse(raw);
+        if (cancelled) return;
+        setLoaded(parsed);
+        setDraft(configuredDraftFrom(type, parsed));
+        setPermissionsExpanded(Boolean(parsed.settings.authorization));
+        setAudienceError(null);
+        setCodeError(null);
+        setSaveError(null);
+      })
+      .catch((caught: unknown) => {
+        if (!cancelled) setLoadError(messageOf(caught, LOAD_FAILED));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [type, id, loadAttempt]);
+
+  const dirtyCount = loaded && draft ? countConfiguredDirty(type, loaded, draft) : 0;
+  const { guardDialog } = useUnsavedChangesGuard(dirtyCount > 0);
+  useEffect(() => {
+    setTabDirty('students', dirtyCount > 0);
+  }, [dirtyCount, setTabDirty]);
+  useEffect(() => () => setTabDirty('students', false), [setTabDirty]);
+
+  const attachedGroupSet = useMemo(
+    () => new Set(loaded?.audience?.participantGroupIds ?? []),
+    [loaded?.audience?.participantGroupIds],
+  );
+  const groupNameById = useMemo(
+    () => new Map((loaded?.groups ?? []).map((group) => [group.id, groupRefDisplayTitle(group)])),
+    [loaded?.groups],
+  );
+  const strayAuthGroupIds = useMemo(() => {
+    if (!draft || draft.audience.mode !== 'groups' || !draft.authorization?.groups.length) return [];
+    const allowed = new Set(draft.audience.groupIds);
+    return draft.authorization.groups
+      .map((entry) => entry.groupId)
+      .filter((groupId) => !allowed.has(groupId));
+  }, [draft]);
+
+  function patchDraft(patch: Partial<ConfiguredStudentsDraft>) {
+    if (savingRef.current) return;
+    setDraft((current) => (current ? { ...current, ...patch } : current));
+    setSaveError(null);
+  }
+
+  async function changeTeam(next: boolean) {
+    if (savingRef.current || teamConfirmRef.current || !draft || !loaded) return;
+    if (next === (draft.participationMode === 'team')) return;
+    const activeTeamCount = loaded.audience?.activeTeamCount ?? 0;
+    const clearToken = loaded.audience?.teamModeClearConfirmation ?? '';
+    teamConfirmRef.current = true;
+    try {
+      if (next) {
+        const confirmed = await confirmDialog(TEAM_ON_MESSAGE, { title: '改成组队参赛？', confirmLabel: '改成组队参赛' });
+        if (!confirmed) {
+          setDraft((current) => (current ? { ...current } : current));
+          return;
+        }
+        patchDraft({ participationMode: 'team', teamModeClearConfirmation: '' });
+        return;
+      }
+      if (activeTeamCount > 0) {
+        const confirmed = await confirmDialog(
+          `这场比赛已经有 ${activeTeamCount} 支队伍，保存后会清空全部队伍。`,
+          { title: '改回个人参赛？', confirmLabel: '清空队伍并改回', destructive: true },
+        );
+        if (!confirmed) {
+          setDraft((current) => (current ? { ...current } : current));
+          return;
+        }
+        patchDraft({ participationMode: 'individual', teamModeClearConfirmation: clearToken });
+        return;
+      }
+      patchDraft({ participationMode: 'individual', teamModeClearConfirmation: '' });
+    } finally {
+      teamConfirmRef.current = false;
+    }
+  }
+
+  function discard() {
+    if (!loaded || savingRef.current) return;
+    setDraft(configuredDraftFrom(type, loaded));
+    setAudienceError(null);
+    setCodeError(null);
+    setSaveError(null);
+  }
+
+  async function onSave() {
+    if (!draft || !loaded || savingRef.current) return;
+    const nextAudienceError = audienceErrors(draft.audience, {
+      allowAll: type !== 'homework',
+      allowSchools: contest,
+      allowRedeemOnly: false,
+    });
+    const nextCodeError = contest && draft.inviteOn && draft.code.trim() === '' ? INVITE_REQUIRED : null;
+    setAudienceError(nextAudienceError);
+    setCodeError(nextCodeError);
+    if (nextAudienceError || nextCodeError) return;
+
+    let nextAuthorization = draft.authorization;
+    if (strayAuthGroupIds.length > 0 && nextAuthorization) {
+      const names = strayAuthGroupIds.map((gid) => groupNameById.get(gid) ?? '已删除的组').join('、');
+      const confirmed = await confirmDialog(
+        `以下用户组已从参与范围中移除：${names}。保存后将同步清理它们的自定义权限规则。`,
+        {
+          title: '同步清理分组权限？',
+          confirmLabel: '清理并保存',
+          destructive: true,
+        },
+      );
+      if (!confirmed) return;
+      const allowed = new Set(draft.audience.groupIds);
+      nextAuthorization = {
+        ...nextAuthorization,
+        groups: nextAuthorization.groups.filter((entry) => allowed.has(entry.groupId)),
+      };
+    }
+
+    const baseParticipation = loaded.audience?.participationMode ?? 'individual';
+    const participationChanged = contest && draft.participationMode !== baseParticipation;
+    const audiencePayload: Record<string, unknown> = {
+      participantScopeMode:
+        draft.audience.mode === 'groups'
+          ? 'groups'
+          : draft.audience.mode === 'schools'
+            ? 'schools'
+            : 'none',
+      participantGroupIds: draft.audience.mode === 'groups' ? draft.audience.groupIds : [],
+      participantSchoolIds: draft.audience.mode === 'schools' ? draft.audience.schoolIds : [],
+      ...(contest ? { _code: postedCode(draft) } : {}),
+      ...(participationChanged
+        ? {
+            participationMode: draft.participationMode,
+            participationRevision: loaded.audience?.participationRevision ?? 0,
+            teamModeClearConfirmation: draft.teamModeClearConfirmation,
+          }
+        : {}),
+    };
+    const nextSettings = {
+      ...loaded.settings,
+      ...(nextAuthorization !== undefined ? { authorization: nextAuthorization } : {}),
+    };
+    if (nextAuthorization === undefined) {
+      delete nextSettings.authorization;
+    }
+
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const response = parseResponse(
+        await postJson(
+          `/teach/${type}/${id}/set-settings`,
+          {
+            expectedRevision: loaded.revision,
+            settings: nextSettings,
+            audience: audiencePayload,
+          },
+          SAVE_FAILED,
+        ),
+      );
+      const merged: SettingsResponse = {
+        ...response,
+        languageOptions: loaded.languageOptions,
+        groups: response.groups.length > 0 ? response.groups : loaded.groups,
+        schools: response.schools.length > 0 ? response.schools : loaded.schools,
+      };
+      setLoaded(merged);
+      setDraft(configuredDraftFrom(type, merged));
+      onSettingsSaved?.(merged);
+      toast.success('已保存');
+    } catch (caught) {
+      console.error('teach unified students save failed', { type, id, error: caught });
+      setSaveError(messageOf(caught, SAVE_FAILED));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
+  if (loadError && !loaded) {
+    return (
+      <div className="flex max-w-3xl flex-col gap-3">
+        <Alert tone="danger">{loadError}</Alert>
+        <div>
+          <Button type="button" variant="secondary" onClick={() => setLoadAttempt((count) => count + 1)}>
+            重试
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!loaded || !draft) {
+    return <p className="text-sm text-fg-subtle">正在加载。</p>;
+  }
+
+  const effectiveLegacyAssign = clearedAssign
+    ? []
+    : loaded.legacyAssign.length > 0
+      ? loaded.legacyAssign
+      : (payload.legacyAssign ?? []);
+  const schoolsForPicker = loaded.schools.map((school) => ({ id: school.id, name: school.name }));
+
+  return (
+    <div className="flex max-w-4xl flex-col gap-6">
+      <LegacyAssignWarning
+        type={type}
+        id={id}
+        legacyAssign={effectiveLegacyAssign}
+        onCleared={() => {
+          setClearedAssign(true);
+          const nextLoaded: SettingsResponse = { ...loaded, legacyAssign: [] };
+          setLoaded(nextLoaded);
+          onSettingsSaved?.(nextLoaded);
+          setLoadAttempt((count) => count + 1);
+        }}
+      />
+      <Panel title="给谁做" description={LIVE_AUDIENCE}>
+        <AudienceField
+          name="students-audience"
+          value={draft.audience}
+          onChange={(audience) => {
+            patchDraft({ audience });
+            setAudienceError(null);
+          }}
+          allowAll={type !== 'homework'}
+          allowSchools={contest}
+          allowRedeemOnly={false}
+          groups={loaded.groups}
+          attachedGroupIds={loaded.audience?.participantGroupIds}
+          schools={schoolsForPicker}
+          allDescription={allDescription(type)}
+          error={audienceError}
+          lockedReason={saving ? SAVING_LOCK : null}
+        />
+        {strayAuthGroupIds.length > 0 ? (
+          <Alert tone="warning" className="mt-4">
+            已从参与范围移除的用户组（{strayAuthGroupIds.map((gid) => groupNameById.get(gid) ?? '已删除的组').join('、')}）仍存在自定义权限规则，保存时将同步清理。
+          </Alert>
+        ) : null}
+      </Panel>
+      {contest ? (
+        <Panel title="入口">
+          <div className="divide-y divide-line-subtle">
+            <div>
+              <SwitchRow
+                id={inviteId}
+                label="需要邀请码"
+                description={INVITE_DESCRIPTION}
+                checked={draft.inviteOn}
+                disabled={saving}
+                onCheckedChange={(inviteOn) => {
+                  if (savingRef.current) return;
+                  patchDraft({ inviteOn });
+                  setCodeError(null);
+                }}
+              />
+              {draft.inviteOn ? (
+                <div className="pb-3">
+                  <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
+                    <Input
+                      id={codeId}
+                      value={draft.code}
+                      invalid={codeError !== null}
+                      disabled={saving}
+                      autoComplete="off"
+                      onChange={(event) => {
+                        if (savingRef.current) return;
+                        patchDraft({ code: event.target.value });
+                        setCodeError(null);
+                      }}
+                    />
+                  </FormField>
+                </div>
+              ) : null}
+            </div>
+            {usesAcmScoring(payload.container) ? (
+              <SwitchRow
+                id={teamId}
+                label="组队参赛"
+                description={TEAM_DESCRIPTION}
+                checked={draft.participationMode === 'team'}
+                disabled={saving}
+                onCheckedChange={(next) => {
+                  void changeTeam(next);
+                }}
+              />
+            ) : null}
+          </div>
+        </Panel>
+      ) : null}
+      <Panel
+        title={(
+          <span className="inline-flex items-center gap-2">
+            <ShieldCheck aria-hidden="true" className="size-4 text-fg-muted" />
+            默认与分用户组权限
+          </span>
+        )}
+        description="按需对参与范围内的用户组微调题目可见性、提交记录和排行榜权限。"
+        actions={(
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setPermissionsExpanded((open) => !open)}
+          >
+            {permissionsExpanded ? (
+              <>
+                收起权限微调
+                <ChevronUp aria-hidden="true" className="size-4" />
+              </>
+            ) : (
+              <>
+                展开权限微调
+                <ChevronDown aria-hidden="true" className="size-4" />
+              </>
+            )}
+          </Button>
+        )}
+      >
+        {permissionsExpanded ? (
+          <SetGroupPermissions
+            policy={draft.authorization}
+            savedPolicy={Boolean(loaded.settings.authorization)}
+            catalog={loaded.groups}
+            allowedGroupIds={draft.audience.mode === 'groups' ? draft.audience.groupIds : undefined}
+            attachedIds={attachedGroupSet}
+            disabled={saving}
+            onChange={(authorization) => patchDraft({ authorization })}
+          />
+        ) : (
+          <p className="text-xs text-fg-muted">
+            {draft.authorization
+              ? `已启用分组授权（${draft.authorization.groups.length} 个用户组自定义规则）。`
+              : '当前沿用题目集默认规则；如需按用户组细化权限，可展开配置。'}
+          </p>
+        )}
+      </Panel>
+      <AccessNote type={type} onNavigateTab={onNavigateTab} />
+      {saveError ? <Alert tone="danger">{saveError}</Alert> : null}
+      <SaveBar dirtyCount={dirtyCount} saving={saving} onSave={() => { void onSave(); }} onDiscard={discard} />
+      {guardDialog}
+    </div>
+  );
+}
+
+function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
   const type = payload.container.type;
   const contest = isContestFamily(type);
   const { status, snapshot, error, reload, save } = useLegacySnapshot();
@@ -270,6 +749,7 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
   const codeId = useId();
   const [basedOn, setBasedOn] = useState<AnyLegacySnapshot | null>(null);
   const [draft, setDraft] = useState<StudentsDraft | null>(null);
+  const [clearedAssign, setClearedAssign] = useState(false);
   const [audienceError, setAudienceError] = useState<string | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -348,7 +828,11 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
 
   async function onSave() {
     if (!draft || !basedOn || savingRef.current) return;
-    const nextAudienceError = audienceErrors(draft.audience);
+    const nextAudienceError = audienceErrors(draft.audience, {
+      allowAll: type !== 'homework',
+      allowRedeemOnly: type === 'practice',
+      allowSchools: contest,
+    });
     const nextCodeError = contest && draft.inviteOn && draft.code.trim() === '' ? INVITE_REQUIRED : null;
     setAudienceError(nextAudienceError);
     setCodeError(nextCodeError);
@@ -394,15 +878,38 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
     return <p className="text-sm text-fg-subtle">正在加载。</p>;
   }
 
+  const attachedGroupIds = basedOn.kind === 'practice'
+    ? basedOn.value.state.audienceGroupIds
+    : basedOn.value.state.participantGroupIds;
+  const legacyAssign = clearedAssign
+    ? []
+    : basedOn.kind === 'practice'
+      ? []
+      : basedOn.value.state.assign.length > 0
+        ? basedOn.value.state.assign
+        : (payload.legacyAssign ?? []);
+
   return (
     <div className="flex max-w-3xl flex-col gap-6">
-      <Panel title="给谁做" description={audienceDescription(type, basedOn, draft.audience)}>
+      <LegacyAssignWarning
+        type={type}
+        id={payload.container.id}
+        legacyAssign={legacyAssign}
+        onCleared={() => {
+          setClearedAssign(true);
+          void reload().catch(() => undefined);
+        }}
+      />
+      <Panel title="给谁做" description={type === 'practice' ? PRACTICE_AUDIENCE : LIVE_AUDIENCE}>
         <AudienceField
           name="students-audience"
           value={draft.audience}
           onChange={changeAudience}
+          allowAll={type !== 'homework'}
+          allowRedeemOnly={type === 'practice'}
           allowSchools={contest}
           groups={basedOn.value.catalogs.groups}
+          attachedGroupIds={attachedGroupIds}
           schools={basedOn.value.catalogs.schools}
           allDescription={allDescription(type)}
           error={audienceError}
@@ -475,4 +982,11 @@ export function StudentsTab({ payload, onNavigateTab }: TeachTabProps) {
       {guardDialog}
     </div>
   );
+}
+
+export function StudentsTab(props: TeachTabProps) {
+  if (props.payload.container.type !== 'practice' && props.payload.container.setPublication != null) {
+    return <ConfiguredStudentsTab {...props} />;
+  }
+  return <LegacyStudentsTab {...props} />;
 }

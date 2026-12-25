@@ -1,9 +1,16 @@
+import { useMemo } from 'react';
 import type { LegacyCatalogs } from '@/pages/teach/legacy-forms';
 import { FormField } from '@/components/ui/form';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import {
+  GroupRefPicker,
+  normalizeGroupRefOption,
+  type GroupRefLike,
+  type GroupRefOption,
+} from './group-ref-picker';
 
-export type AudienceMode = 'all' | 'groups' | 'schools';
+export type AudienceMode = 'all' | 'groups' | 'schools' | 'redeem_only';
 
 export interface AudienceValue {
   mode: AudienceMode | null;
@@ -11,32 +18,33 @@ export interface AudienceValue {
   schoolIds: string[];
 }
 
-type AudienceGroup = LegacyCatalogs['groups'][number];
+export interface AudienceErrorOptions {
+  allowAll?: boolean;
+  allowRedeemOnly?: boolean;
+  allowSchools?: boolean;
+}
+
 type AudienceSchool = LegacyCatalogs['schools'][number];
 
 const GROUP_DESCRIPTION = '只有组里已绑定的学生能看到';
 const SCHOOL_DESCRIPTION = '按学生记录所在学校限定';
+const REDEEM_ONLY_DESCRIPTION = '不在学生列表中公开，仅通过兑换码或课程章节进入';
 const GROUP_HINT = '只能选你自己的组，或学校开放给老师的组。';
 const CHOOSE_ERROR = '请选择给谁做';
 const GROUP_ERROR = '请至少选择一个用户组';
 const SCHOOL_ERROR = '请至少选择一所学校';
-const ARCHIVED_SUFFIX = '（已归档）';
 
-export function audienceErrors(value: AudienceValue): string | null {
+export function audienceErrors(value: AudienceValue, options?: AudienceErrorOptions): string | null {
   if (value.mode === null) return CHOOSE_ERROR;
-  if (value.mode === 'all') return null;
+  if (value.mode === 'all') return options?.allowAll === false ? GROUP_ERROR : null;
+  if (value.mode === 'redeem_only') return options?.allowRedeemOnly === false ? CHOOSE_ERROR : null;
   if (value.mode === 'groups') return value.groupIds.length === 0 ? GROUP_ERROR : null;
-  if (value.mode === 'schools') return value.schoolIds.length === 0 ? SCHOOL_ERROR : null;
+  if (value.mode === 'schools') {
+    if (options?.allowSchools === false) return CHOOSE_ERROR;
+    return value.schoolIds.length === 0 ? SCHOOL_ERROR : null;
+  }
   const unexpected: never = value.mode;
   throw new TypeError(`audience_mode_invalid:${String(unexpected)}`);
-}
-
-function groupKey(group: AudienceGroup): string {
-  return group.id;
-}
-
-function groupLabel(group: AudienceGroup): string {
-  return group.archived ? `${group.name}${ARCHIVED_SUFFIX}` : group.name;
 }
 
 function schoolKey(school: AudienceSchool): string {
@@ -81,25 +89,57 @@ export function AudienceField({
   name,
   value,
   onChange,
+  allowAll = true,
+  allowRedeemOnly = false,
   allowSchools,
   groups,
   schools,
-  allDescription,
+  attachedGroupIds,
+  allDescription = '登录即可看到',
+  redeemOnlyDescription = REDEEM_ONLY_DESCRIPTION,
   error,
   lockedReason,
 }: {
   name: string;
   value: AudienceValue;
   onChange: (next: AudienceValue) => void;
+  allowAll?: boolean;
+  allowRedeemOnly?: boolean;
   allowSchools: boolean;
-  groups: LegacyCatalogs['groups'];
+  groups: readonly GroupRefLike[];
   schools: LegacyCatalogs['schools'];
-  allDescription: string;
+  attachedGroupIds?: readonly string[];
+  allDescription?: string;
+  redeemOnlyDescription?: string;
   error?: string | null;
   lockedReason?: string | null;
 }) {
   const lockedText = lockedReason || null;
-  const selectedGroups = selectedFromCatalog(value.groupIds, groups, (id) => ({ id, name: id, archived: false }));
+  const normalizedGroups = useMemo<GroupRefOption[]>(
+    () => groups.map((group) => normalizeGroupRefOption(group)),
+    [groups],
+  );
+  const selectedGroupIdSet = useMemo(() => new Set(value.groupIds), [value.groupIds]);
+  const attachedSet = useMemo(
+    () => (attachedGroupIds ? new Set(attachedGroupIds) : undefined),
+    [attachedGroupIds],
+  );
+  const selectableGroups = useMemo(
+    () => normalizedGroups.filter((group) => group.state !== 'deleted' || selectedGroupIdSet.has(group.id)),
+    [normalizedGroups, selectedGroupIdSet],
+  );
+  const selectedGroups = useMemo(
+    () =>
+      selectedFromCatalog<GroupRefOption>(value.groupIds, normalizedGroups, (id) => ({
+        id,
+        name: id,
+        schoolName: null,
+        state: 'active',
+        kind: 'unknown',
+        attachable: true,
+      })),
+    [value.groupIds, normalizedGroups],
+  );
   const selectedSchools = selectedFromCatalog(value.schoolIds, schools, (id) => ({ id, name: id }));
 
   function selectMode(mode: AudienceMode) {
@@ -110,15 +150,17 @@ export function AudienceField({
   return (
     <FormField label="给谁做" required error={error || undefined}>
       <RadioGroup orientation="vertical">
-        <RadioGroupItem
-          name={name}
-          value="all"
-          checked={value.mode === 'all'}
-          disabled={lockedText !== null}
-          label="所有人"
-          description={allDescription}
-          onChange={() => selectMode('all')}
-        />
+        {allowAll ? (
+          <RadioGroupItem
+            name={name}
+            value="all"
+            checked={value.mode === 'all'}
+            disabled={lockedText !== null}
+            label="所有人"
+            description={allDescription}
+            onChange={() => selectMode('all')}
+          />
+        ) : null}
         <RadioGroupItem
           name={name}
           value="groups"
@@ -128,6 +170,17 @@ export function AudienceField({
           description={GROUP_DESCRIPTION}
           onChange={() => selectMode('groups')}
         />
+        {allowRedeemOnly ? (
+          <RadioGroupItem
+            name={name}
+            value="redeem_only"
+            checked={value.mode === 'redeem_only'}
+            disabled={lockedText !== null}
+            label="仅通过兑换码 / 课程进入"
+            description={redeemOnlyDescription}
+            onChange={() => selectMode('redeem_only')}
+          />
+        ) : null}
         {allowSchools ? (
           <RadioGroupItem
             name={name}
@@ -142,9 +195,10 @@ export function AudienceField({
       </RadioGroup>
       {value.mode === 'groups' ? (
         <>
-          <MultiSelect
-            options={groups}
+          <GroupRefPicker
+            options={selectableGroups}
             value={selectedGroups}
+            attachedIds={attachedSet}
             onChange={(next) => {
               onChange({
                 mode: value.mode,
@@ -152,9 +206,6 @@ export function AudienceField({
                 schoolIds: value.schoolIds,
               });
             }}
-            getKey={groupKey}
-            getLabel={groupLabel}
-            renderChip={(group) => selectedChip(groupLabel(group))}
             placeholder="搜索用户组"
             disabled={lockedText !== null}
           />

@@ -70,6 +70,10 @@ import {
 } from '@/lib/scoreboard-image-export';
 import { ExamContestDetailPage } from '@/pages/contest-exam-detail';
 import { participantRecordsUrl } from '@/lib/record-navigation';
+import {
+  groupRefPlainLabel,
+  parseGroupRefOptions,
+} from '@/components/teach/group-ref-picker';
 
 interface ContestDoc {
   docId?: string | number;
@@ -151,7 +155,8 @@ interface ContestsPageData {
   };
   files?: Array<{ name?: string }>;
   group?: string;
-  groups?: string[];
+  groups?: unknown[];
+  scoreboardGroups?: unknown;
   page?: unknown;
   pdict?: Record<string, ScoreboardProblemBrief>;
   pids?: Array<string | number>;
@@ -174,7 +179,7 @@ interface ContestsPageData {
   rows?: ScoreboardCell[][];
   rule?: string;
   rules?: Record<string, string>;
-  studentDict?: Record<string, { studentId: string; realName: string }>;
+  studentDict?: Record<string, { studentId: string; realName: string; groupIds?: string[] }>;
   scoreboardSnapshotMode?: ScoreboardSnapshotMode;
   tdoc?: ContestDoc;
   tdocs?: ContestDoc[];
@@ -384,7 +389,9 @@ export function ContestsPage() {
   const page = Number(data.page) || 1;
   const tpcount = Number(data.tpcount) || 1;
   const locale = bs.locale;
-  const groups: string[] = data.groups || [];
+  const groups: string[] = Array.isArray(data.groups)
+    ? data.groups.filter((item): item is string => typeof item === 'string')
+    : [];
   const rules: Record<string, string> = data.rules || {};
   const tsdict: Record<string, ContestStatusDoc> = data.tsdict || {};
   const currentGroup = data.group || '';
@@ -1294,8 +1301,26 @@ export function ContestScoreboardPage() {
   const availableViews = Array.isArray(data.availableViews) ? data.availableViews : [];
   const extraViews = availableViews.filter(([id]) => !['html', 'csv', 'default', 'ghost'].includes(id));
 
-  // 学号 / 姓名只在服务端把 studentDict 发给这场管理者时出现。
-  const studentDict: Record<string, { studentId: string; realName: string }> = data.studentDict || {};
+  // 学号 / 姓名 / userbind 用户组只在服务端把 studentDict 与 scoreboardGroups 发给这场管理者时出现。
+  const studentDict: Record<string, { studentId: string; realName: string; groupIds?: string[] }> = data.studentDict || {};
+  const scoreboardGroups = useMemo(() => {
+    const raw = data.scoreboardGroups !== undefined
+      ? data.scoreboardGroups
+      : Array.isArray(data.groups) && data.groups.every((item) => typeof item === 'object' && item !== null)
+        ? data.groups
+        : [];
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    try {
+      return parseGroupRefOptions(raw, 'scoreboardGroups');
+    } catch {
+      return [];
+    }
+  }, [data.scoreboardGroups, data.groups]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return new URLSearchParams(window.location.search).get('groupId') ?? '';
+  });
+  const activeGroupId = scoreboardGroups.some((group) => group.id === selectedGroupId) ? selectedGroupId : '';
   const userColIndex = header.findIndex((cell) => cell.type === 'user');
   const showStudentCols = Object.keys(studentDict).length > 0 && userColIndex >= 0;
   const displayHeader: ScoreboardCell[] = showStudentCols
@@ -1327,7 +1352,19 @@ export function ContestScoreboardPage() {
   const [officialOnly, setOfficialOnly] = useState(() =>
     typeof window === 'undefined' ? false : officialOnlyFromLocation(window.location.hash, window.localStorage.getItem(scoreboardFilterKey)),
   );
-  const visibleDisplayBody = officialOnly ? filterOfficialScoreboardRows(orderedDisplayBody) : orderedDisplayBody;
+  const officialFilteredBody = officialOnly ? filterOfficialScoreboardRows(orderedDisplayBody) : orderedDisplayBody;
+  const visibleDisplayBody = useMemo(() => {
+    if (!activeGroupId) return officialFilteredBody;
+    return officialFilteredBody.filter((row) => {
+      if (teamMode) {
+        const memberUids = row[participantColumn]?.team?.memberUids;
+        return Array.isArray(memberUids)
+          && memberUids.some((uid) => studentDict[String(uid)]?.groupIds?.includes(activeGroupId));
+      }
+      const uid = userColIndex >= 0 ? row[userColIndex]?.raw : row[participantColumn]?.raw;
+      return uid != null && (studentDict[String(uid)]?.groupIds?.includes(activeGroupId) ?? false);
+    });
+  }, [activeGroupId, officialFilteredBody, participantColumn, studentDict, teamMode, userColIndex]);
   useEffect(() => {
     const applyHash = () => {
       setOfficialOnly(officialOnlyFromLocation(window.location.hash, window.localStorage.getItem(scoreboardFilterKey)));
@@ -1336,6 +1373,15 @@ export function ContestScoreboardPage() {
     return () => window.removeEventListener('hashchange', applyHash);
   }, [scoreboardFilterKey]);
   const canExportImage = canShowScoreboardImageExport(!!data.canExportScoreboardImage, inExamMode);
+
+  function setGroupFilter(nextGroupId: string) {
+    setSelectedGroupId(nextGroupId);
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (nextGroupId) url.searchParams.set('groupId', nextGroupId);
+    else url.searchParams.delete('groupId');
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  }
 
   function setOfficialOnlyFilter(next: boolean) {
     setOfficialOnly(next);
@@ -1757,6 +1803,21 @@ export function ContestScoreboardPage() {
         title="排行榜"
         actions={(
           <>
+            {!inExamMode && scoreboardGroups.length > 0 ? (
+              <SimpleSelect
+                ariaLabel="按用户组筛选"
+                value={activeGroupId}
+                onValueChange={setGroupFilter}
+                className="w-56"
+                options={[
+                  { value: '', label: '全部用户组' },
+                  ...scoreboardGroups.map((group) => ({
+                    value: group.id,
+                    label: groupRefPlainLabel(group),
+                  })),
+                ]}
+              />
+            ) : null}
             <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-sm text-fg">
               <Checkbox checked={officialOnly} onCheckedChange={(checked) => setOfficialOnlyFilter(checked === true)} />
               只看正式排名

@@ -17,6 +17,7 @@ export interface GroupRefView {
     state: 'active' | 'archived' | 'deleted';
     kind: 'own' | 'school' | 'other-teacher' | 'unknown';
     attachable: boolean;
+    origin?: 'local' | 'classsignin';
 }
 
 interface AttachSnapshot {
@@ -73,7 +74,7 @@ function schoolNameOf(snapshot: AttachSnapshot, group: StudentDirectoryGroup): s
 }
 
 function viewForGroup(group: StudentDirectoryGroup, snapshot: AttachSnapshot, actor: AttachActor, unrestricted: boolean): GroupRefView {
-    return {
+    const view: GroupRefView = {
         _id: group._id.toHexString(),
         name: group.name,
         schoolName: schoolNameOf(snapshot, group),
@@ -81,6 +82,10 @@ function viewForGroup(group: StudentDirectoryGroup, snapshot: AttachSnapshot, ac
         kind: groupKind(group, actor._id),
         attachable: isAttachable(group, snapshot, actor, unrestricted),
     };
+    if (group.origin === 'local' || group.origin === 'classsignin') {
+        view.origin = group.origin;
+    }
+    return view;
 }
 
 function deletedView(id: ObjectId): GroupRefView {

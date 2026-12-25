@@ -27,6 +27,7 @@ export interface StudentDirectoryGroup {
     archivedAt?: Date | null;
     ownerUid?: number;
     teacherAttachable?: boolean;
+    origin?: 'local' | 'classsignin';
 }
 
 export interface ExamRosterUserbindSnapshot {

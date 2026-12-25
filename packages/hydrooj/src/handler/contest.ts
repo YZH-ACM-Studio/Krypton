@@ -117,7 +117,9 @@ import {
     listAttachableGroups,
     parseGroupIdList,
     type AttachActor,
+    type GroupRefView,
 } from '../lib/user-group-attach';
+import { resolveStaffSchoolScope } from '../lib/staff-school-scope';
 import { getScoreboardExportCapabilities, getScoreboardSnapshotMode } from '../lib/contest-scoreboard-export';
 import {
     buildLatestContestProblemStatusByPid,
@@ -594,49 +596,77 @@ function storedParticipantGroupIds(raw: unknown): ObjectId[] {
     });
 }
 
-interface ParticipantScopeGroupRow {
-    _id: ObjectId;
-    name: string;
-    schoolId?: ObjectId;
-    archivedAt?: Date | null;
-}
-
-function participantScopeGroupRows(
-    attachable: ReadonlyArray<{ _id: string }>,
-    described: ReadonlyArray<{ _id: string }>,
-    groups: ReadonlyArray<{ _id: ObjectId; name: string; schoolId: ObjectId; archivedAt?: Date | null }>,
-    savedIds: readonly ObjectId[],
-): ParticipantScopeGroupRow[] {
-    const byHex = new Map(groups.map((group) => [group._id.toHexString(), group]));
-    const savedByHex = new Map(savedIds.map((id) => [id.toHexString(), id]));
-    const order: string[] = [];
-    const seen = new Set<string>();
-    for (const view of attachable) {
-        if (seen.has(view._id)) continue;
-        seen.add(view._id);
-        order.push(view._id);
-    }
-    for (const view of described) {
-        if (seen.has(view._id)) continue;
-        seen.add(view._id);
-        order.push(view._id);
-    }
-    return order.map((hex) => {
-        const group = byHex.get(hex);
-        if (!group) {
-            const saved = savedByHex.get(hex);
-            if (!saved) throw new Error(`contest scope catalog missing saved group ${hex}`);
-            return { _id: saved, name: '已删除的组' };
-        }
-        const row: ParticipantScopeGroupRow = {
-            _id: group._id,
-            name: group.name,
-            schoolId: group.schoolId,
-        };
-        if (group.archivedAt != null) row.archivedAt = group.archivedAt;
-        return row;
+function storedParticipantSchoolIds(raw: unknown): ObjectId[] {
+    if (raw == null) return [];
+    if (!Array.isArray(raw)) throw new ValidationError('participantSchoolIds', null, localizedErrorText`学校参数无效`);
+    return raw.map((schoolId) => {
+        if (!(schoolId instanceof ObjectId)) throw new ValidationError('participantSchoolIds', null, localizedErrorText`学校参数无效`);
+        return schoolId;
     });
 }
+
+function parseSchoolIdList(field: string, raw: readonly string[] | undefined): ObjectId[] {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new ValidationError(field, null, localizedErrorText`学校参数无效`);
+    const seen = new Set<string>();
+    const ids: ObjectId[] = [];
+    for (const value of raw) {
+        if (typeof value !== 'string') throw new ValidationError(field, null, localizedErrorText`学校参数无效`);
+        const trimmed = value.trim();
+        if (!trimmed) continue;
+        if (!ObjectId.isValid(trimmed) || new ObjectId(trimmed).toHexString() !== trimmed.toLowerCase()) {
+            throw new ValidationError(field, null, localizedErrorText`学校参数无效`);
+        }
+        const id = new ObjectId(trimmed);
+        const hex = id.toHexString();
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        ids.push(id);
+    }
+    return ids;
+}
+
+async function contestEditScopeSchools(
+    domainId: string,
+    actor: AttachActor,
+    savedIds: readonly ObjectId[],
+    unrestricted: boolean,
+) {
+    const schools = await studentDirectory().listSchools(domainId);
+    if (unrestricted) return schools;
+    const scopeIds = await resolveStaffSchoolScope(domainId, actor, { schools });
+    const allowed = new Set<string>([
+        ...scopeIds.map((id) => id.toHexString()),
+        ...savedIds.map((id) => id.toHexString()),
+    ]);
+    return schools.filter((school) => allowed.has(school._id.toHexString()));
+}
+
+async function assertContestSchoolsAttachable(
+    domainId: string,
+    actor: AttachActor,
+    opts: { field: string; previous: readonly ObjectId[]; next: readonly ObjectId[]; unrestricted: boolean },
+): Promise<void> {
+    if (!opts.next.length) return;
+    const schools = await studentDirectory().listSchools(domainId);
+    const existing = new Map(schools.map((school) => [school._id.toHexString(), school]));
+    const previousSet = new Set(opts.previous.map((id) => id.toHexString()));
+    const scopeSet = opts.unrestricted
+        ? null
+        : new Set((await resolveStaffSchoolScope(domainId, actor, { schools })).map((id) => id.toHexString()));
+    for (const id of opts.next) {
+        const hex = id.toHexString();
+        if (!existing.has(hex)) {
+            throw new ValidationError(opts.field, null, localizedErrorText`所选学校不存在或已被删除，请先移除后再保存`);
+        }
+        if (previousSet.has(hex)) continue;
+        if (scopeSet !== null && !scopeSet.has(hex)) {
+            throw new ValidationError(opts.field, null, localizedErrorText`你只能选择自己所属的学校`);
+        }
+    }
+}
+
+type ContestScopeGroupView = GroupRefView & { schoolId?: string };
 
 async function listScopeDirectoryGroups(domainId: string) {
     return studentDirectory().listUserGroups(domainId);
@@ -647,13 +677,26 @@ async function contestEditScopeGroups(
     actor: AttachActor,
     savedIds: readonly ObjectId[],
     unrestricted: boolean,
-): Promise<ParticipantScopeGroupRow[]> {
+): Promise<ContestScopeGroupView[]> {
     const [attachable, described, groups] = await Promise.all([
         listAttachableGroups(domainId, actor, { unrestricted }),
         describeGroupRefs(domainId, actor, savedIds, { unrestricted }),
         listScopeDirectoryGroups(domainId),
     ]);
-    return participantScopeGroupRows(attachable, described, groups, savedIds);
+    const schoolByGroupHex = new Map(
+        groups
+            .filter((group) => group.schoolId instanceof ObjectId)
+            .map((group) => [group._id.toHexString(), group.schoolId.toHexString()]),
+    );
+    const merged: ContestScopeGroupView[] = [];
+    const seen = new Set<string>();
+    for (const view of [...attachable, ...described]) {
+        if (seen.has(view._id)) continue;
+        seen.add(view._id);
+        const schoolId = schoolByGroupHex.get(view._id);
+        merged.push(schoolId ? { ...view, schoolId } : { ...view });
+    }
+    return merged;
 }
 
 export function requireContestViewUnlessEditor(handler: { user: any; checkPerm(perm: bigint): void }, tdoc?: Tdoc) {
@@ -1779,25 +1822,27 @@ export class ContestEditHandler extends Handler {
 
         // Hydrate the school + user-group catalog when krypton-userbind is
         // loaded, so the participant-scope picker in the editor doesn't
-        // have to make a second roundtrip. Both lists are admin-only
-        // metadata; we already gate on PERM_EDIT_CONTEST / CREATE.
+        // have to make a second roundtrip. Non-unrestricted teachers only
+        // receive schools within resolveStaffSchoolScope plus saved schools.
+        const unrestricted = contestGroupsUnrestricted(this.user);
+        const savedSchoolIds = this.tdoc ? storedParticipantSchoolIds(this.tdoc.participantSchoolIds) : [];
         let scopeSchools: any[] = [];
         try {
-            scopeSchools = await studentDirectory().listSchools(authoritativeDomainId);
-        } catch {
-            /* best-effort */
+            scopeSchools = await contestEditScopeSchools(authoritativeDomainId, this.user, savedSchoolIds, unrestricted);
+        } catch (error) {
+            logger.error('Contest school catalog lookup failed domain=%s error=%o', authoritativeDomainId, error);
         }
         const savedGroupIds = this.tdoc ? storedParticipantGroupIds(this.tdoc.participantGroupIds) : [];
         const scopeGroupsRequired = Boolean(
             this.tdoc && (this.tdoc.participationMode || 'individual') !== 'team' && this.tdoc.participantScopeMode === 'groups',
         );
-        let scopeGroups: ParticipantScopeGroupRow[] = [];
+        let scopeGroups: ContestScopeGroupView[] = [];
         try {
             scopeGroups = await contestEditScopeGroups(
                 authoritativeDomainId,
                 this.user,
                 savedGroupIds,
-                contestGroupsUnrestricted(this.user),
+                unrestricted,
             );
         } catch (error) {
             logger.error('Contest group catalog lookup failed domain=%s error=%o', authoritativeDomainId, error);
@@ -1936,7 +1981,7 @@ export class ContestEditHandler extends Handler {
         rated = false,
         _code = '',
         autoHide = false,
-        assign: string[] = [],
+        assign?: string[],
         hidden = false,
         lock: number = null,
         contestDuration: number = null,
@@ -2031,7 +2076,21 @@ export class ContestEditHandler extends Handler {
 
         // Participant scope normalization (§5.2): the two lists are
         // mutually exclusive — clear whichever isn't active.
-        const sids = participantScopeMode === 'schools' ? participantSchoolIds.map((s) => new ObjectId(s.trim())).filter(Boolean) : [];
+        const unrestricted = contestGroupsUnrestricted(this.user);
+        let sids: ObjectId[] = [];
+        if (participantScopeMode === 'schools') {
+            const previousSchools = creatingContest || !this.tdoc ? [] : storedParticipantSchoolIds(this.tdoc.participantSchoolIds);
+            sids = parseSchoolIdList('participantSchoolIds', participantSchoolIds);
+            if (!sids.length && participantSchoolIds.length) {
+                throw new ValidationError('participantSchoolIds', null, localizedErrorText`学校参数无效`);
+            }
+            await assertContestSchoolsAttachable(authoritativeDomainId, this.user, {
+                field: 'participantSchoolIds',
+                previous: previousSchools,
+                next: sids,
+                unrestricted,
+            });
+        }
         let gids: ObjectId[] = [];
         const previous = creatingContest || !this.tdoc ? [] : storedParticipantGroupIds(this.tdoc.participantGroupIds);
         if (participantScopeMode === 'groups') {
@@ -2042,7 +2101,7 @@ export class ContestEditHandler extends Handler {
                 field: 'participantGroupIds',
                 previous,
                 next: gids,
-                unrestricted: contestGroupsUnrestricted(this.user),
+                unrestricted,
             });
         }
 
@@ -2062,7 +2121,7 @@ export class ContestEditHandler extends Handler {
             }
         };
         if (audienceOnly) {
-            const patch = { ...audience, participationMode: effectiveParticipationMode };
+            const patch = { ...audience, participationMode: effectiveParticipationMode, setAudienceConfirmed: true };
             await assertSetBasicEdit(this.tdoc, patch);
             await contest.edit(authoritativeDomainId, tid, patch, participationOptions);
             await saveTeamBatch();
@@ -2437,7 +2496,7 @@ export class ContestEditHandler extends Handler {
             && this.tdoc?.legacyDeadline && deadlineMode(this.tdoc.legacyDeadline.late) === 'practice'
             ? true : allowPostContestSubmit;
         await contest.edit(authoritativeDomainId, tid, {
-            assign,
+            ...(creatingContest ? { assign: assign ?? [] } : assign !== undefined ? { assign } : {}),
             ...audience,
             autoHide,
             autoHidePendingPids: [],
@@ -3656,11 +3715,7 @@ export class ContestScoreboardHandler extends ContestDetailBaseHandler {
         const args = {};
         const fetcher = {
             tdoc: () => this.tdoc,
-            groups: async () => {
-                const allGroups =
-                    (this.user.hasPerm(PERM.PERM_EDIT_CONTEST_SELF) && this.user.own(this.tdoc)) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-                return await user.listGroup(authoritativeDomainId, allGroups ? undefined : this.user._id);
-            },
+            groups: async () => [],
         };
         for (const key in view.args) {
             if (typeof view.args[key] === 'function') {
@@ -3785,7 +3840,7 @@ export async function apply(ctx: Context) {
             'Default',
             { tdoc: 'tdoc', groups: 'groups', realtime: Types.Boolean },
             {
-                async display({ realtime, tdoc, groups }) {
+                async display({ realtime, tdoc }) {
                     const canViewHiddenScoreboard = this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
                     if (realtime && !canViewHiddenScoreboard) this.checkPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
                     const scoreboardLocked = contest.isLocked(this.tdoc);
@@ -3812,7 +3867,7 @@ export async function apply(ctx: Context) {
 
                     const page_name = tdoc.rule === 'homework' ? 'homework_scoreboard' : 'contest_scoreboard';
                     const availableViews = scoreboard.getAvailableViews(tdoc.rule, this);
-                    // 学号 / 姓名只给这场的管理者。普通参赛者拿不到这份字典，前端也就不画这两列。
+                    // 学号 / 姓名 / userbind 用户组只给这场的管理者。普通参赛者拿不到任何他人班级或身份字典。
                     let canSeeStudents = false;
                     try {
                         canSeeStudents = canManageWorkspaceContainer(this.user, tdoc);
@@ -3820,15 +3875,59 @@ export async function apply(ctx: Context) {
                         if (!(error instanceof TypeError) || error.message !== 'teach_rule_unsupported') throw error;
                         canSeeStudents = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
                     }
-                    let studentDict: Record<string, { studentId: string; realName: string }> = {};
+                    let studentDict: Record<string, { studentId: string; realName: string; groupIds: string[] }> = {};
+                    let scoreboardGroups: GroupRefView[] = [];
                     if (canSeeStudents) {
                         const uids = Object.keys(udict)
                             .map(Number)
                             .filter((u) => u && u > 1);
-                        const students = await studentDirectory().findStudentsByUserIds(tdoc.domainId, uids);
+                        const students = uids.length ? await studentDirectory().findStudentsByUserIds(tdoc.domainId, uids) : {};
+                        const relevantGroupMap = new Map<string, ObjectId>();
+                        const addRelevantGroup = (groupId: unknown) => {
+                            if (groupId instanceof ObjectId) {
+                                const hex = groupId.toHexString();
+                                if (!relevantGroupMap.has(hex)) relevantGroupMap.set(hex, groupId);
+                            } else if (typeof groupId === 'string' && ObjectId.isValid(groupId)) {
+                                const oid = new ObjectId(groupId);
+                                const hex = oid.toHexString();
+                                if (!relevantGroupMap.has(hex)) relevantGroupMap.set(hex, oid);
+                            }
+                        };
                         studentDict = Object.fromEntries(
-                            Object.entries(students).map(([uid, s]: [string, any]) => [uid, { studentId: s.studentId, realName: s.realName }]),
+                            Object.entries(students).map(([uid, s]: [string, any]) => {
+                                const groupIds = Array.isArray(s.groupIds)
+                                    ? s.groupIds.map((gid: unknown) => {
+                                          addRelevantGroup(gid);
+                                          return gid instanceof ObjectId ? gid.toHexString() : String(gid);
+                                      })
+                                    : [];
+                                return [uid, { studentId: s.studentId, realName: s.realName, groupIds }];
+                            }),
                         );
+                        if (tdoc.participantScopeMode === 'groups' && Array.isArray(tdoc.participantGroupIds)) {
+                            for (const gid of tdoc.participantGroupIds) addRelevantGroup(gid);
+                        }
+                        if (relevantGroupMap.size > 0) {
+                            const described = await describeGroupRefs(
+                                tdoc.domainId,
+                                this.user,
+                                Array.from(relevantGroupMap.values()),
+                                { unrestricted: true },
+                            );
+                            scoreboardGroups = described
+                                .filter((group) => group.state !== 'deleted')
+                                .sort((left, right) => {
+                                    const ls = left.schoolName ?? '';
+                                    const rs = right.schoolName ?? '';
+                                    if (ls < rs) return -1;
+                                    if (ls > rs) return 1;
+                                    const ln = left.name ?? '';
+                                    const rn = right.name ?? '';
+                                    if (ln < rn) return -1;
+                                    if (ln > rn) return 1;
+                                    return left._id.localeCompare(right._id);
+                                });
+                        }
                     }
                     const scoreboardExportCapabilities = getScoreboardExportCapabilities({
                         ownsContest: this.user.own(tdoc),
@@ -3844,7 +3943,8 @@ export async function apply(ctx: Context) {
                         udict,
                         pdict: pdictForStudentPids(pdict, boardDoc.pids),
                         page_name,
-                        groups,
+                        groups: scoreboardGroups,
+                        scoreboardGroups,
                         availableViews,
                         studentDict,
                         canExportScoreboardImage: scoreboardExportCapabilities.canExportImage,

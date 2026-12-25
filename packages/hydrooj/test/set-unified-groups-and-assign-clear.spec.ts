@@ -104,7 +104,13 @@ Module._load = function load(request, parent, isMain) {
                 Types: { String: {} },
             };
         }
-        if (request === '../lib/teach-access') return { assertTeachManage: async () => currentDoc };
+        if (request === '../lib/teach-access') {
+            return {
+                assertTeachManage: async () => currentDoc,
+                assertTeachCapability: async () => currentDoc,
+                assertTeachView: async () => ({ doc: currentDoc, access: { canView: true, canEditContent: true } }),
+            };
+        }
         if (request === '../model/oplog') {
             return {
                 log: async (_handler: unknown, type: string, data: unknown) => {

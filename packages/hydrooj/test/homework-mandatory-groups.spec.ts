@@ -135,7 +135,11 @@ let contestFacade: object | null = null;
 Module._load = function load(request, parent, isMain) {
     if (typeof request === 'string') {
         if (parent?.filename === teachWorkbenchPath && request === '../lib/teach-access') {
-            return { assertTeachManage: async () => currentHomework };
+            return {
+                assertTeachManage: async () => currentHomework,
+                assertTeachCapability: async () => currentHomework,
+                assertTeachView: async () => ({ doc: currentHomework, access: { canView: true, canEditContent: true } }),
+            };
         }
         if (parent?.filename === publishFactsPath && request === '../model/problem') {
             return { getList: async () => ({ 101: { docId: 101, problemKind: 'programming', config: { maxScore: 100 } } }) };

@@ -25,6 +25,8 @@ import {
 import type { ProblemShareGrantDoc } from '../src/model/problem-share-grant';
 import type { TeachCollaboratorDoc } from '../src/model/teach-collaborator';
 import type { TeachShareCodeClaimDoc, TeachShareCodeDoc } from '../src/model/teach-share-code';
+import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
+import { withStudentDirectory } from '../src/service/student-directory';
 import { teachRoutes } from './helpers/teach-routes';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -638,6 +640,7 @@ installStub('../src/service/server.ts', {
 const problemShareGrant = requireFromTest('../src/model/problem-share-grant.ts') as typeof import('../src/model/problem-share-grant');
 const teachCollaborator = requireFromTest('../src/model/teach-collaborator.ts') as typeof import('../src/model/teach-collaborator');
 const teachShareCode = requireFromTest('../src/model/teach-share-code.ts') as typeof import('../src/model/teach-share-code');
+const teachShare = requireFromTest('../src/model/teach-share.ts') as typeof import('../src/model/teach-share');
 const problemAccess = requireFromTest('../src/model/problem-access.ts') as typeof import('../src/model/problem-access');
 const shareCodeHandler = requireFromTest('../src/handler/teach-share-code.ts');
 const { routeNamed } = teachRoutes<ShareCodeTestHandler>(shareCodeHandler);
@@ -1028,6 +1031,21 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
             expectedOwnDocIds: [102],
         }));
         expect(reShareErr.name).to.equal('ValidationError');
+
+        // Secondary school-share block: recipient cannot open school share on copied set containing share-granted problem 102!
+        const recipientSchoolId = new ObjectId();
+        const schoolShareErr = await withStudentDirectory(
+            new InMemoryStudentDirectory({
+                schools: [{ _id: recipientSchoolId, domainId: DOMAIN, name: '受赠学院', staffUids: [RECIPIENT_UID] }],
+                groups: [],
+            }),
+            () => rejectionOf(() => teachShare.updateTeachShare(DOMAIN, recipient as any, 'homework', new ObjectId(claimed.id), {
+                shared: true,
+                schoolIds: [recipientSchoolId.toHexString()],
+            })),
+        );
+        expect(schoolShareErr.name).to.equal('ValidationError');
+        expect(contests.get(claimed.id)?.schoolShared).to.equal(undefined);
 
         // Also test exam, contest(acm), and practice copy creation!
         const examId = putContest(DOMAIN, { rule: 'exam', title: '期中考试', pids: [101] });

@@ -346,7 +346,7 @@ describe('teach field readers', () => {
 });
 
 describe('teach container access', () => {
-    it('follows the old homework, contest, and problem-set manage rules', () => {
+    it('follows the owner/domain-admin manage rules and excludes legacy maintainer without teach.collaborators', () => {
         const ownHomework = { owner: 7, maintainer: [] as number[] };
         const otherHomework = { owner: 8, maintainer: [] as number[] };
         const maintainedHomework = { owner: 8, maintainer: [7] };
@@ -354,9 +354,9 @@ describe('teach container access', () => {
         expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK_SELF]), 'homework', otherHomework)).to.equal(false);
         expect(access.canManageTeachContainer(teachActor(7, [], [PRIV.PRIV_EDIT_SYSTEM]), 'homework', otherHomework)).to.equal(true);
         expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK]), 'homework', otherHomework)).to.equal(true);
-        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK]), 'homework', ownHomework)).to.equal(false);
-        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK_SELF]), 'homework', maintainedHomework)).to.equal(true);
-        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK]), 'homework', maintainedHomework)).to.equal(false);
+        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK]), 'homework', ownHomework)).to.equal(true);
+        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK_SELF]), 'homework', maintainedHomework)).to.equal(false);
+        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK]), 'homework', maintainedHomework)).to.equal(true);
         expect(access.canManageTeachContainer(teachActor(7), 'homework', ownHomework)).to.equal(false);
 
         for (const type of ['exam', 'acm', 'oi'] as const) {
@@ -364,15 +364,15 @@ describe('teach container access', () => {
             expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST_SELF]), type, otherHomework)).to.equal(false);
             expect(access.canManageTeachContainer(teachActor(7, [], [PRIV.PRIV_EDIT_SYSTEM]), type, otherHomework)).to.equal(true);
             expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST]), type, otherHomework)).to.equal(true);
-            expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST]), type, ownHomework)).to.equal(false);
-            expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST_SELF]), type, maintainedHomework)).to.equal(true);
-            expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST]), type, maintainedHomework)).to.equal(false);
+            expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST]), type, ownHomework)).to.equal(true);
+            expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST_SELF]), type, maintainedHomework)).to.equal(false);
+            expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_CONTEST]), type, maintainedHomework)).to.equal(true);
         }
 
         expect(access.canManageTeachContainer(teachActor(7, [], [PRIV.PRIV_EDIT_SYSTEM]), 'practice', otherHomework)).to.equal(true);
         expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_TRAINING]), 'practice', otherHomework)).to.equal(true);
         expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_TRAINING_SELF]), 'practice', ownHomework)).to.equal(true);
-        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_TRAINING_SELF]), 'practice', maintainedHomework)).to.equal(true);
+        expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_TRAINING_SELF]), 'practice', maintainedHomework)).to.equal(false);
         expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_TRAINING_SELF]), 'practice', otherHomework)).to.equal(false);
         expect(access.canManageTeachContainer(teachActor(7), 'practice', ownHomework)).to.equal(false);
         expect(access.canManageTeachContainer(teachActor(7, [PERM.PERM_EDIT_HOMEWORK_SELF]), 'practice', ownHomework)).to.equal(false);

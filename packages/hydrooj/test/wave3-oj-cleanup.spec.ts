@@ -334,7 +334,7 @@ describe('Wave 3 OJ cleanup', () => {
             let clientSessionCalls = 0;
 
             hydroHost.app = {
-                get: (name: string) => (name === 'db' ? { collection: () => ({}) } : undefined),
+                get: (name: string) => (name === 'db' ? { collection: () => ({ findOne: async () => null }) } : undefined),
                 on() {},
                 parallel: async () => {},
             };

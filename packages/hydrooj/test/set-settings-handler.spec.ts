@@ -43,7 +43,13 @@ Module._load = function load(request, parent, isMain) {
         Types: { String: {} },
     };
 }
-    if (request === '../lib/teach-access') return { assertTeachManage: async () => current };
+    if (request === '../lib/teach-access') {
+        return {
+            assertTeachManage: async () => current,
+            assertTeachCapability: async () => current,
+            assertTeachView: async () => ({ doc: current, access: { canView: true, canEditContent: true } }),
+        };
+    }
     if (request === '../lib/user-group-attach') {
         return {
             listAttachableGroups: async () => [],

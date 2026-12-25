@@ -56,13 +56,14 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     if (!writing) assertSetPreviewWindow(tdoc, staffOrCollaborator);
     if (config.publication !== 'published' && (writing || !staffOrCollaborator)) throw new ValidationError('round', null, localizedErrorText`请先发布题目集。`);
     if (writing && staffOrCollaborator) {
-        throw new ValidationError(
-            'round',
-            null,
-            activeCollaborator
-                ? localizedErrorText`你是本场题目集的协作者，不能以正式学生身份报名或作答本场，请使用验题通道试跑。`
-                : localizedErrorText`请使用验题预览，管理者不能在预览中创建正式作答。`,
-        );
+        if (activeCollaborator) {
+            throw new ValidationError(
+                'round',
+                null,
+                localizedErrorText`你是本场题目集的协作者，不能以正式学生身份报名或作答本场，请使用验题通道试跑。`,
+            );
+        }
+        throw new ValidationError('round', null, localizedErrorText`请使用验题预览，管理者不能在预览中创建正式作答。`);
     }
     if (!writing && !staffOrCollaborator && !allowClientOnlyView && Date.now() >= tdoc.endAt.getTime() && !allowsPostContestView(tdoc)) {
         throw new ContestNotFoundError(domainId, tdoc.docId);

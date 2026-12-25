@@ -556,14 +556,17 @@ describe('PERF-128: teach-participants status projection/limit and batched user.
         const mod = loadIsolated<typeof import('../src/lib/teach-participants')>('../src/lib/teach-participants.ts', (request, parent) => {
             if (!parent?.filename?.endsWith('/lib/teach-participants.ts')) return undefined;
             if (request === './teach-access') {
+                const doc = {
+                    domainId: 'test',
+                    docId: contestId,
+                    owner: 1,
+                    rule: 'homework',
+                    participantScopeMode: 'none',
+                };
                 return {
-                    assertTeachManage: async () => ({
-                        domainId: 'test',
-                        docId: contestId,
-                        owner: 1,
-                        rule: 'homework',
-                        participantScopeMode: 'none',
-                    }),
+                    assertTeachManage: async () => doc,
+                    assertTeachCapability: async () => doc,
+                    assertTeachView: async () => ({ doc, access: { canView: true, canViewRoster: true } }),
                 };
             }
             if (request === '../model/document') {
@@ -680,7 +683,46 @@ describe('PERF-129: teach-workbench compose split, practice countStatus, countBo
 
         const mod = loadIsolated<typeof import('../src/lib/teach-workbench')>('../src/lib/teach-workbench.ts', (request, parent) => {
             if (!parent?.filename?.endsWith('/lib/teach-workbench.ts')) return undefined;
-            if (request === './teach-access') return { canManageTeachContainer: () => true };
+            if (request === './teach-access') {
+                return {
+                    canManageTeachContainer: () => true,
+                    resolveTeachCapabilities: async () => ({
+                        role: 'owner',
+                        preset: null,
+                        capabilities: new Set([
+                            'view_set',
+                            'view_grades',
+                            'view_roster',
+                            'view_code',
+                            'export_answers',
+                            'verify_set',
+                            'grade_manual',
+                            'rejudge_records',
+                            'operate_runtime',
+                            'edit_content',
+                            'manage_collaborators',
+                        ]),
+                        canView: true,
+                        canViewGrades: true,
+                        canViewRoster: true,
+                        canViewCode: true,
+                        canExportAnswers: true,
+                        canVerify: true,
+                        canGrade: true,
+                        canRejudgeRecords: true,
+                        canOperateRuntime: true,
+                        canEditContent: true,
+                        canManageCollaborators: true,
+                        canDelete: true,
+                        canShareSchool: true,
+                        canTransferOwner: true,
+                        canGenerateCopyShareCode: true,
+                        canGenerateCollabShareCode: true,
+                        isCollaborator: false,
+                        collaborator: null,
+                    }),
+                };
+            }
             if (request === '../model/contest') {
                 return {
                     getParticipationMode: () => 'individual',

@@ -714,7 +714,7 @@ export async function runTeachCollabMigrateCommand(
 
     let plan: TeachCollabMigrationPlan | undefined;
     if (stage !== 'plan') {
-        const raw = BSON.EJSON.parse(await fs.readFile(reportPath, 'utf8'), { relaxed: false });
+        const raw = BSON.EJSON.parse(await fs.readFile(reportPath, 'utf8'), { relaxed: true });
         assertTeachCollabPlan(raw);
         if (raw.databaseName !== database) throw new Error('teach_collab_migrate_database_mismatch');
         plan = raw;
@@ -729,7 +729,7 @@ export async function runTeachCollabMigrateCommand(
             if (first.planFingerprint !== second.planFingerprint) {
                 throw new Error('teach_collab_migrate_source_changed_during_plan');
             }
-            await fs.writeFile(reportPath, BSON.EJSON.stringify(second, { relaxed: false }), { mode: 0o600, flag: 'wx' });
+            await fs.writeFile(reportPath, BSON.EJSON.stringify(second, { relaxed: true }), { mode: 0o600, flag: 'wx' });
             return {
                 stage,
                 ok: true,

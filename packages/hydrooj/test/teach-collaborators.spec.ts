@@ -1,4 +1,7 @@
 import { expect } from 'chai';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import {
@@ -11,6 +14,7 @@ import type { TeachCollaboratorDoc } from '../src/model/teach-collaborator';
 import {
     applyTeachCollabMigration,
     planTeachCollabMigration,
+    runTeachCollabMigrateCommand,
     verifyTeachCollabMigration,
     type TeachCollabMigrateRawDocument,
     type TeachCollabMigrateStore,
@@ -744,5 +748,109 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         const drifted = await verifyTeachCollabMigration(store, plan);
         expect(drifted.ok).to.equal(false);
         expect(drifted.driftedEntries).to.include(mgrKey);
+    });
+
+    it('runTeachCollabMigrateCommand completes plan -> apply -> verify across disk EJSON roundtrip', async () => {
+        const cliDomainId = 'system';
+        const cliOwnerUid = 2;
+        const cliMaintainerUid = 41;
+        const cliContestId = new ObjectId();
+        const rawDocs: TeachCollabMigrateRawDocument[] = [
+            {
+                _id: cliContestId,
+                domainId: cliDomainId,
+                docType: 30,
+                docId: cliContestId,
+                rule: 'homework',
+                title: '磁盘往返迁移测试',
+                owner: cliOwnerUid,
+                maintainer: [cliOwnerUid, cliMaintainerUid],
+            },
+        ];
+        const migratedRows = new Map<string, TeachCollaboratorDoc>();
+        const store: TeachCollabMigrateStore = {
+            databaseName: 'hydro_test',
+            async listDocuments() {
+                return rawDocs;
+            },
+            async listExistingUserIds(uids) {
+                return new Set(uids.filter((u) => u === cliOwnerUid || u === cliMaintainerUid));
+            },
+            async listCollaborators() {
+                return [...migratedRows.values()];
+            },
+            async ensureCollaboratorIndexes() {
+                return undefined;
+            },
+            async upsertCollaboratorEntry(entry, actorUid, now) {
+                const key = `${entry.domainId}:${entry.docType}:${entry.docId}:${entry.uid}`;
+                if (migratedRows.has(key)) return 'unchanged';
+                migratedRows.set(key, {
+                    _id: new ObjectId(),
+                    domainId: entry.domainId,
+                    docType: entry.docType,
+                    docId: new ObjectId(entry.docId),
+                    uid: entry.uid,
+                    active: true,
+                    preset: entry.preset,
+                    capabilities: [...entry.capabilities],
+                    syncProblemVerify: entry.syncProblemVerify,
+                    source: entry.source,
+                    revision: 1,
+                    grantedBy: entry.ownerUid || actorUid,
+                    grantedAt: now,
+                    updatedBy: actorUid,
+                    updatedAt: now,
+                });
+                return 'inserted';
+            },
+            async verifyProblemPermitIndexes() {
+                return { ok: true, issues: [] };
+            },
+            async close() {
+                return undefined;
+            },
+        };
+
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'teach-collab-cli-'));
+        const reportPath = path.join(tmpDir, 'plan.json');
+        const deps = {
+            connect: async () => store,
+            now: () => new Date('2026-12-25T16:00:00Z'),
+        };
+        try {
+            const planRes = await runTeachCollabMigrateCommand(
+                'plan',
+                reportPath,
+                { uri: 'mongodb://127.0.0.1:27017/hydro_test', database: 'hydro_test' },
+                deps,
+            );
+            expect(planRes.ok).to.equal(true);
+            const planFp = (planRes as { planFingerprint: string }).planFingerprint;
+
+            const applyRes = await runTeachCollabMigrateCommand(
+                'apply',
+                reportPath,
+                {
+                    uri: 'mongodb://127.0.0.1:27017/hydro_test',
+                    database: 'hydro_test',
+                    backupConfirmed: true,
+                    fingerprint: planFp,
+                    actor: '1',
+                },
+                deps,
+            );
+            expect(applyRes.ok).to.equal(true);
+
+            const verifyRes = await runTeachCollabMigrateCommand(
+                'verify',
+                reportPath,
+                { uri: 'mongodb://127.0.0.1:27017/hydro_test', database: 'hydro_test' },
+                deps,
+            );
+            expect(verifyRes.ok).to.equal(true);
+        } finally {
+            await fs.rm(tmpDir, { recursive: true, force: true });
+        }
     });
 });

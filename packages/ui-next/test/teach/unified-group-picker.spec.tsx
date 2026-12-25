@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS } from '@hydrooj/common';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudienceField, type AudienceValue } from '@/components/teach/audience-field';
@@ -303,6 +303,131 @@ describe('unified group picker and W2 flows', () => {
     });
     const savedAuth = (savedCall.body.settings as { authorization?: { groups: Array<{ groupId: string }> } }).authorization;
     expect(savedAuth?.groups.map((g) => g.groupId)).toEqual([GROUP_A]);
+  });
+
+  it('merges student visibility & scoreboard lock with group permissions in ConfiguredStudentsTab and saves atomically', async () => {
+    const user = userEvent.setup();
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const baseSettings = createDraftConfig('exam').settings;
+    baseSettings.scoreboard = 'off';
+    baseSettings.experience = {
+      ...SET_EXPERIENCE_DEFAULTS,
+      announcement: '考前通知正文',
+      discussion: false,
+      allowSelfTest: false,
+      prohibitCodePaste: true,
+      autoSaveBeforeEnd: true,
+    };
+    let serverState: Record<string, unknown> = {
+      basic: {
+        title: '合并可见性测验',
+        content: '',
+        beginAt: '2099-10-01T00:00:00.000Z',
+        endAt: '2099-10-20T00:00:00.000Z',
+        maintainer: [],
+        hidden: false,
+      },
+      settings: baseSettings,
+      revision: 5,
+      lockAt: null,
+      langs: [],
+      languageOptions: [],
+      groups: [
+        { _id: GROUP_A, name: '软工一班', schoolName: '民航大学', state: 'active', kind: 'own', attachable: true },
+      ],
+      schools: [],
+      audience: {
+        participantScopeMode: 'groups',
+        participantGroupIds: [GROUP_A],
+        participantSchoolIds: [],
+        _code: '',
+        participationMode: 'individual',
+        participationRevision: 1,
+        activeTeamCount: 0,
+        teamModeClearConfirmation: '',
+      },
+      legacyAssign: [],
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+      if (path.endsWith('/set-settings')) {
+        if (init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          postedBodies.push(parsed);
+          serverState = {
+            ...serverState,
+            settings: parsed.settings,
+            lockAt: parsed.lockAt,
+            audience: { ...(serverState.audience as Record<string, unknown>), ...(parsed.audience as Record<string, unknown>) },
+            revision: (parsed.expectedRevision as number) + 1,
+          };
+        }
+        return jsonResponse(serverState);
+      }
+      return jsonResponse({}, 404);
+    }));
+
+    const payload = configuredPayload();
+    payload.container.beginAt = '2099-10-01T00:00:00.000Z';
+    payload.container.endAt = '2099-10-20T00:00:00.000Z';
+
+    render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={SET_ID}>
+          <StudentsTab payload={payload} onNavigateTab={() => undefined} />
+        </LegacySnapshotProvider>
+        <DialogHost />
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('学生可见与排名规则')).toBeVisible();
+    expect(screen.getByText('全局已关闭')).toBeVisible();
+
+    await user.click(screen.getByRole('combobox', { name: '排名开放时间' }));
+    await user.click(screen.getByRole('option', { name: '实时' }));
+    expect(screen.queryByText('全局已关闭')).toBeNull();
+    expect(screen.getByText('配合全局「排名开放时间（实时）」生效。')).toBeVisible();
+
+    await user.click(screen.getByRole('switch', { name: '排名显示学生姓名' }));
+    await user.click(screen.getByRole('switch', { name: '显示题目难度' }));
+    await user.click(screen.getByRole('switch', { name: '隐藏测试点详情' }));
+    await user.click(screen.getByRole('switch', { name: '隐藏总分' }));
+
+    const lockInput = screen.getByLabelText('封榜开始');
+    fireEvent.change(lockInput, { target: { value: '2099-10-25T12:00' } });
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('封榜时间必须在开放时间内。')).toBeVisible();
+    expect(postedBodies).toHaveLength(0);
+
+    fireEvent.change(lockInput, { target: { value: '2099-10-10T12:00' } });
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+
+    expect(postedBodies[0]).toMatchObject({
+      expectedRevision: 5,
+      lockAt: new Date('2099-10-10T12:00').toISOString(),
+      settings: {
+        scoreboard: 'live',
+        experience: {
+          announcement: '考前通知正文',
+          discussion: false,
+          allowSelfTest: false,
+          prohibitCodePaste: true,
+          autoSaveBeforeEnd: true,
+          showDisplayName: true,
+          showDifficulty: true,
+          hideTestCases: true,
+          hideTotalScore: true,
+        },
+      },
+    });
+
+    fireEvent.change(screen.getByLabelText('封榜开始'), { target: { value: '' } });
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(postedBodies).toHaveLength(2));
+    expect(postedBodies[1]?.expectedRevision).toBe(6);
+    expect(postedBodies[1]?.lockAt).toBeNull();
   });
 
   it('filters ContestScoreboardPage by userbind group for managers with URL sync and hides filter for ordinary students', async () => {

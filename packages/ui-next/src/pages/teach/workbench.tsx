@@ -198,7 +198,15 @@ function SettingsTab(props: TeachTabProps) {
       </div>
     );
   }
-  if (props.payload.container.setPublication != null) return <SetSettingsTab payload={props.payload} onSaved={props.onSettingsSaved} />;
+  if (props.payload.container.setPublication != null) {
+    return (
+      <SetSettingsTab
+        payload={props.payload}
+        onSaved={props.onSettingsSaved}
+        onNavigateTab={props.onNavigateTab}
+      />
+    );
+  }
   const type = props.payload.container.type;
   if (type === 'homework') return <SettingsHomeworkTab {...props} />;
   if (type === 'practice') return <SettingsPracticeTab {...props} />;

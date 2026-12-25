@@ -8,7 +8,6 @@ import {
   PTA_KIND_ORDER,
   SET_CODE_POLICIES,
   SET_FEEDBACK_WHENS,
-  SET_SCOREBOARDS,
   SET_ROUND_PICKS,
   SET_OBJECTIVE_REVEALS,
   SET_CODE_REVEALS,
@@ -18,6 +17,7 @@ import {
   SET_EXPERIENCE_DEFAULTS,
   type SetSettings,
   type SetExperience,
+  type TeachTab,
 } from '@hydrooj/common';
 import { getJson, postJson } from '@/pages/teach/api';
 import { confirmDialog } from '@/components/ui/dialog';
@@ -52,7 +52,6 @@ import {
 
 const WHEN_LABELS = { immediate: '保存或评测后立即', after_round: '本轮结束后', after_deadline: '统一截止后', after_release: '老师发布后' };
 const CODE_LABELS = { highest: '最高分', last: '最后一次', subtask_best: '子任务最高', retry_decay: '重试衰减', acm: 'ACM' };
-const BOARD_LABELS = { off: '关闭', live: '实时', during_only: '仅进行中', after_end: '结束后' };
 const CATEGORIES = [
   { value: 'basic', label: '基本信息' },
   { value: 'answer', label: '作答与时间' },
@@ -515,7 +514,15 @@ function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): Au
   return null;
 }
 
-export function SetSettingsTab({ payload, onSaved }: { payload: TeachWorkbenchPayload; onSaved?: (result: SettingsResponse) => void }) {
+export function SetSettingsTab({
+  payload,
+  onSaved,
+  onNavigateTab,
+}: {
+  payload: TeachWorkbenchPayload;
+  onSaved?: (result: SettingsResponse) => void;
+  onNavigateTab?: (tab: TeachTab) => void;
+}) {
   const { setTabDirty } = useWorkbenchDirty();
   const onDirtyChange = useCallback((dirty: boolean) => setTabDirty('settings', dirty), [setTabDirty]);
   return (
@@ -525,6 +532,7 @@ export function SetSettingsTab({ payload, onSaved }: { payload: TeachWorkbenchPa
       workbench={payload}
       onDirtyChange={onDirtyChange}
       onSaved={onSaved}
+      onNavigateTab={onNavigateTab}
     />
   );
 }
@@ -535,12 +543,14 @@ export function SetAdvancedSettings({
   onDirtyChange,
   workbench,
   onSaved,
+  onNavigateTab,
 }: {
   type: string;
   id: string;
   workbench?: TeachWorkbenchPayload;
   onDirtyChange?: (dirty: boolean) => void;
   onSaved?: (result: SettingsResponse) => void;
+  onNavigateTab?: (tab: TeachTab) => void;
 }) {
   const locale = useBootstrap().user.viewLang;
   const [loaded, setLoaded] = useState<SettingsResponse | null>(null);
@@ -1057,38 +1067,16 @@ export function SetAdvancedSettings({
               />
             </div>
           </Panel>
-          <Panel title="学生可见内容">
-            <div className={GRID}>
-              <Check
-                label="排名显示学生姓名"
-                value={experience.showDisplayName}
-                onChange={(showDisplayName) => patchExperience({ showDisplayName })}
-              />
-              <Check label="显示题目难度" value={experience.showDifficulty} onChange={(showDifficulty) => patchExperience({ showDifficulty })} />
-              <Check label="隐藏测试点详情" value={experience.hideTestCases} onChange={(hideTestCases) => patchExperience({ hideTestCases })} />
-              <Check
-                label="隐藏总分"
-                note="同时隐藏按总分计算的名次。"
-                value={experience.hideTotalScore}
-                onChange={(hideTotalScore) => patchExperience({ hideTotalScore })}
-              />
-              <Choice
-                label="排名开放时间"
-                value={current.scoreboard}
-                values={SET_SCOREBOARDS}
-                labels={BOARD_LABELS}
-                onChange={(scoreboard) => patch({ ...current, scoreboard })}
-              />
-              <Field label="封榜开始（留空关闭）">
-                <Input
-                  aria-label="封榜开始"
-                  type="datetime-local"
-                  value={draft.lockTime}
-                  onChange={(event) => update({ ...draft, lockTime: event.currentTarget.value })}
-                />
-              </Field>
-            </div>
-          </Panel>
+          <Alert
+            tone="neutral"
+            action={onNavigateTab ? (
+              <Button type="button" variant="secondary" size="sm" onClick={() => onNavigateTab('students')}>
+                前往学生与权限
+              </Button>
+            ) : undefined}
+          >
+            学生可见内容（排名开放时间、封榜、姓名、难度、测试点详情、总分）已与分组权限合并，统一在「学生与权限」页签中管理。
+          </Alert>
         </>
       ) : null}
       {category === 'advanced' ? (

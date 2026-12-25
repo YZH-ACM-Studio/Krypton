@@ -159,7 +159,7 @@ describe('problem set settings autosave', () => {
     value.settings.feedback.objective.when = 'after_release';
     transport.getJson.mockResolvedValue(value);
     const user = await open('成绩与反馈');
-    await user.click(screen.getByRole('switch', { name: '隐藏测试点详情' }));
+    fireEvent.change(screen.getByLabelText('及格线（分，留空不设）'), { target: { value: '60' } });
     await saved();
     expect(transport.postJson.mock.calls[0][1].settings.feedback.gradesReleased).toBe(false);
     await user.click(screen.getByRole('button', { name: '发布成绩' }));
@@ -174,12 +174,12 @@ describe('problem set settings autosave', () => {
     transport.postJson.mockImplementationOnce(() => new Promise((resolve) => { finishPublish = resolve; }));
     const user = await open('成绩与反馈');
     await user.click(screen.getByRole('button', { name: '发布成绩' }));
-    await user.click(screen.getByRole('switch', { name: '隐藏测试点详情' }));
+    fireEvent.change(screen.getByLabelText('及格线（分，留空不设）'), { target: { value: '60' } });
     await act(async () => finishPublish({ ...transport.postJson.mock.calls[0][1], revision: 4 }));
     await saved();
     expect(transport.postJson.mock.calls[1][1]).toMatchObject({
       expectedRevision: 4,
-      settings: { feedback: { gradesReleased: true }, experience: { hideTestCases: true } },
+      settings: { feedback: { gradesReleased: true }, retake: { passScore: 60 } },
     });
   });
   it('keeps automatic student saving off by default and places it under advanced rules', async () => {
@@ -204,6 +204,7 @@ describe('problem set settings autosave', () => {
         <SetGroupPermissions
           policy={auth}
           savedPolicy={Boolean(initial)}
+          globalScoreboard={initial ? 'live' : 'off'}
           catalog={[{ id: '64b000000000000000000001', name: '一班', schoolName: null, state: 'active', kind: 'own', attachable: true }]}
           onChange={(next) => {
             onChange(next);
@@ -216,6 +217,7 @@ describe('problem set settings autosave', () => {
     const user = userEvent.setup();
     const first = render(<Harness />);
     expect(screen.getByText('沿用题目集规则')).toBeVisible();
+    expect(screen.getByText('全局已关闭')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '启用分组授权' }));
     expect(onChange).toHaveBeenLastCalledWith({ defaults: SET_DEFAULT_PERMISSIONS, groups: [] });
     await user.click(screen.getByRole('combobox', { name: '选择用户组' }));
@@ -230,6 +232,7 @@ describe('problem set settings autosave', () => {
 
     const group = { ...SET_DEFAULT_PERMISSIONS, groupId: '64b000000000000000000001', records: 'list' as const };
     render(<Harness initial={{ defaults: SET_DEFAULT_PERMISSIONS, groups: [group] }} />);
+    expect(screen.getByText('配合全局「排名开放时间（实时）」生效。')).toBeVisible();
     expect(screen.getByRole('button', { name: /一班/ })).toHaveAccessibleDescription('可看他人提交列表');
     await user.click(screen.getByRole('button', { name: /一班/ }));
     expect(screen.getByRole('radio', { name: /列出所有/ })).toBeChecked();
@@ -268,12 +271,20 @@ describe('problem set settings autosave', () => {
       ),
     ).toThrow();
   });
-  it('preserves and clears the scoreboard lock through autosave', async () => {
+  it('preserves existing lockAt untouched in feedback settings and links visibility edits to students tab', async () => {
     transport.getJson.mockResolvedValue({ ...response(), lockAt: '2099-11-20T10:00:12.345Z' });
-    await open('成绩与反馈');
-    fireEvent.change(screen.getByLabelText('封榜开始'), { target: { value: '' } });
+    const onNavigateTab = vi.fn();
+    render(<SetAdvancedSettings type="homework" id="abc" onNavigateTab={onNavigateTab} />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: '成绩与反馈' }));
+    expect(screen.queryByLabelText('封榜开始')).toBeNull();
+    expect(screen.queryByRole('switch', { name: '隐藏测试点详情' })).toBeNull();
+    expect(screen.getByText(/学生可见内容.*已与分组权限合并/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '前往学生与权限' }));
+    expect(onNavigateTab).toHaveBeenCalledWith('students');
+    fireEvent.change(screen.getByLabelText('及格线（分，留空不设）'), { target: { value: '60' } });
     await saved();
-    expect(transport.postJson.mock.calls[0][1].lockAt).toBeNull();
+    expect(transport.postJson.mock.calls[0][1].lockAt).toBe('2099-11-20T10:00:12.345Z');
   });
   it('defers autosave with a gentle hint while draw quotas, title, or time window are incomplete and keeps dirty=true', async () => {
     const onDirtyChange = vi.fn<(dirty: boolean) => void>();

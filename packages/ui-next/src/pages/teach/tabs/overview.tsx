@@ -176,7 +176,13 @@ function vigilItem(container: TeachContainerSummary): ReadinessItem {
 
 function lockItem(container: TeachContainerSummary): ReadinessItem {
   if (container.lockAt === null) {
-    return { state: 'opt', title: '不封榜', detail: LOCK_OFF_DETAIL, tab: 'settings' };
+    const configured = container.setPublication != null;
+    return {
+      state: 'opt',
+      title: '不封榜',
+      detail: configured ? '在「学生与权限」里可以设置' : LOCK_OFF_DETAIL,
+      tab: configured ? 'students' : 'settings',
+    };
   }
   const minutes = Math.round((requireInstant(container.endAt, 'endAt') - requireInstant(container.lockAt, 'lockAt')) / MINUTE_MS);
   return { state: 'ok', title: '封榜', detail: `结束前 ${minutes} 分钟`, tab: null };

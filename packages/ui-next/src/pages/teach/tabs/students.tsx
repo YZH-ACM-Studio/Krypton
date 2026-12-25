@@ -1,15 +1,26 @@
-import type { SetAuthorization, TeachTab, TeachType } from '@hydrooj/common';
+import {
+  SET_CONFIG_TEXT,
+  SET_EXPERIENCE_DEFAULTS,
+  SET_SCOREBOARDS,
+  type SetAuthorization,
+  type SetSettings,
+  type TeachTab,
+  type TeachType,
+} from '@hydrooj/common';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, KeyRound, ShieldCheck, Users } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, KeyRound, ShieldCheck, Users } from 'lucide-react';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { AudienceField, audienceErrors, type AudienceValue } from '@/components/teach/audience-field';
 import { groupRefDisplayTitle } from '@/components/teach/group-ref-picker';
 import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { confirmDialog } from '@/components/ui/dialog';
 import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
+import { SimpleSelect } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
 import { getJson, postJson } from '../api';
 import {
@@ -29,7 +40,7 @@ import {
   type AnyLegacySnapshot,
 } from '../settings-kit';
 import { SetGroupPermissions } from './set-group-permissions';
-import { parseResponse, type SetAudienceState, type SettingsResponse } from './set-settings-model';
+import { localDate, parseResponse, type SetAudienceState, type SettingsResponse } from './set-settings-model';
 
 const PRACTICE_AUDIENCE = '看到并能开始这个练习的人。';
 const LIVE_AUDIENCE = '能看到并参加的人。名单按用户组实时计算：学生进组立刻能做，退组就看不到。';
@@ -42,6 +53,13 @@ const SAVE_FAILED = '保存失败。';
 const LOAD_FAILED = '题目集设置没有加载出来。';
 const SAVING_LOCK = '正在保存。';
 const CLEAR_ASSIGN_FAILED = '清空历史旧分配失败。';
+
+const BOARD_LABELS: Record<SetSettings['scoreboard'], string> = {
+  off: '关闭',
+  live: '实时',
+  during_only: '仅进行中',
+  after_end: '结束后',
+};
 
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
@@ -65,6 +83,12 @@ interface ConfiguredStudentsDraft {
   participationMode: 'individual' | 'team';
   teamModeClearConfirmation: string;
   authorization?: SetAuthorization;
+  scoreboard: SetSettings['scoreboard'];
+  lockTime: string;
+  showDisplayName: boolean;
+  showDifficulty: boolean;
+  hideTestCases: boolean;
+  hideTotalScore: boolean;
 }
 
 function isContestFamily(type: TeachType): boolean {
@@ -147,6 +171,7 @@ function draftFrom(snapshot: AnyLegacySnapshot): StudentsDraft {
 
 function configuredDraftFrom(type: TeachType, response: SettingsResponse): ConfiguredStudentsDraft {
   const code = response.audience?._code ?? '';
+  const exp = response.settings.experience ?? SET_EXPERIENCE_DEFAULTS;
   return {
     audience: audienceFromConfigured(type, response.audience),
     inviteOn: code.trim() !== '',
@@ -154,6 +179,12 @@ function configuredDraftFrom(type: TeachType, response: SettingsResponse): Confi
     participationMode: response.audience?.participationMode ?? 'individual',
     teamModeClearConfirmation: '',
     authorization: response.settings.authorization,
+    scoreboard: response.settings.scoreboard,
+    lockTime: response.lockAt === null ? '' : localDate(new Date(response.lockAt)),
+    showDisplayName: exp.showDisplayName,
+    showDifficulty: exp.showDifficulty,
+    hideTestCases: exp.hideTestCases,
+    hideTotalScore: exp.hideTotalScore,
   };
 }
 
@@ -181,6 +212,12 @@ function countConfiguredDirty(type: TeachType, response: SettingsResponse, draft
     count = Math.max(count, 1);
   }
   if (JSON.stringify(base.authorization) !== JSON.stringify(draft.authorization)) count += 1;
+  if (base.scoreboard !== draft.scoreboard || base.lockTime !== draft.lockTime || base.showDisplayName !== draft.showDisplayName) {
+    count += 1;
+  }
+  if (base.showDifficulty !== draft.showDifficulty || base.hideTestCases !== draft.hideTestCases || base.hideTotalScore !== draft.hideTotalScore) {
+    count += 1;
+  }
   if (!isContestFamily(type)) return count;
   if (base.inviteOn !== draft.inviteOn || (draft.inviteOn && draft.code !== base.code)) count += 1;
   if (base.participationMode !== draft.participationMode) count += 1;
@@ -258,7 +295,9 @@ function buildBody(type: TeachType, latest: AnyLegacySnapshot, draft: StudentsDr
 }
 
 function messageOf(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim() !== '') return error.message;
+  if (error instanceof Error && error.message.trim() !== '') {
+    return SET_CONFIG_TEXT[error.message]?.zh ?? error.message;
+  }
   return fallback;
 }
 
@@ -364,7 +403,37 @@ function AccessNote({ type, onNavigateTab }: { type: TeachType; onNavigateTab: (
   );
 }
 
-function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: TeachTabProps) {
+function VisibilityTile({
+  label,
+  description,
+  checked,
+  disabled,
+  onCheckedChange,
+}: {
+  label: string;
+  description: string;
+  checked: boolean;
+  disabled: boolean;
+  onCheckedChange: (next: boolean) => void;
+}) {
+  return (
+    <label className="flex h-full cursor-pointer items-start justify-between gap-3 rounded-md border border-line-subtle bg-surface-sunken/30 p-3.5">
+      <span className="min-w-0">
+        <span className="block text-sm font-medium text-fg">{label}</span>
+        <span className="mt-1 block text-xs text-fg-muted">{description}</span>
+      </span>
+      <Switch
+        aria-label={label}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+        className="mt-0.5"
+      />
+    </label>
+  );
+}
+
+function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
   const type = payload.container.type;
   const id = payload.container.id;
   const contest = isContestFamily(type);
@@ -372,14 +441,17 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
   const inviteId = useId();
   const teamId = useId();
   const codeId = useId();
+  const scoreboardId = useId();
+  const lockTimeId = useId();
   const [loaded, setLoaded] = useState<SettingsResponse | null>(null);
   const [draft, setDraft] = useState<ConfiguredStudentsDraft | null>(null);
   const [clearedAssign, setClearedAssign] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [permissionsExpanded, setPermissionsExpanded] = useState(false);
+  const [permissionsExpanded, setPermissionsExpanded] = useState(true);
   const [audienceError, setAudienceError] = useState<string | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
+  const [lockTimeError, setLockTimeError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -394,9 +466,9 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
         if (cancelled) return;
         setLoaded(parsed);
         setDraft(configuredDraftFrom(type, parsed));
-        setPermissionsExpanded(Boolean(parsed.settings.authorization));
         setAudienceError(null);
         setCodeError(null);
+        setLockTimeError(null);
         setSaveError(null);
       })
       .catch((caught: unknown) => {
@@ -475,6 +547,7 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
     setDraft(configuredDraftFrom(type, loaded));
     setAudienceError(null);
     setCodeError(null);
+    setLockTimeError(null);
     setSaveError(null);
   }
 
@@ -486,9 +559,33 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
       allowRedeemOnly: false,
     });
     const nextCodeError = contest && draft.inviteOn && draft.code.trim() === '' ? INVITE_REQUIRED : null;
+
+    const baseLockTime = loaded.lockAt === null ? '' : localDate(new Date(loaded.lockAt));
+    let nextLockError: string | null = null;
+    let nextLockAt = loaded.lockAt;
+    if (draft.lockTime !== baseLockTime) {
+      if (draft.lockTime === '') {
+        nextLockAt = null;
+      } else {
+        const lockMs = Date.parse(draft.lockTime);
+        const beginAt = loaded.basic?.beginAt ?? payload.container.beginAt;
+        const endAt = loaded.basic?.endAt ?? payload.container.endAt;
+        if (!Number.isFinite(lockMs)) {
+          nextLockError = '封榜时间格式无效。';
+        } else if (!beginAt || !endAt) {
+          nextLockError = '请先在「设置 → 作答与时间」填写开放和结束时间后再设置封榜。';
+        } else if (lockMs < Date.parse(beginAt) || lockMs >= Date.parse(endAt)) {
+          nextLockError = '封榜时间必须在开放时间内。';
+        } else {
+          nextLockAt = new Date(draft.lockTime).toISOString();
+        }
+      }
+    }
+
     setAudienceError(nextAudienceError);
     setCodeError(nextCodeError);
-    if (nextAudienceError || nextCodeError) return;
+    setLockTimeError(nextLockError);
+    if (nextAudienceError || nextCodeError || nextLockError) return;
 
     let nextAuthorization = draft.authorization;
     if (strayAuthGroupIds.length > 0 && nextAuthorization) {
@@ -529,8 +626,18 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
           }
         : {}),
     };
-    const nextSettings = {
+
+    const baseExp = loaded.settings.experience ?? SET_EXPERIENCE_DEFAULTS;
+    const nextSettings: SetSettings = {
       ...loaded.settings,
+      scoreboard: draft.scoreboard,
+      experience: {
+        ...baseExp,
+        showDisplayName: draft.showDisplayName,
+        showDifficulty: draft.showDifficulty,
+        hideTestCases: draft.hideTestCases,
+        hideTotalScore: draft.hideTotalScore,
+      },
       ...(nextAuthorization !== undefined ? { authorization: nextAuthorization } : {}),
     };
     if (nextAuthorization === undefined) {
@@ -548,12 +655,14 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
             expectedRevision: loaded.revision,
             settings: nextSettings,
             audience: audiencePayload,
+            lockAt: nextLockAt,
           },
           SAVE_FAILED,
         ),
       );
       const merged: SettingsResponse = {
         ...response,
+        basic: response.basic ?? loaded.basic,
         languageOptions: loaded.languageOptions,
         groups: response.groups.length > 0 ? response.groups : loaded.groups,
         schools: response.schools.length > 0 ? response.schools : loaded.schools,
@@ -573,7 +682,7 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
 
   if (loadError && !loaded) {
     return (
-      <div className="flex max-w-3xl flex-col gap-3">
+      <div className="flex min-w-0 flex-col gap-3">
         <Alert tone="danger">{loadError}</Alert>
         <div>
           <Button type="button" variant="secondary" onClick={() => setLoadAttempt((count) => count + 1)}>
@@ -596,7 +705,7 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
   const schoolsForPicker = loaded.schools.map((school) => ({ id: school.id, name: school.name }));
 
   return (
-    <div className="flex max-w-4xl flex-col gap-6">
+    <div className="flex min-w-0 flex-col gap-6">
       <LegacyAssignWarning
         type={type}
         id={id}
@@ -609,88 +718,200 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
           setLoadAttempt((count) => count + 1);
         }}
       />
-      <Panel title="给谁做" description={LIVE_AUDIENCE}>
-        <AudienceField
-          name="students-audience"
-          value={draft.audience}
-          onChange={(audience) => {
-            patchDraft({ audience });
-            setAudienceError(null);
-          }}
-          allowAll={type !== 'homework'}
-          allowSchools={contest}
-          allowRedeemOnly={false}
-          groups={loaded.groups}
-          attachedGroupIds={loaded.audience?.participantGroupIds}
-          schools={schoolsForPicker}
-          allDescription={allDescription(type)}
-          error={audienceError}
-          lockedReason={saving ? SAVING_LOCK : null}
-        />
-        {strayAuthGroupIds.length > 0 ? (
-          <Alert tone="warning" className="mt-4">
-            已从参与范围移除的用户组（{strayAuthGroupIds.map((gid) => groupNameById.get(gid) ?? '已删除的组').join('、')}）仍存在自定义权限规则，保存时将同步清理。
-          </Alert>
-        ) : null}
-      </Panel>
-      {contest ? (
-        <Panel title="入口">
-          <div className="divide-y divide-line-subtle">
-            <div>
-              <SwitchRow
-                id={inviteId}
-                label="需要邀请码"
-                description={INVITE_DESCRIPTION}
-                checked={draft.inviteOn}
-                disabled={saving}
-                onCheckedChange={(inviteOn) => {
-                  if (savingRef.current) return;
-                  patchDraft({ inviteOn });
-                  setCodeError(null);
-                }}
-              />
-              {draft.inviteOn ? (
-                <div className="pb-3">
-                  <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
-                    <Input
-                      id={codeId}
-                      value={draft.code}
-                      invalid={codeError !== null}
-                      disabled={saving}
-                      autoComplete="off"
-                      onChange={(event) => {
-                        if (savingRef.current) return;
-                        patchDraft({ code: event.target.value });
-                        setCodeError(null);
-                      }}
-                    />
-                  </FormField>
-                </div>
-              ) : null}
-            </div>
-            {usesAcmScoring(payload.container) ? (
-              <SwitchRow
-                id={teamId}
-                label="组队参赛"
-                description={TEAM_DESCRIPTION}
-                checked={draft.participationMode === 'team'}
-                disabled={saving}
-                onCheckedChange={(next) => {
-                  void changeTeam(next);
-                }}
-              />
+      <div className="grid min-w-0 items-start gap-6 xl:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-6 xl:col-span-5">
+          <Panel
+            title="给谁做"
+            description={LIVE_AUDIENCE}
+            actions={(
+              <Button asChild variant="link" size="sm">
+                <a href="/user-groups">管理用户组</a>
+              </Button>
+            )}
+            footer={<p className="text-xs text-fg-muted">要加人或删人，请直接维护对应的用户组。</p>}
+          >
+            <AudienceField
+              name="students-audience"
+              value={draft.audience}
+              onChange={(audience) => {
+                patchDraft({ audience });
+                setAudienceError(null);
+              }}
+              allowAll={type !== 'homework'}
+              allowSchools={contest}
+              allowRedeemOnly={false}
+              groups={loaded.groups}
+              attachedGroupIds={loaded.audience?.participantGroupIds}
+              schools={schoolsForPicker}
+              allDescription={allDescription(type)}
+              error={audienceError}
+              lockedReason={saving ? SAVING_LOCK : null}
+            />
+            {strayAuthGroupIds.length > 0 ? (
+              <Alert tone="warning" className="mt-4">
+                已从参与范围移除的用户组（{strayAuthGroupIds.map((gid) => groupNameById.get(gid) ?? '已删除的组').join('、')}）仍存在自定义权限规则，保存时将同步清理。
+              </Alert>
             ) : null}
-          </div>
-        </Panel>
-      ) : null}
+          </Panel>
+          {contest ? (
+            <Panel title="入口与参赛方式">
+              <div className="divide-y divide-line-subtle">
+                <div>
+                  <SwitchRow
+                    id={inviteId}
+                    label="需要邀请码"
+                    description={INVITE_DESCRIPTION}
+                    checked={draft.inviteOn}
+                    disabled={saving}
+                    onCheckedChange={(inviteOn) => {
+                      if (savingRef.current) return;
+                      patchDraft({ inviteOn });
+                      setCodeError(null);
+                    }}
+                  />
+                  {draft.inviteOn ? (
+                    <div className="pb-3">
+                      <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
+                        <Input
+                          id={codeId}
+                          value={draft.code}
+                          invalid={codeError !== null}
+                          disabled={saving}
+                          autoComplete="off"
+                          onChange={(event) => {
+                            if (savingRef.current) return;
+                            patchDraft({ code: event.target.value });
+                            setCodeError(null);
+                          }}
+                        />
+                      </FormField>
+                    </div>
+                  ) : null}
+                </div>
+                {usesAcmScoring(payload.container) ? (
+                  <SwitchRow
+                    id={teamId}
+                    label="组队参赛"
+                    description={TEAM_DESCRIPTION}
+                    checked={draft.participationMode === 'team'}
+                    disabled={saving}
+                    onCheckedChange={(next) => {
+                      void changeTeam(next);
+                    }}
+                  />
+                ) : null}
+              </div>
+            </Panel>
+          ) : null}
+        </div>
+        <div className="flex min-w-0 flex-col gap-6 xl:col-span-7">
+          <Panel
+            title={(
+              <span className="inline-flex items-center gap-2">
+                <Eye aria-hidden="true" className="size-4 text-fg-muted" />
+                学生可见与排名规则
+              </span>
+            )}
+            description="对所有参与学生生效的全局展示与排行榜规则；下方可按用户组继续细化权限。"
+            actions={(
+              <Badge variant="soft" tone={draft.scoreboard === 'off' ? 'neutral' : 'info'}>
+                {`排名：${BOARD_LABELS[draft.scoreboard]}`}
+              </Badge>
+            )}
+          >
+            <div className="space-y-4">
+              <p className="text-xs font-medium text-fg-subtle">排行榜设置</p>
+              <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+                <FormField label="排名开放时间" htmlFor={scoreboardId}>
+                  <SimpleSelect
+                    id={scoreboardId}
+                    ariaLabel="排名开放时间"
+                    value={draft.scoreboard}
+                    disabled={saving}
+                    options={SET_SCOREBOARDS.map((choice) => ({ value: choice, label: BOARD_LABELS[choice] }))}
+                    onValueChange={(next) => {
+                      const choice = SET_SCOREBOARDS.find((candidate) => candidate === next);
+                      if (choice !== undefined) patchDraft({ scoreboard: choice });
+                    }}
+                  />
+                </FormField>
+                <FormField
+                  label="封榜开始（留空关闭）"
+                  htmlFor={lockTimeId}
+                  error={lockTimeError}
+                  hint={!lockTimeError && draft.scoreboard === 'off' ? '开启排名开放时间后生效。' : undefined}
+                >
+                  <Input
+                    id={lockTimeId}
+                    aria-label="封榜开始"
+                    type="datetime-local"
+                    value={draft.lockTime}
+                    invalid={lockTimeError !== null}
+                    disabled={saving}
+                    onChange={(event) => {
+                      patchDraft({ lockTime: event.currentTarget.value });
+                      setLockTimeError(null);
+                    }}
+                  />
+                </FormField>
+              </div>
+              <VisibilityTile
+                label="排名显示学生姓名"
+                description="非管理视角在排行榜中展示真实姓名；排名关闭时不展示榜单。"
+                checked={draft.showDisplayName}
+                disabled={saving}
+                onCheckedChange={(showDisplayName) => patchDraft({ showDisplayName })}
+              />
+            </div>
+            <div className="mt-5 space-y-3 border-t border-line-subtle pt-5">
+              <p className="text-xs font-medium text-fg-subtle">题目与结果展示</p>
+              <div className="grid min-w-0 gap-3 md:grid-cols-3">
+                <VisibilityTile
+                  label="显示题目难度"
+                  description="在题面与列表中向学生展示题目难度标签。"
+                  checked={draft.showDifficulty}
+                  disabled={saving}
+                  onCheckedChange={(showDifficulty) => patchDraft({ showDifficulty })}
+                />
+                <VisibilityTile
+                  label="隐藏测试点详情"
+                  description="隐藏单个测试点结果与耗时，仅按反馈规则展示总判定。"
+                  checked={draft.hideTestCases}
+                  disabled={saving}
+                  onCheckedChange={(hideTestCases) => patchDraft({ hideTestCases })}
+                />
+                <VisibilityTile
+                  label="隐藏总分"
+                  description="同时隐藏学生端总分与按总分计算的名次。"
+                  checked={draft.hideTotalScore}
+                  disabled={saving}
+                  onCheckedChange={(hideTotalScore) => patchDraft({ hideTotalScore })}
+                />
+              </div>
+            </div>
+          </Panel>
+        </div>
+      </div>
       <Panel
+        flush
         title={(
-          <span className="inline-flex items-center gap-2">
+          <span className="inline-flex flex-wrap items-center gap-2">
             <ShieldCheck aria-hidden="true" className="size-4 text-fg-muted" />
-            默认与分用户组权限
+            <span>默认与分用户组权限</span>
+            <Badge
+              size="sm"
+              variant="outline"
+              tone={loaded.settings.authorization ? 'success' : 'neutral'}
+            >
+              {loaded.settings.authorization
+                ? `已启用 · ${draft.authorization?.groups.length ?? 0} 个分组规则`
+                : draft.authorization
+                  ? '分组授权待保存'
+                  : '沿用默认规则'}
+            </Badge>
           </span>
         )}
-        description="按需对参与范围内的用户组微调题目可见性、提交记录和排行榜权限。"
+        description="按参与用户组精细控制题目可见性、提交记录、排行榜与考后查看权限。"
         actions={(
           <Button
             type="button"
@@ -714,6 +935,8 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
       >
         {permissionsExpanded ? (
           <SetGroupPermissions
+            embedded
+            globalScoreboard={draft.scoreboard}
             policy={draft.authorization}
             savedPolicy={Boolean(loaded.settings.authorization)}
             catalog={loaded.groups}
@@ -723,14 +946,13 @@ function ConfiguredStudentsTab({ payload, onNavigateTab, onSettingsSaved }: Teac
             onChange={(authorization) => patchDraft({ authorization })}
           />
         ) : (
-          <p className="text-xs text-fg-muted">
+          <div className="px-4 py-3 text-xs text-fg-muted">
             {draft.authorization
               ? `已启用分组授权（${draft.authorization.groups.length} 个用户组自定义规则）。`
               : '当前沿用题目集默认规则；如需按用户组细化权限，可展开配置。'}
-          </p>
+          </div>
         )}
       </Panel>
-      <AccessNote type={type} onNavigateTab={onNavigateTab} />
       {saveError ? <Alert tone="danger">{saveError}</Alert> : null}
       <SaveBar dirtyCount={dirtyCount} saving={saving} onSave={() => { void onSave(); }} onDiscard={discard} />
       {guardDialog}
@@ -855,7 +1077,7 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
 
   if (status === 'error' && !ready) {
     return (
-      <div className="flex max-w-3xl flex-col gap-3">
+      <div className="flex min-w-0 flex-col gap-3">
         <Alert tone="danger">{error || LOAD_FAILED}</Alert>
         <div>
           <Button
@@ -890,7 +1112,7 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
         : (payload.legacyAssign ?? []);
 
   return (
-    <div className="flex max-w-3xl flex-col gap-6">
+    <div className="flex min-w-0 flex-col gap-6">
       <LegacyAssignWarning
         type={type}
         id={payload.container.id}
@@ -900,83 +1122,89 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
           void reload().catch(() => undefined);
         }}
       />
-      <Panel title="给谁做" description={type === 'practice' ? PRACTICE_AUDIENCE : LIVE_AUDIENCE}>
-        <AudienceField
-          name="students-audience"
-          value={draft.audience}
-          onChange={changeAudience}
-          allowAll={type !== 'homework'}
-          allowRedeemOnly={type === 'practice'}
-          allowSchools={contest}
-          groups={basedOn.value.catalogs.groups}
-          attachedGroupIds={attachedGroupIds}
-          schools={basedOn.value.catalogs.schools}
-          allDescription={allDescription(type)}
-          error={audienceError}
-          lockedReason={saving ? SAVING_LOCK : null}
-        />
-      </Panel>
-      {contest && basedOn.kind === 'contest' ? (
-        <Panel title="入口">
-          <div className="divide-y divide-line-subtle">
-            {basedOn.value.state.setCodePolicy === undefined ? (
-              <SwitchRow
-                id={hiddenId}
-                label="不在比赛列表中显示"
-                description={HIDDEN_DESCRIPTION}
-                checked={draft.hidden}
-                disabled={saving}
-                onCheckedChange={(hidden) => patchDraft({ hidden })}
-              />
-            ) : null}
-            <div>
-              <SwitchRow
-                id={inviteId}
-                label="需要邀请码"
-                description={INVITE_DESCRIPTION}
-                checked={draft.inviteOn}
-                disabled={saving}
-                onCheckedChange={(inviteOn) => {
-                  if (savingRef.current) return;
-                  patchDraft({ inviteOn });
-                  setCodeError(null);
-                }}
-              />
-              {draft.inviteOn ? (
-                <div className="pb-3">
-                  <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
-                    <Input
-                      id={codeId}
-                      value={draft.code}
-                      invalid={codeError !== null}
-                      disabled={saving}
-                      autoComplete="off"
-                      onChange={(event) => {
-                        if (savingRef.current) return;
-                        patchDraft({ code: event.target.value });
-                        setCodeError(null);
-                      }}
-                    />
-                  </FormField>
+      <div className="grid min-w-0 items-start gap-6 xl:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-6 xl:col-span-7">
+          <Panel title="给谁做" description={type === 'practice' ? PRACTICE_AUDIENCE : LIVE_AUDIENCE}>
+            <AudienceField
+              name="students-audience"
+              value={draft.audience}
+              onChange={changeAudience}
+              allowAll={type !== 'homework'}
+              allowRedeemOnly={type === 'practice'}
+              allowSchools={contest}
+              groups={basedOn.value.catalogs.groups}
+              attachedGroupIds={attachedGroupIds}
+              schools={basedOn.value.catalogs.schools}
+              allDescription={allDescription(type)}
+              error={audienceError}
+              lockedReason={saving ? SAVING_LOCK : null}
+            />
+          </Panel>
+        </div>
+        <div className="flex min-w-0 flex-col gap-6 xl:col-span-5">
+          {contest && basedOn.kind === 'contest' ? (
+            <Panel title="入口">
+              <div className="divide-y divide-line-subtle">
+                {basedOn.value.state.setCodePolicy === undefined ? (
+                  <SwitchRow
+                    id={hiddenId}
+                    label="不在比赛列表中显示"
+                    description={HIDDEN_DESCRIPTION}
+                    checked={draft.hidden}
+                    disabled={saving}
+                    onCheckedChange={(hidden) => patchDraft({ hidden })}
+                  />
+                ) : null}
+                <div>
+                  <SwitchRow
+                    id={inviteId}
+                    label="需要邀请码"
+                    description={INVITE_DESCRIPTION}
+                    checked={draft.inviteOn}
+                    disabled={saving}
+                    onCheckedChange={(inviteOn) => {
+                      if (savingRef.current) return;
+                      patchDraft({ inviteOn });
+                      setCodeError(null);
+                    }}
+                  />
+                  {draft.inviteOn ? (
+                    <div className="pb-3">
+                      <FormField label="邀请码" htmlFor={codeId} required error={codeError}>
+                        <Input
+                          id={codeId}
+                          value={draft.code}
+                          invalid={codeError !== null}
+                          disabled={saving}
+                          autoComplete="off"
+                          onChange={(event) => {
+                            if (savingRef.current) return;
+                            patchDraft({ code: event.target.value });
+                            setCodeError(null);
+                          }}
+                        />
+                      </FormField>
+                    </div>
+                  ) : null}
                 </div>
-              ) : null}
-            </div>
-            {usesAcmScoring(basedOn.value.state) ? (
-              <SwitchRow
-                id={teamId}
-                label="组队参赛"
-                description={TEAM_DESCRIPTION}
-                checked={draft.participationMode === 'team'}
-                disabled={saving}
-                onCheckedChange={(next) => {
-                  void changeTeam(next);
-                }}
-              />
-            ) : null}
-          </div>
-        </Panel>
-      ) : null}
-      <AccessNote type={type} onNavigateTab={onNavigateTab} />
+                {usesAcmScoring(basedOn.value.state) ? (
+                  <SwitchRow
+                    id={teamId}
+                    label="组队参赛"
+                    description={TEAM_DESCRIPTION}
+                    checked={draft.participationMode === 'team'}
+                    disabled={saving}
+                    onCheckedChange={(next) => {
+                      void changeTeam(next);
+                    }}
+                  />
+                ) : null}
+              </div>
+            </Panel>
+          ) : null}
+          <AccessNote type={type} onNavigateTab={onNavigateTab} />
+        </div>
+      </div>
       {saveError ? <Alert tone="danger">{saveError}</Alert> : null}
       <SaveBar dirtyCount={dirtyCount} saving={saving} onSave={() => { void onSave(); }} onDiscard={discard} />
       {guardDialog}

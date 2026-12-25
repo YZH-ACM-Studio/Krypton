@@ -89,6 +89,7 @@ interface Fixture {
   canGrade?: boolean;
   redemption?: string | null;
   ownerName?: string;
+  setPublication?: 'draft' | 'published' | null;
 }
 
 interface StatPair {
@@ -186,6 +187,7 @@ function build(spec: Fixture): TeachWorkbenchPayload {
       participationMode: 'individual',
       vigilEnabled: spec.vigilEnabled ?? false,
       entryMode: spec.entryMode ?? 'open',
+      ...(spec.setPublication !== undefined ? { setPublication: spec.setPublication } : {}),
       links,
     },
     paper: {
@@ -579,6 +581,18 @@ describe('readiness items', () => {
       title: '不封榜',
       detail: LOCK_OFF_DETAIL,
       tab: 'settings',
+    });
+    const configuredUnlocked = readinessItems(build({
+      type: 'acm',
+      lockAt: null,
+      setPublication: 'published',
+      audienceMode: 'all',
+    }));
+    expect(configuredUnlocked[3]).toEqual({
+      state: 'opt',
+      title: '不封榜',
+      detail: '在「学生与权限」里可以设置',
+      tab: 'students',
     });
   });
 

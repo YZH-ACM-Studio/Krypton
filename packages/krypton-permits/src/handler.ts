@@ -16,6 +16,7 @@
  *   - Verifier-targeted users can revoke their own permit ("退出验题").
  */
 import {
+    deriveLegacyRoleCapabilities,
     inferProblemCollabPreset,
     isProblemCollabPreset,
     normalizeProblemCapabilities,
@@ -109,6 +110,58 @@ function contestNotFound() {
     return localizeError(new NotFoundError('比赛不存在'), '比赛不存在');
 }
 
+function isFullProblemCollaboratorManager(user: any, pdoc: any): boolean {
+    if (ProblemModel.canMaintainProblem(user, pdoc)) return true;
+    if (pdoc.authoringMode === 'managed' && typeof ProblemModel.canAuthorProblem === 'function') {
+        return ProblemModel.canAuthorProblem(user, pdoc);
+    }
+    return false;
+}
+
+function actorHeldProblemCapabilities(user: any, pdoc: any): Set<ProblemCapability> {
+    const held = new Set<ProblemCapability>();
+    const explicit = user?._problemCapabilitiesByPid?.get?.(pdoc.docId);
+    if (explicit) {
+        for (const cap of explicit) {
+            if (PROBLEM_CAPABILITIES.includes(cap)) held.add(cap);
+        }
+    }
+    if (user?._dataContributionPids?.has?.(pdoc.docId)) {
+        for (const cap of PROBLEM_COLLAB_PRESET_CAPABILITIES.data_contributor) held.add(cap);
+    }
+    if (user?._tagContributionPids?.has?.(pdoc.docId)) {
+        for (const cap of PROBLEM_COLLAB_PRESET_CAPABILITIES.tag_contributor) held.add(cap);
+    }
+    if (held.size > 0) held.add('view_statement');
+    return held;
+}
+
+function actorGrantableCapabilities(user: any, pdoc: any): ProblemCapability[] {
+    if (isFullProblemCollaboratorManager(user, pdoc)) return [...PROBLEM_CAPABILITIES];
+    const held = actorHeldProblemCapabilities(user, pdoc);
+    return PROBLEM_CAPABILITIES.filter((cap) => held.has(cap));
+}
+
+function canActorGrantProblemCapabilities(
+    user: any,
+    pdoc: any,
+    targetUids: readonly number[],
+    capabilities: readonly ProblemCapability[],
+): boolean {
+    if (isFullProblemCollaboratorManager(user, pdoc)) return true;
+    if (targetUids.includes(user._id)) return false;
+    const held = actorHeldProblemCapabilities(user, pdoc);
+    if (!held.size) return false;
+    return capabilities.every((cap) => held.has(cap));
+}
+
+function contributionScopeCapabilities(scopes: readonly ProblemContributionScope[]): ProblemCapability[] {
+    const groups: ProblemCapability[][] = [];
+    if (scopes.includes('data')) groups.push([...PROBLEM_COLLAB_PRESET_CAPABILITIES.data_contributor]);
+    if (scopes.includes('tag')) groups.push([...PROBLEM_COLLAB_PRESET_CAPABILITIES.tag_contributor]);
+    return unionProblemCapabilities(groups);
+}
+
 function grantableProblemRoles(user: any, pdoc: any): PermitRole[] {
     if (pdoc.authoringMode !== 'managed') {
         if (ProblemModel.canMaintainProblem(user, pdoc)) return ['verifier', 'maintainer'];
@@ -116,7 +169,9 @@ function grantableProblemRoles(user: any, pdoc: any): PermitRole[] {
         return [];
     }
     if (ProblemModel.canManageProblemMaintainers(user, pdoc)) return [...PROBLEM_ROLES];
-    if (ProblemModel.canManageProblemCollaborators(user, pdoc)) return ['verifier', 'author'];
+    if (ProblemModel.canManageProblemCollaborators(user, pdoc)) {
+        return isFullProblemCollaboratorManager(user, pdoc) ? ['verifier', 'author'] : ['verifier'];
+    }
     return [];
 }
 
@@ -126,6 +181,7 @@ function canBulkAssignVerifier(user: any, pdoc: any): boolean {
 
 function canRevokeProblemRole(user: any, pdoc: any, role: PermitRole): boolean {
     if (role === 'maintainer') return ProblemModel.canManageProblemMaintainers(user, pdoc);
+    if (role === 'author') return ProblemModel.canManageProblemCollaborators(user, pdoc) && isFullProblemCollaboratorManager(user, pdoc);
     return ProblemModel.canManageProblemCollaborators(user, pdoc);
 }
 
@@ -207,10 +263,21 @@ async function hasOtherManagedAuthor(domainId: string, pid: number, targetUids: 
     return [...canonical, ...sources].some((row) => !targetSet.has(row.uid));
 }
 
-function grantableProblemPresets(user: any, pdoc: any, hasActiveAuthor: boolean): ProblemCollabPreset[] {
+function grantableProblemPresets(
+    user: any,
+    pdoc: any,
+    hasActiveAuthor: boolean,
+    grantableCapabilities: readonly ProblemCapability[],
+): ProblemCollabPreset[] {
     const roles = grantableProblemRoles(user, pdoc);
-    if (!roles.length) return [];
-    const presets: ProblemCollabPreset[] = ['viewer', 'verifier', 'statement_editor', 'data_contributor', 'tag_contributor'];
+    if (!roles.length || !grantableCapabilities.length) return [];
+    const allowedCapSet = new Set(grantableCapabilities);
+    const presets: ProblemCollabPreset[] = [];
+    for (const preset of ['viewer', 'verifier', 'statement_editor', 'data_contributor', 'tag_contributor'] as const) {
+        if (PROBLEM_COLLAB_PRESET_CAPABILITIES[preset].every((cap) => allowedCapSet.has(cap))) {
+            presets.push(preset);
+        }
+    }
     if (pdoc.authoringMode === 'managed' && roles.includes('author') && !hasActiveAuthor) {
         presets.push('author');
     }
@@ -221,9 +288,11 @@ function grantableProblemPresets(user: any, pdoc: any, hasActiveAuthor: boolean)
     return presets;
 }
 
-/** Managed maintainer changes are accepted only under a publish claim. */
-function permitWriteCapability(maintainerInvolved: boolean): 'publish' | 'collaborators' {
-    return maintainerInvolved ? 'publish' : 'collaborators';
+/** Managed maintainer changes require a publish claim; non-managed maintainer changes require maintain. */
+function permitWriteCapability(managedMaintainerInvolved: boolean, maintainerTarget = false): 'publish' | 'maintain' | 'collaborators' {
+    if (managedMaintainerInvolved) return 'publish';
+    if (maintainerTarget) return 'maintain';
+    return 'collaborators';
 }
 
 async function logManagedPermitDenied(handler: Handler, pdoc: any, action: 'grant' | 'revoke', role: PermitRole) {
@@ -370,8 +439,12 @@ class ProblemPermitGrantHandler extends Handler {
             await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new ValidationError('uids', null, localizedErrorText`托管题每次只能变更一个用户的角色`);
         }
+        const requestedCapabilities = parsedCapSelection.capabilities ?? deriveLegacyRoleCapabilities(role as PermitRole);
         const allowedRoles = grantableProblemRoles(this.user, pdoc);
-        if (!allowedRoles.includes(role as PermitRole)) {
+        if (
+            !allowedRoles.includes(role as PermitRole) ||
+            !canActorGrantProblemCapabilities(this.user, pdoc, targetUids, requestedCapabilities)
+        ) {
             if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new PermissionError(localizedErrorText`无权授予该题目角色`);
         }
@@ -389,13 +462,14 @@ class ProblemPermitGrantHandler extends Handler {
                 localizedErrorText`托管题仅允许存在唯一主创出题人，如需多人协作请授予细粒度编辑权限或由管理员先调整原出题人`,
             );
         }
-        const initialMaintainerInvolved =
-            pdoc.authoringMode === 'managed' && (role === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, targetUids)));
+        const initialMaintainerTarget = role === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, targetUids));
+        const initialManagedMaintainerInvolved = pdoc.authoringMode === 'managed' && initialMaintainerTarget;
         if (
-            initialMaintainerInvolved &&
-            (!ProblemModel.canManageProblemMaintainers(this.user, pdoc) || !ProblemModel.canPublishProblem(this.user, pdoc))
+            initialMaintainerTarget &&
+            (!ProblemModel.canManageProblemMaintainers(this.user, pdoc) ||
+                (initialManagedMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc)))
         ) {
-            await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
+            if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new PermissionError(localizedErrorText`无权授予或覆盖该题目角色`);
         }
         const link = `/p/${pdoc.pid || pdoc.docId}`;
@@ -420,11 +494,13 @@ class ProblemPermitGrantHandler extends Handler {
                 if (!currentPdoc) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during permit grant`);
                 const currentAllowed = grantableProblemRoles(this.user, currentPdoc);
                 const maintainerInvolved = role === 'maintainer' || (await targetHasMaintainerSource(domainId, currentPdoc.docId, targetUids));
+                const managedMaintainerInvolved = currentPdoc.authoringMode === 'managed' && maintainerInvolved;
                 if (
                     !currentAllowed.includes(role as PermitRole) ||
-                    (currentPdoc.authoringMode === 'managed' &&
-                        maintainerInvolved &&
-                        (!ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) || claim.capability !== 'publish'))
+                    !canActorGrantProblemCapabilities(this.user, currentPdoc, targetUids, requestedCapabilities) ||
+                    (maintainerInvolved &&
+                        (!ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) ||
+                            (managedMaintainerInvolved && claim.capability !== 'publish')))
                 ) {
                     deniedInsideClaim = true;
                     return;
@@ -469,7 +545,7 @@ class ProblemPermitGrantHandler extends Handler {
                     targetUids,
                 );
             },
-            { requestId: mutationId, capability: permitWriteCapability(initialMaintainerInvolved) },
+            { requestId: mutationId, capability: permitWriteCapability(initialManagedMaintainerInvolved, initialMaintainerTarget) },
         );
         if (duplicateAuthorInsideClaim) {
             throw new ValidationError(
@@ -479,7 +555,7 @@ class ProblemPermitGrantHandler extends Handler {
             );
         }
         if (deniedInsideClaim) {
-            await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
+            if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'grant', role as PermitRole);
             throw new PermissionError(localizedErrorText`无权授予或覆盖该题目角色`);
         }
         await runBounded(targetUids, MAX_PERMIT_NOTIFICATION_CONCURRENCY, async (targetUid) => {
@@ -519,11 +595,15 @@ class ProblemPermitRevokeHandler extends Handler {
         if (!row) throw permitNotFound();
         const isSelf = row.uid === this.user._id;
         const canSelfRevoke = isSelf && (pdoc.authoringMode !== 'managed' || row.role !== 'maintainer');
-        const initialMaintainerInvolved = pdoc.authoringMode === 'managed' && (await targetHasMaintainerSource(domainId, pdoc.docId, [row.uid]));
-        const canManageInitialRole = initialMaintainerInvolved
+        const initialMaintainerTarget = row.role === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, [row.uid]));
+        const initialManagedMaintainerInvolved = pdoc.authoringMode === 'managed' && initialMaintainerTarget;
+        const canManageInitialRole = initialManagedMaintainerInvolved
             ? ProblemModel.canManageProblemMaintainers(this.user, pdoc)
-            : canSelfRevoke || canRevokeProblemRole(this.user, pdoc, row.role);
-        if (!canManageInitialRole || (initialMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc))) {
+            : canSelfRevoke ||
+              (initialMaintainerTarget
+                  ? ProblemModel.canManageProblemMaintainers(this.user, pdoc)
+                  : canRevokeProblemRole(this.user, pdoc, row.role));
+        if (!canManageInitialRole || (initialManagedMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc))) {
             if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'revoke', row.role);
             throw new PermissionError(localizedErrorText`无权撤销该权限`);
         }
@@ -552,11 +632,15 @@ class ProblemPermitRevokeHandler extends Handler {
                 }
                 const currentIsSelf = currentRow.uid === this.user._id;
                 const currentCanSelfRevoke = currentIsSelf && (currentPdoc.authoringMode !== 'managed' || currentRow.role !== 'maintainer');
-                const maintainerInvolved = await targetHasMaintainerSource(domainId, currentPdoc.docId, [currentRow.uid]);
-                const allowed =
-                    currentPdoc.authoringMode === 'managed' && maintainerInvolved
-                        ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) && claim.capability === 'publish'
-                        : currentCanSelfRevoke || canRevokeProblemRole(this.user, currentPdoc, currentRow.role);
+                const maintainerTarget =
+                    currentRow.role === 'maintainer' || (await targetHasMaintainerSource(domainId, currentPdoc.docId, [currentRow.uid]));
+                const managedMaintainerInvolved = currentPdoc.authoringMode === 'managed' && maintainerTarget;
+                const allowed = managedMaintainerInvolved
+                    ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) && claim.capability === 'publish'
+                    : currentCanSelfRevoke ||
+                      (maintainerTarget
+                          ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc)
+                          : canRevokeProblemRole(this.user, currentPdoc, currentRow.role));
                 if (!allowed) {
                     deniedInsideClaim = currentRow.role;
                     return;
@@ -587,8 +671,8 @@ class ProblemPermitRevokeHandler extends Handler {
             },
             {
                 requestId: mutationId,
-                selfRevokeUid: canSelfRevoke && !initialMaintainerInvolved ? row.uid : undefined,
-                capability: permitWriteCapability(initialMaintainerInvolved),
+                selfRevokeUid: canSelfRevoke && !initialManagedMaintainerInvolved ? row.uid : undefined,
+                capability: permitWriteCapability(initialManagedMaintainerInvolved, initialMaintainerTarget && !canSelfRevoke),
             },
         );
         if (missingInsideClaim) throw permitNotFound();
@@ -724,7 +808,11 @@ class ProblemContributionHandler extends Handler {
         if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
         const pdoc = await loadPermitProblem(domainId, pid, this.user);
         const mutationId = deriveContributionMutationId(requestId, 'problem-contribution-assign', domainId, pdoc.docId, uid, scope);
-        if (!ProblemModel.canManageProblemContributions(this.user, pdoc)) {
+        const requiredScopeCapabilities = contributionScopeCapabilities([scope as ProblemContributionScope]);
+        if (
+            !ProblemModel.canManageProblemContributions(this.user, pdoc) ||
+            !canActorGrantProblemCapabilities(this.user, pdoc, [uid], requiredScopeCapabilities)
+        ) {
             await auditContributionDenied(this, pdoc, uid, scope, 'authorize-assign', mutationId);
             throw new PermissionError(localizedErrorText`无权分配此题目的贡献范围`);
         }
@@ -737,7 +825,10 @@ class ProblemContributionHandler extends Handler {
             async (claim) => {
                 const current = await ProblemModel.get(domainId, pdoc.docId);
                 if (!current) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during contribution assign`);
-                if (!ProblemModel.canManageProblemContributions(this.user, current)) {
+                if (
+                    !ProblemModel.canManageProblemContributions(this.user, current) ||
+                    !canActorGrantProblemCapabilities(this.user, current, [uid], requiredScopeCapabilities)
+                ) {
                     deniedInsideClaim = true;
                     return;
                 }
@@ -924,7 +1015,11 @@ class ProblemContributionBulkHandler extends Handler {
             if (!Number.isSafeInteger(revision) || revision < 0 || revision !== expectedRevisions.get(pid)) {
                 throw new ValidationError('expectedRevisions', null, localizedErrorText`题目 ${pdoc.pid || pid} 已发生变化，请刷新后重试`);
             }
-            const allowed = assigningVerifier ? canBulkAssignVerifier(this.user, pdoc) : ProblemModel.canManageProblemContributions(this.user, pdoc);
+            const allowed = assigningVerifier
+                ? canBulkAssignVerifier(this.user, pdoc) &&
+                  canActorGrantProblemCapabilities(this.user, pdoc, [uid], PROBLEM_COLLAB_PRESET_CAPABILITIES.verifier)
+                : ProblemModel.canManageProblemContributions(this.user, pdoc) &&
+                  canActorGrantProblemCapabilities(this.user, pdoc, [uid], contributionScopeCapabilities(scopes));
             if (!allowed) {
                 await auditContributionDenied(this, pdoc, uid, assigningVerifier ? 'verifier' : scopes.join(','), 'bulk-preflight', batchRequestId);
                 throw new PermissionError(
@@ -1001,7 +1096,10 @@ class ProblemContributionBulkHandler extends Handler {
                             rejected = new Error(`题目 ${current.pid || current.docId} 在预检后发生变化`);
                             return;
                         }
-                        if (!ProblemModel.canManageProblemContributions(this.user, current)) {
+                        if (
+                            !ProblemModel.canManageProblemContributions(this.user, current) ||
+                            !canActorGrantProblemCapabilities(this.user, current, [uid], contributionScopeCapabilities(scopes))
+                        ) {
                             failedScope = scopes[0];
                             failedMutationId = deriveContributionMutationId(
                                 batchRequestId,
@@ -1166,7 +1264,10 @@ class ProblemContributionBulkHandler extends Handler {
                                 localizedErrorText`题目 ${current.pid || current.docId} 在预检后发生变化`,
                             );
                         }
-                        if (!canBulkAssignVerifier(this.user, current)) {
+                        if (
+                            !canBulkAssignVerifier(this.user, current) ||
+                            !canActorGrantProblemCapabilities(this.user, current, [uid], PROBLEM_COLLAB_PRESET_CAPABILITIES.verifier)
+                        ) {
                             throw new PermissionError(localizedErrorText`题目 ${current.pid || current.docId} 的分配权限已变化`);
                         }
 
@@ -1561,7 +1662,8 @@ class ProblemCollaboratorsHandler extends Handler {
 
         const hasActiveAuthor = permits.some((row) => row.role === 'author');
         const grantableRoles = grantableProblemRoles(this.user, pdoc);
-        const grantablePresets = grantableProblemPresets(this.user, pdoc, hasActiveAuthor);
+        const grantableCapabilities = canManageCollaborators ? actorGrantableCapabilities(this.user, pdoc) : [];
+        const grantablePresets = grantableProblemPresets(this.user, pdoc, hasActiveAuthor, grantableCapabilities);
         const uids = Array.from(
             new Set([
                 ...permits.flatMap((row) => [row.uid, row.grantedBy]),
@@ -1577,7 +1679,7 @@ class ProblemCollaboratorsHandler extends Handler {
             udict,
             grantableRoles,
             grantablePresets,
-            grantableCapabilities: [...PROBLEM_CAPABILITIES],
+            grantableCapabilities,
             canManageCollaborators,
             canManageContributions,
             canManageMaintainers,
@@ -1624,7 +1726,12 @@ class ProblemCollaboratorsHandler extends Handler {
         }
 
         const requestedScopes = rawContributionScopes?.trim() ? parseContributionScopes(rawContributionScopes) : [];
-        if (requestedScopes.length && !ProblemModel.canManageProblemContributions(this.user, pdoc)) {
+        const requiredContributionCapabilities = requestedScopes.length ? contributionScopeCapabilities(requestedScopes) : [];
+        if (
+            requestedScopes.length &&
+            (!ProblemModel.canManageProblemContributions(this.user, pdoc) ||
+                !canActorGrantProblemCapabilities(this.user, pdoc, targetUids, requiredContributionCapabilities))
+        ) {
             throw new PermissionError(localizedErrorText`无权分配此题目的贡献任务`);
         }
         const parsedSelection = parseOptionalCapabilitiesInput(rawCapabilities, rawPreset, { requireSelection: true });
@@ -1650,7 +1757,10 @@ class ProblemCollaboratorsHandler extends Handler {
                 : inferProblemCollabPreset(effectiveCapabilities, targetRole);
 
         const allowedRoles = grantableProblemRoles(this.user, pdoc);
-        if (!allowedRoles.includes(targetRole)) {
+        if (
+            !allowedRoles.includes(targetRole) ||
+            !canActorGrantProblemCapabilities(this.user, pdoc, targetUids, effectiveCapabilities)
+        ) {
             if (managed) await logManagedPermitDenied(this, pdoc, 'grant', targetRole);
             throw new PermissionError(localizedErrorText`无权授予该题目协作权限`);
         }
@@ -1669,13 +1779,14 @@ class ProblemCollaboratorsHandler extends Handler {
             );
         }
 
-        const initialMaintainerInvolved =
-            managed && (targetRole === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, targetUids)));
+        const initialMaintainerTarget = targetRole === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, targetUids));
+        const initialManagedMaintainerInvolved = managed && initialMaintainerTarget;
         if (
-            initialMaintainerInvolved &&
-            (!ProblemModel.canManageProblemMaintainers(this.user, pdoc) || !ProblemModel.canPublishProblem(this.user, pdoc))
+            initialMaintainerTarget &&
+            (!ProblemModel.canManageProblemMaintainers(this.user, pdoc) ||
+                (initialManagedMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc)))
         ) {
-            await logManagedPermitDenied(this, pdoc, 'grant', targetRole);
+            if (managed) await logManagedPermitDenied(this, pdoc, 'grant', targetRole);
             throw new PermissionError(localizedErrorText`无权授予或覆盖该题目维护者权限`);
         }
 
@@ -1701,11 +1812,13 @@ class ProblemCollaboratorsHandler extends Handler {
                 if (!currentPdoc) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during collaborator grant`);
                 const currentAllowed = grantableProblemRoles(this.user, currentPdoc);
                 const maintainerInvolved = targetRole === 'maintainer' || (await targetHasMaintainerSource(domainId, currentPdoc.docId, targetUids));
+                const managedMaintainerInvolved = currentPdoc.authoringMode === 'managed' && maintainerInvolved;
                 if (
                     !currentAllowed.includes(targetRole) ||
-                    (currentPdoc.authoringMode === 'managed' &&
-                        maintainerInvolved &&
-                        (!ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) || claim.capability !== 'publish'))
+                    !canActorGrantProblemCapabilities(this.user, currentPdoc, targetUids, effectiveCapabilities) ||
+                    (maintainerInvolved &&
+                        (!ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) ||
+                            (managedMaintainerInvolved && claim.capability !== 'publish')))
                 ) {
                     deniedInsideClaim = true;
                     return;
@@ -1738,7 +1851,7 @@ class ProblemCollaboratorsHandler extends Handler {
                     });
                 }
             },
-            { requestId: mutationId, capability: permitWriteCapability(initialMaintainerInvolved) },
+            { requestId: mutationId, capability: permitWriteCapability(initialManagedMaintainerInvolved, initialMaintainerTarget) },
         );
         if (duplicateAuthorInsideClaim) {
             throw new ValidationError(
@@ -1768,7 +1881,11 @@ class ProblemCollaboratorsHandler extends Handler {
                 'contribution-assign',
                 async (claim) => {
                     const current = await ProblemModel.get(domainId, pdoc.docId);
-                    if (!current || !ProblemModel.canManageProblemContributions(this.user, current)) {
+                    if (
+                        !current ||
+                        !ProblemModel.canManageProblemContributions(this.user, current) ||
+                        !canActorGrantProblemCapabilities(this.user, current, targetUids, requiredContributionCapabilities)
+                    ) {
                         throw new PermissionError(localizedErrorText`无权分配此题目的贡献任务`);
                     }
                     for (const targetUid of targetUids) {
@@ -1860,11 +1977,15 @@ class ProblemCollaboratorsRevokeHandler extends Handler {
 
         if (row) {
             const canSelfRevoke = isSelf && (pdoc.authoringMode !== 'managed' || row.role !== 'maintainer');
-            const initialMaintainerInvolved = pdoc.authoringMode === 'managed' && (await targetHasMaintainerSource(domainId, pdoc.docId, [row.uid]));
-            const canManageInitialRole = initialMaintainerInvolved
+            const initialMaintainerTarget = row.role === 'maintainer' || (await targetHasMaintainerSource(domainId, pdoc.docId, [row.uid]));
+            const initialManagedMaintainerInvolved = pdoc.authoringMode === 'managed' && initialMaintainerTarget;
+            const canManageInitialRole = initialManagedMaintainerInvolved
                 ? ProblemModel.canManageProblemMaintainers(this.user, pdoc)
-                : canSelfRevoke || canRevokeProblemRole(this.user, pdoc, row.role);
-            if (!canManageInitialRole || (initialMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc))) {
+                : canSelfRevoke ||
+                  (initialMaintainerTarget
+                      ? ProblemModel.canManageProblemMaintainers(this.user, pdoc)
+                      : canRevokeProblemRole(this.user, pdoc, row.role));
+            if (!canManageInitialRole || (initialManagedMaintainerInvolved && !ProblemModel.canPublishProblem(this.user, pdoc))) {
                 if (pdoc.authoringMode === 'managed') await logManagedPermitDenied(this, pdoc, 'revoke', row.role);
                 throw new PermissionError(localizedErrorText`无权撤销该协作者权限`);
             }
@@ -1882,11 +2003,15 @@ class ProblemCollaboratorsRevokeHandler extends Handler {
                     if (!currentPdoc) throw new Error(`problem ${domainId}/${pdoc.docId} disappeared during collaborator revoke`);
                     if (!currentRow) return;
                     const currentCanSelf = currentRow.uid === this.user._id && (currentPdoc.authoringMode !== 'managed' || currentRow.role !== 'maintainer');
-                    const maintainerInvolved = await targetHasMaintainerSource(domainId, currentPdoc.docId, [currentRow.uid]);
-                    const allowed =
-                        currentPdoc.authoringMode === 'managed' && maintainerInvolved
-                            ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) && claim.capability === 'publish'
-                            : currentCanSelf || canRevokeProblemRole(this.user, currentPdoc, currentRow.role);
+                    const maintainerTarget =
+                        currentRow.role === 'maintainer' || (await targetHasMaintainerSource(domainId, currentPdoc.docId, [currentRow.uid]));
+                    const managedMaintainerInvolved = currentPdoc.authoringMode === 'managed' && maintainerTarget;
+                    const allowed = managedMaintainerInvolved
+                        ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc) && claim.capability === 'publish'
+                        : currentCanSelf ||
+                          (maintainerTarget
+                              ? ProblemModel.canManageProblemMaintainers(this.user, currentPdoc)
+                              : canRevokeProblemRole(this.user, currentPdoc, currentRow.role));
                     if (!allowed) {
                         deniedInsideClaim = currentRow.role;
                         return;
@@ -1907,8 +2032,8 @@ class ProblemCollaboratorsRevokeHandler extends Handler {
                 },
                 {
                     requestId: mutationId,
-                    selfRevokeUid: canSelfRevoke && !initialMaintainerInvolved ? row.uid : undefined,
-                    capability: permitWriteCapability(initialMaintainerInvolved),
+                    selfRevokeUid: canSelfRevoke && !initialManagedMaintainerInvolved ? row.uid : undefined,
+                    capability: permitWriteCapability(initialManagedMaintainerInvolved, initialMaintainerTarget && !canSelfRevoke),
                 },
             );
             if (deniedInsideClaim) {

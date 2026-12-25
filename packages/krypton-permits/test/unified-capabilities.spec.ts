@@ -22,8 +22,14 @@ import {
     type AclPair,
     type CanonicalPermit,
     type PermitSource,
+    type ProblemAclMutationLock,
 } from '../src/coordinator';
-import { type AclServiceRepository, createAclService } from '../src/service';
+import {
+    type AclServiceRepository,
+    createAclService,
+    type ProblemMaintainerMirror,
+    type ProblemWriteClaim,
+} from '../src/service';
 
 const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: {}, ui: {} };
@@ -34,8 +40,8 @@ class CapMemoryServiceRepository implements AclServiceRepository {
     sources = new Map<string, PermitSource[]>();
     fences = new Map<string, AclMutationFence>();
     mirrors = new Map<string, Set<number>>();
-    problemLocks = new Map<string, any>();
-    problemWriteClaims = new Map<string, any>();
+    problemLocks = new Map<string, ProblemAclMutationLock>();
+    problemWriteClaims = new Map<string, ProblemWriteClaim>();
     missingProblems = new Set<string>();
     managedProblems = new Set<string>();
     legacyProblemOwners = new Set<string>();
@@ -56,11 +62,11 @@ class CapMemoryServiceRepository implements AclServiceRepository {
         return this.problemLocks.get(pairKey(pair)) || null;
     }
 
-    async beginProblemAclMutation(lock: any) {
+    async beginProblemAclMutation(lock: ProblemAclMutationLock): Promise<ProblemAclMutationLock> {
         const existing = this.problemLocks.get(pairKey(lock));
         if (existing && existing.requestId !== lock.requestId) throw new Error('problem lock conflict');
         if (!existing) this.problemLocks.set(pairKey(lock), structuredClone(lock));
-        return this.problemLocks.get(pairKey(lock));
+        return this.problemLocks.get(pairKey(lock))!;
     }
 
     async clearProblemAclMutation(pair: AclPair, requestId: string) {
@@ -149,30 +155,54 @@ class CapMemoryServiceRepository implements AclServiceRepository {
         return [...this.problemLocks.values()].filter((lock) => lock.domainId === domainId && lock.pid === pid);
     }
 
-    async listProblemAclMutationLocksInDomain(domainId: string) {
+    async listProblemAclMutationLocksForDomain(domainId: string) {
         return [...this.problemLocks.values()].filter((lock) => lock.domainId === domainId);
+    }
+
+    async listAclMarkers(domainId: string, pids: number[], uids: number[]) {
+        const pidSet = new Set(pids);
+        const uidSet = new Set(uids);
+        return [...this.problemLocks.values()].filter(
+            (lock) => lock.domainId === domainId && pidSet.has(lock.pid) && uidSet.has(lock.uid),
+        );
     }
 
     async getProblemWriteClaim(domainId: string, pid: number) {
         return this.problemWriteClaims.get(`${domainId}:${pid}`) || null;
     }
 
-    async listProblemWriteClaimsInDomain(domainId: string) {
-        return [...this.problemWriteClaims.entries()]
-            .filter(([key]) => key.startsWith(`${domainId}:`))
-            .map(([key, claim]) => ({ pid: Number(key.split(':')[1]), claim }));
+    async listProblemWriteClaimsForDomain(domainId: string) {
+        return [...this.problemWriteClaims.values()].filter((claim) => claim.domainId === domainId);
     }
 
-    async transitionProblemWriteClaimToError() {
-        return null;
+    async reactivateErroredProblemWriteClaim(_domainId: string, _pid: number, _requestId: string) {
+        return false;
     }
 
-    async clearProblemWriteClaim() {
+    async markProblemWriteClaimRepairError(_domainId: string, _pid: number, _requestId: string, _error: unknown) {
+        return false;
+    }
+
+    async clearActiveProblemWriteClaim(_domainId: string, _pid: number, _requestId: string) {
         return false;
     }
 
     async listCanonicalForUser(domainId: string, uid: number) {
         return [...this.canonical.values()].filter((row) => row.domainId === domainId && row.uid === uid && row.active);
+    }
+
+    async listCanonicalForDomain(domainId: string) {
+        return [...this.canonical.values()].filter((row) => row.domainId === domainId && row.active);
+    }
+
+    async listCanonicalForContest(domainId: string, sourceId: string, uid?: number) {
+        return [...this.canonical.values()].filter(
+            (row) =>
+                row.domainId === domainId &&
+                row.active &&
+                String(row.viaContest || '') === sourceId &&
+                (uid === undefined || row.uid === uid),
+        );
     }
 
     async listFencesForUser(domainId: string, uid: number) {
@@ -183,7 +213,7 @@ class CapMemoryServiceRepository implements AclServiceRepository {
         return [...this.fences.values()].filter((row) => row.domainId === domainId && row.pid === pid);
     }
 
-    async listFencesInDomain(domainId: string) {
+    async listFencesForDomain(domainId: string) {
         return [...this.fences.values()].filter((row) => row.domainId === domainId);
     }
 
@@ -191,40 +221,39 @@ class CapMemoryServiceRepository implements AclServiceRepository {
         return [...this.sources.values()].flat().filter((row) => row.domainId === domainId && row.pid === pid && row.active);
     }
 
-    async listSourcesForContest(domainId: string, contestId: string) {
+    async listSourcesForContest(domainId: string, sourceId: string, uid?: number) {
         return [...this.sources.values()]
             .flat()
-            .filter((row) => row.domainId === domainId && row.sourceType === 'contest' && row.sourceId === contestId && row.active);
+            .filter(
+                (row) =>
+                    row.domainId === domainId &&
+                    row.sourceType === 'contest' &&
+                    row.sourceId === sourceId &&
+                    row.active &&
+                    (uid === undefined || row.uid === uid),
+            );
+    }
+
+    async listSourcesForDomain(domainId: string) {
+        return [...this.sources.values()].flat().filter((row) => row.domainId === domainId && row.active);
     }
 
     async listCanonicalForProblem(domainId: string, pid: number) {
         return [...this.canonical.values()].filter((row) => row.domainId === domainId && row.pid === pid && row.active);
     }
 
-    async listLegacyMirrorHolders(domainId: string, pid: number) {
+    async getProblemMirror(domainId: string, pid: number) {
         return [...(this.mirrors.get(`${domainId}:${pid}`) || [])];
     }
 
-    async listAllActiveSourcesInDomain(domainId: string) {
-        return [...this.sources.values()].flat().filter((row) => row.domainId === domainId && row.active);
-    }
-
-    async listAllActiveCanonicalInDomain(domainId: string) {
-        return [...this.canonical.values()].filter((row) => row.domainId === domainId && row.active);
-    }
-
-    async listLegacyMirrorEntriesInDomain(domainId: string) {
-        const out: Array<{ pid: number; uid: number }> = [];
+    async listProblemMirrorsForDomain(domainId: string): Promise<ProblemMaintainerMirror[]> {
+        const out: ProblemMaintainerMirror[] = [];
         for (const [key, uids] of this.mirrors.entries()) {
             const [d, pid] = key.split(':');
             if (d !== domainId) continue;
-            for (const uid of uids) out.push({ pid: Number(pid), uid });
+            out.push({ domainId, pid: Number(pid), maintainer: [...uids] });
         }
         return out;
-    }
-
-    async clearMirrorProblem(domainId: string, pid: number) {
-        this.mirrors.delete(`${domainId}:${pid}`);
     }
 }
 
@@ -307,6 +336,7 @@ describe('W3 coordinator & service multi-source capability union and publish pre
             active: true,
             grantedBy: 1,
             grantedAt: new Date('2026-12-25T00:00:00.000Z'),
+            note: '',
             capabilities: ['view_statement', 'edit_statement'],
             preset: 'statement_editor',
         };
@@ -320,6 +350,7 @@ describe('W3 coordinator & service multi-source capability union and publish pre
             active: true,
             grantedBy: 2,
             grantedAt: new Date('2026-12-25T00:01:00.000Z'),
+            note: '',
         };
         const canonical = deriveCanonicalPermit({ domainId: 'system', pid: 100, uid: 9 }, [contestVerify, directStatement]);
         expect(canonical).not.to.equal(null);
@@ -381,9 +412,11 @@ describe('W3 coordinator & service multi-source capability union and publish pre
             pid: 102,
             uid: 21,
             requestId: 'fence-102',
-            actor: 1,
-            intent: { action: 'revoke', sourceType: 'direct', sourceId: 'direct', grantedBy: 1 },
-            stage: 'source',
+            from: 'verifier',
+            to: null,
+            intent: { action: 'set-source', sourceType: 'direct', sourceId: 'direct', role: null, grantedBy: 1, note: '' },
+            completedSteps: [],
+            lastError: null,
             createdAt: new Date(),
             updatedAt: new Date(),
         });
@@ -822,5 +855,178 @@ describe('W3 /p/:pid/collaborators unified handler, managed unique author & main
         );
         expect(calls.grant).to.have.lengthOf(1);
         expect(calls.grant[0].role).to.equal('maintainer');
+    });
+
+    it('prevents restricted manage_collaborators user from self-escalation, granting unheld capabilities, or granting/revoking managed author', async () => {
+        canMaintain = false;
+        canManageCollaborators = true;
+        canManageContributions = true;
+        canManageMaintainers = false;
+        canPublish = false;
+
+        const restrictedActorCaps = new Map<number, ReadonlySet<ProblemCapability>>([
+            [42, new Set<ProblemCapability>(['view_statement', 'manage_collaborators'])],
+        ]);
+        const makeRestrictedHandler = (routeName: string, userId = 50) => {
+            const h = makeHandler(routeName, userId);
+            h.user._problemCapabilitiesByPid = restrictedActorCaps;
+            return h;
+        };
+
+        // GET exposes only held grantableCapabilities & matching presets, and omits 'author' even with no active author
+        const getHandler = makeRestrictedHandler('problem_collaborators', 50);
+        await getHandler.get({ domainId: 'system' }, 42);
+        expect(getHandler.response.body.grantableRoles).to.deep.equal(['verifier']);
+        expect(getHandler.response.body.grantableCapabilities).to.deep.equal(['view_statement', 'manage_collaborators']);
+        expect(getHandler.response.body.grantablePresets).to.deep.equal(['viewer', 'custom']);
+
+        // Denied: self-grant (even for held capability) on /collaborators and /permits
+        const selfCollab = makeRestrictedHandler('problem_collaborators', 50);
+        selfCollab.request.body = { uid: 50, preset: 'viewer' };
+        expect(
+            (await captureError(() => selfCollab.post({ domainId: 'system' }, 42, 50, undefined, 'viewer', undefined, undefined, '', 'self-1')))
+                ?.name,
+        ).to.equal('PermissionError');
+
+        const selfLegacy = makeRestrictedHandler('problem_permit_grant', 50);
+        selfLegacy.request.body = { uid: 50, role: 'verifier', capabilities: ['view_statement'] };
+        expect(
+            (await captureError(() => selfLegacy.post({ domainId: 'system' }, 42, 50, undefined, 'verifier', '', 'self-2', ['view_statement'])))
+                ?.name,
+        ).to.equal('PermissionError');
+
+        // Denied: granting unheld capabilities (edit_data / statement_editor / verifier) to another user
+        for (const [preset, caps] of [
+            ['statement_editor', ['view_statement', 'edit_statement']],
+            ['data_contributor', ['view_statement', 'view_data', 'submit_verify', 'edit_data', 'edit_reference']],
+            ['verifier', ['view_statement', 'view_data', 'submit_verify']],
+        ] as const) {
+            const h = makeRestrictedHandler('problem_collaborators', 50);
+            h.request.body = { uid: 60, preset, capabilities: [...caps] };
+            const err = await captureError(() =>
+                h.post({ domainId: 'system' }, 42, 60, undefined, preset, [...caps], undefined, '', `esc-${preset}`),
+            );
+            expect(err?.name, `restricted actor must not grant ${preset}`).to.equal('PermissionError');
+        }
+
+        // Denied: granting managed 'author' even when no active author exists
+        const authorGrant = makeRestrictedHandler('problem_collaborators', 50);
+        authorGrant.request.body = { uid: 60, preset: 'author' };
+        expect(
+            (await captureError(() => authorGrant.post({ domainId: 'system' }, 42, 60, undefined, 'author', undefined, undefined, '', 'esc-auth')))
+                ?.name,
+        ).to.equal('PermissionError');
+
+        // Denied: granting legacy /permits role='verifier' (maps to view_data + submit_verify which actor lacks)
+        const legacyVerifier = makeRestrictedHandler('problem_permit_grant', 50);
+        legacyVerifier.request.body = { uid: 60, role: 'verifier' };
+        expect(
+            (await captureError(() => legacyVerifier.post({ domainId: 'system' }, 42, 60, undefined, 'verifier', '', 'esc-leg-v')))?.name,
+        ).to.equal('PermissionError');
+
+        // Denied: escalating via /contributions (data or tag)
+        const contribAssign = makeRestrictedHandler('problem_contribution', 50);
+        expect(
+            (await captureError(() => contribAssign.post({ domainId: 'system' }, 42, 60, 'data', '', 'esc-contrib')))?.name,
+        ).to.equal('PermissionError');
+
+        // Denied: revoking an existing managed author
+        const authorPermitId = new ObjectId();
+        permitRows.push({
+            _id: authorPermitId,
+            domainId: 'system',
+            pid: 42,
+            uid: 10,
+            role: 'author',
+            active: true,
+            grantedBy: 1,
+            grantedAt: new Date(),
+        });
+        const revokeAuthor = makeRestrictedHandler('problem_collaborators_revoke', 50);
+        revokeAuthor.request.body = { uid: 10, permitId: authorPermitId.toHexString() };
+        expect(
+            (await captureError(() => revokeAuthor.post({ domainId: 'system' }, 42, 10, authorPermitId, true, 'rev-author-denied')))?.name,
+        ).to.equal('PermissionError');
+        expect(calls.grant).to.have.lengthOf(0);
+        expect(calls.revoke).to.have.lengthOf(0);
+
+        // Allowed: granting a held subset ('viewer' -> ['view_statement']) to another non-maintainer user
+        const okViewer = makeRestrictedHandler('problem_collaborators', 50);
+        okViewer.request.body = { uid: 60, preset: 'viewer' };
+        await okViewer.post({ domainId: 'system' }, 42, 60, undefined, 'viewer', undefined, undefined, 'read only', 'ok-viewer');
+        expect(calls.grant).to.have.lengthOf(1);
+        expect(calls.grant[0].uid).to.equal(60);
+        expect(calls.grant[0].opts.capabilities).to.deep.equal(['view_statement']);
+    });
+
+    it('prevents non-maintainer manage_collaborators user from overwriting or revoking a maintainer on non-managed problems', async () => {
+        currentPdoc = {
+            domainId: 'system',
+            docId: 42,
+            pid: 'P5042',
+            owner: 1,
+            title: 'Regular Problem',
+            structureRevision: 3,
+        };
+        canMaintain = false;
+        canManageCollaborators = true;
+        canManageContributions = true;
+        canManageMaintainers = false;
+        canPublish = false;
+
+        const restrictedActorCaps = new Map<number, ReadonlySet<ProblemCapability>>([
+            [42, new Set<ProblemCapability>(['view_statement', 'view_data', 'submit_verify', 'manage_collaborators'])],
+        ]);
+        const makeRestricted = (routeName: string) => {
+            const h = makeHandler(routeName, 50);
+            h.user._problemCapabilitiesByPid = restrictedActorCaps;
+            return h;
+        };
+
+        // Existing maintainer on non-managed problem (canonical + direct source)
+        const maintainerPermitId = new ObjectId();
+        permitRows.push({
+            _id: maintainerPermitId,
+            domainId: 'system',
+            pid: 42,
+            uid: 15,
+            role: 'maintainer',
+            active: true,
+            grantedBy: 1,
+            grantedAt: new Date(),
+        });
+        permitSourceRows.push({
+            domainId: 'system',
+            pid: 42,
+            uid: 15,
+            role: 'maintainer',
+            active: true,
+        });
+
+        // Denied: overwriting maintainer with preset='viewer' on /collaborators
+        const overwriteCollab = makeRestricted('problem_collaborators');
+        overwriteCollab.request.body = { uid: 15, preset: 'viewer' };
+        expect(
+            (await captureError(() => overwriteCollab.post({ domainId: 'system' }, 42, 15, undefined, 'viewer', undefined, undefined, '', 'ow-1')))
+                ?.name,
+        ).to.equal('PermissionError');
+
+        // Denied: overwriting maintainer with role='verifier' on legacy /permits
+        const overwriteLegacy = makeRestricted('problem_permit_grant');
+        overwriteLegacy.request.body = { uid: 15, role: 'verifier' };
+        expect(
+            (await captureError(() => overwriteLegacy.post({ domainId: 'system' }, 42, 15, undefined, 'verifier', '', 'ow-2')))?.name,
+        ).to.equal('PermissionError');
+
+        // Denied: revoking maintainer on non-managed problem even if canonical row drifted to verifier while source is maintainer
+        permitRows[0].role = 'verifier';
+        const revokeHiddenMaint = makeRestricted('problem_collaborators_revoke');
+        revokeHiddenMaint.request.body = { uid: 15, permitId: maintainerPermitId.toHexString() };
+        expect(
+            (await captureError(() => revokeHiddenMaint.post({ domainId: 'system' }, 42, 15, maintainerPermitId, true, 'rev-maint-1')))?.name,
+        ).to.equal('PermissionError');
+
+        expect(calls.grant).to.have.lengthOf(0);
+        expect(calls.revoke).to.have.lengthOf(0);
     });
 });

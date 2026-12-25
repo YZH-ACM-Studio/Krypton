@@ -133,6 +133,10 @@ const AUTHOR_METADATA_FIELDS = new Set([
     'antiAiMarkers',
     'html',
 ]);
+const STRUCTURED_METADATA_AND_STATEMENT_FIELDS = new Set([
+    ...AUTHOR_METADATA_FIELDS,
+    ...STRUCTURED_STATEMENT_FIELDS,
+]);
 const NARROW_CAPABILITY_FIELDS: Partial<Record<ProblemWriteCapability, ReadonlySet<string>>> = {
     content: STATEMENT_ONLY_FIELDS,
     metadata: AUTHOR_METADATA_FIELDS,
@@ -1050,6 +1054,9 @@ export async function acquireProblemWriteClaim(
 
 /** Reject every field outside a narrow capability claim before mutation. */
 export function assertProblemWriteClaimFieldScope(claim: ProblemWriteClaim, fields: string[], problemKind?: string): void {
+    const isStructuredSaveOp =
+        Boolean(problemKind && problemKind !== 'programming') &&
+        ['structure-save', 'code-evaluation-complete'].includes(claim.operation);
     const allowed =
         claim.pidNamespaceGrant === 'manager' && claim.capability === 'metadata'
             ? new Set(['title', 'difficulty', 'tag', 'knowledgeMapId', 'knowledgeNodeIds', 'managedAuthoring', 'pidNamespaceReview'])
@@ -1057,12 +1064,11 @@ export function assertProblemWriteClaimFieldScope(claim: ProblemWriteClaim, fiel
               ? PID_NAMESPACE_EDIT_ALL_FIELDS
               : claim.capability === 'metadata' && claim.narrowMetadataOnly
                 ? METADATA_ONLY_FIELDS
-                : claim.capability === 'content' &&
-                    problemKind &&
-                    problemKind !== 'programming' &&
-                    ['structure-save', 'code-evaluation-complete'].includes(claim.operation)
-                  ? STRUCTURED_STATEMENT_FIELDS
-                  : NARROW_CAPABILITY_FIELDS[claim.capability];
+                : claim.capability === 'metadata' && !claim.narrowMetadataOnly && isStructuredSaveOp
+                  ? STRUCTURED_METADATA_AND_STATEMENT_FIELDS
+                  : claim.capability === 'content' && isStructuredSaveOp
+                    ? STRUCTURED_STATEMENT_FIELDS
+                    : NARROW_CAPABILITY_FIELDS[claim.capability];
     if (!allowed) return;
     const denied = fields.filter((field) => !allowed.has(field) && !allowed.has(field.split('.')[0]));
     if (denied.length) {
@@ -1108,7 +1114,8 @@ export async function commitProblemWriteClaimUpdate(
         throw new TypeError(`problem write claim capability ${claim.capability} cannot perform ${requiredCapability}`);
     }
     const deferStructuredContentFieldCheck =
-        claim.capability === 'content' && ['structure-save', 'code-evaluation-complete'].includes(claim.operation);
+        (claim.capability === 'content' || (claim.capability === 'metadata' && !claim.narrowMetadataOnly)) &&
+        ['structure-save', 'code-evaluation-complete'].includes(claim.operation);
     if (!deferStructuredContentFieldCheck) {
         assertProblemWriteClaimFieldScope(claim, requestedFields);
     }

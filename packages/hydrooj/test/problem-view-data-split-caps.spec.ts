@@ -214,7 +214,7 @@ describe('W3 problem-access: implied-edge removal, 8 atomic capabilities, Bug 3 
             { title: 'hijack' },
             { difficulty: 5 },
             { hidden: false },
-            { referenceSolution: { lang: 'cc.cc17o2', code: 'x' } },
+            { referenceSolution: { lang: 'cc.cc17o2', code: 'x', updatedAt: new Date(), updatedBy: 42 } },
         ]) {
             const err = await captureError(() => access.commitProblemWriteClaimUpdate(contentClaim, forbidden, {}, 'content'));
             expect(err?.name, `content should reject ${Object.keys(forbidden)[0]}`).to.equal('ValidationError');
@@ -227,6 +227,60 @@ describe('W3 problem-access: implied-edge removal, 8 atomic capabilities, Bug 3 
         for (const forbidden of [{ content: 'hijack' }, { config: 'time: 1000ms' }, { data: [] }, { additional_file: [] }, { hidden: false }]) {
             const err = await captureError(() => access.commitProblemWriteClaimUpdate(metadataClaim, forbidden, {}, 'metadata'));
             expect(err?.name, `narrow metadata should reject ${Object.keys(forbidden)[0]}`).to.equal('ValidationError');
+        }
+
+        // Fix 3: Non-maintainer with edit_statement + edit_metadata_tags (!narrowMetadataOnly) on non-programming structured problem
+        // can commit both metadata and structured statement/config fields during structure-save, while still rejecting hidden/data.
+        liveProblem = makeProblem({
+            problemKind: 'single',
+            config: { type: 'single', main: { options: ['A', 'B'], answer: 0 } },
+            aclWriteClaim: makeClaim('metadata', { operation: 'structure-save' }),
+        });
+        const structuredMetaAndStmtClaim = liveProblem.aclWriteClaim;
+        expect(
+            await access.commitProblemWriteClaimUpdate(
+                structuredMetaAndStmtClaim,
+                {
+                    title: 'Updated Single Choice',
+                    difficulty: 3,
+                    content: 'New Stem',
+                    config: { type: 'single', main: { options: ['A', 'B'], answer: 1 } } as any,
+                    problemKind: 'single',
+                },
+                {},
+                'metadata',
+            ),
+        ).not.to.equal(null);
+        for (const forbidden of [{ hidden: false }, { data: [] }, { pid: 'P9999' }]) {
+            const err = await captureError(() =>
+                access.commitProblemWriteClaimUpdate(structuredMetaAndStmtClaim, forbidden, {}, 'metadata'),
+            );
+            expect(err?.name, `structured metadata+statement should still reject ${Object.keys(forbidden)[0]}`).to.equal('ValidationError');
+        }
+
+        // Narrow metadata-only (without edit_statement) on a structured problem STILL rejects content/config/problemKind
+        liveProblem = makeProblem({
+            problemKind: 'single',
+            config: { type: 'single', main: { options: ['A', 'B'], answer: 0 } },
+            aclWriteClaim: makeClaim('metadata', { operation: 'structure-save', narrowMetadataOnly: true }),
+        });
+        const narrowStructuredMetaClaim = liveProblem.aclWriteClaim;
+        for (const forbidden of [{ content: 'hijack' }, { config: {} as any }, { problemKind: 'single' as any }]) {
+            const err = await captureError(() =>
+                access.commitProblemWriteClaimUpdate(narrowStructuredMetaClaim, forbidden, {}, 'metadata'),
+            );
+            expect(err?.name, `narrow metadata on structured problem should reject ${Object.keys(forbidden)[0]}`).to.equal('ValidationError');
+        }
+
+        // Non-narrow metadata claim on a programming problem STILL rejects config/data
+        liveProblem = makeProblem({
+            problemKind: 'programming',
+            aclWriteClaim: makeClaim('metadata', { operation: 'structure-save' }),
+        });
+        const progMetaClaim = liveProblem.aclWriteClaim;
+        for (const forbidden of [{ config: 'time: 1000ms' }, { data: [] }]) {
+            const err = await captureError(() => access.commitProblemWriteClaimUpdate(progMetaClaim, forbidden, {}, 'metadata'));
+            expect(err?.name, `programming metadata claim should reject ${Object.keys(forbidden)[0]}`).to.equal('ValidationError');
         }
 
         // Reference claim allows only referenceSolution
@@ -737,5 +791,424 @@ describe('W3 Problem handlers: view_data read-only, additional_file vs testdata 
         const cfgStmtOnly = makeHandler(handlerProblemMod.ProblemConfigHandler, { canEditContent: true }, pdoc);
         const cfgErr = await captureError(() => cfgStmtOnly.get());
         expect(cfgErr).to.be.instanceOf(TestPermissionError);
+    });
+});
+
+// --- Real ProblemModel.saveStructuredProblem coverage for Fix 2 & Fix 3 ---
+describe('W3 ProblemModel.saveStructuredProblem: compiled cases tampering guard (Fix 2) & edit_statement+edit_metadata_tags save (Fix 3)', () => {
+    const problemModelPath = require.resolve('../src/model/problem.ts');
+    const lifecyclePath = require.resolve('../src/model/problem-lifecycle.ts');
+    const codeEvalLifecyclePath = require.resolve('../src/model/code-evaluation-lifecycle.ts');
+    const structuredMetaPath = require.resolve('../src/model/structured-problem-metadata.ts');
+
+    let storedDoc: any = null;
+    const savedPatches: any[] = [];
+
+    const docColl = {
+        async findOne(filter: any) {
+            if (!storedDoc) return null;
+            if (filter?.docType !== undefined && filter.docType !== 10) return null;
+            if (filter?.['aclWriteClaim.requestId'] && storedDoc.aclWriteClaim?.requestId !== filter['aclWriteClaim.requestId']) {
+                return null;
+            }
+            if (filter?.['aclWriteClaim.capability'] && storedDoc.aclWriteClaim?.capability !== filter['aclWriteClaim.capability']) {
+                return null;
+            }
+            if (filter?.['aclWriteClaim.state'] && storedDoc.aclWriteClaim?.state !== filter['aclWriteClaim.state']) {
+                return null;
+            }
+            return structuredClone(storedDoc);
+        },
+        async findOneAndUpdate(filter: any, update: any) {
+            if (!storedDoc) return null;
+            if (filter?.docType !== undefined && filter.docType !== 10) return null;
+            if (filter?.aclWriteClaim?.$exists === false && storedDoc.aclWriteClaim !== undefined) return null;
+            if (filter?.['aclWriteClaim.requestId'] && storedDoc.aclWriteClaim?.requestId !== filter['aclWriteClaim.requestId']) {
+                return null;
+            }
+            if (filter?.['aclWriteClaim.state'] && storedDoc.aclWriteClaim?.state !== filter['aclWriteClaim.state']) {
+                return null;
+            }
+            if (filter?.structureRevision !== undefined && storedDoc.structureRevision !== filter.structureRevision) {
+                return null;
+            }
+            if (update.$set) {
+                savedPatches.push(structuredClone(update.$set));
+                for (const [k, v] of Object.entries(update.$set)) storedDoc[k] = structuredClone(v);
+            }
+            if (update.$unset) {
+                for (const k of Object.keys(update.$unset)) delete storedDoc[k];
+            }
+            if (update.$inc) {
+                for (const [k, d] of Object.entries(update.$inc)) storedDoc[k] = (Number(storedDoc[k]) || 0) + Number(d);
+            }
+            return structuredClone(storedDoc);
+        },
+        async updateOne(filter: any, update: any) {
+            if (!storedDoc || (filter?.docType !== undefined && filter.docType !== 10)) {
+                return { matchedCount: 0, modifiedCount: 0 };
+            }
+            if (filter?.['aclWriteClaim.requestId'] && storedDoc.aclWriteClaim?.requestId !== filter['aclWriteClaim.requestId']) {
+                return { matchedCount: 0, modifiedCount: 0 };
+            }
+            if (update?.$set) {
+                for (const [k, v] of Object.entries(update.$set)) storedDoc[k] = structuredClone(v);
+            }
+            if (update?.$unset) {
+                for (const k of Object.keys(update.$unset)) delete storedDoc[k];
+            }
+            if (update?.$inc) {
+                for (const [k, d] of Object.entries(update.$inc)) storedDoc[k] = (Number(storedDoc[k]) || 0) + Number(d);
+            }
+            return { matchedCount: 1, modifiedCount: 1 };
+        },
+        find() {
+            return { toArray: async () => [] };
+        },
+    };
+    const docStub = {
+        TYPE_PROBLEM: 10,
+        TYPE_CONTEST: 30,
+        coll: docColl,
+        async get() {
+            return storedDoc ? structuredClone(storedDoc) : null;
+        },
+        getMulti() {
+            const chain = {
+                project: () => chain,
+                toArray: async () => [],
+            };
+            return chain;
+        },
+    };
+    const genericStub = new Proxy(
+        {},
+        {
+            get(_target, key) {
+                if (key === '__esModule') return false;
+                return () => undefined;
+            },
+        },
+    );
+
+    let RealProblemModel: any;
+    const origLoad3 = Module._load;
+    Module._load = function patchedLoad3(request: string, parent: NodeModule, isMain: boolean) {
+        if (request === '../service/bus' || request === './bus') {
+            return { __esModule: true, default: { parallel: async () => {}, on() {}, emit() {} }, parallelAllSettled: async () => [] };
+        }
+        if (request === '../service/db' || request === './db') {
+            return { __esModule: true, default: { collection: () => docColl }, collection: () => docColl };
+        }
+        if (
+            (parent?.filename === accessPath ||
+                parent?.filename === problemModelPath ||
+                parent?.filename === lifecyclePath ||
+                parent?.filename === codeEvalLifecyclePath) &&
+            request === './document'
+        ) {
+            return docStub;
+        }
+        if (
+            (parent?.filename === accessPath || parent?.filename === problemModelPath) &&
+            request === './problem-pid-namespace'
+        ) {
+            return {
+                resolveProblemPidNamespaceId: (pdoc: any) => pdoc.pidNamespaceId || 'builtin:self',
+                pidNamespaceCapabilityForProblem: () => null,
+                hasPidNamespaceAuthor: () => false,
+                hasPidNamespaceManager: () => false,
+                hasPidNamespaceEditAll: () => false,
+                withLivePidNamespaceGrant: async (_claim: any, work: any) => work(),
+            };
+        }
+        if (parent?.filename === problemModelPath) {
+            if (
+                request === './problem-access' ||
+                request === './problem-lifecycle' ||
+                request === './code-evaluation-lifecycle' ||
+                request === './structured-problem-metadata' ||
+                request === './managed-problem-patch' ||
+                request === './builtin' ||
+                request === '../lib/problem-config' ||
+                request === '../lib/testdataConfig' ||
+                request === '../error'
+            ) {
+                return origLoad3.call(this, request, parent, isMain);
+            }
+            if (request === './oplog') return { add: async () => undefined };
+            if (request === './domain') return { get: async () => ({ namespaces: {} }) };
+            if (request === '../lib/set-points-sync') return { syncUnstartedSetRawMaxForProblem: async () => undefined };
+            if (request === '../model/setting' || request === './setting') {
+                return {
+                    langs: { 'cc.cc17o2': { display: 'C++17', hidden: false, disabled: false, remote: false } },
+                    SETTINGS_BY_KEY: { codeLang: { range: { 'cc.cc17o2': 'C++17' } } },
+                };
+            }
+            if (request.startsWith('.')) return genericStub;
+        }
+        if (parent?.filename === codeEvalLifecyclePath && (request === './setting' || request === '../model/setting')) {
+            return {
+                langs: { 'cc.cc17o2': { display: 'C++17', hidden: false, disabled: false, remote: false } },
+                SETTINGS_BY_KEY: { codeLang: { range: { 'cc.cc17o2': 'C++17' } } },
+            };
+        }
+        if (parent?.filename === accessPath && request === './oplog') {
+            return { add: async () => undefined };
+        }
+        return origLoad3.call(this, request, parent, isMain);
+    };
+    try {
+        delete require.cache[accessPath];
+        delete require.cache[lifecyclePath];
+        delete require.cache[codeEvalLifecyclePath];
+        delete require.cache[structuredMetaPath];
+        delete require.cache[problemModelPath];
+        RealProblemModel = require(problemModelPath).default;
+    } finally {
+        Module._load = origLoad3;
+    }
+
+    function makeCompiledFunctionDoc() {
+        return {
+            domainId: 'system',
+            docType: 10,
+            docId: 300,
+            pid: 'P5300',
+            owner: 1,
+            maintainer: [],
+            title: 'Add Two Numbers',
+            content: 'Original statement',
+            tag: [],
+            hidden: true,
+            difficulty: 2,
+            problemKind: 'function',
+            codeEvaluationStatus: 'ready',
+            structureRevision: 4,
+            aclMutationRevision: 0,
+            aclMutationLocks: [],
+            data: [
+                { _id: '1.in', name: '1.in', size: 10 },
+                { _id: '1.out', name: '1.out', size: 10 },
+                { _id: '2.in', name: '2.in', size: 10 },
+                { _id: '2.out', name: '2.out', size: 10 },
+            ],
+            config: {
+                type: 'function',
+                score: 100,
+                langs: ['cc.cc17o2'],
+                template: {
+                    lang: 'cc.cc17o2',
+                    source: 'int add(int a, int b) {\n    return a + b;\n}',
+                    sourceHash: 'hash',
+                    publicRanges: [{ startLine: 0, endLine: 1 }],
+                    regions: [{ id: 'r_1234567890abcdef', startLine: 1, endLine: 2 }],
+                },
+                cases: [{ input: '1.in', output: '1.out' }],
+            },
+        };
+    }
+
+    function setPermitsAcl(caps: string[]) {
+        (global as any).Hydro.model.permits = {
+            async prepareProblemWriteClaim() {
+                return undefined;
+            },
+            async loadAclForUser() {
+                return {
+                    permitPids: new Set([300]),
+                    authoredPids: new Set<number>(),
+                    maintainedPids: new Set<number>(),
+                    dataContributionPids: new Set<number>(),
+                    tagContributionPids: new Set<number>(),
+                    problemCapabilitiesByPid: new Map([[300, new Set(caps)]]),
+                    fencedPids: new Set<number>(),
+                    ownsLegacyProblems: false,
+                };
+            },
+        };
+    }
+
+    beforeEach(() => {
+        savedPatches.length = 0;
+        storedDoc = makeCompiledFunctionDoc();
+        (global as any).Hydro.model.pidNamespaces = {
+            async loadAclForUser() {
+                return {
+                    authorNamespaceIds: new Set<string>(),
+                    managerNamespaceIds: new Set<string>(),
+                    editAllNamespaceIds: new Set<string>(),
+                };
+            },
+        };
+    });
+
+    it('Fix 2: rejects config.cases tampering by pure edit_statement collaborator while allowing statement/template edits with unchanged cases', async () => {
+        const stmtCaps = ['view_statement', 'edit_statement'];
+        setPermitsAcl(stmtCaps);
+        const stmtUser = makeUser({
+            _id: 42,
+            _permitPids: new Set([300]),
+            _problemCapabilitiesByPid: new Map([[300, new Set(stmtCaps)]]),
+        });
+
+        // Tampering with cases is rejected with PermissionError before committing config
+        const tamperErr = await captureError(() =>
+            RealProblemModel.saveStructuredProblem({
+                domainId: 'system',
+                pid: 300,
+                actor: 42,
+                user: stmtUser,
+                expectedStructureRevision: 4,
+                problemKind: 'function',
+                content: 'Updated statement',
+                config: {
+                    main: {
+                        mode: 'function',
+                        lang: 'cc.cc17o2',
+                        source: 'int add(int a, int b) {\n    return a + b;\n}',
+                        publicRanges: [{ startLine: 0, endLine: 1 }],
+                        regions: [{ id: 'r_1234567890abcdef', startLine: 1, endLine: 2 }],
+                        cases: [
+                            { input: '1.in', output: '1.out' },
+                            { input: '2.in', output: '2.out' },
+                        ],
+                    },
+                },
+            }),
+        );
+        expect(tamperErr?.name).to.equal('PermissionError');
+        expect(storedDoc.config.cases).to.deep.equal([{ input: '1.in', output: '1.out' }]);
+        expect(storedDoc.structureRevision).to.equal(4);
+
+        // Saving statement & template with identical cases succeeds
+        const ok = await RealProblemModel.saveStructuredProblem({
+            domainId: 'system',
+            pid: 300,
+            actor: 42,
+            user: stmtUser,
+            expectedStructureRevision: 4,
+            problemKind: 'function',
+            content: 'Polished statement',
+            config: {
+                main: {
+                    mode: 'function',
+                    lang: 'cc.cc17o2',
+                    source: 'int add(int a, int b) {\n    return a + b; // ok\n}',
+                    publicRanges: [{ startLine: 0, endLine: 1 }],
+                    regions: [{ id: 'r_1234567890abcdef', startLine: 1, endLine: 2 }],
+                    cases: [{ input: '1.in', output: '1.out' }],
+                },
+            },
+        });
+        expect(ok.content).to.equal('Polished statement');
+        expect(ok.config.cases).to.deep.equal([{ input: '1.in', output: '1.out' }]);
+    });
+
+    it('Fix 2 + Fix 3 end-to-end: edit_statement + edit_metadata_tags non-maintainer can save metadata + statement/template on structured code problem, still cannot alter cases', async () => {
+        const comboCaps = ['view_statement', 'edit_statement', 'edit_metadata_tags'];
+        setPermitsAcl(comboCaps);
+        const comboUser = makeUser({
+            _id: 42,
+            _permitPids: new Set([300]),
+            _problemCapabilitiesByPid: new Map([[300, new Set(comboCaps)]]),
+        });
+
+        // Metadata + statement + template with unchanged cases succeeds under capability='metadata' (!narrowMetadataOnly)
+        const saved = await RealProblemModel.saveStructuredProblem({
+            domainId: 'system',
+            pid: 300,
+            actor: 42,
+            user: comboUser,
+            expectedStructureRevision: 4,
+            problemKind: 'function',
+            content: 'Revised statement with new title',
+            metadata: { title: 'Add Two Numbers v2', difficulty: 3 },
+            config: {
+                main: {
+                    mode: 'function',
+                    lang: 'cc.cc17o2',
+                    source: 'int add(int a, int b) {\n    return a + b; // v2\n}',
+                    publicRanges: [{ startLine: 0, endLine: 1 }],
+                    regions: [{ id: 'r_1234567890abcdef', startLine: 1, endLine: 2 }],
+                    cases: [{ input: '1.in', output: '1.out' }],
+                },
+            },
+        });
+        expect(saved.title).to.equal('Add Two Numbers v2');
+        expect(saved.difficulty).to.equal(3);
+        expect(saved.content).to.equal('Revised statement with new title');
+
+        // Still blocked from tampering with cases without edit_data
+        const nextRev = Number(storedDoc.structureRevision);
+        const tamperErr = await captureError(() =>
+            RealProblemModel.saveStructuredProblem({
+                domainId: 'system',
+                pid: 300,
+                actor: 42,
+                user: comboUser,
+                expectedStructureRevision: nextRev,
+                problemKind: 'function',
+                content: 'Revised statement v3',
+                metadata: { title: 'Add Two Numbers v3' },
+                config: {
+                    main: {
+                        mode: 'function',
+                        lang: 'cc.cc17o2',
+                        source: 'int add(int a, int b) {\n    return a + b; // v2\n}',
+                        publicRanges: [{ startLine: 0, endLine: 1 }],
+                        regions: [{ id: 'r_1234567890abcdef', startLine: 1, endLine: 2 }],
+                        cases: [{ input: '2.in', output: '2.out' }],
+                    },
+                },
+            }),
+        );
+        expect(tamperErr?.name).to.equal('PermissionError');
+
+        // Legacy owner (authorized via before.owner projected in editAuthorizedWithSnapshot) CAN update cases
+        const ownerUser = makeUser({ _id: 1 });
+        (global as any).Hydro.model.permits = {
+            async prepareProblemWriteClaim() {
+                return undefined;
+            },
+            async loadAclForUser() {
+                return {
+                    permitPids: new Set<number>(),
+                    authoredPids: new Set<number>(),
+                    maintainedPids: new Set<number>(),
+                    dataContributionPids: new Set<number>(),
+                    tagContributionPids: new Set<number>(),
+                    problemCapabilitiesByPid: new Map(),
+                    fencedPids: new Set<number>(),
+                    ownsLegacyProblems: true,
+                };
+            },
+        };
+        const ownerSaved = await RealProblemModel.saveStructuredProblem({
+            domainId: 'system',
+            pid: 300,
+            actor: 1,
+            user: ownerUser,
+            expectedStructureRevision: nextRev,
+            problemKind: 'function',
+            content: 'Owner updated cases',
+            config: {
+                main: {
+                    mode: 'function',
+                    lang: 'cc.cc17o2',
+                    source: 'int add(int a, int b) {\n    return a + b; // v2\n}',
+                    publicRanges: [{ startLine: 0, endLine: 1 }],
+                    regions: [{ id: 'r_1234567890abcdef', startLine: 1, endLine: 2 }],
+                    cases: [
+                        { input: '1.in', output: '1.out' },
+                        { input: '2.in', output: '2.out' },
+                    ],
+                },
+            },
+        });
+        expect(ownerSaved.config.cases).to.deep.equal([
+            { input: '1.in', output: '1.out' },
+            { input: '2.in', output: '2.out' },
+        ]);
     });
 });

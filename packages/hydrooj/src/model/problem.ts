@@ -80,6 +80,7 @@ import {
     assertProblemReadyForUse as assertCodeEvaluationProblemReady,
     type CodeEvaluationFileMutation,
     isCodeEvaluationProblem,
+    normalizeCodeEvaluationCases,
     normalizeCodeEvaluationCreationStatus,
     normalizeCodeEvaluationDraftConfig,
 } from './code-evaluation-lifecycle';
@@ -3168,6 +3169,10 @@ export class ProblemModel {
                         'domainId',
                         'docId',
                         'pid',
+                        'owner',
+                        'maintainer',
+                        'authoringMode',
+                        'pidNamespaceId',
                         'problemKind',
                         'codeEvaluationStatus',
                         'structureRevision',
@@ -3360,6 +3365,15 @@ export class ProblemModel {
                 capability: saveCapability,
                 validateSnapshot: (before, nextConfig) => {
                     if (!codeEvaluation) return;
+                    if (!canEditProblemDataAccess(input.user, before)) {
+                        const beforeParsed = parseProblemConfigObject(before) as any;
+                        const nextParsed = parseProblemConfigObject({ config: nextConfig }) as any;
+                        const beforeCases = normalizeCodeEvaluationCases(beforeParsed?.cases ?? [], true);
+                        const nextCases = normalizeCodeEvaluationCases(nextParsed?.cases ?? [], true);
+                        if (!isEqual(beforeCases, nextCases)) {
+                            throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+                        }
+                    }
                     assertCodeEvaluationStatusInvariant(problemKind, nextConfig, before.codeEvaluationStatus);
                     if (before.codeEvaluationStatus === 'draft') {
                         if (completing) {

@@ -1152,7 +1152,7 @@ function readRecordStatusPayload(value: unknown): {
   testHints: RecordTestHints;
 } | null {
   if (!value || typeof value !== 'object') return null;
-  type StatusPayload = { rdoc?: unknown; examRecordStatusVisible?: unknown; testHints?: unknown };
+  interface StatusPayload { rdoc?: unknown; examRecordStatusVisible?: unknown; testHints?: unknown }
   const body = value as StatusPayload & { page?: { data?: StatusPayload } };
   const payload = body.rdoc ? body : body.page?.data;
   const record = payload?.rdoc;

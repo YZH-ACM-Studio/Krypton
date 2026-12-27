@@ -6,9 +6,8 @@ export interface ZipDownloadTarget {
 }
 
 interface ResolvedZipEntry {
-  name: string;
   nameBytes: Uint8Array;
-  data: Uint8Array;
+  size: number;
   crc: number;
   offset: number;
   dosTime: number;
@@ -60,7 +59,7 @@ function assertZip32Size(size: number, name: string) {
   if (size > 0xffffffff) throw new Error(`File is too large for ZIP32: ${name}`);
 }
 
-async function toBytes(target: ZipDownloadTarget) {
+async function zipContent(target: ZipDownloadTarget) {
   if (target.url) {
     const res = await fetchHydroResponse(target.url, {
       credentials: 'same-origin',
@@ -71,7 +70,7 @@ async function toBytes(target: ZipDownloadTarget) {
   }
   const content = target.content ?? '';
   if (typeof content === 'string') return encoder.encode(content);
-  if (content instanceof Blob) return new Uint8Array(await content.arrayBuffer());
+  if (content instanceof Blob) return content;
   if (content instanceof Uint8Array) return content;
   return new Uint8Array(content);
 }
@@ -86,8 +85,8 @@ function writeLocalHeader(entry: ResolvedZipEntry) {
   view.setUint16(10, entry.dosTime, true);
   view.setUint16(12, entry.dosDate, true);
   view.setUint32(14, entry.crc, true);
-  view.setUint32(18, entry.data.length, true);
-  view.setUint32(22, entry.data.length, true);
+  view.setUint32(18, entry.size, true);
+  view.setUint32(22, entry.size, true);
   view.setUint16(26, entry.nameBytes.length, true);
   view.setUint16(28, 0, true);
   header.set(entry.nameBytes, 30);
@@ -105,8 +104,8 @@ function writeCentralHeader(entry: ResolvedZipEntry) {
   view.setUint16(12, entry.dosTime, true);
   view.setUint16(14, entry.dosDate, true);
   view.setUint32(16, entry.crc, true);
-  view.setUint32(20, entry.data.length, true);
-  view.setUint32(24, entry.data.length, true);
+  view.setUint32(20, entry.size, true);
+  view.setUint32(24, entry.size, true);
   view.setUint16(28, entry.nameBytes.length, true);
   view.setUint16(30, 0, true);
   view.setUint16(32, 0, true);
@@ -145,29 +144,41 @@ export function downloadBlob(filename: string, blob: Blob) {
 }
 
 export async function buildZipBlob(targets: ZipDownloadTarget[], mimeType = 'application/zip'): Promise<Blob> {
+  if (targets.length > 0xffff) throw new Error('Too many files for ZIP32');
   const parts: BlobPart[] = [];
   const centralParts: BlobPart[] = [];
   const entries: ResolvedZipEntry[] = [];
+  // The same immutable paper can go in several group folders. Reuse its bytes and checksum.
+  const checksums = new WeakMap<Blob, number>();
   const timestamp = dateToDos();
   let offset = 0;
 
   for (const target of targets) {
     const name = normalizeZipPath(target.name);
-    const data = await toBytes({ ...target, name });
-    assertZip32Size(data.length, name);
+    const data = await zipContent({ ...target, name });
+    const size = data instanceof Blob ? data.size : data.length;
+    assertZip32Size(size, name);
     assertZip32Size(offset, name);
+    const nameBytes = encoder.encode(name);
+    if (nameBytes.length > 0xffff) throw new Error('File name is too long for ZIP32');
+    let crc: number;
+    if (data instanceof Blob) {
+      crc = checksums.get(data) ?? crc32(new Uint8Array(await data.arrayBuffer()));
+      checksums.set(data, crc);
+    } else {
+      crc = crc32(data);
+    }
     const entry: ResolvedZipEntry = {
-      name,
-      nameBytes: encoder.encode(name),
-      data,
-      crc: crc32(data),
+      nameBytes,
+      size,
+      crc,
       offset,
       dosTime: timestamp.dosTime,
       dosDate: timestamp.dosDate,
     };
     const localHeader = writeLocalHeader(entry);
     parts.push(localHeader, data);
-    offset += localHeader.length + data.length;
+    offset += localHeader.length + size;
     entries.push(entry);
   }
 
@@ -180,7 +191,8 @@ export async function buildZipBlob(targets: ZipDownloadTarget[], mimeType = 'app
   const centralSize = offset - centralOffset;
   assertZip32Size(centralOffset, 'zip');
   assertZip32Size(centralSize, 'zip');
-  parts.push(...centralParts, writeEndOfCentralDirectory(entries.length, centralSize, centralOffset));
+  for (const part of centralParts) parts.push(part);
+  parts.push(writeEndOfCentralDirectory(entries.length, centralSize, centralOffset));
 
   return new Blob(parts, { type: mimeType });
 }

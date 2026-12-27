@@ -268,6 +268,28 @@ describe('downloadZip binary layout', () => {
 });
 
 describe('downloadZip content sources', () => {
+  it('reads a shared Word file once and stores a full entry in each group', async () => {
+    const paper = new Blob(['abc']);
+    const read = vi.spyOn(paper, 'arrayBuffer');
+    const { locals } = parseZip(await downloadZipBytes('papers.zip', [
+      { name: '一班/1.docx', content: paper },
+      { name: '实验组/1.docx', content: paper },
+    ]));
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(locals.map((item) => item.name)).toEqual(['一班/1.docx', '实验组/1.docx']);
+    for (const item of locals) {
+      expect([...item.data]).toEqual([97, 98, 99]);
+      expect(item.crc).toEqual(0x352441c2);
+    }
+  });
+
+  it('rejects unrepresentable file counts and path lengths before downloading', async () => {
+    const item = { name: 'a', content: '' };
+    await expect(downloadZip('large.zip', Array.from({ length: 65536 }, () => item))).rejects.toThrow('Too many files');
+    await expect(downloadZip('large.zip', [{ name: '组'.repeat(22000) }])).rejects.toThrow('too long');
+    expect(capturedBlobs).toHaveLength(0);
+  });
+
   it('produces identical entries for string, blob, arraybuffer and uint8array content', async () => {
     const raw = encoder.encode('abc');
     const bytes = await downloadZipBytes('forms.zip', [

@@ -5,19 +5,23 @@
 import { TEACH_KIND_ORDER } from '@hydrooj/common';
 import type { ProblemKind, TeachStatus } from '@hydrooj/common';
 import {
+  assignPool,
   insertItems,
   moveItem,
   paperAllowedKinds,
   paperIsGrouped,
   removeItem,
+  removePool,
   setDraw,
   setGroupScore,
   setItemScore,
   setItemSyncRawMax,
+  setPaperHint,
   setQuota,
   syncAllDriftedRawMax,
 } from '../paper';
 import type { PaperItem, PaperState, PaperTarget } from '../paper';
+import { convertQuotas, createPool, editPool } from '../paper-pools';
 
 export interface ComposeState {
   base: PaperState;
@@ -34,11 +38,18 @@ export type ComposeAction =
   | { type: 'setTarget'; target: number | null }
   | { type: 'toggleExcluded'; docId: number }
   | { type: 'setItemScore'; docId: number; score: number }
+  | { type: 'setPaperHint'; docId: number; mode: PaperItem['hintOverride'] }
   | { type: 'setGroupScore'; kind: ProblemKind; score: number }
   | { type: 'syncRawMax'; docId: number; sync: boolean }
   | { type: 'syncAllRawMax' }
   | { type: 'setQuota'; kind: ProblemKind; count: number }
   | { type: 'setDraw'; on: boolean }
+  | { type: 'convertQuotas' }
+  | { type: 'createPool'; kind: ProblemKind }
+  | { type: 'editPool'; id: string; patch: { name: string } | { count: number } }
+  | { type: 'removePool'; id: string }
+  | { type: 'assignPool'; docId: number; id: string | null }
+  | { type: 'selectMany'; ids: number[] }
   | { type: 'setActiveKind'; kind: ProblemKind }
   | { type: 'unlock' }
   | { type: 'select'; docId: number; on: boolean }
@@ -96,9 +107,18 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
   }
   switch (action.type) {
     case 'add':
-      return applyPaper(state, (paper) => insertItems(paper, action.items, action.target));
+      return applyPaper(state, (paper) => {
+        const next = insertItems(paper, action.items, action.target);
+        if (!action.target.poolId) return next;
+        const existing = new Set(paper.items.map((item) => item.docId));
+        const added = next.items.filter((item) => !existing.has(item.docId)).map((item) => item.docId);
+        return added.length ? assignPool(next, added, action.target.poolId, action.target.beforeDocId) : paper;
+      });
     case 'move':
-      return applyPaper(state, (paper) => moveItem(paper, action.docId, action.target, action.stageId));
+      return applyPaper(state, (paper) => {
+        return action.target.poolId === undefined ? moveItem(paper, action.docId, action.target, action.stageId)
+          : assignPool(paper, [action.docId], action.target.poolId, action.target.beforeDocId);
+      });
     case 'remove':
       return applyPaper(state, (paper) => removeItem(paper, action.docId, action.stageId));
     case 'setTarget':
@@ -107,6 +127,8 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
       return { ...state, current: { ...state.current, items: state.current.items.map((item) => item.docId === action.docId ? { ...item, excluded: !item.excluded } : item) } };
     case 'setItemScore':
       return applyPaper(state, (paper) => setItemScore(paper, action.docId, action.score));
+    case 'setPaperHint':
+      return applyPaper(state, (paper) => setPaperHint(paper, action.docId, action.mode));
     case 'setGroupScore':
       return applyPaper(state, (paper) => setGroupScore(paper, action.kind, action.score));
     case 'syncRawMax':
@@ -117,6 +139,22 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
       return applyPaper(state, (paper) => setQuota(paper, action.kind, action.count));
     case 'setDraw':
       return applyPaper(state, (paper) => setDraw(paper, action.on));
+    case 'convertQuotas':
+      return applyPaper(state, (paper) => {
+        const pools = convertQuotas(paper);
+        if (typeof pools === 'string') throw new TypeError(pools);
+        return { ...paper, pools, quotas: {} };
+      });
+    case 'createPool':
+      return applyPaper(state, (paper) => createPool(paper, action.kind));
+    case 'editPool':
+      return applyPaper(state, (paper) => editPool(paper, action.id, action.patch));
+    case 'removePool':
+      return applyPaper(state, (paper) => removePool(paper, action.id));
+    case 'assignPool':
+      return applyPaper(state, (paper) => assignPool(paper, [action.docId], action.id));
+    case 'selectMany':
+      return { ...state, selection: [...new Set([...state.selection, ...action.ids])] };
     case 'setActiveKind':
       if (state.activeKind === action.kind) return state;
       return { ...state, activeKind: action.kind };

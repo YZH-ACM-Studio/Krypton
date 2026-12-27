@@ -1,10 +1,12 @@
 import {
   isTeachCollaboratorPreset,
   parseProblemKind,
+  parseSetDrawPools,
   parseTeachType,
   SET_CODE_POLICIES,
   type ProblemKind,
   type SetCodePolicy,
+  type SetDrawPool,
   type TeachCollaboratorPreset,
   type TeachStatus,
   type TeachType,
@@ -73,6 +75,7 @@ export interface TeachNewPayload {
 }
 
 export interface TeachCopySource {
+  drawCount?: number | null;
   setPurpose: 'homework' | 'exam' | 'contest' | null;
   type: TeachType;
   id: string;
@@ -183,6 +186,9 @@ export interface TeachLinks {
 }
 
 export interface TeachPaper {
+  hintRevision?: number;
+  drawPools?: SetDrawPool[];
+  drawRounds?: number;
   target?: number | null;
   revision?: number;
   problems: TeachPaperProblem[];
@@ -192,6 +198,8 @@ export interface TeachPaper {
 
 export interface TeachPaperProblem {
   excluded?: boolean;
+  hintOverride?: 'on' | 'off';
+  compiledFill?: boolean;
   docId: number;
   pid: string;
   title: string;
@@ -815,6 +823,7 @@ function readCopySource(value: unknown, path: string): TeachCopySource {
     problems: readItems(record, 'problems', path, readCopyProblem),
     scores: readNumberMap(record, 'scores', path),
     examPaperQuotas: readQuotas(record, 'examPaperQuotas', path),
+    ...(Object.hasOwn(record, 'drawCount') ? { drawCount: readIntegerOrNull(record, 'drawCount', path) } : {}),
     stages: readItemsOrNull(record, 'stages', path, readStage),
     settings: readCopySettings(record, 'settings', path),
     unusablePids: readIntegers(record, 'unusablePids', path),
@@ -996,6 +1005,8 @@ function readPaperProblem(value: unknown, path: string): TeachPaperProblem {
     ...(rawMax === undefined ? {} : { rawMax }),
     ...(currentRawMax === undefined ? {} : { currentRawMax }),
     ...(Object.hasOwn(record, 'excluded') ? { excluded: readBoolean(record, 'excluded', path) } : {}),
+    ...(Object.hasOwn(record, 'hintOverride') ? { hintOverride: readUnion(record, 'hintOverride', path, ['on', 'off'] as const) } : {}),
+    ...(Object.hasOwn(record, 'compiledFill') ? { compiledFill: readBoolean(record, 'compiledFill', path) } : {}),
     hidden: readBoolean(record, 'hidden', path),
     mine: readBoolean(record, 'mine', path),
     difficulty: readFiniteOrNull(record, 'difficulty', path),
@@ -1005,11 +1016,19 @@ function readPaperProblem(value: unknown, path: string): TeachPaperProblem {
 function readPaper(record: JsonRecord, key: string, parent: string): TeachPaper {
   const path = join(parent, key);
   const source = readRecord(record, key, parent);
+  const quotas = readQuotas(source, 'examPaperQuotas', path);
+  const drawPools = Object.hasOwn(source, 'drawPools') ? parseSetDrawPools(source.drawPools) : undefined;
+  const drawRounds = Object.hasOwn(source, 'drawRounds') ? readInteger(source, 'drawRounds', path) : undefined;
+  if (drawPools && quotas !== null) throw new TypeError(`${path} cannot include both draw pools and quotas`);
+  if (drawRounds !== undefined && drawRounds < 1) throw new TypeError(`${path}.drawRounds must be positive`);
   return {
     ...(Object.hasOwn(source, 'revision') ? { revision: readInteger(source, 'revision', path), target: readFiniteOrNull(source, 'target', path) } : {}),
+    ...(Object.hasOwn(source, 'hintRevision') ? { hintRevision: readInteger(source, 'hintRevision', path) } : {}),
     problems: readItems(source, 'problems', path, readPaperProblem),
     stages: readItemsOrNull(source, 'stages', path, readStage),
-    examPaperQuotas: readQuotas(source, 'examPaperQuotas', path),
+    examPaperQuotas: quotas,
+    ...(drawPools ? { drawPools } : {}),
+    ...(drawRounds !== undefined ? { drawRounds } : {}),
   };
 }
 

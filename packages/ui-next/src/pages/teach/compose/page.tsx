@@ -127,6 +127,8 @@ function bankToPaper(item: BankRef): PaperItem {
     title: item.title,
     kind: item.kind,
     score: null,
+    // The bank supplies a judged maximum only for compiled program-fill items.
+    ...(item.kind === 'program_fill' && rawMax !== undefined ? { compiledFill: true } : {}),
     ...(rawMax === undefined ? {} : { rawMax, currentRawMax: rawMax }),
     hidden: item.hidden,
     stageId: null,
@@ -214,9 +216,13 @@ function dropTarget(
   if (overId.startsWith('paper:')) {
     const row = paper.items.find((item) => `paper:${paperItemKey(item)}` === overId);
     if (!row) return null;
-    return { beforeDocId: row.docId, stageId: row.stageId };
+    const pool = paper.pools?.find((entry) => entry.pids.includes(row.docId));
+    return { beforeDocId: row.docId, stageId: row.stageId, ...(paper.draw && paper.pools ? { poolId: pool?.id ?? null } : {}) };
   }
-  if (overId.startsWith('group:')) return { beforeDocId: null, stageId: stageFromGroup(overId, data) };
+  if (overId.startsWith('group:')) {
+    const poolId = isRecord(data) && (typeof data.poolId === 'string' || data.poolId === null) ? data.poolId : undefined;
+    return { beforeDocId: null, stageId: stageFromGroup(overId, data), poolId };
+  }
   // The pointer is in the column but not on a row. Append; a stage group in the same hit list wins.
   if (overId === 'paper-pane') return { beforeDocId: null, stageId: stageIdInCollisions(collisions) };
   return null;
@@ -358,6 +364,8 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   const selection = useMemo(() => new Set(state.selection), [state.selection]);
   const inPaper = useMemo(() => new Set(state.current.items.map((item) => item.docId)), [state.current.items]);
   const interactiveLocked = state.locked || saving;
+  const canDrawPools = state.current.revision !== undefined && state.current.setCodePolicy !== undefined && state.current.setCodePolicy !== 'acm';
+  const drawModeLocked = canDrawPools && payload.examStartedCount > 0;
   const paneState = interactiveLocked === state.locked ? state : { ...state, locked: true };
   const destination = domainPath(teachPath(container.type, container.id, 'problems'));
   const banner = state.locked
@@ -401,11 +409,28 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   function addBankItems(items: readonly BankRef[], target: PaperTarget, clearSelection: boolean) {
     const prev = projectedState();
     if (items.length === 0 || prev.locked) return;
+    if (target.poolId && !canDropIntoPool(prev.current, target.poolId, items)) return;
     const paperItems = items.map(bankToPaper);
     const action: ComposeAction = { type: 'add', items: paperItems, target };
+    const next = composeReducer(prev, action);
+    const added = next.current.items.length - prev.current.items.length;
+    if (added !== items.length) toast.info(`已加入 ${added} 道，跳过 ${items.length - added} 道重复题。`);
     applyEdit(action);
     if (clearSelection) dispatch({ type: 'clearSelection' });
-    outsideToast(prev, composeReducer(prev, action));
+    outsideToast(prev, next);
+  }
+
+  function canDropIntoPool(paper: PaperState, poolId: string, items: readonly { kind: ProblemKind }[]) {
+    const pool = paper.pools?.find((entry) => entry.id === poolId);
+    if (!pool) {
+      toast.error('该随机池已移除，请重新选择。');
+      return false;
+    }
+    if (items.some((item) => item.kind !== pool.kind)) {
+      toast.info(`此随机池只能加入${kindName(pool.kind)}。`);
+      return false;
+    }
+    return true;
   }
 
   function resolveBankRef(docId: number, data: unknown): BankRef | null {
@@ -455,6 +480,8 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
       return;
     }
     if (target === null || (target.beforeDocId === docId && (stageId === undefined || target.stageId === stageId))) return;
+    const source = paper.items.find((item) => item.docId === docId);
+    if (!source || (target.poolId && !canDropIntoPool(paper, target.poolId, [source]))) return;
     applyEdit({ type: 'move', docId, target, ...scope });
   }
 
@@ -712,7 +739,9 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
         delete nextItem.syncRawMax;
         return nextItem;
       });
-      const savedPaper = revision === undefined ? snapshot : { ...snapshot, revision, items: normalizedItems };
+      const savedPaper = revision === undefined ? snapshot : snapshot.setCodePolicy === 'acm'
+        ? { ...snapshot, hintEditor: { revision } }
+        : { ...snapshot, revision, items: normalizedItems, ...(snapshot.draw ? {} : { drawRounds: 1 }) };
       if (!mountedRef.current) return;
       const savedState = composeReducer(stateRef.current, { type: 'saved', paper: savedPaper });
       const pending = takePendingEdits(savedState);
@@ -737,6 +766,16 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   }
 
   const drawId = `teach-compose-draw-${container.id}`;
+
+  async function toggleDraw(on: boolean) {
+    if (canDrawPools && !on && (state.current.pools?.length || Object.keys(state.current.quotas).length)) {
+      const confirmed = await confirmDialog('关闭后会移除池和抽题配额，所有未剔除的题目都会出现在每份试卷中。', {
+        title: '关闭随机抽题？', confirmLabel: '转为固定题',
+      });
+      if (!confirmed || !mountedRef.current) return;
+    }
+    dispatch({ type: 'setDraw', on });
+  }
 
   return (
     <Workspace>
@@ -776,14 +815,14 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
         </Button>
         <span className="min-w-0 truncate text-sm font-semibold text-fg">{container.title}</span>
         <Badge variant="outline" size="sm" className="shrink-0">{purposeLabel}</Badge>
-        {container.type === 'exam' && container.setPublication == null ? (
+        {canDrawPools || (container.type === 'exam' && container.setPublication == null) ? (
           <label htmlFor={drawId} className="inline-flex shrink-0 items-center gap-2 text-sm text-fg">
             <Switch
               id={drawId}
               size="sm"
               checked={state.current.draw}
-              disabled={interactiveLocked}
-              onCheckedChange={(on) => dispatch({ type: 'setDraw', on })}
+              disabled={interactiveLocked || drawModeLocked}
+              onCheckedChange={(on) => { void toggleDraw(on); }}
             />
             随机抽题
           </label>
@@ -838,11 +877,13 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
                 locked={interactiveLocked}
                 inPaper={inPaper}
                 selection={selection}
+                pools={state.current.draw ? state.current.pools : undefined}
+                onSelectMany={canDrawPools ? (ids) => dispatch({ type: 'selectMany', ids }) : undefined}
                 onToggleSelect={(docId, on) => dispatch({ type: 'select', docId, on })}
                 onClearSelection={() => dispatch({ type: 'clearSelection' })}
-                onAdd={(items) => {
+                onAdd={(items, poolId) => {
                   remember(items);
-                  addBankItems(items, EMPTY_TARGET, true);
+                  addBankItems(items, poolId ? { ...EMPTY_TARGET, poolId } : EMPTY_TARGET, true);
                 }}
                 onCreateObjective={(kind, node) => setSheet({ kind, nodeId: node?.nodeId ?? null })}
                 onItemsLoaded={remember}
@@ -852,7 +893,7 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
           </div>
           <PaperColumn shown={pane === 'paper'}>
             <div className="min-h-0 w-full flex-1">
-              <PaperPane state={paneState} dispatch={dispatch} />
+              <PaperPane state={paneState} dispatch={dispatch} drawModeLocked={drawModeLocked} />
             </div>
           </PaperColumn>
         </div>

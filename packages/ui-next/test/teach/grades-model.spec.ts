@@ -525,6 +525,31 @@ describe('teach grades model', () => {
     expect(exported?.[2]).not.toContain('次');
   });
 
+  it('shows the issued maximum and late count for drawn homework without summing all candidates', () => {
+    const paper = paperFromPayload({
+      problems: [problem(201, 'single', 4), problem(202, 'single', 5), problem(203, 'single', 5)],
+      stages: null, examPaperQuotas: null, drawPools: [{ id: 'a', name: '数组', kind: 'single', pids: [202, 203], count: 1 }],
+    }, { type: 'homework', rule: 'homework', setCodePolicy: 'highest' });
+    const table = gradesFor({
+      type: 'homework', rule: 'homework', paper,
+      participants: people([
+        person({ uid: 1, studentId: '001', realName: '学生甲', finalizedAt: '2026-10-24T07:00:00.000Z', problems: { 202: { submits: 1, late: true } } }),
+        person({ uid: 2, studentId: '002', realName: '学生乙' }),
+      ]),
+      board: scoreboard([
+        [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total Score' }],
+        [{ type: 'rank', value: '1' }, { type: 'user', value: 'student', raw: 1 }, { type: 'total_score', value: 9 }],
+      ]),
+      roster: null, groupsById: new Map(),
+    });
+    expect(headers(table.columns)).toEqual(['学号', '姓名', '用户组', '总分', '状态', '迟交']);
+    const submitted = rowNamed(table.rows, '学生甲');
+    expect(cellText(submitted, table.columns, '总分')).toBe('9');
+    expect(toneAt(submitted, table.columns, '总分')).toBe('success');
+    expect(cellText(submitted, table.columns, '迟交')).toBe('1');
+    expect(cellText(rowNamed(table.rows, '学生乙'), table.columns, '状态')).toBe('未开始');
+  });
+
   it('hides kind columns when the exam draws questions', () => {
     const table = gradesFor({
       type: 'exam',

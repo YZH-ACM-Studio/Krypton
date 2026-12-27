@@ -2,12 +2,15 @@
  * Pure paper model shared by the read-only problems tab and the composer.
  * Mutations return a new state and normalize it; they do not mutate the input.
  */
-import { drawnPaperRange, roundPaperPoints, TEACH_ALLOWED_KINDS, TEACH_KIND_ORDER, isTeachGroupedByKind, ptaLabel, validPaperPoints } from '@hydrooj/common';
-import type { ProblemKind, SetCodePolicy, TeachType } from '@hydrooj/common';
+import { assertSetDrawPools, drawnPaperRange, roundPaperPoints, setDrawCount, TEACH_ALLOWED_KINDS, TEACH_KIND_ORDER, isTeachGroupedByKind, ptaLabel, validPaperPoints } from '@hydrooj/common';
+import type { ProblemKind, SetCodePolicy, SetDrawPool, TeachType } from '@hydrooj/common';
+import { draftDraw, poolIndex } from './paper-pools';
 import type { TeachContainerSummary, TeachPaper } from './model';
 
 export interface PaperItem {
   excluded?: boolean;
+  hintOverride?: 'on' | 'off';
+  compiledFill?: boolean;
   docId: number;
   pid: string;
   title: string;
@@ -29,6 +32,8 @@ export interface PaperStage {
 
 export interface PaperState {
   revision?: number;
+  /** The points editor owns its revision. ACM-scored sets pass it separately. */
+  hintEditor?: { revision?: number };
   target?: number | null;
   type: TeachType;
   rule: string;
@@ -36,15 +41,18 @@ export interface PaperState {
   items: PaperItem[];
   stages: PaperStage[] | null;
   draw: boolean;
+  pools?: SetDrawPool[];
+  drawRounds?: number;
   quotas: Partial<Record<ProblemKind, number>>;
 }
 
 export interface PaperTarget {
   beforeDocId: number | null;
   stageId: number | null;
+  poolId?: string | null;
 }
 
-type PaperIssueCode = 'quota_exceeds_pool' | 'mixed_scores_in_draw' | 'quota_invalid';
+type PaperIssueCode = 'quota_exceeds_pool' | 'mixed_scores_in_draw' | 'quota_invalid' | 'pool_required' | 'pool_name_required';
 
 export interface PaperIssue {
   kind: ProblemKind | null;
@@ -73,6 +81,8 @@ function copyItem(item: PaperItem): PaperItem {
     pid: item.pid,
     title: item.title,
     kind: item.kind,
+    ...(item.hintOverride ? { hintOverride: item.hintOverride } : {}),
+    ...(item.compiledFill ? { compiledFill: true } : {}),
     ...(item.excluded ? { excluded: true } : {}),
     score: item.score,
     ...(item.rawMax === undefined ? {} : { rawMax: item.rawMax }),
@@ -86,6 +96,28 @@ function copyItem(item: PaperItem): PaperItem {
 
 export function isCodeScaleKind(kind: ProblemKind): boolean {
   return kind === 'programming' || kind === 'function' || kind === 'program_fill';
+}
+
+export function canEditPaperHint(item: PaperItem): boolean {
+  return item.kind === 'programming' || item.kind === 'function' || (item.kind === 'program_fill' && item.compiledFill === true);
+}
+
+export function setPaperHint(paper: PaperState, docId: number, mode: PaperItem['hintOverride']): PaperState {
+  const selected = requireItem(paper, docId);
+  if (!paper.hintEditor || !canEditPaperHint(selected) || selected.excluded) throw new TypeError('paper_hint_unavailable');
+  if (mode === selected.hintOverride) return paper;
+  const next = { ...selected };
+  if (mode === undefined) delete next.hintOverride;
+  else next.hintOverride = mode;
+  return { ...paper, items: paper.items.map((item) => item === selected ? next : item) };
+}
+
+export function paperHintOverrides(paper: PaperState): Record<number, 'on' | 'off'> {
+  const result: Record<number, 'on' | 'off'> = {};
+  for (const item of paper.items) {
+    if (item.hintOverride !== undefined) result[item.docId] = item.hintOverride;
+  }
+  return result;
 }
 
 export function itemHasRawMaxDrift(item: Pick<PaperItem, 'excluded' | 'rawMax' | 'currentRawMax'>): boolean {
@@ -127,6 +159,11 @@ function stableSort(items: readonly PaperItem[], rankOf: (item: PaperItem) => nu
 
 function normalizeItems(state: PaperState, items: readonly PaperItem[]): PaperItem[] {
   const copied = items.map(copyItem);
+  if (state.pools?.length) {
+    const membership = poolIndex(state.pools);
+    const stride = state.pools.length + 1;
+    return stableSort(copied, (item) => kindRank(item.kind) * stride + (membership.get(item.docId) ?? -1) + 1);
+  }
   if (paperIsGrouped(state)) return stableSort(copied, (item) => kindRank(item.kind));
   if (state.type !== 'practice') return copied;
   const stages = state.stages ?? [];
@@ -147,6 +184,15 @@ function finish(state: PaperState, items: readonly PaperItem[], patch?: Partial<
     quotas: copyQuotas(patch?.quotas ?? state.quotas),
   };
   next.items = normalizeItems(next, items);
+  if (next.pools?.length) {
+    const membership = poolIndex(next.pools);
+    const pools = next.pools.map((pool) => ({ ...pool, pids: [] as number[] }));
+    for (const item of next.items) {
+      const index = membership.get(item.docId);
+      if (index !== undefined) pools[index]!.pids.push(item.docId);
+    }
+    next.pools = pools;
+  }
   return next;
 }
 
@@ -261,6 +307,9 @@ function letterLabel(position: number): string {
 }
 
 function drawnCount(state: PaperState): number {
+  if (state.pools) {
+    return setDrawCount(draftDraw(state), state.items.filter((item) => !item.excluded).map((item) => item.docId));
+  }
   const counts = countByKind(state.items.filter((item) => !item.excluded));
   let total = 0;
   for (const kind of TEACH_KIND_ORDER) {
@@ -303,7 +352,8 @@ export function paperAllowedKinds(state: PaperState): readonly ProblemKind[] {
   return state.setCodePolicy !== undefined ? TEACH_KIND_ORDER : TEACH_ALLOWED_KINDS[state.type];
 }
 
-export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContainerSummary, 'type' | 'rule' | 'setCodePolicy'>): PaperState {
+export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContainerSummary, 'type' | 'rule' | 'setCodePolicy' | 'setPurpose'>): PaperState {
+  const purpose = container.setPurpose ?? container.rule;
   const practice = container.type === 'practice';
   const stages = practice && paper.stages
     ? paper.stages.map((stage) => ({
@@ -317,6 +367,8 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
     pid: problem.pid,
     title: problem.title,
     kind: problem.kind,
+    ...(problem.hintOverride ? { hintOverride: problem.hintOverride } : {}),
+    ...(problem.compiledFill ? { compiledFill: true } : {}),
     score: problem.score,
     ...(problem.rawMax === undefined ? {} : { rawMax: problem.rawMax }),
     ...(problem.currentRawMax === undefined ? {} : { currentRawMax: problem.currentRawMax }),
@@ -346,14 +398,26 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
   } else {
     items = paper.problems.map((problem) => problemItem(problem, null));
   }
+  if (paper.drawPools) {
+    if (container.setCodePolicy == null || container.setCodePolicy === 'acm') throw new TypeError('paper_pool_mode_invalid');
+    assertSetDrawPools(
+      paper.drawPools,
+      items.map((item) => item.docId),
+      new Map(items.map((item) => [item.docId, item.kind])),
+      Object.fromEntries(items.map((item) => [item.docId, item.score])),
+    );
+  }
   return {
     ...(paper.revision === undefined ? {} : { revision: paper.revision, target: paper.target ?? null }),
+    ...(purpose === 'homework' || purpose === 'exam' ? { hintEditor: { revision: paper.hintRevision } } : {}),
     type: container.type,
     rule: container.rule,
     ...(container.setCodePolicy != null ? { setCodePolicy: container.setCodePolicy } : {}),
     items,
     stages,
-    draw: paper.examPaperQuotas !== null,
+    draw: paper.examPaperQuotas !== null || paper.drawPools !== undefined,
+    ...(paper.drawPools ? { pools: paper.drawPools } : {}),
+    ...(paper.drawRounds !== undefined ? { drawRounds: paper.drawRounds } : {}),
     quotas: paper.examPaperQuotas === null ? {} : { ...paper.examPaperQuotas },
   };
 }
@@ -420,10 +484,39 @@ export function removeItem(state: PaperState, docId: number, stageId?: number | 
   return finish(state, state.items.filter((item) => item !== removed));
 }
 
+export function assignPool(state: PaperState, ids: readonly number[], poolId: string | null, beforeDocId?: number | null): PaperState {
+  if (!state.draw || !state.pools) throw new TypeError('paper_pool_mode_required');
+  const target = state.pools.find((pool) => pool.id === poolId);
+  if (poolId !== null && !target) throw new TypeError('paper_pool_missing');
+  const moving = new Set(ids);
+  const items = state.items.filter((item) => moving.has(item.docId));
+  if (items.length !== moving.size || (target && items.some((item) => item.kind !== target.kind))) {
+    throw new TypeError('paper_pool_invalid_items');
+  }
+  const pools = state.pools.map((pool) => {
+    const pids = pool.pids.filter((pid) => !moving.has(pid));
+    return { ...pool, pids: pool === target ? [...pids, ...moving] : pids };
+  });
+  const first = target?.pids[0];
+  const score = first !== undefined ? requireItem(state, first).score : items[0]?.score;
+  const remaining = state.items.filter((item) => !moving.has(item.docId));
+  const index = remaining.findIndex((item) => item.docId === beforeDocId);
+  const placed = items.map((item) => target && score != null ? { ...item, score } : item);
+  remaining.splice(index < 0 ? remaining.length : index, 0, ...placed);
+  return finish({ ...state, pools }, remaining);
+}
+
+export function removePool(state: PaperState, poolId: string): PaperState {
+  if (!state.pools?.some((pool) => pool.id === poolId)) throw new TypeError('paper_pool_missing');
+  const pools = state.pools.filter((pool) => pool.id !== poolId);
+  return finish({ ...state, pools }, state.items);
+}
+
 export function setItemScore(state: PaperState, docId: number, score: number): PaperState {
   assertScore(score, state.setCodePolicy !== undefined);
   requireItem(state, docId);
-  return { ...state, items: state.items.map((item) => (item.docId === docId ? { ...item, score } : item)) };
+  const ids = new Set(state.pools?.find((pool) => pool.pids.includes(docId))?.pids ?? [docId]);
+  return { ...state, items: state.items.map((item) => (ids.has(item.docId) ? { ...item, score } : item)) };
 }
 
 export function setItemSyncRawMax(state: PaperState, docId: number, sync: boolean): PaperState {
@@ -453,7 +546,8 @@ export function syncAllDriftedRawMax(state: PaperState): PaperState {
 
 export function setGroupScore(state: PaperState, kind: ProblemKind, score: number): PaperState {
   assertScore(score, state.setCodePolicy !== undefined);
-  return { ...state, items: state.items.map((item) => (item.kind === kind && !item.excluded ? { ...item, score } : item)) };
+  const pooled = poolIndex(state.pools ?? []);
+  return { ...state, items: state.items.map((item) => (item.kind === kind && !item.excluded && !pooled.has(item.docId) ? { ...item, score } : item)) };
 }
 
 export function setQuota(state: PaperState, kind: ProblemKind, count: number): PaperState {
@@ -462,6 +556,11 @@ export function setQuota(state: PaperState, kind: ProblemKind, count: number): P
 }
 
 export function setDraw(state: PaperState, on: boolean): PaperState {
+  if (state.setCodePolicy !== undefined) {
+    if (state.setCodePolicy === 'acm') throw new TypeError('set_config_acm_draw');
+    if (state.draw === on) return state;
+    return { ...state, draw: on, quotas: {}, pools: [] };
+  }
   const quotas = on && Object.keys(state.quotas).length === 0 ? wholePoolQuotas(state.items) : state.quotas;
   return finish(state, state.items, { draw: on, quotas });
 }
@@ -480,6 +579,7 @@ export function paperScores(state: PaperState): Record<number, number> | null {
 }
 
 export function paperQuotas(state: PaperState): Partial<Record<ProblemKind, number>> | null {
+  if (state.pools) return null;
   if ((state.type !== 'exam' && state.setCodePolicy === undefined) || !state.draw) return null;
   const counts = countByKind(state.items.filter((item) => !item.excluded));
   const quotas: Partial<Record<ProblemKind, number>> = {};
@@ -521,13 +621,16 @@ export function paperNumbering(state: PaperState): Map<number, string> {
 
 export function configuredPaperRange(state: PaperState) {
   return drawnPaperRange(state.items.filter((item) => !item.excluded && item.score !== null)
-    .map((item) => ({ kind: item.kind, points: item.score! })), paperQuotas(state));
+    .map((item) => ({ pid: item.docId, kind: item.kind, points: item.score! })), paperQuotas(state), state.draw ? state.pools : undefined);
 }
 
 /** Show the range for mixed-score draws and the subtotal for a fixed group. */
 export function groupPointTotal(state: PaperState, kind: ProblemKind, items: readonly PaperItem[]): string {
-  const range = drawnPaperRange(items.filter((item) => !item.excluded && item.score !== null)
-    .map((item) => ({ kind, points: item.score! })), state.draw ? { [kind]: state.quotas[kind] ?? 0 } : null);
+  const range = drawnPaperRange(
+    items.filter((item) => !item.excluded && item.score !== null).map((item) => ({ pid: item.docId, kind, points: item.score! })),
+    state.draw && !state.pools ? { [kind]: state.quotas[kind] ?? 0 } : null,
+    state.draw ? state.pools?.filter((pool) => pool.kind === kind) : undefined,
+  );
   if (!range) return '—';
   return range.min === range.max ? String(range.min) : `${range.min}–${range.max}`;
 }
@@ -583,6 +686,10 @@ export function paperSummary(state: PaperState): string {
 
 export function paperIssues(state: PaperState): PaperIssue[] {
   if ((state.type !== 'exam' && state.setCodePolicy === undefined) || !state.draw) return [];
+  if (state.pools) {
+    if (state.pools.length === 0) return [{ kind: null, issue: 'pool_required' }];
+    return state.pools.filter((pool) => !pool.name.trim()).map((pool) => ({ kind: pool.kind, issue: 'pool_name_required' }));
+  }
   const counts = countByKind(state.items.filter((item) => !item.excluded));
   const groups = itemsByKind(state.items.filter((item) => !item.excluded));
   const issues: PaperIssue[] = [];
@@ -653,14 +760,15 @@ export function paperChangeCount(base: PaperState, next: PaperState): number {
   for (const item of next.items) {
     const previous = baseById.get(paperItemKey(item));
     if (!previous) continue;
-    if (previous.score !== item.score || Boolean(previous.excluded) !== Boolean(item.excluded)
+    if (previous.score !== item.score || previous.hintOverride !== item.hintOverride || Boolean(previous.excluded) !== Boolean(item.excluded)
       || Boolean(previous.syncRawMax) !== Boolean(item.syncRawMax)) scoreChanges += 1;
   }
   const baseOrder = base.items.map(paperItemKey).filter((key) => nextIds.has(key));
   const nextOrder = next.items.map(paperItemKey).filter((key) => baseIds.has(key));
   const orderChanged = baseOrder.length !== nextOrder.length || baseOrder.some((docId, index) => docId !== nextOrder[index]);
   if (base.target !== next.target) scoreChanges += 1;
-  const drawChanged = base.draw === next.draw ? 0 : 1;
+  const drawChanged = base.draw !== next.draw
+    || (base.draw && JSON.stringify(base.pools) !== JSON.stringify(next.pools)) ? 1 : 0;
   // Order and stage membership share one structural bit, so one move counts as 1.
   const structureChanged = orderChanged || moves > 0 ? 1 : 0;
   return added + removed + scoreChanges + structureChanged + quotaChangedCount(base.quotas, next.quotas) + drawChanged + stageChangeCount(base.stages, next.stages);

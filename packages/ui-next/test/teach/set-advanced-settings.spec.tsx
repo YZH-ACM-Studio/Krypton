@@ -286,7 +286,7 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson.mock.calls[0][1].lockAt).toBe('2099-11-20T10:00:12.345Z');
   });
-  it('defers autosave with a gentle hint while draw quotas, title, or time window are incomplete and keeps dirty=true', async () => {
+  it('defers autosave with a gentle hint while title or time window is incomplete and keeps dirty=true', async () => {
     const onDirtyChange = vi.fn<(dirty: boolean) => void>();
     render(<SetAdvancedSettings type="homework" id="abc" onDirtyChange={onDirtyChange} />);
     const user = userEvent.setup();
@@ -319,20 +319,27 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson).toHaveBeenCalledTimes(2);
 
-    // 3. Enabled random draw with empty quotas: defers autosave until at least one quota is filled.
     await user.click(screen.getByRole('tab', { name: '高级规则' }));
-    await user.click(screen.getByRole('switch', { name: '启用随机抽题' }));
-    expect(screen.getByRole('status')).toHaveTextContent('待补全后自动保存');
-    expect(screen.getByText(/请至少填写一种题型的抽取数量/)).toBeVisible();
-    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(screen.queryByRole('switch', { name: '启用随机抽题' })).toBeNull();
+    expect(screen.queryByLabelText('编程题抽取数量')).toBeNull();
+    expect(screen.getByText(/请在「编辑题目」中设置随机池和抽题数量/)).toBeVisible();
     expect(transport.postJson).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole('alert')).toBeNull();
-
-    fireEvent.change(screen.getByLabelText('编程题抽取数量'), { target: { value: '2' } });
+  });
+  it('preserves the composed pool on retake setting changes and links back to problems', async () => {
+    const initial = response();
+    const pools = [{ id: 's1', kind: 'single', name: '数组', count: 1, pids: [11, 12] }];
+    const draw = { enabled: true, pools, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: true };
+    transport.getJson.mockResolvedValue({ ...initial, settings: { ...initial.settings, draw } });
+    const navigate = vi.fn();
+    render(<SetAdvancedSettings type="homework" id="abc" onNavigateTab={navigate} />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: '高级规则' }));
+    expect(screen.getByText(/已设置 1 个随机池/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '前往题目' }));
+    expect(navigate).toHaveBeenCalledWith('problems');
+    await user.click(screen.getByRole('switch', { name: '不同轮次允许重复题目' }));
     await saved();
-    expect(transport.postJson).toHaveBeenCalledTimes(3);
-    expect(transport.postJson.mock.calls[2][1].settings.draw).toMatchObject({ enabled: true, quotas: { programming: 2 } });
+    expect(transport.postJson.mock.calls[0][1].settings.draw).toEqual({ ...draw, allowRepeatAcrossRounds: false });
   });
 });
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { TEACH_KIND_ORDER } from '@hydrooj/common';
+import { roundPaperPoints, TEACH_KIND_ORDER } from '@hydrooj/common';
 import type { ProblemKind } from '@hydrooj/common';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -17,6 +17,7 @@ import {
   paperNumbering,
 } from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
+import { poolSections, poolShortages } from './paper-pools';
 
 const HEADER_CLASS = 'flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm tabular';
 const EMPTY_TITLE = '还没有题目';
@@ -32,7 +33,7 @@ export function PaperView({
   activeKind: ProblemKind | null;
   onActiveKindChange: (kind: ProblemKind) => void;
 }) {
-  if (state.items.length === 0) return <PaperEmpty />;
+  if (state.items.length === 0 && !state.pools?.length) return <PaperEmpty />;
   const driftedCount = paperIsScored(state) ? state.items.filter((item) => itemHasRawMaxDrift(item)).length : 0;
   const content = paperIsGrouped(state)
     ? <GroupedPaper state={state} activeKind={activeKind} onActiveKindChange={onActiveKindChange} />
@@ -63,7 +64,7 @@ function GroupedPaper({
   activeKind: ProblemKind | null;
   onActiveKindChange: (kind: ProblemKind) => void;
 }) {
-  const occupied = occupiedKinds(state.items);
+  const occupied = occupiedKinds(state.items, state.pools?.map((pool) => pool.kind));
   const shown = shownKind(occupied, activeKind);
   const reported = useRef<ProblemKind | null>(null);
   useEffect(() => {
@@ -78,21 +79,39 @@ function GroupedPaper({
   }, [shown, activeKind, onActiveKindChange]);
 
   if (shown === null) return <PaperEmpty />;
-  const items = state.items.filter((item) => item.kind === shown);
+  const numbers = paperNumbering(state);
+  const shortages = poolShortages(state);
   const counts: Partial<Record<ProblemKind, number>> = {};
   for (const kind of occupied) counts[kind] = state.items.filter((item) => item.kind === kind).length;
   return (
     <div className="grid min-w-0 gap-3">
+      {shortages.length ? <Alert tone="warning">{shortages.join('，')}。</Alert> : null}
       <KindTabs
         kinds={occupied}
         counts={counts}
         value={shown}
         onValueChange={onActiveKindChange}
       />
-      <Panel flush>
-        <GroupHeader state={state} kind={shown} items={items} />
-        <ProblemRows items={items} numbers={paperNumbering(state)} showKind={false} showScore={paperIsScored(state)} />
-      </Panel>
+      {poolSections(state, shown).map(({ pool, items }) => {
+        const active = items.filter((item) => !item.excluded);
+        const points = active[0]?.score;
+        const subtotal = pool ? (points != null && active.length >= pool.count ? roundPaperPoints(points * pool.count) : '—')
+          : roundPaperPoints(sumScores(active));
+        if (state.pools?.length && !pool && !items.length) return null;
+        return (
+          <Panel key={pool ? `pool:${pool.id}` : shown} flush>
+            {state.pools?.length ? (
+              <div className={HEADER_CLASS}>
+                <span className="font-medium">{pool?.name ?? '固定题区'}</span>
+                <span>{pool ? `候选 ${active.length} 道，每人抽 ${pool.count} 道` : `共 ${active.length} 道`}</span>
+                {pool && points != null ? <span>{`每题 ${points} 分`}</span> : null}
+                <span>{`小计 ${subtotal} 分`}</span>
+              </div>
+            ) : <GroupHeader state={state} kind={shown} items={items} />}
+            <ProblemRows items={items} numbers={numbers} showKind={false} showScore={paperIsScored(state)} />
+          </Panel>
+        );
+      })}
     </div>
   );
 }
@@ -217,8 +236,8 @@ function ProblemRows({
   );
 }
 
-function occupiedKinds(items: readonly PaperItem[]): ProblemKind[] {
-  const present = new Set<ProblemKind>();
+function occupiedKinds(items: readonly PaperItem[], poolKinds?: ProblemKind[]): ProblemKind[] {
+  const present = new Set<ProblemKind>(poolKinds);
   for (const item of items) {
     if (!TEACH_KIND_ORDER.includes(item.kind)) throw new TypeError(`paper_kind_invalid:${String(item.kind)}`);
     present.add(item.kind);

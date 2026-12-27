@@ -58,6 +58,7 @@ export function teachSetTypeLabel(type: TeachType, rule: string, purpose?: 'home
 
 function problemCountText(source: TeachCopySource): string {
   const pool = source.problems.length;
+  if (source.drawCount != null) return `题库 ${pool} 道，每人 ${source.drawCount} 道`;
   if (source.examPaperQuotas === null) return `${pool} 道`;
   let each = 0;
   for (const value of Object.values(source.examPaperQuotas)) {

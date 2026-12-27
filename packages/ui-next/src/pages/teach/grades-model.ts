@@ -543,9 +543,7 @@ interface MatrixColumn {
 }
 
 function usesGradeMatrix(type: TeachType, paper: PaperState, acm: boolean): boolean {
-  if (acm) return false;
-  if (type === 'homework') return true;
-  return type === 'exam' && !paper.draw;
+  return !acm && !paper.draw && (type === 'homework' || type === 'exam');
 }
 
 function problemFacts(person: TeachParticipant | null): Record<string, ProblemFact> {
@@ -632,10 +630,10 @@ function handInText(person: TeachParticipant | null): string {
   return formatSubmitAt(person.finalizedAt);
 }
 
-function attemptStatus(person: TeachParticipant | null): string {
+function attemptStatus(person: TeachParticipant | null, type: TeachType): string {
   if (person?.finalizedAt) return '已交卷';
   if (person?.startAt) return '作答中';
-  return '未开考';
+  return type === 'homework' ? '未开始' : '未开考';
 }
 
 function totalPresentation(row: ScoreboardRow | null, full: number | null): { text: string; tone: Tone } {
@@ -744,8 +742,9 @@ function contestColumns(
     columns.push({ key: 'rank', header: '#', align: 'center' }, ...problemColumns, { key: 'penalty', header: `通过 ${DOT} 罚时`, align: 'center' });
     return columns;
   }
-  if (type === 'exam' && paper.draw) {
+  if (paper.draw) {
     columns.push({ key: 'total', header: '总分', align: 'center' }, { key: 'status', header: '状态', align: 'left' });
+    if (type === 'homework') columns.push({ key: 'late', header: '迟交', align: 'center' });
     return columns;
   }
   columns.push({ key: 'rank', header: '#', align: 'center' }, ...problemColumns, { key: 'total', header: '总分', align: 'center' });
@@ -808,9 +807,12 @@ function contestEntries(
     entries.push({ key: 'penalty', text: penaltyText(draft.board), tone: null });
     return entries;
   }
-  if (type === 'exam' && paper.draw) {
+  if (paper.draw) {
     const total = totalPresentation(draft.board, fullScore);
-    entries.push({ key: 'total', text: total.text, tone: total.tone }, { key: 'status', text: attemptStatus(draft.participant), tone: null });
+    entries.push({ key: 'total', text: total.text, tone: total.tone }, { key: 'status', text: attemptStatus(draft.participant, type), tone: null });
+    if (type === 'homework') {
+      entries.push({ key: 'late', text: String(lateProblemCount(paper.items, problemFacts(draft.participant))), tone: null });
+    }
     return entries;
   }
   entries.push({ key: 'rank', text: draft.board ? draft.rank || DASH : DASH, tone: null });

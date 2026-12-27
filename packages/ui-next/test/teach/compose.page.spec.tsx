@@ -646,6 +646,26 @@ afterEach(async () => {
 });
 
 describe('teach compose page', () => {
+  it('chooses the three test-point hint modes per problem and sends only explicit changes in a legacy homework', async () => {
+    const { user } = renderCompose(twoProblemHomework());
+    const first = screen.getByRole('combobox', { name: `${FIRST_PID} 测试点提示` });
+    const second = screen.getByRole('combobox', { name: `${SECOND_PID} 测试点提示` });
+    expect(first).toHaveTextContent('跟随题库');
+    await user.click(first);
+    await user.click(await screen.findByRole('option', { name: /开启/ }));
+    expect(first).toHaveTextContent('开启');
+    expect(second).toHaveTextContent('跟随题库');
+    await user.click(second);
+    await user.click(await screen.findByRole('option', { name: /关闭/ }));
+    await user.click(first);
+    await user.click(await screen.findByRole('option', { name: /跟随题库/ }));
+    expect(unsavedNotice()).toHaveTextContent(ONE_CHANGE);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(unsavedNotice()).toHaveTextContent(ZERO_CHANGES));
+    const post = editCalls().find((call) => call.method === 'POST');
+    expect(new URLSearchParams(post?.body).get('hintOverrides')).toEqual(JSON.stringify({ [SECOND_DOC]: 'off' }));
+  });
+
   it('moves and removes a chapter reference without touching the same problem in another chapter', async () => {
     const base = container({ type: 'homework', id: HOMEWORK_ID, rule: 'homework', title: '跨章练习', status: 'upcoming' });
     const shared = paperProblem(2854, 'P2854', '跨章题目', 'programming', null);

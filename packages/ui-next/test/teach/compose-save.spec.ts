@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDraftConfig, type ProblemKind, type TeachType } from '@hydrooj/common';
 import { saveComposition } from '@/pages/teach/compose/save';
 import { parseContestSnapshot, parseHomeworkSnapshot, parsePracticeSnapshot } from '@/pages/teach/legacy-forms';
-import { paperFromPayload, paperIssues, paperQuotas, paperScores } from '@/pages/teach/paper';
+import { paperChangeCount, paperFromPayload, paperIssues, paperQuotas, paperScores, setPaperHint, setItemScore } from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
 
 const transport = vi.hoisted(() => ({
@@ -183,6 +183,56 @@ describe('compose save', () => {
     transport.reason.mockReset();
     transport.getJson.mockReset();
     transport.postForm.mockReset();
+  });
+
+  it('saves overrides only on the selected exam, preserving them across edits and explicitly clearing the last one', async () => {
+    const row = (docId: number, kind: ProblemKind) => ({
+      ...item(docId, kind, 10), mine: false, difficulty: null,
+    });
+    const source = {
+      revision: 2, target: null, stages: null, examPaperQuotas: null,
+      problems: [
+        { ...row(1, 'function'), hintOverride: 'off' as const },
+        { ...row(2, 'program_fill'), compiledFill: true },
+        row(3, 'program_fill'),
+      ],
+    };
+    const container = { type: 'exam' as const, rule: 'contest', setPurpose: 'exam' as const, setCodePolicy: 'highest' as const };
+    const paper = paperFromPayload(source, container);
+    const next = setPaperHint(paper, 2, 'on');
+    expect(paperChangeCount(paper, next)).toBe(1);
+    expect(paper.items[1]?.hintOverride).toBeUndefined();
+    expect(() => setPaperHint(paper, 3, 'on')).toThrow('paper_hint_unavailable');
+    const contest = paperFromPayload(source, { ...container, setPurpose: 'contest' });
+    expect(() => setPaperHint(contest, 1, 'off')).toThrow('paper_hint_unavailable');
+    allowSave({});
+    await saveComposition({ type: 'exam', id: ROUTE_ID, current: setItemScore(next, 2, 12) });
+    expect(JSON.parse(requiredParam(postedForm(false).body, 'paperEdit'))).toMatchObject({
+      revision: 2, hintOverrides: { 1: 'off', 2: 'on' }, points: { 1: 10, 2: 12, 3: 10 },
+    });
+    transport.postForm.mockClear();
+    await saveComposition({ type: 'exam', id: ROUTE_ID, current: setPaperHint(paper, 1, undefined) });
+    expect(JSON.parse(requiredParam(postedForm(false).body, 'paperEdit')).hintOverrides).toEqual({});
+  });
+
+  it('carries the hint revision without posting scores for an ACM-scored exam', async () => {
+    const payload = contestPayload('contest', null);
+    const doc = payload.tdoc;
+    if (typeof doc !== 'object' || doc === null) throw new Error('missing contest document');
+    const config = createDraftConfig('exam');
+    config.settings.codePolicy = 'acm';
+    Reflect.set(doc, 'setConfig', config);
+    const paper = paperFromPayload({
+      hintRevision: config.revision, stages: null, examPaperQuotas: null,
+      problems: [{ ...item(8, 'programming', null), mine: false, difficulty: null }],
+    }, { type: 'exam', rule: 'contest', setCodePolicy: 'acm', setPurpose: 'exam' });
+    allowSave(payload);
+    const current = setPaperHint(paper, 8, 'on');
+    await expect(saveComposition({ type: 'exam', id: ROUTE_ID, current })).resolves.toBe(2);
+    const { body } = postedForm();
+    expect(body.get('hintRevision')).toBe(String(config.revision));
+    expect(body.get('hintOverrides')).toBe('{"8":"on"}');
+    expect(body.has('problemScores')).toBe(false);
   });
 
   it.each([['exam', 'contest'], ['acm', 'acm'], ['oi', 'ledo']] as const)('saves configured %s/%s scores through the real snapshot and form serializers', async (type, rule) => {

@@ -4,16 +4,18 @@
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { roundPaperPoints, validPaperPoints, type ProblemKind } from '@hydrooj/common';
-import { GripVertical, X } from 'lucide-react';
+import { roundPaperPoints, validPaperPoints, type ProblemKind, type SetDrawPool } from '@hydrooj/common';
+import { GripVertical, Plus, X } from 'lucide-react';
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { confirmDialog } from '@/components/ui/dialog';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { SimpleSelect } from '@/components/ui/select';
 import { KindTabs } from '@/components/teach/kind-tabs';
 import type { ComposeAction, ComposeState } from '@/pages/teach/compose/draft';
 import { TEACH_KIND_LABEL } from '@/pages/teach/model';
@@ -31,6 +33,8 @@ import {
   paperNumbering,
 } from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
+import { PaperHintSelect } from './paper-hint-select';
+import { convertQuotas, poolName, poolSections, poolShortages } from '../paper-pools';
 
 const HEADER_CLASS = 'flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm tabular';
 const SCORE_MIN = 1;
@@ -59,13 +63,16 @@ function targetSummary(paper: PaperState): string {
 export function PaperPane({
   state,
   dispatch,
+  drawModeLocked = false,
 }: {
   state: ComposeState;
   dispatch: (action: ComposeAction) => void;
+  drawModeLocked?: boolean;
 }): JSX.Element {
   const paper = state.current;
   const hint = footerHint(paper);
   const quotaInvalid = paperIssues(paper).some((issue) => issue.issue === 'quota_invalid');
+  const shortages = poolShortages(paper);
   const driftedItems = paperIsScored(paper) ? paper.items.filter((item) => itemHasRawMaxDrift(item) && !item.syncRawMax) : [];
   return (
     <section aria-label="试卷" className="flex h-full min-h-0 flex-col">
@@ -108,8 +115,20 @@ export function PaperPane({
             </Alert>
           ) : null}
           {quotaInvalid ? <Alert tone="warning">{QUOTA_ALERT}</Alert> : null}
+          {drawModeLocked ? (
+            <Alert tone="info">已有学生开卷，不能切换抽题方式。剔题时可一并调整抽题数，已发试卷不会重抽。</Alert>
+          ) : null}
+          {shortages.length ? (
+            <Alert tone="warning">
+              {(paper.drawRounds ?? 1) > 1 ? `按 ${paper.drawRounds} 轮不重复抽题计算，` : '发布前请补足候选题，'}
+              {shortages.join('，')}。
+            </Alert>
+          ) : null}
+          {paper.draw && paper.pools?.some((pool) => !pool.name.trim()) ? (
+            <Alert tone="warning">请给每个随机池填写名称。</Alert>
+          ) : null}
           {paperIsGrouped(paper) ? (
-            <GroupedPaper state={state} dispatch={dispatch} />
+            <GroupedPaper state={state} dispatch={dispatch} drawModeLocked={drawModeLocked} />
           ) : paper.type === 'practice' && (paper.stages?.length ?? 0) > 1 ? (
             <PracticeStages state={state} dispatch={dispatch} />
           ) : (
@@ -125,18 +144,22 @@ export function PaperPane({
 function GroupedPaper({
   state,
   dispatch,
+  drawModeLocked,
 }: {
   state: ComposeState;
   dispatch: (action: ComposeAction) => void;
+  drawModeLocked: boolean;
 }): JSX.Element {
   const paper = state.current;
   const allowed = paperAllowedKinds(paper);
   assertAllowedKinds(paper, allowed);
   const active = requireActiveKind(state, allowed);
-  const items = paper.items.filter((item) => item.kind === active);
   const counts: Partial<Record<ProblemKind, number>> = {};
   for (const kind of allowed) counts[kind] = paper.items.filter((item) => item.kind === kind).length;
   const numbers = paperNumbering(paper);
+  const named = paper.draw && paper.pools !== undefined;
+  const legacy = paper.draw && !paper.pools && paper.revision !== undefined && !drawModeLocked;
+  const conversion = legacy ? convertQuotas(paper) : null;
   return (
     <>
       <KindTabs
@@ -145,24 +168,67 @@ function GroupedPaper({
         value={active}
         onValueChange={(kind) => dispatch({ type: 'setActiveKind', kind })}
       />
-      <PaperGroup dropId={`group:${active}`} kind={active} stageId={null}>
-        {paperIsScored(paper) && (items.length > 0 || paper.draw) ? (
-          <GroupHeader paper={paper} kind={active} items={items} locked={state.locked} dispatch={dispatch} />
-        ) : null}
-        {items.length === 0 ? (
-          <EmptyState compact title={`还没有${kindLabel(active)}。`} description={EMPTY_DRAG} />
-        ) : (
-          <ProblemList
-            items={items}
-            numbers={numbers}
-            scored={paperIsScored(paper)}
-            allowCorrection={paper.revision !== undefined}
-            showKind={false}
-            locked={state.locked}
-            dispatch={dispatch}
-          />
-        )}
-      </PaperGroup>
+      {named ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm text-fg-muted">
+            {paper.pools?.length ? '新题默认加入固定题区。可拖动或选择区域移题，移入已有随机池时沿用该池分值。' : '请先在对应题型下新建随机池，再将同分的等价题移入。'}
+          </span>
+          <Button type="button" variant="secondary" size="sm" disabled={state.locked} onClick={() => dispatch({ type: 'createPool', kind: active })}>
+            <Plus />新建随机池
+          </Button>
+        </div>
+      ) : legacy ? (
+        <Alert
+          tone="info"
+          action={(
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={state.locked || typeof conversion === 'string'}
+              onClick={() => dispatch({ type: 'convertQuotas' })}
+            >
+              改用随机池
+            </Button>
+          )}
+        >
+          当前按题型抽题，未设配额的题型不出卷。{typeof conversion === 'string' ? conversion : '转换后每种题型各建一个随机池，保留原有抽题数。'}
+        </Alert>
+      ) : null}
+      {poolSections(paper, active).map(({ pool, items: sectionItems }) => (
+        <PaperGroup
+          key={pool ? `pool:${pool.id}` : active}
+          dropId={pool ? `group:pool:${pool.id}` : `group:${active}`}
+          kind={active}
+          stageId={null}
+          poolId={named ? pool?.id ?? null : undefined}
+        >
+          {pool ? (
+            <PoolHeader pool={pool} items={sectionItems} rounds={paper.drawRounds ?? 1} locked={state.locked} dispatch={dispatch} />
+          ) : paperIsScored(paper) && (sectionItems.length > 0 || paper.draw) ? (
+            <GroupHeader paper={paper} kind={active} items={sectionItems} locked={state.locked} dispatch={dispatch} />
+          ) : null}
+          {sectionItems.length === 0 ? (
+            <EmptyState
+              compact
+              title={pool ? '还没有候选题' : named ? '还没有固定题' : `还没有${kindLabel(active)}。`}
+              description={pool ? '拖入同类题目，或从左侧题库勾选后批量加入。' : EMPTY_DRAG}
+            />
+          ) : (
+            <ProblemList
+              paper={paper}
+              pool={pool}
+              items={sectionItems}
+              numbers={numbers}
+              scored={paperIsScored(paper)}
+              allowCorrection={paper.revision !== undefined}
+              showKind={false}
+              locked={state.locked}
+              dispatch={dispatch}
+            />
+          )}
+        </PaperGroup>
+      ))}
     </>
   );
 }
@@ -236,16 +302,18 @@ function PaperGroup({
   dropId,
   kind,
   stageId,
+  poolId,
   children,
 }: {
   dropId: string;
   kind: ProblemKind | null;
   stageId: number | null;
+  poolId?: string | null;
   children: ReactNode;
 }): JSX.Element {
   const { setNodeRef } = useDroppable({
     id: dropId,
-    data: { to: 'paper', kind, stageId },
+    data: { to: 'paper', kind, stageId, poolId },
   });
   return (
     <div ref={setNodeRef} className="min-w-0">
@@ -269,12 +337,15 @@ function GroupHeader({
   locked: boolean;
   dispatch: (action: ComposeAction) => void;
 }): JSX.Element {
-  const label = kindLabel(kind);
+  const fixed = paper.draw && paper.pools !== undefined;
+  const label = fixed ? '固定题区' : kindLabel(kind);
   const activeItems = items.filter((item) => !item.excluded);
   const uniform = uniformScore(activeItems);
-  const draw = paper.draw;
+  const draw = paper.draw && !fixed;
   const quota = quotaOf(paper, kind);
-  const subtotal = paper.setCodePolicy !== undefined ? groupPointTotal(paper, kind, activeItems) : uniform !== null && draw ? roundPaperPoints(quota * uniform) : roundPaperPoints(sumScores(activeItems));
+  const subtotal = fixed ? roundPaperPoints(sumScores(activeItems))
+    : paper.setCodePolicy !== undefined ? groupPointTotal(paper, kind, activeItems)
+      : uniform !== null && draw ? roundPaperPoints(quota * uniform) : roundPaperPoints(sumScores(activeItems));
   const issues = paperIssues(paper).filter((issue) => issue.kind === kind);
   const mixed = issues.some((issue) => issue.issue === 'mixed_scores_in_draw');
   const exceeds = issues.some((issue) => issue.issue === 'quota_exceeds_pool');
@@ -283,7 +354,7 @@ function GroupHeader({
       <span className="font-medium">{label}</span>
       {draw ? (
         <span>
-          {`${items.length} 道 \u00B7 每人抽 `}
+          {`${activeItems.length} 道 \u00B7 每人抽 `}
           <CommitNumber
             label={`${label}每人抽题数`}
             value={quota}
@@ -295,7 +366,7 @@ function GroupHeader({
           {' 道'}
         </span>
       ) : (
-        <span>{`${items.length} 道`}</span>
+        <span>{`${activeItems.length} 道`}</span>
       )}
       {items.length === 0 ? (
         <span>{'每题 \u2014 分'}</span>
@@ -320,6 +391,79 @@ function GroupHeader({
   );
 }
 
+function PoolHeader({ pool, items, rounds, locked, dispatch }: {
+  pool: SetDrawPool;
+  items: readonly PaperItem[];
+  rounds: number;
+  locked: boolean;
+  dispatch: (action: ComposeAction) => void;
+}) {
+  const first = items[0];
+  const name = poolName(pool);
+  const active = items.filter((item) => !item.excluded).length;
+  const subtotal = first?.score != null && active >= pool.count ? roundPaperPoints(first.score * pool.count) : '—';
+  async function remove() {
+    if (items.length && !await confirmDialog(`移除「${name}」后，池内 ${items.length} 道题将移入固定题区并保留分值。`, {
+      title: '移除随机池？', confirmLabel: '移入固定题区',
+    })) return;
+    dispatch({ type: 'removePool', id: pool.id });
+  }
+  return (
+    <div className={HEADER_CLASS}>
+      <Input
+        size="sm"
+        aria-label="随机池名称"
+        className="w-36"
+        placeholder="填写随机池名称"
+        value={pool.name}
+        disabled={locked}
+        aria-invalid={pool.name.trim() ? undefined : true}
+        onChange={(event) => dispatch({ type: 'editPool', id: pool.id, patch: { name: event.target.value } })}
+        onBlur={() => {
+          if (pool.name !== name && pool.name.trim()) dispatch({ type: 'editPool', id: pool.id, patch: { name } });
+        }}
+      />
+      <span>{`候选 ${active} 道，每人抽 `}
+        <CommitNumber
+          label={`${name}每人抽题数`}
+          value={pool.count}
+          live
+          disabled={locked}
+          allow={(value) => value > 0 && Number.isSafeInteger(value * rounds) && Number.isSafeInteger(value)}
+          onCommit={(count) => dispatch({ type: 'editPool', id: pool.id, patch: { count } })}
+        />
+        {' 道'}
+      </span>
+      {first ? (
+        <span>
+          {'每题 '}
+          <CommitNumber
+            label={`${name}每题分值`}
+            value={first.score}
+            live
+            disabled={locked}
+            allow={validPaperPoints}
+            onCommit={(score) => dispatch({ type: 'setItemScore', docId: first.docId, score })}
+          />
+          {' 分'}
+        </span>
+      ) : null}
+      <span>{`小计 ${subtotal} 分`}</span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="ml-auto"
+        disabled={locked}
+        aria-label={`移除随机池 ${name}`}
+        onClick={() => { void remove(); }}
+      >
+        移除随机池
+      </Button>
+    </div>
+  );
+}
+
 function StageHeader({
   index,
   stage,
@@ -338,6 +482,8 @@ function StageHeader({
 }
 
 function ProblemList({
+  paper,
+  pool,
   items,
   numbers,
   scored,
@@ -346,6 +492,8 @@ function ProblemList({
   locked,
   dispatch,
 }: {
+  paper?: PaperState;
+  pool?: SetDrawPool | null;
   items: readonly PaperItem[];
   numbers: ReadonlyMap<number, string>;
   scored: boolean;
@@ -361,6 +509,8 @@ function ProblemList({
         {items.map((item) => (
           <ProblemRow
             key={paperItemKey(item)}
+            paper={paper}
+            pool={pool}
             item={item}
             number={numberOf(numbers, item.docId)}
             scored={scored}
@@ -376,6 +526,8 @@ function ProblemList({
 }
 
 function ProblemRow({
+  paper,
+  pool,
   item,
   number,
   scored,
@@ -384,6 +536,8 @@ function ProblemRow({
   locked,
   dispatch,
 }: {
+  paper?: PaperState;
+  pool?: SetDrawPool | null;
   item: PaperItem;
   number: string;
   scored: boolean;
@@ -397,11 +551,12 @@ function ProblemRow({
     data: { from: 'paper', docId: item.docId, stageId: item.stageId },
     disabled: locked,
   });
+  const choices = paper?.pools?.filter((option) => option.kind === item.kind) ?? [];
   return (
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className="flex min-w-0 items-center gap-3 px-4 py-2.5"
+      className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5"
     >
       {locked ? null : (
         <Button
@@ -419,7 +574,22 @@ function ProblemRow({
       )}
       <span className="w-8 shrink-0 text-xs tabular text-fg-subtle">{number}</span>
       <span className="shrink-0 font-mono text-xs text-fg-subtle">{item.pid}</span>
-      <span className="min-w-0 flex-1 truncate text-sm">{item.title}</span>
+      <span className="min-w-0 flex-1 basis-28 truncate text-sm">{item.title}</span>
+      {choices.length ? (
+        <SimpleSelect
+          ariaLabel={`${item.pid} 所属区域`}
+          size="sm"
+          className="w-32"
+          disabled={locked}
+          value={pool ? `pool:${pool.id}` : 'fixed'}
+          options={[
+            { value: 'fixed', label: '固定题区' },
+            ...choices.map((choice) => ({ value: `pool:${choice.id}`, label: poolName(choice) })),
+          ]}
+          onValueChange={(value) => dispatch({ type: 'assignPool', docId: item.docId, id: value === 'fixed' ? null : value.slice(5) })}
+        />
+      ) : null}
+      {paper?.hintEditor ? <PaperHintSelect item={item} locked={locked} dispatch={dispatch} /> : null}
       {item.excluded ? <Badge tone="warning" size="sm">已剔除</Badge> : null}
       {showKind ? <Badge variant="outline" size="sm" className="shrink-0">{kindLabel(item.kind)}</Badge> : null}
       {scored ? (
@@ -467,7 +637,7 @@ function ProblemRow({
             label={`${item.pid} 分值`}
             value={typeof item.score === 'number' ? item.score : null}
             live={allowCorrection}
-            disabled={locked || item.excluded === true}
+            disabled={locked || item.excluded === true || Boolean(pool)}
             allow={allowCorrection ? validPaperPoints : scoreAllowed}
             onCommit={(score) => dispatch({ type: 'setItemScore', docId: item.docId, score })}
           />

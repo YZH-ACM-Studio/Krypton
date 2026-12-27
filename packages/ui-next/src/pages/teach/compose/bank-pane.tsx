@@ -7,7 +7,7 @@ import {
   parseProblemKind,
   TEACH_ALLOWED_KINDS,
 } from '@hydrooj/common';
-import type { BasicObjectiveKind, ProblemKind, TeachType } from '@hydrooj/common';
+import type { BasicObjectiveKind, ProblemKind, SetDrawPool, TeachType } from '@hydrooj/common';
 import {
   Check,
   ChevronDown,
@@ -30,12 +30,14 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { SimpleSelect } from '@/components/ui/select';
 import type { SimpleSelectOption } from '@/components/ui/select';
+import { toast } from '@/components/ui/toast';
 import { DIFFICULTY_LEVELS } from '@/components/ui/verdict';
 import { cn } from '@/lib/cn';
 import { TEACH_KIND_LABEL, TEACH_TYPE_NOUN, parseTeachBankPage, parseTeachKnowledgeTree } from '../model';
 import type { TeachBankItem, TeachKnowledgeCourse, TeachKnowledgeNode, TeachKnowledgeTree } from '../model';
 import { getJson, teachApi } from '../api';
 import type { TeachBankQuery } from '../api';
+import { poolName } from '../paper-pools';
 import { armRowDrag, type RowDragCleanupRef } from './arm-row-drag';
 import { BankPreview } from './bank-preview';
 
@@ -349,6 +351,8 @@ function BankRow({
 export function BankPane({
   type,
   locked,
+  pools,
+  onSelectMany,
   inPaper,
   selection,
   onToggleSelect,
@@ -362,9 +366,11 @@ export function BankPane({
   locked: boolean;
   inPaper: ReadonlySet<number>;
   selection: ReadonlySet<number>;
+  pools?: readonly SetDrawPool[];
+  onSelectMany?: (ids: number[]) => void;
   onToggleSelect: (docId: number, on: boolean) => void;
   onClearSelection: () => void;
-  onAdd: (items: TeachBankItem[]) => void;
+  onAdd: (items: TeachBankItem[], poolId?: string) => void;
   onCreateObjective: (kind: BasicObjectiveKind, node: CreatePlace) => void;
   onItemsLoaded: (items: TeachBankItem[]) => void;
   refreshToken: number;
@@ -387,6 +393,9 @@ export function BankPane({
   const [fetchTick, setFetchTick] = useState(0);
   const [items, setItems] = useState<TeachBankItem[]>([]);
   const [pageCount, setPageCount] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [selectingAll, setSelectingAll] = useState(false);
+  const selectRequest = useRef(0);
   const [listError, setListError] = useState<string | null>(null);
   const [listLoading, setListLoading] = useState(false);
   const [settled, setSettled] = useState(false);
@@ -443,6 +452,12 @@ export function BankPane({
   const objectiveKinds = TEACH_ALLOWED_KINDS[type].filter(isBasicObjectiveKind);
   const place = createPlace(courseId, nodeId);
   const paperOver = isOver && isPaperDrag(active);
+  const selectionScope = [filterKey, qInput, String(locked), [...inPaper].join(',')].join('\u001F');
+
+  useEffect(() => {
+    setSelectingAll(false);
+    return () => { selectRequest.current += 1; };
+  }, [selectionScope]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQ(qInput), SEARCH_DELAY_MS);
@@ -520,6 +535,7 @@ export function BankPane({
         }
         const visible = parsed.items.map((item) => projectShare(item, epochAtRequest, seqAtRequest));
         setPageCount(parsed.pageCount);
+        setTotal(parsed.total);
         setLoadedPage(requestedPage);
         setItems((current) => (requestedPage === 1 ? visible : appendUnique(current, visible)));
         setSettled(true);
@@ -642,7 +658,50 @@ export function BankPane({
     onAdd([latest]);
   }
 
-  function addSelected() {
+  async function selectFiltered() {
+    if (!onSelectMany || !place || listLoading || selectingAll || locked || qInput !== q) return;
+    const token = ++selectRequest.current;
+    setSelectingAll(true);
+    setListError(null);
+    try {
+      const collected = [...items];
+      const seen = new Set(items.map((item) => item.docId));
+      for (let page = loadedPage + 1; page <= pageCount; page += 1) {
+        const epoch = shareEpoch.current;
+        const seq = shareSeq.current;
+        const query: TeachBankQuery = {
+          type, course: place.courseId, node: place.nodeId, source, kind, difficulty, q, exclude: excluded, page,
+        };
+        const result = parseTeachBankPage(await getJson(teachApi.bank(query), LIST_FALLBACK));
+        if (token !== selectRequest.current) return;
+        if (result.page !== page || result.total !== total || result.pageCount !== pageCount) {
+          throw new Error('筛选结果有变化，请刷新题库后重新全选。');
+        }
+        for (const item of result.items) {
+          if (seen.has(item.docId)) throw new Error('题库分页结果有重复，请刷新后重新全选。');
+          seen.add(item.docId);
+          collected.push(projectShare(item, epoch, seq));
+        }
+      }
+      if (collected.length !== total) throw new Error(`本次只读到 ${collected.length} 道，共 ${total} 道，请刷新后重新全选。`);
+      const ready = collected.map((item) => cacheRef.current.get(item.docId) ?? item);
+      setItems(ready);
+      setLoadedPage(pageCount);
+      onItemsLoadedRef.current(ready);
+      const ids = ready.filter((item) => !inPaper.has(item.docId)).map((item) => item.docId);
+      onSelectMany(ids);
+      const skipped = ready.length - ids.length;
+      if (skipped) toast.info(`已选 ${ids.length} 道，跳过 ${skipped} 道重复题。`);
+    } catch (error: unknown) {
+      if (token !== selectRequest.current) return;
+      console.error('teach bank bulk selection failed', { course: place.courseId, node: place.nodeId, error });
+      setListError(messageOf(error, LIST_FALLBACK));
+    } finally {
+      if (token === selectRequest.current) setSelectingAll(false);
+    }
+  }
+
+  function addSelected(poolId?: string) {
     const missing: number[] = [];
     const chosen: TeachBankItem[] = [];
     for (const docId of selection) {
@@ -654,7 +713,8 @@ export function BankPane({
       setListError(`找不到已选题目 ${missing.join('、')}，无法加入。`);
       return;
     }
-    onAdd(chosen);
+    if (poolId) onAdd(chosen, poolId);
+    else onAdd(chosen);
   }
 
   function openCreate(kindToCreate: BasicObjectiveKind) {
@@ -685,6 +745,8 @@ export function BankPane({
   const showItems = settled && (listError === null || items.length > 0);
   const showLoadMore = showItems && loadedPage > 0 && loadedPage < pageCount;
   const laterPageError = showItems && listError !== null && items.length > 0;
+  const selectedKinds = new Set([...selection].map((id) => cacheRef.current.get(id)?.kind));
+  const targets = pools?.filter((pool) => selectedKinds.size === 1 && selectedKinds.has(pool.kind)) ?? [];
 
   return (
     <section
@@ -844,8 +906,20 @@ export function BankPane({
                 />
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Checkbox size="sm" label="只看未加入的" checked={onlyNew} onCheckedChange={setOnlyNew} />
+              {onSelectMany && place && showItems && items.length ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  loading={selectingAll}
+                  disabled={locked || listLoading || selectingAll || q !== qInput}
+                  onClick={() => { void selectFiltered(); }}
+                >
+                  {`全选筛选结果（${total}）`}
+                </Button>
+              ) : null}
               <Button type="button" variant="ghost" size="sm" onClick={() => setLocalRefresh((current) => current + 1)}>
                 <RefreshCw />
                 刷新
@@ -889,7 +963,7 @@ export function BankPane({
                       type="button"
                       variant="ghost"
                       size="sm"
-                      disabled={listLoading}
+                      disabled={listLoading || selectingAll}
                       onClick={() => {
                         if (listLoading || loadedPage < 1) return;
                         setFetchPage(loadedPage + 1);
@@ -904,13 +978,26 @@ export function BankPane({
             ) : null}
           </ScrollArea>
           {selection.size > 0 ? (
-            <div className="flex items-center gap-2 border-t border-line px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 border-t border-line px-3 py-2">
               <span className="text-sm tabular text-fg">已选 {selection.size} 道</span>
               <span className="flex-1" />
-              <Button type="button" variant="ghost" size="sm" onClick={onClearSelection}>取消选择</Button>
-              <Button type="button" variant="secondary" size="sm" className="tabular" onClick={addSelected}>
-                {`加入选中（${selection.size}）`}
+              <Button type="button" variant="ghost" size="sm" disabled={selectingAll} onClick={onClearSelection}>取消选择</Button>
+              <Button type="button" variant="secondary" size="sm" className="tabular" disabled={locked || selectingAll} onClick={() => addSelected()}>
+                {pools ? '加入固定题区' : `加入选中（${selection.size}）`}
               </Button>
+              {targets.length ? (
+                <Menu
+                  label="选择随机池"
+                  items={targets.map((pool) => ({ label: poolName(pool), onSelect: () => addSelected(pool.id) }))}
+                  trigger={(props) => (
+                    <Button type="button" variant="secondary" size="sm" disabled={locked || selectingAll} {...props}>
+                      加入随机池<ChevronDown />
+                    </Button>
+                  )}
+                />
+              ) : pools?.length && selectedKinds.size > 1 ? (
+                <p className="w-full text-xs text-fg-subtle">请只选同一种题型的题目再加入随机池。</p>
+              ) : null}
             </div>
           ) : null}
         </>

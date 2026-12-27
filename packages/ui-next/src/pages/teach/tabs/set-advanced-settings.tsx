@@ -4,8 +4,6 @@ import {
   isTeachType,
   readDeadlineTerms,
   type SetDeadlineTerms,
-  ptaKindName,
-  PTA_KIND_ORDER,
   SET_CODE_POLICIES,
   SET_FEEDBACK_WHENS,
   SET_ROUND_PICKS,
@@ -425,7 +423,7 @@ function NumberField({
   );
 }
 interface AutosaveDraftIssue {
-  area: 'basic' | 'time' | 'draw' | 'other';
+  area: 'basic' | 'time' | 'other';
   category: Category | null;
   severity: 'incomplete' | 'invalid';
   message: string;
@@ -485,19 +483,6 @@ function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): Au
       severity: 'invalid',
       message: '个人限时须为正整数分钟，修正后将自动保存。',
     };
-  }
-  const draw = draft.settings.draw;
-  if (draw.enabled) {
-    const entries = draw.quotas ? Object.entries(draw.quotas) : [];
-    const hasValidQuota = entries.length > 0 && entries.every(([, count]) => typeof count === 'number' && Number.isSafeInteger(count) && count >= 1);
-    if (!hasValidQuota) {
-      return {
-        area: 'draw',
-        category: 'advanced',
-        severity: 'incomplete',
-        message: '请至少填写一种题型的抽取数量，填写完成后将自动保存。',
-      };
-    }
   }
   try {
     settingsRequest(
@@ -1100,50 +1085,42 @@ export function SetAdvancedSettings({
               />
             </div>
           </Panel>
-          <Panel title="随机抽题">
-            <div className="flex flex-col gap-5">
-              <Check
-                label="启用随机抽题"
-                value={current.draw.enabled}
-                onChange={(enabled) =>
-                  patch({ ...current, draw: { enabled, quotas: enabled ? {} : null, redrawEachRound: true, allowRepeatAcrossRounds: true } })
-                }
-              />
-              {current.draw.enabled ? (
-                <>
-                  <div className={GRID}>
-                    {PTA_KIND_ORDER.map((kind) => (
-                      <NumberField
-                        key={kind}
-                        label={`${ptaKindName(kind)}抽取数量`}
-                        value={current.draw.quotas?.[kind] ?? null}
-                        min={1}
-                        onChange={(count) => {
-                          const quotas = { ...current.draw.quotas };
-                          if (count === null) delete quotas[kind];
-                          else quotas[kind] = count;
-                          patch({ ...current, draw: { ...current.draw, quotas } });
-                        }}
-                      />
-                    ))}
-                  </div>
+          {current.codePolicy !== 'acm' ? (
+            <Panel title="随机抽题">
+              <div className="flex flex-col gap-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm text-fg-muted">
+                    {current.draw.pools ? `已设置 ${current.draw.pools.length} 个随机池。` : current.draw.enabled ? '当前按题型抽题。' : '当前使用固定题。'}
+                    请在「编辑题目」中设置随机池和抽题数量。
+                  </p>
+                  {onNavigateTab ? (
+                    <Button type="button" variant="secondary" size="sm" onClick={() => onNavigateTab('problems')}>
+                      前往题目
+                    </Button>
+                  ) : null}
+                </div>
+                {current.draw.enabled ? (
                   <div className={GRID}>
                     <Check
                       label="每轮重新抽题"
                       value={current.draw.redrawEachRound}
                       onChange={(redrawEachRound) => patch({ ...current, draw: { ...current.draw, redrawEachRound } })}
                     />
-                    <Check
-                      label="不同轮次允许重复题目"
-                      value={current.draw.allowRepeatAcrossRounds}
-                      onChange={(allowRepeatAcrossRounds) => patch({ ...current, draw: { ...current.draw, allowRepeatAcrossRounds } })}
-                    />
+                    {current.draw.redrawEachRound ? (
+                      <Check
+                        label="不同轮次允许重复题目"
+                        value={current.draw.allowRepeatAcrossRounds}
+                        onChange={(allowRepeatAcrossRounds) => patch({ ...current, draw: { ...current.draw, allowRepeatAcrossRounds } })}
+                      />
+                    ) : null}
                   </div>
-                </>
-              ) : null}
-              {draftIssue?.area === 'draw' ? <DraftIssueNotice issue={draftIssue} /> : null}
-            </div>
-          </Panel>
+                ) : null}
+                {current.draw.enabled && current.draw.redrawEachRound && !current.draw.allowRepeatAcrossRounds ? (
+                  <p className="text-sm text-fg-muted">每个随机池至少需准备 {retake.extra + 1} 轮的题量。固定题每轮保留。</p>
+                ) : null}
+              </div>
+            </Panel>
+          ) : null}
           <Panel title="竞赛与赛后">
             <div className={GRID}>
               {CONTEST_KEYS.filter((key) => !['homework', 'exam'].includes(type) || !['allowVirtual', 'allowPostContestPractice', 'allowPostContestSubmit'].includes(key)).map((key) => (

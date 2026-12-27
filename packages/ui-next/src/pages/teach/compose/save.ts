@@ -14,6 +14,7 @@ import {
 } from '../legacy-forms';
 import type { ContestFormState, HomeworkFormState, PracticeFormState } from '../legacy-forms';
 import {
+  paperHintOverrides,
   paperIssues,
   paperPids,
   paperQuotas,
@@ -86,7 +87,9 @@ async function savePaperPoints(path: string, paper: PaperState): Promise<number>
   const syncRawMax = paper.items.filter((item) => item.syncRawMax).map((item) => item.docId);
   const edit = {
     revision: paper.revision, target: paper.target ?? null, points: paperScores(paper),
+    ...(paper.hintEditor ? { hintOverrides: paperHintOverrides(paper) } : {}),
     excluded: paper.items.filter((item) => item.excluded).map((item) => item.docId), quotas: paperQuotas(paper),
+    ...(paper.pools !== undefined ? { pools: paper.draw ? paper.pools : null } : {}),
     ...(syncRawMax.length ? { syncRawMax } : {}),
   };
   const body = new URLSearchParams({ operation: 'update_problems', pids: paperPids(paper).join(','), paperEdit: JSON.stringify(edit) });
@@ -120,6 +123,18 @@ export async function saveComposition(args: { type: TeachType; id: string; curre
   const path = legacyEditPath(type, id);
   if (current.setCodePolicy !== undefined && current.setCodePolicy !== 'acm') return savePaperPoints(path, current);
   const raw = await getJson(path, SAVE_FAILED);
-  await postForm(path, formBody(type, raw, current), SAVE_FAILED);
+  const body = formBody(type, raw, current);
+  if (current.hintEditor) {
+    body.set('hintOverrides', JSON.stringify(paperHintOverrides(current)));
+    if (current.setCodePolicy === 'acm') {
+      if (current.hintEditor.revision === undefined) throw new Error('请刷新组卷页后再保存测试点提示。');
+      body.set('hintRevision', String(current.hintEditor.revision));
+    }
+  }
+  const result = await postForm(path, body, SAVE_FAILED);
+  if (current.hintEditor && current.setCodePolicy === 'acm') {
+    if (typeof result.revision !== 'number' || !Number.isSafeInteger(result.revision)) throw new Error('服务器没有返回试卷版本。');
+    return result.revision;
+  }
   return undefined;
 }

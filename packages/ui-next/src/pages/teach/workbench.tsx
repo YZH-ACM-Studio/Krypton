@@ -42,6 +42,8 @@ import {
 } from './model';
 import type { EffectiveTeachCapabilities, TeachAudienceSummary, TeachWorkbenchPayload } from './model';
 import { TeachCollaboratorsPanel } from './teach-collab-panel';
+import { TeachExportButton } from './export-center';
+import type { GradeFilter } from './export-center-model';
 
 const TAB_LABEL: Record<TeachTab, string> = {
   overview: '概况',
@@ -127,6 +129,7 @@ interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
   onSettingsSaved?: (result: SettingsResponse) => void;
+  exportFilter?: { current: GradeFilter | null };
 }
 
 function namedList(names: readonly string[], empty: string): string {
@@ -329,6 +332,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     });
   };
   const { dirtyTabs } = useWorkbenchDirty();
+  const exportFilter = useRef<GradeFilter | null>(null);
   const container = payload.container;
   const caps = effectiveTeachCapabilities(payload.capabilities);
   const allowedTabs = visibleTabsFor(container.type, caps);
@@ -440,6 +444,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         )}
         actions={(
           <>
+            <TeachExportButton payload={payload} filter={exportFilter} />
             <Button asChild variant="secondary">
               <a href={domainPath(container.links.studentView)} target="_blank" rel="noreferrer">
                 <Eye />
@@ -492,7 +497,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         )
       ) : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
-      <WorkbenchTab tab={activeTab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} />
+      <WorkbenchTab tab={activeTab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} exportFilter={exportFilter} />
     </Page>
   );
 }

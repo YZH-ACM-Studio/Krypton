@@ -4,7 +4,7 @@ import { ManualGradingPanel } from '@/pages/manual-grading';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import type { RapidPassEvidence, TeachTab } from '@hydrooj/common';
 import { Download, FileSpreadsheet, Trophy } from 'lucide-react';
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -28,6 +28,7 @@ import type { ReadyGrades } from '@/pages/teach/grades-load';
 import { gradesCsv, practicePassCounts } from '@/pages/teach/grades-model';
 import type { GradeColumn, GradePracticeCell, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import type { GradeFilter } from '@/pages/teach/export-center-model';
 
 const LOAD_FAILED = '读取成绩失败';
 const EXPORT_FAILED = '导出 Excel 失败。';
@@ -329,12 +330,20 @@ function GradesDataTableImpl({
 
 const GradesDataTable = memo(GradesDataTableImpl);
 
+interface GradesProps {
+  payload: TeachWorkbenchPayload;
+  onNavigateTab: (tab: TeachTab) => void;
+  exportFilter?: { current: GradeFilter | null };
+}
+
 function GradesTable({
   payload,
   grades,
+  exportFilter,
 }: {
   payload: TeachWorkbenchPayload;
   grades: ReadyGrades;
+  exportFilter?: GradesProps['exportFilter'];
 }) {
   const recordsBase = useBootstrap().urls.records;
   const { container } = payload;
@@ -383,6 +392,14 @@ function GradesTable({
       })
       .map(({ row }) => row);
   }, [filtered, grades.practice, practiceSort, practiceSortable]);
+  useLayoutEffect(() => {
+    if (!exportFilter) return;
+    exportFilter.current = groupId === 'all' && !deferredQuery.trim() ? null : {
+      groupId: groupId === 'all' ? null : groupId,
+      keys: new Set(shown.map((row) => row.key)),
+    };
+    return () => { exportFilter.current = null; };
+  }, [exportFilter, groupId, deferredQuery, shown]);
   const totalPages = Math.max(1, Math.ceil(shown.length / GRADES_PAGE_SIZE));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const pagedRows = useMemo(
@@ -506,6 +523,7 @@ function GradesTable({
                 type="button"
                 variant="secondary"
                 loading={exporting}
+                title="导出成绩页当前列。逐题明细请使用顶部的「导出」。"
                 onClick={() => {
                   void exportExcel();
                 }}
@@ -588,7 +606,7 @@ function GradesTable({
   );
 }
 
-function GradeResults({ payload }: { payload: TeachWorkbenchPayload; onNavigateTab: (tab: TeachTab) => void }) {
+function GradeResults({ payload, exportFilter }: GradesProps) {
   const [attempt, setAttempt] = useState(0);
   const [phase, setPhase] = useState<GradesPhase>({ kind: 'loading' });
 
@@ -615,10 +633,10 @@ function GradeResults({ payload }: { payload: TeachWorkbenchPayload; onNavigateT
     );
   }
   if (phase.kind !== 'ready') return <p className="text-sm text-fg-muted">正在读取成绩…</p>;
-  return <GradesTable payload={payload} grades={phase} />;
+  return <GradesTable payload={payload} grades={phase} exportFilter={exportFilter} />;
 }
 
-export function GradesTab(props: { payload: TeachWorkbenchPayload; onNavigateTab: (tab: TeachTab) => void }) {
+export function GradesTab(props: GradesProps) {
   const [view, setView] = useState<'results' | 'grading'>('results');
   const grading = props.payload.capabilities.canGrade && props.payload.container.links.grading
     ? domainPath(props.payload.container.links.grading)

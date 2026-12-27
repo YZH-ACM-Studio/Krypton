@@ -10,6 +10,7 @@ function makeExamBootstrap(
   record: Record<string, unknown>,
   statusVisible = false,
   recordUrlTemplate = '/exam-mode/set-1/record/__RID__',
+  testHints?: Record<string, { hint: string }>,
 ): KryptonBootstrap {
   return {
     appName: 'Krypton',
@@ -26,6 +27,7 @@ function makeExamBootstrap(
       data: {
         examMode: { urls: { record: recordUrlTemplate, problem: '/paper/set-1/problem/__PID__', records: '/exam-mode/set-1/records' } },
         examRecordStatusVisible: statusVisible,
+        testHints,
         examRecordDownloadAvailable: false,
         pdoc: { title: '程序填空', config: { type: 'default', maxScore: 100 } },
         rdoc: { _id: RID, pid: 1001, uid: 7, lang: 'cc.cc17', ...record },
@@ -51,7 +53,32 @@ describe('exam record feedback projection', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('updates browser case hints by subtask and case ID, then clears them on a later projection', () => {
+    class DetailSocket {
+      static current: DetailSocket;
+      onmessage?: (event: { data: string }) => void;
+      close = vi.fn();
+
+      constructor() { DetailSocket.current = this; }
+    }
+    vi.stubGlobal('WebSocket', DetailSocket);
+    const initial = makeExamBootstrap({});
+    const rdoc = { _id: RID, pid: 1001, uid: 7, status: 20, testCases: [{ subtaskId: 4, id: 8, status: 20 }] };
+    initial.page.data = { tdoc: { docId: 'set-1' }, pdoc: { title: '编程题' }, rdoc };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    const publish = (testHints: Record<string, { hint: string }>) => {
+      act(() => DetailSocket.current.onmessage?.({ data: JSON.stringify({
+        rdoc: { ...rdoc, status: 2, testCases: [{ subtaskId: 4, id: 8, status: 2 }] }, testHints,
+      }) }));
+    };
+    publish({ '4-8': { hint: '检查负数。' } });
+    expect(screen.getByText(/检查负数。/)).toBeVisible();
+    publish({});
+    expect(screen.queryByText(/检查负数。/)).toBeNull();
   });
 
   it('renders an explicitly public zero score while the verdict is hidden', () => {
@@ -60,6 +87,23 @@ describe('exam record feedback projection', () => {
     expect(screen.getByText('这场考试不显示对错')).toBeVisible();
     expect(screen.queryByText('等待评测')).not.toBeInTheDocument();
     expect(screen.queryByText('Accepted')).not.toBeInTheDocument();
+  });
+
+  it('shows authorized case hints on exam record review and when a poll finishes', async () => {
+    const testHints = { '7-2': { hint: '检查空输入。' } };
+    const initial = makeExamBootstrap({ status: 2, score: 25 }, true, undefined, testHints);
+    const review = render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    expect(screen.getByText('测试点 7-2')).toBeVisible();
+    expect(screen.getByText('检查空输入。')).toBeVisible();
+    review.unmount();
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      page: { data: { rdoc: { status: 2, score: 25 }, testHints } },
+    })));
+    renderExamRecord({ status: 20 }, true);
+    expect(screen.queryByText('检查空输入。')).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.getByText('检查空输入。')).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('polls score-only results until judging becomes false without requiring a status', async () => {

@@ -15,7 +15,9 @@ import type { ObjectiveAnswerActions } from './objective-page';
 import { homeworkKindRevealsVerdict, type ClientStructuredCodeSegment, type ProblemKind } from '@hydrooj/common';
 import { History, Send, X } from 'lucide-react';
 import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { KryptonIDE, getLangEntry, getStatus } from '@/components/krypton-ide';
+import { KryptonIDE, getLangEntry } from '@/components/krypton-ide';
+import { readRecordTestHints, TestPointHints, type RecordTestHints } from '@/components/record-test-hints';
+import { isPendingJudgeStatus } from '@/lib/pretest-results';
 import type { IdePretestHandle } from '@/components/ide-pretest-panel';
 import {
   structuredStatementSamples,
@@ -99,6 +101,7 @@ interface WorkspaceJudgeResult {
   time: number | null;
   judging: boolean;
   cases: WorkspaceCaseResult[];
+  testHints?: RecordTestHints;
 }
 
 function failureText(error: unknown, fallback: string): string {
@@ -257,12 +260,14 @@ function parseRecord(body: unknown): JudgeResult {
 }
 
 function parseWorkspaceRecord(body: unknown, verdictVisible: boolean): WorkspaceJudgeResult {
-  if (verdictVisible) {
-    const parsed = parseRecord(body);
-    return { ...parsed, judging: isJudging(parsed.status) };
-  }
   if (!isRecord(body)) throw new TypeError('评测结果不是对象');
-  const source = isRecord(body.rdoc) ? body.rdoc : body;
+  const data = !isRecord(body.rdoc) && isRecord(body.page) && isRecord(body.page.data) ? body.page.data : body;
+  if (verdictVisible) {
+    const parsed = parseRecord(data);
+    const judging = isPendingJudgeStatus(parsed.status);
+    return { ...parsed, judging, ...(!judging && { testHints: readRecordTestHints(data.testHints) }) };
+  }
+  const source = isRecord(data.rdoc) ? data.rdoc : data;
   if (typeof source.judging !== 'boolean') throw new TypeError('评测结果缺少完成状态');
   if (source.score != null && (typeof source.score !== 'number' || !Number.isFinite(source.score))) throw new TypeError('评测分数无效');
   return {
@@ -564,12 +569,6 @@ function problemSamples(face: ProblemFace | null): SampleCase[] {
   return extractSamples(face.content);
 }
 
-/** In-progress labels from getStatus. Finished labels such as 编译错误 do not match. */
-function isJudging(status: number): boolean {
-  const label = getStatus(status).label;
-  return label.includes('评测中') || label.includes('编译中') || label.includes('等待');
-}
-
 function verifySubmitUrl(ws: SetWorkspace): string | null {
   if (ws.mode !== 'preview') return null;
   const url = ws.urls.verifySubmit;
@@ -706,7 +705,7 @@ function VerifyAttemptPoll({
           return;
         }
         if (cancelled) return;
-        const finished = !isJudging(parsed.status);
+        const finished = !isPendingJudgeStatus(parsed.status);
         const timedOut = !finished && Date.now() - started >= VERIFY_POLL_LIMIT_MS;
         onResult(rid, {
           status: parsed.status,
@@ -1032,6 +1031,7 @@ function ProgramProblemPageImpl({
         try {
           const parsed = parseWorkspaceRecord(await getJson(recordUrl, RECORD_FAILURE), showVerdict(ws, item));
           if (cancelled) return;
+          setDeferred(false);
           setResult(parsed);
           if (!parsed.judging) return;
         } catch (cause) {
@@ -1053,7 +1053,7 @@ function ProgramProblemPageImpl({
     return () => {
       cancelled = true;
     };
-  }, [rid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
+  }, [rid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, item.feedback?.details, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
 
   const updateCode = useCallback((next: string) => {
     const current = interactionRef.current;
@@ -1531,6 +1531,9 @@ function ProgramProblemPageImpl({
               />
             ) : null}
             {memoryGrade && surface ? <div className="max-h-40 shrink-0 overflow-auto"><RegionGradeList surface={surface} grades={regionGrades} /></div> : null}
+            {reveal && !deferred && !judging && item.feedback?.details !== false && !verifyUrl && !textFill && !ws.practice && !contestPostPractice
+              ? <TestPointHints hints={result?.testHints} />
+              : null}
             {ws.practice && textFill && result && !deferred && !judging && result.cases.length > 0 ? (
               <div className="max-h-40 shrink-0 overflow-auto border-t border-line px-3 py-2 text-xs text-fg-muted">
                 <div className="mb-1.5 font-medium text-fg">逐空对错</div>

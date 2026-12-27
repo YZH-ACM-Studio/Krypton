@@ -46,7 +46,7 @@ const tid = new ObjectId('687000000000000000000024');
 const rid = new ObjectId('687000010000000000000024');
 const beginAt = new Date('2026-07-23T00:00:00.000Z');
 const endAt = new Date('2026-07-23T02:00:00.000Z');
-const tdoc: Pick<Tdoc, 'domainId' | 'docId' | 'rule' | 'entryMode' | 'beginAt' | 'endAt' | 'pids' | '_code'> & { setConfig?: SetConfig } = {
+const tdoc: Pick<Tdoc, 'domainId' | 'docId' | 'rule' | 'entryMode' | 'beginAt' | 'endAt' | 'pids' | '_code' | 'hintOverrides'> & { setConfig?: SetConfig } = {
     domainId: 'd',
     docId: tid,
     rule: 'acm',
@@ -63,7 +63,8 @@ const hiddenProblem = {
     title: 'Hidden',
     hidden: true,
     difficulty: 7,
-    problemKind: undefined as 'function' | 'single' | undefined,
+    problemKind: undefined as 'function' | 'single' | 'program_fill' | undefined,
+    reference: undefined as { domainId: string; pid: number } | undefined,
     config: {},
 };
 const ordinaryRecord = {
@@ -207,6 +208,9 @@ const problemStub: any = {
     default: {},
     async get(_domainId: string, pid: number, projection?: string[]) {
         calls.rawProblems.push(Number(pid));
+        if (_domainId === 'source' && pid === 71) {
+            return { config: { cases: [{ hint: 'reference hint', hintTeacher: true }] } };
+        }
         if (projection?.length === 1 && projection[0] === 'config') return { config: structuredClone(hiddenProblem.config) };
         return Number(pid) === 7 ? hiddenProblem : { ...hiddenProblem, docId: Number(pid) };
     },
@@ -470,8 +474,10 @@ beforeEach(() => {
     ongoing = false;
     viewableProblemAvailable = false;
     hiddenProblem.problemKind = undefined;
+    hiddenProblem.reference = undefined;
     hiddenProblem.config = {};
     delete tdoc.setConfig;
+    delete tdoc.hintOverrides;
     allowRecordDetails = true;
     allowRecordList = true;
     concealScore = false;
@@ -496,6 +502,95 @@ describe('configured record socket permissions', () => {
         tdoc.endAt = new Date(Date.now() + 60_000);
         currentRecord = { ...ordinaryRecord, uid: 43, contest: tid };
     }
+
+    function configureHints() {
+        configureRecord();
+        currentRecord.uid = 42;
+        currentRecord.testCases = [3, 2, 1].map((id) => ({ id, subtaskId: 9, status: 2, message: 'private message' }));
+        hiddenProblem.problemKind = 'program_fill';
+        hiddenProblem.config = {
+            type: 'program_fill', mode: 'compile',
+            subtasks: [{ id: 9, cases: [
+                { id: 3, hint: 'public text', hintPublic: true, videoUrl: 'old video' },
+                { id: 1, hint: 'teacher text', hintTeacher: true, videoUrl: 'private video' },
+                { id: 2, hint: 'private text', videoUrl: 'open video', videoPublic: true },
+                { id: 4, hint: 'unreported case', hintPublic: true },
+            ] }],
+        };
+    }
+
+    async function readHintPage() {
+        const page = makeHandler(recordHandlerModule.RecordDetailHandler);
+        await page.prepare('d', rid);
+        await page.get('d', rid);
+        return page.response.body;
+    }
+
+    it('resolves all three case hint settings by judge ID and leaves video permissions independent', async () => {
+        configureHints();
+        const inherited = { '9-3': { hint: 'public text', videoUrl: 'old video' }, '9-2': { videoUrl: 'open video' } };
+        assert.deepEqual((await readHintPage()).testHints, inherited);
+        tdoc.hintOverrides = { 8: 'on' };
+        assert.deepEqual((await readHintPage()).testHints, inherited);
+        tdoc.hintOverrides = { 7: 'on' };
+        assert.deepEqual((await readHintPage()).testHints, { ...inherited, '9-1': { hint: 'teacher text' } });
+        tdoc.hintOverrides = { 7: 'off' };
+        assert.deepEqual((await readHintPage()).testHints, { '9-3': { videoUrl: 'old video' }, '9-2': { videoUrl: 'open video' } });
+    });
+
+    it('withholds case hints while judging, after details are projected away and when the problem is hidden', async () => {
+        configureHints();
+        tdoc.hintOverrides = { 7: 'on' };
+        currentRecord.status = STATUS.STATUS_JUDGING;
+        assert.deepEqual((await readHintPage()).testHints, {});
+        currentRecord.status = STATUS.STATUS_ACCEPTED;
+        concealScore = true;
+        assert.deepEqual((await readHintPage()).testHints, {});
+        concealScore = false;
+        tdoc.setConfig!.settings.authorization!.defaults.problems = 'hidden';
+        assert.deepEqual((await readHintPage()).testHints, {});
+    });
+
+    it('uses the referenced test cases and the local set problem ID for hint authorization', async () => {
+        configureRecord('homework');
+        hiddenProblem.problemKind = 'function';
+        hiddenProblem.reference = { domainId: 'source', pid: 71 };
+        currentRecord.testCases = [{ id: 1, status: 2 }];
+        tdoc.hintOverrides = { 71: 'on' };
+        assert.deepEqual((await readHintPage()).testHints, {});
+        tdoc.hintOverrides = { 7: 'on' };
+        assert.deepEqual((await readHintPage()).testHints, { '1-1': { hint: 'reference hint' } });
+    });
+
+    it('replaces the case hints on the record socket when judging ends or access changes', async () => {
+        configureHints();
+        tdoc.hintOverrides = { 7: 'on' };
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.onRecordChange = async (rdoc: unknown) => { await socket.sendUpdate(rdoc); };
+        currentRecord.status = STATUS.STATUS_JUDGING;
+        await socket.prepare('d', rid, undefined, false, true);
+        assert.deepEqual(calls.sent.at(-1).testHints, {});
+        currentRecord.status = STATUS.STATUS_ACCEPTED;
+        await socket.sendUpdate(currentRecord);
+        assert.deepEqual(calls.sent.at(-1).testHints['9-1'], { hint: 'teacher text' });
+        concealScore = true;
+        await socket.sendUpdate(currentRecord);
+        assert.deepEqual(calls.sent.at(-1).testHints, {});
+    });
+
+    it('delivers only authorized case hint text to the live exam client', async () => {
+        configureHints();
+        tdoc.hintOverrides = { 7: 'on' };
+        clientRequired = true;
+        validClient = true;
+        ongoing = true;
+        const body = await readHintPage();
+        assert.equal(body.examRecordCodeOnly, true);
+        assert.deepEqual(body.testHints, { '9-3': { hint: 'public text' }, '9-1': { hint: 'teacher text' } });
+        assert.doesNotMatch(JSON.stringify(body), /private|video|unreported case|testCases/);
+        concealScore = true;
+        assert.equal((await readHintPage()).testHints, undefined);
+    });
 
     it('checks the record own set audience without a tid query for HTTP and WebSocket', async () => {
         for (const purpose of ['exam', 'homework'] as const) {
@@ -861,12 +956,13 @@ describe('post-contest practice record handlers', () => {
     });
 
     it('maps public function case hints to judge case ids without exposing private hints', async () => {
+        tdoc.hintOverrides = { 7: 'on' };
         hiddenProblem.problemKind = 'function';
         hiddenProblem.config = {
             type: 'function',
             cases: [
                 { input: 'a.in', output: 'a.out', hint: '检查零值。', hintPublic: true },
-                { input: 'b.in', output: 'b.out', hint: 'private', hintPublic: false },
+                { input: 'b.in', output: 'b.out', hint: 'private', hintPublic: false, hintTeacher: true },
                 { input: 'c.in', output: 'c.out', hint: '检查最大值。', hintPublic: true },
             ],
         };
@@ -900,6 +996,7 @@ describe('post-contest practice record handlers', () => {
             handler.tdoc = tdoc;
             handler.tsdoc = { attend: 1 };
             currentRecord.contest = tid;
+            currentRecord.testCases = [{ subtaskId: 1, id: 1, status: STATUS.STATUS_ACCEPTED }];
             await handler.prepare('d', rid, false);
             await handler.get('d', rid, false);
             expect(handler.response.body.testHints).to.deep.equal({

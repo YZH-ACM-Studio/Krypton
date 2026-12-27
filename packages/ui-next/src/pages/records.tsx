@@ -13,6 +13,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { useRecordSocket } from '@/hooks/use-record-socket';
+import { readRecordTestHints, TestPointHints, type RecordTestHints } from '@/components/record-test-hints';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
@@ -195,7 +196,7 @@ interface RecordDetailPageData extends RecordLanguageContext {
   rev?: string;
   tdoc?: { docId?: unknown };
   statusTexts?: RecordStatusTexts;
-  testHints?: Record<string, { hint?: string; videoUrl?: string }>;
+  testHints?: unknown;
   udoc?: GenericUserDoc;
   virtual?: boolean;
   virtualAttemptOpen?: boolean;
@@ -1148,13 +1149,11 @@ export function RecordsPage() {
 function readRecordStatusPayload(value: unknown): {
   rdoc: Pick<RecordDocument, 'status' | 'score' | 'time' | 'memory' | 'judging'>;
   statusVisible: boolean | undefined;
+  testHints: RecordTestHints;
 } | null {
   if (!value || typeof value !== 'object') return null;
-  const body = value as {
-    rdoc?: unknown;
-    examRecordStatusVisible?: unknown;
-    page?: { data?: { rdoc?: unknown; examRecordStatusVisible?: unknown } };
-  };
+  type StatusPayload = { rdoc?: unknown; examRecordStatusVisible?: unknown; testHints?: unknown };
+  const body = value as StatusPayload & { page?: { data?: StatusPayload } };
   const payload = body.rdoc ? body : body.page?.data;
   const record = payload?.rdoc;
   if (!record || typeof record !== 'object') return null;
@@ -1174,6 +1173,7 @@ function readRecordStatusPayload(value: unknown): {
       memory: typeof memory === 'number' && Number.isFinite(memory) ? memory : undefined,
     },
     statusVisible: typeof payload?.examRecordStatusVisible === 'boolean' ? payload.examRecordStatusVisible : undefined,
+    testHints: readRecordTestHints(payload?.testHints),
   };
 }
 
@@ -1246,7 +1246,7 @@ export function RecordDetailPage() {
   // PTA-style per-test-point hints, already visibility-filtered server-side
   // (RecordDetailHandler). Keyed by case identity `${subtaskId}-${caseId}` (the
   // same numbering the judge assigns), looked up per row below.
-  const testHints = data.testHints || {};
+  const [testHints, setTestHints] = useState(() => readRecordTestHints(data.testHints));
   const compilerTexts = collectTexts(rdoc.compilerTexts);
   const judgeTexts = collectTexts(rdoc.judgeTexts);
   const subtasks = normalizeSubtasks(rdoc.subtasks);
@@ -1324,6 +1324,7 @@ export function RecordDetailPage() {
       setRdoc((cur) => ({ ...cur, ...next }) as RecordDocument);
     },
     onRecordScoreAction: (action) => setRecordScoreAction((action as RecordScoreAction | null) || null),
+    onTestHints: (hints) => setTestHints(readRecordTestHints(hints)),
     disabled: !rdoc._id || detailMode === 'exam-code',
   });
 
@@ -1373,6 +1374,7 @@ export function RecordDetailPage() {
         if (!next || stopped || controller.signal.aborted || seq !== examPollSeqRef.current) return;
         const nextStatusVisible = next.statusVisible ?? examStatusVisibleRef.current;
         setRdoc((current) => ({ ...current, ...next.rdoc }));
+        setTestHints(next.testHints);
         if (next.statusVisible !== undefined) setExamRecordStatusVisible(next.statusVisible);
         if (!isExamRecordJudging(next.rdoc, nextStatusVisible)) {
           stopped = true;
@@ -1380,6 +1382,7 @@ export function RecordDetailPage() {
       } catch (error) {
         if (stopped || controller.signal.aborted || seq !== examPollSeqRef.current) return;
         if (error instanceof Error && error.name === 'AbortError') return;
+        console.warn('[RecordDetailPage] Exam record refresh failed', { rid: rdoc._id, reason: error instanceof Error ? error.name : typeof error });
         // The next tick retries. A failed refresh must not wipe the status already shown.
       } finally {
         if (activeController === controller) activeController = null;
@@ -1399,7 +1402,7 @@ export function RecordDetailPage() {
       activeController?.abort();
       activeController = null;
     };
-  }, [isExamJudging, recordUrl]);
+  }, [isExamJudging, recordUrl, rdoc._id]);
 
   const handleCopyCode = async () => {
     try {
@@ -1485,6 +1488,7 @@ export function RecordDetailPage() {
       {detailMode === 'exam-code' ? (
         <div className="flex flex-col gap-6">
           <RecordIdentity problemUrl={problemUrl} problemTitle={pdoc.title || String(rdoc.pid)} username={recordIdentity.username} student={null} />
+          {examRecordStatusVisible && !isExamJudging ? <TestPointHints hints={testHints} /> : null}
           <Panel flush>
             <RecordCodeContent data={data} rdoc={rdoc} code={codeView.text} hasCode={!!code} error={codeView.error} copyState={copyState} onCopy={() => void handleCopyCode()} examCodeOnly />
           </Panel>

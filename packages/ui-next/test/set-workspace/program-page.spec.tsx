@@ -366,6 +366,43 @@ function fetchTarget(input: RequestInfo | URL): string {
 }
 
 describe('program problem page', () => {
+  it.each(['browser', 'client'] as const)('shows case hints from the %s detail route after judging', async (mode) => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const recordDetail = mode === 'client' ? `/exam-mode/${TID}/record/__RID__` : `/record/__RID__?tid=${TID}`;
+    const ws = workspace({
+      kind: 'paper', mode,
+      officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { recordDetail, submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    const payload = {
+      rdoc: { status: 2, score: 80 },
+      testHints: { '9-3': { hint: '检查数组边界。' }, '9-1': { videoUrl: 'https://example.org/video' } },
+    };
+    transport.getJson.mockImplementation(async (url) => {
+      if (url !== recordDetail.replace('__RID__', RID)) return { rdocs: [] };
+      return mode === 'client' ? { page: { data: payload } } : payload;
+    });
+    transport.postJson.mockResolvedValue({ rid: RID });
+    seedCode(ws, 1001);
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('检查数组边界。')).toBeVisible();
+    expect(screen.getByText('测试点 9-3')).toBeVisible();
+    expect(screen.queryByText('测试点 9-1')).toBeNull();
+  });
+
+  it('hides case hints on the workspace when only the verdict is open', async () => {
+    const current = item(1001, { feedback: { score: false, verdict: true, details: false } });
+    const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
+    transport.getJson.mockResolvedValue({ rdoc: { status: 1 }, testHints: { '1-1': { hint: '隐藏内容' } } });
+    seedCode(ws, 1001);
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    clickSubmit();
+    expect(await screen.findByText('Accepted')).toBeVisible();
+    expect(screen.queryByText('隐藏内容')).toBeNull();
+  });
+
   it('shows score-only feedback without requiring or displaying a verdict', async () => {
       const current = item(1001, { feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });

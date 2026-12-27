@@ -310,10 +310,12 @@ describe('contest form body', () => {
     const names = postUpdateParamNames(sourceText('packages/hydrooj/src/handler/contest.ts'), 'ContestEditHandler').filter(
       (name) => name !== 'tid' && name !== 'assign',
     );
+    // Only the paper editor sends per-question overrides. Settings saves must preserve them.
+    expect(names).toContain('hintOverrides');
     expect(names).toContain('plannedTeamBatchId');
     expect(names).toContain('examScores');
     for (const name of names) {
-      expect(body.has(name), name).toBe(true);
+      expect(body.has(name), name).toBe(name !== 'hintOverrides');
     }
     expect(body.has('assign')).toBe(false);
     expect(body.get('operation')).toBe('update');
@@ -485,8 +487,9 @@ describe('homework form body', () => {
     );
     expect(names).toContain('penaltyRules');
     expect(names).toContain('participantGroupIds');
+    expect(names).toContain('hintOverrides');
     for (const name of names) {
-      expect(body.has(name), name).toBe(true);
+      expect(body.has(name), name).toBe(name !== 'hintOverrides');
     }
     expect(body.has('assign')).toBe(false);
     expect(body.get('beginAtDate')).toBe(state.beginDate);

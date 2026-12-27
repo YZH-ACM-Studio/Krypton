@@ -102,12 +102,12 @@ function finiteNumber(value: unknown): number | undefined {
 
 /**
  * Exam Mode exposes the source the current route already authorized, plus the
- * overall verdict of this submission. Per-case output, compiler text, and
+ * overall verdict and explicitly authorized text hints. Per-case output, compiler text, and
  * judge text stay out of the bootstrap. An exam that hides right/wrong omits
  * the verdict on objective/unspecified problems while keeping live verdicts on
  * programming/function records (matching projectLiveExamRecord).
  */
-export function buildExamModeRecordCodePayload(body: RecordLike) {
+export function buildExamModeRecordCodePayload(body: RecordLike, visibleHints?: Record<string, { hint?: string }>) {
     const rdoc = body?.rdoc;
     if (!rdoc || typeof rdoc !== 'object') throw new TypeError('Exam Mode record payload is missing rdoc');
     if (rdoc.code != null && typeof rdoc.code !== 'string') {
@@ -146,9 +146,16 @@ export function buildExamModeRecordCodePayload(body: RecordLike) {
     const time = finiteNumber(rdoc.time);
     const memory = finiteNumber(rdoc.memory);
     const progress = finiteNumber(rdoc.progress);
+    const testHints: Record<string, { hint: string }> = {};
+    if (statusVisible && visibleHints) {
+        for (const [key, item] of Object.entries(visibleHints)) {
+            if (item.hint) testHints[key] = { hint: item.hint };
+        }
+    }
 
     return {
         tdoc: body.tdoc,
+        ...(Object.keys(testHints).length ? { testHints } : {}),
         rdoc: {
             _id: rdoc._id,
             uid: rdoc.uid,

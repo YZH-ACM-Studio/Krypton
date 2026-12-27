@@ -2317,10 +2317,15 @@ class ExamModeRecordDetailHandler extends RecordDetailHandler {
         if (download && teamContext && !teamContext.canEditCode) throw new PermissionError(PERM.PERM_READ_RECORD_CODE);
         await super.get(authoritativeDomainId, rid, download, rev);
         if (download || this.response.redirect) return;
-        this.response.body = buildExamModeRecordCodePayload({
-            ...this.response.body,
-            ...(teamContext && !teamContext.canEditCode ? { examRecordDownloadAvailable: false } : {}),
-        });
+        // Live client records have already been projected by RecordDetailHandler.
+        if (!this.response.body.examRecordCodeOnly) {
+            this.response.body = buildExamModeRecordCodePayload({
+                ...this.response.body,
+                ...(teamContext && !teamContext.canEditCode ? { examRecordDownloadAvailable: false } : {}),
+            }, this.response.body.testHints);
+        } else if (teamContext && !teamContext.canEditCode) {
+            this.response.body.examRecordDownloadAvailable = false;
+        }
         if (this.request.json) return;
         await decorateExamMode(this, this.tdoc, 'problems', 'record_detail.html', previewMode, teamContext);
     }

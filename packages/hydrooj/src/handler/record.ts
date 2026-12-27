@@ -34,6 +34,8 @@ import {
 import { studentContestProblemPids, type ExamPaperStatusClock } from '../lib/exam-paper';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { assertSetParticipation } from '../lib/set-participation-access';
+import { hintOverrideFor } from '../lib/set-hint-overrides';
+import { isJudgedSetStatus } from '../lib/set-judged-attempts';
 import { canUseSetCapability, isSetManager } from '../lib/set-permissions';
 import { projectLiveExamRecord } from '../lib/exam-live-record';
 import { canViewVirtualContestRecord, isVirtualAttemptOpen } from '../lib/virtual-contest';
@@ -502,7 +504,7 @@ async function readRecordContextProblem(
 type TestHints = Record<string, { hint?: string; videoUrl?: string }>;
 
 /** Use the judge's IDs even when subtasks or cases have been reordered. */
-async function publicTestHints(raw: unknown): Promise<TestHints> {
+async function publicTestHints(raw: unknown, override: 'on' | 'off' | undefined, visibleCases: ReadonlySet<string> | null): Promise<TestHints> {
     const config = typeof raw === 'string' ? loadYaml(raw) : raw;
     if (config == null) return {};
     if (!isRecord(config)) throw new TypeError('Expected a problem configuration object');
@@ -511,10 +513,13 @@ async function publicTestHints(raw: unknown): Promise<TestHints> {
     const hints: TestHints = {};
     for (const task of normalizeSubtasks(subtasks ?? [], (file) => file, time, memory, true)) {
         for (const item of task.cases) {
-            const hint = item.hintPublic === true && item.hint;
+            const key = `${task.id}-${item.id}`;
+            if (visibleCases && !visibleCases.has(key)) continue;
+            const allowed = override !== 'off' && (item.hintPublic === true || (override === 'on' && item.hintTeacher === true));
+            const hint = allowed && typeof item.hint === 'string' && item.hint;
             const videoUrl = (item.videoPublic ?? item.hintPublic) === true && item.videoUrl;
             if (hint || videoUrl) {
-                hints[`${task.id}-${item.id}`] = {
+                hints[key] = {
                     ...(hint ? { hint } : {}),
                     ...(videoUrl ? { videoUrl } : {}),
                 };
@@ -522,6 +527,40 @@ async function publicTestHints(raw: unknown): Promise<TestHints> {
         }
     }
     return hints;
+}
+
+function formalHintSet(rdoc: RecordDoc, tdoc?: Tdoc) {
+    return tdoc && rdoc.contest instanceof ObjectId && !isNonContestSentinel(rdoc.contest)
+        && rdoc.contest.equals(tdoc.docId) && !rdoc.virtualAttemptId ? tdoc : null;
+}
+
+/** Only use cases left by the current round's feedback projection. */
+async function recordTestHints(
+    rdoc: RecordDoc,
+    tdoc: Tdoc | undefined,
+    actor: TeachActor & ProblemAclUser,
+    context: ProblemViewContext,
+): Promise<TestHints> {
+    const formal = formalHintSet(rdoc, tdoc);
+    if ((formal || tdoc?.setConfig)
+        && (rdoc.judging === true || !Number.isInteger(rdoc.status) || !isJudgedSetStatus(rdoc.status) || !rdoc.testCases?.length)) return {};
+    if (tdoc?.setConfig && !await canUseSetCapability(tdoc, actor, 'view')) return {};
+    const visibleCases = formal ? new Set(rdoc.testCases.map((entry) => `${entry.subtaskId ?? 1}-${entry.id}`)) : null;
+    const raw = await readRecordContextProblem(
+        rdoc.domainId, actor, context, rdoc.pid, ['domainId', 'docId', 'config', 'reference'], true,
+    );
+    if (!raw) throw new ProblemNotFoundError(rdoc.domainId, rdoc.pid);
+    let source = raw;
+    if (raw.reference) {
+        const referenced = await problem.get(raw.reference.domainId, raw.reference.pid, ['config'], true);
+        if (!referenced) throw new ProblemNotFoundError(raw.reference.domainId, raw.reference.pid);
+        source = referenced;
+    }
+    try {
+        return await publicTestHints(source.config, formal ? hintOverrideFor(formal, rdoc.pid) : undefined, visibleCases);
+    } catch (error) {
+        throw new Error(`record_hint_config_invalid domain=${rdoc.domainId} pid=${rdoc.pid} rid=${rdoc._id}`, { cause: error });
+    }
 }
 
 async function canViewRecordCode(params: {
@@ -1238,19 +1277,6 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         const formalCases = !isNonContestSentinel(rdoc.contest) || isVerifyRecord(rdoc.contest);
         const kind = effectiveProblemKind(pdoc);
         const immediateVerdict = homeworkKindRevealsVerdict(kind);
-        let testHints: TestHints = {};
-        if (formalCases && !this.contestPretestRecordAccess && !virtualAttemptOpen
-            && (!this.tdoc || immediateVerdict || contest.isDone(this.tdoc, this.tsdoc))
-            && (!this.tdoc?.setConfig || (rdoc.testCases?.length > 0 && await canUseSetCapability(this.tdoc, this.user, 'view')))) {
-            const raw = await readRecordContextProblem(
-                rdoc.domainId, this.user, problemViewContext, rdoc.pid, ['domainId', 'docId', 'config'], true,
-            );
-            try {
-                testHints = await publicTestHints(raw?.config);
-            } catch (error) {
-                throw new Error(`record_hint_config_invalid domain=${rdoc.domainId} pid=${rdoc.pid} rid=${rid}`, { cause: error });
-            }
-        }
         let recordStudent: { studentId: string; realName: string } | null = null;
         if ((this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || (this.tdoc && detailContestAccess?.canViewRoster)) && rdoc.uid > 1) {
             const students = await studentDirectory().findStudentsByUserIds(domainId, [rdoc.uid]);
@@ -1272,6 +1298,10 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         if (this.tdoc && !canSeeConcealedHomework && !this.user.own(this.tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             rdoc = projectLiveExamRecord(this.tdoc, rdoc, kind);
         }
+        const testHints = formalCases && !this.contestPretestRecordAccess && !virtualAttemptOpen
+            && (!this.tdoc || this.tdoc.setConfig || immediateVerdict || contest.isDone(this.tdoc, this.tsdoc))
+            ? await recordTestHints(rdoc, this.tdoc, this.user, problemViewContext)
+            : {};
         const responseRdoc = formatRecordJudgeMessages(omit(rdoc, INTERNAL_RECORD_FIELDS), this.translate.bind(this));
         const canRejudgeRecord = await canRejudgeOrCancelRecord(domainId, this.user, rdoc);
         const recordScoreAction = canRejudgeRecord ? await getRecordScoreAction(rdoc, true) : null;
@@ -1313,7 +1343,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             ? buildExamModeRecordCodePayload({
                   ...responseBody,
                   ...(teamMemberCannotDownload ? { examRecordDownloadAvailable: false } : {}),
-              })
+              }, testHints)
             : responseBody;
     }
 
@@ -2225,7 +2255,18 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             return;
         }
         if (this.noTemplate) {
-            if (!this.disposed) this.send({ rdoc, recordScoreAction });
+            const formal = formalHintSet(rdoc, this.tdoc);
+            const testHints = formal && (formal.setConfig || homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc)) || contest.isDone(formal))
+                ? await recordTestHints(rdoc, formal, this.user, {
+                      kind: 'record-detail-connection',
+                      contextualProblemAccess: false,
+                      authorizedSetRecord: this.authorizedSetRecord,
+                      contest: rdoc.contest,
+                      teamRecordAccess: teamAccess,
+                      recordUid: rdoc.uid,
+                  })
+                : undefined;
+            if (!this.disposed) this.send({ rdoc, recordScoreAction, ...(testHints && { testHints }) });
         } else {
             const pdoc = await projectRecordProblem(this.tdoc, this.user, this.pdoc);
             if (this.disposed) return;

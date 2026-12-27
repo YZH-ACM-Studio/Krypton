@@ -28,6 +28,7 @@ interface RecordSocketMessage {
   teamCodeAvailable?: unknown;
   snapshotId?: unknown;
   rdoc?: Rdoc | null;
+  testHints?: unknown;
   recordScoreAction?: Record<string, unknown> | null;
 }
 
@@ -40,6 +41,8 @@ export interface UseRecordSocketOptions {
   onRdoc: (rdoc: Rdoc) => void;
   /** Server-issued score-management capability paired with the rdoc snapshot. */
   onRecordScoreAction?: (action: Record<string, unknown> | null, rid: string) => void;
+  /** Detail snapshots replace the previous visibility-filtered hints. */
+  onTestHints?: (value: unknown) => void;
   /** Optional error callback for diagnostics. */
   onError?: (e: unknown) => void;
   /** Team roster/captain revision changed; callers must refresh server capabilities. */
@@ -56,6 +59,7 @@ export function dispatchRecordSocketPayload(
   onTeamRoleChange?: (revision: number | null) => void,
   onTeamCodeAvailable?: (snapshotId: string) => void,
   onRecordScoreAction?: (action: Record<string, unknown> | null, rid: string) => void,
+  onTestHints?: (value: unknown) => void,
 ) {
   const msg = payload as RecordSocketMessage | null | undefined;
   if (msg?.teamRoleChanged === true) {
@@ -70,6 +74,7 @@ export function dispatchRecordSocketPayload(
   }
   if (msg?.rdoc) {
     onRdoc(msg.rdoc);
+    if ('testHints' in msg) onTestHints?.(msg.testHints);
     if ('recordScoreAction' in msg) onRecordScoreAction?.(msg.recordScoreAction || null, String(msg.rdoc._id || ''));
   }
 }
@@ -83,6 +88,7 @@ export function useRecordSocket({
   filters,
   onRdoc,
   onRecordScoreAction,
+  onTestHints,
   onError,
   onTeamRoleChange,
   onTeamCodeAvailable,
@@ -92,6 +98,7 @@ export function useRecordSocket({
   // socket merely because the closure changed.
   const onRdocRef = useRef(onRdoc);
   const onRecordScoreActionRef = useRef(onRecordScoreAction);
+  const onTestHintsRef = useRef(onTestHints);
   const onErrorRef = useRef(onError);
   const onTeamRoleChangeRef = useRef(onTeamRoleChange);
   const onTeamCodeAvailableRef = useRef(onTeamCodeAvailable);
@@ -101,6 +108,9 @@ export function useRecordSocket({
   useEffect(() => {
     onRecordScoreActionRef.current = onRecordScoreAction;
   }, [onRecordScoreAction]);
+  useEffect(() => {
+    onTestHintsRef.current = onTestHints;
+  }, [onTestHints]);
   useEffect(() => {
     onErrorRef.current = onError;
   }, [onError]);
@@ -159,6 +169,7 @@ export function useRecordSocket({
           onTeamRoleChangeRef.current,
           onTeamCodeAvailableRef.current,
           onRecordScoreActionRef.current,
+          onTestHintsRef.current,
         );
       };
       ws.onerror = (err) => {

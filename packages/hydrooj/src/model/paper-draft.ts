@@ -34,6 +34,8 @@ export interface PaperDraft {
     answers: Record<string, string | string[]>;
     /** Homework kind-submit snapshot. Exam papers do not read this field. */
     submittedAnswers?: Record<string, string | string[]>;
+    /** Identifies the submission even if the student later sends the same answers again. */
+    submittedRid?: ObjectId;
     /** For default / program_fill / function — the staged code or exact region map JSON. */
     code?: string;
     lang?: string;
@@ -123,12 +125,13 @@ export async function markDraftSubmitted(
     uid: number,
     pid: number,
     answers: Record<string, string | string[]>,
+    submittedRid: ObjectId,
 ): Promise<void> {
     await ensureIndexes();
     const updatedAt = new Date();
     const result = await coll.updateOne(
         { domainId, tid, uid, pid },
-        { $set: { submittedAnswers: answers, updatedAt } },
+        { $set: { submittedAnswers: answers, submittedRid, updatedAt } },
     );
     if (result && result.matchedCount === 0) {
         throw new Error(`Homework draft was not marked submitted domain=${domainId} tid=${tid} uid=${uid} pid=${pid}`);

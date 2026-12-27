@@ -10,7 +10,7 @@ import { restoreIssuedStatements } from './issued-paper';
 import record from '../model/record';
 import { participantKey, type RoundDoc } from '../model/set-round';
 import db from '../service/db';
-import { answersWithManualGrades, isJudgedSetStatus, judgedSetAttempts, setRecordAcceptedAt } from './set-judged-attempts';
+import { answersWithManualGrades, isJudgedSetStatus, judgedSetAttempts, legacyCodeScoreBreakdown, setRecordAcceptedAt } from './set-judged-attempts';
 import { setRoundDetail } from './set-score-projection';
 import type { TeachParticipant } from './teach-participants';
 import {
@@ -21,7 +21,9 @@ import { readExportRows, readLockedJournals, type SavedAnswer } from './teach-st
 interface ExportRound extends RoundDoc {
     saved: OfficialAnswer[];
     records: RecordDoc[];
+    recordPids: Map<string, number>;
     attempts: CodeAttempt[];
+    unknownMaxima?: Set<number>;
 }
 
 interface ExportFacts {
@@ -47,9 +49,24 @@ function projectRound(
         throw new TypeError(`teach_export_round_scope:${round._id}`);
     }
     const attempts = judgedSetAttempts(records);
-    const projected = { ...round, records, saved, attempts };
+    const recordPids = new Map(records.map((row) => [row._id.toHexString(), row.pid]));
+    const projected: ExportRound = { ...round, records, recordPids, saved, attempts };
     projected.maxPoints = scoreboardRoundMaximum(tdoc, round, (pid) => facts.problems.get(pid)?.rawMax);
-    if (round.legacy?.scoreLocked) return projected;
+    if (round.legacy?.scoreLocked) {
+        // A waiting placeholder can preserve a zero grade even when the original submission scored above today's scale.
+        const unknown = new Set<number>();
+        for (const attempt of attempts) {
+            const rawMax = tdoc.setPoints?.[attempt.pid]?.rawMax ?? facts.problems.get(attempt.pid)?.rawMax;
+            if (rawMax === undefined || attempt.score > rawMax + 1e-6) unknown.add(attempt.pid);
+        }
+        projected.unknownMaxima = unknown;
+        if (unknown.size && round.maxPoints === undefined) projected.maxPoints = undefined;
+        return projected;
+    }
+    // Recomputing a score from only the surviving records can silently select a different submission or round.
+    for (const { pid, rid } of Object.values(round.detail ?? {})) {
+        if (rid && recordPids.get(rid.toHexString()) !== pid) incomplete(round, pid);
+    }
     const deadline = roundPersonalEnd(settings, tdoc.endAt, round.startedAt);
     if (round.state === 'open' && now >= deadline) {
         projected.state = 'closed';
@@ -67,7 +84,7 @@ function compareRecords(a: RecordDoc, b: RecordDoc) {
         || a._id.toHexString().localeCompare(b._id.toHexString());
 }
 
-/** Migrated records were ordered by ObjectId. A later journal row may have lost its body before migration. */
+/** The final submission and every contribution used for historical scoring must have a verifiable source. */
 function checkLockedHistory(
     round: ExportRound, pid: number, facts: ExportFacts, latest: boolean, lastRid: string | undefined,
 ) {
@@ -86,11 +103,22 @@ function checkLockedHistory(
     }
     const bound = allRequired ? new Set(round.attempts.filter((item) => item.pid === pid).map((item) => item.recordId)) : null;
     if (bound && detail?.rid && !bound.has(detail.rid.toHexString())) incomplete(round, pid);
+    const ordered: typeof journal = [];
     for (const item of journal) {
-        if (item.pid !== pid || item.status === STATUS.STATUS_CANCELED || item.status === STATUS.STATUS_IGNORED) continue;
+        if (item.status === STATUS.STATUS_CANCELED || item.status === STATUS.STATUS_IGNORED) continue;
         const rid = item.rid.toHexString();
-        if (bound ? !bound.has(rid) : !lastRid || rid > lastRid) incomplete(round, pid);
+        // Old exam journals omitted the question number. Only the matching formal record can identify it.
+        const question = legacy.sourceRule === 'exam' && item.pid === 0 && item.status === STATUS.STATUS_WAITING
+            ? round.recordPids.get(rid) : item.pid;
+        if (question === undefined) {
+            throw new ValidationError('journal', null, localizedErrorText`第 ${round.roundNo} 轮缺少原始提交记录，无法确认等待评测的提交属于哪道题。`);
+        }
+        if (question !== pid) continue;
+        if (bound ? !bound.delete(rid) : !lastRid || rid > lastRid) incomplete(round, pid);
+        ordered.push(item);
     }
+    if (bound?.size) incomplete(round, pid);
+    return ordered;
 }
 
 /** Fetch source text only for the selected submissions, after determining the counting round and scores. */
@@ -104,15 +132,15 @@ interface SelectedSource {
 function selectSubmissions(
     tdoc: Tdoc, config: SetConfig, round: ExportRound, pid: number, info: ExportProblemInfo,
     rows: RecordDoc[], latest: boolean, withdrawn: boolean, sources: SelectedSource[],
+    journal: ReturnType<typeof checkLockedHistory>,
 ): TeachExportSubmission[] {
     const attempts = round.attempts.filter((attempt) => attempt.pid === pid);
     const locked = round.legacy?.scoreLocked;
     const rule = locked && round.legacy?.sourceRule;
-    const { scores, subtasks } = codeScoreBreakdown(
-        rule === 'strictioi' || rule === 'ledo'
-            ? { codePolicy: rule === 'strictioi' ? 'subtask_best' : 'retry_decay', late: { enabled: false } }
-            : config.settings, attempts,
-    );
+    const { scores, subtasks } = rule === 'strictioi' || rule === 'ledo'
+        ? legacyCodeScoreBreakdown({ codePolicy: rule === 'strictioi' ? 'subtask_best' : 'retry_decay', late: { enabled: false } },
+            attempts, journal)
+        : codeScoreBreakdown(config.settings, attempts);
     const winners = new Map<string, string[]>();
     const detail = round.detail?.[pid];
     if (!latest && !withdrawn && (!locked || rule === 'strictioi')) {
@@ -173,7 +201,8 @@ function problemForExport(
     const maximum = locked
         ? paperProblemMaximum({ score: tdoc.score }, pid, tdoc.setPoints?.[pid]?.rawMax ?? rawMax)
         : paperProblemMaximum(tdoc, pid, rawMax);
-    const maxScore = withdrawn || (locked && (round.maxPoints === undefined || (detail?.score ?? 0) > maximum + 1e-6)) ? null : maximum;
+    const maxScore = withdrawn || (locked && (round.maxPoints === undefined || round.unknownMaxima?.has(pid)
+        || (detail?.score ?? 0) > maximum + 1e-6)) ? null : maximum;
     const score = withdrawn || grading || (pending && !detail?.rid) ? null : detail?.score ?? 0;
     const base: TeachExportProblem = {
         pid, title, kind, ...(displayPid ? { displayPid } : {}), maxScore, score, status, ...(withdrawn ? { withdrawn } : {}),
@@ -181,8 +210,8 @@ function problemForExport(
     if (request.kind === 'grades') return base;
     if (locked && !judged && hasAnswer && !saved) incomplete(round, pid);
     const latest = request.round === 'latest';
-    checkLockedHistory(round, pid, facts, latest, judged ? rows.at(-1)?._id.toHexString() : saved?.rid);
-    const submissions = judged ? selectSubmissions(tdoc, config, round, pid, info, rows, latest, withdrawn, sources) : [];
+    const journal = checkLockedHistory(round, pid, facts, latest, judged ? rows.at(-1)?._id.toHexString() : saved?.rid);
+    const submissions = judged ? selectSubmissions(tdoc, config, round, pid, info, rows, latest, withdrawn, sources, journal) : [];
     return { ...base, paper: { statement, options, answer, submissions } };
 }
 
@@ -244,7 +273,7 @@ export async function configuredStudentExports(
         const round = request.round === 'latest' ? projected.at(-1) : selectRound(config.settings, projected);
         if (!round) throw new TypeError('teach_export_round_invalid');
         const items = round.paperPids.map((pid) => problemForExport(tdoc, config, facts, round, pid, request, sources));
-        if (request.kind === 'papers') issued.push({ issuedStatements: round.issuedStatements, problems: items });
+        issued.push({ issuedStatements: round.issuedStatements, problems: items });
         return {
             ...exportIdentity(student),
             roundNo: round.roundNo,

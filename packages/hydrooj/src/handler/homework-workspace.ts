@@ -161,7 +161,7 @@ class HomeworkSubmitKindHandler extends HomeworkWorkspaceHandler {
             if (!(rid instanceof ObjectId)) throw new TypeError('record.add must return an ObjectId');
             if (item.manual) await markManualPending({ domainId, tid, pid: item.pid, uid, rid });
             else await contest.updateStatus(domainId, tid, uid, rid, item.pid);
-            await markDraftSubmitted(domainId, tid, uid, item.pid, item.answers);
+            await markDraftSubmitted(domainId, tid, uid, item.pid, item.answers, rid);
             rids.push(rid.toHexString());
         }
         logger.info('domain=%s uid=%d tid=%s kind=%s count=%d', domainId, uid, tid, kind, rids.length);

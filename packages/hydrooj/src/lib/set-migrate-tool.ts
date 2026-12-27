@@ -230,6 +230,7 @@ function planParticipant(
     const proof = proveLegacyRound({
         rule: contest.rule, beginAt: contest.beginAt, endAt: contest.endAt, now,
         startAt: status.startAt, finalizedAt: status.paperFinalizedAt, attemptsUsed: status.examAttemptsUsed,
+        hasIssuedPaper: status.issuedPaperPids !== undefined || status.issuedStatements !== undefined,
         personalLimitHours: config.settings.personalLimit.hours, hasOfficialFacts: hasFacts, hasJournalFloor: floor instanceof ObjectId,
     });
     if (!proof) return { mutations: [] };

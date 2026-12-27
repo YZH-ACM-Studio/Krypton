@@ -10,6 +10,7 @@ export interface LegacyRoundEvidence {
     attemptsUsed?: number;
     personalLimitHours: number | null;
     hasOfficialFacts: boolean;
+    hasIssuedPaper?: boolean;
     hasJournalFloor: boolean;
 }
 
@@ -39,8 +40,9 @@ export function proveLegacyRound(input: LegacyRoundEvidence): ProvenLegacyRound 
         throw new TypeError('set_migrate_invalid_attemptsUsed');
     }
     const used = input.attemptsUsed ?? (input.finalizedAt ? 1 : 0);
-    const personalStart = input.rule === 'exam' || input.personalLimitHours !== null;
-    // Untimed contest startAt was also written when merely viewing the contest.
+    // A paper and its start are written together. Older untimed visits only wrote startAt.
+    if (input.hasIssuedPaper && !input.startAt) throw new TypeError('set_migrate_issued_start_missing');
+    const personalStart = input.rule === 'exam' || input.personalLimitHours !== null || input.hasIssuedPaper;
     if ((!input.startAt || !personalStart) && !input.finalizedAt && !input.hasOfficialFacts) {
         if (used) throw new TypeError('set_migrate_current_attempt_missing');
         return null;

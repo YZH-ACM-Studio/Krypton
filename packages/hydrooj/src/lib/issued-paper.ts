@@ -78,14 +78,14 @@ function invalid(tdoc: Tdoc, pid: number): never {
     throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的原卷题面版本缺失或不一致，无法导出完整答卷。`);
 }
 
-/** Run only for authorized Word requests, once per batch. A broken reference is never a legacy paper. */
+/** Both exports use issued titles. A grade-only query never reads a statement, options or code. */
 export async function restoreIssuedStatements(tdoc: Tdoc, papers: IssuedPaper[]) {
     const requests = new Map<string, TeachExportProblem[]>();
+    const withContent = papers.some(({ problems }) => problems.some((item) => !!item.paper));
     for (const { issuedStatements, problems } of papers) {
         for (const problem of problems) {
-            if (!problem.paper) invalid(tdoc, problem.pid);
             if (issuedStatements === undefined) {
-                problem.paper.statementSource = 'current';
+                if (problem.paper) problem.paper.statementSource = 'current';
                 continue;
             }
             const id = isPlainObject(issuedStatements) && issuedStatements[problem.pid];
@@ -98,16 +98,17 @@ export async function restoreIssuedStatements(tdoc: Tdoc, papers: IssuedPaper[])
     if (!requests.size) return;
     const docs = await collection().find({
         domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: [...requests.keys()] },
-    }).toArray();
+    }, withContent ? {} : { projection: { _id: 1, pid: 1, kind: 1, title: 1, displayPid: 1 } }).toArray();
     const byId = new Map(docs.map((doc) => [doc._id, doc]));
     for (const [id, uses] of requests) {
         const doc = byId.get(id);
-        if (!doc || editionId(doc) !== id) invalid(tdoc, uses[0].pid);
+        if (!doc || typeof doc.title !== 'string' || (withContent && editionId(doc) !== id)) invalid(tdoc, uses[0].pid);
         for (const problem of uses) {
-            if (doc.pid !== problem.pid || doc.kind !== problem.kind || !problem.paper) invalid(tdoc, problem.pid);
+            if (doc.pid !== problem.pid || doc.kind !== problem.kind) invalid(tdoc, problem.pid);
             problem.title = doc.title;
             if (doc.displayPid) problem.displayPid = doc.displayPid;
             else delete problem.displayPid;
+            if (!problem.paper) continue;
             problem.paper.statement = doc.statement;
             problem.paper.options = doc.options;
             problem.paper.statementSource = 'issued';

@@ -186,6 +186,18 @@ beforeEach(() => {
 });
 
 describe('teacher student export', () => {
+    it('keeps issued names in grades whether or not papers are requested', async () => {
+        const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        const round = tables['contest.rounds'][0];
+        round.issuedStatements = await captureIssuedStatements(tdoc as import('../src/interface').Tdoc, round.paperPids);
+        changed = true;
+        const [sheet] = (await run({ kind: 'grades' })).students;
+        assert.equal(codeReads, 0);
+        assert.ok(sheet.problems.every((item) => !item.paper));
+        const [paper] = (await run({ kind: 'papers' })).students;
+        assert.deepEqual(sheet.problems.map(({ title }) => title), paper.problems.map(({ title }) => title));
+        assert.equal(sheet.problems[1].title, '题2');
+    });
     it('retains issued text and option order, marks older papers and rejects incomplete or damaged editions', async () => {
         const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
         const round = tables['contest.rounds'][0];
@@ -382,6 +394,66 @@ describe('teacher student export', () => {
         assert.equal(student.problems[0].paper?.submissions[0].code, 'source 1');
         tables['document.status'][0].uid = 9;
         await assert.rejects(run({ kind: 'papers', round: 'latest' }), /teach_export_journal_scope/);
+    });
+
+    it('refuses to recompute a configured round from surviving records when a counted record is gone', async () => {
+        submit(20, 1);
+        const missing = new ObjectId();
+        tables['contest.rounds'][0].detail = { 1: { pid: 1, score: 16, rid: missing, acceptedAt: date(2) } };
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+        await assert.rejects(run({ kind: 'grades' }), ValidationError);
+        assert.equal(codeReads, 0);
+        submit(80, 2, { _id: missing, status: STATUS.STATUS_CANCELED });
+        const [paper] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.equal(paper.problems[2].paper?.submissions[0].code, 'source 1');
+    });
+
+    it('rejects a missing last submission behind a locked exam waiting placeholder', async () => {
+        const first = submit(20, 1);
+        const missing = new ObjectId();
+        lockHistory('exam', first._id, 20, [first._id, missing]);
+        Object.assign(tables['document.status'][0].journal[1], { pid: 0, status: STATUS.STATUS_WAITING });
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+        assert.equal(codeReads, 0);
+        const [counted] = (await run({ kind: 'papers' })).students;
+        assert.equal(counted.problems[0].paper?.submissions[0].code, 'source 1');
+        tables['contest.rounds'][0].paperPids = [1, 5];
+        submit(40, 2, { pid: 5, _id: missing, code: JSON.stringify({ f: 'return 2;' }) });
+        const [last] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.deepEqual(Object.fromEntries(last.problems.map((item) => [item.pid, item.paper?.submissions[0].rid])),
+            { 1: first._id.toHexString(), 5: missing.toHexString() });
+        tables['contest.rounds'][0].paperPids = [1, 2];
+        Object.assign(tables.record[1], { pid: 2, code: 'main: B' });
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+    });
+
+    it('hides an incompatible maximum for a locked waiting placeholder even without a counted detail', async () => {
+        const row = submit(30, 1);
+        lockHistory('exam', row._id, 0, [row._id]);
+        Object.assign(tables['document.status'][0].journal[0], { pid: 0, status: STATUS.STATUS_WAITING });
+        tables['contest.rounds'][0].detail = {};
+        tdoc.setPoints[1] = { points: 15, rawMax: 15 };
+        const [last] = (await run({ kind: 'papers', round: 'latest' })).students;
+        const [problem] = last.problems;
+        assert.deepEqual([last.total, problem.score, problem.paper?.submissions[0].score], [0, 0, 30]);
+        assert.deepEqual([last.maxScore, problem.maxScore], [null, null]);
+        const [sheet] = (await run({ kind: 'grades' })).students;
+        assert.deepEqual([sheet.maxScore, sheet.problems[0].maxScore], [null, null]);
+        tables['contest.rounds'][0].maxPoints = 100;
+        const [retained] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.deepEqual([retained.maxScore, retained.problems[0].maxScore], [100, null]);
+    });
+
+    it('preserves locked strict IOI journal order for tied subtask winners in the same second', async () => {
+        const subtasks = { a: { status: STATUS.STATUS_ACCEPTED, score: 60 } };
+        const low = submit(60, 1, { _id: new ObjectId('650000000000000000000001'), setAcceptedAt: undefined, subtasks });
+        const high = submit(60, 2, { _id: new ObjectId('650000000000000000000002'), setAcceptedAt: undefined, subtasks });
+        lockHistory('strictioi', high._id, 60, [high._id, low._id]);
+        const [student] = (await run({ kind: 'papers' })).students;
+        assert.deepEqual(student.problems[0].paper?.submissions.map(({ code, subtasks: keys }) => [code, keys]),
+            [['source 2', ['a']]]);
+        tables['document.status'][0].journal.shift();
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
     });
 
     it('preserves the locked points while omitting an unverifiable maximum in both exports', async () => {

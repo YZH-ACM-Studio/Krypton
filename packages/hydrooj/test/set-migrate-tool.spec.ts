@@ -151,6 +151,31 @@ describe('real legacy problem-set migration', () => {
         assert.equal(store.data['contest.rounds'].length, 0);
         assert.equal(store.data['contest.answers'].length, 0);
     });
+    it('retains issued untimed homework before its first answer while ignoring visits without an edition', () => {
+        const { snapshot, tids } = fixtures();
+        const index = LEGACY_CONTEST_RULES.indexOf('homework');
+        const status = snapshot['document.status'][index];
+        const pid = status.journal[0].pid;
+        const startAt = new Date(+begin + 8000);
+        const tid = tids[index];
+        for (const field of ['journal', 'detail', 'score', 'penaltyScore', 'time']) delete status[field];
+        status.startAt = startAt;
+        snapshot.record = snapshot.record.filter((row) => !row.contest.equals(tid));
+        const plan = () => planMigration(snapshot, { domainId: 'test', tids: [tid] }, memoryStore(snapshot), now);
+        assert.equal(plan().participants.length, 0);
+        status.issuedPaperPids = [pid];
+        status.issuedStatements = { [pid]: 'a'.repeat(64) };
+        const issued = plan();
+        assert.deepEqual(issued.diagnostics, []);
+        const round = issued.mutations.find((entry) => entry.collection === 'contest.rounds')?.after;
+        assert.deepEqual(round?.startedAt, startAt);
+        assert.deepEqual(round?.issuedStatements, status.issuedStatements);
+        assert.equal(round?.total, 0);
+        assert.deepEqual(round?.detail, {});
+        delete status.startAt;
+        assert.deepEqual(plan().diagnostics.map(({ code }) => code), ['set_migrate_issued_start_missing']);
+    });
+
     it('preserves each legacy selection policy with multiple attempts, weights, lateness and ACM penalties', () => {
         for (const [index, rule] of LEGACY_CONTEST_RULES.entries()) {
             const { snapshot, tids } = fixtures();

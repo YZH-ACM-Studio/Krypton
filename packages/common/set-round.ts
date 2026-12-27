@@ -263,8 +263,8 @@ export function compareCodeAttempts(left: CodeAttempt, right: CodeAttempt): numb
     return left.acceptedAt.getTime() - right.acceptedAt.getTime() || left.recordId.localeCompare(right.recordId);
 }
 
-function orderedAttempts(attempts: readonly CodeAttempt[]) {
-    return attempts.filter(({ status }) => status !== STATUS.STATUS_CANCELED && status !== STATUS.STATUS_IGNORED).sort(compareCodeAttempts);
+function orderedAttempts(attempts: readonly CodeAttempt[], compare = compareCodeAttempts) {
+    return attempts.filter(({ status }) => status !== STATUS.STATUS_CANCELED && status !== STATUS.STATUS_IGNORED).sort(compare);
 }
 
 function scored({ acceptedAt, recordId, status }: CodeAttempt, score: number): CodeScore {
@@ -305,8 +305,8 @@ function* scoredAttempts(settings: ScoringSettings, ordered: readonly CodeAttemp
 }
 
 /** Retain the original attempt order for retry penalties and the first winner of each tied subtask. */
-export function codeScoreBreakdown(settings: ScoringSettings, attempts: readonly CodeAttempt[]) {
-    const ordered = orderedAttempts(attempts);
+export function codeScoreBreakdown(settings: ScoringSettings, attempts: readonly CodeAttempt[], compare = compareCodeAttempts) {
+    const ordered = orderedAttempts(attempts, compare);
     return {
         scores: new Map(Array.from(scoredAttempts(settings, ordered), (item) => [item.recordId, item.score] as const)),
         subtasks: settings.codePolicy === 'subtask_best' ? winningSubtasks(settings, ordered) : new Map<string, CodeScore>(),

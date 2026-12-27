@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb';
-import { isRecord, STATUS, type CodeAttempt, type OfficialAnswer, type SetPaperPoints } from '@hydrooj/common';
+import { codeScoreBreakdown, isRecord, STATUS, type CodeAttempt, type OfficialAnswer, type SetPaperPoints } from '@hydrooj/common';
+import { localizedErrorText, ValidationError } from '../error';
 
 const pending = new Set<number>([
     STATUS.STATUS_WAITING, STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED,
@@ -19,6 +20,24 @@ export function setRecordAcceptedAt(rid: unknown, value: unknown): Date {
     const acceptedAt = value === undefined ? rid.getTimestamp() : value;
     if (!date(acceptedAt)) throw new TypeError('set_record_accepted_at_invalid');
     return acceptedAt;
+}
+
+/** Legacy contests sorted the journal by ObjectId timestamp, preserving insertion order within each second. */
+export function legacyCodeScoreBreakdown(
+    settings: Parameters<typeof codeScoreBreakdown>[0], attempts: readonly CodeAttempt[], journal?: readonly { rid: ObjectId }[],
+) {
+    if (!journal) return codeScoreBreakdown(settings, attempts);
+    const position = new Map(journal.map(({ rid }, index) => [rid.toHexString(), index]));
+    return codeScoreBreakdown(settings, attempts, (left, right) => {
+        const delta = left.acceptedAt.getTime() - right.acceptedAt.getTime();
+        if (delta) return delta;
+        const a = position.get(left.recordId);
+        const b = position.get(right.recordId);
+        if (a === undefined || b === undefined) {
+            throw new ValidationError('journal', null, localizedErrorText`题目 ${left.pid} 缺少同秒提交的原始计分顺序，无法生成完整答卷。`);
+        }
+        return a - b;
+    });
 }
 
 /** Judge completion controls eligibility; the accepted submission controls ordering and lateness. */

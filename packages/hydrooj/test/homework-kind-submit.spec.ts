@@ -147,6 +147,7 @@ interface MarkCall {
     uid: number;
     pid: number;
     answers: unknown;
+    rid: ObjectId;
 }
 
 interface ManualCall {
@@ -392,8 +393,8 @@ const paperDraftStub = {
         });
         return { updatedAt: new Date() };
     },
-    async markDraftSubmitted(domainId: string, id: ObjectId, uid: number, pid: number, answers: unknown) {
-        markCalls.push({ domainId, tid: id, uid, pid, answers });
+    async markDraftSubmitted(domainId: string, id: ObjectId, uid: number, pid: number, answers: unknown, rid: ObjectId) {
+        markCalls.push({ domainId, tid: id, uid, pid, answers, rid });
         trace.push('mark');
     },
 };
@@ -484,6 +485,7 @@ const serverStub = {
 };
 
 function workspaceStub(request: string): unknown {
+    if (request === '../lib/teach-access') return { isActiveTeachCollaboratorForContestDoc: async () => false };
     if (request === '../service/server' || request === '../service/server.ts') return serverStub;
     if (request === '../model/contest' || request === '../model/contest.ts') return contestStub;
     if (request === '../model/paper-draft' || request === '../model/paper-draft.ts') return paperDraftStub;
@@ -705,7 +707,7 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
         ]);
     });
 
-    it('sets submittedAnswers and updatedAt when a draft is marked submitted', async () => {
+    it('binds submittedAnswers to the accepted record when marking a draft submitted', async () => {
         const started = Date.now();
         const draft = loadDraftModel();
         expect(typeof draft.markDraftSubmitted).to.equal('function');
@@ -715,8 +717,10 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
             uid: number,
             pid: number,
             answers: Record<string, string | string[]>,
+            rid: ObjectId,
         ) => Promise<unknown>;
-        await mark(DOMAIN, tid, UID, 11, { choice: 'B' });
+        const rid = new ObjectId();
+        await mark(DOMAIN, tid, UID, 11, { choice: 'B' }, rid);
         expect(draftWrites).to.have.length(1);
         expect(draftWrites[0].name).to.equal('vigil.paper_draft');
         const filter = asRecord(draftWrites[0].filter);
@@ -727,6 +731,7 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
         expect(filter?.uid).to.equal(UID);
         expect(filter?.pid).to.equal(11);
         expect(set?.submittedAnswers).to.deep.equal({ choice: 'B' });
+        expect(set?.submittedRid).to.deep.equal(rid);
         expect(set?.updatedAt).to.be.instanceOf(Date);
         const updatedAt = set?.updatedAt instanceof Date ? set.updatedAt.getTime() : Number.NaN;
         expect(updatedAt).to.be.at.least(started);
@@ -835,7 +840,7 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
         expect(statusUpdates[0].uid).to.equal(UID);
         expect(statusUpdates[0].pid).to.equal(11);
         expect(statusUpdates[0].rid.equals(recordRids[0])).to.equal(true);
-        expect(markCalls).to.deep.equal([{ domainId: DOMAIN, tid, uid: UID, pid: 11, answers: { choice: 'B' } }]);
+        expect(markCalls).to.deep.equal([{ domainId: DOMAIN, tid, uid: UID, pid: 11, answers: { choice: 'B' }, rid: recordRids[0] }]);
         expect(manualCalls).to.have.length(0);
         expect(handler.response.body).to.deep.equal({ rids: [recordRids[0].toHexString()], count: 1 });
         expectLogged('single', 1);
@@ -944,7 +949,7 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
         expect(trace.indexOf('record')).to.be.at.least(0);
         expect(trace.indexOf('record')).to.be.lessThan(trace.indexOf('manual'));
         expect(markCalls).to.deep.equal([
-            { domainId: DOMAIN, tid, uid: UID, pid: 14, answers: { main: '第一行\r\n第二行' } },
+            { domainId: DOMAIN, tid, uid: UID, pid: 14, answers: { main: '第一行\r\n第二行' }, rid: recordRids[0] },
         ]);
         expect(handler.response.body).to.deep.equal({ rids: [recordRids[0].toHexString()], count: 1 });
         expectLogged('subjective', 1);

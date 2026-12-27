@@ -42,7 +42,6 @@ type LoadTeachParticipants = (domainId: string, actor: TeachActor, type: string,
 const TYPE_CONTEST = 30;
 const domainId = 'teach-domain';
 const ownerUid = 4;
-const maintainerUid = 7;
 const penaltySince = new Date('2026-10-16T08:00:00.000Z');
 const penaltySeconds = Math.floor(penaltySince.getTime() / 1000);
 
@@ -221,11 +220,11 @@ function actor(uid: number, perms: readonly bigint[]): TeachActor {
     };
 }
 
-function manager(rule: TeachRule): TeachActor {
+function owner(rule: TeachRule): TeachActor {
     const perms = [PERM.PERM_USERBIND_MANAGE_STUDENTS];
     if (rule === 'homework') perms.push(PERM.PERM_EDIT_HOMEWORK_SELF);
     else perms.push(PERM.PERM_EDIT_CONTEST_SELF);
-    return actor(maintainerUid, perms);
+    return actor(ownerUid, perms);
 }
 
 function attend(id: ObjectId, uid: number, journal?: JournalEntry[]): void {
@@ -245,13 +244,12 @@ async function loadParticipants(rule: TeachRule, rows: ReadonlyArray<{ uid: numb
         domainId,
         docId: id,
         owner: ownerUid,
-        maintainer: [maintainerUid],
         rule,
         title: '题目集',
         penaltySince,
     };
     for (const row of rows) attend(id, row.uid, row.journal);
-    return withStudentDirectory(new InMemoryStudentDirectory(), () => loader()(domainId, manager(rule), rule, id));
+    return withStudentDirectory(new InMemoryStudentDirectory(), () => loader()(domainId, owner(rule), rule, id));
 }
 
 function participantRow(body: unknown, uid: number): Record<string, unknown> {

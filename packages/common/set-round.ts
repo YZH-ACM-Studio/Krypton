@@ -277,6 +277,42 @@ function acmScore(ordered: readonly CodeAttempt[]): CodeScore | null {
     return solved ? scored(solved, 1) : scored(ordered[ordered.length - 1], 0);
 }
 
+function winningSubtasks(settings: ScoringSettings, ordered: readonly CodeAttempt[]) {
+    const subtasks = new Map<string, CodeScore>();
+    for (const attempt of ordered) {
+        for (const [key, subtask] of Object.entries(attempt.subtasks ?? {})) {
+            const current = subtasks.get(key);
+            const score = effectiveScore(settings, subtask.score, attempt.acceptedAt);
+            if (!current || score > current.score) {
+                subtasks.set(key, { score, status: subtask.status, acceptedAt: attempt.acceptedAt, recordId: attempt.recordId });
+            }
+        }
+    }
+    return subtasks;
+}
+
+function* scoredAttempts(settings: ScoringSettings, ordered: readonly CodeAttempt[]) {
+    let tries = 0;
+    for (const attempt of ordered) {
+        let raw = attempt.score;
+        if (settings.codePolicy === 'retry_decay') {
+            const valid = attempt.status !== STATUS.STATUS_COMPILE_ERROR && attempt.status !== STATUS.STATUS_FORMAT_ERROR;
+            if (valid) tries += 1;
+            raw = valid ? Math.round(Math.max(0.7, 0.95 ** (tries - 1)) * raw) : 0;
+        }
+        yield scored(attempt, effectiveScore(settings, raw, attempt.acceptedAt));
+    }
+}
+
+/** Retain the original attempt order for retry penalties and the first winner of each tied subtask. */
+export function codeScoreBreakdown(settings: ScoringSettings, attempts: readonly CodeAttempt[]) {
+    const ordered = orderedAttempts(attempts);
+    return {
+        scores: new Map(Array.from(scoredAttempts(settings, ordered), (item) => [item.recordId, item.score] as const)),
+        subtasks: settings.codePolicy === 'subtask_best' ? winningSubtasks(settings, ordered) : new Map<string, CodeScore>(),
+    };
+}
+
 export function codeScoreForProblem(settings: ScoringSettings, attempts: readonly CodeAttempt[]): CodeScore | null {
     const ordered = orderedAttempts(attempts);
     if (settings.codePolicy === 'acm') return acmScore(ordered);
@@ -286,16 +322,7 @@ export function codeScoreForProblem(settings: ScoringSettings, attempts: readonl
         return scored(last, effectiveScore(settings, last.score, last.acceptedAt));
     }
     if (settings.codePolicy === 'subtask_best') {
-        const subtasks = new Map<string, CodeScore>();
-        for (const attempt of ordered) {
-            for (const [key, subtask] of Object.entries(attempt.subtasks ?? {})) {
-                const current = subtasks.get(key);
-                const score = effectiveScore(settings, subtask.score, attempt.acceptedAt);
-                if (!current || score > current.score) {
-                    subtasks.set(key, { score, status: subtask.status, acceptedAt: attempt.acceptedAt, recordId: attempt.recordId });
-                }
-            }
-        }
+        const subtasks = winningSubtasks(settings, ordered);
         if (subtasks.size) {
             let score = 0;
             let status = Number.NEGATIVE_INFINITY;
@@ -308,17 +335,9 @@ export function codeScoreForProblem(settings: ScoringSettings, attempts: readonl
             return { score, acceptedAt, recordId, status };
         }
     }
-    let tries = 0;
     let best: CodeScore | null = null;
-    for (const attempt of ordered) {
-        let raw = attempt.score;
-        if (settings.codePolicy === 'retry_decay') {
-            const valid = attempt.status !== STATUS.STATUS_COMPILE_ERROR && attempt.status !== STATUS.STATUS_FORMAT_ERROR;
-            if (valid) tries += 1;
-            raw = valid ? Math.round(Math.max(0.7, 0.95 ** (tries - 1)) * raw) : 0;
-        }
-        const score = effectiveScore(settings, raw, attempt.acceptedAt);
-        if (!best || score > best.score) best = scored(attempt, score);
+    for (const entry of scoredAttempts(settings, ordered)) {
+        if (!best || entry.score > best.score) best = entry;
     }
     return best;
 }

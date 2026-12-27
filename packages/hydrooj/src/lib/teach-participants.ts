@@ -304,6 +304,18 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
     if (!(id instanceof ObjectId)) teachMissing();
     const parsed = teachRouteType(type);
     const doc = await assertTeachCapability(domainId, actor, parsed, id, 'view_roster', '你没有查看本场花名册的权限。');
+    return participantsForContainer(domainId, actor, parsed, id, doc, true);
+}
+
+/** A grade-only collaborator may see attending accounts but not names, groups or the assigned roster. */
+export async function loadTeachGradeParticipants(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) {
+    const doc = await assertTeachCapability(domainId, actor, type, id, 'view_grades', '你没有查看本场成绩的权限。');
+    return participantsForContainer(domainId, actor, type, id, doc, false);
+}
+
+async function participantsForContainer(
+    domainId: string, actor: TeachActor, parsed: TeachType, id: ObjectId, doc: TeachDoc, withRoster: boolean,
+): Promise<TeachParticipantsPayload> {
     const practice = teachDocKind(parsed) === 'training';
     const rule = typeof doc.rule === 'string' ? doc.rule : '';
     const countLate = rule === 'homework';
@@ -321,7 +333,7 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
         rememberFact(facts, readUid(row), readStatusFact(row, { isExam, penaltySince, countLate }));
         if (facts.size > PARTICIPANT_LIMIT) tooManyParticipants();
     }
-    if (!practice && ('setConfig' in doc || 'legacyDeadline' in doc)) {
+    if (withRoster && !practice && ('setConfig' in doc || 'legacyDeadline' in doc)) {
         if (practicePurpose(doc as import('../interface').Tdoc) === 'homework') {
             const { default: record } = require('../model/record') as typeof import('../model/record');
             const missed = await record.coll.distinct('uid', { domainId, 'setPractice.tid': id, 'setPractice.paperKey': 'fixed', scoreCancellation: { $exists: false } });
@@ -333,7 +345,7 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
             }
         }
     }
-    const groupIds = audienceGroupIds(doc, parsed);
+    const groupIds = withRoster ? audienceGroupIds(doc, parsed) : [];
     if (groupIds.length > 0) {
         const bound = await studentDirectory().findBoundStudentsByGroupIds(domainId, groupIds);
         for (const student of bound) {
@@ -344,11 +356,11 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
         }
     }
     const uids = [...facts.keys()];
-    const directory = studentDirectory();
+    const directory = withRoster ? studentDirectory() : null;
     const [unames, students, listedGroups] = await Promise.all([
         uids.length ? loadUnames(domainId, uids) : Promise.resolve(new Map<number, string>()),
-        uids.length ? directory.findStudentsByUserIds(domainId, uids) : {},
-        uids.length ? directory.listUserGroups(domainId) : [],
+        directory && uids.length ? directory.findStudentsByUserIds(domainId, uids) : {},
+        directory && uids.length ? directory.listUserGroups(domainId) : [],
     ]);
     const active = activeGroupNames(listedGroups);
     const participants = uids.map((uid) => {

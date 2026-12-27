@@ -1,0 +1,85 @@
+import {
+    isRecord, judgePointMaximum,
+    type ProblemKind, type TeachExportStudent,
+} from '@hydrooj/common';
+import { localizedErrorText, ValidationError } from '../error';
+import type { Tdoc } from '../interface';
+import problem from '../model/problem';
+import { setProblemFact } from './set-problem-fact';
+import { publicStatement } from './teach-paper-statement';
+import type { TeachParticipant } from './teach-participants';
+
+export interface ExportProblemInfo {
+    title: string;
+    displayPid?: string;
+    kind: ProblemKind;
+    rawMax: number;
+    judged: boolean;
+    statement: string;
+    options: string[] | null;
+}
+
+export function exportIdentity({ uid, uname, studentId, realName, groupIds }: TeachParticipant) {
+    return { uid, uname, studentId, realName, groupIds };
+}
+
+export function unstartedStudent(student: TeachParticipant): TeachExportStudent {
+    return { ...exportIdentity(student), roundNo: null, state: 'unstarted', total: null, maxScore: null, problems: [] };
+}
+
+export function formatExportAnswer(kind: ProblemKind, body: unknown): string | null {
+    if (kind === 'subjective' && typeof body === 'string') return body.trim() ? body : null;
+    if (!isRecord(body)) throw new TypeError('teach_export_answer_invalid');
+    const answers: string[] = [];
+    const entries = Object.entries(body);
+    for (const [key, value] of entries) {
+        if (typeof value !== 'string' && (!Array.isArray(value) || value.some((item) => typeof item !== 'string'))) {
+            throw new TypeError('teach_export_answer_invalid');
+        }
+        let text = typeof value === 'string' ? value : value.join('、');
+        if (!text.trim()) continue;
+        if (kind === 'true_false') {
+            if (text === 'A') text = '对';
+            if (text === 'B') text = '错';
+        }
+        answers.push(entries.length === 1 && key === 'main' ? text : `${key}  ${text}`);
+    }
+    return answers.length ? answers.join('\n') : null;
+}
+
+/** A structured submission contains only student region values. Never expand these against a private template. */
+export function submittedCode(kind: ProblemKind, code: string): string {
+    if (kind !== 'function' && kind !== 'program_fill') return code;
+    const body: unknown = JSON.parse(code);
+    if (!isRecord(body) || !Object.keys(body).length || Object.values(body).some((value) => typeof value !== 'string')) {
+        throw new TypeError('teach_export_regions_invalid');
+    }
+    return Object.entries(body).map(([id, value]) => `【${id}】\n${value}`).join('\n\n');
+}
+
+export async function loadExportProblems(tdoc: Tdoc, pids: number[], includePaper: boolean): Promise<Map<number, ExportProblemInfo>> {
+    const ids = [...new Set(pids)];
+    const allowed = new Set(tdoc.pids);
+    for (const pid of ids) {
+        if (!allowed.has(pid)) throw new ValidationError('pid', null, localizedErrorText`历史试卷中的题目 ${pid} 已不在本题目集，无法导出。`);
+    }
+    // getList produces the same student-safe config used by the workspace, including the public code surface.
+    const docs = await problem.getList(tdoc.domainId, ids, true, true,
+        includePaper ? ['docId', 'pid', 'title', 'problemKind', 'config', 'content'] : ['docId', 'pid', 'title', 'problemKind', 'config'], true);
+    const result = new Map<number, ExportProblemInfo>();
+    for (const pid of ids) {
+        const doc = docs[pid];
+        if (!doc || doc.docId !== pid || typeof doc.title !== 'string' || typeof doc.config !== 'object' || !doc.config) {
+            throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的题面或评分配置缺失，无法导出。`);
+        }
+        const fact = setProblemFact(doc);
+        result.set(pid, {
+            ...fact,
+            title: doc.title,
+            ...(doc.pid ? { displayPid: doc.pid } : {}),
+            rawMax: judgePointMaximum(fact.kind, doc.config),
+            ...(includePaper ? publicStatement(pid, doc.content, doc.config) : { statement: '', options: null }),
+        });
+    }
+    return result;
+}

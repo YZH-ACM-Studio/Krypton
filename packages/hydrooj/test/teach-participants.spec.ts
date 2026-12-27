@@ -802,6 +802,27 @@ describe('teach participants', () => {
         expect(payload.participants).to.deep.equal([]);
     });
 
+    it('returns only attending accounts and never reads the student directory for a grades-only export', async () => {
+        const { loadTeachGradeParticipants } = requireFromTest('../src/lib/teach-participants.ts') as typeof import('../src/lib/teach-participants');
+        const id = new ObjectId();
+        const group = new ObjectId();
+        useContest(contestDocument(id, 'exam', { participantScopeMode: 'groups', participantGroupIds: [group] }));
+        attend(id, 10);
+        directory = new RecordingDirectory({
+            students: [boundStudent(10, '0010', '已到', [group]), boundStudent(11, '0011', '未到', [group])],
+            groups: [groupRow(group, 'group')],
+        });
+        const read = () => withStudentDirectory(directory, () => loadTeachGradeParticipants(domainId, actor(maintainerUid), 'exam', id));
+        customCollaboratorCapabilities = ['view_set', 'view_grades'];
+        const payload = await read();
+        expect(calls.some((call) => call.model.startsWith('student.'))).to.equal(false);
+        expect(payload.groups).to.deep.equal([]);
+        expect(payload.participants.map(({ uid, uname, studentId, realName, groupIds }) =>
+            [uid, uname, studentId, realName, groupIds])).to.deep.equal([[10, 'user-10', '', '', []]]);
+        customCollaboratorCapabilities = ['view_set'];
+        expect(await rejectionOf(read)).to.be.instanceOf(PermissionError);
+    });
+
     it('rejects a caller who cannot manage the container', async () => {
         const id = new ObjectId();
         useContest(contestDocument(id, 'homework'));

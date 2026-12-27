@@ -27,5 +27,6 @@ export * from './subtask';
 export * from './teach';
 export * from './teach-collaboration';
 export * from './teach-share-code';
+export * from './teach-student-export';
 export * from './teacher-capabilities';
 export * from './types';

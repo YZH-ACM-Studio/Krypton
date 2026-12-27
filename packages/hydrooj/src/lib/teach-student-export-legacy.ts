@@ -1,0 +1,264 @@
+import yaml from 'js-yaml';
+import { ObjectId } from 'mongodb';
+import {
+    codeScoreBreakdown, EXAM_ATTEMPT_PENDING_STATUSES, LEGACY_CONTEST_RULES, paperProblemMaximum, proveLegacyRound,
+    resolveExamPaperPids, scaleByContestProblemScore, STATUS,
+    type TeachExportProblem, type TeachExportStudent, type TeachStudentExportRequest,
+} from '@hydrooj/common';
+import { Logger } from '@hydrooj/utils';
+import { localizedErrorText, ValidationError } from '../error';
+import type { RecordDoc, Tdoc } from '../interface';
+import * as document from '../model/document';
+import { coll as draftCollection, type PaperDraft } from '../model/paper-draft';
+import record from '../model/record';
+import { examStatusAcceptsJournalRid } from './exam-paper';
+import type { TeachParticipant } from './teach-participants';
+import {
+    exportIdentity, formatExportAnswer, loadExportProblems, submittedCode, unstartedStudent, type ExportProblemInfo,
+} from './teach-student-export-content';
+
+const logger = new Logger('teach-student-export');
+
+interface Detail {
+    pid: number;
+    rid: ObjectId;
+    status: number;
+    score: number;
+    penaltyScore?: number;
+}
+
+interface LegacyStatus {
+    uid: number;
+    startAt?: Date;
+    paperFinalizedAt?: Date;
+    examJournalAfter?: ObjectId;
+    examAttemptsUsed?: number;
+    examPaperPids?: number[];
+    detail?: Record<number, Detail>;
+    journal?: Pick<Detail, 'pid' | 'status' | 'rid'>[];
+    score?: number;
+    penaltyScore?: number;
+}
+
+type Fact = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'status' | 'score' | 'manualPending' | 'subtasks'>;
+type Body = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'code' | 'lang' | 'files'>;
+type Saved = Pick<PaperDraft, 'uid' | 'pid' | 'answers' | 'contentAcceptedAt' | 'updatedAt'>;
+interface Selection { fact: Fact; subtasks: string[]; score: number | null }
+
+function pending(item: Fact | Detail) {
+    return (EXAM_ATTEMPT_PENDING_STATUSES as readonly number[]).includes(item.status);
+}
+
+function points(tdoc: Tdoc, pid: number, entry?: Detail) {
+    if (!entry) return 0;
+    const value = tdoc.rule === 'homework' || tdoc.rule === 'ledo' ? entry.penaltyScore : entry.score;
+    if (entry.pid !== pid || typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new ValidationError('detail', null, localizedErrorText`旧试卷题目 ${pid} 的计分明细无效。`);
+    }
+    // Homework already stores the weighted, late-adjusted points. Ledo stores a penalized percentage.
+    return tdoc.rule === 'homework' ? value : scaleByContestProblemScore(tdoc, pid, value);
+}
+
+/**
+ * Strict IOI mutates journal scores into cumulative values. Ledo applies a retry penalty.
+ * Use the original records to recover individual submission scores in both cases.
+ */
+function selectSubmissions(tdoc: Tdoc, status: LegacyStatus, pid: number, attempts: Fact[], request: TeachStudentExportRequest): Selection[] {
+    if (request.kind === 'grades') return [];
+    const detail = status.detail?.[pid];
+    const latest = attempts.at(-1);
+    if (request.round === 'latest') {
+        const lastRid = latest?._id.toHexString();
+        const lost = status.journal?.some((entry) => entry.pid === pid
+            && entry.status !== STATUS.STATUS_CANCELED && entry.status !== STATUS.STATUS_IGNORED
+            && examStatusAcceptsJournalRid(status, entry.rid) && (!lastRid || entry.rid.toHexString() > lastRid));
+        if (lost || (detail && (!lastRid || detail.rid.toHexString() > lastRid))) throw missingRecord(status.uid, pid);
+    }
+    if (!latest && !detail) return [];
+    const chooseLast = request.round === 'latest' || !detail;
+    const selections = new Map<string, string[]>();
+    const breakdown = tdoc.rule === 'strictioi' || tdoc.rule === 'ledo' ? codeScoreBreakdown({
+        codePolicy: tdoc.rule === 'strictioi' ? 'subtask_best' : 'retry_decay', late: { enabled: false },
+    }, attempts.filter((item) => !pending(item)).map((item) => ({
+        pid, acceptedAt: item._id.getTimestamp(), score: item.score, status: item.status,
+        recordId: item._id.toHexString(), subtasks: item.subtasks,
+    }))) : null;
+    if (!chooseLast && tdoc.rule === 'strictioi' && detail.score > 0) {
+        let total = 0;
+        for (const [id, winner] of breakdown.subtasks) {
+            if (!winner.score) continue;
+            total += winner.score;
+            if (!selections.has(winner.recordId)) selections.set(winner.recordId, []);
+            selections.get(winner.recordId).push(id);
+        }
+        if (Math.abs(total - detail.score) > 1e-9) {
+            throw new ValidationError('subtasks', null, localizedErrorText`题目 ${pid} 缺少与计分结果一致的子任务提交。`);
+        }
+    } else {
+        const selected = chooseLast ? latest?._id : detail.rid;
+        if (!selected) throw missingRecord(status.uid, pid);
+        selections.set(selected.toHexString(), []);
+    }
+    return [...selections].map(([rid, subtasks]) => {
+        const fact = attempts.find((item) => item._id.toHexString() === rid);
+        if (!fact) throw missingRecord(status.uid, pid);
+        const score = pending(fact) ? null
+            : tdoc.rule !== 'strictioi' && detail?.rid.equals(fact._id) ? points(tdoc, pid, detail)
+                : scaleByContestProblemScore(tdoc, pid, breakdown?.scores.get(rid) ?? fact.score);
+        return { fact, subtasks, score };
+    });
+}
+
+function missingRecord(uid: number, pid: number) {
+    return new ValidationError('record', null, localizedErrorText`用户 ${uid} 的题目 ${pid} 缺少对应的正式提交正文，无法生成完整答卷。`);
+}
+
+function exportProblem(
+    tdoc: Tdoc, status: LegacyStatus, pid: number, info: ExportProblemInfo,
+    attempts: Fact[], selection: Selection[], saved: Saved | undefined, bodies: Map<string, Body>, request: TeachStudentExportRequest,
+): TeachExportProblem {
+    const detail = status.detail?.[pid];
+    const latest = attempts.at(-1);
+    const awaiting = latest && pending(latest) ? latest : detail && pending(detail) ? detail : null;
+    const savedAnswer = !info.judged && saved?.answers ? formatExportAnswer(info.kind, saved.answers) : null;
+    const problem: TeachExportProblem = {
+        pid, kind: info.kind, title: info.title, ...(info.displayPid ? { displayPid: info.displayPid } : {}),
+        maxScore: paperProblemMaximum(tdoc, pid, info.rawMax),
+        score: awaiting && (!detail || pending(detail)) ? null : points(tdoc, pid, detail),
+        status: awaiting ? (info.kind === 'subjective' || latest?.manualPending ? 'grading' : 'judging')
+            : latest || detail || savedAnswer ? 'answered' : 'unanswered',
+    };
+    if (request.kind === 'grades') return problem;
+    const paper: NonNullable<TeachExportProblem['paper']> = {
+        statement: info.statement, options: info.options, answer: savedAnswer, submissions: [],
+    };
+    for (const { fact, subtasks, score } of selection) {
+        const body = bodies.get(fact._id.toHexString());
+        if (!body || body.uid !== status.uid || body.pid !== pid || body.files?.code || typeof body.code !== 'string' || (info.judged && !body.code)) {
+            throw missingRecord(status.uid, pid);
+        }
+        if (info.judged) {
+            paper.submissions.push({
+                rid: body._id.toHexString(), lang: body.lang, code: submittedCode(info.kind, body.code),
+                score, subtasks,
+            });
+        } else if (request.round !== 'latest' || !saved?.contentAcceptedAt || saved.contentAcceptedAt <= body._id.getTimestamp()) {
+            // Homework/exam submissions store plain subjective text, region JSON, or a YAML map of objective answers.
+            const answer = info.kind === 'subjective' ? body.code : info.kind === 'program_fill'
+                ? JSON.parse(body.code) : yaml.load(body.code, { schema: yaml.FAILSAFE_SCHEMA });
+            paper.answer = formatExportAnswer(info.kind, answer);
+        }
+    }
+    problem.paper = paper;
+    return problem;
+}
+
+function readRound(input: Parameters<typeof proveLegacyRound>[0], tdoc: Tdoc, status: LegacyStatus) {
+    try {
+        const round = proveLegacyRound(input);
+        return round ? { round, pids: resolveExamPaperPids(tdoc, status) } : null;
+    } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        logger.error('legacy export domain=%s tid=%s uid=%d stage=restore-paper reason=%s',
+            tdoc.domainId, tdoc.docId, status.uid, error.message);
+        throw new ValidationError('paperPids', null, localizedErrorText`用户 ${status.uid} 的旧试卷或作答轮次记录不完整，无法还原。`);
+    }
+}
+
+export async function legacyStudentExports(
+    tdoc: Tdoc, students: TeachParticipant[], request: TeachStudentExportRequest, now: Date,
+): Promise<TeachExportStudent[]> {
+    const rule = LEGACY_CONTEST_RULES.find((name) => name === tdoc.rule);
+    if (!rule || rule === 'acm' || tdoc.setConfig) throw new ValidationError('rule');
+    if (!students.length) return [];
+    const { domainId, docId: tid } = tdoc;
+    const includePaper = request.kind === 'papers';
+    const rows = await document.getMultiStatus(domainId, document.TYPE_CONTEST, {
+        docId: tid, uid: { $in: students.map((student) => student.uid) }, attend: 1,
+    }).project<LegacyStatus>({
+        uid: 1, startAt: 1, paperFinalizedAt: 1, examJournalAfter: 1, examAttemptsUsed: 1,
+        examPaperPids: 1, detail: 1, score: 1, penaltyScore: 1,
+        ...(includePaper && request.round === 'latest' ? { 'journal.pid': 1, 'journal.status': 1, 'journal.rid': 1 } : {}),
+    }).toArray();
+    const statuses = new Map(rows.map((row) => [row.uid, row]));
+    if (statuses.size !== rows.length) throw new ValidationError('participants');
+    if (!rows.length) return students.map(unstartedStudent);
+    const scope = { uid: { $in: [...statuses.keys()] }, pid: { $in: tdoc.pids } };
+    const official = {
+        ...scope, contest: tid,
+        status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED] },
+        contestTeamId: { $exists: false }, virtualAttemptId: { $exists: false }, setRoundId: { $exists: false },
+        setPractice: { $exists: false }, setPracticePretest: { $exists: false }, input: { $exists: false },
+        hackTarget: { $exists: false }, scoreCancellation: { $exists: false },
+    };
+    // Immediate submissions can be queued before the journal is updated. Query official records including pending ones,
+    // then fetch only the selected bodies and only for an authorized Word request.
+    const [facts, draftRows]: [Fact[], Saved[]] = await Promise.all([
+        record.getMulti(domainId, official).project<Fact>({
+            _id: 1, uid: 1, pid: 1, status: 1, score: 1, manualPending: 1,
+            ...(includePaper && rule === 'strictioi' ? { subtasks: 1 } : {}),
+        }).toArray(),
+        rule === 'homework' || rule === 'exam' ? draftCollection.find({ domainId, tid, ...scope, answers: { $exists: true } })
+            .project<Saved>({ uid: 1, pid: 1, answers: 1, contentAcceptedAt: 1, updatedAt: 1 }).toArray() : [],
+    ]);
+    const byUser = Map.groupBy(facts.filter((fact) => examStatusAcceptsJournalRid(statuses.get(fact.uid), fact._id)), (fact) => fact.uid);
+    const drafts = Map.groupBy(draftRows, (draft) => draft.uid);
+    const selectedIds: ObjectId[] = [];
+    const issued = students.map((student) => {
+        const status = statuses.get(student.uid);
+        if (!status) return null;
+        if (status.examJournalAfter !== undefined && !(status.examJournalAfter instanceof ObjectId)) {
+            throw new ValidationError('examJournalAfter', null, localizedErrorText`用户 ${student.uid} 的旧卷作答轮次边界无效。`);
+        }
+        const attempts = byUser.get(student.uid) ?? [];
+        const saved = new Map((drafts.get(student.uid) ?? []).filter((draft) => {
+            // A legacy retake updates the status before clearing the previous drafts.
+            return rule !== 'exam' || !status.startAt || (draft.contentAcceptedAt ?? draft.updatedAt) >= status.startAt;
+        }).map((draft) => [draft.pid, draft]));
+        const paper = readRound({
+            rule, beginAt: tdoc.beginAt, endAt: tdoc.endAt, now, startAt: status.startAt,
+            finalizedAt: status.paperFinalizedAt, attemptsUsed: status.examAttemptsUsed,
+            personalLimitHours: tdoc.duration > 0 ? tdoc.duration : null,
+            hasOfficialFacts: !!(attempts.length || saved.size || Object.keys(status.detail ?? {}).length || status.score || status.penaltyScore),
+            hasJournalFloor: status.examJournalAfter instanceof ObjectId,
+        }, tdoc, status);
+        if (!paper) return null;
+        const { round, pids } = paper;
+        if (!pids.length || Object.keys(status.detail ?? {}).some((key) => !pids.includes(Number(key)))) {
+            throw new ValidationError('paperPids', null, localizedErrorText`用户 ${student.uid} 的旧试卷与计分题目不一致。`);
+        }
+        const grouped = Map.groupBy(attempts, (fact) => fact.pid);
+        const items = pids.map((pid) => {
+            const tries = grouped.get(pid) ?? [];
+            tries.sort((a, b) => a._id.toHexString().localeCompare(b._id.toHexString()));
+            const selected = selectSubmissions(tdoc, status, pid, tries, request);
+            for (const { fact } of selected) selectedIds.push(fact._id);
+            return { pid, tries, selected, draft: saved.get(pid) };
+        });
+        return { status, round, items };
+    });
+    const pids = [...new Set(issued.flatMap((row) => row ? row.items.map(({ pid }) => pid) : []))];
+    if (!pids.length) return students.map(unstartedStudent);
+    const [info, texts]: [Map<number, ExportProblemInfo>, Body[]] = await Promise.all([
+        loadExportProblems(tdoc, pids, includePaper),
+        selectedIds.length ? record.getMulti(domainId, { ...official, _id: { $in: selectedIds } })
+            .project<Body>({ _id: 1, uid: 1, pid: 1, code: 1, lang: 1, 'files.code': 1 }).toArray() : [],
+    ]);
+    const bodies = new Map<string, Body>();
+    for (const body of texts) bodies.set(body._id.toHexString(), body);
+    return students.map((student, i) => {
+        const row = issued[i];
+        if (!row) return unstartedStudent(student);
+        const { status, round, items } = row;
+        const problems = items.map(({ pid, tries, selected, draft }) =>
+            exportProblem(tdoc, status, pid, info.get(pid), tries, selected, draft, bodies, request));
+        const total = rule === 'homework' ? status.penaltyScore : status.score;
+        if ((total === undefined && Object.keys(status.detail ?? {}).length) || (total !== undefined && !Number.isFinite(total))) {
+            throw new ValidationError('score', null, localizedErrorText`用户 ${student.uid} 的旧卷总分缺失或无效。`);
+        }
+        return {
+            ...exportIdentity(student), roundNo: round.roundNo, state: round.state, total: total ?? 0,
+            maxScore: problems.reduce((sum, problem) => sum + problem.maxScore, 0), problems,
+        };
+    });
+}

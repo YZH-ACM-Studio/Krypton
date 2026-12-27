@@ -1,5 +1,6 @@
 import { isRecord } from './object-guards';
 import { PROBLEM_KINDS, parseProblemKind, type ProblemKind } from './problem-kind';
+import type { SetConfig, SetDraw } from './set-config';
 import { STATUS } from './status';
 
 export const EXAM_PAPER_HOUR_MS = 3600_000;
@@ -12,6 +13,7 @@ export interface ExamPaperContestClock {
     endAt?: unknown;
     duration?: unknown;
     examPaperQuotas?: unknown;
+    hintOverrides?: unknown;
     examPassScore?: unknown;
     examAttemptLimit?: unknown;
     pids?: unknown;
@@ -468,15 +470,37 @@ function filterPidKeyedRecord(raw: unknown, visible: Set<number>): Record<string
     return out;
 }
 
-export function projectStudentContestTdoc<T extends ExamPaperContestClock>(
+/** Only expose the random counts. A student's assigned questions come from their saved round. */
+export function projectSetDrawForStudent(draw: SetDraw): SetDraw {
+    if (!draw.pools) return draw;
+    const quotas: ExamPaperQuotas = {};
+    for (const { kind, count } of draw.pools) quotas[kind] = (quotas[kind] ?? 0) + count;
+    const { enabled, redrawEachRound, allowRepeatAcrossRounds } = draw;
+    return { enabled, quotas, redrawEachRound, allowRepeatAcrossRounds };
+}
+
+export function projectStudentContestTdoc<T extends ExamPaperContestClock & { setConfig?: SetConfig }>(
     tdoc: T,
     tsdoc?: ExamPaperStatusClock | null,
     canManageContest = false,
 ): T {
-    if (canManageContest || tdoc.rule !== 'exam' || readExamPaperQuotas(tdoc.examPaperQuotas) === null) {
-        return tdoc;
+    if (canManageContest) return tdoc;
+    if ('hintOverrides' in tdoc) {
+        tdoc = { ...tdoc };
+        delete tdoc.hintOverrides;
     }
-    const pids = studentContestProblemPids(tdoc, tsdoc, false);
+    const config = tdoc.setConfig;
+    // Home and related-contest lists have no authorized round to select from.
+    if (config?.settings.draw.enabled) {
+        const { authorization: _authorization, ...settings } = config.settings;
+        tdoc = { ...tdoc, setConfig: { ...config, settings: {
+            ...settings,
+            draw: projectSetDrawForStudent(settings.draw),
+            ...(settings.experience ? { experience: { ...settings.experience, announcement: '' } } : {}),
+        } } };
+        if ('setPoints' in tdoc) delete tdoc.setPoints;
+    } else if (tdoc.rule !== 'exam' || readExamPaperQuotas(tdoc.examPaperQuotas) === null) return tdoc;
+    const pids = config?.settings.draw.enabled ? [] : studentContestProblemPids(tdoc, tsdoc, false);
     const visible = new Set(pids);
     const next = { ...tdoc, pids };
     const score = filterPidKeyedRecord((tdoc as { score?: unknown }).score, visible);
@@ -541,7 +565,8 @@ export function drawExamPaperPids(
     return drawn;
 }
 
-function pickWithoutReplacement<T>(items: readonly T[], count: number, randomInt: (maxExclusive: number) => number): T[] {
+export function pickWithoutReplacement<T>(items: readonly T[], count: number, randomInt: (maxExclusive: number) => number): T[] {
+    if (!Number.isSafeInteger(count) || count < 0 || count > items.length) throw new TypeError('exam_paper_pool_short');
     const copy = items.slice();
     for (let i = copy.length - 1; i > 0; i -= 1) {
         const j = randomInt(i + 1);

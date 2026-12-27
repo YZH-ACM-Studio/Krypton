@@ -10,6 +10,10 @@ import {
     mapLegacyContest,
     feedbackSideForProblem,
     parseSetConfig,
+    parseSetDrawPools,
+    setDrawShortages,
+    formatSetDrawShortages,
+    SetDrawShortageError,
     presetSettings,
     readStoredSetConfig,
     storedSetConfigOrNull,
@@ -65,6 +69,63 @@ function drawConfig(settings: SetSettings): SetConfig {
 }
 
 describe('problem set configuration', () => {
+    it('distinguishes a saved named roster from per-kind quotas and validates unique membership', () => {
+        const source = { id: 'a', name: '数组', kind: 'single', count: 1, pids: [2, 3] };
+        const config = createDraftConfig('exam');
+        const parse = (pools: unknown, overrides = {}) => parseSetConfig({ ...config, settings: {
+            ...config.settings, draw: { ...config.settings.draw, enabled: true, pools, ...overrides },
+        } });
+        const saved = parse([source]);
+        source.pids.push(5);
+        expect(saved.settings.draw.pools?.[0].pids).to.deep.equal([2, 3]);
+        expect(saved.settings.draw.quotas).to.equal(null);
+        expect(() => parse([source], { enabled: false })).to.throw('set_config_draw_invalid');
+        expect(() => parse([source], { quotas: { single: 1 } })).to.throw('set_config_draw_invalid');
+        expect(() => parse([])).to.throw('set_config_draw_invalid');
+        expect(() => parse([{ ...source, pids: [] }])).not.to.throw();
+        for (const invalid of [
+            { id: ' ' }, { name: '' }, { kind: 'other' }, { count: 0 }, { count: 1.5 }, { count: '2' }, { extra: true },
+            { pids: null }, { pids: [0] }, { pids: [1, 1] }, { pids: [1.5] }, { pids: ['2'] },
+        ]) expect(() => parseSetDrawPools([{ ...source, ...invalid }])).to.throw(TypeError);
+        expect(() => parse([source, { ...source, id: ' a ', pids: [4] }])).to.throw('set_config_draw_invalid');
+        expect(() => parse([source, { ...source, id: 'b', pids: [4, 2] }])).to.throw('set_config_draw_membership');
+    });
+
+    it('checks each pool against its own kind and points, and reports all cross-round deficits', () => {
+        const config = createDraftConfig('exam');
+        const draw = config.settings.draw;
+        draw.enabled = true;
+        draw.allowRepeatAcrossRounds = false;
+        draw.pools = [
+            { id: 'a', name: '数组', kind: 'single', count: 2, pids: [2, 3, 4, 5, 6, 7] },
+            { id: 'b', name: '循环', kind: 'single', count: 1, pids: [8, 9, 10] },
+        ];
+        config.settings.retake.extra = 2;
+        const active = [1, 2, 3, 4, 5, 6, 8, 9];
+        const kinds = new Map<number, ProblemKind>(active.map((pid) => [pid, 'single']));
+        const score = Object.fromEntries(active.map((pid) => [pid, pid === 1 ? 4 : pid < 8 ? 3 : 5]));
+        const problems = active.map(() => ({ kind: 'single' as const, judged: false }));
+        const facts = { ...publishFacts(), problems, problemCount: active.length, poolPids: active, poolKinds: kinds, score, excludedPids: [7, 10] };
+        const deficits = setDrawShortages(config.settings, active, kinds);
+        expect(deficits).to.deep.equal([
+            { id: 'a', name: '数组', kind: 'single', required: 6, available: 5, missing: 1 },
+            { id: 'b', name: '循环', kind: 'single', required: 3, available: 2, missing: 1 },
+        ]);
+        expect(formatSetDrawShortages(deficits)).to.match(/数组.*还缺 1 道题.*循环.*还缺 1 道题/);
+        expect(() => assertSetPublishable(config, facts)).to.throw(SetDrawShortageError);
+        expect(() => assertSetPublishable(config, { ...facts, excludedPids: [] })).to.throw('set_config_draw_membership');
+        expect(() => assertSetPublishable(config, { ...facts, poolKinds: new Map(kinds).set(3, 'multi') })).to.throw('set_config_draw_membership');
+        expect(() => assertSetPublishable(config, { ...facts, score: { ...score, 2: 4 } })).to.throw('set_config_draw_score_mixed');
+        expect(() => assertSetPublishable(config, { ...facts, score: {} })).to.throw('set_config_draw_score_mixed');
+        draw.allowRepeatAcrossRounds = true;
+        expect(() => assertSetPublishable(config, facts)).not.to.throw();
+        draw.allowRepeatAcrossRounds = false;
+        draw.redrawEachRound = false;
+        expect(() => assertSetPublishable(config, facts)).not.to.throw();
+        config.settings.codePolicy = 'acm';
+        expect(() => assertSetPublishable(config, facts)).to.throw('set_config_acm_draw');
+    });
+
     it('gives teachers two create kinds and administrators four', () => {
         expect(setCreateKindsAllowed(false)).to.deep.equal(['homework', 'exam']);
         expect(setCreateKindsAllowed(true)).to.deep.equal(['practice', 'homework', 'exam', 'contest']);

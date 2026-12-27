@@ -1,12 +1,13 @@
 import { isRecord } from './object-guards';
 import {
-    assertExamPaperPoolSatisfiesQuotas,
     examDrawUnitContributions,
     parseExamPaperQuotas,
     type ExamPaperQuotas,
 } from './exam-paper';
 import { PROBLEM_KINDS, parseProblemKind, type ProblemKind } from './problem-kind';
+import { assertSetDrawPools, setDrawShortages, SetDrawShortageError, type SetDrawPool } from './set-draw';
 import { parseSetAuthorization, parseSetExperience } from './set-experience';
+export * from './set-draw';
 
 /**
  * Behavioral source for homework, exam, and contest problem sets.
@@ -103,6 +104,8 @@ export interface SetRetake {
 export interface SetDraw {
     enabled: boolean;
     quotas: ExamPaperQuotas | null;
+    /** Named pools are exclusive with legacy quotas. Unassigned questions are fixed only in this format. */
+    pools?: SetDrawPool[];
     redrawEachRound: boolean;
     allowRepeatAcrossRounds: boolean;
 }
@@ -145,6 +148,7 @@ export interface SetPublishFacts {
     paperRange?: { min: number; max: number } | null;
     poolPids?: readonly number[];
     poolKinds?: ReadonlyMap<number, ProblemKind>;
+    excludedPids?: readonly number[];
     score?: unknown;
 }
 
@@ -264,9 +268,13 @@ export const SET_CONFIG_TEXT: Readonly<Record<string, SetConfigText>> = Object.f
         zh: '题池数量不满足抽题配额。',
         en: 'The problem pool does not satisfy the draw quotas.',
     },
+    set_config_draw_membership: {
+        zh: '随机池只能包含试卷内同一题型的题目，每题只能加入一个区域。',
+        en: 'Each pool must contain questions of one kind from the paper, with no duplicates across sections.',
+    },
     set_config_draw_score_mixed: {
-        zh: '同一题型的抽题分值必须相同。',
-        en: 'Problems of the same kind must share one score when drawing.',
+        zh: '同一随机池内的题目须设置相同的卷面分值。',
+        en: 'Questions in a random pool must have the same point value.',
     },
     set_legacy_rule_unknown: {
         zh: '原题目集赛制无法识别，不能转换。',
@@ -502,12 +510,42 @@ function readRetake(value: unknown): SetRetake {
     };
 }
 
+/** Draft pools may be short, including when all candidates were omitted from a copy. */
+export function parseSetDrawPools(value: unknown): SetDrawPool[] {
+    if (!Array.isArray(value) || !value.length) fail('set_config_draw_invalid');
+    const ids = new Set<string>();
+    const assigned = new Set<number>();
+    const pools: SetDrawPool[] = [];
+    for (const entry of value) {
+        const raw = readObject(entry, 'set_config_draw_invalid');
+        rejectUnknown(raw, ['id', 'name', 'kind', 'pids', 'count'], 'set_config_draw_invalid');
+        if (typeof raw.id !== 'string' || !raw.id.trim() || ids.has(raw.id.trim())
+            || typeof raw.name !== 'string' || !raw.name.trim() || !Array.isArray(raw.pids)) fail('set_config_draw_invalid');
+        if (typeof raw.count !== 'number' || !Number.isSafeInteger(raw.count) || raw.count < 1) fail('set_config_draw_quotas_invalid');
+        const id = raw.id.trim();
+        ids.add(id);
+        const kind = readEnum(raw.kind, PROBLEM_KINDS, 'set_config_draw_invalid');
+        const pids: number[] = [];
+        for (const pid of raw.pids) {
+            if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1 || assigned.has(pid)) fail('set_config_draw_membership');
+            assigned.add(pid);
+            pids.push(pid);
+        }
+        pools.push({ id, name: raw.name.trim(), kind, pids, count: raw.count });
+    }
+    return pools;
+}
+
 function readDraw(value: unknown): SetDraw {
     const raw = readObject(value, 'set_config_draw_invalid');
-    rejectUnknown(raw, ['enabled', 'quotas', 'redrawEachRound', 'allowRepeatAcrossRounds'], 'set_config_draw_invalid');
+    rejectUnknown(raw, ['enabled', 'quotas', 'pools', 'redrawEachRound', 'allowRepeatAcrossRounds'], 'set_config_draw_invalid');
     const enabled = readBoolean(raw.enabled, 'set_config_draw_invalid');
     const redrawEachRound = readBoolean(raw.redrawEachRound, 'set_config_draw_invalid');
     const allowRepeatAcrossRounds = readBoolean(raw.allowRepeatAcrossRounds, 'set_config_draw_invalid');
+    if (Object.hasOwn(raw, 'pools')) {
+        if (!enabled || raw.quotas !== null) fail('set_config_draw_invalid');
+        return { enabled, quotas: null, pools: parseSetDrawPools(raw.pools), redrawEachRound, allowRepeatAcrossRounds };
+    }
     if (!enabled) {
         if (raw.quotas !== null || redrawEachRound !== true || allowRepeatAcrossRounds !== true) fail('set_config_draw_invalid');
         return disabledDraw();
@@ -667,6 +705,23 @@ export function assertSetPublishable(config: SetConfig, facts: SetPublishFacts):
         fail('set_config_code_policy_kind');
     }
     checkCombination(parsed.settings, facts.problems);
+    const draw = parsed.settings.draw;
+    if (draw.enabled) {
+        const { poolPids, poolKinds, score } = facts;
+        if (!poolPids || !poolKinds) fail('set_config_draw_pool');
+        if (draw.pools) {
+            if (!isRecord(score)) fail('set_config_draw_score_mixed');
+            const excluded = new Set(facts.excludedPids);
+            const active = draw.pools.map((pool) => ({ ...pool, pids: pool.pids.filter((pid) => !excluded.has(pid)) }));
+            assertSetDrawPools(active, poolPids, poolKinds, score);
+        }
+        const shortages = setDrawShortages(parsed.settings, poolPids, poolKinds);
+        if (shortages.length) throw new SetDrawShortageError(shortages);
+        if (draw.quotas && facts.paperRange === undefined
+            && examDrawUnitContributions({ score, examPaperQuotas: draw.quotas }, poolPids, poolKinds) === null) {
+            fail('set_config_draw_score_mixed');
+        }
+    }
     const minimum = facts.paperRange === undefined ? facts.paperMax : facts.paperRange?.min;
     if (
         parsed.settings.retake.passScore !== null &&
@@ -680,25 +735,6 @@ export function assertSetPublishable(config: SetConfig, facts: SetPublishFacts):
     }
     const hours = parsed.settings.personalLimit.hours;
     if (hours !== null && hours * HOUR_MS > endAt.getTime() - beginAt.getTime()) fail('set_config_duration_outside_window');
-    if (!parsed.settings.draw.enabled) return;
-    if (!facts.poolPids || !facts.poolKinds || !parsed.settings.draw.quotas) fail('set_config_draw_pool');
-    try {
-        assertExamPaperPoolSatisfiesQuotas(facts.poolPids, facts.poolKinds, parsed.settings.draw.quotas);
-    } catch (error) {
-        if (error instanceof TypeError && (error.message === 'exam_paper_pool_short' || error.message === 'exam_paper_pool_kind_missing')) {
-            fail('set_config_draw_pool');
-        }
-        throw error;
-    }
-    if (facts.paperRange === undefined &&
-        examDrawUnitContributions(
-            { score: facts.score, examPaperQuotas: parsed.settings.draw.quotas },
-            facts.poolPids,
-            facts.poolKinds,
-        ) === null
-    ) {
-        fail('set_config_draw_score_mixed');
-    }
 }
 
 function present(record: Record<string, unknown>, key: string): boolean {

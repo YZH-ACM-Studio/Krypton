@@ -34,6 +34,7 @@ import {
     studentContestProblemPids,
 } from '../exam-paper';
 import type { ProblemKind } from '../problem-kind';
+import { createDraftConfig, parseSetConfig } from '../set-config';
 
 function date(iso: string): Date {
     return new Date(iso);
@@ -172,6 +173,30 @@ describe('exam paper draw and resolve', () => {
         expect(projectStudentContestTdoc(tdoc, frozen).autoHideProblemPids).to.deep.equal([2]);
         expect(projectStudentContestTdoc(tdoc, frozen, true)).to.equal(tdoc);
         expect(projectStudentContestTdoc({ rule: 'acm', pids: [1, 2] }, null).pids).to.deep.equal([1, 2]);
+    });
+
+    it('hides pool names and all candidate references when a list has no authorized round', () => {
+        const config = createDraftConfig('homework');
+        config.settings.draw = { ...config.settings.draw, enabled: true, pools: [
+            { id: 'a', name: '数组', kind: 'single', count: 2, pids: [2, 3, 4] },
+            { id: 'b', name: '循环', kind: 'single', count: 1, pids: [5, 6] },
+        ] };
+        const doc = {
+            rule: 'contest', setConfig: config, pids: [1, 2, 3, 4, 5, 6], score: { 2: 10 }, setPoints: { 3: { points: 5 } },
+            balloon: { 6: 'red' }, autoHideProblemPids: [2], autoHidePendingPids: [3],
+        };
+        const projected = projectStudentContestTdoc(doc);
+        expect(projected.pids).to.deep.equal([]);
+        expect(projected.score).to.deep.equal({});
+        expect(projected.balloon).to.deep.equal({});
+        expect(projected.autoHideProblemPids).to.deep.equal([]);
+        expect(projected.autoHidePendingPids).to.deep.equal([]);
+        expect(projected).not.to.have.property('setPoints');
+        expect(projected.setConfig.settings.draw).not.to.have.property('pools');
+        expect(parseSetConfig(projected.setConfig).settings.draw.quotas).to.deep.equal({ single: 3 });
+        expect(projectStudentContestTdoc(doc, null, true)).to.equal(doc);
+        expect(config.settings.draw.pools).to.have.lengthOf(2);
+        expect(doc.setPoints).to.deep.equal({ 3: { points: 5 } });
     });
 
     it('reads contest-scoped scores and rejects scores for problems outside the pool', () => {

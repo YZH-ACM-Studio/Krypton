@@ -3608,6 +3608,8 @@ const CHINESE_ERROR_MESSAGE_ENGLISH_TRANSLATIONS: Readonly<Record<string, string
     '迟交的准时截止必须落在开始时间和最终截止时间之间。': 'The on-time deadline must fall between the start and the final deadline.',
     '个人限时不能超过开放时间。': 'The personal time limit cannot be longer than the open window.',
     '题池数量不满足抽题配额。': 'The problem pool does not satisfy the draw quotas.',
+    '随机池只能包含试卷内同一题型的题目，每题只能加入一个区域。': 'Each pool must contain questions of one kind from the paper, with no duplicates across sections.',
+    '同一随机池内的题目须设置相同的卷面分值。': 'Questions in a random pool must have the same point value.',
     '同一题型的抽题分值必须相同。': 'Problems of the same kind must share one score when drawing.',
     '原题目集赛制无法识别，不能转换。': 'The original contest rule is not recognized and cannot be converted.',
     '原题目集配置已损坏，不能转换。': 'The original contest configuration is damaged and cannot be converted.',

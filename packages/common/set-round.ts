@@ -1,4 +1,5 @@
-import { drawExamPaperPids, type ExamPaperQuotas } from './exam-paper';
+import type { ExamPaperQuotas } from './exam-paper';
+import { drawSetPaperPids } from './set-draw';
 import { STATUS } from './status';
 import { formalSetEnd, type SetSettings } from './set-config';
 import type { ProblemKind } from './problem-kind';
@@ -176,38 +177,7 @@ export function planRoundStart(
 ): RoundStart {
     const entry = planRoundEntry(settings, clock, rounds);
     if (entry.action !== 'open') return entry;
-    return { ...entry, paperPids: paperForRound(settings, entry.roundNo, rounds, poolPids, poolKinds, randomInt) };
-}
-
-function paperForRound(
-    settings: SetSettings,
-    roundNo: number,
-    rounds: readonly StoredRound[],
-    poolPids: readonly number[],
-    poolKinds: ReadonlyMap<number, ProblemKind>,
-    randomInt: (maxExclusive: number) => number,
-): number[] {
-    if (!settings.draw.enabled || !settings.draw.quotas) return [...poolPids];
-    if (!settings.draw.redrawEachRound && roundNo > 1) {
-        const first = rounds.reduce<StoredRound | null>((earliest, round) =>
-            !earliest || round.roundNo < earliest.roundNo ? round : earliest, null);
-        if (!first) fail('set_round_problem');
-        // Keep eligible questions on a reused paper and fill the places withdrawn since its first issue.
-        const kept = new Set(first.paperPids.filter((pid) => poolPids.includes(pid)));
-        const quotas = { ...settings.draw.quotas };
-        for (const pid of kept) {
-            const kind = poolKinds.get(pid);
-            if (!kind) fail('set_round_problem');
-            const need = quotas[kind] ?? 0;
-            if (need > 0) quotas[kind] = need - 1;
-            else kept.delete(pid);
-        }
-        if (kept.size === first.paperPids.length && !Object.values(quotas).some((count) => count > 0)) return [...first.paperPids];
-        const remaining = poolPids.filter((pid) => !kept.has(pid));
-        const extra = Object.values(quotas).some((count) => count > 0) ? drawExamPaperPids(remaining, poolKinds, quotas, randomInt) : [];
-        return poolPids.filter((pid) => kept.has(pid) || extra.includes(pid));
-    }
-    return drawExamPaperPids(poolPids, poolKinds, settings.draw.quotas, randomInt);
+    return { ...entry, paperPids: drawSetPaperPids(settings.draw, poolPids, poolKinds, randomInt, rounds) };
 }
 
 export function stableAnswerBody(value: unknown): string {

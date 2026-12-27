@@ -1,4 +1,5 @@
 import type { ProblemKind } from './problem-kind';
+import type { SetDrawPool } from './set-draw';
 import { contestProblemScoreWeight, type ExamPaperQuotas } from './exam-paper';
 
 /** Each entry belongs to one paper. The raw scale is fixed when its point value is assigned. */
@@ -64,7 +65,34 @@ export function pointsForIssuedRound(points: SetPaperPoints | undefined, round: 
 }
 
 /** The smallest and largest totals a newly issued paper can actually have. */
-export function drawnPaperRange(items: readonly { kind: ProblemKind; points: number }[], quotas: ExamPaperQuotas | null) {
+export function drawnPaperRange(
+    items: readonly { pid?: number; kind: ProblemKind; points: number }[],
+    quotas: ExamPaperQuotas | null,
+    pools?: readonly SetDrawPool[],
+) {
+    if (pools) {
+        if (quotas) throw new TypeError('set_config_draw_invalid');
+        const remaining = new Map(items.map((item) => [item.pid, item]));
+        if (remaining.has(undefined) || remaining.size !== items.length) throw new TypeError('set_config_draw_membership');
+        let sum = 0;
+        for (const pool of pools) {
+            let points: number | undefined;
+            let available = 0;
+            for (const pid of pool.pids) {
+                const item = remaining.get(pid);
+                if (!item) continue;
+                if (item.kind !== pool.kind || (points !== undefined && points !== item.points)) return null;
+                remaining.delete(pid);
+                points = item.points;
+                available++;
+            }
+            if (points === undefined || available < pool.count) return null;
+            sum += points * pool.count;
+        }
+        for (const fixed of remaining.values()) sum += fixed.points;
+        const total = roundPaperPoints(sum);
+        return { min: total, max: total };
+    }
     if (!quotas) {
         const total = roundPaperPoints(items.reduce((sum, item) => sum + item.points, 0));
         return { min: total, max: total };

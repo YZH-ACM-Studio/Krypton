@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { STATUS } from '../status';
 import {
     comparePaperScores,
+    drawnPaperRange,
     paperMaximum,
     paperProblemMaximum,
     pointsForIssuedRound,
@@ -10,6 +11,8 @@ import {
     type SetPaperPoints,
 } from '../set-points';
 import { createDraftConfig, parseSetConfig, type SetSettings } from '../set-config';
+import { drawSetPaperPids, setDrawCount, setDrawShortages, SetDrawShortageError, type SetDrawPool } from '../set-draw';
+import type { ProblemKind } from '../problem-kind';
 import {
     codeScoreForProblem,
     feedbackOpen,
@@ -114,6 +117,76 @@ describe('paper points', () => {
         expect(scoreboardRoundMaximum({}, {
             paperPids: [1, 2], total: 34, detail: { 1: { score: 14 }, 2: { score: 20 } }, legacy: { scoreLocked: true },
         }, rawMax)).to.equal(35);
+    });
+});
+
+describe('random pools per paper', () => {
+    const pools: SetDrawPool[] = [
+        { id: 'a', name: '数组', kind: 'single', count: 2, pids: [2, 3, 4, 5, 6, 7] },
+        { id: 'b', name: '循环', kind: 'single', count: 1, pids: [8, 9, 10] },
+    ];
+    const pids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    const kinds = new Map<number, ProblemKind>(pids.map((pid) => [pid, 'single']));
+    const draw = { enabled: true, quotas: null, pools, redrawEachRound: true, allowRepeatAcrossRounds: false };
+    const policy = settings({ draw, retake: { ...settings().retake, extra: 2 } });
+    const clock = { beginAt: begin, endAt: end, now: new Date(+begin + 120000) };
+    const leaveOrder = (limit: number) => limit - 1;
+
+    it('counts each fixed question and only the drawn fraction of each equal-score pool', () => {
+        const items = pids.map((pid) => ({ kind: 'single' as const, pid, points: pid === 1 ? 4 : pid < 8 ? 3 : 5 }));
+        expect(setDrawCount(draw, pids)).to.equal(4);
+        expect(setDrawCount(draw, pids.slice(1))).to.equal(3);
+        expect(drawnPaperRange(items, null, pools)).to.deep.equal({ min: 15, max: 15 });
+        expect(drawnPaperRange(items.slice(1), null, pools)).to.deep.equal({ min: 11, max: 11 });
+        expect(drawnPaperRange(items.slice(0, 7), null, pools)).to.equal(null);
+        items[1].points = 4;
+        expect(drawnPaperRange(items, null, pools)).to.equal(null);
+        expect(drawnPaperRange(items, { single: 2 })).to.deep.equal({ min: 6, max: 10 });
+    });
+
+    it('keeps fixed questions, removes every previous random pick, and never redraws on resume', () => {
+        const history: StoredRound[] = [];
+        for (const [index, expected] of [[1, 2, 3, 8], [1, 4, 5, 9], [1, 6, 7, 10]].entries()) {
+            expect(setDrawShortages(policy, pids, kinds, history)).to.deep.equal([]);
+            const result = planRoundStart(policy, clock, history, pids, kinds, leaveOrder);
+            expect(result.action === 'open' && result.paperPids).to.deep.equal(expected);
+            const round = { ...closed(index + 1, 0), paperPids: expected };
+            const resume = planRoundStart(policy, clock, [...history, { ...round, state: 'open', closedAt: null }], [], new Map(),
+                () => { throw new Error('unexpected redraw'); });
+            expect(resume.action).to.equal('resume');
+            history.push(round);
+        }
+        expect(setDrawShortages(policy, [], kinds, history)).to.deep.equal([]);
+        expect(drawSetPaperPids({ ...draw, allowRepeatAcrossRounds: true }, pids, kinds, leaveOrder, history))
+            .to.deep.equal([1, 2, 3, 8]);
+        expect(drawSetPaperPids(draw, pids, kinds, () => 0)).to.deep.equal([1, 3, 4, 9]);
+    });
+
+    it('validates unissued rounds after changes and keeps only eligible questions when reusing a paper', () => {
+        const prior = [{ roundNo: 1, paperPids: [1, 2, 3, 4, 8] }];
+        expect(setDrawShortages(policy, pids, kinds, prior)).to.deep.equal([
+            { id: 'a', name: '数组', kind: 'single', required: 4, available: 3, missing: 1 },
+        ]);
+        const reuse = { ...draw, redrawEachRound: false };
+        const reduced = pids.filter((pid) => pid !== 2 && pid !== 8);
+        expect(drawSetPaperPids(reuse, reduced, kinds, leaveOrder, prior)).to.deep.equal([1, 3, 4, 9]);
+        expect(prior[0].paperPids).to.deep.equal([1, 2, 3, 4, 8]);
+        const original = [{ roundNo: 1, paperPids: [1, 4, 2, 8] }];
+        expect(drawSetPaperPids(reuse, pids, kinds, () => { throw new Error('unexpected redraw'); }, original))
+            .to.deep.equal([1, 4, 2, 8]);
+    });
+
+    it('excludes every previous pick under legacy quotas without turning unconfigured kinds into fixed items', () => {
+        const legacy = { ...settings().draw, enabled: true, quotas: { single: 2 }, allowRepeatAcrossRounds: false };
+        const mixed = new Map(kinds).set(1, 'multi');
+        const candidates = [1, 2, 3, 4, 5];
+        const history = [{ roundNo: 1, paperPids: [2, 3] }];
+        expect(setDrawCount(legacy, candidates)).to.equal(2);
+        expect(drawSetPaperPids(legacy, candidates, mixed, leaveOrder, history)).to.deep.equal([4, 5]);
+        expect(drawSetPaperPids(legacy, candidates, mixed, () => 0, history)).to.deep.equal([5, 4]);
+        expect(() => drawSetPaperPids(legacy, [1, 2, 3, 4], mixed, leaveOrder, history)).to.throw(SetDrawShortageError);
+        expect(setDrawShortages({ draw: legacy, retake: { extra: 2 } }, candidates, mixed, history))
+            .to.deep.equal([{ id: 'single', name: '单选题', kind: 'single', required: 4, available: 2, missing: 2 }]);
     });
 });
 

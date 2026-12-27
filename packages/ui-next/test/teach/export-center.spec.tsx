@@ -6,11 +6,11 @@ import { TeachExportButton } from '@/pages/teach/export-center';
 import { downloadTeachingFiles, individualScores, selectPreview, selectionCounts, type ExportOptions } from '@/pages/teach/export-center-model';
 import { loadSelectedStudents, parseStudentExport } from '@/pages/teach/student-export-client';
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
-import { buildPaperWord, redrawPaperSample } from '@/pages/teach/paper-export-actions';
+import { buildPaperWords, redrawPaperSample } from '@/pages/teach/paper-export-actions';
 import { buildZipBlob, downloadBlob } from '@/lib/download-zip';
 import { buildXlsx } from '@/lib/xlsx';
 
-vi.mock('@/pages/teach/paper-export-actions', () => ({ buildPaperWord: vi.fn(), redrawPaperSample: vi.fn() }));
+vi.mock('@/pages/teach/paper-export-actions', () => ({ buildPaperWords: vi.fn(), redrawPaperSample: vi.fn() }));
 vi.mock('@/lib/download-zip', () => ({ buildZipBlob: vi.fn(), downloadBlob: vi.fn() }));
 vi.mock('@/lib/xlsx', () => ({ buildXlsx: vi.fn() }));
 vi.mock('@/lib/docx', () => ({ buildDocx: vi.fn(async () => new Blob(['word'])) }));
@@ -70,9 +70,10 @@ beforeEach(() => {
   requests.length = 0;
   vi.mocked(buildXlsx).mockResolvedValue(new Blob(['xlsx']));
   vi.mocked(buildZipBlob).mockResolvedValue(new Blob(['zip']));
-  vi.mocked(buildPaperWord).mockImplementation(async (_type, _id, answers) => ({
-    filename: `${answers ? '答案' : '空白'}.docx`, blob: new Blob(['paper']),
-  }));
+  vi.mocked(buildPaperWords).mockImplementation(async (_type, _id, variant) => [
+    ...(variant === 'answers' ? [] : [{ filename: '空白.docx', blob: new Blob(['blank']) }]),
+    ...(variant === 'blank' ? [] : [{ filename: '答案.docx', blob: new Blob(['answers']) }]),
+  ]);
   serve.mockImplementation((request) => Response.json(result(request, request.uids)));
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     expect(url).toBe(`/teach/exam/${target}/student-export`);
@@ -151,7 +152,8 @@ describe('unified workbench export', () => {
     expect(vi.mocked(buildZipBlob).mock.calls[0][0].map(({ name }) => name)).toEqual([
       '数组练习-成绩.xlsx', '学生答卷/实验组/0011-同名-11.docx', '空白.docx', '答案.docx',
     ]);
-    expect(buildPaperWord).toHaveBeenLastCalledWith('exam', target, true, { scope: 'sample', referenceCode: true });
+    expect(buildPaperWords).toHaveBeenCalledTimes(1);
+    expect(buildPaperWords).toHaveBeenCalledWith('exam', target, 'both', { scope: 'sample', referenceCode: true });
   });
 
   it('counts the union once, preserves every matching copy and never rewrites the preview', async () => {
@@ -182,7 +184,7 @@ describe('unified workbench export', () => {
       return Response.json(changed);
     });
     await expect(downloadTeachingFiles(payload(), all, selected, [], vi.fn())).rejects.toThrow('名单');
-    vi.mocked(buildPaperWord).mockRejectedValueOnce(new Error('题面图片加载失败'));
+    vi.mocked(buildPaperWords).mockRejectedValueOnce(new Error('题面图片加载失败'));
     await expect(downloadTeachingFiles(payload(), all, selected, [], vi.fn())).rejects.toThrow('题面图片');
     const large = result(scored, Array.from({ length: 40 }, (_, i) => i + 10));
     serve.mockImplementationOnce((req) => Response.json(result(req, req.uids)))

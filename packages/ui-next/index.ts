@@ -752,7 +752,11 @@ export async function apply(ctx: Context) {
     accept: [],
     asFallback: true,
     priority: 100,
-    render: async (name, args, context) => await renderApp(name, args, context, vite, releaseRoot),
+    render: (name, args, context) => {
+      const render = () => renderApp(name, args, context, vite, releaseRoot);
+      const timing: { measureRender?: (run: typeof render) => Promise<string> } | undefined = context.handler?.examLoad;
+      return timing?.measureRender ? timing.measureRender(render) : render();
+    },
   });
 
   return async () => {

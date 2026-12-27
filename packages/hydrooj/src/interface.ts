@@ -451,6 +451,7 @@ export interface ScoreboardNode {
     value: string; // 显示分数
     raw?: any;
     team?: {
+        teamId?: string;
         name: string;
         captainUid: number;
         memberUids: number[];

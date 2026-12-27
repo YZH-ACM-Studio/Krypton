@@ -8,6 +8,7 @@ import {
     effectiveProblemKind,
     formatSetDrawShortages,
     groupByPta,
+    hasTeachPaperScores,
     isBasicObjectiveKind,
     isTeachGroupedByKind,
     letterLabel,
@@ -16,10 +17,8 @@ import {
     ptaLabel,
     readExamPaperQuotas,
     SetDrawShortageError,
-    TEACH_SCORED_CONTEST_RULES,
     type ProblemKind,
     type TeachType,
-    type SetCodePolicy,
     type SetDraw,
     validateStructuredCodeTemplate,
 } from '@hydrooj/common';
@@ -181,12 +180,6 @@ function practicePids(doc: PaperContainer): number[] {
 export function containerPids(type: TeachType, doc: PaperContainer): number[] {
     if (type === 'practice') return practicePids(doc);
     return readPids(doc.pids);
-}
-
-function hasPaperScores(type: TeachType, rule: string, codePolicy: SetCodePolicy | null): boolean {
-    if (codePolicy) return codePolicy !== 'acm';
-    if (type === 'practice' || rule === 'acm' || rule === 'ledo') return false;
-    return type === 'homework' || TEACH_SCORED_CONTEST_RULES.includes(rule);
 }
 
 function quotasFor(type: TeachType, raw: unknown): Partial<Record<ProblemKind, number>> | null {
@@ -466,7 +459,7 @@ export async function buildTeachPaperExport(
     const rule = readRule(type, doc);
     const pids = activePaperPids(containerPids(type, doc), doc.setPoints);
     const config = type === 'practice' ? null : storedSetConfigOrNull(doc);
-    const scored = hasPaperScores(type, rule, config?.settings.codePolicy ?? null);
+    const scored = hasTeachPaperScores(rule, config?.settings.codePolicy);
     const quotas = config ? null : quotasFor(type, doc.examPaperQuotas);
     const draw: SetDraw = config?.settings.draw ?? {
         enabled: !!quotas, quotas, redrawEachRound: true, allowRepeatAcrossRounds: true,

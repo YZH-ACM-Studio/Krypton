@@ -4,7 +4,7 @@ import { parseTeachType } from '@hydrooj/common';
 import { buildDocx } from '@/lib/docx';
 import { downloadBlob } from '@/lib/download-zip';
 import { getJson } from './api';
-import { paperDocxBlocks, parseTeachPaperExport } from './paper-export-model';
+import { parseTeachPaperExport, preparePaperDocx } from './paper-export-model';
 
 const EXPORT_FAILED = '导出试卷失败。';
 
@@ -63,25 +63,32 @@ export function paperExportErrorMessage(error: unknown): string {
   return EXPORT_FAILED;
 }
 
-export async function buildPaperWord(
+export async function buildPaperWords(
   type: TeachType,
   id: string,
-  answers: boolean,
+  variant: 'blank' | 'answers' | 'both',
   options?: PaperExportOptions,
-): Promise<{ filename: string; blob: Blob }> {
+): Promise<Array<{ filename: string; blob: Blob }>> {
+  const answers = variant === 'answers' || variant === 'both';
   const sample = type !== 'practice' && options?.scope !== 'pool' ? currentSample(paperPath(type, id)) : undefined;
   const raw = await getJson(paperExportPath(type, id, answers, options), EXPORT_FAILED);
   const exported = parseTeachPaperExport(raw);
   if (exported.type !== type || exported.answers !== answers) throw new Error('试卷与请求的导出内容不符。');
-  if (sample && exported.sampleId) {
-    if (sample.sampleId && sample.sampleId !== exported.sampleId) throw new Error('组卷内容已变化，请重新抽取样卷。');
-    sample.sampleId = exported.sampleId;
-  }
-  const blocks = await paperDocxBlocks(exported, new Map(), { requireImages: true });
-  const blob = await buildDocx(blocks);
-  const suffix = answers ? '答案卷' : '空白卷';
+  if (sample?.sampleId && sample.sampleId !== exported.sampleId) throw new Error('组卷内容已变化，请重新抽取样卷。');
+  if (sample && exported.sampleId) sample.sampleId = exported.sampleId;
+  const render = await preparePaperDocx(exported, new Map(), { requireImages: true });
   const scope = options?.scope === 'pool' ? '-完整题池' : '';
-  return { filename: `${exported.title}${scope}-${suffix}.docx`, blob };
+  const files = [];
+  for (const withAnswers of variant === 'both' ? [false, true] : [answers]) {
+    const suffix = withAnswers ? '答案卷' : '空白卷';
+    files.push({ filename: `${exported.title}${scope}-${suffix}.docx`, blob: await buildDocx(render(withAnswers)) });
+  }
+  return files;
+}
+
+export async function buildPaperWord(type: TeachType, id: string, answers: boolean, options?: PaperExportOptions) {
+  const [file] = await buildPaperWords(type, id, answers ? 'answers' : 'blank', options);
+  return file;
 }
 
 export async function exportPaperWord(type: TeachType, id: string, answers: boolean, options?: PaperExportOptions): Promise<void> {

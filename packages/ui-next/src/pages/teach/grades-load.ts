@@ -9,7 +9,7 @@ import {
   parseScoreboard,
 } from '@/pages/teach/grades-model';
 import type { GradeColumn, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
-import { parseTeachParticipants } from '@/pages/teach/model';
+import { effectiveTeachCapabilities, parseTeachParticipants } from '@/pages/teach/model';
 import type { TeachParticipant, TeachParticipantsPayload, TeachWorkbenchPayload } from '@/pages/teach/model';
 import { paperFromPayload } from '@/pages/teach/paper';
 
@@ -78,19 +78,33 @@ function rosterGroups(members: readonly PracticeRosterMember[]): NamedGroup[] {
   return uniqueGroups(pairs);
 }
 
-export async function loadGrades(payload: TeachWorkbenchPayload): Promise<ReadyGrades> {
+function accountColumns(columns: GradeColumn[], team: boolean): GradeColumn[] {
+  return columns.filter(({ key }) => key !== 'studentId' && key !== 'group').map((column) =>
+    column.key === 'name' ? { ...column, header: team ? '队伍' : '用户名' } : column);
+}
+
+export async function loadGrades(payload: TeachWorkbenchPayload, options?: { forExport: boolean }): Promise<ReadyGrades> {
+  const { canViewGrades, canViewRoster } = effectiveTeachCapabilities(payload.capabilities);
+  if (options?.forExport && !canViewGrades) throw new Error('你没有查看本场成绩的权限。');
+  const accountsOnly = canViewGrades && !canViewRoster;
+  const query = accountsOnly ? '?grades=accounts' : options?.forExport ? '?grades=roster' : '';
   const paper = paperFromPayload(payload.paper, payload.container);
   if (payload.container.type === 'practice') {
-    const raw = await getJson(`/problem-sets/${encodeURIComponent(payload.container.id)}/roster`, LOAD_FAILED);
+    const raw = await getJson(`/problem-sets/${encodeURIComponent(payload.container.id)}/roster${query}`, LOAD_FAILED);
     const roster = parsePracticeRoster(raw);
+    if (accountsOnly && roster.members.some((member) => member.studentId || member.realName || member.groupIds.length)) {
+      throw new TypeError('练习进度包含未授权的花名册信息。');
+    }
     const groups = rosterGroups(roster.members);
     const built = buildPracticeGrades({
       paper,
       roster,
       groupsById: new Map(groups.map((group) => [group.id, group.name])),
+      accountsOnly,
     });
     return {
       ...built,
+      columns: accountsOnly ? accountColumns(built.columns, false) : built.columns,
       groups,
       practice: {
         membersByUid: new Map(roster.members.map((member) => [member.uid, member])),
@@ -101,21 +115,33 @@ export async function loadGrades(payload: TeachWorkbenchPayload): Promise<ReadyG
   const scoreboard = payload.container.links.scoreboard;
   if (scoreboard === null || scoreboard === '') throw new TypeError('成绩页缺少排行榜链接');
   const [participantsRaw, boardRaw] = await Promise.all([
-    getJson(teachApi.participants(payload.container.type, payload.container.id), LOAD_FAILED),
+    getJson(teachApi.participants(payload.container.type, payload.container.id) + query, LOAD_FAILED),
     getJson(scoreboard, LOAD_FAILED),
   ]);
   const participants = attachProblemFacts(participantsRaw, parseTeachParticipants(participantsRaw));
   const groups = uniqueGroups(participants.groups);
+  const board = parseScoreboard(boardRaw);
+  const team = payload.container.participationMode === 'team';
+  if (accountsOnly && (groups.length || participants.participants.some((p) => !p.attended || p.studentId || p.realName || p.groupIds.length))) {
+    throw new TypeError('成绩包含未授权的花名册信息。');
+  }
+  if (accountsOnly && !team) {
+    // A scoreboard may display real names. Account labels must come from the grade projection.
+    const attending = new Set(participants.participants.map(({ uid }) => uid));
+    board.rows = board.rows.filter((row) => row.uid !== null && attending.has(row.uid));
+  }
   const built = buildGrades({
     type: payload.container.type,
     rule: payload.container.rule,
     paper,
     participants,
-    board: parseScoreboard(boardRaw),
+    teamMode: team,
+    board,
+    accountsOnly,
     roster: null,
     groupsById: new Map(groups.map((group) => [group.id, group.name])),
   });
-  return { ...built, groups, practice: null };
+  return { ...built, columns: accountsOnly ? accountColumns(built.columns, team) : built.columns, groups, practice: null };
 }
 
 function columnSpec(column: GradeColumn, index: number): { key: string; header: string } {

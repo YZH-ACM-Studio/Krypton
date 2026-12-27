@@ -455,7 +455,7 @@ describe('program problem page', () => {
     });
     const payload = {
       rdoc: { status: 2, score: 80 },
-      testHints: { '9-3': { hint: '检查数组边界。' }, '9-1': { videoUrl: 'https://example.org/video' } },
+      testHints: { '9-3': { hint: '检查数组边界。' }, '9-1.5': { videoUrl: 'https://example.org/video' } },
     };
     transport.getJson.mockImplementation(async (url) => {
       if (url !== recordDetail.replace('__RID__', RID)) return { rdocs: [] };
@@ -467,7 +467,7 @@ describe('program problem page', () => {
     clickSubmit();
     expect(await screen.findByText('检查数组边界。')).toBeVisible();
     expect(screen.getByText('测试点 9-3')).toBeVisible();
-    expect(screen.queryByText('测试点 9-1')).toBeNull();
+    expect(screen.queryByText('测试点 9-1.5')).toBeNull();
   });
 
   it('hides case hints on the workspace when only the verdict is open', async () => {

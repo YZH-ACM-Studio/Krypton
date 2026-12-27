@@ -675,7 +675,7 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         handler.session.examContestId = contestId;
         handler.session.uid = uid;
         nextStage('redirect');
-        logExamLaunch(sid, result.clientVersion, phases);
+        logExamLaunch(handler.session, sid, result.clientVersion, phases);
         return { ok: true as const, redirect: `/exam-mode/${contestId}`, role };
     } catch (error) {
         if (stage === 'role' && error instanceof UserFacingError && error.code < 500) {

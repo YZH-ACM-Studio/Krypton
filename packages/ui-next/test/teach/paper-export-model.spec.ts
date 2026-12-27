@@ -337,6 +337,25 @@ function installImageFetch(png: Uint8Array | null): void {
   }));
 }
 
+function installCanvasImage(mime: string, encode: (done: BlobCallback) => void) {
+  const bitmap = { width: 23, height: 17, close: vi.fn() };
+  const drawImage = vi.fn();
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: vi.fn(() => ({ drawImage })),
+    toBlob: vi.fn((done: BlobCallback, format: string): void => {
+      expect([canvas.width, canvas.height, format]).toEqual([bitmap.width, bitmap.height, 'image/png']);
+      encode(done);
+    }),
+  };
+  vi.stubGlobal('document', { createElement: vi.fn(() => canvas) });
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(new Uint8Array([1, 2]), { headers: { 'Content-Type': mime } })));
+  const decode = vi.fn(async (_source: Blob) => bitmap);
+  vi.stubGlobal('createImageBitmap', decode);
+  return { bitmap, canvas, drawImage, decode };
+}
+
 describe('parseTeachPaperExport', () => {
   it('reads a grouped homework paper and an ungrouped contest paper', () => {
     const homework = homeworkPaper(false);
@@ -473,6 +492,59 @@ describe('paperDocxBlocks', () => {
     expect(blocks.map((parts) => parts.map(blockText))).toEqual([['第一题'], ['第二题']]);
     await expect(paperStatementDocxBlocks(['第一题', `![示意图](${IMAGE_URL})`])).rejects.toThrow('第 2 份题面');
   });
+
+  it('stops on changed or unverifiable issued images instead of embedding a replacement', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 409 })));
+    for (const version of ['a'.repeat(64), 'unverified']) {
+      const image = `![图](/teach/exam/123/paper/71/edition/${version}/file/diagram.png)`;
+      await expect(paperStatementDocxBlocks(['第一题', image])).rejects.toThrow('第 2 份题面的原卷图片已变更或缺少版本信息');
+    }
+  });
+
+  it.each(['image/webp', 'image/bmp'])('embeds %s once as PNG across multiple statements', async (mime) => {
+    const { bitmap, canvas, drawImage, decode } = installCanvasImage(`${mime}; charset=binary`, (done) => {
+      done(new Blob([PNG.slice()], { type: 'image/png' }));
+    });
+    const statement = '![示意图](/p/71/file/diagram)';
+    const blocks = await paperStatementDocxBlocks([statement, statement]);
+    const image = { kind: 'image', contentType: 'image/png', data: PNG, widthPx: 23, heightPx: 17 };
+    expect(blocks).toEqual([[image], [image]]);
+    expect(globalThis.fetch).toHaveBeenCalledWith('/p/71/file/diagram', expect.objectContaining({ credentials: 'same-origin' }));
+    expect(decode.mock.calls[0]?.[0].type).toBe(mime);
+    expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0);
+    expect(canvas.toBlob).toHaveBeenCalledTimes(1);
+    expect(bitmap.close).toHaveBeenCalledTimes(1);
+    expect([canvas.width, canvas.height]).toEqual([0, 0]);
+  });
+
+  it('reports the statement and conversion stage when the browser cannot encode PNG', async () => {
+    const { bitmap, canvas } = installCanvasImage('image/bmp', (done) => done(null));
+    await expect(paperStatementDocxBlocks(['第一题', '![图](/p/71/file/diagram.bmp)'])).rejects.toThrow('第 2 份题面的图片转换失败（BMP → PNG）');
+    expect(bitmap.close).toHaveBeenCalledTimes(1);
+    expect([canvas.width, canvas.height]).toEqual([0, 0]);
+  });
+
+  it('includes PNG encoding in the original image deadline and releases the bitmap and canvas', async () => {
+    vi.useFakeTimers();
+    try {
+      const { bitmap, canvas } = installCanvasImage('image/webp', () => undefined);
+      const result = paperStatementDocxBlocks(['![图](/p/71/file/diagram.webp)'], new Map(), { imageTimeoutMs: 100 });
+      const check = expect(result).rejects.toThrow('图片转换超时（WebP → PNG）');
+      await vi.advanceTimersByTimeAsync(100);
+      await check;
+      expect(bitmap.close).toHaveBeenCalledTimes(1);
+      expect([canvas.width, canvas.height]).toEqual([0, 0]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not decode other response types based on a WebP filename', async () => {
+    const { decode } = installCanvasImage('text/html', () => undefined);
+    await expect(paperStatementDocxBlocks(['![图](/p/71/file/diagram.webp)'])).rejects.toThrow('图片加载失败');
+    expect(decode).not.toHaveBeenCalled();
+  });
+
   it('builds a blank paper with the name line and no answers', async () => {
     const blocks = await renderBlocks(homeworkPaper(false));
     expect(blocks.some((block) => block.kind === 'title' && block.text === TITLE)).toBe(true);

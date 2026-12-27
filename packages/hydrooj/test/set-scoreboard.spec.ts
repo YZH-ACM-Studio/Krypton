@@ -113,7 +113,7 @@ describe('setScoreboardRows', () => {
                     uname: 'Team Alpha',
                     score: 5,
                     detail: { 1: { score: 5 } },
-                    team: { name: 'Team Alpha', captainUid: 9, memberUids: [9, 10] },
+                    team: { teamId: '507f1f77bcf86cd799439011', name: 'Team Alpha', captainUid: 9, memberUids: [9, 10] },
                 },
             ],
         );
@@ -121,6 +121,7 @@ describe('setScoreboardRows', () => {
         assert.equal(user.type, 'user');
         assert.equal(user.value, 'Team Alpha');
         assert.equal(user.raw, 9);
+        assert.equal(user.team?.teamId, '507f1f77bcf86cd799439011');
         assert.equal(user.team?.name, 'Team Alpha');
         assert.deepEqual(user.team?.memberUids, [9, 10]);
         assert.equal(user.team?.captainUid, 9);

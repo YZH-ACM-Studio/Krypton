@@ -2,13 +2,22 @@ import { isRecord } from '@hydrooj/common';
 
 export type RecordTestHints = Record<string, { hint?: string; videoUrl?: string }>;
 
+// normalizeSubtasks keeps any finite case ID. Small fractions may include an exponent sign.
+function isTestHintKey(key: string): boolean {
+  const separator = key.indexOf('-', 1);
+  if (separator < 1) return false;
+  const task = Number(key.slice(0, separator));
+  const point = Number(key.slice(separator + 1));
+  return Number.isSafeInteger(task) && Number.isFinite(point) && key === `${task}-${point}`;
+}
+
 /** Keys are the judge's subtask and test point IDs, independent of row order. */
 export function readRecordTestHints(value: unknown): RecordTestHints {
   if (value === undefined) return {};
   if (!isRecord(value)) throw new TypeError('测试点提示格式无效');
   const result: RecordTestHints = {};
   for (const [key, entry] of Object.entries(value)) {
-    if (!/^-?\d+--?\d+$/.test(key) || !isRecord(entry)
+    if (!isTestHintKey(key) || !isRecord(entry)
       || (entry.hint !== undefined && typeof entry.hint !== 'string')
       || (entry.videoUrl !== undefined && typeof entry.videoUrl !== 'string')) {
       throw new TypeError('测试点提示格式无效');

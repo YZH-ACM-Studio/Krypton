@@ -25,7 +25,7 @@ import { downloadBlob } from '@/lib/download-zip';
 import { buildXlsx } from '@/lib/xlsx';
 import { gradesSheet, loadGrades } from '@/pages/teach/grades-load';
 import type { ReadyGrades } from '@/pages/teach/grades-load';
-import { gradesCsv, practicePassCounts } from '@/pages/teach/grades-model';
+import { gradesCsv, practicePassCounts, selectGradeGroups } from '@/pages/teach/grades-model';
 import type { GradeColumn, GradePracticeCell, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
 import type { GradeFilter } from '@/pages/teach/export-center-model';
@@ -369,14 +369,16 @@ function GradesTable({
   );
   const filtered = useMemo(() => {
     const needle = deferredQuery.trim().toLowerCase();
+    const names = groupId === 'all' ? null
+      : new Map(grades.groups.filter(({ id }) => id === groupId).map((group) => [group.id, group.name]));
     const matched: GradeRow[] = [];
     for (const entry of searchableRows) {
-      if (groupId !== 'all' && !entry.row.groupIds.includes(groupId)) continue;
       if (needle !== '' && !entry.haystack.includes(needle)) continue;
-      matched.push(entry.row);
+      const row = names ? selectGradeGroups(entry.row, names) : entry.row;
+      if (row) matched.push(row);
     }
     return matched;
-  }, [searchableRows, groupId, deferredQuery]);
+  }, [searchableRows, grades.groups, groupId, deferredQuery]);
   const shown = useMemo(() => {
     if (!practiceSortable || grades.practice === null || practiceSort === null) return filtered;
     if (practiceSort.key !== 'done' && practiceSort.key !== 'studentId') return filtered;

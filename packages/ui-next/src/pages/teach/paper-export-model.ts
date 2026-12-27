@@ -309,10 +309,12 @@ function copyInlines(inlines: readonly MdInline[]): MdInline[] {
   });
 }
 
-function imageContentType(header: string | null): PaperExportImage['contentType'] | null {
+type SourceImageType = PaperExportImage['contentType'] | 'image/webp' | 'image/bmp';
+
+function imageContentType(header: string | null): SourceImageType | null {
   if (typeof header !== 'string') return null;
   const mime = header.split(';')[0]?.trim().toLowerCase() ?? '';
-  if (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/gif') return mime;
+  if (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/gif' || mime === 'image/webp' || mime === 'image/bmp') return mime;
   return null;
 }
 
@@ -329,14 +331,36 @@ function readCachedImage(value: PaperExportImage | undefined): PaperExportImage 
   };
 }
 
-async function fetchImage(url: string, timeoutMs: number): Promise<PaperExportImage | null> {
+// Word uses a static PNG for WebP and BMP. Keep the original dimensions and alpha channel.
+async function encodePaperPng(bitmap: ImageBitmap, deadline: Promise<never>): Promise<Uint8Array> {
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('paper_image_canvas_unavailable');
+    context.drawImage(bitmap, 0, 0);
+    const encoded = new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    const png = await Promise.race([encoded, deadline]);
+    if (!png || png.type !== 'image/png' || !png.size) throw new Error('paper_image_png_encode_failed');
+    return new Uint8Array(await Promise.race([png.arrayBuffer(), deadline]));
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+class PaperImageEditionError extends Error {}
+
+async function fetchImage(url: string, timeoutMs: number): Promise<PaperExportImage> {
   const controller = new AbortController();
   let timedOut = false;
+  let stage = '加载';
+  let conversion = '';
   let rejectTimeout: ((reason: Error) => void) | null = null;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     rejectTimeout = reject;
   });
-  timeoutPromise.catch(() => {});
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -347,13 +371,16 @@ async function fetchImage(url: string, timeoutMs: number): Promise<PaperExportIm
       fetchHydroResponse(domainPath(url), { credentials: 'same-origin', signal: controller.signal }, '试卷图片加载失败'),
       timeoutPromise,
     ]);
-    if (timedOut || controller.signal.aborted || !response.ok) return null;
+    if (response.status === 409 && url.includes('/edition/')) {
+      throw new PaperImageEditionError('原卷图片已变更或缺少版本信息，无法导出完整答卷。');
+    }
+    if (!response.ok) throw new Error(`paper_image_http_${response.status}`);
     const contentType = imageContentType(response.headers.get('content-type'));
-    if (contentType === null) return null;
+    if (contentType === null) throw new Error('paper_image_unsupported_type');
     const buffer = await Promise.race([response.arrayBuffer(), timeoutPromise]);
-    if (timedOut || controller.signal.aborted) return null;
     const data = new Uint8Array(buffer);
-    if (data.byteLength === 0) return null;
+    if (data.byteLength === 0) throw new Error('paper_image_empty');
+    stage = '解码';
     const decodePromise = createImageBitmap(new Blob([data], { type: contentType })).then((bitmap) => {
       if (timedOut || controller.signal.aborted) {
         bitmap.close();
@@ -362,34 +389,61 @@ async function fetchImage(url: string, timeoutMs: number): Promise<PaperExportIm
       return bitmap;
     });
     const bitmap = await Promise.race([decodePromise, timeoutPromise]);
-    const widthPx = bitmap.width;
-    const heightPx = bitmap.height;
-    bitmap.close();
-    if (!Number.isFinite(widthPx) || !Number.isFinite(heightPx) || widthPx <= 0 || heightPx <= 0) return null;
-    return { data, contentType, widthPx, heightPx };
-  } catch {
-    return null;
+    try {
+      const { width: widthPx, height: heightPx } = bitmap;
+      if (!Number.isSafeInteger(widthPx) || !Number.isSafeInteger(heightPx) || widthPx <= 0 || heightPx <= 0) {
+        throw new Error('paper_image_invalid_dimensions');
+      }
+      if (contentType === 'image/webp' || contentType === 'image/bmp') {
+        stage = '转换';
+        conversion = contentType === 'image/webp' ? '（WebP → PNG）' : '（BMP → PNG）';
+        const png = await encodePaperPng(bitmap, timeoutPromise);
+        return { data: png, contentType: 'image/png', widthPx, heightPx };
+      }
+      return { data, contentType, widthPx, heightPx };
+    } finally {
+      bitmap.close();
+    }
+  } catch (cause) {
+    if (cause instanceof PaperImageEditionError) throw cause;
+    throw new Error(`图片${stage}${timedOut ? '超时' : '失败'}${conversion}`, { cause });
   } finally {
     clearTimeout(timer);
   }
 }
 
 async function prefetchImages(
-  urls: readonly string[],
-  resolved: Map<string, PaperExportImage | null>,
+  requests: readonly { url: string; statementNumber: number }[],
+  resolved: Map<string, PaperExportImage>,
   concurrency: number,
   timeoutMs: number,
+  requireImages: boolean,
 ): Promise<void> {
-  if (urls.length === 0) return;
-  const workerCount = Math.min(concurrency, urls.length);
+  if (requests.length === 0) return;
+  const workerCount = Math.min(concurrency, requests.length);
   let cursor = 0;
+  let stopped = false;
   const worker = async (): Promise<void> => {
-    while (cursor < urls.length) {
+    while (!stopped && cursor < requests.length) {
       const index = cursor;
       cursor += 1;
-      const url = urls[index];
-      if (url === undefined) return;
-      resolved.set(url, await fetchImage(url, timeoutMs));
+      const request = requests[index];
+      if (!request) return;
+      const { url, statementNumber } = request;
+      try {
+        resolved.set(url, await fetchImage(url, timeoutMs));
+      } catch (cause) {
+        if (cause instanceof PaperImageEditionError) {
+          stopped = true;
+          throw new Error(`第 ${statementNumber} 份题面的${cause.message}`, { cause });
+        }
+        const reason = cause instanceof Error ? cause.message : '图片加载失败';
+        if (requireImages) {
+          stopped = true;
+          throw new Error(`第 ${statementNumber} 份题面的${reason}，请检查图片格式和访问权限。`, { cause });
+        }
+        console.warn('Paper image replaced with alt text', { statementNumber, reason });
+      }
     }
   };
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
@@ -401,7 +455,7 @@ function imageFallback(alt: string): DocxBlock {
 
 function convertBlock(
   block: MdBlock,
-  resolved: ReadonlyMap<string, PaperExportImage | null>,
+  resolved: ReadonlyMap<string, PaperExportImage>,
 ): DocxBlock[] {
   switch (block.kind) {
     case 'heading':
@@ -464,7 +518,7 @@ function statementMarkdown(statement: string): string {
 
 function statementBlocks(
   parsed: readonly MdBlock[],
-  resolved: ReadonlyMap<string, PaperExportImage | null>,
+  resolved: ReadonlyMap<string, PaperExportImage>,
 ): DocxBlock[] {
   const blocks: DocxBlock[] = [];
   for (const block of parsed) {
@@ -488,10 +542,10 @@ export async function paperStatementDocxBlocks(
     throw new RangeError(`paper image fetch timeout must be positive finite, received ${imageTimeoutMs}`);
   }
 
-  const resolved = new Map<string, PaperExportImage | null>();
+  const resolved = new Map<string, PaperExportImage>();
   const seenUrls = new Set<string>();
-  const urlsToFetch: string[] = [];
-  const parsedStatements = statements.map((statement) => {
+  const requests: { url: string; statementNumber: number }[] = [];
+  const parsedStatements = statements.map((statement, index) => {
     const mdBlocks = markdownBlocks(statementMarkdown(statement));
     for (const block of mdBlocks) {
       if (block.kind !== 'image' || seenUrls.has(block.url)) continue;
@@ -500,17 +554,13 @@ export async function paperStatementDocxBlocks(
       if (cached !== null) {
         resolved.set(block.url, cached);
       } else {
-        urlsToFetch.push(block.url);
+        requests.push({ url: block.url, statementNumber: index + 1 });
       }
     }
     return mdBlocks;
   });
 
-  await prefetchImages(urlsToFetch, resolved, concurrency, imageTimeoutMs);
-  if (options?.requireImages !== false) {
-    const missing = parsedStatements.findIndex((blocks) => blocks.some((block) => block.kind === 'image' && !resolved.get(block.url)));
-    if (missing >= 0) throw new Error(`第 ${missing + 1} 份题面的图片加载失败，请检查图片格式和访问权限。`);
-  }
+  await prefetchImages(requests, resolved, concurrency, imageTimeoutMs, options?.requireImages !== false);
   return parsedStatements.map((parsed) => statementBlocks(parsed, resolved));
 }
 
@@ -519,11 +569,26 @@ export async function paperDocxBlocks(
   images: ReadonlyMap<string, PaperExportImage>,
   options?: PaperDocxOptions,
 ): Promise<DocxBlock[]> {
+  const render = await preparePaperDocx(paper, images, options);
+  return render(paper.answers);
+}
+
+/** Both copies use the same ordered statements, including the bytes of each image. */
+export async function preparePaperDocx(
+  paper: TeachPaperExport,
+  images: ReadonlyMap<string, PaperExportImage>,
+  options?: PaperDocxOptions,
+): Promise<(answers: boolean) => DocxBlock[]> {
   const statements = paper.sections.flatMap((section) => section.items.map((item) => item.statement));
   const rendered = await paperStatementDocxBlocks(statements, images, { requireImages: false, ...options });
+  return (answers) => renderPaperDocx(paper, rendered, answers);
+}
+
+function renderPaperDocx(paper: TeachPaperExport, rendered: DocxBlock[][], answers: boolean): DocxBlock[] {
+  if (answers && !paper.answers) invalid('paper.answers');
   let position = 0;
   const blocks: DocxBlock[] = [{ kind: 'title', text: paper.title }];
-  if (!paper.answers) blocks.push({ kind: 'paragraph', inlines: [{ text: PAPER_IDENTITY_LINE }] });
+  if (!answers) blocks.push({ kind: 'paragraph', inlines: [{ text: PAPER_IDENTITY_LINE }] });
   paper.sections.forEach((section) => {
     if (section.heading !== '') blocks.push({ kind: 'heading', text: section.heading });
     if (section.drawNote) blocks.push({ kind: 'paragraph', inlines: [{ text: section.drawNote }] });
@@ -542,13 +607,14 @@ export async function paperDocxBlocks(
       }
       const writingLines = paperWritingLines(item.kind);
       if (writingLines > 0) blocks.push({ kind: 'blankLines', count: writingLines });
-      const reference = paper.answers && item.reference;
+      if (!answers) return;
+      const reference = item.reference;
       if (reference && reference.status === 'available') {
         reference.snippets.forEach((code, index) => {
           blocks.push({ kind: 'paragraph', inlines: [{ text: paperReferenceLabel(reference, index), bold: true }] });
           blocks.push({ kind: 'code', text: code });
         });
-      } else if (paper.answers) {
+      } else {
         blocks.push({ kind: 'paragraph', inlines: [{ text: reference ? paperReferenceLabel(reference) : paperAnswerText(item.kind, item.answer) }] });
       }
     });

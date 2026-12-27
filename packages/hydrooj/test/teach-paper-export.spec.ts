@@ -507,12 +507,14 @@ describe('teach paper export', { concurrency: false }, () => {
         const homeworkId = putContest({ rule: 'homework', ...paper }).toHexString();
         const examId = putContest({ rule: 'exam', ...paper, examPaperQuotas: { programming: 1 } }).toHexString();
         const oiId = putContest({ rule: 'oi', ...paper }).toHexString();
+        const ledoId = putContest({ rule: 'ledo', ...paper }).toHexString();
         for (const answers of [false, true]) {
             const homework = await openPaper(homeworkOwner(), 'homework', homeworkId, answers, true);
             const sample = await openPaper(contestOwner(), 'exam', examId, answers, true);
             const pool = await openPaper(contestOwner(), 'exam', examId, answers, true, { scope: 'pool' });
             const oi = await openPaper(contestOwner(), 'oi', oiId, answers, true);
-            for (const exported of [homework, sample, pool, oi]) expect(exported.sections[0].items[0].score).to.equal(10);
+            const ledo = await openPaper(contestOwner(), 'oi', ledoId, answers, true);
+            for (const exported of [homework, sample, pool, oi, ledo]) expect(exported.sections[0].items[0].score).to.equal(10);
             expect(homework.sections[0].heading).to.equal('一、编程题（每题 10 分，共 10 分）');
             expect(sample.sections[0].heading).to.equal(homework.sections[0].heading);
             expect(pool.sections[0].drawNote).to.equal('候选 1 道，每人抽 1 道，卷面共 10 分');

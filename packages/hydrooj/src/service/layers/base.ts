@@ -2,6 +2,7 @@ import type { Next } from 'koa';
 import { cloneDeep, omit } from 'lodash';
 import type { KoaContext } from '@hydrooj/framework';
 import { randomPick, Time } from '@hydrooj/utils';
+import { beginExamSessionWrite } from '../../lib/exam-load';
 import { PERM } from '../../model/builtin';
 import system from '../../model/system';
 import token from '../../model/token';
@@ -67,23 +68,31 @@ export default async (ctx: KoaContext, next: Next) => {
     const isRecent = ctx.session.updateAt ? Date.now() - new Date(ctx.session.updateAt).getTime() < 5 * Time.minute : true;
     if (!Object.getOwnPropertyNames(ctx.session).length && isRecent) return;
     Object.assign(ctx.session, { updateIp: request.ip, updateUa: ua });
-    if (ctx.session._id && !ctx.session.recreate) {
-        await token.update(ctx.session._id, token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
-    } else {
-        if (ctx.session._id) await token.del(ctx.session._id, token.TYPE_SESSION);
-        Object.assign(ctx.session, { createIp: request.ip, createUa: ua, createHost: request.host });
-        [ctx.session._id] = await token.add(token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
-    }
-    if (!request.websocket) {
-        const options: any = {
-            expires: new Date(Date.now() + expireSeconds * 1000),
-            httpOnly: false,
-        };
-        if (system.get('session.domain') && ctx.request.secure && ctx.request.host.endsWith(system.get('session.domain'))) {
-            options.domain = system.get('session.domain');
-            options.sameSite = 'none';
-            options.secure = true;
+    const timing = beginExamSessionWrite(ctx.session);
+    let success = false;
+    try {
+        if (ctx.session._id && !ctx.session.recreate) {
+            await token.update(ctx.session._id, token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
+        } else {
+            if (ctx.session._id) await token.del(ctx.session._id, token.TYPE_SESSION);
+            Object.assign(ctx.session, { createIp: request.ip, createUa: ua, createHost: request.host });
+            [ctx.session._id] = await token.add(token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
         }
-        ctx.cookies.set('sid', ctx.session._id, options);
+        timing?.persisted();
+        if (!request.websocket) {
+            const options: any = {
+                expires: new Date(Date.now() + expireSeconds * 1000),
+                httpOnly: false,
+            };
+            if (system.get('session.domain') && ctx.request.secure && ctx.request.host.endsWith(system.get('session.domain'))) {
+                options.domain = system.get('session.domain');
+                options.sameSite = 'none';
+                options.secure = true;
+            }
+            ctx.cookies.set('sid', ctx.session._id, options);
+        }
+        success = true;
+    } finally {
+        timing?.finish(success);
     }
 };

@@ -78,6 +78,7 @@ interface TrainingEditor {
     checkPriv: (...privs: number[]) => void;
     url: (name: string, args?: Record<string, unknown>) => string;
     prepare: (rawArgs: Record<string, unknown>) => Promise<void>;
+    get: (rawArgs: Record<string, unknown>) => Promise<void>;
     post: (rawArgs: Record<string, unknown>) => Promise<void>;
 }
 
@@ -176,6 +177,12 @@ const problemApi = {
 };
 
 const trainingApi = {
+    getMultiStatus(readDomain: string, filter: Record<string, unknown>) {
+        expect(readDomain).to.equal(domainId);
+        expect(filter).to.deep.equal({ docId: keptId, uid: { $gt: 1 }, enroll: 1 });
+        const cursor = { project: () => cursor, limit: () => cursor, toArray: async () => [{ uid: 10 }] };
+        return cursor;
+    },
     async add(
         readDomain: string,
         title: string,
@@ -254,10 +261,10 @@ function trainingStub(request: string): unknown | undefined {
     }
     if (request === '../model/contextual-completion') return { __esModule: true, contextualCompletionService: {} };
     if (request === '../model/oplog') return { __esModule: true, async log() { return undefined; } };
-    if (request === '../model/practice-integrity') return { __esModule: true, practiceIntegrityService: {} };
+    if (request === '../model/practice-integrity') return { __esModule: true, practiceIntegrityService: { getLatestPublished: async () => null } };
     if (request === '../model/storage') return { __esModule: true, default: {} };
     if (request === '../model/system') return { __esModule: true, default: { get: () => 0 } };
-    if (request === '../model/user') return { __esModule: true, default: {} };
+    if (request === '../model/user') return { __esModule: true, default: { getListForRender: async () => ({ 10: { uname: 'user-10' } }) } };
     if (request === '../service/server') {
         return {
             __esModule: true,
@@ -274,8 +281,8 @@ function trainingStub(request: string): unknown | undefined {
         return {
             __esModule: true,
             normalizeProblemDocIds,
-            async getVisibleReferencedProblems() {
-                unused('getVisibleReferencedProblems');
+            async getVisibleReferencedProblems(_domain: string, pids: number[]) {
+                return Object.fromEntries(problems.filter((row) => pids.includes(row.docId)).map((row) => [row.docId, row]));
             },
         };
     }
@@ -406,6 +413,33 @@ beforeEach(() => {
 
 after(() => {
     moduleApi._load = originalLoad;
+});
+
+describe('practice grade export', () => {
+    it('projects progress without loading the student directory or returning the training document', async () => {
+        currentTraining = {
+            docId: keptId, kind: 'problem_set', owner: ownerUid, pin: 0,
+            title: '练习', content: '', description: '', dag: [stage({ pids: [trueFalseDocId] })],
+        };
+        const Roster = routes.get('training_roster');
+        if (!Roster) throw new TypeError('missing training roster');
+        const handler = new Roster();
+        handler.user = makeUser();
+        handler.domain = { _id: domainId };
+        handler.response = {};
+        const args = { domainId, tid: keptId.toHexString(), grades: 'accounts' };
+        await handler.prepare(args);
+        await handler.get(args);
+        expect(handler.response.body).to.deep.equal({
+            members: [{
+                uid: 10, uname: 'user-10', studentId: '', realName: '', groups: [], groupIds: [],
+                done: 0, total: 1, completedPids: [],
+            }],
+            canViewRoster: false,
+            membersTruncated: false,
+            rosterProblems: [{ pid: trueFalseDocId, pidLabel: 'T4', title: '判断' }],
+        });
+    });
 });
 
 describe('training edit handler', () => {

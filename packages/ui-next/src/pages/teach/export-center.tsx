@@ -106,7 +106,9 @@ function ExportDialog({ payload, filter, close }: {
               {caps.canViewGrades ? (
                 <Checkbox
                   label={practice ? '练习进度' : '成绩单'}
-                  description={individual ? 'Excel · 成绩汇总和逐题明细' : 'Excel · 按成绩页各列导出'}
+                  description={individual ? 'Excel · 成绩汇总和逐题明细'
+                    : caps.canViewRoster ? 'Excel · 按成绩页各列导出'
+                      : container.participationMode === 'team' ? 'Excel · 按队伍导出，不含花名册' : 'Excel · 仅含已参加的账号和成绩'}
                   checked={grades}
                   onCheckedChange={setGrades}
                 />

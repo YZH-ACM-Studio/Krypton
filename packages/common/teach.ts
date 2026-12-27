@@ -1,5 +1,6 @@
 import type { ProblemKind } from './problem-kind';
 import { PTA_KIND_ORDER } from './pta';
+import type { SetCodePolicy } from './set-config';
 
 export const TEACH_TYPES = Object.freeze(['practice', 'homework', 'exam', 'acm', 'oi'] as const);
 export type TeachType = (typeof TEACH_TYPES)[number];
@@ -48,6 +49,12 @@ export const TEACH_SCORED_CONTEST_RULES: readonly string[] = Object.freeze([
 ]);
 
 const OI_CONTEST_RULES: readonly string[] = Object.freeze(['oi', 'ioi', 'strictioi', 'ledo']);
+
+/** Printed papers and student exports must agree, including legacy retry penalties. */
+export function hasTeachPaperScores(rule: string, policy?: SetCodePolicy): boolean {
+    if (policy !== undefined) return policy !== 'acm';
+    return rule === 'homework' || rule === 'ledo' || TEACH_SCORED_CONTEST_RULES.includes(rule);
+}
 
 function isListed(list: readonly string[], value: unknown): value is string {
     return typeof value === 'string' && list.includes(value);

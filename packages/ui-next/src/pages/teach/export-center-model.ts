@@ -2,8 +2,9 @@ import type { TeachStudentExport } from '@hydrooj/common';
 import { buildZipBlob, downloadBlob, type ZipDownloadTarget } from '@/lib/download-zip';
 import { buildXlsx } from '@/lib/xlsx';
 import { gradesSheet, loadGrades, type ReadyGrades } from './grades-load';
+import { selectGradeGroups } from './grades-model';
 import { usesAcmScoring, type TeachWorkbenchPayload } from './model';
-import { buildPaperWord, type PaperExportOptions } from './paper-export-actions';
+import { buildPaperWords, type PaperExportOptions } from './paper-export-actions';
 import { loadSelectedStudents, loadStudentExport, selectExportGroups } from './student-export-client';
 import { studentGradeSheets } from './student-grade-sheets';
 import { buildStudentPaperFiles } from './student-paper-files';
@@ -34,7 +35,7 @@ export async function loadExportPreview(payload: TeachWorkbenchPayload): Promise
   if (individualScores(payload)) {
     return { kind: 'individual', data: await loadStudentExport(payload.container, { kind: 'grades', round: 'scored' }) };
   }
-  const data = await loadGrades(payload);
+  const data = await loadGrades(payload, { forExport: true });
   if (data.truncated) throw new Error('名单已截断，无法导出完整成绩。');
   return { kind: 'table', data };
 }
@@ -45,9 +46,15 @@ export function selectPreview(preview: ExportPreview, filter: GradeFilter | null
     const students = filter ? data.students.filter((row) => filter.keys.has(`user:${row.uid}`)) : data.students;
     return { kind: 'individual', data: { ...data, students } };
   }
-  const rows = preview.data.rows.filter((row) =>
-    (!filter || filter.keys.has(row.key)) && (!groupIds.length || row.groupIds.some((id) => groupIds.includes(id))));
-  return { kind: 'table', data: { ...preview.data, rows } };
+  const groups = groupIds.length ? preview.data.groups.filter((group) => groupIds.includes(group.id)) : preview.data.groups;
+  const groupNames = new Map(groups.map((group) => [group.id, group.name]));
+  const rows = preview.data.rows.flatMap((row) => {
+    if (filter && !filter.keys.has(row.key)) return [];
+    if (!groupIds.length) return [row];
+    const selected = selectGradeGroups(row, groupNames);
+    return selected ? [selected] : [];
+  });
+  return { kind: 'table', data: { ...preview.data, rows, groups } };
 }
 
 export function selectionCounts(preview: ExportPreview) {
@@ -70,6 +77,9 @@ async function buildGradeFile(
   if (selection.kind === 'table') {
     const fresh = await loadExportPreview(payload);
     if (fresh.kind !== 'table') throw new Error('计分方式已变化，请重新打开导出窗口。');
+    if (groupIds.some((id) => !fresh.data.groups.some((group) => group.id === id))) {
+      throw new Error('用户组已变化，请重新核对。');
+    }
     const keys = new Set(selection.data.rows.map((row) => row.key));
     const current = selectPreview(fresh, { keys, groupId: null }, groupIds);
     if (current.kind !== 'table' || current.data.rows.length !== keys.size) throw new Error('成绩名单已变化，请重新核对。');
@@ -111,11 +121,11 @@ export async function downloadTeachingFiles(
       for (const paper of papers) files.push({ ...paper, name: filesPrefix(options) + paper.name });
     }
   }
-  for (const answers of [false, true]) {
-    if (!(answers ? options.answers : options.blank)) continue;
-    report(answers ? '正在生成标准答案卷…' : '正在生成空白卷…');
-    const file = await buildPaperWord(container.type, container.id, answers, options.paper);
-    files.push({ name: filename(file.filename), content: file.blob });
+  if (options.blank || options.answers) {
+    const variant = options.blank && options.answers ? 'both' : options.answers ? 'answers' : 'blank';
+    report(variant === 'both' ? '正在生成空白卷和标准答案卷…' : options.answers ? '正在生成标准答案卷…' : '正在生成空白卷…');
+    const papers = await buildPaperWords(container.type, container.id, variant, options.paper);
+    for (const file of papers) files.push({ name: filename(file.filename), content: file.blob });
   }
   if (!files.length) throw new Error('请至少选择一项导出内容。');
   if (!options.papers && files.length === 1 && files[0].content instanceof Blob) {

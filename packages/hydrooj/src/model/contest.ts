@@ -2265,6 +2265,7 @@ async function getTeamScoreboard(this: Handler, tdoc: Tdoc, config: ScoreboardCo
                 uname: team.name,
                 unrank: team.unrank === true,
                 team: {
+                    teamId: team.teamId.toHexString(),
                     name: team.name,
                     captainUid: team.captainUid,
                     memberUids: team.memberUids,

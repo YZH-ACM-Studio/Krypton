@@ -154,7 +154,7 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
     case 'assignPool':
       return applyPaper(state, (paper) => assignPool(paper, [action.docId], action.id));
     case 'selectMany':
-      return { ...state, selection: [...new Set([...state.selection, ...action.ids])] };
+      return { ...state, selection: [...new Set(action.ids)] };
     case 'setActiveKind':
       if (state.activeKind === action.kind) return state;
       return { ...state, activeKind: action.kind };

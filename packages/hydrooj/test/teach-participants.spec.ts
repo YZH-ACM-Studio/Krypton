@@ -10,6 +10,7 @@ import {
     getLocalizedErrorMetadata,
     PermissionError,
     TrainingNotFoundError,
+    ValidationError,
     type HydroError,
 } from '../src/error';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
@@ -711,7 +712,7 @@ function readPayload(body: unknown): Payload {
 
 const { routeNamed } = teachRoutes<TeachHandler>(requireFromTest('../src/handler/teach-participants.ts'));
 
-async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomain = domainId): Promise<unknown> {
+async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomain = domainId, grades?: string): Promise<unknown> {
     const { HandlerClass } = routeNamed('teach_participants');
     calls.length = 0;
     logLines.length = 0;
@@ -727,7 +728,7 @@ async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomai
     handler.checkPriv = (...privs: number[]) => {
         if (!user.hasPriv(...privs)) throw new PermissionError(...privs);
     };
-    const methodArgs: [string, string, ObjectId] = ['forged-domain', type, id];
+    const methodArgs: [string, string, ObjectId, string?] = ['forged-domain', type, id, grades];
     return withStudentDirectory(directory, async () => {
         if (typeof handler.prepare === 'function') await handler.prepare(...methodArgs);
         await handler.get(...methodArgs);
@@ -821,6 +822,35 @@ describe('teach participants', () => {
             [uid, uname, studentId, realName, groupIds])).to.deep.equal([[10, 'user-10', '', '', []]]);
         customCollaboratorCapabilities = ['view_set'];
         expect(await rejectionOf(read)).to.be.instanceOf(PermissionError);
+    });
+
+    it('checks grades on each request, limits roster groups to the audience and keeps the default route roster-only', async () => {
+        const id = new ObjectId();
+        const group = new ObjectId();
+        const other = new ObjectId();
+        useContest(contestDocument(id, 'acm', { participantScopeMode: 'groups', participantGroupIds: [group] }));
+        attend(id, 10);
+        directory = new RecordingDirectory({
+            students: [boundStudent(10, '0010', '已到', [group, other]), boundStudent(11, '0011', '未到', [group])],
+            groups: [groupRow(group, '一班'), groupRow(other, '其他课程')],
+        });
+        const read = (grades?: string) => invoke(actor(maintainerUid), 'acm', id, domainId, grades);
+        customCollaboratorCapabilities = ['view_set', 'view_grades'];
+        const account = readPayload(await read('accounts'));
+        expect(account.participants.map(({ uid, uname, realName, studentId, groupIds }) =>
+            [uid, uname, realName, studentId, groupIds])).to.deep.equal([[10, 'user-10', '', '', []]]);
+        expect(calls.some((call) => call.model.startsWith('student.'))).to.equal(false);
+        expect(await rejectionOf(() => read())).to.be.instanceOf(PermissionError);
+        expect(await rejectionOf(() => read('roster'))).to.be.instanceOf(PermissionError);
+        customCollaboratorCapabilities = ['view_set', 'view_grades', 'view_roster'];
+        const full = readPayload(await read('roster'));
+        expect(full.participants).to.have.length(2);
+        expect(full.groups).to.deep.equal([{ id: group.toHexString(), name: '一班' }]);
+        expect(byUid(full, 10).groupIds).to.deep.equal([group.toHexString()]);
+        expect(await rejectionOf(() => read('unknown'))).to.be.instanceOf(ValidationError);
+        customCollaboratorCapabilities = ['view_set', 'view_roster'];
+        expect(await rejectionOf(() => read('roster'))).to.be.instanceOf(PermissionError);
+        expect(await rejectionOf(() => read('accounts'))).to.be.instanceOf(PermissionError);
     });
 
     it('rejects a caller who cannot manage the container', async () => {

@@ -19,6 +19,7 @@ export interface ScoreboardRow {
   practiceOnly?: boolean;
   formalSubmitted: boolean;
   uname: string | null;
+  teamId?: string;
   teamName: string | null;
   teamMemberUids: number[];
   rank: string;
@@ -181,15 +182,21 @@ function problemScoreCell(cell: Record<string, unknown>): ScoreCell {
   return { value: cellText(cell, '排行榜题目分数无效'), score: cellScore(cell), ...(counts && { counts }) };
 }
 
-function readTeam(cell: Record<string, unknown>): { name: string; memberUids: number[] } | null {
+function readTeam(cell: Record<string, unknown>) {
   if (!Object.hasOwn(cell, 'team') || cell.team == null) return null;
   if (!isRecord(cell.team)) invalid('排行榜队伍无效');
   const name = requireString(cell.team.name, '排行榜队伍无效');
   if (name === '') invalid('排行榜队伍无效');
-  if (!Array.isArray(cell.team.memberUids)) invalid('排行榜队伍无效');
+  if (!Array.isArray(cell.team.memberUids) || !cell.team.memberUids.length) invalid('排行榜队伍无效');
+  const memberUids = cell.team.memberUids.map((uid) => requireSafeInt(uid, '排行榜队伍无效'));
+  if (new Set(memberUids).size !== memberUids.length) invalid('排行榜队员重复');
+  // Legacy ACM has the team ID in raw. A configured scoreboard keeps the captain UID there.
+  const teamId = cell.team.teamId ?? (cell.type === 'string' ? cell.raw : undefined);
+  if (teamId !== undefined && (typeof teamId !== 'string' || !/^[0-9a-f]{24}$/i.test(teamId))) invalid('排行榜队伍编号无效');
   return {
     name,
-    memberUids: cell.team.memberUids.map((uid) => requireSafeInt(uid, '排行榜队伍无效')),
+    teamId,
+    memberUids,
   };
 }
 
@@ -232,7 +239,7 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
   let uname: string | null = null;
   let practiceOnly = false;
   let formalSubmitted = true;
-  let team: { name: string; memberUids: number[] } | null = null;
+  let team: ReturnType<typeof readTeam> = null;
   let rank = '';
   let total = '';
   let totalScore: number | null = null;
@@ -289,6 +296,7 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
   return {
     uid: team ? null : uid,
     uname: team ? null : uname,
+    ...(team?.teamId && { teamId: team.teamId }),
     teamName: team?.name ?? null,
     teamMemberUids: team?.memberUids ?? [],
     ...(practiceOnly && { practiceOnly }),
@@ -517,6 +525,15 @@ function groupLabel(groupIds: readonly string[], groupsById: Map<string, string>
     if (name === undefined) invalid(`未知用户组：${id}`);
     return name;
   }).join('、');
+}
+
+/** Keep team identity columns blank. Their group IDs are used only for matching members. */
+export function selectGradeGroups(row: GradeRow, groupsById: Map<string, string>): GradeRow | null {
+  const groupIds = row.groupIds.filter((id) => groupsById.has(id));
+  if (!groupIds.length) return null;
+  const groupNames = row.key.startsWith('team:') ? '' : groupLabel(groupIds, groupsById);
+  const cells = Object.hasOwn(row.cells, 'group') ? { ...row.cells, group: groupNames } : row.cells;
+  return { ...row, groupIds, groupNames, cells };
 }
 
 function kindFull(items: readonly PaperItem[]): number | null {
@@ -832,6 +849,8 @@ function assertPaper(paper: PaperState): void {
 function buildContest(input: {
   type: TeachType;
   acm: boolean;
+  accountsOnly?: boolean;
+  teamMode?: boolean;
   paper: PaperState;
   participants: TeachParticipantsPayload | null;
   board: ScoreboardTable | null;
@@ -846,19 +865,26 @@ function buildContest(input: {
   const practiceColumns = input.board?.columns.filter((col) => col.practiceColumn) ?? [];
   const boardRows = input.board?.rows ?? [];
   const teamRows = boardRows.filter((row): row is ScoreboardRow & { teamName: string } => row.teamName !== null);
-  const memberUids = new Set(teamRows.flatMap((row) => row.teamMemberUids));
+  // In team mode the roster supplies member details only, even before the first team appears.
+  const teamMode = input.teamMode ?? (teamRows.length > 0);
+  if (!teamMode && teamRows.length) invalid('参赛方式已变化，请重新打开成绩页。');
   const byUid = new Map<number, ScoreboardRow>();
-  for (const row of boardRows) {
+  for (const row of teamMode ? [] : boardRows) {
     if (row.teamName !== null || row.uid === null) continue;
     if (byUid.has(row.uid)) invalid(`排行榜用户重复：${row.uid}`);
     byUid.set(row.uid, row);
   }
   const drafts: GradeDraft[] = [];
   const peopleByUid = new Map(participants.map((person) => [person.uid, person]));
-  teamRows.forEach((row, index) => {
+  const teamKeys = new Set<string>();
+  for (const row of teamRows) {
+    const members = [...row.teamMemberUids].sort((a, b) => a - b).join(',');
+    const key = `team:${row.teamId ?? 'members'}:${members}`;
+    if (teamKeys.has(key)) invalid('排行榜中有无法区分的重复队伍，请刷新后重试。');
+    teamKeys.add(key);
     const groupIds = [...new Set(row.teamMemberUids.flatMap((uid) => peopleByUid.get(uid)?.groupIds ?? []))].sort();
     drafts.push({
-      key: `team:${index}:${row.teamMemberUids.join(',')}`,
+      key,
       studentId: '',
       name: row.teamName,
       groupNames: '',
@@ -871,26 +897,26 @@ function buildContest(input: {
       board: row,
       participant: null,
     });
-  });
+  }
   const consumed = new Set<number>();
-  for (const person of participants) {
-    if (teamRows.length > 0 && memberUids.has(person.uid)) continue;
+  for (const person of teamMode ? [] : participants) {
     consumed.add(person.uid);
     const board = byUid.get(person.uid) ?? null;
+    const name = input.accountsOnly ? person.uname : person.realName;
     drafts.push({
       key: `user:${person.uid}`,
       studentId: person.studentId,
-      name: person.realName,
+      name,
       groupNames: groupLabel(person.groupIds, input.groupsById),
       groupIds: person.groupIds.slice(),
-      searchText: `${person.studentId}\n${person.realName}`,
+      searchText: `${person.studentId}\n${name}`,
       rank: board?.rank ?? '',
       board,
       participant: person,
     });
   }
   for (const [uid, row] of byUid) {
-    if (consumed.has(uid) || memberUids.has(uid)) continue;
+    if (consumed.has(uid)) continue;
     drafts.push({
       key: `user:${uid}`,
       studentId: '',
@@ -975,6 +1001,7 @@ function buildContest(input: {
 export function buildPracticeGrades(input: {
   paper: PaperState;
   roster: ReturnType<typeof parsePracticeRoster>;
+  accountsOnly?: boolean;
   groupsById: Map<string, string>;
 }): { columns: GradeColumn[]; rows: GradeRow[]; truncated: boolean } {
   assertPaper(input.paper);
@@ -988,13 +1015,14 @@ export function buildPracticeGrades(input: {
   const drafts = roster.members.map((member): GradeDraft & { done: number; total: number; completed: number[] } => {
     if (seen.has(member.uid)) invalid(`花名册用户重复：${member.uid}`);
     seen.add(member.uid);
+    const name = input.accountsOnly ? member.uname : member.realName;
     return {
       key: `user:${member.uid}`,
       studentId: member.studentId,
-      name: member.realName,
+      name,
       groupNames: groupLabel(member.groupIds, input.groupsById),
       groupIds: member.groupIds.slice(),
-      searchText: `${member.studentId}\n${member.realName}`,
+      searchText: `${member.studentId}\n${name}`,
       rank: '',
       board: null,
       participant: null,
@@ -1031,6 +1059,8 @@ export function buildPracticeGrades(input: {
 export function buildGrades(input: {
   type: TeachType;
   rule: string;
+  accountsOnly?: boolean;
+  teamMode?: boolean;
   setCodePolicy?: SetCodePolicy | null;
   paper: PaperState;
   participants: TeachParticipantsPayload | null;
@@ -1043,7 +1073,7 @@ export function buildGrades(input: {
   const type = parseTeachType(input.type);
   if (type === 'practice') {
     if (input.roster == null) invalid('练习成绩缺少花名册');
-    return buildPracticeGrades({ paper: input.paper, roster: parsePracticeRoster(input.roster), groupsById: input.groupsById });
+    return buildPracticeGrades({ paper: input.paper, roster: parsePracticeRoster(input.roster), groupsById: input.groupsById, accountsOnly: input.accountsOnly });
   }
   assertPaper(input.paper);
   const acm = usesAcmScoring({
@@ -1054,6 +1084,8 @@ export function buildGrades(input: {
     ...buildContest({
       type,
       acm,
+      accountsOnly: input.accountsOnly,
+      teamMode: input.teamMode,
       paper: input.paper,
       participants: input.participants,
       board: input.board,

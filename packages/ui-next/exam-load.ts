@@ -5,22 +5,31 @@
 export function examLoadProbe(marker: { trace: string; page: number } | undefined, release = 'local'): string {
   if (!marker || !/^[0-9a-f]{16}$/.test(marker.trace) || !Number.isSafeInteger(marker.page)
     || !/^(?:local|[0-9a-f]{40})$/.test(release)) return '';
-  return String.raw`<script>(function () {
+  return String.raw`<script data-exam-load>(function () {
     var route = /^(\/d\/[^/]+)?\/(?:paper|exam-mode)\/([0-9a-f]{24})$/.exec(location.pathname);
     if (!route || location.search || !performance.getEntriesByType || !window.fetch) return;
     var target = (route[1] || '') + '/exam-mode/' + route[2];
     var probe = performance.now(), entry = null, workspace = null, assetErrors = 0, finished = false;
+    var reported = {};
     function now(value) { return typeof value === 'number' ? Math.round(value) : null; }
     function onError(e) {
       if (e.target && (e.target.tagName === 'SCRIPT' || e.target.tagName === 'LINK')) assetErrors++;
+      else if (e.target === window) report(entry === null ? 'entry_error' : 'runtime_error');
     }
+    function onModuleError() { report('module_error'); }
+    function onRenderError() { report('render_error'); }
+    function onRejection() { report('rejection'); }
     function failed() { console.warn('[exam-load] timing report unavailable'); }
     function report(phase) {
-      if (finished) return;
-      if (phase !== 'waiting') {
+      if (finished || reported[phase]) return;
+      reported[phase] = true;
+      if (phase === 'visible' || phase === 'left') {
         finished = true;
         clearTimeout(timer);
         window.removeEventListener('error', onError, true);
+        window.removeEventListener('vite:preloadError', onModuleError);
+        window.removeEventListener('krypton:render-error', onRenderError);
+        window.removeEventListener('unhandledrejection', onRejection);
       }
       var nav = performance.getEntriesByType('navigation')[0] || {};
       var paint = performance.getEntriesByType('paint').find(function (p) { return p.name === 'first-contentful-paint'; });
@@ -46,6 +55,9 @@ export function examLoadProbe(marker: { trace: string; page: number } | undefine
     }
     var timer = setTimeout(function () { report('waiting'); }, 10000);
     window.addEventListener('error', onError, true);
+    window.addEventListener('vite:preloadError', onModuleError);
+    window.addEventListener('krypton:render-error', onRenderError);
+    window.addEventListener('unhandledrejection', onRejection);
     window.addEventListener('pagehide', function () { report('left'); }, { once: true });
     window.addEventListener('krypton:entry', function () { entry = performance.now(); }, { once: true });
     window.addEventListener('krypton:workspace', function () {

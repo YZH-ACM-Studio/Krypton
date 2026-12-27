@@ -16,6 +16,7 @@ import { Tdoc, TrainingDoc } from '../interface';
 import { canonicalProblemSetAudience, problemSetAudienceOf } from '../lib/problem-set-audience';
 import { problemSetIntroPids, serializeProblemSetIntro } from '../lib/problem-set-stage';
 import { rejectSetConfigError } from '../lib/set-config-error';
+import { gradeRosterRequested } from '../lib/teach-route';
 import { isProblemSetKind } from '../lib/training-kind';
 import { logger } from '../logger';
 import { PERM, PRIV } from '../model/builtin';
@@ -35,7 +36,7 @@ import {
 import * as training from '../model/training';
 import user from '../model/user';
 import { Handler, param, post, Types } from '../service/server';
-import { studentDirectory } from '../service/student-directory';
+import { studentDirectory, type StudentDirectoryGroup } from '../service/student-directory';
 import {
     assertGroupsAttachable,
     describeGroupRefs,
@@ -567,14 +568,20 @@ export class TrainingFileDownloadHandler extends Handler {
 
 export class TrainingRosterHandler extends Handler {
     tdoc: TrainingDoc;
+    private gradeView?: 'accounts' | 'roster';
 
     @param('tid', Types.ObjectId)
-    async prepare(_domainId: string, tid: ObjectId) {
+    @param('grades', Types.String, true)
+    async prepare(_domainId: string, tid: ObjectId, grades?: string) {
         const domainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, domainId);
         this.tdoc = await training.get(domainId, tid);
         assertProblemSet(this.tdoc);
         const access = await resolveTeachCapabilities(domainId, this.user, 'practice', this.tdoc);
+        if (grades !== undefined) {
+            this.gradeView = gradeRosterRequested(grades, access) ? 'roster' : 'accounts';
+            return;
+        }
         if (access.canViewRoster) return;
         if (!canManageProblemSet(this.user, this.tdoc)) {
             await problemSetAccessService.assertAccessible(domainId, this.user, this.tdoc);
@@ -590,7 +597,7 @@ export class TrainingRosterHandler extends Handler {
         const tdoc = this.tdoc;
         const pids = problemSetIntroPids(tdoc);
         const audience = problemSetAudienceOf(tdoc);
-        const ub = studentDirectory();
+        const ub = this.gradeView === 'accounts' ? null : studentDirectory();
         const [enrollDocs, pdict, publishedIntegrity] = await Promise.all([
             training
                 .getMultiStatus(domainId, { docId: tid, uid: { $gt: 1 }, enroll: 1 })
@@ -605,8 +612,8 @@ export class TrainingRosterHandler extends Handler {
         const scopePids = new Map<number, ReadonlySet<number>>(tdoc.dag.map((node) => [node._id, new Set(node.pids)]));
         const [memberUdict, students, ubGroups, completedPidsByUid] = await Promise.all([
             user.getListForRender(domainId, memberUids, false),
-            memberUids.length ? ub.findStudentsByUserIds(domainId, memberUids) : {},
-            ub.listUserGroups(domainId),
+            ub && memberUids.length ? ub.findStudentsByUserIds(domainId, memberUids) : {},
+            ub ? ub.listUserGroups(domainId) : new Array<StudentDirectoryGroup>(),
             loadCompletedPidsByUid({
                 domainId,
                 memberUids,
@@ -617,7 +624,7 @@ export class TrainingRosterHandler extends Handler {
                 scopePids,
             }),
         ]);
-        const groupNameById = new Map(ubGroups.map((group) => [String(group._id), group.name]));
+        const groupNameById = new Map(ubGroups.map((group) => [String(group._id), group.name] as const));
         const groupCatalogById = new Map(
             ubGroups.map((group) => [
                 String(group._id),
@@ -627,10 +634,9 @@ export class TrainingRosterHandler extends Handler {
                     schoolId: String(group.schoolId),
                     archivedAt: group.archivedAt,
                 },
-            ]),
+            ] as const),
         );
         this.response.body = {
-            tdoc,
             members: assemblePracticeRosterMembers({
                 memberUids,
                 udict: memberUdict,
@@ -643,8 +649,15 @@ export class TrainingRosterHandler extends Handler {
             }),
             membersTruncated: enrollDocs.length >= PRACTICE_ROSTER_ENROLL_LIMIT,
             rosterProblems: serializePracticeRosterProblems(exist, pdict),
-            canViewRoster: true,
+            canViewRoster: !!ub,
         };
+        if (this.gradeView) {
+            this.response.template = null;
+            logger.info('practice grades domain=%s container=%s actor=%d count=%d scope=%s',
+                domainId, tid.toHexString(), this.user._id, memberUids.length, this.gradeView);
+            return;
+        }
+        this.response.body.tdoc = tdoc;
         if (audience.groupIds.length) this.response.body.rosterGroupIds = audience.groupIds;
         this.response.template = 'problem_set_roster.html';
     }

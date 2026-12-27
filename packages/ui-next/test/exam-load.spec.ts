@@ -25,7 +25,7 @@ function browser(pathname = `/d/course/paper/${tid}`, search = '') {
     paint: [{ name: 'first-contentful-paint', startTime: 112 }],
   };
   const html = examLoadProbe(marker, 'a'.repeat(40));
-  runInNewContext(html.slice('<script>'.length, -'</script>'.length), {
+  runInNewContext(html.slice('<script data-exam-load>'.length, -'</script>'.length), {
     window: Object.assign(win, { fetch }),
     location: { pathname, search },
     performance: { now: () => at, getEntriesByType: (kind: string) => entries[kind] },
@@ -38,7 +38,13 @@ function browser(pathname = `/d/course/paper/${tid}`, search = '') {
     requests,
     frame: () => frames.shift()?.(),
     timeout: () => deadline?.(),
-    fire: (event: string, time: number) => { at = time; win.dispatchEvent(new Event(event)); },
+    fire: (event: string, time: number) => {
+      at = time;
+      const sensitive = 'unreported-error-with-session-url';
+      return win.dispatchEvent(Object.assign(new Event(event, { cancelable: true }), {
+        payload: sensitive, message: sensitive, reason: sensitive, filename: sensitive,
+      }));
+    },
   };
 }
 
@@ -86,5 +92,29 @@ describe('client workspace load probe', () => {
     expect(tab.requests[0].url).toBe(`/exam-mode/${tid}`);
     expect(tab.requests[0].report).toMatchObject({ phase: 'waiting', entry: null, workspace: null });
     expect(tab.requests[1].report).toMatchObject({ phase: 'left', elapsed: 20_000, entry: null, workspace: null });
+  });
+
+  it('reports only failure categories once each without suppressing errors or losing later milestones', () => {
+    const tab = browser();
+    expect(tab.fire('error', 70)).toBe(true);
+    tab.fire('krypton:entry', 100);
+    expect(tab.fire('vite:preloadError', 110)).toBe(true);
+    tab.fire('vite:preloadError', 120);
+    tab.timeout();
+    expect(tab.fire('unhandledrejection', 11_000)).toBe(true);
+    tab.fire('krypton:render-error', 11_050);
+    tab.fire('error', 11_060);
+    tab.fire('pagehide', 12_000);
+    tab.fire('vite:preloadError', 13_000);
+    expect(tab.requests.map(({ report }) => report)).toEqual([
+      expect.objectContaining({ phase: 'entry_error', entry: null }),
+      expect.objectContaining({ phase: 'module_error', entry: 100, elapsed: 110 }),
+      expect.objectContaining({ phase: 'waiting' }),
+      expect.objectContaining({ phase: 'rejection' }),
+      expect.objectContaining({ phase: 'render_error' }),
+      expect.objectContaining({ phase: 'runtime_error' }),
+      expect.objectContaining({ phase: 'left' }),
+    ]);
+    for (const { options } of tab.requests) expect(options.body).not.toContain('unreported');
   });
 });

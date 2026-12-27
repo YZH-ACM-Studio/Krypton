@@ -1,6 +1,15 @@
 import { isTeachType } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
-import { localizeError, localizedErrorText, NotFoundError, ValidationError } from '../error';
+import { localizeError, localizedErrorText, NotFoundError, PermissionError, ValidationError } from '../error';
+import type { ResolvedTeachAccess } from './teach-permissions';
+
+/** A refreshed grade request must still have every permission used by its preview. */
+export function gradeRosterRequested(mode: string, access: Pick<ResolvedTeachAccess, 'canView' | 'canViewGrades' | 'canViewRoster'>) {
+    if (mode !== 'roster' && mode !== 'accounts') throw new ValidationError('grades');
+    if (!access.canView || !access.canViewGrades) throw localizeError(new PermissionError(), '你没有查看本场成绩的权限。');
+    if (mode === 'roster' && !access.canViewRoster) throw localizeError(new PermissionError(), '你没有查看本场花名册的权限。');
+    return mode === 'roster';
+}
 
 export function teachMissing(): never {
     throw localizeError(new NotFoundError(), '题目集不存在');

@@ -1199,6 +1199,11 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             handler.request.body = { ...body, ...change };
             expect(errorName(await settle(handler.post(DOMAIN, tid)))).to.equal('ValidationError');
         }
+        for (const phase of ['entry_error', 'module_error', 'render_error', 'runtime_error', 'rejection']) {
+            handler.request.body = { ...body, phase, workspace: null };
+            await handler.post(DOMAIN, tid);
+            expect(handler.response.body).to.deep.equal({ ok: true });
+        }
         handler.request.body = body;
         clientSession = { domainId: 'other', contestId: tid, uid: CLIENT_UID };
         expect(errorName(await settle(handler.post(DOMAIN, tid)))).to.equal('ContestNotFoundError');

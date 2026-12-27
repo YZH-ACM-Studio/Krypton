@@ -5,8 +5,8 @@ import {
     ValidationError,
 } from '../error';
 import { practicePurpose } from './set-publication';
-import { assertTeachCapability, type TeachActor, type TeachDoc } from './teach-access';
-import { teachMissing, teachRouteType } from './teach-route';
+import { assertTeachCapability, assertTeachView, type TeachActor, type TeachDoc } from './teach-access';
+import { gradeRosterRequested, teachMissing, teachRouteType } from './teach-route';
 import { logger } from '../logger';
 import * as document from '../model/document';
 import user, { collV } from '../model/user';
@@ -304,18 +304,19 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
     if (!(id instanceof ObjectId)) teachMissing();
     const parsed = teachRouteType(type);
     const doc = await assertTeachCapability(domainId, actor, parsed, id, 'view_roster', '你没有查看本场花名册的权限。');
-    return participantsForContainer(domainId, actor, parsed, id, doc, true);
+    return participantsForContainer(domainId, actor, parsed, id, doc, 'roster');
 }
 
 /** A grade-only collaborator may see attending accounts but not names, groups or the assigned roster. */
-export async function loadTeachGradeParticipants(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId) {
-    const doc = await assertTeachCapability(domainId, actor, type, id, 'view_grades', '你没有查看本场成绩的权限。');
-    return participantsForContainer(domainId, actor, type, id, doc, false);
+export async function loadTeachGradeParticipants(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, mode = 'accounts') {
+    const { doc, access } = await assertTeachView(domainId, actor, type, id);
+    return participantsForContainer(domainId, actor, type, id, doc, gradeRosterRequested(mode, access) ? 'gradeRoster' : 'accounts');
 }
 
 async function participantsForContainer(
-    domainId: string, actor: TeachActor, parsed: TeachType, id: ObjectId, doc: TeachDoc, withRoster: boolean,
+    domainId: string, actor: TeachActor, parsed: TeachType, id: ObjectId, doc: TeachDoc, scope: 'roster' | 'gradeRoster' | 'accounts',
 ): Promise<TeachParticipantsPayload> {
+    const withRoster = scope !== 'accounts';
     const practice = teachDocKind(parsed) === 'training';
     const rule = typeof doc.rule === 'string' ? doc.rule : '';
     const countLate = rule === 'homework';
@@ -363,6 +364,10 @@ async function participantsForContainer(
         directory && uids.length ? directory.listUserGroups(domainId) : [],
     ]);
     const active = activeGroupNames(listedGroups);
+    if (scope === 'gradeRoster' && !practice && doc.participantScopeMode === 'groups') {
+        const audience = new Set(groupIds.map((group) => group.toHexString()));
+        for (const groupId of active.keys()) if (!audience.has(groupId)) active.delete(groupId);
+    }
     const participants = uids.map((uid) => {
         const fact = facts.get(uid) || absentFact();
         const identity = readStudent(students[String(uid)], active);
@@ -390,6 +395,7 @@ async function participantsForContainer(
         }
     }
     const groups = [...referenced.entries()].map(([groupId, name]) => ({ id: groupId, name })).sort(compareGroups);
-    logger.info('teach participants domain=%s container=%s actor=%d count=%d', domainId, id.toHexString(), actor._id, participants.length);
+    logger.info('teach participants domain=%s container=%s actor=%d count=%d scope=%s',
+        domainId, id.toHexString(), actor._id, participants.length, scope);
     return { participants, groups };
 }

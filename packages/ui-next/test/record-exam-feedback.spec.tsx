@@ -1,5 +1,6 @@
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readRecordTestHints } from '../src/components/record-test-hints';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import { RecordDetailPage } from '../src/pages/records';
 
@@ -79,6 +80,18 @@ describe('exam record feedback projection', () => {
     expect(screen.getByText(/检查负数。/)).toBeVisible();
     publish({});
     expect(screen.queryByText(/检查负数。/)).toBeNull();
+  });
+
+  it('accepts legacy finite case IDs and rejects malformed hint keys', () => {
+    const hints = { '1-1.5': { hint: '检查空数组。' }, '-2--1e-7': { videoUrl: 'https://example.org/video' } };
+    expect(readRecordTestHints(hints)).toEqual(hints);
+    for (const key of ['1-NaN', '1-Infinity', '1-1e309', '1-1-5', '1.5-2', '1-', '1- 1', '1-2junk']) {
+      expect(() => readRecordTestHints({ [key]: { hint: '无效' } })).toThrow('测试点提示格式无效');
+    }
+    const initial = makeExamBootstrap({ status: 2 }, true, undefined, { '1-1.5': hints['1-1.5'] });
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    expect(screen.getByText('测试点 1-1.5')).toBeVisible();
+    expect(screen.getByText('检查空数组。')).toBeVisible();
   });
 
   it('renders an explicitly public zero score while the verdict is hidden', () => {

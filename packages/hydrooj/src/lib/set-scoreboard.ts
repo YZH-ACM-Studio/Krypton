@@ -13,6 +13,7 @@ export function hideSetScoreboardTotals(rows: ScoreboardRow[]): ScoreboardRow[] 
 }
 
 export interface SetScoreboardTeam {
+    teamId?: string;
     name: string;
     captainUid: number;
     memberUids: number[];
@@ -76,6 +77,7 @@ function userCell(row: SetScoreboardInputRow): ScoreboardRow[number] {
         return {
             ...cell,
             team: {
+                ...(row.team.teamId && { teamId: row.team.teamId }),
                 name: row.team.name,
                 captainUid: row.team.captainUid,
                 memberUids: row.team.memberUids,

@@ -153,6 +153,14 @@ describe('named random pools in the paper editor', () => {
     expect(paperIssues(edit(off, { type: 'setDraw', on: true }))).toMatchObject([{ issue: 'pool_required' }]);
   });
 
+  it('replaces previous checks only when the full filtered selection is ready', () => {
+    const manual = composeReducer(initialComposeState(paper(), 'upcoming'), { type: 'select', docId: 11, on: true });
+    const filtered = composeReducer(manual, { type: 'selectMany', ids: [9, 10, 9] });
+    expect(manual.selection).toEqual([11]);
+    expect(filtered.selection).toEqual([9, 10]);
+    expect(composeReducer(filtered, { type: 'selectMany', ids: [] }).selection).toEqual([]);
+  });
+
   it('selects every page of the current knowledge filter, skips duplicates and targets a named pool', async () => {
     const user = userEvent.setup();
     const onAdd = vi.fn();

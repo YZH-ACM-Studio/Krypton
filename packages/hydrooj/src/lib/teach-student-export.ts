@@ -1,5 +1,5 @@
 import {
-    groupByPta, isPlainObject, letterLabel, ptaLabel, storedSetConfigOrNull, TEACH_SCORED_CONTEST_RULES,
+    groupByPta, hasTeachPaperScores, isPlainObject, letterLabel, ptaLabel, storedSetConfigOrNull,
     type TeachExportProblem, type TeachStudentExport, type TeachStudentExportRequest, type TeachType,
 } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
@@ -61,8 +61,7 @@ export async function buildStudentExport(
     }
     const tdoc = doc as Tdoc;
     const config = storedSetConfigOrNull(tdoc);
-    const individualScore = config ? config.settings.codePolicy !== 'acm'
-        : TEACH_SCORED_CONTEST_RULES.includes(tdoc.rule) || tdoc.rule === 'homework' || tdoc.rule === 'ledo';
+    const individualScore = hasTeachPaperScores(tdoc.rule, config?.settings.codePolicy);
     if (getParticipationMode(tdoc) !== 'individual' || !individualScore) {
         throw new ValidationError('type', null, localizedErrorText`本项导出仅适用于按个人卷面分计分的题目集。`);
     }

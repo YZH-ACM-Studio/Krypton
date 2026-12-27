@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import * as YAML from 'yaml';
 import type { FileUploaderProps } from '../src/components/uploader';
@@ -149,13 +150,37 @@ describe('评测配置编辑', () => {
     render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(initial)} />);
     const advanced = screen.getAllByRole('button', { name: '高级' });
     fireEvent.click(advanced[0]);
-    expect(screen.getByRole('switch', { name: /提示对学生可见/ })).not.toBeChecked();
+    expect(screen.getByRole('combobox', { name: /文字提示可见范围/ })).toHaveTextContent('私有');
     expect(screen.getByRole('switch', { name: /视频对外公开/ })).not.toBeChecked();
     fireEvent.click(advanced[1]);
     fireEvent.change(screen.getAllByRole('spinbutton', { name: /时间覆写/ })[1], { target: { value: '3' } });
     fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
     const text = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'YAML' }).value;
     expect(YAML.parse(text)).toEqual({ subtasks: [{ ...initial.subtasks[0], cases: [first, { ...cases[1], time: '3s' }] }] });
+  });
+
+  it('允许组卷教师开放只改变文字提示，原视频权限和相邻测试点保持不变', async () => {
+    const user = userEvent.setup();
+    const first = { ...cases[0], videoUrl: 'https://example.org/lesson' };
+    const initial = { subtasks: [{ id: 4, type: 'sum', cases: [first, cases[1]] }] };
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(initial)} />);
+    fireEvent.click(screen.getAllByRole('button', { name: '高级' })[0]);
+    await user.click(screen.getByRole('combobox', { name: /文字提示可见范围/ }));
+    await user.click(await screen.findByRole('option', { name: '允许组卷教师开放' }));
+    expect(screen.getByRole('switch', { name: /视频对外公开/ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
+    const text = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'YAML' }).value;
+    expect(YAML.parse(text)).toEqual({ subtasks: [{ id: 4, type: 'sum', cases: [{ ...first, hintTeacher: true }, cases[1]] }] });
+  });
+
+  it('在 YAML 中拒绝冲突与非布尔类型的提示权限', () => {
+    const invalid = (hintTeacher: unknown) => YAML.stringify({ cases: [{ ...cases[0], hintTeacher, hintPublic: true }] });
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={invalid(true)} />);
+    expect(screen.getByText(/不能同时设为公开/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.change(screen.getByRole('textbox', { name: 'YAML' }), { target: { value: invalid('false') } });
+    expect(screen.getByText(/提示公开标记必须是布尔值/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
   });
 
   it('重复编号和无效 YAML 会阻止保存，修正后才允许继续', () => {

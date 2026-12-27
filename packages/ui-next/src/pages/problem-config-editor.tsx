@@ -58,6 +58,7 @@ import { Stat, StatusDot } from '@/components/ui/display';
 import { Panel } from '@/components/ui/panel';
 import { Toolbar, Workspace } from '@/components/ui/page';
 import { FileUploader } from '@/components/uploader';
+import { TestCaseHintScope } from '@/components/test-case-hint-scope';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { SimpleSelect } from '@/components/ui/select';
@@ -1568,10 +1569,11 @@ function CaseRow({
               rows={2}
             />
           </label>
-          <label className="flex items-center gap-1.5 sm:col-span-2">
-            <Switch checked={c.hintPublic === true} onChange={(e) => onUpdate({ hintPublic: e.target.checked })} />
-            <span className="text-2xs text-fg-subtle">提示对学生可见。函数题和编程题提交后就能看到；其它题型在比赛结束前不显示。</span>
-          </label>
+          <TestCaseHintScope
+            label={`${stid === undefined ? '' : `子任务 ${stid} `}测试点 ${idx + 1} 文字提示可见范围`}
+            item={c}
+            onChange={onUpdate}
+          />
           <label className="space-y-1 sm:col-span-2">
             <span className="text-2xs text-fg-subtle">讲解视频链接（显示在评测详情该测试点旁）</span>
             <Input
@@ -1584,7 +1586,7 @@ function CaseRow({
           </label>
           <label className="flex items-center gap-1.5 sm:col-span-2">
             <Switch checked={(c.videoPublic ?? c.hintPublic) === true} onChange={(e) => onUpdate({ videoPublic: e.target.checked })} />
-            <span className="text-2xs text-fg-subtle">视频对外公开（未单独设置时跟随提示的公开状态）</span>
+            <span className="text-2xs text-fg-subtle">视频对外公开（未单独设置时仅跟随题库的「公开」选项）</span>
           </label>
         </div>
       ) : null}

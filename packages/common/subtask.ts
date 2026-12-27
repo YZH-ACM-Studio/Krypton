@@ -235,7 +235,15 @@ export function readSubtasksFromFiles(files: string[], config: ReadSubtasksConfi
     return Object.values(subtask) as ParsedSubtask[];
 }
 
-export interface NormalizedCase extends Required<ParsedCase>, Pick<TestCaseConfig, 'hint' | 'hintPublic' | 'videoUrl' | 'videoPublic'> {
+export function caseHintVisibilityIssue(hintPublic: unknown, hintTeacher: unknown) {
+    if ((hintPublic !== undefined && typeof hintPublic !== 'boolean') || (hintTeacher !== undefined && typeof hintTeacher !== 'boolean')) {
+        return 'invalid_type';
+    }
+    if (hintPublic === true && hintTeacher === true) return 'conflict';
+    return null;
+}
+
+export interface NormalizedCase extends Required<ParsedCase>, Pick<TestCaseConfig, 'hint' | 'hintPublic' | 'hintTeacher' | 'videoUrl' | 'videoPublic'> {
     time: number;
     memory: number;
 }

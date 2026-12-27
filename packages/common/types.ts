@@ -145,15 +145,12 @@ export interface TestCaseConfig {
     time?: string;
     memory?: string;
     score?: number;
-    /**
-     * PTA-style per-test-point hint shown next to this case in the record
-     * (judge) detail. Authored in the problem config editor. Visibility is
-     * enforced server-side (RecordDetailHandler): shown only when `hintPublic`
-     * and NOT during an ongoing contest (revealed after the contest ends).
-     */
+    /** The server filters test point hints using author and set feedback settings. */
     hint?: string;
-    /** Author intent: may students ever see this hint (practice/post-contest). */
+    /** Visible by default whenever feedback permits. */
     hintPublic?: boolean;
+    /** Only visible when explicitly enabled in a set. Mutually exclusive with hintPublic. */
+    hintTeacher?: boolean;
     /** Per-test-point explainer video link, shown next to the hint. */
     videoUrl?: string;
     /**

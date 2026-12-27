@@ -27,7 +27,7 @@ import { confirmDialog, confirmFormSubmit } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Toolbar, Workspace } from '@/components/ui/page';
 import { SimpleSelect } from '@/components/ui/select';
-import { Switch } from '@/components/ui/switch';
+import { TestCaseHintScope } from '@/components/test-case-hint-scope';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
@@ -74,6 +74,7 @@ interface DraftCase {
   output?: unknown;
   hint?: unknown;
   hintPublic?: unknown;
+  hintTeacher?: unknown;
 }
 interface StructuredMainDraft {
   mode?: string;
@@ -134,6 +135,7 @@ interface CaseMeta {
   output: string;
   hint?: string;
   hintPublic?: boolean;
+  hintTeacher?: boolean;
 }
 interface TestdataFile {
   name: string;
@@ -228,15 +230,12 @@ function CasesEditor({
               disabled={disabled}
             />
           </label>
-          <label className="flex items-center gap-2 sm:col-span-3">
-            <Switch
-              checked={item.hintPublic === true}
-              onCheckedChange={(hintPublic) => onChange(cases.map((row, i) => (i === index ? { ...row, hintPublic } : row)))}
-              disabled={disabled}
-              aria-label={`测试点 ${index + 1} 提示对学生可见`}
-            />
-            <span className="text-xs text-fg-subtle">提示对学生可见。函数题和编程题提交后就能看到；其它题型在比赛结束前不显示。</span>
-          </label>
+          <TestCaseHintScope
+            label={`测试点 ${index + 1} 文字提示可见范围`}
+            item={item}
+            disabled={disabled}
+            onChange={(flags) => onChange(cases.map((row, i) => (i === index ? { ...row, ...flags } : row)))}
+          />
         </div>
       ))}
       {!cases.length ? <p className="text-sm text-fg-muted">尚未映射测试点；上传配对文件或手动添加一行。</p> : null}
@@ -300,6 +299,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           output: String(item.output || ''),
           ...(typeof item.hint === 'string' ? { hint: item.hint } : {}),
           ...(typeof item.hintPublic === 'boolean' ? { hintPublic: item.hintPublic } : {}),
+          ...(typeof item.hintTeacher === 'boolean' ? { hintTeacher: item.hintTeacher } : {}),
         }))
       : [],
   );

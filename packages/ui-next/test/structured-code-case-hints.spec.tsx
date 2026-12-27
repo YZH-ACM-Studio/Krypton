@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileUploaderProps } from '../src/components/uploader';
 import { FunctionProblemEditorPage } from '../src/pages/structured-code-editors';
@@ -28,7 +29,7 @@ vi.mock('../src/lib/bootstrap', () => ({
             regions: [{ id: 'r_abcdefghijkl', startLine: 0, endLine: 3 }],
             cases: [
               { input: '1.in', output: '1.out', hint: '检查零值。', hintPublic: true },
-              { input: '2.in', output: '2.out', hint: '检查上限。', hintPublic: false },
+              { input: '2.in', output: '2.out', hint: '检查上限。', hintPublic: false, hintTeacher: true },
             ],
           },
         },
@@ -168,19 +169,31 @@ describe('structured code case hints', () => {
     });
   });
 
-  it('loads hints and visibility and includes edited values in the canonical save payload', () => {
+  it('loads hints and visibility and includes edited values in the canonical save payload', async () => {
+    const user = userEvent.setup();
     const { container } = render(<FunctionProblemEditorPage />);
+    screen.getByTestId('structured-author-stage-panel').scrollTo = vi.fn();
     expect(submittedCases(container)).toEqual([
       { input: '1.in', output: '1.out', hint: '检查零值。', hintPublic: true },
-      { input: '2.in', output: '2.out', hint: '检查上限。', hintPublic: false },
+      { input: '2.in', output: '2.out', hint: '检查上限。', hintPublic: false, hintTeacher: true },
     ]);
     fireEvent.click(screen.getByRole('button', { name: /测试数据/ }));
     fireEvent.change(screen.getByLabelText('测试点 1 提示'), { target: { value: '注意人数为零时的返回值。' } });
-    fireEvent.click(screen.getByRole('switch', { name: '测试点 2 提示对学生可见' }));
+    const first = screen.getByRole('combobox', { name: '测试点 1 文字提示可见范围' });
+    const second = screen.getByRole('combobox', { name: '测试点 2 文字提示可见范围' });
+    expect(first).toHaveTextContent('公开');
+    expect(second).toHaveTextContent('允许组卷教师开放');
+    await user.click(first);
+    await user.click(await screen.findByRole('option', { name: '允许组卷教师开放' }));
+    await user.click(second);
+    await user.click(await screen.findByRole('option', { name: '公开' }));
     expect(submittedCases(container)).toEqual([
-      { input: '1.in', output: '1.out', hint: '注意人数为零时的返回值。', hintPublic: true },
-      { input: '2.in', output: '2.out', hint: '检查上限。', hintPublic: true },
+      { input: '1.in', output: '1.out', hint: '注意人数为零时的返回值。', hintPublic: false, hintTeacher: true },
+      { input: '2.in', output: '2.out', hint: '检查上限。', hintPublic: true, hintTeacher: false },
     ]);
+    await user.click(first);
+    await user.click(await screen.findByRole('option', { name: '私有' }));
+    expect(submittedCases(container)[0]).toMatchObject({ hintPublic: false, hintTeacher: false });
   });
 
   it('keeps hint controls disabled with the existing structure lock', () => {
@@ -188,6 +201,6 @@ describe('structured code case hints', () => {
     render(<FunctionProblemEditorPage />);
     fireEvent.click(screen.getByRole('button', { name: /测试数据/ }));
     expect(screen.getByLabelText('测试点 1 提示')).toBeDisabled();
-    expect(screen.getByRole('switch', { name: '测试点 1 提示对学生可见' })).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: '测试点 1 文字提示可见范围' })).toBeDisabled();
   });
 });

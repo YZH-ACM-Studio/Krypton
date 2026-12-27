@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { localizeErrorParameter, localizedErrorText } from '@hydrooj/framework';
 
@@ -54,6 +55,7 @@ delete require.cache[codeEvaluationPath];
 const lifecycle = require(lifecyclePath) as typeof import('../src/model/problem-lifecycle');
 const codeEvaluation = require(codeEvaluationPath) as typeof import('../src/model/code-evaluation-lifecycle');
 const { templateSourceHash } = require('../src/lib/problem-config') as typeof import('../src/lib/problem-config');
+const { readProblemTestdataConfig } = require('../src/lib/problem-testdata-upload') as typeof import('../src/lib/problem-testdata-upload');
 
 const functionSource = ['int solve() {', '  return 1;', '}', 'int main() { return solve(); }'].join('\n');
 
@@ -224,6 +226,8 @@ describe('P3.17 code evaluation lifecycle', () => {
             { input: '1.in', output: '1.out', hint: '注意恰好达到上限的情况。', hintPublic: true },
             { input: '2.in', output: '2.out', hint: '检查零值。', hintPublic: false },
             { input: '3.in', output: '3.out' },
+            { input: '4.in', output: '4.out', hint: '检查负数。', hintPublic: false, hintTeacher: true },
+            { input: '5.in', output: '5.out', hint: '检查正数。', hintTeacher: false },
         ];
         const saved = lifecycle.normalizeStructuredProblemConfig('function', { main: { ...editor.main, cases } }, current);
         expect(saved.cases).to.deep.equal(cases);
@@ -231,6 +235,31 @@ describe('P3.17 code evaluation lifecycle', () => {
         expect(reopened.main.cases).to.deep.equal(cases);
         expect(lifecycle.normalizeStructuredProblemConfig('function', reopened, saved)).to.deep.equal(saved);
         expect(saved.template).to.deep.equal(current.template);
+    });
+
+    it('keeps teacher-controlled hints for compiled fill-in problems', () => {
+        const cases = [{ input: '1.in', output: '1.out', hint: '上限', hintTeacher: true }];
+        const config = lifecycle.normalizeStructuredProblemConfig('program_fill', {
+            main: {
+                mode: 'compile', lang: 'cc.cc17', source: functionSource,
+                publicRanges: [{ startLine: 0, endLine: 1 }, { startLine: 2, endLine: 4 }],
+                regions: [{ id: '', startLine: 1, endLine: 2 }], cases,
+            },
+        });
+        const reopened = lifecycle.structuredProblemConfigForEditor('program_fill', config);
+        expect(lifecycle.normalizeStructuredProblemConfig('program_fill', reopened, config).cases).to.deep.equal(cases);
+    });
+
+    it('validates both flat and grouped programming case hints before upload', async () => {
+        const entry = { input: '1.in', output: '1.out', hint: '上限', hintTeacher: true, videoPublic: false };
+        for (const grouped of [false, true]) {
+            const raw = (item: unknown) => Buffer.from(JSON.stringify(grouped ? { subtasks: [{ cases: [item] }] } : { cases: [item] }));
+            const saved = await readProblemTestdataConfig(raw(entry));
+            expect(saved.config).to.deep.equal(JSON.parse(raw(entry).toString()));
+            await assert.rejects(readProblemTestdataConfig(raw({ ...entry, hintPublic: true })), /不能同时设为公开/);
+            await assert.rejects(readProblemTestdataConfig(raw({ ...entry, hintTeacher: 'true' })), /必须是布尔值/);
+            await assert.rejects(readProblemTestdataConfig(raw({ ...entry, hint: 12 })), /必须是文本/);
+        }
     });
 
     it('rejects malformed case hint types without coercion or unknown metadata', () => {
@@ -241,6 +270,10 @@ describe('P3.17 code evaluation lifecycle', () => {
             { hintPublic: null },
             { hintPublic: 'false' },
             { hintPublic: 1 },
+            { hintTeacher: null },
+            { hintTeacher: 'false' },
+            { hintTeacher: 1 },
+            { hintTeacher: true, hintPublic: true },
             { hint: 'valid', hintPublic: true, teacherNote: 'unknown' },
         ]) {
             expect(() => codeEvaluation.normalizeCodeEvaluationCases([{ input: '1.in', output: '1.out', ...patch }], false)).to.throw(

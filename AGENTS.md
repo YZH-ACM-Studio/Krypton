@@ -76,7 +76,7 @@
 - `StructuredCodeTemplate.source` 是唯一完整源码；`publicRanges` 是显式公开整行区间，`regions` 是原位作答区，剩余行默认私有。公开区和作答区必须互斥，禁止把未标记行自动公开。
 - region 顺序只按 `(startLine,endLine,id)` 由服务端派生，不接受或持久化独立 `order`；代码实现题 region 只有可选 `title/description`，不恢复必填函数签名。
 - 学生响应只能由共享 serializer 生成按源码顺序的公开 code block 与 region descriptor；不得下发完整 `source`、`sourceHash`、原始坐标、标准答案、cases、私有行或隐藏数量。
-- 编译型程序填空和函数题的 canonical 测试点可选保存 `hint:string` 与 `hintPublic:boolean`；作者编辑往返必须保留，未知字段或错误类型必须拒绝。提示仍只经评测详情的测试点编号映射和现有权限、比赛结束门禁投影给学生，题面 serializer 不得因此下发 cases、测试输入输出或标准答案；添加提示不绕过结构锁。
+- 编程题、编译型程序填空与函数题的测试点文字保存在 `hint`。出题人选公开时设 `hintPublic`，允许组卷教师开放时设 `hintTeacher`，两项都是可选布尔值，不可同时为真。两项均未开启时为私有。旧视频仍由 `videoPublic ?? hintPublic` 决定公开范围。编辑往返保留这些设置，结构化题仍拒绝未知字段，上传和导入拒绝冲突或错误类型。添加提示不绕过结构锁。学生题面不得包含测试数据、私有源码和标准答案。
 - 作者端源码变更只使用 CodeMirror change mapping 更新整行区间；整体删除、交叠或无法确定的映射必须显式失效并阻止保存，不得靠附近文本或旧 anchor 猜测恢复。
 - P3.21/P3.22/P3.23 是不可拆部署单元；生产唯一旧函数草稿只能经过备份、只读 plan、确认、精确迁移和 verify 后切换，不维护旧协议双读双写。
 

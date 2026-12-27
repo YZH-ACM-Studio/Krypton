@@ -3529,6 +3529,7 @@ const CHINESE_ERROR_MESSAGE_ENGLISH_TRANSLATIONS: Readonly<Record<string, string
     '题目集的成绩明细无效。': 'The score breakdown for this problem set is invalid.',
     '测试点 {0} 提示必须是文本': 'The hint for test case {0} must be text.',
     '测试点 {0} 提示公开标记必须是布尔值': 'The hint visibility flag for test case {0} must be a boolean.',
+    '测试点 {0} 的文字提示不能同时设为公开和允许组卷教师开放': 'The hint for test case {0} cannot be both public and teacher-controlled.',
     '已经有人开始作答，不能再改开始时间。': 'A participant has started, so you can no longer change the start time.',
     '已经有人开始作答，不能缩短截止时间。': 'A participant has started, so you can no longer move the deadline earlier.',
     '已经有人开始作答，不能再改题目。': 'A participant has started, so you can no longer change the problems.',

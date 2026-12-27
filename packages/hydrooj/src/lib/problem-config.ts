@@ -7,13 +7,14 @@ import { createHash } from 'node:crypto';
 import yaml from 'js-yaml';
 import {
     buildClientStructuredCodeSurface,
+    caseHintVisibilityIssue,
     getStructuredCodeErrorTextParts,
     validateStructuredCodeJudgeConfig,
     type AnswerEntry,
     type QuestionKind,
     type StructuredCodeTemplate,
 } from '@hydrooj/common';
-import { localizedErrorText, LocalizedErrorText } from '../error';
+import { localizedErrorText, LocalizedErrorText, ValidationError } from '../error';
 
 export {
     gradeProgramFillTextSubmission,
@@ -26,6 +27,19 @@ export {
     validateStructuredCodeTemplate,
 } from '@hydrooj/common';
 export { isProblemConfigFilename } from '@hydrooj/common/cases';
+
+export function assertCaseHintFields(item: Record<string, unknown>, position: string | number, field: 'cases' | 'config'): void {
+    if (item.hint !== undefined && typeof item.hint !== 'string') {
+        throw new ValidationError(field, null, localizedErrorText`测试点 ${position} 提示必须是文本`);
+    }
+    const issue = caseHintVisibilityIssue(item.hintPublic, item.hintTeacher);
+    if (issue === 'invalid_type') {
+        throw new ValidationError(field, null, localizedErrorText`测试点 ${position} 提示公开标记必须是布尔值`);
+    }
+    if (issue === 'conflict') {
+        throw new ValidationError(field, null, localizedErrorText`测试点 ${position} 的文字提示不能同时设为公开和允许组卷教师开放`);
+    }
+}
 
 const localizedProblemConfigErrors = new WeakMap<Error, LocalizedErrorText>();
 

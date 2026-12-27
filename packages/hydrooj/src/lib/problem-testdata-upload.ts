@@ -3,7 +3,7 @@ import fs from 'fs-extra';
 import yaml from 'js-yaml';
 import { assignCaseScores, assignSubtaskScores, isRecord, orderSubtasksByDependency, SubtaskDependencyError, SubtaskIdError } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
-import { isProblemConfigFilename } from './problem-config';
+import { assertCaseHintFields, isProblemConfigFilename } from './problem-config';
 
 function isMissingUploadFile(error: unknown): boolean {
     if (!error || typeof error !== 'object') return false;
@@ -12,8 +12,8 @@ function isMissingUploadFile(error: unknown): boolean {
     return typeof message === 'string' && message.startsWith('ENOENT:');
 }
 
-/** Check declared group scores against the same case allocation used at judging time. */
-export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void {
+/** Validate hint permissions and declared scores for uploads and batch imports. */
+export function assertValidSubtaskConfig(parsed: Record<string, unknown>): void {
     const hasSubtasks = Array.isArray(parsed.subtasks) && parsed.subtasks.length > 0;
     const hasCases = Array.isArray(parsed.cases) && parsed.cases.length > 0;
     if (hasSubtasks && hasCases) {
@@ -50,6 +50,13 @@ export function assertValidSubtaskScoring(parsed: Record<string, unknown>): void
     for (const { item: subtask, label: subtaskLabel, score: effectiveScore } of scored) {
         const effectiveType = subtask.type === undefined || subtask.type === null || subtask.type === '' ? 'min' : subtask.type;
         if (!Array.isArray(subtask.cases) || subtask.cases.length === 0) continue;
+
+        for (const [index, testcase] of subtask.cases.entries()) {
+            // Legacy YAML can contain non-boolean flags. Keep it unchanged until the author chooses a visibility option.
+            if (isRecord(testcase) && testcase.hintTeacher !== undefined) {
+                assertCaseHintFields(testcase, hasSubtasks ? `${subtaskLabel}-${index + 1}` : index + 1, 'config');
+            }
+        }
 
         if (effectiveType === 'sum' || effectiveType === 'max') {
             const cases = subtask.cases.map((entry: unknown, index: number) => {
@@ -152,6 +159,6 @@ export async function readProblemTestdataConfig(source: Readable | Buffer | stri
             localizedErrorText`复合客观题与结构化代码题配置不能通过 config.yaml 创建，请从创建题目页选择独立题型`,
         );
     }
-    assertValidSubtaskScoring(parsed);
+    assertValidSubtaskConfig(parsed);
     return { content, config: parsed };
 }

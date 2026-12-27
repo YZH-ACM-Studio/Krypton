@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import type { TeachPaperProblem, TeachWorkbenchPayload } from '@/pages/teach/model';
 import type { TeachPaperExport, TeachPaperItem } from '@/pages/teach/paper-export-model';
+import { buildPaperWord, paperExportPath, redrawPaperSample } from '@/pages/teach/paper-export-actions';
 import { TeachPaperPrintPage } from '@/pages/teach/paper-print';
 import { ProblemsTab } from '@/pages/teach/tabs/problems';
 
@@ -99,8 +100,9 @@ function paperCalls(fetchMock: FetchMock): Array<{ url: URL; init: RequestInit |
 
 function openedPath(value: unknown): string {
   if (typeof value !== 'string') throw new TypeError('window.open url must be a string');
-  if (value.startsWith('/')) return value;
   const url = new URL(value, 'http://krypton.local');
+  expect(url.searchParams.get('sampleSeed')).toMatch(/^\d+$/);
+  url.searchParams.delete('sampleSeed');
   return `${url.pathname}${url.search}`;
 }
 
@@ -357,6 +359,36 @@ describe('paper export menu', () => {
     vi.restoreAllMocks();
   });
 
+  it('uses the same sample for Word and print, keeps code opt-in and discards the fingerprint on redraw', async () => {
+    const id = 'configured-sample';
+    const sampleId = 'd'.repeat(64);
+    const responses = installFetch((url) => jsonResponse({ ...printedPaper(url.searchParams.has('answers')), sampleId }));
+    const blank = await buildPaperWord('homework', id, false, { referenceCode: true });
+    const answers = await buildPaperWord('homework', id, true, { referenceCode: true });
+    const calls = paperCalls(responses);
+    const seed = calls[0]?.url.searchParams.get('sampleSeed');
+    expect(seed).toMatch(/^\d+$/);
+    expect(calls[0]?.url.searchParams.has('referenceCode')).toBe(false);
+    expect(calls[1]?.url.searchParams.get('sampleSeed')).toEqual(seed);
+    expect(calls[1]?.url.searchParams.get('sampleId')).toEqual(sampleId);
+    expect(calls[1]?.url.searchParams.get('referenceCode')).toBe('1');
+    expect(blank.filename).toBe(`${TITLE}-空白卷.docx`);
+    expect(answers.blob.size).toBeGreaterThan(0);
+    expect(downloadBlob).not.toHaveBeenCalled();
+    const printed = requestUrl(paperExportPath('homework', id, true));
+    expect(printed.searchParams.get('sampleSeed')).toEqual(seed);
+    expect(printed.searchParams.get('sampleId')).toEqual(sampleId);
+    expect(printed.searchParams.has('referenceCode')).toBe(false);
+    const pool = requestUrl(paperExportPath('homework', id, false, { scope: 'pool' }));
+    expect(pool.search).toBe('?scope=pool');
+    installFetch(() => jsonResponse({ ...printedPaper(true), sampleId: 'e'.repeat(64) }));
+    await expect(buildPaperWord('homework', id, true)).rejects.toThrow('组卷内容已变化');
+    redrawPaperSample('homework', id);
+    const redrawn = requestUrl(paperExportPath('homework', id, false));
+    expect(redrawn.searchParams.has('sampleId')).toBe(false);
+    expect(redrawn.searchParams.get('sampleSeed')).toMatch(/^\d+$/);
+  });
+
   it('lists the four export actions and opens the answer print page', async () => {
     const user = userEvent.setup();
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
@@ -533,6 +565,17 @@ describe('paper print page', () => {
     expect(screen.getByText(deepestIncludes('答案\uFF1A对'))).toBeInTheDocument();
     expect(screen.getByText(deepestIncludes('（无标准答案）'))).toBeInTheDocument();
     expect(screen.queryByText(deepestIncludes(IDENTITY_LINE))).toBeNull();
+  });
+
+  it('prints reference snippets as literal code only on answer papers', () => {
+    const paper = printedPaper(true);
+    const code = paper.sections[2]?.items[0];
+    if (!code) throw new TypeError('fixture missing programming item');
+    code.reference = { status: 'available', snippets: ['if (x < 2) return 1;'] };
+    renderPrint(paper);
+    expect(screen.getByText('参考代码')).toBeInTheDocument();
+    expect(screen.getByText('if (x < 2) return 1;').tagName).toBe('PRE');
+    expect(screen.queryByText('（无标准答案）')).not.toBeInTheDocument();
   });
 
   it('rejects a print payload that is not the paper export', () => {

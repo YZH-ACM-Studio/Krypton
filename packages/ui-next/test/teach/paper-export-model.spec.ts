@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DocxBlock } from '@/lib/docx';
 import {
   paperDocxBlocks,
+  paperStatementDocxBlocks,
   parseTeachPaperExport,
   type PaperExportImage,
   type TeachPaperExport,
@@ -427,6 +428,20 @@ describe('parseTeachPaperExport', () => {
   it('rejects a paper payload with an unknown field', () => {
     expect(() => parseTeachPaperExport({ ...homeworkPaper(false), note: 'extra' })).toThrow();
   });
+
+  it('rejects code in blank papers and private template fields in references', () => {
+    const paper = singleItemPaper('programming', null, '实现函数');
+    const code = paper.sections[0]?.items[0];
+    if (!code) throw new TypeError('fixture missing programming item');
+    code.reference = { status: 'available', snippets: ['return 1;'] };
+    expect(() => parseTeachPaperExport({ ...paper, answers: false })).toThrow();
+    expect(() => parseTeachPaperExport({ ...paper, sampleId: 'invalid' })).toThrow();
+    Object.assign(code.reference, { source: 'private' });
+    expect(() => parseTeachPaperExport(paper)).toThrow();
+    code.reference = { status: 'denied' };
+    Object.assign(code.reference, { snippets: ['private'] });
+    expect(() => parseTeachPaperExport(paper)).toThrow();
+  });
 });
 
 describe('paperDocxBlocks', () => {
@@ -438,6 +453,26 @@ describe('paperDocxBlocks', () => {
     vi.unstubAllGlobals();
   });
 
+  it('emits only the requested answer regions and distinguishes a missing reference from a denied one', async () => {
+    const paper = singleItemPaper('function', null, '实现函数');
+    const code = paper.sections[0]?.items[0];
+    if (!code) throw new TypeError('fixture missing function item');
+    code.reference = { status: 'available', snippets: ['return 1;', 'return 2;'] };
+    const blocks = await renderBlocks(parseTeachPaperExport(paper));
+    expect(blocks.filter((block) => block.kind === 'code').map(blockText)).toEqual(['return 1;', 'return 2;']);
+    expect(blocks.map(blockText)).toContain('参考代码（作答区 2）');
+    expect(blocks.map(blockText)).not.toContain(NO_ANSWER);
+    code.reference = { status: 'denied' };
+    expect((await renderBlocks(paper)).map(blockText)).toContain('参考代码（无权查看）');
+    code.reference = { status: 'missing' };
+    expect((await renderBlocks(paper)).map(blockText)).toContain('参考代码（未配置标程）');
+  });
+
+  it('converts multiple question statements in order and flags unreadable images in complete exports', async () => {
+    const blocks = await paperStatementDocxBlocks(['第一题', JSON.stringify({ zh: '第二题' })]);
+    expect(blocks.map((parts) => parts.map(blockText))).toEqual([['第一题'], ['第二题']]);
+    await expect(paperStatementDocxBlocks(['第一题', `![示意图](${IMAGE_URL})`])).rejects.toThrow('第 2 份题面');
+  });
   it('builds a blank paper with the name line and no answers', async () => {
     const blocks = await renderBlocks(homeworkPaper(false));
     expect(blocks.some((block) => block.kind === 'title' && block.text === TITLE)).toBe(true);

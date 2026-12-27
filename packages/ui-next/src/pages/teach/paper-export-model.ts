@@ -1,6 +1,7 @@
 import { parseProblemKind } from '@hydrooj/common';
 import type { ProblemKind } from '@hydrooj/common';
 import type { DocxBlock } from '@/lib/docx';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse } from '@/lib/error-presenter';
 import type { MdBlock, MdInline } from '@/lib/markdown-blocks';
 import { markdownBlocks } from '@/lib/markdown-blocks';
@@ -25,6 +26,11 @@ export const PAPER_IMAGE_FETCH_TIMEOUT_MS = 10_000;
 
 export type TeachPaperContainerType = (typeof PAPER_TYPES)[number];
 
+export type PaperReference =
+  | { status: 'denied' }
+  | { status: 'missing' }
+  | { status: 'available'; snippets: string[] };
+
 export interface TeachPaperItem {
   label: string;
   pid: number;
@@ -34,6 +40,7 @@ export interface TeachPaperItem {
   statement: string;
   options: string[] | null;
   answer: string | null;
+  reference?: PaperReference;
 }
 
 export interface TeachPaperSection {
@@ -49,6 +56,7 @@ export interface TeachPaperExport {
   answers: boolean;
   grouped: boolean;
   sections: TeachPaperSection[];
+  sampleId?: string;
 }
 
 export interface PaperExportImage {
@@ -61,6 +69,7 @@ export interface PaperExportImage {
 export interface PaperDocxOptions {
   concurrency?: number;
   imageTimeoutMs?: number;
+  requireImages?: boolean;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -174,18 +183,35 @@ function readAnswer(value: unknown, path: string, answers: boolean): string | nu
   return value;
 }
 
+function readReference(raw: unknown, path: string, kind: ProblemKind, answers: boolean): PaperReference {
+  if (!answers || !['programming', 'program_fill', 'function'].includes(kind)) invalid(path);
+  const record = asRecord(raw, path);
+  const status = readUnion(record, 'status', path, ['denied', 'missing', 'available'] as const);
+  if (status !== 'available') {
+    assertKeys(record, ['status'], path);
+    return { status };
+  }
+  assertKeys(record, ['status', 'snippets'], path);
+  const snippets = readOptions(record.snippets, join(path, 'snippets'));
+  if (!snippets?.length || (kind === 'programming' && snippets.length !== 1)) invalid(path);
+  return { status, snippets };
+}
+
 function readItem(value: unknown, path: string, answers: boolean): TeachPaperItem {
   const record = asRecord(value, path);
-  assertKeys(record, ITEM_KEYS, path);
+  const hasReference = Object.hasOwn(record, 'reference');
+  assertKeys(record, hasReference ? [...ITEM_KEYS, 'reference'] : ITEM_KEYS, path);
+  const kind = readKind(readRequired(record, 'kind', path), join(path, 'kind'));
   return {
     label: readString(record, 'label', path),
     pid: readInteger(record, 'pid', path),
     title: readString(record, 'title', path),
     score: readScore(record, 'score', path),
-    kind: readKind(readRequired(record, 'kind', path), join(path, 'kind')),
+    kind,
     statement: readString(record, 'statement', path),
     options: readOptions(readRequired(record, 'options', path), join(path, 'options')),
     answer: readAnswer(readRequired(record, 'answer', path), join(path, 'answer'), answers),
+    ...(hasReference ? { reference: readReference(record.reference, join(path, 'reference'), kind, answers) } : {}),
   };
 }
 
@@ -215,7 +241,10 @@ function paperRecord(raw: unknown): JsonRecord {
 
 export function parseTeachPaperExport(raw: unknown): TeachPaperExport {
   const record = paperRecord(raw);
-  assertKeys(record, PAPER_KEYS, 'paper');
+  const hasSample = Object.hasOwn(record, 'sampleId');
+  assertKeys(record, hasSample ? [...PAPER_KEYS, 'sampleId'] : PAPER_KEYS, 'paper');
+  const sampleId = hasSample ? readString(record, 'sampleId', 'paper') : undefined;
+  if (sampleId !== undefined && !/^[a-f0-9]{64}$/.test(sampleId)) invalid('paper.sampleId');
   const answers = readBoolean(record, 'answers', 'paper');
   const grouped = readBoolean(record, 'grouped', 'paper');
   const sectionsValue = readRequired(record, 'sections', 'paper');
@@ -225,6 +254,7 @@ export function parseTeachPaperExport(raw: unknown): TeachPaperExport {
     type: readUnion(record, 'type', 'paper', PAPER_TYPES),
     answers,
     grouped,
+    ...(sampleId !== undefined ? { sampleId } : {}),
     sections: sectionsValue.map((section, index) => readSection(section, `paper.sections[${index}]`, grouped, answers)),
   };
 }
@@ -257,6 +287,12 @@ export function paperWritingLines(kind: ProblemKind): number {
 export function paperAnswerText(kind: ProblemKind, answer: string | null): string {
   if (NO_STANDARD_ANSWER.has(kind) || answer === null || answer === '') return PAPER_NO_ANSWER;
   return `答案${ANSWER_MARK}${answer}`;
+}
+
+export function paperReferenceLabel(ref: PaperReference, index = 0): string {
+  if (ref.status === 'denied') return '参考代码（无权查看）';
+  if (ref.status === 'missing') return '参考代码（未配置标程）';
+  return ref.snippets.length === 1 ? '参考代码' : `参考代码（作答区 ${index + 1}）`;
 }
 
 function inlineText(inlines: readonly MdInline[]): string {
@@ -308,7 +344,7 @@ async function fetchImage(url: string, timeoutMs: number): Promise<PaperExportIm
   }, timeoutMs);
   try {
     const response = await Promise.race([
-      fetchHydroResponse(url, { credentials: 'same-origin', signal: controller.signal }, '试卷图片加载失败'),
+      fetchHydroResponse(domainPath(url), { credentials: 'same-origin', signal: controller.signal }, '试卷图片加载失败'),
       timeoutPromise,
     ]);
     if (timedOut || controller.signal.aborted || !response.ok) return null;
@@ -437,11 +473,11 @@ function statementBlocks(
   return blocks;
 }
 
-export async function paperDocxBlocks(
-  paper: TeachPaperExport,
-  images: ReadonlyMap<string, PaperExportImage>,
+export async function paperStatementDocxBlocks(
+  statements: readonly string[],
+  images: ReadonlyMap<string, PaperExportImage> = new Map(),
   options?: PaperDocxOptions,
-): Promise<DocxBlock[]> {
+): Promise<DocxBlock[][]> {
   if (!(images instanceof Map)) throw new TypeError('paper images must be a map');
   const concurrency = options?.concurrency ?? PAPER_IMAGE_FETCH_CONCURRENCY;
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
@@ -455,8 +491,8 @@ export async function paperDocxBlocks(
   const resolved = new Map<string, PaperExportImage | null>();
   const seenUrls = new Set<string>();
   const urlsToFetch: string[] = [];
-  const parsedStatements: MdBlock[][][] = paper.sections.map((section) => section.items.map((item) => {
-    const mdBlocks = markdownBlocks(statementMarkdown(item.statement));
+  const parsedStatements = statements.map((statement) => {
+    const mdBlocks = markdownBlocks(statementMarkdown(statement));
     for (const block of mdBlocks) {
       if (block.kind !== 'image' || seenUrls.has(block.url)) continue;
       seenUrls.add(block.url);
@@ -468,19 +504,34 @@ export async function paperDocxBlocks(
       }
     }
     return mdBlocks;
-  }));
+  });
 
   await prefetchImages(urlsToFetch, resolved, concurrency, imageTimeoutMs);
+  if (options?.requireImages !== false) {
+    const missing = parsedStatements.findIndex((blocks) => blocks.some((block) => block.kind === 'image' && !resolved.get(block.url)));
+    if (missing >= 0) throw new Error(`第 ${missing + 1} 份题面的图片加载失败，请检查图片格式和访问权限。`);
+  }
+  return parsedStatements.map((parsed) => statementBlocks(parsed, resolved));
+}
 
+export async function paperDocxBlocks(
+  paper: TeachPaperExport,
+  images: ReadonlyMap<string, PaperExportImage>,
+  options?: PaperDocxOptions,
+): Promise<DocxBlock[]> {
+  const statements = paper.sections.flatMap((section) => section.items.map((item) => item.statement));
+  const rendered = await paperStatementDocxBlocks(statements, images, { requireImages: false, ...options });
+  let position = 0;
   const blocks: DocxBlock[] = [{ kind: 'title', text: paper.title }];
   if (!paper.answers) blocks.push({ kind: 'paragraph', inlines: [{ text: PAPER_IDENTITY_LINE }] });
-  paper.sections.forEach((section, sectionIndex) => {
+  paper.sections.forEach((section) => {
     if (section.heading !== '') blocks.push({ kind: 'heading', text: section.heading });
     if (section.drawNote) blocks.push({ kind: 'paragraph', inlines: [{ text: section.drawNote }] });
-    const sectionParsed = parsedStatements[sectionIndex] ?? [];
-    section.items.forEach((item, itemIndex) => {
+    section.items.forEach((item) => {
       blocks.push({ kind: 'paragraph', inlines: [{ text: paperItemLabel(item), bold: true }] });
-      blocks.push(...statementBlocks(sectionParsed[itemIndex] ?? [], resolved));
+      const statement = rendered[position++];
+      if (statement === undefined) invalid('paper.statement');
+      blocks.push(...statement);
       if (paperShowsOptions(item.kind) && item.options !== null) {
         item.options.forEach((option, index) => {
           blocks.push({ kind: 'paragraph', inlines: [{ text: paperOptionLine(index, option) }] });
@@ -491,8 +542,14 @@ export async function paperDocxBlocks(
       }
       const writingLines = paperWritingLines(item.kind);
       if (writingLines > 0) blocks.push({ kind: 'blankLines', count: writingLines });
-      if (paper.answers) {
-        blocks.push({ kind: 'paragraph', inlines: [{ text: paperAnswerText(item.kind, item.answer) }] });
+      const reference = paper.answers && item.reference;
+      if (reference && reference.status === 'available') {
+        reference.snippets.forEach((code, index) => {
+          blocks.push({ kind: 'paragraph', inlines: [{ text: paperReferenceLabel(reference, index), bold: true }] });
+          blocks.push({ kind: 'code', text: code });
+        });
+      } else if (paper.answers) {
+        blocks.push({ kind: 'paragraph', inlines: [{ text: reference ? paperReferenceLabel(reference) : paperAnswerText(item.kind, item.answer) }] });
       }
     });
   });

@@ -1,26 +1,36 @@
+import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
     isRecord,
     activePaperPids, contestProblemScoreWeight, type SetPaperPoints, paperProblemMaximum, roundPaperPoints,
+    drawnPaperRange,
+    drawSetPaperPids,
     effectiveProblemKind,
+    formatSetDrawShortages,
     groupByPta,
     isBasicObjectiveKind,
     isTeachGroupedByKind,
     letterLabel,
+    PTA_KIND_ORDER,
     ptaKindName,
     ptaLabel,
     readExamPaperQuotas,
+    SetDrawShortageError,
     TEACH_SCORED_CONTEST_RULES,
     type ProblemKind,
     type TeachType,
     type SetCodePolicy,
+    type SetDraw,
+    validateStructuredCodeTemplate,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { type LocalizedErrorText, localizedErrorText, ValidationError } from '../error';
+import type { User } from '../interface';
 import problem, { type ProblemDoc } from '../model/problem';
 import { loadPaperProblemFacts } from './set-paper-facts';
 import { storedSetConfigOrNull } from './set-publication';
-import { parseProblemConfigObject } from './problem-config';
+import { clientProblemConfig, parsePracticeConfigObject, parseProblemConfigObject } from './problem-config';
+import { publicStatement } from './teach-paper-statement';
 
 const logger = new Logger('teach-paper-export');
 const SECTION_ORDINALS = ['一', '二', '三', '四', '五', '六', '七', '八'] as const;
@@ -52,6 +62,7 @@ export interface TeachPaperExportItem {
     statement: string;
     options: string[] | null;
     answer: string | null;
+    reference?: { status: 'denied' | 'missing' } | { status: 'available'; snippets: string[] };
 }
 
 export interface TeachPaperExportSection {
@@ -67,6 +78,14 @@ export interface TeachPaperExport {
     answers: boolean;
     grouped: boolean;
     sections: TeachPaperExportSection[];
+    sampleId?: string;
+}
+
+interface PaperExportOptions {
+    scope?: 'sample' | 'pool';
+    sampleSeed?: number;
+    sampleId?: string;
+    referenceActor?: User;
 }
 
 interface PreparedProblem {
@@ -206,17 +225,6 @@ function sectionHeading(index: number, kind: ProblemKind, scores: readonly (numb
     return `${ordinal}、${name}（共 ${formatPoints(total)} 分）`;
 }
 
-function drawNote(kind: ProblemKind, quotas: Partial<Record<ProblemKind, number>> | null): string | null {
-    if (!quotas || !Object.hasOwn(quotas, kind)) return null;
-    const count = quotas[kind];
-    if (typeof count !== 'number') return null;
-    return `每人抽 ${count} 道`;
-}
-
-function rewriteStatementFiles(docId: number, content: string): string {
-    return content.replaceAll('file://', `/p/${docId}/file/`);
-}
-
 function kindOf(doc: { problemKind?: unknown }, docId: number): ProblemKind {
     try {
         return effectiveProblemKind(doc);
@@ -229,7 +237,7 @@ function kindOf(doc: { problemKind?: unknown }, docId: number): ProblemKind {
     }
 }
 
-function statementOf(docId: number, doc: ProblemDoc): string {
+function statementOf(docId: number, doc: ProblemDoc, kind: ProblemKind): string {
     let content: string;
     try {
         content = readContent(doc);
@@ -237,7 +245,9 @@ function statementOf(docId: number, doc: ProblemDoc): string {
         if (error instanceof TypeError) invalid('content', localizedErrorText`题目题面无效。`);
         throw error;
     }
-    return rewriteStatementFiles(docId, content);
+    const structured = kind === 'function' || kind === 'program_fill';
+    const config = structured ? clientProblemConfig(parseProblemConfigObject(doc)) : {};
+    return publicStatement(docId, content, config, false).statement;
 }
 
 function objectiveAnswer(objective: TeachObjectivePreview): string {
@@ -286,7 +296,7 @@ function prepareProblem(
         title: doc.title,
         kind,
         score,
-        statement: statementOf(docId, doc),
+        statement: statementOf(docId, doc, kind),
         options: objective.options,
         answer: objective.answer,
     };
@@ -305,14 +315,128 @@ function toItem(item: PreparedProblem, label: string): TeachPaperExportItem {
     };
 }
 
-function groupedSections(items: readonly PreparedProblem[], quotas: Partial<Record<ProblemKind, number>> | null): TeachPaperExportSection[] {
+function groupedSections(items: readonly PreparedProblem[]): TeachPaperExportSection[] {
     const groups = groupByPta(items.map((item) => ({ ...item, pid: item.docId })));
     return groups.map((group, index) => ({
         kind: group.kind,
         heading: sectionHeading(index, group.kind, group.items.map((item) => item.score)),
-        drawNote: drawNote(group.kind, quotas),
+        drawNote: null,
         items: group.items.map((item, indexInKind) => toItem(item, ptaLabel(group.kind, indexInKind))),
     }));
+}
+
+/** A candidate list can be longer than the paper, and legacy pools can have unequal weights. */
+function poolNote(kind: ProblemKind, items: readonly PreparedProblem[], count: number) {
+    const note = `候选 ${items.length} 道，每人抽 ${count} 道`;
+    if (items.length < count) return `${note}，还缺 ${count - items.length} 道题`;
+    const weights = items.flatMap((item) => item.score === null ? [] : [{ kind, points: item.score }]);
+    if (weights.length !== items.length) return note;
+    const range = drawnPaperRange(weights, { [kind]: count });
+    if (range === null) invalid('score', localizedErrorText`题池分值无效。`);
+    const points = range.min === range.max ? formatPoints(range.max) : `${formatPoints(range.min)}–${formatPoints(range.max)}`;
+    return `${note}，卷面共 ${points} 分`;
+}
+
+function fullPoolSections(items: readonly PreparedProblem[], draw: SetDraw): TeachPaperExportSection[] {
+    const sections: TeachPaperExportSection[] = [];
+    const assigned = new Set(draw.pools?.flatMap((pool) => pool.pids));
+    const byPid = new Map(items.map((item) => [item.docId, item]));
+    const groups = new Map(groupByPta(items.map((item) => ({ ...item, pid: item.docId }))).map((group) => [group.kind, group.items]));
+    // A draft can still have an empty named pool or a quota with no remaining candidates.
+    const kinds = PTA_KIND_ORDER.filter((kind) => groups.has(kind) || draw.quotas?.[kind] || draw.pools?.some((pool) => pool.kind === kind));
+    for (const [index, kind] of kinds.entries()) {
+        const candidates = groups.get(kind) ?? [];
+        let offset = 0;
+        const label = (item: PreparedProblem) => toItem(item, ptaLabel(kind, offset++));
+        const heading = `${SECTION_ORDINALS[index]}、${ptaKindName(kind)}`;
+        if (!draw.pools) {
+            sections.push({
+                kind, heading,
+                drawNote: poolNote(kind, candidates, draw.quotas?.[kind] ?? 0),
+                items: candidates.map(label),
+            });
+            continue;
+        }
+        const fixed = candidates.filter((item) => !assigned.has(item.docId));
+        if (fixed.length) {
+            const total = fixed.reduce((sum, item) => sum + (item.score ?? 0), 0);
+            const score = fixed.every((item) => item.score !== null) ? `，卷面共 ${formatPoints(total)} 分` : '';
+            sections.push({
+                kind,
+                heading: `${heading} · 固定题`,
+                drawNote: `每人必答 ${fixed.length} 道${score}`,
+                items: fixed.map(label),
+            });
+        }
+        for (const pool of draw.pools.filter((entry) => entry.kind === kind)) {
+            const members = pool.pids.flatMap((pid) => {
+                const item = byPid.get(pid);
+                if (item && item.kind !== kind) invalid('draw', localizedErrorText`随机池内题型不一致。`);
+                return item ? [item] : [];
+            });
+            sections.push({
+                kind,
+                heading: `${heading} · ${pool.name}`,
+                drawNote: poolNote(kind, members, pool.count),
+                items: members.map(label),
+            });
+        }
+    }
+    return sections;
+}
+
+/** A seed belongs only to the teacher's preview. It is never an input to student issuance. */
+function sampleRandom(seed: number | string): (maximum: number) => number {
+    let counter = 0;
+    return (maximum) => {
+        const value = createHash('sha256').update(`${seed}/${counter++}`).digest().readUInt32BE();
+        return Math.floor((value / 0x100000000) * maximum);
+    };
+}
+
+function sampleItems(items: readonly PreparedProblem[], draw: SetDraw, seed: number | string): PreparedProblem[] {
+    const byPid = new Map(items.map((item) => [item.docId, item]));
+    const kinds = new Map(items.map((item) => [item.docId, item.kind]));
+    try {
+        const pids = drawSetPaperPids(draw, items.map((item) => item.docId), kinds, sampleRandom(seed));
+        return pids.map((pid) => {
+            const item = byPid.get(pid);
+            if (!item) invalid('draw', localizedErrorText`样卷取到的题目不在题池中。`);
+            return item;
+        });
+    } catch (error) {
+        if (error instanceof SetDrawShortageError) invalid('draw', localizedErrorText`${formatSetDrawShortages(error.shortages)}`);
+        throw error;
+    }
+}
+
+async function referenceFor(domainId: string, item: TeachPaperExportItem, actor: User): Promise<TeachPaperExportItem['reference']> {
+    if (item.kind !== 'programming' && item.kind !== 'function' && item.kind !== 'program_fill') return undefined;
+    const doc = await problem.getSelfCheckAuthorized(
+        domainId, item.pid, actor, ['docId', 'problemKind', 'reference', 'config', 'referenceSolution'], true,
+    );
+    if (!doc) return { status: 'denied' };
+    if (doc.docId !== item.pid || kindOf(doc, item.pid) !== item.kind) invalid('pid', localizedErrorText`题目已变更，请重新导出。`);
+    if (doc.reference) return { status: 'missing' };
+    const config = parsePracticeConfigObject(doc);
+    if (!config) invalid('config', localizedErrorText`题目的评测配置无效。`);
+    // teach-bank also imports this module. Only a permitted reference read needs the self-check models.
+    const { extractStructuredTemplateSolution, inspectProblemSelfCheckSupport } =
+        require('./problem-self-check') as typeof import('./problem-self-check');
+    if (item.kind === 'programming') {
+        const support = inspectProblemSelfCheckSupport(doc, config);
+        if (!support.supported || support.solutionSource !== 'reference_solution' || !doc.referenceSolution) return { status: 'missing' };
+        const { code, lang } = doc.referenceSolution;
+        if (typeof code !== 'string' || !code.trim() || typeof lang !== 'string' || !lang.trim()) {
+            invalid('referenceSolution', localizedErrorText`题目标程数据无效。`);
+        }
+        return { status: 'available', snippets: [code] };
+    }
+    if (!config.template) return { status: 'missing' };
+    validateStructuredCodeTemplate(config.template, item.kind);
+    const solution = extractStructuredTemplateSolution(config);
+    if (!solution?.regions.length) invalid('config', localizedErrorText`题目的作答区配置无效。`);
+    return { status: 'available', snippets: solution.regions.map((region) => region.code) };
 }
 
 function ungroupedSection(type: TeachType, items: readonly PreparedProblem[]): TeachPaperExportSection {
@@ -334,15 +458,21 @@ async function loadProblems(domainId: string, pids: readonly number[]): Promise<
     return new Map(pairs);
 }
 
-export async function buildTeachPaperExport(domainId: string, type: TeachType, doc: PaperContainer, answers: boolean): Promise<TeachPaperExport> {
+export async function buildTeachPaperExport(
+    domainId: string, type: TeachType, doc: PaperContainer, answers: boolean, options: PaperExportOptions = {},
+): Promise<TeachPaperExport> {
     const title = readTitle(doc.title);
     const rule = readRule(type, doc);
     const pids = activePaperPids(containerPids(type, doc), doc.setPoints);
     const scoreMap = doc.score;
     const config = type === 'practice' ? null : storedSetConfigOrNull(doc);
     const codePolicy = config?.settings.codePolicy ?? null;
-    const quotas = config ? config.settings.draw.quotas : quotasFor(type, doc.examPaperQuotas);
-    const grouped = isTeachGroupedByKind(type);
+    const quotas = config ? null : quotasFor(type, doc.examPaperQuotas);
+    const draw: SetDraw = config?.settings.draw ?? {
+        enabled: !!quotas, quotas, redrawEachRound: true, allowRepeatAcrossRounds: true,
+    };
+    const full = draw.enabled && options.scope === 'pool';
+    const grouped = config !== null || isTeachGroupedByKind(type);
     const loaded = await loadProblems(domainId, pids);
     const facts = codePolicy && codePolicy !== 'acm' && !doc.setPoints
         ? await loadPaperProblemFacts(problem, domainId, pids.filter((pid) => loaded.get(pid))) : null;
@@ -357,11 +487,26 @@ export async function buildTeachPaperExport(domainId: string, type: TeachType, d
             : scoreFor(type, rule, scoreMap, docId, codePolicy),
         answers,
     ));
-    return {
-        title,
-        type,
-        answers,
-        grouped,
-        sections: grouped ? groupedSections(prepared, quotas) : [ungroupedSection(type, prepared)],
-    };
+    const sample = draw.enabled && !full;
+    // Legacy print links have no seed. Both of those links select the same preview for this set.
+    const items = sample ? sampleItems(prepared, draw, options.sampleSeed ?? containerId) : prepared;
+    const sections = full ? fullPoolSections(prepared, draw) : grouped ? groupedSections(items) : [ungroupedSection(type, items)];
+    // Keep the fingerprint independent of the requested answers and of any private code.
+    const sampleId = sample ? createHash('sha256').update(JSON.stringify([
+        title, draw, prepared.map((item) => [item.docId, item.kind, item.title, item.score, item.statement, item.options]),
+        items.map((item) => item.docId),
+    ])).digest('hex') : undefined;
+    if (options.sampleId && options.sampleId !== sampleId) invalid('sampleId', localizedErrorText`组卷内容已变化，请重新抽取样卷。`);
+    if (answers && options.referenceActor) {
+        // Stable ACL reads refresh per-actor state. Keep them sequential.
+        const refs = new Map<number, TeachPaperExportItem['reference']>();
+        for (const section of sections) {
+            for (const item of section.items) {
+                if (!refs.has(item.pid)) refs.set(item.pid, await referenceFor(domainId, item, options.referenceActor));
+                const reference = refs.get(item.pid);
+                if (reference) item.reference = reference;
+            }
+        }
+    }
+    return { title, type, answers, grouped, sections, ...(sampleId ? { sampleId } : {}) };
 }

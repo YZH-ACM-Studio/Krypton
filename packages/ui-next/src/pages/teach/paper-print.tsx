@@ -9,6 +9,7 @@ import {
   paperAnswerText,
   paperItemLabel,
   paperOptionLine,
+  paperReferenceLabel,
   paperShowsJudgeBlank,
   paperShowsOptions,
   paperWritingLines,
@@ -83,6 +84,7 @@ function WritingLines({ count }: { count: number }) {
 
 function PaperItemView({ item, answers }: { item: TeachPaperItem; answers: boolean }) {
   const writingLines = paperWritingLines(item.kind);
+  const reference = answers && item.reference;
   return (
     <article className="flex min-w-0 flex-col gap-3">
       <h2 className="text-sm font-semibold text-fg">{paperItemLabel(item)}</h2>
@@ -96,7 +98,18 @@ function PaperItemView({ item, answers }: { item: TeachPaperItem; answers: boole
       ) : null}
       {paperShowsJudgeBlank(item.kind) ? <p className="text-sm text-fg">{PAPER_JUDGE_BLANK}</p> : null}
       {writingLines > 0 ? <WritingLines count={writingLines} /> : null}
-      {answers ? <p className="text-sm font-semibold text-fg">{paperAnswerText(item.kind, item.answer)}</p> : null}
+      {reference && reference.status === 'available'
+        ? reference.snippets.map((text, index) => (
+          <div key={index}>
+            <p className="text-sm font-semibold text-fg">{paperReferenceLabel(reference, index)}</p>
+            <pre className="mt-2 whitespace-pre-wrap break-all text-sm text-fg">{text}</pre>
+          </div>
+        ))
+        : answers ? (
+          <p className="text-sm font-semibold text-fg">
+            {reference ? paperReferenceLabel(reference) : paperAnswerText(item.kind, item.answer)}
+          </p>
+        ) : null}
     </article>
   );
 }

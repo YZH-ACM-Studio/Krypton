@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { expect } from 'chai';
 import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, type SetCodePolicy, type TeachType } from '@hydrooj/common';
+import { createDraftConfig, templateSourceHash, type SetCodePolicy, type TeachType } from '@hydrooj/common';
 import { PERM } from '@hydrooj/common/permission';
+import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError, PermissionError, TrainingNotFoundError } from '../src/error';
 import { teachRoutes } from './helpers/teach-routes';
 
@@ -42,6 +43,7 @@ interface TeachActor {
 interface PageResponse {
     body?: unknown;
     template?: string | null;
+    addHeader(name: string, value: string): void;
 }
 
 interface PageHandler {
@@ -73,6 +75,7 @@ interface PaperItem {
     statement: string;
     options: string[] | null;
     answer: string | null;
+    reference?: unknown;
 }
 
 interface PaperSection {
@@ -100,6 +103,8 @@ interface ModuleLoader {
 const Module = requireFromTest('module') as ModuleLoader;
 const contestDocs = new Map<string, Record<string, unknown>>();
 const problems = new Map<number, Record<string, unknown>>();
+const selfCheckPids = new Set<number>();
+const selfCheckReads: number[] = [];
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
 const originalLoad = Module._load;
 
@@ -134,6 +139,11 @@ function installStub(relativePath: string, exportsValue: Record<string, unknown>
     requireFromTest.cache[resolved] = entry;
 }
 
+installStub('../src/logger.ts', { Logger });
+// Reference projection uses the pure self-check helpers, never its judging or storage models.
+for (const name of ['document', 'problem-access', 'record', 'setting', 'storage', 'system', 'user']) {
+    installStub(`../src/model/${name}.ts`, {});
+}
 installStub('../src/model/contest.ts', {
     RULES: {
         acm: {},
@@ -180,7 +190,16 @@ function problemApi() {
         PROJECTION_CONTEST_LIST: ['docId', 'pid', 'title', 'config', 'content', 'problemKind'],
         async get(nextDomainId: string, pid: unknown) {
             if (nextDomainId !== domainId) return null;
-            return problemById(pid) ?? null;
+            const doc = problemById(pid);
+            if (doc) delete doc.referenceSolution;
+            return doc ?? null;
+        },
+        async getSelfCheckAuthorized(nextDomainId: string, pid: number, user: TeachActor, projection: string[]) {
+            expect(nextDomainId).to.equal(domainId);
+            expect(user._id).to.equal(ownerUid);
+            expect(projection).not.to.include('authorSelfCheck');
+            selfCheckReads.push(pid);
+            return selfCheckPids.has(pid) ? problemById(pid) : null;
         },
         async getList(nextDomainId: string, pids: unknown) {
             const found: Record<number, Record<string, unknown>> = {};
@@ -199,6 +218,7 @@ function isPaperModule(filename: string | undefined): boolean {
     if (!filename) return false;
     const normalized = filename.replaceAll('\\', '/');
     return normalized.endsWith('/src/handler/teach-paper.ts')
+        || normalized.endsWith('/src/lib/problem-self-check.ts')
         || normalized.endsWith('/src/lib/teach-paper-export.ts')
         || normalized.endsWith('/src/handler/teach-paper.js')
         || normalized.endsWith('/src/lib/teach-paper-export.js');
@@ -219,6 +239,8 @@ Module._load = function load(request: string, parent: NodeModule | undefined, is
 function resetFixtures(): void {
     contestDocs.clear();
     problems.clear();
+    selfCheckPids.clear();
+    selfCheckReads.length = 0;
 }
 
 function putContest(fields: Record<string, unknown>): ObjectId {
@@ -305,6 +327,7 @@ function readItem(value: unknown, index: number): PaperItem {
         statement: readString(value.statement, `items[${index}].statement`),
         options: readOptions(value.options, `items[${index}].options`),
         answer: readNullableString(value.answer, `items[${index}].answer`),
+        ...(value.reference !== undefined ? { reference: value.reference } : {}),
     };
 }
 
@@ -366,10 +389,12 @@ async function openPaper(
     id: string,
     answers: boolean,
     json: boolean,
+    options: Record<string, unknown> = {},
 ): Promise<PaperExport> {
-    const query: Record<string, unknown> = answers ? { answers: '1' } : {};
+    const query: Record<string, unknown> = answers ? { answers: '1', ...options } : options;
     const args = { domainId: forgedDomainId, type, id, ...query };
-    const response: PageResponse = {};
+    const headers = new Map<string, string>();
+    const response: PageResponse = { addHeader(name, value) { headers.set(name, value); } };
     const request = {
         method: 'get',
         host: 'localhost',
@@ -401,6 +426,7 @@ async function openPaper(
     };
     handler.checkPriv = () => undefined;
     await handler.get(args);
+    expect(headers.get('Cache-Control')).to.equal('no-store');
     return readPaper(handler.response.body, handler.response.template ?? null);
 }
 
@@ -662,7 +688,7 @@ describe('teach paper export', { concurrency: false }, () => {
         ]);
     });
 
-    it('lists the whole exam pool and notes each draw quota', async () => {
+    it('pairs an exam sample by default and reports actual points in the complete legacy pool', async () => {
         const pids = [...poolTrueIds, ...poolSingleIds];
         const score: Record<number, number> = {};
         for (const pid of pids) score[pid] = 2;
@@ -689,7 +715,20 @@ describe('teach paper export', { concurrency: false }, () => {
                 config: objective({ options: ['是', '否'], answerIndex: 0 }),
             });
         }
-        const paper = await openPaper(contestOwner(), 'exam', tid.toHexString(), false, false);
+        const id = tid.toHexString();
+        const legacyBlank = await openPaper(contestOwner(), 'exam', id, false, false);
+        const legacyKey = await openPaper(contestOwner(), 'exam', id, true, false);
+        expect(legacyBlank.raw.sampleId).to.equal(legacyKey.raw.sampleId);
+        const blank = await openPaper(contestOwner(), 'exam', id, false, false, { sampleSeed: '47' });
+        const shown = await openPaper(contestOwner(), 'exam', id, true, true, { sampleSeed: '47', sampleId: blank.raw.sampleId });
+        expect(blank.raw.sampleId).to.match(/^[0-9a-f]{64}$/);
+        expect(shown.raw.sampleId).to.equal(blank.raw.sampleId);
+        expect(blank.sections.map((section) => section.items.length)).to.deep.equal([2, 2]);
+        expect(shown.sections.map((section) => section.items.map((item) => ({ ...item, answer: null })))).to.deep.equal(
+            blank.sections.map((section) => section.items),
+        );
+        expect(shown.sections.every((section) => section.items.every((item) => item.answer !== null))).to.equal(true);
+        const paper = await openPaper(contestOwner(), 'exam', id, false, false, { scope: 'pool' });
         expect(paper.type).to.equal('exam');
         expect(paper.grouped).to.equal(true);
         expect(paper.answers).to.equal(false);
@@ -702,20 +741,108 @@ describe('teach paper export', { concurrency: false }, () => {
         }))).to.deep.equal([
             {
                 kind: 'true_false',
-                drawNote: '每人抽 2 道',
+                drawNote: '候选 3 道，每人抽 2 道，卷面共 4 分',
                 labels: ['1-1', '1-2', '1-3'],
                 pids: poolTrueIds,
                 titles: ['判断池1', '判断池2', '判断池3'],
             },
             {
                 kind: 'single',
-                drawNote: '每人抽 2 道',
+                drawNote: '候选 3 道，每人抽 2 道，卷面共 4 分',
                 labels: ['2-1', '2-2', '2-3'],
                 pids: poolSingleIds,
                 titles: ['单选池1', '单选池2', '单选池3'],
             },
         ]);
         expect(paper.sections.flatMap((section) => section.items).length).to.equal(pids.length);
+        score[poolTrueIds[0]] = 5;
+        const changed = await rejectionOf(() => openPaper(contestOwner(), 'exam', id, true, true, { sampleSeed: '47', sampleId: blank.raw.sampleId }));
+        expect(errorName(changed)).to.equal('ValidationError');
+        const mixed = await openPaper(contestOwner(), 'exam', id, false, true, { scope: 'pool' });
+        expect(mixed.sections[0].drawNote).to.equal('候选 3 道，每人抽 2 道，卷面共 4–7 分');
+    });
+
+    it('reports empty pools in a draft and refuses to produce an incomplete sample', async () => {
+        const config = createDraftConfig('homework');
+        config.settings.draw = {
+            enabled: true, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: true,
+            pools: [{ id: 'a', kind: 'single', name: '循环', pids: [], count: 2 }],
+        };
+        const id = putContest({ rule: 'homework', setConfig: config }).toHexString();
+        const pool = await openPaper(homeworkOwner(), 'homework', id, false, true, { scope: 'pool' });
+        expect(pool.sections[0].drawNote).to.equal('候选 0 道，每人抽 2 道，还缺 2 道题');
+        const error = await rejectionOf(() => openPaper(homeworkOwner(), 'homework', id, false, true));
+        expect(errorName(error)).to.equal('ValidationError');
+    });
+
+    it('shares the official mixed-pool draw and preserves all active candidates in complete-pool mode', async () => {
+        const config = createDraftConfig('contest');
+        config.settings.codePolicy = 'highest';
+        config.settings.draw = {
+            enabled: true, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: false,
+            pools: [
+                { id: 'a', kind: 'programming', name: '数组', pids: [2, 3, 4], count: 1 },
+                { id: 'b', kind: 'programming', name: '循环', pids: [5, 6], count: 1 },
+            ],
+        };
+        const pids = [1, 2, 3, 4, 5, 6];
+        for (const pid of pids) putProblem(pid, { content: `题面${pid}` });
+        const setPoints = Object.fromEntries(pids.map((pid) => [pid, {
+            points: pid === 1 ? 4 : pid < 5 ? 3 : 5, rawMax: 100, ...(pid === 4 ? { excluded: true } : {}),
+        }]));
+        const id = putContest({ rule: 'contest', setConfig: config, pids, setPoints }).toHexString();
+        const sample = await openPaper(contestOwner(), 'exam', id, false, true, { sampleSeed: '0' });
+        expect(sample.sections[0].heading).to.equal('一、编程题（共 12 分）');
+        const issued = sample.sections[0].items.map((item) => item.pid);
+        expect(issued).to.have.lengthOf(3);
+        expect(issued[0]).to.equal(1);
+        expect(issued[1]).to.be.oneOf([2, 3]);
+        expect(issued[2]).to.be.oneOf([5, 6]);
+        const pool = await openPaper(contestOwner(), 'exam', id, false, true, { scope: 'pool' });
+        expect(pool.sections.map((section) => section.heading)).to.deep.equal(['一、编程题 · 固定题', '一、编程题 · 数组', '一、编程题 · 循环']);
+        expect(pool.sections.map((section) => section.drawNote)).to.deep.equal([
+            '每人必答 1 道，卷面共 4 分', '候选 2 道，每人抽 1 道，卷面共 3 分', '候选 2 道，每人抽 1 道，卷面共 5 分',
+        ]);
+        expect(pool.sections.flatMap((section) => section.items.map((item) => item.pid))).to.deep.equal([1, 2, 3, 5, 6]);
+        expect(pool.sections.flatMap((section) => section.items.map((item) => item.label))).to.deep.equal(['7-1', '7-2', '7-3', '7-4', '7-5']);
+    });
+
+    it('rechecks each requested reference, exposes only answer regions and never inspects a denied solution', async () => {
+        const source = 'PRIVATE\nreturn 7;\nPRIVATE_TWO\nx++;\n// public file://literal';
+        const template = {
+            source, lang: 'cc', sourceHash: templateSourceHash(source), publicRanges: [{ startLine: 4, endLine: 5 }],
+            regions: [{ id: 'r_aaaaaaaaaaaa', startLine: 1, endLine: 2 }, { id: 'r_bbbbbbbbbbbb', startLine: 3, endLine: 4 }],
+        };
+        putProblem(1, { referenceSolution: { lang: 'cc', code: 'int main() {}' } });
+        putProblem(2, { referenceSolution: { lang: 'cc', code: 'PRIVATE_DENIED' } });
+        putProblem(3, {});
+        putProblem(4, { problemKind: 'function', config: { type: 'function', template, cases: [{ input: 'PRIVATE_CASE' }] } });
+        putProblem(5, { problemKind: 'program_fill', config: { type: 'program_fill', mode: 'text', template } });
+        putProblem(6, { problemKind: 'subjective', config: { gradingInstructions: 'PRIVATE_GRADING' } });
+        const id = putContest({ rule: 'homework', pids: [1, 2, 3, 4, 5, 6] }).toHexString();
+        for (const pid of [1, 3, 4, 5]) selfCheckPids.add(pid);
+        const answers = await openPaper(homeworkOwner(), 'homework', id, true, true);
+        expect(selfCheckReads).to.have.length(0);
+        expect(JSON.stringify(answers.raw)).not.to.match(/return 7;|int main|PRIVATE/);
+        expect(JSON.stringify(answers.raw)).to.include('【作答区 2】');
+        expect(JSON.stringify(answers.raw)).to.include('// public file://literal');
+        const paper = await openPaper(homeworkOwner(), 'homework', id, true, true, { referenceCode: '1' });
+        expect(selfCheckReads).to.have.members([1, 2, 3, 4, 5]);
+        const references = new Map(paper.sections.flatMap((section) => section.items.map((item) => [item.pid, item.reference] as const)));
+        expect(references.get(1)).to.deep.equal({ status: 'available', snippets: ['int main() {}'] });
+        expect(references.get(2)).to.deep.equal({ status: 'denied' });
+        expect(references.get(3)).to.deep.equal({ status: 'missing' });
+        for (const pid of [4, 5]) expect(references.get(pid)).to.deep.equal({ status: 'available', snippets: ['return 7;', 'x++;'] });
+        expect(references.get(6)).to.equal(undefined);
+        expect(JSON.stringify(paper.raw)).not.to.match(/PRIVATE|sourceHash|startLine|r_aaaaaaaaaaaa/);
+        selfCheckPids.delete(1);
+        const revoked = await openPaper(homeworkOwner(), 'homework', id, true, true, { referenceCode: '1' });
+        expect(JSON.stringify(revoked.raw)).not.to.include('int main');
+        const invalid = [{ referenceCode: '1' }, { sampleSeed: '-1' }, { sampleSeed: '4294967296' }, { scope: 'other' }, { sampleId: 'unauthorized' }];
+        for (const options of invalid) {
+            const error = await rejectionOf(() => openPaper(homeworkOwner(), 'homework', id, false, true, options));
+            expect(errorName(error)).to.equal('ValidationError');
+        }
     });
 
     it('rejects a student', async () => {

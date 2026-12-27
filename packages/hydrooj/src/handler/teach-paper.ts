@@ -8,10 +8,22 @@ import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route'
 
 const logger = new Logger('teach-paper');
 
-function readAnswers(raw: unknown): boolean {
+function readFlag(raw: unknown, field: 'answers' | 'referenceCode'): boolean {
     if (raw === undefined || raw === null || raw === '' || raw === false || raw === 0 || raw === '0') return false;
     if (raw === true || raw === 1 || raw === '1') return true;
-    throw new ValidationError('answers', null, localizedErrorText`答案参数无效。`);
+    throw new ValidationError(field, null, localizedErrorText`答案参数无效。`);
+}
+
+function readSampleSeed(value: unknown): number | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value === 'string' && /^(?:0|[1-9]\d{0,9})$/.test(value) && Number(value) <= 0xffffffff) return Number(value);
+    throw new ValidationError('sampleSeed', null, localizedErrorText`样卷参数无效，请重新抽取样卷。`);
+}
+
+function readSampleId(value: unknown): string | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) return value;
+    throw new ValidationError('sampleId', null, localizedErrorText`样卷参数无效，请重新抽取样卷。`);
 }
 
 class TeachPaperHandler extends Handler {
@@ -20,7 +32,17 @@ class TeachPaperHandler extends Handler {
         if (!isRecord(raw)) throw new ValidationError('query', null, localizedErrorText`查询参数无效。`);
         const type = teachRouteType(raw.type);
         const id = teachRouteId(raw.id);
-        const answers = readAnswers(raw.answers);
+        const answers = readFlag(raw.answers, 'answers');
+        const referenceCode = readFlag(raw.referenceCode, 'referenceCode');
+        if (referenceCode && !answers) throw new ValidationError('referenceCode', null, localizedErrorText`仅答案卷可附参考代码。`);
+        const scope = raw.scope === undefined ? 'sample' : raw.scope;
+        if (scope !== 'sample' && scope !== 'pool') throw new ValidationError('scope', null, localizedErrorText`试卷范围无效。`);
+        const sampleSeed = readSampleSeed(raw.sampleSeed);
+        const sampleId = readSampleId(raw.sampleId);
+        if ((scope === 'pool' && sampleSeed !== undefined)
+            || (sampleId !== undefined && sampleSeed === undefined)) {
+            throw new ValidationError('sampleId', null, localizedErrorText`样卷参数无效，请重新抽取样卷。`);
+        }
         const actor = this.user as TeachActor;
         const { doc } = await assertTeachPaperCapability(
             domainId,
@@ -35,14 +57,19 @@ class TeachPaperHandler extends Handler {
             }
             throw error;
         });
-        const body = await buildTeachPaperExport(domainId, type, doc, answers);
+        this.response.addHeader('Cache-Control', 'no-store');
+        const body = await buildTeachPaperExport(domainId, type, doc, answers, {
+            scope, sampleSeed, sampleId, referenceActor: referenceCode ? this.user : undefined,
+        });
         logger.info(
-            'teach paper export domain=%s uid=%d type=%s id=%s answers=%s sections=%d stage=export result=ok',
+            'teach paper export domain=%s uid=%d type=%s id=%s answers=%s scope=%s reference=%s sections=%d stage=export result=ok',
             domainId,
             actor._id,
             type,
             id.toHexString(),
             answers ? '1' : '0',
+            scope,
+            referenceCode ? '1' : '0',
             body.sections.length,
         );
         this.response.body = body;

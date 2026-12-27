@@ -1,0 +1,116 @@
+import { createHash } from 'node:crypto';
+import type { ObjectId } from 'mongodb';
+import { isPlainObject, type ProblemKind, type TeachExportProblem } from '@hydrooj/common';
+import { Logger } from '@hydrooj/utils';
+import type { Context } from '../context';
+import { localizedErrorText, ValidationError } from '../error';
+import type { Tdoc } from '../interface';
+import { settleDomainCleanupOperations } from '../model/domain-lifecycle-boundary';
+import db from '../service/db';
+import { loadExportProblems } from './teach-student-export-content';
+
+const logger = new Logger('issued-paper');
+const collection = () => db.collection<Statement>('contest.issuedStatements');
+
+export async function registerIssuedStatements(ctx: Context) {
+    const archive = collection();
+    await ctx.db.ensureIndexes(archive, { key: { domainId: 1, tid: 1 }, name: 'issuedStatementsBySet' });
+    ctx.on('contest/del', async (domainId, tid) => {
+        const { deletedCount } = await archive.deleteMany({ domainId, tid });
+        logger.info('removed editions domain=%s tid=%s count=%d', domainId, tid, deletedCount);
+    });
+    ctx.on('domain/delete', (domainId: string) => settleDomainCleanupOperations(domainId, [() => archive.deleteMany({ domainId })]));
+}
+
+interface Statement {
+    _id: string;
+    domainId: string;
+    tid: ObjectId;
+    pid: number;
+    kind: ProblemKind;
+    title: string;
+    displayPid?: string;
+    statement: string;
+    options: string[] | null;
+}
+
+function editionId(doc: Omit<Statement, '_id'>) {
+    return createHash('sha256').update(JSON.stringify([
+        doc.domainId, doc.tid, doc.pid, doc.kind, doc.title, doc.displayPid, doc.statement, doc.options,
+    ])).digest('hex');
+}
+
+/** One immutable, student-visible edition per question and set. Only its key travels with the round. */
+export async function captureIssuedStatements(tdoc: Tdoc, pids: number[]): Promise<Record<number, string>> {
+    const questions = await loadExportProblems(tdoc, pids, true, true);
+    const versions: Record<number, string> = {};
+    const editions = Array.from(questions, ([pid, question]) => {
+        const { kind, title, displayPid, statement, options } = question;
+        const edition = {
+            domainId: tdoc.domainId, tid: tdoc.docId, pid, kind, title, ...(displayPid ? { displayPid } : {}), statement, options,
+        };
+        const _id = editionId(edition);
+        versions[pid] = _id;
+        return { updateOne: { filter: { _id }, update: { $setOnInsert: edition }, upsert: true } };
+    });
+    if (!editions.length) throw new ValidationError('pids');
+    // A class normally shares the same editions. Avoid sending their full text back to storage on each start.
+    const archive = collection();
+    const known = new Set((await archive.find({
+        domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: Object.values(versions) },
+    }, { projection: { _id: 1 } }).toArray()).map((doc) => doc._id));
+    const writes = editions.filter(({ updateOne }) => !known.has(updateOne.filter._id));
+    if (writes.length) {
+        const result = await archive.bulkWrite(writes, { ordered: false });
+        if (result.matchedCount + result.upsertedCount !== writes.length) throw new Error('issued_statement_write_incomplete');
+        logger.info('issued domain=%s tid=%s questions=%d new=%d', tdoc.domainId, tdoc.docId, editions.length, result.upsertedCount);
+    }
+    return versions;
+}
+
+interface IssuedPaper {
+    issuedStatements?: Record<number, string>;
+    problems: TeachExportProblem[];
+}
+
+function invalid(tdoc: Tdoc, pid: number): never {
+    logger.error('missing or inconsistent statement domain=%s tid=%s pid=%d', tdoc.domainId, tdoc.docId, pid);
+    throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的原卷题面版本缺失或不一致，无法导出完整答卷。`);
+}
+
+/** Run only for authorized Word requests, once per batch. A broken reference is never a legacy paper. */
+export async function restoreIssuedStatements(tdoc: Tdoc, papers: IssuedPaper[]) {
+    const requests = new Map<string, TeachExportProblem[]>();
+    for (const { issuedStatements, problems } of papers) {
+        for (const problem of problems) {
+            if (!problem.paper) invalid(tdoc, problem.pid);
+            if (issuedStatements === undefined) {
+                problem.paper.statementSource = 'current';
+                continue;
+            }
+            const id = isPlainObject(issuedStatements) && issuedStatements[problem.pid];
+            if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) invalid(tdoc, problem.pid);
+            const uses = requests.get(id) ?? [];
+            uses.push(problem);
+            requests.set(id, uses);
+        }
+    }
+    if (!requests.size) return;
+    const docs = await collection().find({
+        domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: [...requests.keys()] },
+    }).toArray();
+    const byId = new Map(docs.map((doc) => [doc._id, doc]));
+    for (const [id, uses] of requests) {
+        const doc = byId.get(id);
+        if (!doc || editionId(doc) !== id) invalid(tdoc, uses[0].pid);
+        for (const problem of uses) {
+            if (doc.pid !== problem.pid || doc.kind !== problem.kind || !problem.paper) invalid(tdoc, problem.pid);
+            problem.title = doc.title;
+            if (doc.displayPid) problem.displayPid = doc.displayPid;
+            else delete problem.displayPid;
+            problem.paper.statement = doc.statement;
+            problem.paper.options = doc.options;
+            problem.paper.statementSource = 'issued';
+        }
+    }
+}

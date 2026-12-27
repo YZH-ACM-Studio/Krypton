@@ -47,7 +47,7 @@ export function studentGradeSheets(data: TeachStudentExport): XlsxSheet[] {
     student.problems.forEach((problem, index) => {
       detail.rows.push([
         ...person, problem.label ?? index + 1, problem.displayPid ?? String(problem.pid), TEACH_KIND_LABEL[problem.kind],
-        problem.title, problem.score, problem.maxScore, ANSWER_STATES[problem.status],
+        problem.title, problem.score, problem.maxScore, `${problem.withdrawn ? '已剔除 · ' : ''}${ANSWER_STATES[problem.status]}`,
       ]);
     });
   }

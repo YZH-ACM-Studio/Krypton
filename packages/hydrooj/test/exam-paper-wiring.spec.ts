@@ -133,7 +133,8 @@ describe('exam paper wiring', () => {
     it('contest student surfaces project draw-on pids and do not write exam startAt', () => {
         const src = readHydrooj('src/handler/contest.ts');
         expect(src).to.include('studentContestProblemPids');
-        expect(src).to.include('projectStudentContestTdoc');
+        expect(src).to.include('await projectCurrentSetTdoc(this.tdoc, this.user._id, this.canManageLoadedContest(), this.tsdoc)');
+        expect(src).to.include('await this.projectLoadedContestForStudent()');
         expect(src).to.include("this.tdoc.rule !== 'exam' && this.tsdoc.attend && !this.tsdoc.startAt");
         expect(src, 'legacy contest clock writes also exclude configured sets').to.include("if (!storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt)");
         expect(src).to.include('unset: { examPaperQuotas: 1');
@@ -196,10 +197,15 @@ describe('exam paper wiring', () => {
         expect(write).to.include('examPaperPids');
         expect(write).to.include('assertFrozenExamPaperPids');
         const drawOff = write.slice(write.indexOf('if (!isExamPaperDrawEnabled'), write.indexOf('const quotas'));
-        expect(drawOff).to.include('{ startAt, examJournalAfter }');
+        expect(drawOff).to.include('captureLegacyPaper(domainId, tdoc, tdoc.pids)');
+        expect(drawOff).to.include('{ startAt, examJournalAfter, ...issued }');
         expect(drawOff).not.to.include('examPaperPids');
         expect(write).to.include('{ startAt: { $exists: false } }');
-        expect(write).to.include('{ startAt, examPaperPids, examJournalAfter }');
+        expect(write).to.include('captureLegacyPaper(domainId, tdoc, examPaperPids)');
+        expect(write).to.include('{ startAt, examPaperPids, examJournalAfter, ...issued }');
+        const retake = extractFunction(paper, 'writeExamPaperRetakeStart');
+        expect(retake).to.include('captureLegacyPaper(domainId, live, examPaperPids ?? live.pids)');
+        expect(retake).to.include('{ startAt, examJournalAfter, examAttemptsUsed: used, ...issued }');
         expect(write).to.include('examJournalAfter');
         expect(write).to.not.include('{ examPaperPids: { $exists: false } }');
         expect(write).to.not.include('existingStart');
@@ -220,9 +226,10 @@ describe('exam paper wiring', () => {
         expect(setProjection, 'legacy record responses keep the frozen exam paper projection')
             .to.include('if (pids === null || manager) return projectStudentContestTdoc(tdoc, legacyStatus, manager);');
         const list = readHydrooj('src/handler/contest.ts');
-        expect(list).to.include('tdocs: tdocs.map((tdoc) =>');
-        expect(list).to.include('projectStudentContestTdoc');
-        expect(list).to.include('pdictForStudentPids');
+        const redirected = list.slice(list.indexOf('class ContestListHandler'), list.indexOf('function parseStrictTidParam'));
+        expect(redirected).to.include("this.response.redirect = this.url('training_main')");
+        expect(redirected).not.to.include('this.response.body');
+        expect(list).to.include('pdict: pdictForStudentPids(pdict, boardDoc.pids)');
     });
 
     it('non-paper writers skip exam-rule startAt', () => {

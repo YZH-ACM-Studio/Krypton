@@ -194,6 +194,7 @@ describe('MEM-019 course video open-range capping & chapter inline stream abort 
         const noop = () => (_t: unknown, _k: string, d: PropertyDescriptor) => d;
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === videoHandlerPath) {
+                if (request === '../model/document') return {};
                 if (request === '../service/server') {
                     return {
                         Handler: class {},
@@ -386,6 +387,7 @@ describe('MEM-019 course video open-range capping & chapter inline stream abort 
         };
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === videoHandlerPath) {
+                if (request === '../model/document') return {};
                 if (request === '../service/server') {
                     return {
                         Handler: class {

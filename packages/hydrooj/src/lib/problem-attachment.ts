@@ -1,6 +1,6 @@
 import { Readable } from 'stream';
 import { lookup } from 'mime-types';
-import { localizeError, NotFoundError } from '../error';
+import { localizeError, NotFoundError, ProblemStructureConflictError } from '../error';
 import * as oplog from '../model/oplog';
 import storage, { encodeRFC5987ValueChars } from '../model/storage';
 import type { Handler } from '../service/server';
@@ -59,15 +59,29 @@ export function isActiveScriptAttachment(filename: string, contentType: string):
     return ACTIVE_SCRIPT_EXTENSION_RE.test(filename.trim());
 }
 
-export async function sendProblemAttachment(handler: Handler, target: string, filename: string, noDisposition: boolean) {
+export function attachmentVersionConflict(pid: number) {
+    return localizeError(new ProblemStructureConflictError(pid), '题目 {0} 的原卷图片已变更或缺少版本信息，无法导出完整答卷。', pid);
+}
+
+export async function sendProblemAttachment(
+    handler: Handler, target: string, filename: string, noDisposition: boolean, version?: { pid: number; etag: string },
+) {
     let meta: { size?: number } | null;
     let body: unknown;
     try {
-        meta = await storage.getMeta(target);
-        body = await storage.get(target);
+        if (version) {
+            const file = await storage.getByEtag(target, version.etag);
+            if (!file) throw attachmentVersionConflict(version.pid);
+            meta = file;
+            body = file.body;
+        } else {
+            meta = await storage.getMeta(target);
+            body = await storage.get(target);
+        }
     } catch (error) {
         const message = error instanceof Error ? error.message : '';
         if (message.includes('Invalid path') || message.startsWith('File not found:')) {
+            if (version) throw attachmentVersionConflict(version.pid);
             throw localizeError(new NotFoundError(filename), 'Resource {0} not found.', filename);
         }
         throw error;

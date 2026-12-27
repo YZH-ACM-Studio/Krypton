@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
     isRecord,
-    activePaperPids, contestProblemScoreWeight, type SetPaperPoints, paperProblemMaximum, roundPaperPoints,
+    activePaperPids, type SetPaperPoints, paperProblemMaximum, roundPaperPoints,
     drawnPaperRange,
     drawSetPaperPids,
     effectiveProblemKind,
@@ -30,7 +30,7 @@ import problem, { type ProblemDoc } from '../model/problem';
 import { loadPaperProblemFacts } from './set-paper-facts';
 import { storedSetConfigOrNull } from './set-publication';
 import { clientProblemConfig, parsePracticeConfigObject, parseProblemConfigObject } from './problem-config';
-import { publicStatement } from './teach-paper-statement';
+import { paperStatementFiles, publicStatement, type TeachPaperScope } from './teach-paper-statement';
 
 const logger = new Logger('teach-paper-export');
 const SECTION_ORDINALS = ['一', '二', '三', '四', '五', '六', '七', '八'] as const;
@@ -42,7 +42,7 @@ export type TeachObjectivePreview =
     | { kind: 'blank'; answer: string };
 
 interface PaperContainer {
-    _id?: unknown;
+    docId?: unknown;
     title?: unknown;
     rule?: unknown;
     pids?: unknown;
@@ -82,6 +82,7 @@ export interface TeachPaperExport {
 }
 
 interface PaperExportOptions {
+    pathDomain?: boolean;
     scope?: 'sample' | 'pool';
     sampleSeed?: number;
     sampleId?: string;
@@ -177,16 +178,15 @@ function practicePids(doc: PaperContainer): number[] {
     return pids;
 }
 
-function containerPids(type: TeachType, doc: PaperContainer): number[] {
+export function containerPids(type: TeachType, doc: PaperContainer): number[] {
     if (type === 'practice') return practicePids(doc);
     return readPids(doc.pids);
 }
 
-function scoreFor(type: TeachType, rule: string, score: unknown, docId: number, codePolicy: SetCodePolicy | null): number | null {
-    if (codePolicy) return codePolicy === 'acm' ? null : contestProblemScoreWeight({ score }, docId);
-    if (type === 'practice' || rule === 'acm' || rule === 'ledo') return null;
-    if (type === 'homework' || TEACH_SCORED_CONTEST_RULES.includes(rule)) return contestProblemScoreWeight({ score }, docId);
-    return null;
+function hasPaperScores(type: TeachType, rule: string, codePolicy: SetCodePolicy | null): boolean {
+    if (codePolicy) return codePolicy !== 'acm';
+    if (type === 'practice' || rule === 'acm' || rule === 'ledo') return false;
+    return type === 'homework' || TEACH_SCORED_CONTEST_RULES.includes(rule);
 }
 
 function quotasFor(type: TeachType, raw: unknown): Partial<Record<ProblemKind, number>> | null {
@@ -200,7 +200,8 @@ function quotasFor(type: TeachType, raw: unknown): Partial<Record<ProblemKind, n
 }
 
 function containerKey(doc: PaperContainer): string {
-    return doc._id instanceof ObjectId ? doc._id.toHexString() : 'invalid';
+    if (!(doc.docId instanceof ObjectId)) invalid('id', localizedErrorText`题目集编号无效。`);
+    return doc.docId.toHexString();
 }
 
 function formatPoints(value: number): string {
@@ -237,7 +238,7 @@ function kindOf(doc: { problemKind?: unknown }, docId: number): ProblemKind {
     }
 }
 
-function statementOf(docId: number, doc: ProblemDoc, kind: ProblemKind): string {
+function statementOf(docId: number, doc: ProblemDoc, kind: ProblemKind, scope: TeachPaperScope): string {
     let content: string;
     try {
         content = readContent(doc);
@@ -247,7 +248,7 @@ function statementOf(docId: number, doc: ProblemDoc, kind: ProblemKind): string 
     }
     const structured = kind === 'function' || kind === 'program_fill';
     const config = structured ? clientProblemConfig(parseProblemConfigObject(doc)) : {};
-    return publicStatement(docId, content, config, false).statement;
+    return publicStatement(docId, content, config, scope, false).statement;
 }
 
 function objectiveAnswer(objective: TeachObjectivePreview): string {
@@ -281,13 +282,13 @@ function missingProblem(domainId: string, containerId: string, docId: number, sc
 
 function prepareProblem(
     domainId: string,
-    containerId: string,
+    scope: TeachPaperScope,
     docId: number,
     doc: ProblemDoc | null,
     score: number | null,
     answers: boolean,
 ): PreparedProblem {
-    if (!doc || doc.docId !== docId) return missingProblem(domainId, containerId, docId, score);
+    if (!doc || doc.docId !== docId) return missingProblem(domainId, scope.id, docId, score);
     if (typeof doc.title !== 'string') invalid('title', localizedErrorText`题目数据无效。`);
     const kind = kindOf(doc, docId);
     const objective = objectiveFields(kind, doc.config, answers);
@@ -296,8 +297,8 @@ function prepareProblem(
         title: doc.title,
         kind,
         score,
-        statement: statementOf(docId, doc, kind),
-        options: objective.options,
+        statement: statementOf(docId, doc, kind, scope),
+        options: objective.options?.map(paperStatementFiles(scope, docId)) ?? null,
         answer: objective.answer,
     };
 }
@@ -464,9 +465,8 @@ export async function buildTeachPaperExport(
     const title = readTitle(doc.title);
     const rule = readRule(type, doc);
     const pids = activePaperPids(containerPids(type, doc), doc.setPoints);
-    const scoreMap = doc.score;
     const config = type === 'practice' ? null : storedSetConfigOrNull(doc);
-    const codePolicy = config?.settings.codePolicy ?? null;
+    const scored = hasPaperScores(type, rule, config?.settings.codePolicy ?? null);
     const quotas = config ? null : quotasFor(type, doc.examPaperQuotas);
     const draw: SetDraw = config?.settings.draw ?? {
         enabled: !!quotas, quotas, redrawEachRound: true, allowRepeatAcrossRounds: true,
@@ -474,17 +474,16 @@ export async function buildTeachPaperExport(
     const full = draw.enabled && options.scope === 'pool';
     const grouped = config !== null || isTeachGroupedByKind(type);
     const loaded = await loadProblems(domainId, pids);
-    const facts = codePolicy && codePolicy !== 'acm' && !doc.setPoints
+    // Legacy weights scale the judge maximum, including in fixed papers and complete pools.
+    const facts = scored && !doc.setPoints
         ? await loadPaperProblemFacts(problem, domainId, pids.filter((pid) => loaded.get(pid))) : null;
     const containerId = containerKey(doc);
     const prepared = pids.map((docId) => prepareProblem(
         domainId,
-        containerId,
+        { type, id: containerId, pathDomain: options.pathDomain ? domainId : undefined },
         docId,
         loaded.get(docId) ?? null,
-        codePolicy && codePolicy !== 'acm'
-            ? doc.setPoints || facts?.has(docId) ? paperProblemMaximum(doc, docId, facts?.get(docId)?.rawMax ?? 0) : null
-            : scoreFor(type, rule, scoreMap, docId, codePolicy),
+        scored && (doc.setPoints || facts?.has(docId)) ? paperProblemMaximum(doc, docId, facts?.get(docId)?.rawMax ?? 0) : null,
         answers,
     ));
     const sample = draw.enabled && !full;

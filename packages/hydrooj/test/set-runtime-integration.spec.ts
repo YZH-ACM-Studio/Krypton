@@ -52,6 +52,15 @@ function collection(name: string) {
             data.get(name)!.push(row);
             return { insertedId: row._id };
         },
+        async bulkWrite(writes: { updateOne: { filter: { _id: string }; update: { $setOnInsert: object } } }[]) {
+            expect(name).to.equal('contest.issuedStatements');
+            let matchedCount = 0;
+            for (const { updateOne: { filter, update } } of writes) {
+                if (await this.findOne(filter)) matchedCount++;
+                else await this.insertOne({ ...filter, ...update.$setOnInsert });
+            }
+            return { matchedCount, upsertedCount: writes.length - matchedCount };
+        },
         async findOneAndUpdate(query: any, update: any, options?: { upsert?: boolean }) {
             let row = rows().find((item) => matches(item, query));
             if (!row && options?.upsert) {
@@ -103,6 +112,9 @@ const docModel = {
 };
 
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+    if (request === '../model/problem' && /\/(?:teach-student-export-content|issued-paper-files)\.ts$/.test(parent?.filename)) {
+        return { __esModule: true, default: problemModel };
+    }
     if (request === '../service/db' || request === './db') return { __esModule: true, default: { collection } };
     if (request === '../service/bus' || request === './bus') return { __esModule: true, default: { parallel: async () => {} } };
     if ([contestPath, roundPath, recordPath].includes(parent?.filename)) {
@@ -151,7 +163,7 @@ function setup(settings: Partial<SetSettings> = {}) {
         beginAt: new Date(Date.now() - 3600000), endAt: new Date(Date.now() + 3600000),
         setConfig: parseSetConfig({ ...draft, publication: 'published', settings: { ...draft.settings, ...settings } }),
     } as Tdoc;
-    problems.set(1, { docId: 1, problemKind: 'programming', config: { type: 'default', maxScore: 100 } });
+    problems.set(1, { docId: 1, title: '原题', content: '原题面', problemKind: 'programming', config: { type: 'default', maxScore: 100 } });
     data.set('document', [storedContest]);
     data.set('document.status', [{ uid: 7, domainId: 'test', docType: 30, docId: storedContest.docId, attend: 1, score: 9999 }]);
 }
@@ -196,8 +208,13 @@ describe('configured sets runtime integrations', () => {
         const issued = await openOrResumeRound(input);
         expect(issued.roundNo).to.equal(2);
         expect(issued.paperPids).to.deep.equal([1, 3]);
+        expect(Object.keys(issued.issuedStatements!)).to.deep.equal(['1', '3']);
+        expect(data.get('contest.issuedStatements')).to.have.length(2);
+        problems.get(1).content = '改后题面';
         const resumed = await openOrResumeRound({ ...input, randomInt: () => { throw new Error('a resumed paper was redrawn'); } });
         expect(resumed._id.equals(issued._id)).to.equal(true);
+        expect(resumed.issuedStatements).to.deep.equal(issued.issuedStatements);
+        expect(data.get('contest.issuedStatements')!.map((row) => row.statement)).to.deep.equal(['原题面', '原题面']);
         const projected = await projectCurrentSetTdoc(storedContest, 7, false);
         expect(projected.pids).to.deep.equal([1, 3]);
         expect(projected.setConfig.settings.draw.pools).to.equal(undefined);

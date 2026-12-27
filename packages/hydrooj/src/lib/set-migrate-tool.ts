@@ -20,6 +20,7 @@ import {
     type SetConfig,
 } from '@hydrooj/common';
 import { judgedSetAttempts } from './set-judged-attempts';
+import { resolveLegacyIssuedPids } from './legacy-paper-start';
 import { setProblemFact } from './set-problem-fact';
 
 export const SET_MIGRATE_COLLECTIONS = [
@@ -232,8 +233,9 @@ function planParticipant(
         personalLimitHours: config.settings.personalLimit.hours, hasOfficialFacts: hasFacts, hasJournalFloor: floor instanceof ObjectId,
     });
     if (!proof) return { mutations: [] };
-    const pids = config.settings.draw.enabled && config.settings.draw.quotas
+    const expected = config.settings.draw.enabled && config.settings.draw.quotas
         ? parseFrozenExamPaperPids(status.examPaperPids, config.settings.draw.quotas) : pool;
+    const pids = resolveLegacyIssuedPids(expected, status, config.settings.draw.enabled);
     if (pids.some((pid) => !pool.includes(pid))) fail('set_migrate_paper_outside_pool');
     const roundId = deterministicId('set-round-v1', contest.domainId, tid.toHexString(), key, String(proof.roundNo));
     const history = historicalScore(contest, status, pids, hasFacts);
@@ -404,6 +406,7 @@ function planParticipant(
         roundNo: proof.roundNo, state: proof.state, startedAt: proof.startedAt, closedAt: proof.closedAt,
         ...(proof.state === 'open' ? { openSlot: key } : {}),
         ...(contest.rule === 'acm' ? { scoreStartedAt: contest.beginAt } : {}),
+        ...(status.issuedStatements !== undefined ? { issuedStatements: status.issuedStatements } : {}),
         paperPids: pids, total: history.total, detail: history.detail, accept: history.accept,
         judgePending: answers.some((answer) => answer.status === STATUS.STATUS_WAITING),
         penaltySeconds: history.penaltySeconds, scoreRevision: config.revision, passed: roundPassed(config.settings, history.total),

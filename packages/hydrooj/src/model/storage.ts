@@ -100,6 +100,18 @@ export class StorageModel {
         return await storage.get(target);
     }
 
+    /** Select and open one exact storage object, even if another upload replaces the path during the read. */
+    static async getByEtag(path: string, etag: string) {
+        if (typeof etag !== 'string' || !etag.trim()) throw new TypeError('storage_file_version_required');
+        const value = await StorageModel.coll.findOneAndUpdate(
+            { path, autoDelete: null, etag },
+            { $set: { lastUsage: new Date() } },
+            { returnDocument: 'after', projection: { _id: 1, link: 1, size: 1 } },
+        );
+        if (!value) return null;
+        return { size: value.size, body: await storage.get(value.link || value._id) };
+    }
+
     static async getRange(path: string, start: number, end: number) {
         const value = await StorageModel.coll.findOneAndUpdate(
             { path, autoDelete: null },

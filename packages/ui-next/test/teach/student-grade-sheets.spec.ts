@@ -61,6 +61,17 @@ const grades: TeachStudentExport = {
 };
 
 describe('studentGradeSheets', () => {
+  it('keeps issued labels and blank score cells for withdrawn questions and unknown historical maxima', () => {
+    const problems = [
+      { ...scored.problems[1], label: '2-1', score: null, maxScore: null, withdrawn: true as const },
+      { ...scored.problems[2], label: '2-2', score: 30, maxScore: null },
+    ];
+    const [, detail] = studentGradeSheets({ ...grades, students: [{ ...scored, problems }] });
+    expect(detail.rows[1].slice(-3)).toEqual([null, null, '已剔除 · 已答']);
+    expect(detail.rows[2][5]).toBe('2-2');
+    expect(detail.rows[2].slice(-3)).toEqual([30, null, '未答']);
+  });
+
   it('counts each roster member once and numbers only that student’s drawn questions in issued order', () => {
     const [summary, detail] = studentGradeSheets(grades);
     expect(summary.rows).toEqual([

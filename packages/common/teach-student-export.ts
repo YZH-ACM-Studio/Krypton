@@ -21,10 +21,13 @@ export interface TeachExportProblem {
     title: string;
     kind: ProblemKind;
     score: number | null;
-    maxScore: number;
+    /** Locked historical scores can lack a provable maximum. */
+    maxScore: number | null;
+    withdrawn?: true;
     status: 'unanswered' | 'answered' | 'judging' | 'grading';
     /** Returned exclusively for an authorized student paper export. */
     paper?: {
+        statementSource?: 'issued' | 'current';
         statement: string;
         options: string[] | null;
         answer: string | null;
@@ -33,6 +36,8 @@ export interface TeachExportProblem {
 }
 
 export interface TeachExportStudent {
+    /** Server read completion time of this student's batch. */
+    exportedAt?: string;
     uid: number;
     uname: string;
     studentId: string;

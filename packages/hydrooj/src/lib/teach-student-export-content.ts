@@ -1,10 +1,11 @@
 import {
-    isRecord, judgePointMaximum,
+    isRecord, judgePointMaximum, teachTypeOfContestRule,
     type ProblemKind, type TeachExportStudent,
 } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import problem from '../model/problem';
+import { bindIssuedPaperFiles } from './issued-paper-files';
 import { setProblemFact } from './set-problem-fact';
 import { publicStatement } from './teach-paper-statement';
 import type { TeachParticipant } from './teach-participants';
@@ -57,15 +58,21 @@ export function submittedCode(kind: ProblemKind, code: string): string {
     return Object.entries(body).map(([id, value]) => `【${id}】\n${value}`).join('\n\n');
 }
 
-export async function loadExportProblems(tdoc: Tdoc, pids: number[], includePaper: boolean): Promise<Map<number, ExportProblemInfo>> {
+export async function loadExportProblems(
+    tdoc: Tdoc, pids: number[], includePaper: boolean, capture = false,
+): Promise<Map<number, ExportProblemInfo>> {
     const ids = [...new Set(pids)];
     const allowed = new Set(tdoc.pids);
     for (const pid of ids) {
         if (!allowed.has(pid)) throw new ValidationError('pid', null, localizedErrorText`历史试卷中的题目 ${pid} 已不在本题目集，无法导出。`);
     }
     // getList produces the same student-safe config used by the workspace, including the public code surface.
-    const docs = await problem.getList(tdoc.domainId, ids, true, true,
-        includePaper ? ['docId', 'pid', 'title', 'problemKind', 'config', 'content'] : ['docId', 'pid', 'title', 'problemKind', 'config'], true);
+    const scope = includePaper ? { type: teachTypeOfContestRule(tdoc.rule), id: tdoc.docId.toHexString() } : null;
+    const docs = await problem.getList(tdoc.domainId, ids, true, true, [
+        'docId', 'pid', 'title', 'problemKind', 'config',
+        ...(scope ? ['content'] as const : []),
+        ...(scope && capture ? ['domainId', 'reference', 'additional_file'] as const : []),
+    ], true);
     const result = new Map<number, ExportProblemInfo>();
     for (const pid of ids) {
         const doc = docs[pid];
@@ -78,8 +85,9 @@ export async function loadExportProblems(tdoc: Tdoc, pids: number[], includePape
             title: doc.title,
             ...(doc.pid ? { displayPid: doc.pid } : {}),
             rawMax: judgePointMaximum(fact.kind, doc.config),
-            ...(includePaper ? publicStatement(pid, doc.content, doc.config) : { statement: '', options: null }),
+            ...(scope ? publicStatement(pid, doc.content, doc.config, scope) : { statement: '', options: null }),
         });
     }
+    if (scope && capture) await bindIssuedPaperFiles(tdoc.domainId, scope, docs, result);
     return result;
 }

@@ -21,6 +21,7 @@ let tables: Record<string, Document[]>;
 let codeReads: number;
 let directoryReads: number;
 let authCalls: string[];
+let changed = false;
 
 function matches(doc: Document, query: Document) {
     return Object.entries(query).every(([key, value]) => {
@@ -37,6 +38,17 @@ function matches(doc: Document, query: Document) {
 
 function collection(name: string) {
     return {
+        async bulkWrite(writes: { updateOne: { filter: { _id: string }; update: { $setOnInsert: Document }; upsert: true } }[]) {
+            assert.equal(name, 'contest.issuedStatements');
+            let matchedCount = 0;
+            for (const { updateOne: { filter, update, upsert } } of writes) {
+                assert.ok(upsert);
+                const row = update.$setOnInsert;
+                if (tables[name].some(({ _id }) => _id === filter._id)) matchedCount++;
+                else tables[name].push({ ...filter, ...row });
+            }
+            return { matchedCount, upsertedCount: writes.length - matchedCount };
+        },
         find(query: Document, { projection }: { projection?: Document } = {}) {
             assert.equal(query.domainId, domainId);
             if (name === 'record') {
@@ -48,7 +60,8 @@ function collection(name: string) {
                 async toArray() {
                     return tables[name].filter((row) => matches(row, query)).map((row) => {
                         if (!projection) return row;
-                        return Object.fromEntries(Object.entries(row).filter(([key]) => projection[key]));
+                        return Object.fromEntries(Object.entries(row).filter(([key]) => projection[key]
+                            || (key === 'journal' && projection['journal.rid'])));
                     });
                 },
             };
@@ -69,10 +82,12 @@ stub('model/set-round', { participantKey: (uid: number) => `u:${uid}` });
 stub('model/record', { __esModule: true, default: { coll: collection('record') } });
 stub('model/problem', { __esModule: true, default: {
     async getList(_domain: string, pids: number[]) {
-        const kinds = ['', 'programming', 'single', 'subjective', 'true_false', 'function'];
+        const kinds = ['', 'programming', 'single', 'subjective', 'true_false', 'function', 'single'];
         return Object.fromEntries(pids.map((pid) => [pid, {
-            docId: pid, pid: `P${pid}`, title: `题${pid}`, problemKind: kinds[pid], content: '图片 file://x.png',
-            config: { maxScore: 100, ...(pid === 2 ? { questions: [{ key: 'main', choices: ['一', '二'] }] } : {}),
+            domainId, docId: pid, pid: `P${pid}`, title: changed ? '改后题名' : `题${pid}`, problemKind: kinds[pid],
+            additional_file: [{ name: 'x.png', etag: changed ? 'new-image' : 'first-image' }],
+            content: changed ? '已更换题面' : '图片 file://x.png',
+            config: { maxScore: 100, ...(pid === 2 || pid === 6 ? { questions: [{ key: 'main', choices: changed ? ['二', '一'] : ['一', '二'] }] } : {}),
                 ...(pid === 5 ? { template: { source: 'PRIVATE', surface: [{ type: 'code', code: 'PUBLIC' }, { type: 'region', id: 'f' }] } } : {}) },
         }]));
     },
@@ -131,7 +146,22 @@ function submit(score: number, offset: number, extra: Document = {}) {
     return row;
 }
 
+function lockHistory(sourceRule: string, rid: ObjectId, total: number, journalIds: ObjectId[]) {
+    const sourceStatusId = new ObjectId();
+    Object.assign(tables['contest.rounds'][0], {
+        paperPids: [1], total,
+        legacy: { sourceRule, sourceStatusId, scoreLocked: true, incompleteHistory: true },
+        detail: { 1: { pid: 1, score: total, rid, acceptedAt: rid.getTimestamp() } },
+    });
+    tables['contest.answers'] = [];
+    tables['document.status'].push({
+        _id: sourceStatusId, domainId, docId: tid, uid: 8,
+        journal: journalIds.map((id) => ({ pid: 1, rid: id, status: STATUS.STATUS_ACCEPTED })),
+    });
+}
+
 beforeEach(() => {
+    changed = false;
     config = createDraftConfig('exam');
     config.publication = 'published';
     permissions = new Set(['view_grades', 'view_roster', 'export_student_papers']);
@@ -148,11 +178,42 @@ beforeEach(() => {
         'contest.rounds': [{ domainId, tid, participantKey: 'u:8', _id: roundId, state: 'closed', roundNo: 1,
             paperPids: [1, 2, 3, 4], startedAt: date(0), closedAt: date(40), total: 999, issuedWithPaperPoints: true }],
         'contest.answers': [{ domainId, roundId, pid: 2, body: { main: 'B' }, version: 1, acceptedAt: date(3), rawScore: 100 }],
+        'contest.answerOperations': [],
+        'contest.issuedStatements': [],
+        'document.status': [],
         record: [],
     };
 });
 
 describe('teacher student export', () => {
+    it('retains issued text and option order, marks older papers and rejects incomplete or damaged editions', async () => {
+        const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        const round = tables['contest.rounds'][0];
+        const doc = tdoc as import('../src/interface').Tdoc;
+        const original = await captureIssuedStatements(doc, round.paperPids);
+        assert.deepEqual(await captureIssuedStatements(doc, round.paperPids), original);
+        const archive = tables['contest.issuedStatements'];
+        assert.equal(archive.length, 4);
+        assert.ok(archive.every((entry) => !('config' in entry) && !('answer' in entry)));
+        changed = true;
+        const old = (await run({ kind: 'papers' })).students[0].problems[1];
+        assert.equal(old.paper?.statementSource, 'current');
+        assert.deepEqual(old.paper?.options, ['二', '一']);
+        round.issuedStatements = original;
+        const first = (await run({ kind: 'papers' })).students[0].problems[1];
+        assert.equal(first.title, '题2');
+        assert.equal(first.paper?.statementSource, 'issued');
+        assert.deepEqual(first.paper?.options, ['一', '二']);
+        assert.match(first.paper!.statement, new RegExp(`^图片 /teach/exam/${tid}/paper/2/edition/[a-f0-9]{64}/file/x[.]png$`));
+        assert.ok(!first.paper!.statement.includes('first-image'));
+        assert.equal(first.paper?.answer, 'B');
+        round.issuedStatements = {};
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
+        round.issuedStatements = original;
+        archive[0].statement = 'changed';
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
+        assert.ok((await run({ kind: 'grades' })).students[0].problems.every((item) => !item.paper));
+    });
     it('uses the issued paper and actual score, masks grades and keeps unopened accounts out of detail', async () => {
         submit(100, 1);
         submit(40, 2);
@@ -214,7 +275,7 @@ describe('teacher student export', () => {
         assert.equal(choice.displayPid, 'P2');
         assert.equal(choice.paper?.answer, 'B');
         assert.deepEqual(choice.paper?.options, ['一', '二']);
-        assert.equal(choice.paper?.statement, '图片 /p/2/file/x.png');
+        assert.equal(choice.paper?.statement, `图片 /teach/exam/${tid}/paper/2/file/x.png`);
         assert.equal(program.score, 20);
         assert.equal(program.paper?.submissions[0].score, 8);
         assert.equal(program.paper?.submissions[0].code, 'source 2');
@@ -283,5 +344,103 @@ describe('teacher student export', () => {
         await assert.rejects(run({ kind: 'papers' }), ValidationError);
         submit(100, 1, { uid: 9 });
         await assert.rejects(run({ kind: 'papers' }), /teach_export_round_scope/);
+    });
+
+    it('retains withdrawn answers and their original labels without including them in either total', async () => {
+        tdoc.pids.push(6);
+        tdoc.setPoints[6] = { points: 20, rawMax: 100 };
+        tdoc.setPoints[2].excluded = true;
+        tdoc.setPoints[1].excluded = true;
+        tables['contest.rounds'][0].paperPids = [2, 6, 1];
+        tables['contest.answers'].push({ domainId, roundId, pid: 6, body: { main: 'A' }, version: 1, acceptedAt: date(4), rawScore: 50 });
+        submit(100, 1);
+        for (const kind of ['grades', 'papers']) {
+            const [student] = (await run({ kind })).students;
+            assert.deepEqual([student.total, student.maxScore], [10, 20]);
+            assert.deepEqual(student.problems.map((item) => [item.label, item.status, item.score, item.maxScore, item.withdrawn]), [
+                ['2-1', 'answered', null, null, true], ['2-2', 'answered', 10, 20, undefined], ['7-1', 'answered', null, null, true],
+            ]);
+            if (kind === 'papers') {
+                assert.equal(student.problems[0].paper?.answer, 'B');
+                assert.equal(student.problems[1].paper?.answer, 'A');
+                const code = student.problems[2].paper?.submissions[0];
+                assert.deepEqual([code?.code, code?.score], ['source 1', null]);
+            }
+        }
+    });
+
+    it('does not substitute an older record when the newer one survives only in locked detail or journal', async () => {
+        const first = submit(20, 1);
+        const missing = new ObjectId();
+        lockHistory('ioi', missing, 80, [first._id, missing]);
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+        tables['contest.rounds'][0].detail[1].rid = first._id;
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+        assert.equal(codeReads, 0);
+        tables['document.status'][0].journal[1].status = STATUS.STATUS_CANCELED;
+        const [student] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.equal(student.problems[0].paper?.submissions[0].code, 'source 1');
+        tables['document.status'][0].uid = 9;
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), /teach_export_journal_scope/);
+    });
+
+    it('preserves the locked points while omitting an unverifiable maximum in both exports', async () => {
+        const row = submit(30, 1);
+        lockHistory('exam', row._id, 30, [row._id]);
+        tdoc.setPoints[1] = { points: 15, rawMax: 15, excluded: true };
+        for (const kind of ['grades', 'papers']) {
+            const [student] = (await run({ kind })).students;
+            const [problem] = student.problems;
+            assert.deepEqual([student.total, student.maxScore, problem.score, problem.maxScore, problem.withdrawn],
+                [30, null, 30, null, undefined]);
+        }
+        tables['contest.rounds'][0].maxPoints = 100;
+        const [retained] = (await run({ kind: 'grades' })).students;
+        assert.equal(retained.maxScore, 100);
+        assert.equal(retained.problems[0].maxScore, null);
+    });
+
+    it('attributes a locked strict IOI result to its original contributors and checks their weighted sum', async () => {
+        const task = (score: number) => ({ score, status: STATUS.STATUS_ACCEPTED });
+        const first = submit(60, 1, { subtasks: { a: task(60), b: task(0) } });
+        const second = submit(40, 2, { subtasks: { a: task(0), b: task(40) } });
+        tdoc.score = { 1: 50 };
+        lockHistory('strictioi', second._id, 50, [first._id, second._id]);
+        const [student] = (await run({ kind: 'papers' })).students;
+        const [problem] = student.problems;
+        assert.equal(problem.score, 50);
+        assert.deepEqual(problem.paper?.submissions.map((row) => [row.code, row.subtasks, row.score]), [
+            ['source 1', ['a'], 30], ['source 2', ['b'], 20],
+        ]);
+        const [latest] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.equal(latest.problems[0].score, 50);
+        assert.deepEqual(latest.problems[0].paper?.submissions.map((row) => [row.code, row.score]), [['source 2', 20]]);
+        tables.record[0].subtasks.a.score = 30;
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
+        tables.record.shift();
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
+    });
+
+    it('waits for a complete official save only in the requested domain, set, round and participant', async () => {
+        const round = tables['contest.rounds'][0];
+        Object.assign(round, { state: 'open', closedAt: null, startedAt: new Date() });
+        tdoc.endAt = new Date(Date.now() + 60_000);
+        tables['contest.answers'] = [];
+        const operation = { domainId, tid, roundId, participantKey: 'u:8', state: 'pending' };
+        tables['contest.answerOperations'].push(
+            { ...operation, domainId: 'elsewhere' }, { ...operation, tid: new ObjectId() },
+            { ...operation, roundId: new ObjectId() }, { ...operation, participantKey: 'u:9' },
+        );
+        assert.equal((await run({ kind: 'grades' })).students[0].total, 0);
+        tables['contest.answerOperations'].push(operation);
+        await assert.rejects(run({ kind: 'grades' }), ValidationError);
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+        assert.equal(operation.state, 'pending');
+        assert.equal(tables['contest.answers'].length, 0);
+        assert.equal(codeReads, 0);
+        tables['contest.answers'].push({ domainId, roundId, pid: 2, body: { main: 'B' }, version: 1, acceptedAt: date(3), rawScore: 100 });
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
+        operation.state = 'complete';
+        assert.equal((await run({ kind: 'grades' })).students[0].total, 70);
     });
 });

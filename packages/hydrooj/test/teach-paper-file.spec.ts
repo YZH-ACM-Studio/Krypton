@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { after, beforeEach, describe, it } from 'node:test';
+import { PRIV } from '@hydrooj/common';
+import { route } from '@hydrooj/framework/decorators';
+import { Types } from '@hydrooj/framework/validator';
+import { ObjectId } from 'mongodb';
+import { NotFoundError, PermissionError, ProblemStructureConflictError } from '../src/error';
+import type { Tdoc } from '../src/interface';
+import { teachRoutes } from './helpers/teach-routes';
+
+const domainId = 'course';
+const id = new ObjectId();
+const actor = { _id: 8, hasPerm: () => false, hasPriv: () => false };
+const container = { domainId, docId: id, _id: id, owner: 9, rule: 'exam', pids: [1, 2] };
+const localFile = { name: '图.png', etag: 'original' };
+const libraryFile = { name: 'figure.webp', etag: 'original' };
+const files = new Map<string, Record<string, unknown>>([
+    ['course/1', { domainId, docId: 1, hidden: true, additional_file: [localFile], data: [{ name: 'case.in' }] }],
+    ['course/2', { domainId, docId: 2, hidden: true, reference: { domainId: 'library', pid: 7 } }],
+    ['library/7', { domainId: 'library', docId: 7, hidden: true, additional_file: [libraryFile] }],
+]);
+const reads: string[] = [];
+const downloads: string[] = [];
+const editions: string[] = [];
+let storedEtag = 'original';
+let active = true;
+
+const cache = new Map<string, NodeModule | undefined>();
+function stub(path: string, exports: unknown) {
+    const key = require.resolve(`../src/${path}.ts`);
+    cache.set(key, require.cache[key]);
+    require.cache[key] = { id: key, filename: key, loaded: true, exports } as NodeModule;
+}
+stub('service/server', { Handler: class {}, route, Types });
+stub('model/contest', { RULES: { exam: {} }, get: async () => container });
+stub('model/training', { get: async () => ({ ...container, kind: 'problem_set', dag: [{ pids: [2] }] }) });
+stub('model/teach-collaborator', {
+    teachCollaboratorDocTypeFor: (type: string) => type === 'practice' ? 40 : 30,
+    getForUser: async () => ({ active, uid: actor._id, capabilities: ['view_set'] }),
+});
+stub('model/problem', { __esModule: true, default: {
+    async getList(domain: string, pids: number[], _view: boolean, _fail: boolean, projection: string[]) {
+        reads.push(`${domain}:${pids.join(',')}`);
+        assert.ok(projection.includes('additional_file'));
+        return Object.fromEntries(pids.map((pid) => [pid, {
+            ...files.get(`${domain}/${pid}`), title: '题', problemKind: 'programming', config: { maxScore: 100 },
+            content: pid === 1 ? '![图](file://%E5%9B%BE.png)' : '![图](file://figure.webp)',
+        }]));
+    },
+    async get(domain: string, pid: number, projection: string[]) {
+        assert.ok(projection.every((key) => ['domainId', 'docId', 'additional_file', 'reference'].includes(key)));
+        const key = `${domain}/${pid}`;
+        reads.push(key);
+        return files.get(key);
+    },
+} });
+global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
+stub('model/oplog', { log: async () => undefined });
+stub('model/schedule', {});
+stub('model/system', {});
+stub('service/db', { __esModule: true, default: { collection: () => ({
+    async findOneAndUpdate(query: { path: string; autoDelete: null; etag?: string }) {
+        assert.equal(query.autoDelete, null);
+        if (query.etag !== undefined) {
+            editions.push(query.etag);
+            if (query.etag !== storedEtag) return null;
+            return { _id: 'current', link: 'issued-blob', size: 5 };
+        }
+        return { _id: query.path, size: 5 };
+    },
+}) } });
+stub('service/storage', { __esModule: true, default: {
+    async get(key: string) { downloads.push(key); return Buffer.from('image'); },
+} });
+after(() => {
+    for (const [key, old] of cache) {
+        if (old) require.cache[key] = old;
+        else delete require.cache[key];
+    }
+});
+
+const { routeNamed } = teachRoutes<{ get(args: { domainId: string }): Promise<void> }>(require('../src/handler/teach-paper-file.ts'));
+const { loadExportProblems } = require('../src/lib/teach-student-export-content') as typeof import('../src/lib/teach-student-export-content');
+async function capture() {
+    const docs = await loadExportProblems(container as Tdoc, [1, 2], true, true);
+    return Array.from(docs.values(), ({ statement }) => {
+        const match = statement.match(/\/edition\/([a-f0-9]{64}|unverified)\/file\//);
+        assert.ok(match, statement);
+        assert.doesNotMatch(statement, /original|library/);
+        return match[1];
+    });
+}
+async function download(params: Record<string, string> = {}, domain = domainId) {
+    const entry = routeNamed(params.edition ? 'teach_issued_paper_file' : 'teach_paper_file');
+    assert.equal(entry.path, params.edition
+        ? '/teach/:type/:id/paper/:pid/edition/:edition/file/:filename' : '/teach/:type/:id/paper/:pid/file/:filename');
+    assert.deepEqual(entry.extras, [PRIV.PRIV_USER_PROFILE]);
+    const headers = new Map<string, string>();
+    await entry.HandlerClass.prototype.get.call({
+        user: actor,
+        domain: { _id: domain },
+        request: {
+            params: { type: 'exam', id: id.toHexString(), pid: '1', filename: '图.png', ...params },
+            query: { type: 'testdata', domainId: 'other' },
+        },
+        response: { addHeader(key: string, value: string) { headers.set(key, value); } },
+    }, { domainId: domain });
+    assert.equal(headers.get('Cache-Control'), 'private, no-store');
+}
+
+describe('teacher paper attachments', () => {
+    beforeEach(() => {
+        active = true;
+        storedEtag = 'original';
+        localFile.etag = 'original';
+        libraryFile.etag = 'original';
+        reads.length = 0;
+        downloads.length = 0;
+        editions.length = 0;
+    });
+    it('pins the local and referenced images, rejecting same-name replacements before reading their bytes', async () => {
+        const [local, reference] = await capture();
+        assert.deepEqual(reads, ['course:1,2', 'library:7']);
+        await download({ edition: local });
+        await download({ edition: reference, pid: '2', filename: 'figure.webp' });
+        localFile.etag = 'new';
+        libraryFile.etag = 'new';
+        await assert.rejects(download({ edition: local }), ProblemStructureConflictError);
+        await assert.rejects(download({ edition: reference, pid: '2', filename: 'figure.webp' }), ProblemStructureConflictError);
+        assert.deepEqual(editions, ['original', 'original']);
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
+    it('rejects a changed storage object even when the problem metadata still names the issued version', async () => {
+        const [edition] = await capture();
+        storedEtag = 'replacement';
+        await assert.rejects(download({ edition }), ProblemStructureConflictError);
+        assert.deepEqual(editions, ['original']);
+        assert.deepEqual(downloads, []);
+    });
+    it('allows issuance without legacy metadata but refuses to substitute a later file', async () => {
+        localFile.etag = '';
+        const [edition] = await capture();
+        assert.equal(edition, 'unverified');
+        localFile.etag = 'late';
+        await assert.rejects(download({ edition }), ProblemStructureConflictError);
+        assert.deepEqual(downloads, []);
+    });
+    it('serves listed statement files to a paper viewer and rechecks their current grant', async () => {
+        await download();
+        active = false;
+        await assert.rejects(download(), PermissionError);
+        assert.deepEqual(reads, ['course/1']);
+        assert.deepEqual(downloads, ['problem/course/1/additional_file/图.png']);
+    });
+    it('checks the requested container and its own question list before reading a problem', async () => {
+        await assert.rejects(download({}, 'different'), NotFoundError);
+        await assert.rejects(download({ id: new ObjectId().toHexString() }), NotFoundError);
+        await assert.rejects(download({ type: 'homework' }), NotFoundError);
+        await assert.rejects(download({ pid: '3' }), NotFoundError);
+        await assert.rejects(download({ type: 'practice' }), NotFoundError);
+        assert.deepEqual(reads, []);
+        assert.deepEqual(downloads, []);
+    });
+    it('resolves an authorized practice reference through its own source document', async () => {
+        await download({ type: 'practice', pid: '2', filename: 'figure.webp' });
+        assert.deepEqual(reads, ['course/2', 'library/7']);
+        assert.deepEqual(downloads, ['problem/library/7/additional_file/figure.webp']);
+    });
+    it('rejects invalid names, missing attachments and test files', async () => {
+        await assert.rejects(download({ filename: 'nested/name.png' }), { name: 'ValidationError' });
+        await assert.rejects(download({ filename: 'missing.png' }), NotFoundError);
+        await assert.rejects(download({ filename: 'case.in' }), NotFoundError);
+        assert.deepEqual(downloads, []);
+    });
+});

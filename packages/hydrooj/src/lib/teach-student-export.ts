@@ -76,5 +76,5 @@ export async function buildStudentExport(
         : await legacyStudentExports(tdoc, participants, request, now);
     // Match the numbering actually shown in the student's workspace.
     for (const student of students) student.problems = numberProblems(student.problems, !config && type === 'oi');
-    return { kind: request.kind, round: request.round, title: tdoc.title, exportedAt: now.toISOString(), groups, students };
+    return { kind: request.kind, round: request.round, title: tdoc.title, exportedAt: new Date().toISOString(), groups, students };
 }

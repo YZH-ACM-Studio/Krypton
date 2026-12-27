@@ -482,6 +482,7 @@ const contestStub = {
 
 const homeworkPath = require.resolve('../src/handler/homework.ts');
 const isolatedHelpers = new Set([
+    '../src/lib/legacy-paper-start.ts',
     '../src/lib/set-student-state.ts', '../src/lib/set-publish-facts.ts',
     '../src/lib/set-participation-access.ts', '../src/lib/container-visibility.ts',
 ].map((request) => require.resolve(request)));
@@ -521,6 +522,31 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         };
     }
     if (request === '../model/contest') return contestStub;
+    if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === './issued-paper') {
+            return {
+                captureIssuedStatements: async (_doc: unknown, pids: number[]) =>
+                    Object.fromEntries(pids.map((pid) => [pid, `issued-${pid}`])),
+            };
+        }
+        if (request === '../model/document') {
+            return {
+                TYPE_CONTEST: 30,
+                collStatus: {
+                    async updateOne(filter: Record<string, unknown>, { $set }: {
+                        $set: { startAt: Date; issuedPaperPids: number[]; issuedStatements: Record<number, string> };
+                    }) {
+                        expect(filter.domainId).to.equal(DOMAIN);
+                        expect(filter.uid).to.equal(STUDENT_UID);
+                        expect(Object.keys($set.issuedStatements)).to.have.members(currentHomework.pids.map(String));
+                        expect($set.issuedPaperPids).to.deep.equal(currentHomework.pids);
+                        status.startAt = $set.startAt;
+                        return { matchedCount: 1 };
+                    },
+                },
+            };
+        }
+    }
     if (request === '../model/oplog' || request === '../lib/set-basic-edit') return {};
     if (request === '../model/set-round') return roundStub;
     if (request === './course-exam-gate') return { async assertCourseExamWatchGate() { return undefined; } };

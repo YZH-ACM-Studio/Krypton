@@ -110,6 +110,8 @@ interface StatusWrite {
     tid: unknown;
     uid: number;
     startAt: Date | null;
+    issuedPaperPids?: number[];
+    issuedStatements?: Record<number, string>;
 }
 
 interface TestUser {
@@ -508,6 +510,38 @@ function homeworkLoadStub(request: string): unknown {
 
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+    if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === './issued-paper') {
+            return { captureIssuedStatements: async (doc: HomeworkDoc, pids: number[]) => {
+                expect(doc.domainId).to.equal(DOMAIN);
+                expect(pids).to.deep.equal(doc.pids);
+                return Object.fromEntries(pids.map((pid) => [pid, `issued-${pid}`]));
+            } };
+        }
+        if (request === '../model/document') {
+            return {
+                TYPE_CONTEST: 30,
+                collStatus: {
+                    async updateOne(filter: Record<string, unknown>, { $set }: {
+                        $set: Pick<StatusWrite, 'startAt' | 'issuedStatements' | 'issuedPaperPids'>;
+                    }) {
+                        expect(filter).to.deep.equal({
+                            domainId: DOMAIN, docType: 30, docId: homeworkId, uid: UID, attend: 1,
+                            startAt: null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false },
+                            'journal.0': { $exists: !$set.issuedStatements },
+                        });
+                        if (!status.attend || status.startAt || Boolean(status.journal?.length) === Boolean($set.issuedStatements)) {
+                            return { matchedCount: 0 };
+                        }
+                        setCalls.push({ domainId: DOMAIN, tid: homeworkId, uid: UID, ...$set });
+                        status.startAt = $set.startAt;
+                        return { matchedCount: 1 };
+                    },
+                    async findOne() { return { startAt: status.startAt }; },
+                },
+            };
+        }
+    }
     if (request === '../model/document') return { TYPE_CONTEST: 30, coll: { findOneAndUpdate: async () => ({}) } };
     if (parent?.filename.endsWith('/lib/set-paper-edit.ts') && request === '../service/db') {
         return { collection: () => ({ find: () => ({ toArray: async () => [] }) }) };
@@ -1006,6 +1040,27 @@ describe('homework personal limit', { concurrency: false }, () => {
         expect(setCalls.length).to.equal(1);
         expect(started instanceof Date).to.equal(true);
         expect(setCalls[0]?.domainId).to.equal(DOMAIN);
+        expect(setCalls[0]?.issuedStatements).to.deep.equal({ 3: 'issued-3' });
+    });
+
+    it('retains the same issued edition when concurrent starts race for one homework clock', async () => {
+        currentHomework = openHomework({ pids: [12, 3] });
+        const views = await Promise.all([tryStart(), tryStart()]);
+        expect(views.map((view) => view.text)).to.deep.equal(['', '']);
+        expect(setCalls.length).to.equal(1);
+        expect(setCalls[0].issuedStatements).to.deep.equal({ 3: 'issued-3', 12: 'issued-12' });
+        expect(setCalls[0].issuedPaperPids).to.deep.equal([12, 3]);
+        expect(status.startAt).to.equal(setCalls[0].startAt);
+    });
+
+    it('does not attribute a current edition to earlier untimed submissions without a clock', async () => {
+        currentHomework = openHomework({ duration: undefined });
+        status = { attend: 1, journal: [{ pid: 3, rid: new ObjectId(), status: 1, score: 100 }] };
+        await readDetail();
+        expect(setCalls.length).to.equal(1);
+        expect(setCalls[0].issuedStatements).to.equal(undefined);
+        expect(setCalls[0].issuedPaperPids).to.equal(undefined);
+        expect(status.startAt).to.equal(setCalls[0].startAt);
     });
 
     it('starts a personal attempt once and leaves the clock on the next start', async () => {
@@ -1016,6 +1071,7 @@ describe('homework personal limit', { concurrency: false }, () => {
         expect(started instanceof Date).to.equal(true);
         expect(setCalls[0]?.domainId).to.equal(DOMAIN);
         expect(setCalls[0]?.uid).to.equal(UID);
+        expect(setCalls[0]?.issuedStatements).to.deep.equal({ 3: 'issued-3' });
         expect(String(setCalls[0]?.tid)).to.equal(homeworkId.toHexString());
         expect(attendCalls.some((call) => call.startsWith(`${DOMAIN}:`))).to.equal(false);
         expect(backCalls.length).to.equal(1);

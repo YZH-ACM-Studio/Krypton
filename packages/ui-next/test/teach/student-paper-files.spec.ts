@@ -49,6 +49,29 @@ async function documentXml(file: ZipDownloadTarget) {
 }
 
 describe('student paper Word exports', () => {
+  it('uses each batch time, flags unverifiable editions and never scores withdrawn answers', async () => {
+    const row = student(15, { exportedAt: '2026-12-27T17:03:35Z' });
+    const [locked, withdrawn] = row.problems;
+    Object.assign(locked, { score: 30, maxScore: null });
+    Object.assign(withdrawn, { label: '2-1', score: null, maxScore: null, withdrawn: true });
+    const [file] = await buildStudentPaperFiles(papers(row));
+    const xml = await documentXml(file);
+    expect(xml).toContain('01:03:35');
+    expect(xml).toContain('题面和选项取自当前题库');
+    expect(xml).toContain('本题得分 30');
+    expect(xml).not.toContain('本题得分 30/');
+    expect(xml).toContain('2-1. 选择');
+    expect(xml).toContain('已剔除，不计分');
+    expect(xml).toContain('>B<');
+    expect(xml).not.toContain('待出分');
+    for (const item of row.problems) {
+      if (!item.paper) throw new Error('missing paper');
+      item.paper.statementSource = 'issued';
+    }
+    const [issued] = await buildStudentPaperFiles(papers(row));
+    expect(await documentXml(issued)).not.toContain('题面和选项取自当前题库');
+  });
+
   it('packs each student once per matching group, skips unstarted students and reuses identical bytes', async () => {
     const data = papers(
       student(11, { groupIds: ['a', 'b', 'a'] }),

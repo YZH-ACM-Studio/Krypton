@@ -952,6 +952,9 @@ export interface ContestStat extends Record<string, any> {
     unrank?: boolean;
     /** Exam-rule personal paper. Frozen with `startAt`; missing means not drawn. */
     examPaperPids?: number[];
+    /** Teacher export only. The order and public statement references are written together at issue. */
+    issuedPaperPids?: number[];
+    issuedStatements?: Record<number, string>;
     /** Exam-rule paper completion. Written only by `finalizePaperForUser`. */
     paperFinalizedAt?: Date;
     /** Exam-rule finalize count. Survives a retake clear. Missing + finalized = 1. */

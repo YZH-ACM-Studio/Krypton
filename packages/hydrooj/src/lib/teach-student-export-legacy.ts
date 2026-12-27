@@ -1,7 +1,7 @@
 import yaml from 'js-yaml';
 import { ObjectId } from 'mongodb';
 import {
-    codeScoreBreakdown, EXAM_ATTEMPT_PENDING_STATUSES, LEGACY_CONTEST_RULES, paperProblemMaximum, proveLegacyRound,
+    codeScoreBreakdown, EXAM_ATTEMPT_PENDING_STATUSES, isExamPaperDrawEnabled, LEGACY_CONTEST_RULES, paperProblemMaximum, proveLegacyRound,
     resolveExamPaperPids, scaleByContestProblemScore, STATUS,
     type TeachExportProblem, type TeachExportStudent, type TeachStudentExportRequest,
 } from '@hydrooj/common';
@@ -12,6 +12,10 @@ import * as document from '../model/document';
 import { coll as draftCollection, type PaperDraft } from '../model/paper-draft';
 import record from '../model/record';
 import { examStatusAcceptsJournalRid } from './exam-paper';
+import { restoreIssuedStatements } from './issued-paper';
+import { resolveLegacyIssuedPids } from './legacy-paper-start';
+import { canonicalJson } from './homework-kind-submit';
+import { setRecordAcceptedAt } from './set-judged-attempts';
 import type { TeachParticipant } from './teach-participants';
 import {
     exportIdentity, formatExportAnswer, loadExportProblems, submittedCode, unstartedStudent, type ExportProblemInfo,
@@ -34,6 +38,8 @@ interface LegacyStatus {
     examJournalAfter?: ObjectId;
     examAttemptsUsed?: number;
     examPaperPids?: number[];
+    issuedStatements?: Record<number, string>;
+    issuedPaperPids?: number[];
     detail?: Record<number, Detail>;
     journal?: Pick<Detail, 'pid' | 'status' | 'rid'>[];
     score?: number;
@@ -41,8 +47,8 @@ interface LegacyStatus {
 }
 
 type Fact = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'status' | 'score' | 'manualPending' | 'subtasks'>;
-type Body = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'code' | 'lang' | 'files'>;
-type Saved = Pick<PaperDraft, 'uid' | 'pid' | 'answers' | 'contentAcceptedAt' | 'updatedAt'>;
+type Body = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'code' | 'lang' | 'files' | 'setAcceptedAt'>;
+type Saved = Pick<PaperDraft, 'uid' | 'pid' | 'answers' | 'submittedAnswers' | 'contentAcceptedAt' | 'createdAt' | 'updatedAt'>;
 interface Selection { fact: Fact; subtasks: string[]; score: number | null }
 
 function pending(item: Fact | Detail) {
@@ -113,6 +119,27 @@ function missingRecord(uid: number, pid: number) {
     return new ValidationError('record', null, localizedErrorText`用户 ${uid} 的题目 ${pid} 缺少对应的正式提交正文，无法生成完整答卷。`);
 }
 
+function preferSavedAnswer(tdoc: Tdoc, body: Body, saved: Saved, submitted: unknown): boolean {
+    const snapshot = canonicalJson(submitted);
+    if (canonicalJson(saved.answers) === snapshot) return true;
+
+    // Old record IDs have second precision. Locking, grading and marking a submission also touch updatedAt.
+    const earliest = +setRecordAcceptedAt(body._id, body.setAcceptedAt);
+    const latest = body.setAcceptedAt === undefined ? earliest + 999 : earliest;
+    const savedBy = saved.contentAcceptedAt ?? saved.updatedAt;
+    const savedSince = saved.contentAcceptedAt ?? saved.createdAt;
+    if (savedBy instanceof Date && +savedBy < earliest) return false;
+    if (savedSince instanceof Date && +savedSince > latest) return true;
+
+    // Homework kind-submit snapshots the exact saved answers it consumed. A differing current
+    // answer supersedes that snapshot only when the snapshot belongs to the last official record.
+    if (tdoc.rule === 'homework' && saved.submittedAnswers && canonicalJson(saved.submittedAnswers) === snapshot) return true;
+    logger.error('legacy export domain=%s tid=%s uid=%d pid=%d rid=%s stage=restore-answer reason=ambiguous_order',
+        tdoc.domainId, tdoc.docId, body.uid, body.pid, body._id);
+    throw new ValidationError('answers', null,
+        localizedErrorText`用户 ${body.uid} 的题目 ${body.pid} 缺少可核实的保存时间或提交快照，无法确定最后一次作答。`);
+}
+
 function exportProblem(
     tdoc: Tdoc, status: LegacyStatus, pid: number, info: ExportProblemInfo,
     attempts: Fact[], selection: Selection[], saved: Saved | undefined, bodies: Map<string, Body>, request: TeachStudentExportRequest,
@@ -142,11 +169,12 @@ function exportProblem(
                 rid: body._id.toHexString(), lang: body.lang, code: submittedCode(info.kind, body.code),
                 score, subtasks,
             });
-        } else if (request.round !== 'latest' || !saved?.contentAcceptedAt || saved.contentAcceptedAt <= body._id.getTimestamp()) {
+        } else {
             // Homework/exam submissions store plain subjective text, region JSON, or a YAML map of objective answers.
-            const answer = info.kind === 'subjective' ? body.code : info.kind === 'program_fill'
+            const answer = info.kind === 'subjective' ? { main: body.code } : info.kind === 'program_fill'
                 ? JSON.parse(body.code) : yaml.load(body.code, { schema: yaml.FAILSAFE_SCHEMA });
-            paper.answer = formatExportAnswer(info.kind, answer);
+            const submitted = formatExportAnswer(info.kind, answer);
+            paper.answer = request.round === 'latest' && saved && preferSavedAnswer(tdoc, body, saved, answer) ? savedAnswer : submitted;
         }
     }
     problem.paper = paper;
@@ -156,7 +184,9 @@ function exportProblem(
 function readRound(input: Parameters<typeof proveLegacyRound>[0], tdoc: Tdoc, status: LegacyStatus) {
     try {
         const round = proveLegacyRound(input);
-        return round ? { round, pids: resolveExamPaperPids(tdoc, status) } : null;
+        if (!round) return null;
+        const expected = resolveExamPaperPids(tdoc, status);
+        return { round, pids: resolveLegacyIssuedPids(expected, status, isExamPaperDrawEnabled(tdoc)) };
     } catch (error) {
         if (!(error instanceof TypeError)) throw error;
         logger.error('legacy export domain=%s tid=%s uid=%d stage=restore-paper reason=%s',
@@ -178,6 +208,7 @@ export async function legacyStudentExports(
     }).project<LegacyStatus>({
         uid: 1, startAt: 1, paperFinalizedAt: 1, examJournalAfter: 1, examAttemptsUsed: 1,
         examPaperPids: 1, detail: 1, score: 1, penaltyScore: 1,
+        issuedPaperPids: 1, issuedStatements: 1,
         ...(includePaper && request.round === 'latest' ? { 'journal.pid': 1, 'journal.status': 1, 'journal.rid': 1 } : {}),
     }).toArray();
     const statuses = new Map(rows.map((row) => [row.uid, row]));
@@ -199,7 +230,10 @@ export async function legacyStudentExports(
             ...(includePaper && rule === 'strictioi' ? { subtasks: 1 } : {}),
         }).toArray(),
         rule === 'homework' || rule === 'exam' ? draftCollection.find({ domainId, tid, ...scope, answers: { $exists: true } })
-            .project<Saved>({ uid: 1, pid: 1, answers: 1, contentAcceptedAt: 1, updatedAt: 1 }).toArray() : [],
+            .project<Saved>({
+                uid: 1, pid: 1, answers: 1, contentAcceptedAt: 1, updatedAt: 1,
+                ...(includePaper && request.round === 'latest' ? { createdAt: 1, submittedAnswers: 1 } : {}),
+            }).toArray() : [],
     ]);
     const byUser = Map.groupBy(facts.filter((fact) => examStatusAcceptsJournalRid(statuses.get(fact.uid), fact._id)), (fact) => fact.uid);
     const drafts = Map.groupBy(draftRows, (draft) => draft.uid);
@@ -240,13 +274,13 @@ export async function legacyStudentExports(
     const pids = [...new Set(issued.flatMap((row) => row ? row.items.map(({ pid }) => pid) : []))];
     if (!pids.length) return students.map(unstartedStudent);
     const [info, texts]: [Map<number, ExportProblemInfo>, Body[]] = await Promise.all([
-        loadExportProblems(tdoc, pids, includePaper),
+        loadExportProblems(tdoc, pids, includePaper && rows.some((row) => row.issuedStatements === undefined)),
         selectedIds.length ? record.getMulti(domainId, { ...official, _id: { $in: selectedIds } })
-            .project<Body>({ _id: 1, uid: 1, pid: 1, code: 1, lang: 1, 'files.code': 1 }).toArray() : [],
+            .project<Body>({ _id: 1, uid: 1, pid: 1, code: 1, lang: 1, 'files.code': 1, setAcceptedAt: 1 }).toArray() : [],
     ]);
     const bodies = new Map<string, Body>();
     for (const body of texts) bodies.set(body._id.toHexString(), body);
-    return students.map((student, i) => {
+    const result = students.map((student, i) => {
         const row = issued[i];
         if (!row) return unstartedStudent(student);
         const { status, round, items } = row;
@@ -258,7 +292,16 @@ export async function legacyStudentExports(
         }
         return {
             ...exportIdentity(student), roundNo: round.roundNo, state: round.state, total: total ?? 0,
-            maxScore: problems.reduce((sum, problem) => sum + problem.maxScore, 0), problems,
+            maxScore: problems.reduce((sum, problem) => {
+                if (problem.maxScore === null) throw new ValidationError('score');
+                return sum + problem.maxScore;
+            }, 0), problems,
         };
     });
+    if (includePaper) {
+ await restoreIssuedStatements(tdoc, result.map((student) => ({
+        issuedStatements: statuses.get(student.uid)?.issuedStatements, problems: student.problems,
+    })));
+}
+    return result;
 }

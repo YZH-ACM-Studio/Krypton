@@ -10,6 +10,7 @@ import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
 import { localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
 import type { ProblemDict, RecordDoc, Tdoc } from '../interface';
+import { captureIssuedStatements, registerIssuedStatements } from '../lib/issued-paper';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer, validateSetAnswerPrecheck } from '../lib/set-answer-grading';
 import { setValidationError } from '../lib/set-config-error';
@@ -37,6 +38,7 @@ export interface RoundDoc extends ScoredSetRound {
     tid: ObjectId;
     participantKey: string;
     openSlot?: string;
+    issuedStatements?: Record<number, string>;
     legacy?: {
         sourceRule: string;
         sourceStatusId: ObjectId;
@@ -330,7 +332,9 @@ export async function openOrResumeRound(input: {
 }): Promise<RoundDoc> {
     const key = participantKey(input.uid, input.contestTeamId);
     return withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
-        const existing = await settleParticipantRounds(input.domainId, input.tid, input.uid, input.contestTeamId, input.now);
+        const { rounds: existing, tdoc } = await settleParticipant(input.domainId, input.tid, input.uid, {
+            contestTeamId: input.contestTeamId, now: input.now,
+        });
         let decision: ReturnType<typeof planRoundStart>;
         try {
             decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: input.now }, existing,
@@ -354,6 +358,9 @@ export async function openOrResumeRound(input: {
             ...(input.issuedWithPaperPoints ? { issuedWithPaperPoints: true } : {}),
             paperPids: decision.paperPids, total: 0, passed: false, detail: {}, accept: 0, penaltySeconds: 0, openSlot: key, scoreDirty: true,
         };
+        if (!input.contestTeamId && input.settings.codePolicy !== 'acm') {
+            doc.issuedStatements = await captureIssuedStatements(tdoc, doc.paperPids);
+        }
         await rounds.insertOne(doc);
         logger.info('problem set round opened domain=%s tid=%s key=%s round=%d problems=%d', input.domainId, input.tid.toHexString(), key, doc.roundNo, doc.paperPids.length);
         return doc;
@@ -1063,6 +1070,7 @@ export function readParticipantScore(domainId: string, tid: ObjectId, uid: numbe
 }
 
 export async function apply(ctx: Context) {
+    await registerIssuedStatements(ctx);
     await ctx.db.ensureIndexes(rounds,
         { key: { domainId: 1, tid: 1, participantKey: 1, roundNo: 1 }, unique: true, name: 'setRoundIdentity' },
         { key: { domainId: 1, tid: 1, openSlot: 1 }, unique: true, name: 'setRoundOpen', partialFilterExpression: { openSlot: { $exists: true } } });

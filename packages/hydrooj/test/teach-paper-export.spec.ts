@@ -105,6 +105,7 @@ const contestDocs = new Map<string, Record<string, unknown>>();
 const problems = new Map<number, Record<string, unknown>>();
 const selfCheckPids = new Set<number>();
 const selfCheckReads: number[] = [];
+const grants = new Map<number, string[]>();
 const replaced: Array<{ resolved: string; previous: NodeModule | undefined }> = [];
 const originalLoad = Module._load;
 
@@ -140,6 +141,14 @@ function installStub(relativePath: string, exportsValue: Record<string, unknown>
 }
 
 installStub('../src/logger.ts', { Logger });
+installStub('../src/model/teach-collaborator.ts', {
+    teachCollaboratorDocTypeFor: () => 30,
+    async getForUser(nextDomainId: string, docType: number, id: ObjectId, uid: number) {
+        const capabilities = grants.get(uid);
+        if (nextDomainId !== domainId || docType !== 30 || !contestDocs.has(idText(id)) || !capabilities) return null;
+        return { uid, capabilities, active: true, preset: null };
+    },
+});
 // Reference projection uses the pure self-check helpers, never its judging or storage models.
 for (const name of ['document', 'problem-access', 'record', 'setting', 'storage', 'system', 'user']) {
     installStub(`../src/model/${name}.ts`, {});
@@ -239,6 +248,7 @@ Module._load = function load(request: string, parent: NodeModule | undefined, is
 function resetFixtures(): void {
     contestDocs.clear();
     problems.clear();
+    grants.clear();
     selfCheckPids.clear();
     selfCheckReads.length = 0;
 }
@@ -390,6 +400,7 @@ async function openPaper(
     answers: boolean,
     json: boolean,
     options: Record<string, unknown> = {},
+    pathDomain = false,
 ): Promise<PaperExport> {
     const query: Record<string, unknown> = answers ? { answers: '1', ...options } : options;
     const args = { domainId: forgedDomainId, type, id, ...query };
@@ -399,6 +410,7 @@ async function openPaper(
         method: 'get',
         host: 'localhost',
         path: `/teach/${type}/${id}/paper`,
+        originalPath: `${pathDomain ? `/d/${domainId}` : ''}/teach/${type}/${id}/paper`,
         headers: json ? { accept: 'application/json' } : {},
         query,
         params: { type, id },
@@ -474,6 +486,39 @@ beforeEach(() => {
 });
 
 describe('teach paper export', { concurrency: false }, () => {
+    it('requires both access to the set and permission to export answers before loading a paired paper', async () => {
+        const id = putContest({ rule: 'homework', pids: [programDocId] }).toHexString();
+        putProblem(programDocId, { content: programStatement });
+        const actor = teachActor(managerUid);
+        grants.set(managerUid, ['view_set']);
+        expect((await openPaper(actor, 'homework', id, false, true)).answers).to.equal(false);
+        const answers = () => openPaper(actor, 'homework', id, true, true, { referenceCode: '1' });
+        expect(errorName(await rejectionOf(answers))).to.equal('PermissionError');
+        grants.set(managerUid, ['export_answers']);
+        expect(errorName(await rejectionOf(answers))).to.equal('PermissionError');
+        expect(selfCheckReads).to.have.length(0);
+        grants.set(managerUid, ['view_set', 'export_answers']);
+        expect((await openPaper(actor, 'homework', id, true, true)).answers).to.equal(true);
+    });
+
+    it('applies legacy weights to the judge maximum in fixed papers, samples and complete pools', async () => {
+        putProblem(programDocId, { problemKind: 'programming', content: programStatement, config: { maxScore: 50 } });
+        const paper = { pids: [programDocId], score: { [programDocId]: 20 } };
+        const homeworkId = putContest({ rule: 'homework', ...paper }).toHexString();
+        const examId = putContest({ rule: 'exam', ...paper, examPaperQuotas: { programming: 1 } }).toHexString();
+        const oiId = putContest({ rule: 'oi', ...paper }).toHexString();
+        for (const answers of [false, true]) {
+            const homework = await openPaper(homeworkOwner(), 'homework', homeworkId, answers, true);
+            const sample = await openPaper(contestOwner(), 'exam', examId, answers, true);
+            const pool = await openPaper(contestOwner(), 'exam', examId, answers, true, { scope: 'pool' });
+            const oi = await openPaper(contestOwner(), 'oi', oiId, answers, true);
+            for (const exported of [homework, sample, pool, oi]) expect(exported.sections[0].items[0].score).to.equal(10);
+            expect(homework.sections[0].heading).to.equal('一、编程题（每题 10 分，共 10 分）');
+            expect(sample.sections[0].heading).to.equal(homework.sections[0].heading);
+            expect(pool.sections[0].drawNote).to.equal('候选 1 道，每人抽 1 道，卷面共 10 分');
+        }
+    });
+
     it('exports configured weights by code policy for new and migrated contest presets', async () => {
         const examples: Array<{ rule: string; type: TeachType; codePolicy: SetCodePolicy; score: number | null }> = [
             { rule: 'contest', type: 'exam', codePolicy: 'highest', score: 25 },
@@ -535,7 +580,7 @@ describe('teach paper export', { concurrency: false }, () => {
                         title: '判断甲',
                         score: 2,
                         kind: 'true_false',
-                        statement: `见 ![图](/p/${trueDocId}/file/a.png)`,
+                        statement: `见 ![图](/teach/homework/${tid}/paper/${trueDocId}/file/a.png)`,
                         options: null,
                         answer: null,
                     },
@@ -899,8 +944,11 @@ describe('teach paper export', { concurrency: false }, () => {
         });
         const paper = await openPaper(homeworkOwner(), 'homework', tid.toHexString(), false, false);
         expect(paper.sections.flatMap((section) => section.items.map((item) => item.statement))).to.deep.equal([
-            `见 ![图](/p/${trueDocId}/file/a.png) 和 ![表](/p/${trueDocId}/file/b.png)`,
+            `见 ![图](/teach/homework/${tid}/paper/${trueDocId}/file/a.png) 和 ![表](/teach/homework/${tid}/paper/${trueDocId}/file/b.png)`,
         ]);
+        const printed = await openPaper(homeworkOwner(), 'homework', tid.toHexString(), true, false, {}, true);
+        const base = `/d/${domainId}/teach/homework/${tid}/paper/${trueDocId}/file`;
+        expect(printed.sections[0].items[0].statement).to.equal(`见 ![图](${base}/a.png) 和 ![表](${base}/b.png)`);
     });
 
     it('lets a homework manager who does not own the container export it', async () => {

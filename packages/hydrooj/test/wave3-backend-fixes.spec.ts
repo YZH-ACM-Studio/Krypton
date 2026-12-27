@@ -328,7 +328,9 @@ describe('F17 RW contest edit boundary & N+1 batching', () => {
                     getMultiStatus: (_d: string, _t: number, query: any) => {
                         multiQueries.push(query);
                         return {
-                            toArray: async () => tids.slice(0, 3).map((id) => ({ docId: id, uid: 7, attend: 1 })),
+                            toArray: async () => tids.slice(0, 3).map((id) => ({
+                                docId: id, uid: 7, attend: 1, issuedPaperPids: [13], issuedStatements: { 13: 'private-edition-id' },
+                            })),
                         };
                     },
                 };
@@ -357,6 +359,8 @@ describe('F17 RW contest edit boundary & N+1 batching', () => {
         expect(multiQueries[0].docId.$in).to.have.lengthOf(10);
         expect(Object.keys(result)).to.have.lengthOf(3);
         expect(result[tids[0].toHexString()].attend).to.equal(1);
+        expect(result[tids[0].toHexString()]).not.to.have.property('issuedStatements');
+        expect(result[tids[0].toHexString()]).not.to.have.property('issuedPaperPids');
     });
 });
 

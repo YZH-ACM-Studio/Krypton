@@ -53,6 +53,8 @@ interface HandlerRequest {
 }
 
 interface StatusDoc {
+    issuedStatements?: Record<number, string>;
+    issuedPaperPids?: number[];
     attend?: number;
     startAt?: Date | null;
     clientFinishedAt?: Date;
@@ -872,6 +874,12 @@ const trainingStub = {
 const originalLoad = Module._load;
 const cacheBefore = new Set(Object.keys(requireFromTest.cache));
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+    if (parent?.filename.endsWith('/lib/legacy-paper-start.ts') && request === './issued-paper') {
+        return { captureIssuedStatements: async (doc: ContestDoc, pids: number[]) => {
+            expect(doc.domainId).to.equal(DOMAIN);
+            return Object.fromEntries(pids.map((pid) => [pid, `version-${pid}`]));
+        } };
+    }
     if (parent?.filename === visibilityPath && request === '../model/training') return trainingStub;
     if (parent?.filename === setProblemAccessPath && request === '../model/set-round') return roundStub;
     if (parent?.filename === setProblemAccessPath && request === '../model/contest-team') return contestTeamStub;
@@ -1305,6 +1313,8 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         await handler.post({ domainId: DOMAIN });
         expect(handler.response.body.started).to.equal(true);
         expect(handler.tsdoc?.examPaperPids).to.deep.equal([PROBLEM_PID]);
+        expect(write.mock.calls[0].arguments[1].$set.issuedStatements).to.deep.equal({ [PROBLEM_PID]: `version-${PROBLEM_PID}` });
+        expect(write.mock.calls[0].arguments[1].$set.issuedPaperPids).to.deep.equal([PROBLEM_PID]);
         expect(handler.tsdoc).to.have.property('examAttemptsUsed', failed.examAttemptsUsed);
         expect(problemGets).to.equal(1);
         expect(write.mock.callCount()).to.equal(1);

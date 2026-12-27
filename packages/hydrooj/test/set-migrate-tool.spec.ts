@@ -89,6 +89,31 @@ function plannedFixture() {
 }
 
 describe('real legacy problem-set migration', () => {
+    it('preserves the statement references captured by a legacy exam without inventing previous editions', () => {
+        const { snapshot, tids } = fixtures();
+        const exam = snapshot['document.status'][LEGACY_CONTEST_RULES.indexOf('exam')];
+        const test = snapshot.document.find((row) => row.docType === 30 && row.rule === 'exam')!;
+        const original = exam.journal[0].pid;
+        test.pids = [original, 1];
+        exam.issuedPaperPids = [1, original];
+        exam.issuedStatements = { [original]: 'a'.repeat(64), 1: 'b'.repeat(64) };
+        const plan = planMigration(snapshot, { domainId: 'test', tids }, memoryStore(snapshot), now);
+        assert.deepEqual(plan.diagnostics, []);
+        const rounds = plan.mutations.filter((entry) => entry.collection === 'contest.rounds').map((entry) => entry.after);
+        assert.equal(rounds.length, tids.length);
+        for (const round of rounds) assert.deepEqual(round.issuedStatements, round.tid.equals(exam.docId) ? exam.issuedStatements : undefined);
+        assert.deepEqual(rounds.find((round) => round.tid.equals(exam.docId))?.paperPids, [1, original]);
+    });
+
+    it('rejects a legacy edition that no longer matches the fixed paper during migration', () => {
+        const { snapshot, tids } = fixtures();
+        const exam = snapshot['document.status'][LEGACY_CONTEST_RULES.indexOf('exam')];
+        exam.issuedPaperPids = [1];
+        exam.issuedStatements = { 1: 'a'.repeat(64) };
+        const plan = planMigration(snapshot, { domainId: 'test', tids }, memoryStore(snapshot), now);
+        assert.deepEqual(plan.diagnostics.map(({ code }) => code), ['legacy_paper_edition_conflict']);
+    });
+
     it('migrates all seven rules with original scores, current attempt ordinal, real record refs and unchanged drafts/course links', async () => {
         const { store, plan, snapshot } = plannedFixture();
         assert.deepEqual(plan.diagnostics, []);

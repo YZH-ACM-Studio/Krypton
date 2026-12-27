@@ -44,6 +44,7 @@ import {
 import { ContestClientFinishedError, ContestNotAttendedError, ContestNotFoundError, ContestNotLiveError, ContestTeamConflictError } from '../error';
 import type { Tdoc } from '../interface';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
+import { captureLegacyPaper, startLegacyClock } from '../lib/legacy-paper-start';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
@@ -289,6 +290,7 @@ async function loadExamPaperPoolKinds(domainId: string, tid: ObjectId, poolPids:
 
 async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number, tdoc: any): Promise<any> {
     if (!isExamPaperDrawEnabled(tdoc)) {
+        const issued = await captureLegacyPaper(domainId, tdoc, tdoc.pids);
         const startAt = new Date();
         const examJournalAfter = new ObjectId();
         const updated = await document.setStatusIfCondition(
@@ -297,7 +299,7 @@ async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number,
             tid,
             uid,
             { startAt: { $exists: false } },
-            { startAt, examJournalAfter },
+            { startAt, examJournalAfter, ...issued },
         );
         const tsdoc = updated || (await contest.getStatus(domainId, tid, uid));
         if (!isExamPaperStarted(tsdoc)) {
@@ -320,6 +322,7 @@ async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number,
         }
         throw error;
     }
+    const issued = await captureLegacyPaper(domainId, tdoc, examPaperPids);
     const startAt = new Date();
     const examJournalAfter = new ObjectId();
     const updated = await document.setStatusIfCondition(
@@ -328,7 +331,7 @@ async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number,
         tid,
         uid,
         { startAt: { $exists: false } },
-        { startAt, examPaperPids, examJournalAfter },
+        { startAt, examPaperPids, examJournalAfter, ...issued },
     );
     const tsdoc = updated || (await contest.getStatus(domainId, tid, uid));
     if (isExamPaperStarted(tsdoc)) {
@@ -397,9 +400,10 @@ async function writeExamPaperRetakeStart(domainId: string, tid: ObjectId, uid: n
     }
     const used = examAttemptsUsed(latest);
     const pass = readExamPassScore(live);
+    const issued = await captureLegacyPaper(domainId, live, examPaperPids ?? live.pids);
     const startAt = new Date();
     const examJournalAfter = new ObjectId();
-    const $set: Record<string, unknown> = { startAt, examJournalAfter, examAttemptsUsed: used };
+    const $set: Record<string, unknown> = { startAt, examJournalAfter, examAttemptsUsed: used, ...issued };
     const $unset: Record<string, 1> = {
         paperFinalizedAt: 1,
         journal: 1,
@@ -891,8 +895,7 @@ async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domain
             tsdoc = await contest.getStatus(domainId, tid, handler.user._id);
         }
         if (tsdoc?.attend && !tsdoc.startAt) {
-            const startAt = new Date();
-            await contest.setStatus(domainId, tid, handler.user._id, { startAt });
+            const { startAt } = await startLegacyClock(domainId, tdoc, handler.user._id, contest.setStatus);
             tsdoc.startAt = startAt;
         }
     }
@@ -1407,7 +1410,8 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
 // ─── POST /paper/:tid/start ───────────────────────────────────────────────
 
 class PaperStartHandler extends PaperBaseHandler {
-    async post({ domainId }: { domainId: string }) {
+    async post() {
+        const domainId = String(this.domain?._id);
         if (this.examPaperAdminPreview) {
             throw new ValidationError('contest', null, localizedErrorText`预览考试不能开始答题`);
         }

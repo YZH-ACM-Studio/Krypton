@@ -1775,8 +1775,17 @@ export async function updateBalloon(domainId: string, tid: ObjectId, _id: Object
     return await collBalloon.findOneAndUpdate({ domainId, tid, _id }, { $set });
 }
 
+/** Only the authorized export query selects the statement references for a participant. */
+function participantStatus<T extends { issuedStatements?: Record<number, string>; issuedPaperPids?: number[] }>(status: T): T {
+    if (!status || (status.issuedStatements === undefined && status.issuedPaperPids === undefined)) return status;
+    const visible = { ...status };
+    delete visible.issuedStatements;
+    delete visible.issuedPaperPids;
+    return visible;
+}
+
 export async function getStatus(domainId: string, tid: ObjectId, uid: number) {
-    return await document.getStatus(domainId, document.TYPE_CONTEST, tid, uid);
+    return participantStatus(await document.getStatus(domainId, document.TYPE_CONTEST, tid, uid));
 }
 
 function legacyContestStats(tdoc: Tdoc, journal: unknown[]) {
@@ -1927,7 +1936,7 @@ export async function getListStatus(domainId: string, uid: number, tids: ObjectI
     const r: Record<string, any> = {};
     for (const tsdoc of tsdocs) {
         const key = tsdoc.docId?.toHexString ? tsdoc.docId.toHexString() : String(tsdoc.docId);
-        r[key] = tsdoc;
+        r[key] = participantStatus(tsdoc);
     }
     return r;
 }

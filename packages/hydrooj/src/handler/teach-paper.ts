@@ -1,7 +1,7 @@
 import { isRecord } from '@hydrooj/common';
 import { Handler } from '@hydrooj/framework';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, PermissionError, ValidationError } from '../error';
+import { localizedErrorText, localizeError, PermissionError, ValidationError } from '../error';
 import { assertTeachPaperCapability, type TeachActor } from '../lib/teach-access';
 import { buildTeachPaperExport } from '../lib/teach-paper-export';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
@@ -44,21 +44,27 @@ class TeachPaperHandler extends Handler {
             throw new ValidationError('sampleId', null, localizedErrorText`样卷参数无效，请重新抽取样卷。`);
         }
         const actor = this.user as TeachActor;
-        const { doc } = await assertTeachPaperCapability(
+        const { doc, access } = await assertTeachPaperCapability(
             domainId,
             actor,
             type,
             id,
-            answers ? 'export_answers' : 'view_set',
-            answers ? '你没有导出带答案试卷的权限。' : '你不能查看这个题目集。',
+            'view_set',
+            '你不能查看这个题目集。',
         ).catch((error) => {
             if (error instanceof PermissionError) {
                 logger.warn('teach paper export domain=%s uid=%d type=%s id=%s stage=authorize result=denied', domainId, actor._id, type, id.toHexString());
             }
             throw error;
         });
+        if (answers && !access.canExportAnswers) {
+            logger.warn('teach paper export domain=%s uid=%d type=%s id=%s stage=authorize result=denied permission=export_answers',
+                domainId, actor._id, type, id.toHexString());
+            throw localizeError(new PermissionError(), '你没有导出带答案试卷的权限。');
+        }
         this.response.addHeader('Cache-Control', 'no-store');
         const body = await buildTeachPaperExport(domainId, type, doc, answers, {
+            pathDomain: this.request.originalPath?.startsWith('/d/'),
             scope, sampleSeed, sampleId, referenceActor: referenceCode ? this.user : undefined,
         });
         logger.info(

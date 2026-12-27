@@ -4,7 +4,7 @@ import type { TeachExportStudent, TeachStudentExport, TeachStudentExportRequest 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TeachExportButton } from '@/pages/teach/export-center';
 import { downloadTeachingFiles, individualScores, selectPreview, selectionCounts, type ExportOptions } from '@/pages/teach/export-center-model';
-import { parseStudentExport } from '@/pages/teach/student-export-client';
+import { loadSelectedStudents, parseStudentExport } from '@/pages/teach/student-export-client';
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
 import { buildPaperWord, redrawPaperSample } from '@/pages/teach/paper-export-actions';
 import { buildZipBlob, downloadBlob } from '@/lib/download-zip';
@@ -88,6 +88,17 @@ afterEach(() => {
 });
 
 describe('unified workbench export', () => {
+  it('preserves the server timestamp of each batch when the class exceeds 32 students', async () => {
+    const large = result(scored, Array.from({ length: 33 }, (_, i) => i + 20));
+    const later = '2026-12-27T07:05:00Z';
+    serve.mockImplementationOnce((req) => Response.json(result(req, req.uids)))
+      .mockImplementationOnce((req) => Response.json({ ...result(req, req.uids), exportedAt: later }));
+    const response = await loadSelectedStudents({ id: target, type: 'exam' }, { kind: 'papers', round: 'scored' }, large, []);
+    expect(response.students[31].exportedAt).toBe(large.exportedAt);
+    expect(response.students[32].exportedAt).toBe(later);
+    expect(response.exportedAt).toBe(later);
+  });
+
   it('checks actual participation, rule and explicit permissions', async () => {
     const p = payload();
     expect(individualScores(p)).toBe(true);

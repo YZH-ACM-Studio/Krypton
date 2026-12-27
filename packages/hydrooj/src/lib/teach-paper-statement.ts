@@ -1,15 +1,34 @@
-import { isRecord, letterLabel } from '@hydrooj/common';
+import { isRecord, letterLabel, type TeachType } from '@hydrooj/common';
 import type { ProblemConfig } from '../interface';
+
+export interface TeachPaperScope {
+    type: TeachType;
+    id: string;
+    pathDomain?: string;
+}
+
+// HTML print links include their path domain. The Word renderer adds it to domain-neutral stored statements.
+export function paperFileBase(scope: TeachPaperScope, pid: number) {
+    const root = scope.pathDomain ? `/d/${encodeURIComponent(scope.pathDomain)}` : '';
+    return `${root}/teach/${scope.type}/${scope.id}/paper/${pid}/`;
+}
+
+export function paperStatementFiles(scope: TeachPaperScope, pid: number) {
+    const prefix = `${paperFileBase(scope, pid)}file/`;
+    return (text: string) => text.replaceAll('file://', prefix)
+        .replaceAll(`](./${pid}/file/`, `](${prefix}`)
+        .replaceAll(`](/p/${pid}/file/`, `](${prefix}`);
+}
 
 /** Render only student-visible descriptors. Keep code literals intact when resolving statement attachments. */
 export function publicStatement(
-    pid: number, content: string, config: Pick<ProblemConfig, 'questions' | 'template'>, showRegionIds = true,
+    pid: number, content: string, config: Pick<ProblemConfig, 'questions' | 'template'>, scope: TeachPaperScope, showRegionIds = true,
 ) {
     if (typeof content !== 'string') throw new TypeError(`teach_export_statement_invalid:${pid}`);
-    const files = (text: string) => text.replaceAll('file://', `/p/${pid}/file/`);
+    const files = paperStatementFiles(scope, pid);
     const sections: string[] = [];
     const questions = config.questions ?? [];
-    const options = questions.length === 1 ? questions[0].choices ?? null : null;
+    const options = questions.length === 1 ? questions[0].choices?.map(files) ?? null : null;
     for (const question of questions) {
         if (question.prompt) sections.push(files(questions.length === 1 ? question.prompt : `${question.key}  ${question.prompt}`));
         if (questions.length > 1 && question.choices) {

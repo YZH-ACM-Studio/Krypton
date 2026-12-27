@@ -29,7 +29,8 @@ function isProblem(input: unknown, papers: boolean): input is TeachExportProblem
   if (!isRecord(input) || !isId(input.pid) || typeof input.title !== 'string'
     || (input.displayPid !== undefined && typeof input.displayPid !== 'string')
     || (input.label !== undefined && typeof input.label !== 'string')
-    || !score(input.score) || !Number.isFinite(input.maxScore)
+    || !score(input.score) || !score(input.maxScore)
+    || (input.withdrawn !== undefined && (input.withdrawn !== true || input.score !== null || input.maxScore !== null))
     || (input.status !== 'answered' && input.status !== 'unanswered' && input.status !== 'grading' && input.status !== 'judging')) {
     return false;
   }
@@ -37,6 +38,7 @@ function isProblem(input: unknown, papers: boolean): input is TeachExportProblem
   if (!papers) return !Object.hasOwn(input, 'paper');
   const { paper } = input;
   return isRecord(paper) && typeof paper.statement === 'string'
+    && (paper.statementSource === undefined || paper.statementSource === 'current' || paper.statementSource === 'issued')
     && (paper.options === null || strings(paper.options))
     && (paper.answer === null || typeof paper.answer === 'string')
     && Array.isArray(paper.submissions) && paper.submissions.every(isSubmission);
@@ -77,7 +79,7 @@ export function parseStudentExport(raw: unknown, request: TeachStudentExportRequ
     if (!isStudent(entry, ids, request.kind === 'papers') || students.has(entry.uid)) {
       throw new TypeError('导出结果中的学生重复或作答信息不完整。');
     }
-    students.set(entry.uid, entry);
+    students.set(entry.uid, { ...entry, exportedAt: raw.exportedAt });
   }
   if (request.uids && (request.uids.length !== students.size || new Set(request.uids).size !== students.size)) {
     throw new Error(CHANGED);
@@ -119,7 +121,7 @@ export async function loadSelectedStudents(
   const size = request.kind === 'papers' ? 32 : selection.students.length;
   const expected = new Map(selection.groups.map((group) => [group.id, group.name]));
   const students: TeachExportStudent[] = [];
-  let first: TeachStudentExport | undefined;
+  let last: TeachStudentExport | undefined;
   for (let offset = 0; offset < selection.students.length; offset += size) {
     const batch = selection.students.slice(offset, offset + size);
     const data = await loadStudentExport(target, { ...request, uids: batch.map((row) => row.uid) });
@@ -137,9 +139,9 @@ export async function loadSelectedStudents(
       }
       students.push({ ...student, groupIds: matches });
     }
-    first ??= data;
+    last = data;
     report?.(students.length, selection.students.length);
   }
-  if (!first) throw new Error('所选范围内没有学生。');
-  return { ...first, groups: selection.groups, students };
+  if (!last) throw new Error('所选范围内没有学生。');
+  return { ...last, groups: selection.groups, students };
 }

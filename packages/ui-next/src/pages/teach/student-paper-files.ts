@@ -61,7 +61,7 @@ function problemBlocks(
   const blocks: DocxBlock[] = [
     { kind: 'blankLines', count: 1 },
     { kind: 'heading', text: `${problem.label ?? index + 1}. ${problem.title}` },
-    paragraph(`本题得分 ${points(problem.score, problem.maxScore)}\u3000${STATUS[problem.status]}`, true),
+    paragraph(`${problem.withdrawn ? '已剔除，不计分' : `本题得分 ${points(problem.score, problem.maxScore)}`}\u3000${STATUS[problem.status]}`, true),
     ...body,
   ];
   options?.forEach((option, i) => blocks.push(paragraph(paperOptionLine(i, option))));
@@ -71,11 +71,12 @@ function problemBlocks(
   for (const submission of submissions) {
     if (seen.has(submission.rid)) throw new Error(`题目 ${problem.pid} 有重复的提交记录。`);
     seen.add(submission.rid);
-    const label = latest ? '末次提交代码' : '计分代码';
+    const label = latest ? '末次提交代码' : problem.withdrawn ? '提交代码' : '计分代码';
     blocks.push(paragraph(`${label}\u3000${submission.lang}`, true));
     if (submission.subtasks.length) blocks.push(paragraph(`计分子任务 ${submission.subtasks.join('、')}`));
     const score = submission.score === null ? '待评测' : points(submission.score, problem.maxScore);
-    blocks.push(paragraph(`本次提交得分 ${score}`), { kind: 'code', text: submission.code });
+    if (!problem.withdrawn) blocks.push(paragraph(`本次提交得分 ${score}`));
+    blocks.push({ kind: 'code', text: submission.code });
   }
   return blocks;
 }
@@ -95,9 +96,12 @@ function studentBlocks(
     { kind: 'title', text: `${data.title} · 学生答卷` },
     paragraph(identity),
     paragraph(`${latest ? '最后一次作答' : '计分轮'}\u3000${round}${open ? '作答中' : '已结束'}`),
-    paragraph(`导出时间 ${exportTime.format(new Date(data.exportedAt))}（北京时间）`),
+    paragraph(`导出时间 ${exportTime.format(new Date(student.exportedAt ?? data.exportedAt))}（北京时间）`),
     { kind: 'heading', text: `${open ? '暂计成绩' : '总分'} ${points(student.total, student.maxScore)}` },
   ];
+  if (student.problems.some((problem) => paperDetails(problem).statementSource !== 'issued')) {
+    blocks.push(paragraph('本卷未保存发卷时的题面版本。以下题面和选项取自当前题库，可能与作答时不同。', true));
+  }
   student.problems.forEach((problem, index) => {
     blocks.push(...problemBlocks(problem, index, latest, statements));
   });

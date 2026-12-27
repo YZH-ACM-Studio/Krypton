@@ -34,6 +34,7 @@ import {
     type SetWorkspace,
 } from '../lib/set-workspace';
 import { parseProblemConfigObject } from '../lib/problem-config';
+import { startLegacyClock } from '../lib/legacy-paper-start';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
@@ -978,8 +979,7 @@ class HomeworkDetailHandler extends Handler {
         let rdict = {};
         if (tsdoc) {
             if (tsdoc.attend && !tsdoc.startAt && contest.isOngoing(this.tdoc) && !this.tdoc.duration) {
-                const startAt = new Date();
-                await contest.setStatus(authoritativeDomainId, tid, this.user._id, { startAt });
+                const { startAt } = await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
                 tsdoc.startAt = startAt;
                 homeworkStart = homeworkStartView(this.tdoc, tsdoc);
                 this.response.body.homeworkStart = homeworkStart;
@@ -1028,10 +1028,8 @@ class HomeworkDetailHandler extends Handler {
         }
         const tsdoc = await contest.getStatus(authoritativeDomainId, this.tdoc.docId, this.user._id);
         if (!tsdoc?.attend) await contest.attend(authoritativeDomainId, this.tdoc.docId, this.user._id);
-        const wroteStart = !(tsdoc?.startAt instanceof Date);
-        if (wroteStart) {
-            await contest.setStatus(authoritativeDomainId, this.tdoc.docId, this.user._id, { startAt: new Date() });
-        }
+        const wroteStart = !(tsdoc?.startAt instanceof Date)
+            && (await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus)).wroteStart;
         logger.info(
             'Homework personal start domain=%s uid=%s tid=%s wroteStart=%s',
             authoritativeDomainId,

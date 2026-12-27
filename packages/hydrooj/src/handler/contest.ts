@@ -46,6 +46,7 @@ import {
 } from '../error';
 import { FileInfo, type ProblemDict, ScoreboardConfig, ScoreboardRow, Tdoc } from '../interface';
 import { scoreboardLockView } from '../lib/contest-scoreboard-live';
+import { startLegacyClock } from '../lib/legacy-paper-start';
 import {
     concealHomeworkObjectiveFromStudent,
     loadHomeworkProblemKinds,
@@ -1708,8 +1709,8 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
         this.response.body.showScore = Object.values(this.tdoc.score || {}).some((i) => i && i !== 100);
         if (!this.tsdoc) return;
         if (!this.tdoc.setConfig && this.tdoc.rule !== 'exam' && this.tsdoc.attend && !this.tsdoc.startAt && contest.isOngoing(this.tdoc)) {
-            await contest.setStatus(authoritativeDomainId, tid, this.user._id, { startAt: new Date() });
-            this.tsdoc.startAt = new Date();
+            const { startAt } = await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
+            this.tsdoc.startAt = startAt;
         }
         this.response.body.tsdoc = this.tsdocAsPublic();
         const teamMode = contest.getParticipationMode(this.tdoc) === 'team';
@@ -3448,7 +3449,7 @@ export class ContestFileDownloadHandler extends ContestDetailBaseHandler {
             if (!this.tsdoc?.attend) throw new ContestNotAttendedError(authoritativeDomainId, tid);
             if (!contest.isOngoing(this.tdoc) && !contest.isDone(this.tdoc)) throw new ContestNotLiveError(authoritativeDomainId, tid);
             if (!storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt) {
-                await contest.setStatus(authoritativeDomainId, tid, this.user._id, { startAt: new Date() });
+                await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
             }
         }
         this.response.addHeader('Cache-Control', 'public');

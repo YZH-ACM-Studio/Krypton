@@ -1323,3 +1323,44 @@ describe('homework personal limit', { concurrency: false }, () => {
         expect(edits).to.have.length(0);
     });
 });
+
+describe('legacy paper retry', { concurrency: false }, () => {
+    it('retries a failed homework score update only when every submitted paper field still matches', async () => {
+        const editor = makeEditor();
+        const version = legacyPaperVersion(currentHomework);
+        const save = (score = 25, hints = '{"3":"off"}') => editor.postUpdateProblems(
+            DOMAIN, homeworkId, '3', undefined, JSON.stringify({ version, scores: { 3: score }, quotas: null }), hints,
+        );
+        failRecalc = true;
+        expect((await save().then(() => null, (error: Error) => error))?.message).to.equal('fixture recalc failure');
+        expect(currentHomework.statusRecalcToken).to.be.a('string');
+        const written = legacyPaperVersion(currentHomework);
+        expect(written).not.to.equal(version);
+        failRecalc = false;
+        expect((await save(30).then(() => null, errorView))?.field).to.equal('paperEdit');
+        expect((await save(25, '{}').then(() => null, errorView))?.field).to.equal('paperEdit');
+        expect(recalcIds).to.have.length(1);
+        await save();
+        expect(recalcIds).to.have.length(2);
+        expect(currentHomework.statusRecalcToken).to.equal(undefined);
+        expect(editor.response.body.legacyPaperVersion).to.equal(written);
+        expect(edits).to.have.length(1);
+        expect((await save().then(() => null, errorView))?.field).to.equal('paperEdit');
+        expect(recalcIds).to.have.length(2);
+    });
+
+    it('keeps legacy paper retry available when a teacher edits just the hints', async () => {
+        const editor = makeEditor();
+        currentHomework.statusRecalcToken = 'pending';
+        const save = () => editor.postUpdateProblems(DOMAIN, homeworkId, '3', undefined,
+            JSON.stringify({ version: legacyPaperVersion(currentHomework), scores: { 3: 100 }, quotas: null }), '{"3":"off"}');
+        await save();
+        expect(currentHomework.statusRecalcToken).to.equal('pending');
+        expect(editor.response.body.legacyPaperPending).to.equal(true);
+        expect(recalcIds).to.have.length(0);
+        await save();
+        expect(currentHomework.statusRecalcToken).to.equal(undefined);
+        expect(editor.response.body.legacyPaperPending).not.to.equal(true);
+        expect(recalcIds).to.have.length(1);
+    });
+});

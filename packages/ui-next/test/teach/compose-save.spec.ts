@@ -355,7 +355,7 @@ describe('compose save', () => {
     expect(paperIssues(closed)).toEqual([]);
 
     transport.postForm.mockResolvedValueOnce({ legacyPaperVersion: 'second' }).mockResolvedValueOnce({ legacyPaperVersion: 'third' });
-    await expect(saveComposition({ type: 'exam', id: ROUTE_ID, current: drawn })).resolves.toBe('second');
+    await expect(saveComposition({ type: 'exam', id: ROUTE_ID, current: drawn })).resolves.toEqual({ version: 'second', pending: false });
     const drawnPost = postedForm(false);
     expect(drawnPost.path).toBe(`/contest/${ROUTE_ID}/edit`);
     expect(drawnPost.body.get('pids')).toBe('11,12');
@@ -389,9 +389,10 @@ describe('compose save', () => {
     expect(paperIssues(current)).toEqual([]);
     await expect(saveComposition({ type: 'homework', id: ROUTE_ID, current })).rejects.toThrow('请刷新组卷页');
     expect(transport.postForm).not.toHaveBeenCalled();
-    transport.postForm.mockResolvedValue({ legacyPaperVersion: 'next' });
+    transport.postForm.mockResolvedValue({ legacyPaperVersion: 'next', legacyPaperPending: true });
 
-    await saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...current, legacyPaperVersion: 'first', hintEditor: {} } });
+    await expect(saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...current, legacyPaperVersion: 'first', hintEditor: {} } }))
+      .resolves.toEqual({ version: 'next', pending: true });
 
     const { path, body } = postedForm(false);
     expect(path).toBe(`/homework/${ROUTE_ID}/edit`);

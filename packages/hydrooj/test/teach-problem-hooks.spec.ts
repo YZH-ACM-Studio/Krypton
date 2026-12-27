@@ -603,7 +603,7 @@ beforeEach(() => {
 });
 
 describe('homework problem gate and mine school bank ids', { concurrency: false }, () => {
-    for (const configured of [false, true]) {
+    [false, true].forEach((configured) => {
         it(`restores the authorized ${configured ? 'configured' : 'legacy'} question before rewriting its file URLs`, async () => {
             const handler = bindHandler(new problemHooks.ProblemDetailHandler(), 'student');
             handler.request = { method: 'get', json: false };
@@ -624,9 +624,9 @@ describe('homework problem gate and mine school bank ids', { concurrency: false 
             expect(handler.response.body.title).to.equal('原卷题名');
             expect(handler.UiContext.extraTitleContent).to.equal('原卷题名');
             expect(currentProblem.title).to.equal(`题目 ${PID}`);
-            expect(paperWrites).to.be.empty;
+            expect(paperWrites).to.have.length(0);
         });
-    }
+    });
 
     it('does not load an issued question outside the authorized individual paper', async () => {
         const config = createDraftConfig('contest');
@@ -654,10 +654,10 @@ describe('homework problem gate and mine school bank ids', { concurrency: false 
         handler.tdoc = homework({ rule: 'contest', setConfig: { ...createDraftConfig('contest'), publication: 'published' } });
         handler.tsdoc = { attend: 1 };
         expect((await capture(() => handler._prepare('forged', PID, homeworkId))).name).to.equal('ContestNotFoundError');
-        expect(restoredQuestions).to.be.empty;
+        expect(restoredQuestions).to.have.length(0);
     });
 
-    for (const name of ['ProblemDetailHandler', 'ProblemSubmitHandler'] as const) {
+    (['ProblemDetailHandler', 'ProblemSubmitHandler'] as const).forEach((name) => {
         it(`issues a legacy contest paper before direct ${name} access`, async () => {
             const handler = bindHandler(new problemHooks[name](), 'student', true);
             handler.request.method = name === 'ProblemDetailHandler' ? 'get' : 'post';
@@ -671,7 +671,7 @@ describe('homework problem gate and mine school bank ids', { concurrency: false 
             expect(handler.tsdoc.startAt).to.equal(paperWrites[0].startAt);
             expect(JSON.stringify(handler.response.body)).not.to.include('test-edition');
         });
-    }
+    });
 
     it('keeps legacy contest clocks unchanged for staff, non-entry routes and existing submissions', async () => {
         contestForIssue = homework({ rule: 'oi' });

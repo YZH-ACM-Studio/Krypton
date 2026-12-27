@@ -600,11 +600,11 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         const version = handler.response.body.legacyPaperVersion;
         expect(version).to.equal(legacyPaperVersion(handler.tdoc));
         handler.tdoc.hintOverrides = { 5: 'off' };
-        const save = (expected: unknown) => handler.postUpdate(...postUpdateArgs('exam', '5', '{"5":30}'), false, undefined, expected);
-        expect((await save(version).then(() => null, errorView))?.field).to.equal('legacyPaperVersion');
+        const saveSettings = (expected: unknown) => handler.postUpdate(...postUpdateArgs('exam', '5', '{"5":30}'), false, undefined, expected);
+        expect((await saveSettings(version).then(() => null, errorView))?.field).to.equal('legacyPaperVersion');
         expect(edits).to.have.length(0);
         await handler.get('system', 'contest');
-        await save(handler.response.body.legacyPaperVersion);
+        await saveSettings(handler.response.body.legacyPaperVersion);
         expect(currentEditorDoc?.score).to.deep.equal({ 5: 30 });
         expect(currentEditorDoc?.hintOverrides).to.deep.equal({ 5: 'off' });
     });
@@ -1067,5 +1067,78 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         for (const call of edits) {
             expect(call[2]).to.not.have.property('maintainer');
         }
+    });
+});
+
+describe('legacy paper retry', { concurrency: false }, () => {
+    it('requires acknowledgement of the same recalculation before reporting success', async (t) => {
+        const handler = makeEditor('exam', [5]);
+        const version = legacyPaperVersion(handler.tdoc);
+        t.mock.method(documentStub.coll, 'findOneAndUpdate', async () => null);
+        const result = handler.postUpdateProblems('system', 'contest', '5', undefined,
+            JSON.stringify({ version, scores: { 5: 30 }, quotas: null }), '{}');
+        expect((await result.then(() => null, errorView))?.field).to.equal('paperEdit');
+        expect(handler.response.body.legacyPaperVersion).to.equal(undefined);
+    });
+
+    [true, false].forEach((adding) => {
+        it(`finishes pending ${adding ? 'hide' : 'unhide'} and recalculation on an exact replay`, async () => {
+            const from = adding ? [5] : [5, 6];
+            const to = adding ? [5, 6] : [5];
+            const handler = makeEditor('exam', from);
+            handler.tdoc.autoHide = true;
+            handler.tdoc.autoHideProblemPids = [...from];
+            for (const pid of [5, 6]) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Code', problemKind: 'programming' });
+            const original = legacyPaperVersion(handler.tdoc);
+            const replayPaperSave = (version = original, hints = '{}') => handler.postUpdateProblems(
+                'system', 'contest', to.join(','), undefined,
+                JSON.stringify({ version, scores: Object.fromEntries(to.map((pid) => [pid, 100])), quotas: null }), hints,
+            );
+            failHide = adding;
+            failUnhide = !adding;
+            const error = await replayPaperSave().then(() => null, (e: Error) => e);
+            expect(error?.message).to.equal(adding ? 'fixture hide failure' : 'fixture unhide failure');
+            expect(handler.tdoc.pids).to.deep.equal(to);
+            expect(handler.tdoc.statusRecalcToken).to.be.a('string');
+            expect(recalcCalls).to.have.length(0);
+            const written = legacyPaperVersion(handler.tdoc);
+            expect(written).not.to.equal(original);
+            failHide = false;
+            failUnhide = false;
+            expect((await replayPaperSave(original, '{"5":"off"}').then(() => null, errorView))?.field).to.equal('paperEdit');
+            handler.user.hasPerm = (permission) => permission === PERM.PERM_EDIT_CONTEST_SELF;
+            expect((await replayPaperSave(written).then(() => null, (e: Error) => e))?.name).to.equal('PermissionError');
+            expect(visibilityWrites).to.have.length(0);
+            expect(recalcCalls).to.have.length(0);
+            handler.user.hasPerm = () => true;
+            await replayPaperSave(adding ? original : written);
+            expect(visibilityWrites).to.deep.equal([{ pid: 6, hidden: adding }]);
+            expect(handler.tdoc.autoHideProblemPids).to.deep.equal(to);
+            expect(handler.tdoc.autoHidePendingPids).to.deep.equal([]);
+            expect(handler.tdoc.statusRecalcToken).to.equal(undefined);
+            expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
+            expect(handler.response.body.legacyPaperVersion).to.equal(written);
+            expect(edits.filter((edit) => Object.hasOwn(edit[2] as object, 'pids'))).to.have.length(1);
+            await replayPaperSave(written);
+            expect(visibilityWrites).to.have.length(1);
+            expect(recalcCalls).to.have.length(1);
+        });
+    });
+
+    it('does not repeat finished visibility work when retrying a failed recalculation', async () => {
+        const handler = makeEditor('exam', [5]);
+        handler.tdoc.autoHide = true;
+        for (const pid of [5, 6]) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Code', problemKind: 'programming' });
+        const version = legacyPaperVersion(handler.tdoc);
+        const retrySave = () => handler.postUpdateProblems('system', 'contest', '5,6', undefined,
+            JSON.stringify({ version, scores: { 5: 50, 6: 50 }, quotas: null }), '{}');
+        failRecalc = true;
+        expect((await retrySave().then(() => null, (e: Error) => e))?.message).to.equal('recalc fixture failure');
+        expect(visibilityWrites).to.have.length(1);
+        failRecalc = false;
+        await retrySave();
+        expect(recalcCalls).to.have.length(2);
+        expect(visibilityWrites).to.have.length(1);
+        expect(handler.tdoc.statusRecalcToken).to.equal(undefined);
     });
 });

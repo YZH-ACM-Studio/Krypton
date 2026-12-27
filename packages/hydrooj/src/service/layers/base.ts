@@ -72,7 +72,8 @@ export default async (ctx: KoaContext, next: Next) => {
     let success = false;
     try {
         if (ctx.session._id && !ctx.session.recreate) {
-            await token.update(ctx.session._id, token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
+            const updated = await token.update(ctx.session._id, token.TYPE_SESSION, expireSeconds, omit(ctx.session, ['_id', 'recreate']));
+            if (timing && !updated) throw new Error('exam_session_update_missing');
         } else {
             if (ctx.session._id) await token.del(ctx.session._id, token.TYPE_SESSION);
             Object.assign(ctx.session, { createIp: request.ip, createUa: ua, createHost: request.host });

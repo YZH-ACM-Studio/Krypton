@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import * as YAML from 'yaml';
 import type { JudgeCase, JudgeConfig } from '../src/lib/judge-config';
@@ -23,6 +24,7 @@ import {
 
 const CASE_1: JudgeCase = { input: '1.in', output: '1.out' };
 const CASE_2: JudgeCase = { input: '2.in', output: '2.out' };
+const serverYaml: { load(source: string): unknown } = createRequire(new URL('../../hydrooj/package.json', import.meta.url))('js-yaml');
 const FILES_12 = new Set(['1.in', '1.out', '2.in', '2.out']);
 const validateConfig = (config: JudgeConfig, files: Set<string>) => inspectJudgeConfig(config, files).issues;
 
@@ -359,6 +361,33 @@ describe('parseJudgeConfig', () => {
 });
 
 describe('serializeJudgeConfig', () => {
+  it('keeps quoted legacy hints as text for the server when a case limit changes', () => {
+    const source = '# limits\ntime: 1s\ncases:\n  - input: 1.in\n    output: 1.out\n    hint: "2026-12-27"\n    hintPublic: true\n';
+    const { config } = parseJudgeConfig(source);
+    config.cases![0].time = 10.5;
+    const saved = serializeJudgeConfig(config, { preserveSource: source });
+    expect(saved).toContain('# limits');
+    expect(serverYaml.load(saved)).toEqual({
+      time: '1s', cases: [{ ...CASE_1, hint: '2026-12-27', hintPublic: true, time: 10.5 }],
+    });
+  });
+
+  it('keeps teacher hints and numeric-looking text limits intact for new and edited subtasks', () => {
+    const hints = ['2026-12-27T15:00:00+08:00', '2026-12-27T15:00:00.Z', '1_000', 'false', 'null', '第一行\n第二行'];
+    const cases = hints.map((hint, i) => ({
+      input: `${i}.in`, output: `${i}.out`, hint, hintTeacher: true, time: '10.5',
+    }));
+    const subtasks = [{ id: 1, cases }];
+    const config: JudgeConfig = { type: 'default', subtasks };
+    expect(serverYaml.load(serializeJudgeConfig(config))).toEqual({ subtasks });
+    const source = JSON.stringify({ subtasks });
+    const edited = parseJudgeConfig(source).config;
+    edited.subtasks![0].time = '1s';
+    expect(serverYaml.load(serializeJudgeConfig(edited, { preserveSource: source }))).toEqual({
+      subtasks: [{ id: 1, cases, time: '1s' }],
+    });
+  });
+
   it('emits only the type line for an empty config', () => {
     expect(serializeJudgeConfig(emptyConfig())).to.equal('type: default\n');
     expect(serializeJudgeConfig({ type: 'default', cases: [] })).to.equal('type: default\n');

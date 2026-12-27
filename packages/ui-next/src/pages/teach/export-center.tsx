@@ -64,7 +64,11 @@ function ExportDialog({ payload, filter, close }: {
   const groupIds = lockedGroup ? [lockedGroup] : groups ?? [];
   const emptyScope = !lockedGroup && groups?.length === 0;
   const staleGroups = preview && groupIds.some((id) => !preview.data.groups.some((group) => group.id === id));
-  const selection = preview && !emptyScope && !staleGroups ? selectPreview(preview, useFilter ? filter : null, groupIds) : null;
+  const filtered = preview && useFilter && filter && !staleGroups
+    ? selectPreview(preview, filter, lockedGroup ? [lockedGroup] : []) : preview;
+  const staleFilter = useFilter && filter && filtered && !staleGroups && selectionCounts(filtered).total !== filter.keys.size;
+  const selection = filtered && !emptyScope && !staleGroups && !staleFilter
+    ? (lockedGroup || !groupIds.length ? filtered : selectPreview(filtered, null, groupIds)) : null;
   const count = selection && selectionCounts(selection);
   const canSubmit = Boolean(blank || answers || needsStudents)
     && (!needsStudents || Boolean(count?.total && (!papers || count.started)));
@@ -194,6 +198,7 @@ function ExportDialog({ payload, filter, close }: {
                 ) : !preview ? <p role="status">正在读取名单…</p> : (
                   <>
                     {staleGroups ? <Alert tone="warning">所选用户组不在当前名单中，请重新选择范围。</Alert> : null}
+                    {staleFilter ? <Alert tone="warning">成绩名单已变化，请刷新成绩页或取消沿用筛选后重新选择。</Alert> : null}
                     {preview.data.groups.length && !lockedGroup ? (
                       <div className="grid max-h-40 grid-cols-2 gap-2 overflow-auto">
                         <Checkbox label="全部用户组及未分组" checked={groups === null} onCheckedChange={(checked) => setGroups(checked ? null : [])} />

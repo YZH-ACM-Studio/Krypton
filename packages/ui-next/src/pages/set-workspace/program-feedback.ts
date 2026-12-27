@@ -46,7 +46,12 @@ export function useProgramFeedback(ws: SetWorkspace, initial: WsItem, clock?: Ex
     if (!active) return;
     const check = () => { void refresh(); };
     if (feedbackRefreshAt && !clock) throw new TypeError('工作台缺少服务器时钟。');
-    const stop = feedbackRefreshAt && clock && scheduleClockTarget(clock, Date.parse(feedbackRefreshAt), check);
+    const stop = feedbackRefreshAt && clock && scheduleClockTarget(clock, Date.parse(feedbackRefreshAt), () => {
+      // A focus check started before the deadline can return a stale visibility decision.
+      pending.current?.abort();
+      pending.current = null;
+      check();
+    });
     if (feedbackOnRelease) {
       check();
       window.addEventListener('focus', check);

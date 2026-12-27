@@ -188,6 +188,7 @@ export interface TeachLinks {
 export interface TeachPaper {
   hintRevision?: number;
   legacyPaperVersion?: string;
+  legacyPaperPending?: boolean;
   drawPools?: SetDrawPool[];
   drawRounds?: number;
   target?: number | null;
@@ -1026,6 +1027,7 @@ function readPaper(record: JsonRecord, key: string, parent: string): TeachPaper 
     ...(Object.hasOwn(source, 'revision') ? { revision: readInteger(source, 'revision', path), target: readFiniteOrNull(source, 'target', path) } : {}),
     ...(Object.hasOwn(source, 'hintRevision') ? { hintRevision: readInteger(source, 'hintRevision', path) } : {}),
     ...(Object.hasOwn(source, 'legacyPaperVersion') ? { legacyPaperVersion: readString(source, 'legacyPaperVersion', path) } : {}),
+    ...(Object.hasOwn(source, 'legacyPaperPending') ? { legacyPaperPending: readBoolean(source, 'legacyPaperPending', path) } : {}),
     problems: readItems(source, 'problems', path, readPaperProblem),
     stages: readItemsOrNull(source, 'stages', path, readStage),
     examPaperQuotas: quotas,

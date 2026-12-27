@@ -106,7 +106,12 @@ async function savePaperPoints(path: string, paper: PaperState): Promise<number>
   }
 }
 
-async function saveLegacyPaper(path: string, paper: PaperState): Promise<string> {
+interface LegacyPaperSave {
+  version: string;
+  pending: boolean;
+}
+
+async function saveLegacyPaper(path: string, paper: PaperState): Promise<LegacyPaperSave> {
   if (!paper.legacyPaperVersion || !paper.hintEditor) throw new Error('请刷新组卷页后再保存试卷。');
   const body = new URLSearchParams({
     operation: 'update_problems', pids: paperPids(paper).join(','),
@@ -115,10 +120,11 @@ async function saveLegacyPaper(path: string, paper: PaperState): Promise<string>
   });
   const result = await postForm(path, body, SAVE_FAILED);
   if (typeof result.legacyPaperVersion !== 'string' || !result.legacyPaperVersion) throw new Error('服务器没有返回试卷版本。');
-  return result.legacyPaperVersion;
+  if (result.legacyPaperPending !== undefined && typeof result.legacyPaperPending !== 'boolean') throw new Error('服务器返回的保存状态无效。');
+  return { version: result.legacyPaperVersion, pending: result.legacyPaperPending === true };
 }
 
-export async function saveComposition(args: { type: TeachType; id: string; current: PaperState }): Promise<number | string | undefined> {
+export async function saveComposition(args: { type: TeachType; id: string; current: PaperState }): Promise<number | LegacyPaperSave | undefined> {
   const { type, id, current } = args;
   if (paperIssues(current).length > 0) throw new Error(PAPER_BLOCKED);
   if (current.type !== type) throw new TypeError('teach_compose_type_mismatch');

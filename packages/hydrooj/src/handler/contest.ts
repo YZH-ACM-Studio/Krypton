@@ -71,7 +71,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
-import { assertLegacySettingsPaper, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
+import { assertLegacySettingsPaper, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
@@ -2032,26 +2032,20 @@ export class ContestEditHandler extends Handler {
         await assertContainerProblemKinds(domainId, 'exam', pids, this.tdoc.pids);
         if (!storedSetConfigOrNull(this.tdoc)) {
             const legacy = await planLegacyPaperEdit(problem, this.tdoc, 'exam', pids, paperEdit, hintOverrides, problemScores, hintRevision);
-            const { patch, poolChanged, quotasChanged, quotas, unsetQuotas, version } = legacy;
+            const { patch, poolChanged, quotasChanged, quotas, unsetQuotas, version, updateVisibility, recalcToken, pending } = legacy;
             if (patch.score || quotasChanged) {
                 await assertLegacyExamPaper(domainId, this.tdoc, pids, poolChanged, patch.score, quotas, parseExamPassScore(this.tdoc.examPassScore));
             }
-            const visibility = poolChanged ? await preparePaperAutoHide(domainId, this.tdoc, pids, this.user) : null;
+            const visibility = updateVisibility ? await preparePaperAutoHide(domainId, this.tdoc, pids, this.user) : null;
             if (Object.keys(patch).length || unsetQuotas) {
                 await contest.edit(domainId, tid, { ...patch, ...visibility?.pendingPatch },
                     unsetQuotas ? { unset: { examPaperQuotas: 1 } } : {});
             }
             if (visibility) await visibility.finish();
-            logger.info('Legacy exam paper saved domain=%s contest=%s actor=%d fields=%j unsetQuotas=%s recalc=%s',
-                domainId, tid, this.user._id, Object.keys(patch), unsetQuotas, Boolean(patch.statusRecalcToken));
-            if (patch.statusRecalcToken) {
-                await contest.recalcStatus(domainId, tid);
-                await document.coll.findOneAndUpdate(
-                    { domainId, docType: document.TYPE_CONTEST, docId: tid, statusRecalcToken: patch.statusRecalcToken },
-                    { $unset: { statusRecalcToken: '' } },
-                );
-            }
-            this.response.body = { tid, legacyPaperVersion: version };
+            if (recalcToken) await finishLegacyPaperRecalc(contest, document, this.tdoc, this.user._id, recalcToken);
+            logger.info('Legacy exam paper saved domain=%s contest=%s actor=%d fields=%j unsetQuotas=%s visibility=%s recalc=%s pending=%s',
+                domainId, tid, this.user._id, Object.keys(patch), unsetQuotas, Boolean(visibility), Boolean(recalcToken), pending);
+            this.response.body = { tid, legacyPaperVersion: version, legacyPaperPending: pending };
             return;
         }
         const plan = await planSetPaperEdit(this.tdoc, pids, problemScores, paperEdit, this.user._id, { model: problem, hintOverrides, hintRevision });
@@ -2349,9 +2343,11 @@ export class ContestEditHandler extends Handler {
                 throw new ValidationError('examPaperQuotas', null, localizedErrorText`抽题配额无效`);
             }
         }
-        if (tid) assertLegacySettingsPaper(this.tdoc, expectedPaperVersion, {
-            rule, pids, score: nextExamScores ?? this.tdoc.score, examPaperQuotas: nextExamPaperQuotas ?? undefined,
-        });
+        if (tid) {
+            assertLegacySettingsPaper(this.tdoc, expectedPaperVersion, {
+                rule, pids, score: nextExamScores ?? this.tdoc.score, examPaperQuotas: nextExamPaperQuotas ?? undefined,
+            });
+        }
         const previousPids = new Set(this.tdoc?.pids || []);
         const pendingAutoHidePids = new Set(this.tdoc?.autoHidePendingPids || []);
         const trackedAutoHidePids = new Set(

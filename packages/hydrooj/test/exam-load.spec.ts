@@ -8,7 +8,11 @@ const layer = require.resolve('../src/service/layers/base.ts');
 const lines: string[] = [];
 const failure = new Error('private-error');
 const sid = 'private-client-session';
-const tokens = { async add() { return ['private-cookie']; } };
+const tokens = {
+    async get(id: string) { return { _id: id }; },
+    async update(id: string) { return { _id: id }; },
+    async add() { return ['private-cookie']; },
+};
 let timing: typeof import('../src/lib/exam-load');
 let base: typeof import('../src/service/layers/base').default;
 
@@ -45,13 +49,13 @@ function fixture<T>(fields: Partial<T>): T {
     return fields as T;
 }
 
-async function writeSession(launch: boolean, onCookie: () => void) {
+async function writeSession(launch: boolean, onCookie: () => void, existing = false) {
     const ctx = fixture<KoaContext>({
         domainId: 'private-domain',
         query: {},
         request: fixture<KoaContext['request']>({ headers: {}, body: {}, secure: false }),
         cookies: fixture<KoaContext['cookies']>({
-            get: () => undefined,
+            get: () => existing ? 'private-cookie' : undefined,
             set(this: KoaContext['cookies']) {
                 onCookie();
                 return this;
@@ -83,6 +87,19 @@ describe('exam landing server timings', () => {
             assert.ok(line.startsWith(`trace=${timing.examLoadTrace(sid)} `));
             assert.doesNotMatch(line, /private/);
         }
+    });
+
+    it('reports a missing session update and never refreshes its cookie after concurrent removal', async (t) => {
+        let cookies = 0;
+        const setCookie = () => { cookies++; };
+        await writeSession(true, setCookie, true);
+        assert.match(lines[1], /stage=session result=ok/);
+        assert.equal(cookies, 1);
+        t.mock.method(tokens, 'update', async () => null);
+        await assert.rejects(writeSession(true, setCookie, true), /exam_session_update_missing/);
+        assert.match(lines[3], /stage=session result=session_failed persistMs=\d+ cookieMs=none/);
+        assert.equal(cookies, 1);
+        assert.doesNotMatch(lines.join(' '), /private/);
     });
 
     it('closes a separate template timing after asynchronous render, including failed renders', async () => {

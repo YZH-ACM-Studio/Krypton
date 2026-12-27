@@ -333,6 +333,7 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   const [sheet, setSheet] = useState<ObjectiveRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [legacyPending, setLegacyPending] = useState(payload.paper.legacyPaperPending === true);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<DragCard | null>(null);
   const stateRef = useRef(state);
@@ -724,7 +725,7 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
       return;
     }
     const snapshot = stateRef.current.current;
-    if (paperChangeCount(stateRef.current.base, snapshot) === 0) return;
+    if (stateRef.current.locked || (paperChangeCount(stateRef.current.base, snapshot) === 0 && !legacyPending)) return;
     if (paperIssues(snapshot).length > 0) return;
     savingRef.current = true;
     setSaving(true);
@@ -740,13 +741,14 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
         return nextItem;
       });
       let savedPaper = snapshot;
-      if (typeof revision === 'string') savedPaper = { ...snapshot, legacyPaperVersion: revision };
+      if (typeof revision === 'object') savedPaper = { ...snapshot, legacyPaperVersion: revision.version };
       else if (revision !== undefined) {
         savedPaper = snapshot.setCodePolicy === 'acm'
           ? { ...snapshot, hintEditor: { revision } }
           : { ...snapshot, revision, items: normalizedItems, ...(snapshot.draw ? {} : { drawRounds: 1 }) };
       }
       if (!mountedRef.current) return;
+      if (typeof revision === 'object') setLegacyPending(revision.pending);
       const savedState = composeReducer(stateRef.current, { type: 'saved', paper: savedPaper });
       const pending = takePendingEdits(savedState);
       dispatch({ type: 'saved', paper: savedPaper });
@@ -804,11 +806,11 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
               type="button"
               variant="primary"
               size="sm"
-              disabled={changeCount === 0 || issues.length > 0 || saving}
+              disabled={(changeCount === 0 && !legacyPending) || issues.length > 0 || interactiveLocked}
               loading={saving}
               onClick={() => { void savePaper(); }}
             >
-              保存
+              {legacyPending && changeCount === 0 ? '重试保存' : '保存'}
             </Button>
           </>
         )}
@@ -833,7 +835,7 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
         ) : null}
         <span className="shrink-0 text-sm whitespace-nowrap text-fg-muted tabular">{paperSummary(state.current)}</span>
       </Toolbar>
-      {banner !== null || saveError !== null ? (
+      {banner !== null || saveError !== null || legacyPending ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-line px-3 py-2">
           {banner !== null ? (
             <Alert
@@ -846,6 +848,9 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
             >
               {banner}
             </Alert>
+          ) : null}
+          {legacyPending ? (
+            <Alert tone="warning">试卷已写入，成绩重算或题目可见性更新尚未完成。请重试保存。</Alert>
           ) : null}
           {saveError !== null ? (
             <Alert tone="danger" onDismiss={() => setSaveError(null)}>{saveError}</Alert>

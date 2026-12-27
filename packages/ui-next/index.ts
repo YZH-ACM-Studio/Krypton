@@ -665,8 +665,15 @@ function renderMissingBuild(bootstrap: ReturnType<typeof buildBootstrap>) {
   return `<!doctype html><html lang="${bootstrap.locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${baseStyle}</head><body><main><h1>Krypton UI build output not found</h1><p>Run <code>bun run build:ui:next</code> or <code>bun run build:ui</code>, then restart Hydro to load the React homepage.</p></main></body></html>`;
 }
 
+interface ExamRenderTiming {
+  trace: string;
+  page: number;
+  measureRender?: (run: () => Promise<string>) => Promise<string>;
+}
+
 async function renderApp(
   templateName: string, args: Record<string, any>, context: Record<string, any>, vite: ViteDevServer | null, releaseRoot?: string,
+  examLoad?: ExamRenderTiming,
 ) {
   const mail = renderUiNextMail(templateName, args, context);
   if (mail) return mail;
@@ -689,7 +696,7 @@ async function renderApp(
   if (vite) {
     const template = applyReplacements(readTemplate(), {
       bootstrap: serializedBootstrap,
-      head: examLoadProbe(context.handler?.examLoad),
+      head: examLoadProbe(examLoad),
       bodyTop,
       entry: devEntryTag,
     });
@@ -709,7 +716,7 @@ async function renderApp(
 
   return applyReplacements(readTemplate(), {
     bootstrap: serializedBootstrap,
-    head: examLoadProbe(context.handler?.examLoad, version?.commit) + assets.head,
+    head: examLoadProbe(examLoad, version?.commit) + assets.head,
     bodyTop,
     entry: assets.entry,
   });
@@ -753,8 +760,9 @@ export async function apply(ctx: Context) {
     asFallback: true,
     priority: 100,
     render: (name, args, context) => {
-      const render = () => renderApp(name, args, context, vite, releaseRoot);
-      const timing: { measureRender?: (run: typeof render) => Promise<string> } | undefined = context.handler?.examLoad;
+      // The framework reuses the same handler when it renders an error page.
+      const timing: ExamRenderTiming | undefined = args.workspace?.mode === 'client' ? context.handler?.examLoad : undefined;
+      const render = () => renderApp(name, args, context, vite, releaseRoot, timing);
       return timing?.measureRender ? timing.measureRender(render) : render();
     },
   });

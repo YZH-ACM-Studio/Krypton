@@ -44,7 +44,7 @@ import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
-import { assertLegacySettingsPaper, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
+import { assertLegacySettingsPaper, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
@@ -1185,18 +1185,14 @@ class HomeworkEditHandler extends Handler {
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, tdoc.pids);
         await assertHomeworkProblemKinds(authoritativeDomainId, pids, tdoc.pids);
         if (!storedSetConfigOrNull(tdoc)) {
-            const { patch, version } = await planLegacyPaperEdit(problem, tdoc, 'homework', pids, paperEdit, hintOverrides, problemScores, hintRevision);
+            const { patch, version, recalcToken, pending } = await planLegacyPaperEdit(
+                problem, tdoc, 'homework', pids, paperEdit, hintOverrides, problemScores, hintRevision,
+            );
             if (Object.keys(patch).length) await contest.edit(authoritativeDomainId, tid, patch);
-            logger.info('Legacy homework paper saved domain=%s homework=%s actor=%d fields=%j recalc=%s',
-                authoritativeDomainId, tid, this.user._id, Object.keys(patch), Boolean(patch.statusRecalcToken));
-            if (patch.statusRecalcToken) {
-                await contest.recalcStatus(authoritativeDomainId, tid);
-                await document.coll.findOneAndUpdate(
-                    { domainId: authoritativeDomainId, docType: document.TYPE_CONTEST, docId: tid, statusRecalcToken: patch.statusRecalcToken },
-                    { $unset: { statusRecalcToken: '' } },
-                );
-            }
-            this.response.body = { tid, legacyPaperVersion: version };
+            if (recalcToken) await finishLegacyPaperRecalc(contest, document, tdoc, this.user._id, recalcToken);
+            logger.info('Legacy homework paper saved domain=%s homework=%s actor=%d fields=%j recalc=%s pending=%s',
+                authoritativeDomainId, tid, this.user._id, Object.keys(patch), Boolean(recalcToken), pending);
+            this.response.body = { tid, legacyPaperVersion: version, legacyPaperPending: pending };
             return;
         }
         const plan = await planSetPaperEdit(tdoc, pids, problemScores, paperEdit, this.user._id, { model: problem, hintOverrides, hintRevision });

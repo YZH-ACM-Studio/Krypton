@@ -51,6 +51,10 @@ function collection(name: string) {
             return { matchedCount, upsertedCount: writes.length - matchedCount };
         },
         find(query: Document, { projection }: { projection?: Document } = {}) {
+            if (name === 'storage') {
+                assert.equal(query.autoDelete, null);
+                return { toArray: async () => query.path.$in.map((path: string) => ({ path, etag: changed ? 'new-image' : 'first-image' })) };
+            }
             assert.equal(query.domainId, domainId);
             if (name === 'record') {
                 assert.ok(tid.equals(query.contest));

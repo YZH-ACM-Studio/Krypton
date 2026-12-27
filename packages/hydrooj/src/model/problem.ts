@@ -5619,13 +5619,14 @@ export class ProblemModel {
         const targetPrefix = `problem/${target}/${cloneId}/`;
         try {
             const files = await storage.list(sourcePrefix);
-            await copyProblemStorageFiles({
+            const attachments = await copyProblemStorageFiles({
                 files,
                 sourceDomainId: domainId,
                 sourceProblemId: _id,
                 targetDomainId: target,
                 targetProblemId: cloneId,
                 targetPrefix,
+                attachments: { files: original.additional_file || [], getMeta: storage.getMeta },
                 copy: async (sourcePath, targetPath) => {
                     const content = await storage.get(sourcePath);
                     await storage.put(targetPath, content);
@@ -5645,7 +5646,7 @@ export class ProblemModel {
             await document.set(target, document.TYPE_PROBLEM, cloneId, {
                 ...(cloneIsCodeEvaluation ? {} : { config: cloneConfig as any }),
                 data: original.data || [],
-                additional_file: original.additional_file || [],
+                additional_file: attachments,
                 html: !!original.html,
             });
         } catch (error) {

@@ -1,11 +1,11 @@
-import type { TeachStudentExport } from '@hydrooj/common';
+import type { TeachStudentExport, TeachStudentExportRoster } from '@hydrooj/common';
 import { buildZipBlob, downloadBlob, type ZipDownloadTarget } from '@/lib/download-zip';
 import { buildXlsx } from '@/lib/xlsx';
 import { gradesSheet, loadGrades, type ReadyGrades } from './grades-load';
 import { selectGradeGroups } from './grades-model';
 import { usesAcmScoring, type TeachWorkbenchPayload } from './model';
 import { buildPaperWords, type PaperExportOptions } from './paper-export-actions';
-import { loadSelectedStudents, loadStudentExport, selectExportGroups } from './student-export-client';
+import { loadSelectedStudents, loadStudentPreview, selectExportGroups } from './student-export-client';
 import { studentGradeSheets } from './student-grade-sheets';
 import { buildStudentPaperFiles } from './student-paper-files';
 
@@ -15,7 +15,7 @@ export interface GradeFilter {
 }
 
 export type ExportPreview =
-  | { kind: 'individual'; data: TeachStudentExport }
+  | { kind: 'individual'; data: TeachStudentExportRoster }
   | { kind: 'table'; data: ReadyGrades };
 
 export interface ExportOptions {
@@ -33,7 +33,7 @@ export function individualScores({ container }: TeachWorkbenchPayload): boolean 
 
 export async function loadExportPreview(payload: TeachWorkbenchPayload): Promise<ExportPreview> {
   if (individualScores(payload)) {
-    return { kind: 'individual', data: await loadStudentExport(payload.container, { kind: 'grades', round: 'scored' }) };
+    return { kind: 'individual', data: await loadStudentPreview(payload.container) };
   }
   const data = await loadGrades(payload, { forExport: true });
   if (data.truncated) throw new Error('名单已截断，无法导出完整成绩。');

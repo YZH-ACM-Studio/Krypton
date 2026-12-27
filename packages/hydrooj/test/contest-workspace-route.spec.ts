@@ -1593,7 +1593,7 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(handler.response.redirect, 'exam detail redirect').to.equal(handler.url('paper_layout', { tid }));
     });
 
-    for (const rule of ['oi', 'ioi', 'strictioi', 'ledo']) {
+    ['oi', 'ioi', 'strictioi', 'ledo'].forEach((rule) => {
         it(`issues a legacy ${rule} paper when the student opens the contest workspace directly`, async () => {
             const tid = new ObjectId();
             const doc = makeContest({ docId: tid, rule, ...runningWindow(), pids: [PROBLEM_PID], duration: 1 });
@@ -1613,7 +1613,7 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             expect(JSON.stringify(handler.response.body)).not.to.include('issuedStatements');
             expect(JSON.stringify(handler.response.body)).not.to.include(`version-${PROBLEM_PID}`);
         });
-    }
+    });
 
     it('leaves legacy contest clocks untouched outside the actual student workspace', async () => {
         const tid = new ObjectId();
@@ -1629,10 +1629,10 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             [student, doc, attendedStatus()],
         ];
         for (const [actor, contest, status] of scenarios) {
-            const before = { ...status };
+            const originalStatus = { ...status };
             const handler = bindDetail(actor, contest, status);
             await handler.get(DOMAIN, tid);
-            expect(currentStatus).to.deep.equal(before);
+            expect(currentStatus).to.deep.equal(originalStatus);
         }
     });
 

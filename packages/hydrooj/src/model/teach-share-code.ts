@@ -43,6 +43,7 @@ import {
 import type { Tdoc, TrainingDoc, TrainingNode } from '../interface';
 import { withCodeGate } from '../lib/code-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
+import { rejectSetConfigError } from '../lib/set-config-error';
 import { copiedHintOverrides } from '../lib/set-hint-overrides';
 import {
     copiedDraftUpdate,
@@ -1168,6 +1169,15 @@ async function revokeShareCodeInGate(
     };
 }
 
+function planSharedDraft(source: Tdoc) {
+    try {
+        const purpose = storedSetConfigOrNull(source)?.purpose ?? legacyRuleCreateKind(source.rule);
+        return copiedDraftUpdate(source, purpose);
+    } catch (error) {
+        rejectSetConfigError('set', error);
+    }
+}
+
 async function planCopyShareCodeProblems(
     domainId: string,
     actor: TeachActor & ProblemAclUser,
@@ -1277,6 +1287,7 @@ export async function previewShareCode(
         : (storedSetConfigOrNull(doc as Tdoc)?.purpose ?? legacyRuleCreateKind(rule));
 
     if (codeDoc.mode === 'copy') {
+        if (type !== 'practice') planSharedDraft(doc as Tdoc);
         const plan = await planCopyShareCodeProblems(domainId, actor, type, doc, codeDoc);
 
         return {
@@ -1359,12 +1370,14 @@ export async function claimShareCode(
         await assertCurrentIssuer(current, targetType, doc, 'claim');
         // Pre-decrement business gate checks so unauthorized callers never burn quota.
         let copiedTitle = '';
+        let copied: ReturnType<typeof copiedDraftUpdate> | undefined;
         let collabConfig: TeachShareCodeCollabConfig | null = null;
         if (current.mode === 'copy') {
             if (!canCreateTeachType(actor, targetType)) {
                 throw localizeError(new PermissionError(), '你没有创建此类型题目集的权限，无法复制。');
             }
             copiedTitle = defaultCopiedTitle(options.title, typeof doc.title === 'string' ? doc.title : '');
+            if (targetType !== 'practice') copied = planSharedDraft(doc as Tdoc);
         } else {
             if (doc.owner === actor._id) {
                 throw new ValidationError('code', null, localizedErrorText`你是该题目集的所有者，无需通过协作分享码加入。`);
@@ -1461,9 +1474,8 @@ export async function claimShareCode(
                     resultType = 'practice';
                 } else {
                     const source = doc as Tdoc;
-                    const storedConfig = storedSetConfigOrNull(source);
-                    const purpose = storedConfig?.purpose ?? legacyRuleCreateKind(source.rule);
-                    const copied = copiedDraftUpdate(source, purpose);
+                    if (!copied) throw new Error('share_copy_draft_missing');
+                    const purpose = copied.setConfig.purpose;
                     const usable = await loadUsableDocIds(domainId, actor, copied.pids);
                     const unusable = new Set<number>(
                         copied.pids.filter((pid) => !usable.has(pid) || isExcludedPointEntry(source.setPoints, pid)),

@@ -19,10 +19,14 @@ import {
 } from '../service/student-directory';
 
 const PARTICIPANT_LIMIT = 2000;
-const STATUS_PROJECTION = {
+type ParticipantFields = 'identity' | 'activity';
+const ATTENDANCE_PROJECTION = {
     uid: 1,
     attend: 1,
     enroll: 1,
+} as const;
+const STATUS_PROJECTION = {
+    ...ATTENDANCE_PROJECTION,
     startAt: 1,
     paperFinalizedAt: 1,
     journal: 1,
@@ -284,9 +288,11 @@ interface StatusCursorLike {
     toArray: () => Promise<unknown[]>;
 }
 
-async function loadStatusRows(domainId: string, docType: number, query: Record<string, unknown>): Promise<Record<string, unknown>[]> {
+async function loadStatusRows(
+    domainId: string, docType: number, query: Record<string, unknown>, fields: ParticipantFields,
+): Promise<Record<string, unknown>[]> {
     let cursor = document.getMultiStatus(domainId, docType, query) as unknown as StatusCursorLike;
-    if (typeof cursor.project === 'function') cursor = cursor.project(STATUS_PROJECTION);
+    if (typeof cursor.project === 'function') cursor = cursor.project(fields === 'identity' ? ATTENDANCE_PROJECTION : STATUS_PROJECTION);
     if (typeof cursor.limit === 'function') cursor = cursor.limit(PARTICIPANT_LIMIT + 1);
     const rows: unknown = await cursor.toArray();
     if (!Array.isArray(rows)) invalidParticipants();
@@ -302,23 +308,26 @@ function rememberFact(facts: Map<number, ParticipantFact>, uid: number, fact: Pa
     facts.set(uid, fact);
 }
 
-export async function loadTeachParticipants(domainId: string, actor: TeachActor, type: unknown, id: ObjectId): Promise<TeachParticipantsPayload> {
+export async function loadTeachParticipants(
+    domainId: string, actor: TeachActor, type: unknown, id: ObjectId, fields: ParticipantFields = 'activity',
+): Promise<TeachParticipantsPayload> {
     if (!(id instanceof ObjectId)) teachMissing();
     const parsed = teachRouteType(type);
     const doc = await assertTeachCapability(domainId, actor, parsed, id, 'view_roster', '你没有查看本场花名册的权限。');
-    return participantsForContainer(domainId, actor, parsed, id, doc, 'roster');
+    return participantsForContainer(domainId, actor, parsed, id, doc, 'roster', fields);
 }
 
 /** A grade-only collaborator may see attending accounts but not names, groups or the assigned roster. */
 export async function loadTeachGradeParticipants(
     domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, mode = 'accounts', scores?: string,
+    fields: ParticipantFields = 'activity',
 ) {
     const { doc, access } = await assertTeachView(domainId, actor, type, id);
     const scope = gradeRosterRequested(mode, access) ? 'gradeRoster' : 'accounts';
     if (scores !== undefined && (scores !== 'acm' || type === 'practice' || !usesAcmScoring(doc as Tdoc))) {
         throw new ValidationError('scores', null, localizedErrorText`计分方式已变化，请重新打开成绩页。`);
     }
-    const result = await participantsForContainer(domainId, actor, type, id, doc, scope);
+    const result = await participantsForContainer(domainId, actor, type, id, doc, scope, fields);
     if (scores === undefined) return result;
     const { getAcmGradeRows } = require('../model/contest') as typeof import('../model/contest');
     const accounts = new Map(result.participants.filter((person) => person.attended).map((person) => [person.uid, person.uname]));
@@ -328,6 +337,7 @@ export async function loadTeachGradeParticipants(
 
 async function participantsForContainer(
     domainId: string, actor: TeachActor, parsed: TeachType, id: ObjectId, doc: TeachDoc, scope: 'roster' | 'gradeRoster' | 'accounts',
+    fields: ParticipantFields,
 ): Promise<TeachParticipantsPayload> {
     const withRoster = scope !== 'accounts';
     const practice = teachDocKind(parsed) === 'training';
@@ -339,6 +349,7 @@ async function participantsForContainer(
         domainId,
         practice ? document.TYPE_TRAINING : document.TYPE_CONTEST,
         practice ? { docId: id, uid: { $gt: 1 }, enroll: 1 } : { docId: id, uid: { $gt: 1 }, attend: 1 },
+        fields,
     );
     const facts = new Map<number, ParticipantFact>();
     for (const row of rows) {

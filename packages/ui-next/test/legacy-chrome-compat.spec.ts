@@ -681,6 +681,50 @@ describe('index.ts three-tier rendering, rollback safety, and release.cjs precom
     getSystemGlobal().Hydro = prevHydro;
   });
 
+  it('measures only the client workspace when the same handler then renders an error page', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'krypton-workspace-render-'));
+    const dev = process.env.DEV;
+    try {
+      const commit = 'c'.repeat(40);
+      createReleaseArtifact(root, commit, { includeLegacyCss: true });
+      writeActiveReleaseState(root, commit);
+      vi.stubEnv('KRYPTON_UI_RELEASE_DIR', root);
+      delete process.env.DEV;
+      vi.stubEnv('HYDRO_CLI', '');
+      const indexMod = await loadIndexRendererModule();
+      indexMod.clearManifestAssetCaches();
+      let render!: (name: string, args: Record<string, unknown>, context: Record<string, unknown>) => Promise<string>;
+      await indexMod.apply({
+        server: {
+          addCaptureRoute: () => {},
+          registerRenderer: (_name, renderer) => { render = renderer.render; },
+        },
+      });
+      const measureRender = vi.fn((run: () => Promise<string>) => run());
+      const context = {
+        handler: {
+          request: { headers: {} },
+          response: { addHeader: vi.fn().mockImplementationOnce(() => { throw new Error('workspace failed'); }) },
+          user: { _id: 0, hasPerm: () => false, hasPriv: () => false },
+          examLoad: { trace: '0123456789abcdef', page: 1, measureRender },
+        },
+        UserContext: { _id: 0 },
+        url: () => '/',
+      };
+      const args = { workspace: { mode: 'client' } };
+      await expect(render('set_workspace.html', args, context)).rejects.toThrow('workspace failed');
+      expect(measureRender).toHaveBeenCalledTimes(1);
+      const errorHtml = await render('error.html', { error: { message: 'failure' } }, context);
+      expect(measureRender).toHaveBeenCalledTimes(1);
+      expect(errorHtml).not.toContain('data-exam-load');
+      expect(await render('exam_paper.html', args, context)).toContain('data-exam-load');
+      expect(measureRender).toHaveBeenCalledTimes(2);
+    } finally {
+      if (dev !== undefined) process.env.DEV = dev;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('serves modern, legacy, and unsupported tracks with Vary: User-Agent, bootstrap.browserCompat, and safe rollback fallback', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'krypton-compat-render-'));
     const commitWithLegacy = 'a'.repeat(40);

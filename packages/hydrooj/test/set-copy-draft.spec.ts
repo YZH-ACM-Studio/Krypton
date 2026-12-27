@@ -313,6 +313,24 @@ describe('SetDraftCreateHandler copy sanitization, ready gate, and setPoints cle
         return handler.response.body as { id: string; kind: string };
     }
 
+    it('blocks direct copies of a conflicting ACM draft without discarding the original pools', async () => {
+        const sourceId = new ObjectId();
+        const setConfig = createDraftConfig('homework');
+        const pools = [{ id: 'old', name: '旧池', kind: 'programming' as const, count: 1, pids: [1] }];
+        setConfig.settings.codePolicy = 'acm';
+        setConfig.settings.draw = { ...setConfig.settings.draw, enabled: true, quotas: null, pools };
+        contests.set(sourceId.toHexString(), {
+            _id: sourceId, docId: sourceId, domainId: DOMAIN, docType: 30, owner: OWNER,
+            rule: 'homework', title: '原卷', content: '', pids: [1], setConfig,
+            schoolShared: { sharedBy: OWNER, sharedAt: new Date(), schoolIds: [SCHOOL_A] },
+        });
+        assert.throws(() => copiedDraftUpdate({ pids: [1], setConfig }, 'homework'), /set_config_acm_draw/);
+        await assert.rejects(postDraft(COPIER_A, { kind: 'homework', title: '副本', sourceId: sourceId.toHexString() }),
+            (error: unknown) => error instanceof Error && error.name === 'ValidationError');
+        assert.equal(addDraftCount, 0);
+        assert.deepEqual(setConfig.settings.draw.pools, pools);
+    });
+
     it('pre-filters codeEvaluationStatus=draft, incomplete structured-v1, and excluded setPoints, calls assertProblemBankSelection, and sanitizes setConfig', async () => {
         const fnSource = ['int solve() {', '  return 1;', '}', 'int main() { return solve(); }'].join('\n');
         const completeStmt = {

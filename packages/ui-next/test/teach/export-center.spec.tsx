@@ -44,6 +44,7 @@ function payload(): TeachWorkbenchPayload {
 }
 
 const scored: TeachStudentExportRequest = { kind: 'grades', round: 'scored' };
+const previewRequest = { kind: 'preview' } as const;
 function result(request = scored, uids = [11, 12, 13]): TeachStudentExport {
   const latest = request.round === 'latest';
   return {
@@ -61,10 +62,19 @@ function result(request = scored, uids = [11, 12, 13]): TeachStudentExport {
     })),
   };
 }
+function roster() {
+  const { groups, students } = result();
+  return {
+    kind: 'preview', title, groups,
+    students: students.map(({ uid, uname, realName, studentId, groupIds, state }) =>
+      ({ uid, uname, realName, studentId, groupIds, state })),
+  };
+}
 const selected = { kind: 'individual' as const, data: result() };
 const all: ExportOptions = { blank: true, answers: true, grades: true, papers: true, round: 'latest', paper: { scope: 'sample' } };
-const requests: TeachStudentExportRequest[] = [];
-const serve = vi.fn<(request: TeachStudentExportRequest) => Response>();
+type RequestBody = TeachStudentExportRequest | (typeof previewRequest & { uids?: never });
+const requests: RequestBody[] = [];
+const serve = vi.fn<(request: RequestBody) => Response>();
 
 beforeEach(() => {
   requests.length = 0;
@@ -74,11 +84,11 @@ beforeEach(() => {
     ...(variant === 'answers' ? [] : [{ filename: '空白.docx', blob: new Blob(['blank']) }]),
     ...(variant === 'blank' ? [] : [{ filename: '答案.docx', blob: new Blob(['answers']) }]),
   ]);
-  serve.mockImplementation((request) => Response.json(result(request, request.uids)));
+  serve.mockImplementation((request) => Response.json(request.kind === 'preview' ? roster() : result(request, request.uids)));
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     expect(url).toBe(`/teach/exam/${target}/student-export`);
     expect(init?.method).toBe('POST');
-    const request: TeachStudentExportRequest = JSON.parse(String(init?.body));
+    const request: RequestBody = JSON.parse(String(init?.body));
     requests.push(request);
     return serve(request);
   }));
@@ -89,11 +99,47 @@ afterEach(() => {
 });
 
 describe('unified workbench export', () => {
+  it('lets a teacher export one group while a different group has a pending save', async () => {
+    serve.mockImplementation((request) => {
+      if (request.kind === 'preview') {
+        const data = roster();
+        data.students[1].groupIds = ['b'];
+        return Response.json(data);
+      }
+      if (!request.uids || request.uids.includes(12)) {
+        return Response.json({ error: {
+          name: 'ValidationError', message: '保存尚未完成', code: 400, status: 400, params: [],
+        } }, { status: 400 });
+      }
+      return Response.json(result(request, request.uids));
+    });
+    const user = userEvent.setup();
+    render(<TeachExportButton payload={payload()} filter={{ current: null }} />);
+    await user.click(screen.getByRole('button', { name: '导出' }));
+    await user.click(screen.getByRole('checkbox', { name: '成绩单' }));
+    await user.click(await screen.findByRole('checkbox', { name: '一班' }));
+    await user.click(screen.getByRole('button', { name: '下载文件' }));
+    await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
+    expect(requests).toEqual([previewRequest, { ...scored, uids: [11] }]);
+  });
+
+  it('requires a new selection if a grade filter loses a member before preview', async () => {
+    const user = userEvent.setup();
+    render(<TeachExportButton payload={payload()} filter={{ current: { groupId: 'a', keys: new Set(['user:11', 'user:12']) } }} />);
+    await user.click(screen.getByRole('button', { name: '导出' }));
+    await user.click(screen.getByRole('checkbox', { name: '成绩单' }));
+    expect(await screen.findByText(/成绩名单已变化/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '下载文件' })).toBeDisabled();
+    await user.click(screen.getByRole('checkbox', { name: '沿用成绩页筛选（全部分页）' }));
+    expect(screen.getByRole('button', { name: '下载文件' })).toBeEnabled();
+    expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
   it('preserves the server timestamp of each batch when the class exceeds 32 students', async () => {
     const large = result(scored, Array.from({ length: 33 }, (_, i) => i + 20));
     const later = '2026-12-27T07:05:00Z';
-    serve.mockImplementationOnce((req) => Response.json(result(req, req.uids)))
-      .mockImplementationOnce((req) => Response.json({ ...result(req, req.uids), exportedAt: later }));
+    serve.mockImplementationOnce((req) => Response.json(result({ kind: 'papers', round: 'scored' }, req.uids)))
+      .mockImplementationOnce((req) => Response.json({ ...result({ kind: 'papers', round: 'scored' }, req.uids), exportedAt: later }));
     const response = await loadSelectedStudents({ id: target, type: 'exam' }, { kind: 'papers', round: 'scored' }, large, []);
     expect(response.students[31].exportedAt).toBe(large.exportedAt);
     expect(response.students[32].exportedAt).toBe(later);
@@ -147,7 +193,7 @@ describe('unified workbench export', () => {
     await user.click(screen.getByText('最后一次作答'));
     await user.click(screen.getByRole('button', { name: '下载 ZIP' }));
     await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
-    expect(requests).toEqual([scored, { kind: 'papers', round: 'latest', uids: [11] }, { ...scored, uids: [11] }]);
+    expect(requests).toEqual([previewRequest, { kind: 'papers', round: 'latest', uids: [11] }, { ...scored, uids: [11] }]);
     expect(vi.mocked(buildXlsx).mock.calls[0][0][0].rows[1]).toEqual(['0011', '同名', 's11', '实验组', 1, '已结束', 9, 10]);
     expect(vi.mocked(buildZipBlob).mock.calls[0][0].map(({ name }) => name)).toEqual([
       '数组练习-成绩.xlsx', '学生答卷/实验组/0011-同名-11.docx', '空白.docx', '答案.docx',
@@ -179,7 +225,7 @@ describe('unified workbench export', () => {
 
   it('refuses partial downloads on a roster change, a failed document or revoked permission in a later batch', async () => {
     serve.mockImplementationOnce((req) => {
-      const changed = result(req);
+      const changed = result({ kind: 'papers', round: 'latest' }, req.uids);
       changed.students[0].groupIds = ['a'];
       return Response.json(changed);
     });
@@ -187,7 +233,7 @@ describe('unified workbench export', () => {
     vi.mocked(buildPaperWords).mockRejectedValueOnce(new Error('题面图片加载失败'));
     await expect(downloadTeachingFiles(payload(), all, selected, [], vi.fn())).rejects.toThrow('题面图片');
     const large = result(scored, Array.from({ length: 40 }, (_, i) => i + 10));
-    serve.mockImplementationOnce((req) => Response.json(result(req, req.uids)))
+    serve.mockImplementationOnce((req) => Response.json(result({ kind: 'papers', round: 'latest' }, req.uids)))
       .mockImplementationOnce(() => Response.json({ error: {
         name: 'PermissionError', message: '已撤销', errorCode: 'PermissionError', code: 403, status: 403, params: [],
       } }, { status: 403 }));

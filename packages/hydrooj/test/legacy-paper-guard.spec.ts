@@ -47,9 +47,11 @@ const document = {
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === startPath) {
         if (request === '../model/document') return document;
-        if (request === './issued-paper') return {
-            captureIssuedStatements: async (_doc: Tdoc, pids: number[]) => issued(pids).issuedStatements,
-        };
+        if (request === './issued-paper') {
+            return {
+                captureIssuedStatements: async (_doc: Tdoc, pids: number[]) => issued(pids).issuedStatements,
+            };
+        }
     }
     if (request === '../service/db' || request === './db') {
         return { __esModule: true, default: { collection: () => ({ countDocuments: async () => 0 }) } };
@@ -88,7 +90,7 @@ describe('legacy fixed paper edits', () => {
         statuses.push(issued([1, 2]));
         await assert.rejects(contest.edit(domainId, tid, { pids: [1] }), ValidationError);
     });
-    for (const rule of ['exam', 'homework', 'oi']) {
+    ['exam', 'homework', 'oi'].forEach((rule) => {
         it(`blocks additions, removals and replacements after issue (${rule})`, async () => {
             stored.rule = rule;
             statuses.push(issued([1, 2]));
@@ -97,7 +99,7 @@ describe('legacy fixed paper edits', () => {
                 assert.deepEqual(stored.pids, [1, 2]);
             }
         });
-    }
+    });
 
     it('allows pre-issue edits, scoring, hint changes and reordering without changing the issued order', async () => {
         await contest.edit(domainId, tid, { pids: [1, 3] });
@@ -150,7 +152,10 @@ describe('legacy fixed paper edits', () => {
         const paused = new Promise<void>((resolve) => { release = resolve; });
         let started!: () => void;
         const writing = new Promise<void>((resolve) => { started = resolve; });
-        afterIssue = async () => { started(); await paused; };
+        afterIssue = async () => {
+            started();
+            await paused;
+        };
         const start = startLegacyClock(domainId, stored, 7, contest.setStatus);
         await Promise.race([writing, start]);
         const edit = contest.edit(domainId, tid, { pids: [1, 3] });

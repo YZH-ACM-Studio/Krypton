@@ -1,12 +1,13 @@
 import { PRIV } from '@hydrooj/common';
 import type { Context } from '../context';
 import { localizeError, NotFoundError } from '../error';
-import { paperFileEdition } from '../lib/issued-paper-files';
+import { paperFileEdition, paperFilePath } from '../lib/issued-paper-files';
 import { attachmentVersionConflict, sendProblemAttachment } from '../lib/problem-attachment';
 import { assertTeachPaperCapability } from '../lib/teach-access';
 import { containerPids } from '../lib/teach-paper-export';
 import { teachDomainId, teachMissing, teachRouteId, teachRouteType } from '../lib/teach-route';
 import problem from '../model/problem';
+import storage from '../model/storage';
 import { Handler, route, Types } from '../service/server';
 
 class TeachPaperFileHandler extends Handler {
@@ -32,9 +33,15 @@ class TeachPaperFileHandler extends Handler {
             if (edition) throw attachmentVersionConflict(pid);
             throw localizeError(new NotFoundError(filename), 'File {0} not found.', filename);
         }
-        if (edition && (!file.etag || paperFileEdition(source, filename, file.etag) !== edition)) throw attachmentVersionConflict(pid);
-        await sendProblemAttachment(this, `problem/${source.domainId}/${source.docId}/additional_file/${filename}`, filename, false,
-            edition ? { pid, etag: file.etag } : undefined);
+        const path = paperFilePath(source, filename);
+        let etag = file.etag;
+        if (edition && !etag) throw attachmentVersionConflict(pid);
+        if (edition && paperFileEdition(source, filename, etag) !== edition) {
+            const stored = await storage.getMeta(path);
+            if (!stored?.etag || paperFileEdition(source, filename, etag, stored.etag) !== edition) throw attachmentVersionConflict(pid);
+            etag = stored.etag;
+        }
+        await sendProblemAttachment(this, path, filename, false, edition ? { pid, etag } : undefined);
         this.response.addHeader('Cache-Control', 'private, no-store');
     }
 }

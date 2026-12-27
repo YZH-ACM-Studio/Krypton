@@ -1373,3 +1373,21 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         expect(JSON.stringify(response.body).includes('Unknown User')).to.equal(false);
     });
 });
+
+describe('legacy paper retry', { concurrency: false }, () => {
+    it('indicates unfinished work after reload without disclosing the recalculation token', async () => {
+        putProblem(5);
+        for (const pending of [
+            { statusRecalcToken: 'private-token' },
+            { autoHide: true, autoHideProblemPids: [5], autoHidePendingPids: [5] },
+            { autoHide: true, autoHideProblemPids: [5, 6], autoHidePendingPids: [] },
+        ]) {
+            const id = putContest({ rule: 'exam', pids: [5], ...pending });
+            const paper = paperOf(await readResponse('teach_compose', contestOwner(), 'exam', id.toHexString()));
+            expect(paper.legacyPaperPending).to.equal(true);
+            expect(JSON.stringify(paper)).not.to.contain('private-token');
+        }
+        const id = putContest({ rule: 'exam', pids: [5], autoHide: true, autoHideProblemPids: [5] });
+        expect(paperOf(await readResponse('teach_compose', contestOwner(), 'exam', id.toHexString())).legacyPaperPending).not.to.equal(true);
+    });
+});

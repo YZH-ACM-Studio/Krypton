@@ -393,7 +393,7 @@ describe('configured sets runtime integrations', () => {
         expect(rows[1].at(-1)?.scorePercentage).to.equal(undefined);
     });
 
-    for (const mode of ['individual', 'team'] as const) {
+    (['individual', 'team'] as const).forEach((mode) => {
         it(`reads teacher ACM grades for ${mode} contestants before feedback, without private record or roster fields`, async () => {
             storedContest.participationMode = mode;
             const settings = storedContest.setConfig.settings;
@@ -424,7 +424,7 @@ describe('configured sets runtime integrations', () => {
             expect(data.get('document.status')![0].score).to.equal(9999);
             expect(storedContest.unlocked).not.to.equal(true);
         });
-    }
+    });
 
     it('reads teacher ACM grades from the locked legacy journal without changing its frozen results', async () => {
         storedContest.rule = 'acm';

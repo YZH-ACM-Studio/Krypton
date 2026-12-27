@@ -29,6 +29,7 @@ type Row = Record<string, unknown>;
 const statuses: Row[] = [];
 const records: Row[] = [];
 const drafts: Row[] = [];
+let beforeDraftRead: (() => void) | undefined;
 const kinds: Record<number, string> = { 10: 'programming', 11: 'true_false', 12: 'subjective', 13: 'function' };
 const codeReads: string[][] = [];
 const reads: { source: string; fields?: Row }[] = [];
@@ -86,6 +87,7 @@ mock('../src/model/document', {
 mock('../src/model/paper-draft', { coll: { find(query: Row) {
     assert.equal(query.domainId, domainId);
     assert.equal(query.tid, tid);
+    beforeDraftRead?.();
     return cursor(drafts, 'drafts');
 } } });
 mock('../src/model/record', {
@@ -115,6 +117,7 @@ beforeEach(() => {
     reads.length = 0;
     editions.clear();
     revised = false;
+    beforeDraftRead = undefined;
 });
 after(() => {
     for (const [id, old] of oldModules) {
@@ -221,6 +224,25 @@ describe('legacy teacher exports', () => {
         assert.equal(unstarted.total, null);
         assert.equal(unstarted.roundNo, null);
         assert.deepEqual(unstarted.problems, []);
+    });
+
+    it('keeps malformed old exam dates on the explicit paper validation path', async () => {
+        statuses.push({ uid: 3, startAt: 'bad-date' });
+        await assert.rejects(legacyStudentExports(tdoc('exam'), [student], grades, now), ValidationError);
+    });
+
+    [latest, grades].forEach((mode) => {
+        it(`stops a legacy ${mode.kind} export if a retake starts between reading status and saved answers`, async () => {
+            const exam = tdoc('exam', { pids: [11] });
+            const floor = new ObjectId();
+            statuses.push({ uid: 3, startAt, examJournalAfter: floor, examAttemptsUsed: 1,
+                paperFinalizedAt: new Date(+startAt + 1000), score: 0 });
+            beforeDraftRead = () => {
+                statuses[0] = { uid: 3, startAt: new Date(+startAt + 2000), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+                drafts.push({ uid: 3, pid: 11, answers: { main: 'A' }, updatedAt: new Date(+startAt + 3000) });
+            };
+            await assert.rejects(legacyStudentExports(exam, [student], mode, now), ValidationError);
+        });
     });
 
     it('prefers the stored IOI scoring submission, reports a later pending submission and ignores cancellations', async () => {

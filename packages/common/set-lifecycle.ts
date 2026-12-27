@@ -1,4 +1,5 @@
 import {
+    assertSetCombination,
     createDraftConfig,
     parseSetConfig,
     parseSetSettings,
@@ -66,6 +67,8 @@ export function buildDraftFields(purpose: SetPurpose, title: unknown): SetDraftF
 
 export function copyConfigAsDraft(source: SetConfig): SetConfig {
     const parsed = parseSetConfig(source);
+    // Old drafts remain readable for repair. A new copy must have a valid scoring and draw combination.
+    assertSetCombination(parsed.settings);
     const {
         authorization: _strippedAuthorization,
         experience,

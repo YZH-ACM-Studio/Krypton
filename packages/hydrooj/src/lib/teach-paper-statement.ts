@@ -4,6 +4,9 @@ import type { ProblemConfig } from '../interface';
 export interface TeachPaperScope {
     type: TeachType;
     id: string;
+    domainId?: string;
+    displayPid?: string;
+    attachments?: readonly { name: string }[];
     pathDomain?: string;
 }
 
@@ -13,11 +16,56 @@ export function paperFileBase(scope: TeachPaperScope, pid: number) {
     return `${root}/teach/${scope.type}/${scope.id}/paper/${pid}/`;
 }
 
+/** Decode the filename once, as the download route does. Quoted and Markdown URLs can include spaces. */
+export function paperAttachmentName(text: string, offset: number, prefix: string): string | null {
+    const start = offset + prefix.length;
+    const opening = text[offset - 1];
+    const markdown = opening === '(';
+    const quoted = opening === '"' || opening === "'";
+    let depth = 0;
+    let end = start;
+    for (; end < text.length; end++) {
+        const c = text[end];
+        if (/[?#"<>\\\r\n]/.test(c) || (quoted && c === opening)) break;
+        if (c === '(') depth++;
+        if (c === ')') {
+            if (!depth) break;
+            depth--;
+        }
+        if (!quoted && /\s/.test(c) && (!markdown || /["']/.test(text[end + 1]))) break;
+    }
+    try {
+        return decodeURIComponent(text.slice(start, end));
+    } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return null;
+    }
+}
+
 export function paperStatementFiles(scope: TeachPaperScope, pid: number) {
     const prefix = `${paperFileBase(scope, pid)}file/`;
-    return (text: string) => text.replaceAll('file://', prefix)
-        .replaceAll(`](./${pid}/file/`, `](${prefix}`)
-        .replaceAll(`](/p/${pid}/file/`, `](${prefix}`);
+    const matches = (raw: string, expected?: string) => !!expected && (raw === expected || raw === encodeURIComponent(expected));
+    // Keep inline and fenced code literal. Bank links must name this problem in this domain.
+    const link = /(`+).*?\1|\bfile:\/\/(?=[^/\\\s])|(\]\(\s*|\b(?:src|href)=["'])(?:(?:\/d\/([^/\s]+))?\/p\/|\.\/)([^/\s]+)\/file\//g;
+    return (text: string) => {
+        let fence = '';
+        return text.split('\n').map((line) => {
+            const mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+            if (mark && !fence) fence = mark;
+            else if (fence && mark?.startsWith(fence) && line.trim() === mark) fence = '';
+            if (mark || fence) return line;
+            return line.replace(link, (full, code, lead, domain, name, offset: number) => {
+                if (code) return full;
+                if (!lead) {
+                    if (/(?:\]\(\s*|\b(?:src|href)\s*=\s*["'])$/.test(line.slice(0, offset))) return prefix;
+                    const file = paperAttachmentName(line, offset, full);
+                    return scope.attachments?.some((item) => item.name === file) ? prefix : full;
+                }
+                if (domain && !matches(domain, scope.domainId)) return full;
+                return name === String(pid) || matches(name, scope.displayPid) ? lead + prefix : full;
+            });
+        }).join('\n');
+    };
 }
 
 /** Render only student-visible descriptors. Keep code literals intact when resolving statement attachments. */
@@ -47,7 +95,7 @@ export function publicStatement(
     }
     // Content can be a language map. Keep the language selector in the Word renderer.
     const append = (text: string) => [files(text), ...sections].filter(Boolean).join('\n\n');
-    if (sections.length && content.trim().startsWith('{') && content.trim().endsWith('}')) {
+    if (content.trim().startsWith('{') && content.trim().endsWith('}')) {
         let parsed: unknown;
         try {
             parsed = JSON.parse(content);

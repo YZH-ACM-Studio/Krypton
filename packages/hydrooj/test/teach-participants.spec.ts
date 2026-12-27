@@ -946,6 +946,23 @@ describe('teach participants', () => {
         expectLogged(id, 3, ['A001-SECRET', '未参加', '已参加', '无关学生']);
     });
 
+    it('loads only attendance when selecting the export roster and keeps journal validation on the grades page', async () => {
+        const participants = requireFromTest('../src/lib/teach-participants.ts') as typeof import('../src/lib/teach-participants');
+        const id = new ObjectId();
+        useContest(contestDocument(id, 'exam'));
+        attend(id, 10, { journal: [{ rid: new ObjectId() }] });
+        directory = new RecordingDirectory({ students: [boundStudent(10, '0010', '学生', [])], groups: [] });
+        customCollaboratorCapabilities = ['view_set', 'view_grades'];
+        const accounts = await participants.loadTeachGradeParticipants(domainId, actor(maintainerUid), 'exam', id, 'accounts', undefined, 'identity');
+        expect(accounts.participants.map((row) => [row.uid, row.attended, row.realName])).to.deep.equal([[10, true, '']]);
+        const read = () => withStudentDirectory(directory, () => participants.loadTeachParticipants(domainId, manager('exam'), 'exam', id, 'identity'));
+        expect(await rejectionOf(read)).to.be.instanceOf(PermissionError);
+        customCollaboratorCapabilities = ['view_set', 'view_grades', 'view_roster'];
+        const roster = await read();
+        expect(roster.participants.map((row) => [row.uid, row.attended, row.realName])).to.deep.equal([[10, true, '学生']]);
+        expect(await rejectionOf(() => readParticipants(manager('exam'), 'exam', id))).to.be.instanceOf(ValidationError);
+    });
+
     it('marks a homework submission after the penalty time as late', async () => {
         const id = new ObjectId();
         const penaltySince = new Date('2026-10-16T08:00:00.000Z');

@@ -1,6 +1,6 @@
 import { isRecord, parseProblemKind } from '@hydrooj/common';
 import type {
-  TeachExportProblem, TeachExportStudent, TeachExportSubmission, TeachStudentExport, TeachStudentExportRequest,
+  TeachExportProblem, TeachExportStudent, TeachExportSubmission, TeachStudentExport, TeachStudentExportRequest, TeachStudentExportRoster,
 } from '@hydrooj/common';
 import { postJson } from './api';
 import type { TeachContainerSummary } from './model';
@@ -44,15 +44,20 @@ function isProblem(input: unknown, papers: boolean): input is TeachExportProblem
     && Array.isArray(paper.submissions) && paper.submissions.every(isSubmission);
 }
 
+function isRosterStudent(input: unknown, groups: Set<string>): input is Record<string, unknown> & TeachStudentExportRoster['students'][number] {
+  return isRecord(input) && isId(input.uid) && typeof input.uname === 'string' && typeof input.studentId === 'string'
+    && typeof input.realName === 'string' && strings(input.groupIds) && input.groupIds.every((id) => groups.has(id))
+    && new Set(input.groupIds).size === input.groupIds.length
+    && (input.state === 'unstarted' || input.state === 'open' || input.state === 'closed');
+}
+
 function isStudent(input: unknown, groups: Set<string>, papers: boolean): input is TeachExportStudent {
-  if (!isRecord(input) || !isId(input.uid) || typeof input.uname !== 'string' || typeof input.studentId !== 'string'
-    || typeof input.realName !== 'string' || !strings(input.groupIds) || !input.groupIds.every((id) => groups.has(id))
-    || new Set(input.groupIds).size !== input.groupIds.length
+  if (!isRosterStudent(input, groups)
     || !score(input.total) || !score(input.maxScore) || !Array.isArray(input.problems)) return false;
   if (input.state === 'unstarted') {
     return input.roundNo === null && input.total === null && input.maxScore === null && input.problems.length === 0;
   }
-  if ((input.state !== 'open' && input.state !== 'closed') || !isId(input.roundNo) || input.total === null) return false;
+  if (!isId(input.roundNo) || input.total === null) return false;
   const seen = new Set<number>();
   for (const problem of input.problems) {
     if (!isProblem(problem, papers) || seen.has(problem.pid)) return false;
@@ -63,17 +68,36 @@ function isStudent(input: unknown, groups: Set<string>, papers: boolean): input 
 
 const CHANGED = '导出名单已变化，请重新打开导出窗口核对。';
 
-export function parseStudentExport(raw: unknown, request: TeachStudentExportRequest): TeachStudentExport {
-  if (!isRecord(raw) || raw.kind !== request.kind || raw.round !== request.round || typeof raw.title !== 'string'
-    || typeof raw.exportedAt !== 'string' || !Number.isFinite(Date.parse(raw.exportedAt))
-    || !Array.isArray(raw.students) || !Array.isArray(raw.groups)) throw new TypeError('导出结果与所选内容或轮次不符。');
+function parseGroups(raw: unknown[]) {
   const ids = new Set<string>();
-  const groups = raw.groups.map((item) => {
+  const groups = raw.map((item) => {
     if (!isRecord(item) || typeof item.id !== 'string' || !item.id || typeof item.name !== 'string' || !item.name
       || ids.has(item.id)) throw new TypeError('导出结果中的用户组无效。');
     ids.add(item.id);
     return { id: item.id, name: item.name };
   });
+  return { ids, groups };
+}
+
+export async function loadStudentPreview(target: Target): Promise<TeachStudentExportRoster> {
+  const raw = await postJson(`/teach/${target.type}/${target.id}/student-export`, { kind: 'preview' }, '读取导出名单失败。');
+  if (!isRecord(raw) || raw.kind !== 'preview' || typeof raw.title !== 'string'
+    || !Array.isArray(raw.students) || !Array.isArray(raw.groups)) throw new TypeError('导出名单格式无效。');
+  const { ids, groups } = parseGroups(raw.groups);
+  const seen = new Set<number>();
+  const students = raw.students.map((entry: unknown) => {
+    if (!isRosterStudent(entry, ids) || seen.has(entry.uid)) throw new TypeError('导出名单中的学生重复或信息不完整。');
+    seen.add(entry.uid);
+    return entry;
+  });
+  return { title: raw.title, groups, students };
+}
+
+export function parseStudentExport(raw: unknown, request: TeachStudentExportRequest): TeachStudentExport {
+  if (!isRecord(raw) || raw.kind !== request.kind || raw.round !== request.round || typeof raw.title !== 'string'
+    || typeof raw.exportedAt !== 'string' || !Number.isFinite(Date.parse(raw.exportedAt))
+    || !Array.isArray(raw.students) || !Array.isArray(raw.groups)) throw new TypeError('导出结果与所选内容或轮次不符。');
+  const { ids, groups } = parseGroups(raw.groups);
   const students = new Map<number, TeachExportStudent>();
   for (const entry of raw.students) {
     if (!isStudent(entry, ids, request.kind === 'papers') || students.has(entry.uid)) {
@@ -101,7 +125,7 @@ export async function loadStudentExport(target: Target, request: TeachStudentExp
 }
 
 /** A group filter selects a union of students. Memberships outside that union never enter the files. */
-export function selectExportGroups(data: TeachStudentExport, groupIds: readonly string[]): TeachStudentExport {
+export function selectExportGroups(data: TeachStudentExportRoster, groupIds: readonly string[]): TeachStudentExportRoster {
   if (!groupIds.length) return data;
   const selected = new Set(groupIds);
   const groups = data.groups.filter((group) => selected.has(group.id));
@@ -115,7 +139,7 @@ export function selectExportGroups(data: TeachStudentExport, groupIds: readonly 
 
 // Each batch gets a fresh server permission check. A partial response cannot become a partial download.
 export async function loadSelectedStudents(
-  target: Target, request: Omit<TeachStudentExportRequest, 'uids'>, selection: TeachStudentExport,
+  target: Target, request: Omit<TeachStudentExportRequest, 'uids'>, selection: TeachStudentExportRoster,
   groupIds: readonly string[], report?: (done: number, total: number) => void,
 ): Promise<TeachStudentExport> {
   const size = request.kind === 'papers' ? 32 : selection.students.length;
@@ -133,7 +157,7 @@ export async function loadSelectedStudents(
       const matches = student.groupIds.filter((id) => !relevant.size || relevant.has(id));
       if (matches.length !== original.groupIds.length
         || matches.some((id) => !original.groupIds.includes(id) || expected.get(id) !== names.get(id))
-        || student.studentId !== original.studentId || student.realName !== original.realName
+        || student.uname !== original.uname || student.studentId !== original.studentId || student.realName !== original.realName
         || (student.state === 'unstarted') !== (original.state === 'unstarted')) {
         throw new Error(CHANGED);
       }

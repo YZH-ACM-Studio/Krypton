@@ -207,7 +207,7 @@ const contestStub: any = {
     },
     isDone(doc: Tdoc, status?: { startAt?: Date }) {
         if (!doc.duration) return true;
-        return doc.endAt <= new Date() || !!status?.startAt && +status.startAt + doc.duration * 3_600_000 <= Date.now();
+        return doc.endAt <= new Date() || (!!status?.startAt && +status.startAt + doc.duration * 3_600_000 <= Date.now());
     },
     isClientRequired() {
         return clientRequired;
@@ -651,7 +651,7 @@ describe('configured record socket permissions', () => {
         });
     });
 
-    for (const change of ['disable text', 'hide verdict', 'hide problem'] as const) {
+    (['disable text', 'hide verdict', 'hide problem'] as const).forEach((change) => {
         it(`rechecks the last detail push when teachers ${change} during a slow hint read`, async () => {
             configureHints();
             if (change !== 'hide problem') {
@@ -688,7 +688,7 @@ describe('configured record socket permissions', () => {
                 await socket.cleanup();
             }
         });
-    }
+    });
 
     it('applies the personal homework deadline to both HTTP and live compiled fill hints', async () => {
         configureHints();

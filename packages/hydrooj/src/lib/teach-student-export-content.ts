@@ -78,11 +78,11 @@ export async function loadExportProblems(
         if (!allowed.has(pid)) throw new ValidationError('pid', null, localizedErrorText`历史试卷中的题目 ${pid} 已不在本题目集，无法导出。`);
     }
     // getList produces the same student-safe config used by the workspace, including the public code surface.
-    const scope = includePaper ? { type: teachTypeOfContestRule(tdoc.rule), id: tdoc.docId.toHexString() } : null;
+    const scope = includePaper ? { type: teachTypeOfContestRule(tdoc.rule), id: tdoc.docId.toHexString(), domainId: tdoc.domainId } : null;
     const docs = await problem.getList(tdoc.domainId, ids, true, true, [
         'docId', 'pid', 'title', 'problemKind', 'config',
-        ...(scope ? ['content'] as const : []),
-        ...(scope && capture ? ['domainId', 'reference', 'additional_file', 'statementFormat', 'programmingStatement'] as const : []),
+        ...(scope ? ['content', 'additional_file'] as const : []),
+        ...(scope && capture ? ['domainId', 'reference', 'statementFormat', 'programmingStatement'] as const : []),
     ], true);
     const result = new Map<number, ExportProblemInfo>();
     for (const pid of ids) {
@@ -109,7 +109,8 @@ export async function loadExportProblems(
             title: doc.title,
             ...(doc.pid ? { displayPid: doc.pid } : {}),
             rawMax: judgePointMaximum(fact.kind, doc.config),
-            ...(scope ? publicStatement(pid, doc.content, doc.config, scope) : { statement: '', options: null }),
+            ...(scope ? publicStatement(pid, doc.content, doc.config, { ...scope, displayPid: doc.pid, attachments: doc.additional_file })
+                : { statement: '', options: null }),
         });
     }
     if (scope && capture) await bindIssuedPaperFiles(tdoc.domainId, scope, docs, result);

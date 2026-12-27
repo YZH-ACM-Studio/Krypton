@@ -1047,3 +1047,21 @@ describe('teach compose page', () => {
     expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
   });
 });
+
+it('retries unfinished legacy paper work after reload without requiring another edit', async () => {
+  const data = twoProblemHomework();
+  Object.assign(data.paper as object, { legacyPaperPending: true });
+  const { user } = renderCompose(data);
+  expect(unsavedNotice()).toHaveTextContent(ZERO_CHANGES);
+  rejectSave = true;
+  await user.click(screen.getByRole('button', { name: '重试保存' }));
+  expect(await screen.findByText(SAVE_REJECTED)).toBeInTheDocument();
+  rejectSave = false;
+  await user.click(screen.getByRole('button', { name: '重试保存' }));
+  expect(await screen.findByRole('button', { name: '保存' })).toBeDisabled();
+  const posts = editCalls().filter((call) => call.method === 'POST');
+  expect(posts).toHaveLength(2);
+  expect(posts[0].body).toBe(posts[1].body);
+  expect(new URLSearchParams(posts[0].body).get('paperEdit')).toContain('"version":"before"');
+  expect(unsavedNotice()).toHaveTextContent(ZERO_CHANGES);
+});

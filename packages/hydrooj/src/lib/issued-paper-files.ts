@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import type { ProblemDict } from '../interface';
 import problem from '../model/problem';
-import { paperFileBase, type TeachPaperScope } from './teach-paper-statement';
+import db from '../service/db';
+import { paperAttachmentName, paperFileBase, type TeachPaperScope } from './teach-paper-statement';
 
 const logger = new Logger('issued-paper-files');
 
@@ -17,26 +18,30 @@ interface PaperContent {
     options: string[] | null;
 }
 
-/** The issuer's URL contains only an opaque version, never a reference's source domain or storage key. */
-export function paperFileEdition(source: Pick<FileSource, 'domainId' | 'docId'>, name: string, etag: string): string {
-    return createHash('sha256').update(JSON.stringify([source.domainId, source.docId, name, etag])).digest('hex');
+export function paperFilePath(source: FileSource, name: string) {
+    return `problem/${source.domainId}/${source.docId}/additional_file/${name}`;
 }
 
-function bindContent(content: PaperContent, base: string, source: FileSource | undefined) {
-    const files = Array.isArray(source?.additional_file)
-        ? source.additional_file.filter((file) => typeof file?.name === 'string' && file.name)
-            .sort((a, b) => b.name.length - a.name.length) : [];
+/** Earlier physical clones kept the source ETag. Bind both versions in that case and preserve existing matching editions. */
+export function paperFileEdition(source: FileSource, name: string, etag: string, stored = etag): string {
+    const identity = [source.domainId, source.docId, name, etag];
+    if (stored !== etag) identity.push(stored);
+    return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+}
+
+function bindContent(content: PaperContent, base: string, source: FileSource | undefined, versions: Map<string, string | undefined>) {
     let unverified = false;
     const prefix = `${base}file/`;
     const bind = (text: string) => text.replaceAll(prefix, (_, offset: number) => {
-        const start = offset + prefix.length;
-        const file = files.find(({ name }) => text.startsWith(name, start) || text.startsWith(encodeURIComponent(name), start));
-        if (!source || typeof file?.etag !== 'string' || !file.etag.trim()) {
+        const name = paperAttachmentName(text, offset, prefix);
+        const file = source?.additional_file?.find((entry) => entry.name === name);
+        const stored = source && file && versions.get(paperFilePath(source, file.name));
+        if (!source || typeof file?.etag !== 'string' || !file.etag.trim() || !stored?.trim()) {
             // A legacy attachment without a version must not block the student from opening a paper.
             unverified = true;
             return `${base}edition/unverified/file/`;
         }
-        return `${base}edition/${paperFileEdition(source, file.name, file.etag)}/file/`;
+        return `${base}edition/${paperFileEdition(source, file.name, file.etag, stored)}/file/`;
     });
     content.statement = bind(content.statement);
     content.options = content.options?.map(bind) ?? null;
@@ -64,11 +69,24 @@ export async function bindIssuedPaperFiles(
     await Promise.all(Array.from(references, async ([domain, ids]) => {
         sources.set(domain, await problem.getList(domain, [...ids], true, false, ['domainId', 'docId', 'additional_file'], true));
     }));
-    for (const [pid, base] of used) {
+    const resolved = new Map<number, FileSource>();
+    const paths = new Set<string>();
+    for (const pid of used.keys()) {
         const ref = docs[pid].reference;
         const source = ref ? sources.get(ref.domainId)?.[ref.pid] : docs[pid];
         const verified = source && source.domainId === (ref?.domainId ?? domainId) && source.docId === (ref?.pid ?? pid);
-        if (bindContent(contents.get(pid)!, base, verified ? source : undefined)) {
+        if (!verified) continue;
+        resolved.set(pid, source);
+        for (const file of source.additional_file ?? []) paths.add(paperFilePath(source, file.name));
+    }
+    const versions = new Map<string, string | undefined>();
+    if (paths.size) {
+        const files = await db.collection('storage').find({ path: { $in: [...paths] }, autoDelete: null },
+            { projection: { path: 1, etag: 1 } }).toArray();
+        for (const { path, etag } of files) versions.set(path, versions.has(path) ? undefined : etag);
+    }
+    for (const [pid, base] of used) {
+        if (bindContent(contents.get(pid)!, base, resolved.get(pid), versions)) {
             logger.warn('missing attachment version domain=%s tid=%s pid=%d stage=issue', domainId, scope.id, pid);
         }
     }

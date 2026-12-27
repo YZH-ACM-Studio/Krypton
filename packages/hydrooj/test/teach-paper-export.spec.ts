@@ -931,6 +931,32 @@ describe('teach paper export', { concurrency: false }, () => {
         ]);
     });
 
+    it('scopes display-number and domain links to this paper without rewriting literals or foreign files', async () => {
+        const tid = putContest({ rule: 'homework', pids: [singleDocId], score: { [singleDocId]: 2 } });
+        const literals = [
+            '![外域](/d/other/p/P5019/file/a.bmp)',
+            '![其他题](/p/P5999/file/a.bmp)',
+            'file:///tmp/a.bmp',
+            'file://host/path',
+            'file://literal',
+            '`![示例](file://a.bmp)`',
+            '```text\n![示例](file://a.bmp)\n```',
+        ].join('\n');
+        putProblem(singleDocId, {
+            pid: 'P5019',
+            problemKind: 'single',
+            content: `![图](/d/${domainId}/p/P5019/file/a.bmp?type=additional_file) ![图](./P5019/file/b.png)\n${literals}`,
+            config: objective({ options: ['file:///tmp/a 或 file://abc', '![图](/p/P5019/file/c.png)', '![图](file://d.png)'], answerIndex: 0 }),
+        });
+        for (const pathDomain of [false, true]) {
+            const paper = await openPaper(homeworkOwner(), 'homework', tid.toHexString(), true, false, {}, pathDomain);
+            const base = `${pathDomain ? `/d/${domainId}` : ''}/teach/homework/${tid}/paper/${singleDocId}/file`;
+            const item = paper.sections[0].items[0];
+            expect(item.statement).to.equal(`![图](${base}/a.bmp?type=additional_file) ![图](${base}/b.png)\n${literals}`);
+            expect(item.options).to.deep.equal(['file:///tmp/a 或 file://abc', `![图](${base}/c.png)`, `![图](${base}/d.png)`]);
+        }
+    });
+
     it('rewrites every file link in a statement', async () => {
         const tid = putContest({
             rule: 'homework',

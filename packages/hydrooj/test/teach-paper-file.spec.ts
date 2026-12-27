@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, beforeEach, describe, it } from 'node:test';
 import { PRIV } from '@hydrooj/common';
 import { route } from '@hydrooj/framework/decorators';
@@ -14,6 +15,8 @@ const actor = { _id: 8, hasPerm: () => false, hasPriv: () => false };
 const container = { domainId, docId: id, _id: id, owner: 9, rule: 'exam', pids: [1, 2] };
 const localFile = { name: '图.png', etag: 'original' };
 const libraryFile = { name: 'figure.webp', etag: 'original' };
+const initialStatements = ['![图](file://%E5%9B%BE.png)', '![图](file://figure.webp)'];
+let statements = initialStatements;
 const files = new Map<string, Record<string, unknown>>([
     ['course/1', { domainId, docId: 1, hidden: true, additional_file: [localFile], data: [{ name: 'case.in' }] }],
     ['course/2', { domainId, docId: 2, hidden: true, reference: { domainId: 'library', pid: 7 } }],
@@ -44,7 +47,7 @@ stub('model/problem', { __esModule: true, default: {
         assert.ok(projection.includes('additional_file'));
         return Object.fromEntries(pids.map((pid) => [pid, {
             ...files.get(`${domain}/${pid}`), title: '题', problemKind: 'programming', config: { maxScore: 100 },
-            content: pid === 1 ? '![图](file://%E5%9B%BE.png)' : '![图](file://figure.webp)',
+            content: statements[pid - 1], pid: `P50${pid}`,
         }]));
     },
     async get(domain: string, pid: number, projection: string[]) {
@@ -59,6 +62,10 @@ stub('model/oplog', { log: async () => undefined });
 stub('model/schedule', {});
 stub('model/system', {});
 stub('service/db', { __esModule: true, default: { collection: () => ({
+    find(query: { path: { $in: string[] }; autoDelete: null }) {
+        assert.equal(query.autoDelete, null);
+        return { toArray: async () => query.path.$in.map((path) => ({ path, etag: storedEtag })) };
+    },
     async findOneAndUpdate(query: { path: string; autoDelete: null; etag?: string }) {
         assert.equal(query.autoDelete, null);
         if (query.etag !== undefined) {
@@ -66,7 +73,7 @@ stub('service/db', { __esModule: true, default: { collection: () => ({
             if (query.etag !== storedEtag) return null;
             return { _id: 'current', link: 'issued-blob', size: 5 };
         }
-        return { _id: query.path, size: 5 };
+        return { _id: query.path, size: 5, etag: storedEtag };
     },
 }) } });
 stub('service/storage', { __esModule: true, default: {
@@ -111,6 +118,8 @@ async function download(params: Record<string, string> = {}, domain = domainId) 
 describe('teacher paper attachments', () => {
     beforeEach(() => {
         active = true;
+        statements = initialStatements;
+        localFile.name = '图.png';
         storedEtag = 'original';
         localFile.etag = 'original';
         libraryFile.etag = 'original';
@@ -118,8 +127,50 @@ describe('teacher paper attachments', () => {
         downloads.length = 0;
         editions.length = 0;
     });
+    it('binds display-number links and mixed URL encoding to the exact local and referenced attachments', async () => {
+        localFile.name = '图 1.png';
+        statements = [
+            '![a](/d/course/p/P501/file/图%201.png?type=additional_file)',
+            '![b](/p/P502/file/figure.webp)',
+        ];
+        const [local, ref] = await capture();
+        await download({ edition: local, filename: localFile.name });
+        await download({ edition: ref, pid: '2', filename: libraryFile.name });
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
+    it('does not bind a similarly named prefix when an attachment is missing', async () => {
+        statements = ['![图](file://图.png.old)', initialStatements[1]];
+        const [local] = await capture();
+        assert.equal(local, 'unverified');
+    });
+    it('pins names in quoted image links and Markdown captions without consuming adjacent text', async () => {
+        localFile.name = '图 (1).png';
+        statements = [
+            '![图](file://图 (1).png "题图")',
+            "<img src='file://figure.webp'>",
+        ];
+        const [local, ref] = await capture();
+        await download({ edition: local, filename: localFile.name });
+        await download({ edition: ref, pid: '2', filename: libraryFile.name });
+    });
+    it('pins the actual storage version on a legacy clone and still rejects later replacement', async () => {
+        storedEtag = 'clone-object';
+        const [local, ref] = await capture();
+        await download({ edition: local });
+        await download({ edition: ref, pid: '2', filename: libraryFile.name });
+        assert.deepEqual(editions, ['clone-object', 'clone-object']);
+        storedEtag = 'overwritten';
+        await assert.rejects(download({ edition: local }), ProblemStructureConflictError);
+        storedEtag = 'clone-object';
+        libraryFile.etag = 'new-metadata';
+        await assert.rejects(download({ edition: ref, pid: '2', filename: libraryFile.name }), ProblemStructureConflictError);
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
     it('pins the local and referenced images, rejecting same-name replacements before reading their bytes', async () => {
         const [local, reference] = await capture();
+        // Preserve the URLs already stored for editions whose storage and metadata agreed.
+        assert.equal(local, createHash('sha256').update(JSON.stringify([domainId, 1, localFile.name, 'original'])).digest('hex'));
+        assert.equal(reference, createHash('sha256').update(JSON.stringify(['library', 7, libraryFile.name, 'original'])).digest('hex'));
         assert.deepEqual(reads, ['course:1,2', 'library:7']);
         await download({ edition: local });
         await download({ edition: reference, pid: '2', filename: 'figure.webp' });

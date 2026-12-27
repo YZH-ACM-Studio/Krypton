@@ -234,12 +234,15 @@ export function emptyConfig(): JudgeConfig {
 /* ────────────────────────────────────────────────────────────────── */
 
 function caseFields(c: JudgeCase) {
-  const row = { ...c };
+  const { hint, ...row } = c;
   if (row.time === '') delete row.time;
   if (row.memory === '') delete row.memory;
-  if (!row.hint) delete row.hint;
   if (!row.videoUrl) delete row.videoUrl;
-  return row;
+  if (!hint) return row;
+  // The server parses some plain strings as dates or numbers even when the editor reads them as text.
+  const text = new YAML.Scalar(hint);
+  text.type = YAML.Scalar.QUOTE_DOUBLE;
+  return { ...row, hint: text };
 }
 
 function configFields(config: JudgeConfig): Record<string, unknown> {

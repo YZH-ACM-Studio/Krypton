@@ -229,6 +229,29 @@ function readRound(input: Parameters<typeof proveLegacyRound>[0], tdoc: Tdoc, st
     }
 }
 
+/** Old exams reuse the same draft key across attempts. A retake replaces the journal floor before clearing drafts. */
+async function assertSameExamAttempts(tdoc: Tdoc, rows: LegacyStatus[]) {
+    const latest = await document.getMultiStatus(tdoc.domainId, document.TYPE_CONTEST, {
+        docId: tdoc.docId, uid: { $in: rows.map(({ uid }) => uid) }, attend: 1,
+    }).project<LegacyStatus>({
+        uid: 1, startAt: 1, examJournalAfter: 1, examAttemptsUsed: 1, paperFinalizedAt: 1,
+    }).toArray();
+    const current = new Map(latest.map((row) => [row.uid, row]));
+    if (current.size !== latest.length) throw new ValidationError('participants');
+    const sameTime = (prior?: Date, next?: Date) => prior === undefined
+        ? next === undefined : prior instanceof Date && next instanceof Date && +prior === +next;
+    for (const prior of rows) {
+        const next = current.get(prior.uid);
+        if (next && sameTime(prior.startAt, next.startAt) && sameTime(prior.paperFinalizedAt, next.paperFinalizedAt)
+            && next.examAttemptsUsed === prior.examAttemptsUsed
+            && (prior.examJournalAfter === undefined ? next.examJournalAfter === undefined
+                : next.examJournalAfter instanceof ObjectId && next.examJournalAfter.equals(prior.examJournalAfter))) continue;
+        logger.warn('legacy export domain=%s tid=%s uid=%d stage=read-answers reason=attempt_changed',
+            tdoc.domainId, tdoc.docId, prior.uid);
+        throw new ValidationError('startAt', null, localizedErrorText`用户 ${prior.uid} 的作答轮次或交卷状态已变化，请重新导出。`);
+    }
+}
+
 /** A roster only needs evidence of opening. Validate the paper and its scores for the selected students at download. */
 async function readLegacyPapers(
     tdoc: Tdoc, students: TeachParticipant[], request: TeachStudentExportRequest | null, now: Date,
@@ -324,6 +347,7 @@ async function readLegacyPapers(
         });
         return { status, round, items };
     });
+    if (request && rule === 'exam') await assertSameExamAttempts(tdoc, rows);
     return { rows, statuses, issued, official, selectedIds, rule, includePaper };
 }
 

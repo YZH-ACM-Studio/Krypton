@@ -502,9 +502,59 @@ describe('program problem page', () => {
     act(() => replaceEditor('int main(){return 1;}'));
     await act(async () => clickSubmit());
     expect(screen.getByText('后接受的提交')).toBeVisible();
-    await act(async () => { receipt.resolve({ rid: first }); await pending; });
+    await act(async () => {
+      receipt.resolve({ rid: first });
+      await pending;
+    });
     expect(shows('后接受的提交')).toBe(true);
     expect(transport.getJson.mock.calls.map(([url]) => url)).not.toContain(ws.urls.recordDetail.replace('__RID__', first));
+  });
+
+  it('rechecks feedback at the deadline even when the earlier focus response arrives last', async () => {
+    vi.useFakeTimers();
+    const hidden = { roundId: 'round-1', pid: 1001, feedback: { score: false, verdict: false, details: false } };
+    const current = item(1001, {
+      submits: 1, feedback: hidden.feedback, feedbackOnRelease: true,
+      feedbackRefreshAt: new Date(Date.now() + 10_000).toISOString(),
+    });
+    const ws = workspace({
+      officialRound: { id: hidden.roundId, roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { draftList: `/homework/${TID}/round/answers` },
+    });
+    const focus = Promise.withResolvers<unknown>();
+    let reads = 0;
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('feedbackPid=')) {
+        reads++;
+        if (reads === 1) return hidden;
+        if (reads === 2) return focus.promise;
+        return { ...hidden, feedback: { score: true, verdict: true, details: true } };
+      }
+      if (url.includes('/record?')) {
+        return { rdocs: [{ _id: '656f10000000000000000001', contest: TID, setRoundId: hidden.roundId, pid: 1001, status: 2 }] };
+      }
+      return { rdoc: { status: 2 }, testHints: { '1-1': { hint: '截止后可见' } } };
+    });
+    render(<BootstrapProvider bootstrap={bootstrap()}>
+      <ProgramProblemPage
+        ws={ws}
+        item={current}
+        clock={{ now: Date.now }}
+        problems={new Map([[1001, problemOf(1001, STATEMENT)]])}
+        langRange={BOTH_LANGS}
+      />
+    </BootstrapProvider>);
+    await advance(9999);
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(reads).toBe(2);
+    expect(transport.getJson).toHaveBeenCalledTimes(2);
+    await advance(1);
+    await advance(0);
+    expect(reads).toBe(3);
+    expect(screen.getByText('截止后可见')).toBeVisible();
+    await act(async () => { focus.resolve(hidden); });
+    expect(screen.getByText('截止后可见')).toBeVisible();
   });
 
   it('checks visibility at the server deadline before requesting any records or hints', async () => {

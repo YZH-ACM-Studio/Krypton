@@ -285,13 +285,14 @@ function prepareProblem(
     if (typeof doc.title !== 'string') invalid('title', localizedErrorText`题目数据无效。`);
     const kind = kindOf(doc, docId);
     const objective = objectiveFields(kind, doc.config, answers);
+    const problemScope = { ...scope, domainId, displayPid: doc.pid, attachments: doc.additional_file };
     return {
         docId,
         title: doc.title,
         kind,
         score,
-        statement: statementOf(docId, doc, kind, scope),
-        options: objective.options?.map(paperStatementFiles(scope, docId)) ?? null,
+        statement: statementOf(docId, doc, kind, problemScope),
+        options: objective.options?.map(paperStatementFiles(problemScope, docId)) ?? null,
         answer: objective.answer,
     };
 }

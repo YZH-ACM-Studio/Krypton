@@ -878,6 +878,33 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         expect((await rejectionOf(() => reveal(owner))).name).to.equal('NotFoundError');
     });
 
+    it('blocks shared copies of a conflicting ACM draft before consuming a use or granting a hidden question', async () => {
+        putProblem(DOMAIN, 102, { owner: OWNER_UID, hidden: true });
+        const setConfig = createDraftConfig('homework');
+        const id = putContest(DOMAIN, { pids: [102], setConfig });
+        const owner = liveUsers.get(OWNER_UID)!;
+        const recipient = makeActor(RECIPIENT_UID, [
+            PERM.PERM_VIEW, PERM.PERM_CREATE_HOMEWORK, PERM.PERM_VIEW_PROBLEM, PERM.PERM_VIEW_PROBLEM_BANK, PERM.PERM_CREATE_PROBLEM,
+        ]);
+        const { code } = await teachShareCode.createShareCode({
+            domainId: DOMAIN, actor: owner, type: 'homework', id, mode: 'copy', maxUses: 1,
+            grantOwnHidden: true, expectedOwnDocIds: [102],
+        });
+        const original = structuredClone(setConfig.settings);
+        setConfig.settings.codePolicy = 'acm';
+        setConfig.settings.draw = { ...setConfig.settings.draw, enabled: true, quotas: { programming: 1 } };
+        const claim = () => teachShareCode.claimShareCode(DOMAIN, recipient, code);
+        expect((await rejectionOf(claim)).name).to.equal('ValidationError');
+        expect((await rejectionOf(() => teachShareCode.previewShareCode(DOMAIN, recipient, code))).name).to.equal('ValidationError');
+        expect(codesColl.rows[0].usedCount).to.equal(0);
+        expect(grantsColl.rows).to.have.length(0);
+        expect(contests.size).to.equal(1);
+        setConfig.settings = original;
+        await claim();
+        expect(codesColl.rows[0].usedCount).to.equal(1);
+        expect(grantsColl.rows).to.have.length(1);
+    });
+
     it('requires domain access or the global domain privilege alongside the copy grant', async () => {
         const hwId = putContest(DOMAIN, { pids: [] });
         const owner = liveUsers.get(OWNER_UID)!;

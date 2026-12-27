@@ -452,10 +452,12 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
             if (parent?.filename === recordHandlerPath) {
                 if (request === 'js-yaml') return { load: (v: unknown) => v };
                 if (request === '../error') return errProxy;
-                if (request === '../lib/teach-permissions') return {
-                    canManageTeachContainer: () => false,
-                    resolveTeachCapabilitiesForContestDoc: async () => ({ canView: false, canViewCode: false, canRejudgeRecords: false }),
-                };
+                if (request === '../lib/teach-permissions') {
+                    return {
+                        canManageTeachContainer: () => false,
+                        resolveTeachCapabilitiesForContestDoc: async () => ({ canView: false, canViewCode: false, canRejudgeRecords: false }),
+                    };
+                }
                 if (request === '../lib/set-problem-access') return { currentSetProblemPids: async () => null, projectCurrentSetTdoc: async (d: any) => d };
                 if (request === '../lib/set-participation-access') return { assertSetParticipation: () => assertSetParticipationHandler() };
                 if (request === '../lib/set-permissions') return { canUseSetCapability: async () => true, isSetManager: () => false };

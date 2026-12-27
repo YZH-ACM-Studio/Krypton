@@ -1,21 +1,27 @@
 import {
     groupByPta, hasTeachPaperScores, isPlainObject, letterLabel, ptaLabel, storedSetConfigOrNull,
-    type TeachExportProblem, type TeachStudentExport, type TeachStudentExportRequest, type TeachType,
+    type TeachExportProblem, type TeachStudentExport, type TeachStudentExportRequest, type TeachStudentExportRoster, type TeachType,
 } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { getParticipationMode } from '../model/contest-participation';
+import { participantKey, type RoundDoc } from '../model/set-round';
+import db from '../service/db';
 import { assertTeachPaperCapability, type TeachActor } from './teach-access';
-import { loadTeachGradeParticipants, loadTeachParticipants, type TeachParticipantsPayload } from './teach-participants';
-import { legacyStudentExports } from './teach-student-export-legacy';
+import { loadTeachGradeParticipants, loadTeachParticipants, type TeachParticipant, type TeachParticipantsPayload } from './teach-participants';
+import { exportIdentity } from './teach-student-export-content';
+import { legacyStudentExports, previewLegacyStudents } from './teach-student-export-legacy';
 import { configuredStudentExports } from './teach-student-export-rounds';
 
-export function parseStudentExportRequest(body: unknown): TeachStudentExportRequest {
+type ExportRequest = TeachStudentExportRequest | { kind: 'preview'; round: 'scored'; uids?: never };
+
+export function parseStudentExportRequest(body: unknown): ExportRequest {
     if (!isPlainObject(body) || Object.keys(body).some((key) => !['kind', 'round', 'uids'].includes(key))) {
         throw new ValidationError('body', null, localizedErrorText`导出参数无效。`);
     }
     const { kind, round = 'scored', uids } = body;
+    if (kind === 'preview' && round === 'scored' && uids === undefined) return { kind, round };
     if (kind !== 'grades' && kind !== 'papers') throw new ValidationError('kind', null, localizedErrorText`导出类型无效。`);
     if (round !== 'scored' && (kind !== 'papers' || round !== 'latest')) {
         throw new ValidationError('round', null, localizedErrorText`成绩单仅支持计分轮，学生答卷还可选最后一次作答。`);
@@ -48,9 +54,24 @@ function numberProblems(problems: TeachExportProblem[], useLetters: boolean): Te
     return groupByPta(problems).flatMap(({ items, kind }) => items.map((problem, i) => ({ ...problem, label: ptaLabel(kind, i) })));
 }
 
+async function previewConfiguredStudents(tdoc: Tdoc, participants: TeachParticipant[]): Promise<TeachStudentExportRoster['students']> {
+    if (!participants.length) return [];
+    const rows = await db.collection<RoundDoc>('contest.rounds').find({
+        domainId: tdoc.domainId, tid: tdoc.docId, participantKey: { $in: participants.map(({ uid }) => participantKey(uid)) },
+    }, { projection: { participantKey: 1, state: 1 } }).sort({ roundNo: 1 }).toArray();
+    const states = new Map<string, RoundDoc['state']>();
+    for (const row of rows) {
+        if (row.state !== 'open' && row.state !== 'closed') throw new TypeError('teach_export_round_state');
+        states.set(row.participantKey, row.state);
+    }
+    return participants.map((student) => ({
+        ...exportIdentity(student), state: states.get(participantKey(student.uid)) ?? 'unstarted',
+    }));
+}
+
 export async function buildStudentExport(
-    domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, request: TeachStudentExportRequest,
-): Promise<TeachStudentExport> {
+    domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, request: ExportRequest,
+): Promise<TeachStudentExport | (TeachStudentExportRoster & { kind: 'preview' })> {
     const papers = request.kind === 'papers';
     const { doc, access } = await assertTeachPaperCapability(
         domainId, actor, type, id, papers ? 'export_student_papers' : 'view_grades',
@@ -66,10 +87,16 @@ export async function buildStudentExport(
         throw new ValidationError('type', null, localizedErrorText`本项导出仅适用于按个人卷面分计分的题目集。`);
     }
     const roster = access.canViewRoster
-        ? await loadTeachParticipants(domainId, actor, type, id)
-        : await loadTeachGradeParticipants(domainId, actor, type, id);
+        ? await loadTeachParticipants(domainId, actor, type, id, 'identity')
+        : await loadTeachGradeParticipants(domainId, actor, type, id, 'accounts', undefined, 'identity');
     const { participants, groups } = scopeExportRoster(tdoc, roster, request.uids);
     const now = new Date();
+    if (request.kind === 'preview') {
+        const students = config
+            ? await previewConfiguredStudents(tdoc, participants)
+            : await previewLegacyStudents(tdoc, participants, now);
+        return { kind: request.kind, title: tdoc.title, groups, students };
+    }
     const students = config
         ? await configuredStudentExports(tdoc, config, participants, request, now)
         : await legacyStudentExports(tdoc, participants, request, now);

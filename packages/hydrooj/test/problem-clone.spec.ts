@@ -18,6 +18,32 @@ describe('physical problem storage clone', () => {
         expect(method).not.to.include('storage.copy(sourcePath, targetPath)');
     });
 
+    it('records the actual attachment version of the physical clone and rejects missing target metadata', async () => {
+        const original = { _id: '图.png', name: '图.png', size: 20, etag: 'source-object', lastModified: new Date(1000) };
+        const target = { size: 20, etag: 'cloned-object', lastModified: new Date(2000) };
+        const path = 'additional_file/图.png';
+        const copied: string[] = [];
+        const copy = (missing: boolean) => copyProblemStorageFiles({
+            files: [{ name: path, path: `problem/source/7/${path}` }],
+            sourceDomainId: 'source', sourceProblemId: 7, targetDomainId: 'target', targetProblemId: 8,
+            targetPrefix: 'problem/target/8/',
+            copy: async (_src, dest) => { copied.push(dest); },
+            attachments: {
+                files: [original],
+                getMeta: async (dest: string) => {
+                    expect(copied).to.include(dest);
+                    return missing ? null : target;
+                },
+            },
+            onFailure: ({ error }) => { throw error; },
+        });
+        expect(await copy(false)).to.deep.equal([{ ...original, ...target }]);
+        expect(original.etag).to.equal('source-object');
+        const error = await copy(true).catch((caught) => caught);
+        expect(error).to.be.instanceOf(Error);
+        expect(error.message).to.include(path);
+    });
+
     it('copies every file byte-for-byte and leaves the target independent', async () => {
         const storage = new Map<string, Buffer>([
             ['problem/system/7/testdata/1.in', Buffer.from('1\n')],
@@ -172,7 +198,11 @@ describe('physical problem storage clone', () => {
             expect(source).not.to.include('ProblemModel.add(');
             expect(source).not.to.include('problem.add(');
         }
-        expect(directSources[4]).to.include('this.run(domainId, task, knowledge.mapId)');
+        const fpsImports = [...directSources[4].matchAll(/this\.run\(([^)]+)\)/g)];
+        expect(fpsImports).to.have.length(2);
+        for (const [, args] of fpsImports) {
+            expect(args).to.match(/^domainId,\s*\w+,\s*knowledge\.mapId$/);
+        }
         expect(directSources[4]).to.include('knowledgeMapId,');
     });
 });

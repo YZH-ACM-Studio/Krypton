@@ -58,3 +58,10 @@ export interface TeachStudentExport {
     groups: Array<{ id: string; name: string }>;
     students: TeachExportStudent[];
 }
+
+/** Preview the roster and opening state. Scores and answers are read for the chosen students at download time. */
+export interface TeachStudentExportRoster {
+    title: string;
+    groups: TeachStudentExport['groups'];
+    students: Pick<TeachExportStudent, 'uid' | 'uname' | 'studentId' | 'realName' | 'groupIds' | 'state'>[];
+}

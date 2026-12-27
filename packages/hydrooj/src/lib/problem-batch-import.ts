@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import yaml from 'js-yaml';
+import { ValidationError } from '../error';
 import {
     assertProgrammingStatementComplete,
     compileProgrammingStatement,
@@ -691,9 +692,8 @@ export async function validateProblemBatchManifest(manifestPathInput: string): P
         try {
             assertValidSubtaskConfig(config);
         } catch (error) {
-            throw new ProblemBatchImportError(`${prefix}.testdata.config has invalid subtask settings`, 'BATCH_IMPORT_CONFIG_INVALID', undefined, {
-                cause: error as Error,
-            });
+            if (!(error instanceof ValidationError)) throw error;
+            throw new ProblemBatchImportError(`${prefix}.testdata.config ${error.params[2]}`, 'BATCH_IMPORT_CONFIG_INVALID', undefined, { cause: error });
         }
         invariant(
             Array.isArray(configuredCases) &&

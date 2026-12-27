@@ -4,6 +4,7 @@ import {
     examPaperQuotaTotal,
     examShowsVerdict,
     feedbackOpen,
+    feedbackSideForProblem,
     groupByPta,
     homeworkKindRevealsVerdict,
     isExamPaperFinalized,
@@ -46,6 +47,8 @@ export interface WsItem {
     submits: number;
     lastScore: number | null;
     feedback?: { score: boolean; verdict: boolean; details: boolean };
+    feedbackRefreshAt?: string;
+    feedbackOnRelease?: boolean;
 }
 
 export interface WsGroup {
@@ -139,6 +142,7 @@ export interface SetWorkspace {
         invitationRequired?: boolean;
     };
     officialRound?: { id: string; roundNo: number; startedAt: string; closedAt: string | null } | null;
+    examJournalAfter?: string;
     urls: {
         back: string | null;
         manage: string | null;
@@ -736,11 +740,24 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         const draft = input.drafts.get(problem.pid);
         if (config) {
             const judged = problem.kind === 'programming' || problem.kind === 'function' || problem.judged === true;
-            const feedback = getSetResultVisibility(config.settings, { kind: problem.kind, judged }, feedbackClock);
+            const fact = { kind: problem.kind, judged };
+            const feedback = getSetResultVisibility(config.settings, fact, feedbackClock);
+            const refresh: Pick<WsItem, 'feedbackRefreshAt' | 'feedbackOnRelease'> = {};
+            if (judged && !feedback.details && !config.settings.experience?.hideTestCases && input.officialRound && mode !== 'preview') {
+                const channel = feedbackSideForProblem(config.settings, fact);
+                const rule = config.settings.feedback[channel];
+                const deadline = channel === 'code' && config.settings.feedback.code.afterDeadline === 'full';
+                if (rule.reveal === 'full' && rule.when === 'after_release') refresh.feedbackOnRelease = true;
+                if (rule.reveal === 'full' && rule.when === 'after_round' && !input.officialRound.closedAt) {
+                    refresh.feedbackRefreshAt = (clock.personalEndAt ?? clock.endAt).toISOString();
+                } else if (deadline || (rule.reveal === 'full' && rule.when === 'after_deadline')) {
+                    refresh.feedbackRefreshAt = clock.endAt.toISOString();
+                }
+            }
             let state: CellState = hasAnswerKeys(draft?.answers) || submits > 0 ? 'submitted' : 'empty';
             if (feedback.verdict && draft?.judgeResult) state = judgeState(draft.judgeResult);
             else if (feedback.verdict && facts?.lastStatus != null) state = journalState(facts, true);
-            return { state, submits, lastScore: feedback.score ? draft?.score ?? lastScore : null, feedback };
+            return { state, submits, lastScore: feedback.score ? draft?.score ?? lastScore : null, feedback, ...refresh };
         }
         if (concealObjective && !homeworkKindRevealsVerdict(problem.kind)) {
             const judged = facts && (submits > 0 || facts.lastStatus !== null);
@@ -783,6 +800,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         locked,
         numbering: contestLike ? 'letter' : 'pta',
         window: workspaceWindow(input.tdoc, clock),
+        ...(!config && kind === 'paper' && !locked && mode !== 'preview' && input.tsdoc?.examJournalAfter instanceof ObjectId
+            ? { examJournalAfter: input.tsdoc.examJournalAfter.toHexString() } : {}),
         ...(input.practice ? { practice: input.practice } : config ? { officialRound: input.officialRound ? { ...input.officialRound, startedAt: input.officialRound.startedAt.toISOString(), closedAt: input.officialRound.closedAt?.toISOString() ?? null } : null } : {}),
         groups,
         totals: {

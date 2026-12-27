@@ -52,8 +52,7 @@ export function assertValidSubtaskConfig(parsed: Record<string, unknown>): void 
         if (!Array.isArray(subtask.cases) || subtask.cases.length === 0) continue;
 
         for (const [index, testcase] of subtask.cases.entries()) {
-            // Legacy YAML can contain non-boolean flags. Keep it unchanged until the author chooses a visibility option.
-            if (isRecord(testcase) && testcase.hintTeacher !== undefined) {
+            if (isRecord(testcase)) {
                 assertCaseHintFields(testcase, hasSubtasks ? `${subtaskLabel}-${index + 1}` : index + 1, 'config');
             }
         }

@@ -21,6 +21,28 @@ describe('P3.13 problem testdata config boundary', () => {
         assert.equal(result.toString(), 'type: default\ntime: 1s\n');
     });
 
+    it('checks hint text and publicity even when teacher delegation is absent', async () => {
+        for (const grouped of [false, true]) {
+            const position = grouped ? '7-2' : '2';
+            const config = (fields: Record<string, unknown>) => {
+                const cases = [{ input: '1.in', output: '1.out' }, { input: '2.in', output: '2.out', ...fields }];
+                return Buffer.from(JSON.stringify(grouped ? { subtasks: [{ id: 7, cases }] } : { cases }));
+            };
+            const upload = (source: Buffer) => normalizeProblemTestdataUpload('Config.YML', source);
+            for (const value of [null, 1, ['text']]) {
+                await assert.rejects(upload(config({ hint: value })), hasDetail(`测试点 ${position} 提示必须是文本`));
+            }
+            for (const value of [null, 0, 'false', 'true']) {
+                await assert.rejects(upload(config({ hintPublic: value })), hasDetail(`测试点 ${position} 提示公开标记必须是布尔值`));
+            }
+            for (const hintPublic of [true, false, undefined]) {
+                const original = config({ hint: '检查边界', hintPublic, videoUrl: 'video' });
+                const expected = Buffer.from(original);
+                assert.deepEqual(await upload(original), expected);
+            }
+        }
+    });
+
     for (const legacyType of ['objective', 'fill_function']) {
         it(`rejects legacy ${legacyType} before any model storage write`, async () => {
             await assert.rejects(

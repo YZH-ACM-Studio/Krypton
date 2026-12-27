@@ -197,6 +197,7 @@ function composePayload(containerRecord: Record<string, unknown>, problems: Reco
       problems,
       stages: null,
       examPaperQuotas: null,
+      legacyPaperVersion: 'before',
     },
     examStartedCount: 0,
     knowledgeOptions: [{ id: 'graph', mapId: 'algo', label: '算法知识图谱 / 图论' }],
@@ -380,7 +381,7 @@ function route(url: URL, method: string): Response | Promise<Response> {
           heldSaves.push({ finish });
         });
       }
-      return rejectSave ? rejectedSaveResponse() : jsonResponse({});
+      return rejectSave ? rejectedSaveResponse() : jsonResponse({ legacyPaperVersion: 'saved' });
     }
   }
   if (method === 'POST' && url.pathname.startsWith('/problem/create/')) {
@@ -474,7 +475,7 @@ function releaseHeldCreates() {
   for (const held of waiting) held.finish(jsonResponse({ pid: CREATED_DOC }));
 }
 
-function releaseHeldSaves(response: Response = jsonResponse({})) {
+function releaseHeldSaves(response: Response = jsonResponse({ legacyPaperVersion: 'saved' })) {
   const waiting = heldSaves.splice(0, heldSaves.length);
   for (const held of waiting) held.finish(response);
 }
@@ -664,6 +665,14 @@ describe('teach compose page', () => {
     await waitFor(() => expect(unsavedNotice()).toHaveTextContent(ZERO_CHANGES));
     const post = editCalls().find((call) => call.method === 'POST');
     expect(new URLSearchParams(post?.body).get('hintOverrides')).toEqual(JSON.stringify({ [SECOND_DOC]: 'off' }));
+    expect(new URLSearchParams(post?.body).get('paperEdit')).toContain('"version":"before"');
+    await user.click(second);
+    await user.click(await screen.findByRole('option', { name: /跟随题库/ }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(unsavedNotice()).toHaveTextContent(ZERO_CHANGES));
+    const reset = new URLSearchParams(editCalls().at(-1)?.body);
+    expect(reset.get('paperEdit')).toContain('"version":"saved"');
+    expect(reset.get('hintOverrides')).toBe('{}');
   });
 
   it('moves and removes a chapter reference without touching the same problem in another chapter', async () => {
@@ -762,7 +771,7 @@ describe('teach compose page', () => {
     expect(await screen.findByText(SINGLE_TOAST)).toBeInTheDocument();
   });
 
-  it('reads the legacy snapshot before posting and clears the change count', async () => {
+  it('posts only the paper against the original homework version and clears the change count', async () => {
     bankItems = [programmingBankItem()];
     const { user } = renderCompose(upcomingHomework());
     await openBankItem(user, ADDED_PID);
@@ -777,17 +786,14 @@ describe('teach compose page', () => {
 
     await waitFor(() => {
       const edits = editCalls();
-      expect(edits.some((call) => call.method === 'GET')).toBe(true);
+      expect(edits.some((call) => call.method === 'GET')).toBe(false);
       expect(edits.some((call) => call.method === 'POST')).toBe(true);
     });
     const edits = editCalls();
-    const getIndex = edits.findIndex((call) => call.method === 'GET');
-    const postIndex = edits.findIndex((call) => call.method === 'POST');
-    expect(getIndex).toBeGreaterThanOrEqual(0);
-    expect(postIndex).toBeGreaterThan(getIndex);
-    const posted = edits[postIndex];
+    const posted = edits.find((call) => call.method === 'POST');
     if (!posted) throw new TypeError('missing save POST');
     expect(new URLSearchParams(posted.body).get('pids')).toBe(String(ADDED_DOC));
+    expect(new URLSearchParams(posted.body).get('paperEdit')).toContain('"version":"before"');
 
     await waitFor(() => {
       const clean = unsavedNotice();
@@ -1019,10 +1025,11 @@ describe('teach compose page', () => {
     expect(score).toBeDisabled();
     const posted = editCalls().find((call) => call.method === 'POST');
     if (!posted) throw new TypeError('missing save POST');
-    const scores = new URLSearchParams(posted.body).get('problemScores');
+    const scores = new URLSearchParams(posted.body).get('paperEdit');
+    expect(scores).toContain('"scores"');
     fireEvent.change(score, { target: { value: '9' } });
     fireEvent.blur(score);
-    expect(new URLSearchParams(posted.body).get('problemScores')).toBe(scores);
+    expect(new URLSearchParams(posted.body).get('paperEdit')).toBe(scores);
     expect(postedDocIds(posted)).toContain(String(CREATED_DOC));
 
     releaseHeldSaves(rejectedSaveResponse());

@@ -343,36 +343,40 @@ describe('compose save', () => {
     expect(body.get('rule')).toBe('oi');
   });
 
-  it('posts exam draw quotas and an empty quota when draw is off', async () => {
+  it('sends only the legacy exam paper and carries the confirmed version into a second save', async () => {
     const payload = contestPayload('exam', { single: 9 });
     expect(parseContestSnapshot(payload).state.examPaperQuotas).toEqual({ single: 9 });
     const items = [item(11, 'single', 2), item(12, 'single', 2)];
-    const drawn = paperState('exam', 'exam', items, true, { single: 2, true_false: 0 });
+    const drawn = { ...paperState('exam', 'exam', items, true, { single: 2, true_false: 0 }), legacyPaperVersion: 'first', hintEditor: {} };
     const closed = paperState('exam', 'exam', items, false, { single: 2 });
     expect(paperQuotas(drawn)).toEqual({ single: 2 });
     expect(paperQuotas(closed)).toBeNull();
     expect(paperIssues(drawn)).toEqual([]);
     expect(paperIssues(closed)).toEqual([]);
 
-    allowSave(payload);
-    await saveComposition({ type: 'exam', id: ROUTE_ID, current: drawn });
-    const drawnPost = postedForm();
+    transport.postForm.mockResolvedValueOnce({ legacyPaperVersion: 'second' }).mockResolvedValueOnce({ legacyPaperVersion: 'third' });
+    await expect(saveComposition({ type: 'exam', id: ROUTE_ID, current: drawn })).resolves.toBe('second');
+    const drawnPost = postedForm(false);
     expect(drawnPost.path).toBe(`/contest/${ROUTE_ID}/edit`);
     expect(drawnPost.body.get('pids')).toBe('11,12');
-    expect(drawnPost.body.get('examPaperQuotas')).toBe('{"single":2}');
-    expect(JSON.parse(requiredParam(drawnPost.body, 'examScores'))).toEqual({ 11: 2, 12: 2 });
+    expect([...drawnPost.body.keys()].sort()).toEqual(['hintOverrides', 'operation', 'paperEdit', 'pids']);
+    expect(drawnPost.body.get('operation')).toBe('update_problems');
+    expect(JSON.parse(requiredParam(drawnPost.body, 'paperEdit'))).toEqual({
+      version: 'first', scores: { 11: 2, 12: 2 }, quotas: { single: 2 },
+    });
 
     transport.getJson.mockClear();
     transport.postForm.mockClear();
-    allowSave(payload);
-    await saveComposition({ type: 'exam', id: ROUTE_ID, current: closed });
-    const closedPost = postedForm();
+    await saveComposition({ type: 'exam', id: ROUTE_ID, current: { ...closed, legacyPaperVersion: 'second', hintEditor: {} } });
+    const closedPost = postedForm(false);
     expect(closedPost.path).toBe(`/contest/${ROUTE_ID}/edit`);
-    expect(closedPost.body.get('examPaperQuotas')).toBe('');
+    expect(JSON.parse(requiredParam(closedPost.body, 'paperEdit'))).toEqual({
+      version: 'second', scores: { 11: 2, 12: 2 }, quotas: null,
+    });
     expect(closedPost.body.get('pids')).toBe('11,12');
   });
 
-  it('posts homework problem scores as json', async () => {
+  it('requires the original homework version and keeps deadline and audience fields out of the paper write', async () => {
     const payload = homeworkPayload();
     const parsed = parseHomeworkSnapshot(payload);
     expect(parsed.state.pids).toEqual([8, 9]);
@@ -383,16 +387,17 @@ describe('compose save', () => {
     ]);
     expect(paperScores(current)).toEqual({ 31: 5, 32: 8 });
     expect(paperIssues(current)).toEqual([]);
-    allowSave(payload);
+    await expect(saveComposition({ type: 'homework', id: ROUTE_ID, current })).rejects.toThrow('请刷新组卷页');
+    expect(transport.postForm).not.toHaveBeenCalled();
+    transport.postForm.mockResolvedValue({ legacyPaperVersion: 'next' });
 
-    await saveComposition({ type: 'homework', id: ROUTE_ID, current });
+    await saveComposition({ type: 'homework', id: ROUTE_ID, current: { ...current, legacyPaperVersion: 'first', hintEditor: {} } });
 
-    const { path, body } = postedForm();
+    const { path, body } = postedForm(false);
     expect(path).toBe(`/homework/${ROUTE_ID}/edit`);
     expect(body.get('pids')).toBe('31,32');
-    expect(JSON.parse(requiredParam(body, 'problemScores'))).toEqual({ 31: 5, 32: 8 });
-    expect(body.get('title')).toBe('函数作业');
-    expect(body.get('maintainer')).toBe('7');
+    expect(JSON.parse(requiredParam(body, 'paperEdit'))).toEqual({ version: 'first', scores: { 31: 5, 32: 8 }, quotas: null });
+    expect([...body.keys()].sort()).toEqual(['hintOverrides', 'operation', 'paperEdit', 'pids']);
   });
 
   it('posts practice stage pids in the dag', async () => {

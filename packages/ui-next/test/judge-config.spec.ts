@@ -293,26 +293,37 @@ describe('parseJudgeConfig', () => {
     expect(error).toContain('第 1 个测试用例');
   });
 
-  it('preserves visibility flags without boolean coercion', () => {
+  it('preserves independent visibility flags in configs without teacher delegation', () => {
     const { config } = parseJudgeConfig(
-      'cases:\n  - input: 1.in\n    output: 1.out\n    hint: careful\n    hintPublic: 1\n    videoUrl: https://v.example\n    videoPublic: false\n',
+      'cases:\n  - input: 1.in\n    output: 1.out\n    hint: careful\n    hintPublic: true\n    videoUrl: https://v.example\n    videoPublic: false\n',
     );
     expect(config.cases).to.deep.equal([
       {
         input: '1.in',
         output: '1.out',
         hint: 'careful',
-        hintPublic: 1,
+        hintPublic: true,
         videoUrl: 'https://v.example',
         videoPublic: false,
       },
     ]);
   });
 
-  it('ignores empty-string and non-string hints', () => {
-    const { config } = parseJudgeConfig('cases:\n  - input: 1.in\n    output: 1.out\n    hint: ""\n  - input: 2.in\n    output: 2.out\n    hint: 5\n');
+  it('treats an empty string as no hint', () => {
+    const { config } = parseJudgeConfig('cases:\n  - input: 1.in\n    output: 1.out\n    hint: ""\n');
     expect(config.cases![0].hint).to.equal(undefined);
-    expect(config.cases![1].hint).to.equal(undefined);
+  });
+
+  it.each([
+    [{ hint: 5 }, '提示必须是文本'],
+    [{ hint: null }, '提示必须是文本'],
+    [{ hintPublic: 1 }, '提示公开标记必须是布尔值'],
+    [{ hintPublic: 'false' }, '提示公开标记必须是布尔值'],
+  ] as const)('reports invalid hint fields without hintTeacher (%j)', (patch, message) => {
+    const cases = [CASE_1, { ...CASE_2, ...patch }];
+    expect(parseJudgeConfig(YAML.stringify({ cases })).error).toContain(`测试点 2 的${message}`);
+    const subtasks = [{ id: 4, cases }];
+    expect(parseJudgeConfig(YAML.stringify({ subtasks })).error).toContain(`测试点 4-2 的${message}`);
   });
 
   it('parses subtasks with sequential fallback ids', () => {

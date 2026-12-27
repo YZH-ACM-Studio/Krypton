@@ -32,6 +32,7 @@ export interface PaperStage {
 
 export interface PaperState {
   revision?: number;
+  legacyPaperVersion?: string;
   /** The points editor owns its revision. ACM-scored sets pass it separately. */
   hintEditor?: { revision?: number };
   target?: number | null;
@@ -409,6 +410,7 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
   }
   return {
     ...(paper.revision === undefined ? {} : { revision: paper.revision, target: paper.target ?? null }),
+    ...(paper.legacyPaperVersion === undefined ? {} : { legacyPaperVersion: paper.legacyPaperVersion }),
     ...(purpose === 'homework' || purpose === 'exam' ? { hintEditor: { revision: paper.hintRevision } } : {}),
     type: container.type,
     rule: container.rule,

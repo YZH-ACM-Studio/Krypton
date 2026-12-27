@@ -1,4 +1,4 @@
-import { isRecord, paperAward } from '@hydrooj/common';
+import { isRecord, paperAward, STATUS } from '@hydrooj/common';
 import {
   acknowledgeCodeSubmission,
   codeDraftScope,
@@ -26,6 +26,8 @@ import {
   type StatementState,
 } from '@/components/programming-statement';
 import { WorkspaceStructuredBench } from './structured-workbench';
+import { useProgramFeedback } from './program-feedback';
+import type { ExamServerClock } from '@/lib/exam-server-clock';
 import { resolvedLimits, WorkspaceAttachments, WorkspaceProblemLayout, WorkspaceStatement } from './problem-layout';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -282,6 +284,9 @@ function parseWorkspaceRecord(body: unknown, verdictVisible: boolean): Workspace
 interface HistoryRow {
   id: string;
   pid: number;
+  formalTid: string | null;
+  roundId: string | null;
+  acceptedAt: number;
   status: number;
   lang: string | null;
   score: number | null;
@@ -322,8 +327,10 @@ function formatMemory(kb: number | null): string {
 }
 
 function parseHistory(body: unknown): HistoryRow[] {
-  if (!isRecord(body) || !Array.isArray(body.rdocs)) throw new TypeError('提交记录缺少 rdocs');
-  return body.rdocs.map((item, index) => {
+  if (!isRecord(body)) throw new TypeError('提交记录不是对象');
+  const data = !body.rdocs && isRecord(body.page) && isRecord(body.page.data) ? body.page.data : body;
+  if (!Array.isArray(data.rdocs)) throw new TypeError('提交记录缺少 rdocs');
+  return data.rdocs.map((item, index) => {
     if (!isRecord(item)) throw new TypeError(`提交记录 ${index} 不是对象`);
     const id = historyId(item._id, `rdocs[${index}]._id`);
     if (typeof item.pid !== 'number' || !Number.isSafeInteger(item.pid)) throw new TypeError(`rdocs[${index}].pid 必须是整数`);
@@ -332,15 +339,23 @@ function parseHistory(body: unknown): HistoryRow[] {
       if (typeof item.status !== 'number' || !Number.isInteger(item.status)) throw new TypeError(`rdocs[${index}].status 必须是整数`);
       status = item.status;
     }
+    const at = historyInstant(id);
+    const acceptedAt = Date.parse(optionalText(item.setAcceptedAt, `rdocs[${index}].setAcceptedAt`) ?? at);
+    if (!Number.isFinite(acceptedAt)) throw new TypeError(`rdocs[${index}].setAcceptedAt 必须是时间`);
+    const formal = item.contest != null && item.status != null && !item.virtualAttemptId && !item.hackTarget
+      && !item.setPractice && !item.setPracticePretest && status !== STATUS.STATUS_CANCELED && status !== STATUS.STATUS_IGNORED;
     return {
       id,
       pid: item.pid,
+      formalTid: formal ? historyId(item.contest, `rdocs[${index}].contest`) : null,
+      roundId: item.setRoundId == null ? null : historyId(item.setRoundId, `rdocs[${index}].setRoundId`),
+      acceptedAt,
       status,
       lang: optionalText(item.lang, `rdocs[${index}].lang`),
       score: optionalNumber(item.score, `rdocs[${index}].score`),
       time: optionalNumber(item.time, `rdocs[${index}].time`),
       memory: optionalNumber(item.memory, `rdocs[${index}].memory`),
-      at: historyInstant(id),
+      at,
     };
   });
 }
@@ -396,36 +411,17 @@ function StatementHistorySplit({ statement, history }: { statement: ReactNode; h
   );
 }
 
-function SubmissionHistoryImpl({
-  url,
-  pid,
-  detailTemplate,
-  linkDetails,
-  allHref,
-  refreshKey,
-  onCountChange,
-  onClose,
-}: {
-  url: string;
-  pid: number;
-  detailTemplate: string;
-  linkDetails: boolean;
-  allHref: string;
-  refreshKey: string | null;
-  onCountChange: (count: number) => void;
-  onClose: () => void;
-}) {
+function useSubmissionHistory(url: string | null, pid: number, refreshKey: string | null) {
   const [rows, setRows] = useState<HistoryRow[] | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
+    if (!url) return;
     let cancelled = false;
     setError('');
     getJson(historyUrl(url, pid), RECORD_LIST_FAILURE).then((body) => {
       if (cancelled) return;
       try {
-        const nextRows = parseHistory(body).filter((row) => row.pid === pid);
-        setRows(nextRows);
-        onCountChange(nextRows.length);
+        setRows(parseHistory(body).filter((row) => row.pid === pid));
       } catch (cause) {
         setRows(null);
         setError(failureText(cause, RECORD_LIST_FAILURE));
@@ -438,7 +434,35 @@ function SubmissionHistoryImpl({
     return () => {
       cancelled = true;
     };
-  }, [url, pid, refreshKey, onCountChange]);
+  }, [url, pid, refreshKey]);
+  return { rows, error };
+}
+
+function latestFormalRecord(ws: SetWorkspace, rows: HistoryRow[] | null): string | null {
+  let latest: HistoryRow | undefined;
+  for (const row of rows ?? []) {
+    if (row.formalTid !== ws.tid || row.roundId !== (ws.officialRound?.id ?? null)) continue;
+    if (ws.examJournalAfter && row.id <= ws.examJournalAfter) continue;
+    if (!latest || row.acceptedAt > latest.acceptedAt || (row.acceptedAt === latest.acceptedAt && row.id > latest.id)) latest = row;
+  }
+  return latest?.id ?? null;
+}
+
+function SubmissionHistoryImpl({
+  rows,
+  error,
+  detailTemplate,
+  linkDetails,
+  allHref,
+  onClose,
+}: {
+  rows: HistoryRow[] | null;
+  error: string;
+  detailTemplate: string;
+  linkDetails: boolean;
+  allHref: string;
+  onClose: () => void;
+}) {
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface">
       <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface-sunken px-3 py-1.5">
@@ -813,6 +837,7 @@ function classifySubmit(body: Record<string, unknown>): { kind: 'rid'; rid: stri
 
 interface ProgramProblemPageProps {
   ws: SetWorkspace;
+  clock?: ExamServerClock;
   item: WsItem;
   problems: Map<number, WorkspaceProblem>;
   langRange: Record<string, string>;
@@ -823,7 +848,8 @@ interface ProgramProblemPageProps {
 
 function ProgramProblemPageImpl({
   ws,
-  item,
+  clock,
+  item: initialItem,
   problems,
   langRange,
   draftKey,
@@ -832,6 +858,8 @@ function ProgramProblemPageImpl({
   registerObjectiveAnswers,
 }: ProgramProblemPageProps & { draftKey: string }) {
   const bs = useBootstrap();
+  const feedback = useProgramFeedback(ws, initialItem, clock);
+  const { item } = feedback;
   const preferredMarkdown = bs.locale.startsWith('zh') ? 'zh' : 'en';
   const problem = problems.get(item.pid) ?? null;
   const face = useMemo(() => (problem ? faceFromProblem(problem) : null), [problem]);
@@ -887,15 +915,23 @@ function ProgramProblemPageImpl({
   const savedTextRef = useRef<WsDraft | null>(null);
   const [lang, setLang] = useState(() => (ws.practice ? defaultPracticeLang(options) : pickLang(draftKey, options)));
   const [seenSubmits, setSeenSubmits] = useState(item.submits);
-  const [rid, setRid] = useState<string | null>(null);
+  const [submittedRid, setRid] = useState<string | null>(null);
   const [recordsVisible, setRecordsVisible] = useState(true);
-  const [recordsCount, setRecordsCount] = useState(item.submits);
   const pretestApiRef = useRef<IdePretestHandle | null>(null);
   const [result, setResult] = useState<WorkspaceJudgeResult | null>(null);
   const [deferred, setDeferred] = useState(false);
   const [error, setError] = useState('');
   const [cacheWarning, setCacheWarning] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const reveal = showVerdict(ws, item);
+  const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
+  const history = useSubmissionHistory(hasHistory ? historyRecordsUrl : null, item.pid,
+    submittedRid && result && !result.judging ? `${submittedRid}:done` : submittedRid);
+  const recordsCount = history.rows?.length ?? item.submits;
+  const canRestore = hasHistory && !ws.practice && !contestPostPractice && ws.mode !== 'preview'
+    && ws.locked === null && ws.officialRound !== null && item.feedback?.details !== false;
+  const restoredRid = useMemo(() => canRestore ? latestFormalRecord(ws, history.rows) : null, [canRestore, ws, history.rows]);
+  const rid = submitting ? null : submittedRid ?? (deferred ? null : restoredRid);
   const [verifyAttempts, setVerifyAttempts] = useState<VerifyAttempt[]>([]);
   const [regionGrades, setRegionGrades] = useState<Record<string, RegionGrade>>({});
   const regionStamp = useRef<Record<string, number>>({});
@@ -993,7 +1029,6 @@ function ProgramProblemPageImpl({
     setCode(nextCode);
     setSeenSubmits(item.submits);
     setRecordsVisible(true);
-    setRecordsCount(item.submits);
     setRid(null);
     setResult(null);
     setDeferred(false);
@@ -1333,7 +1368,6 @@ function ProgramProblemPageImpl({
     : null;
   const footer = footerCopy(ws, located.group);
   const judging = result?.judging ?? false;
-  const reveal = showVerdict(ws, item);
   const useFullIde = !structured;
   const samples = useMemo(() => problemSamples(face), [face]);
   const pretestUrl = ws.urls.pretest ? fillToken(ws.urls.pretest, '__PID__', String(item.pid)) : null;
@@ -1344,13 +1378,12 @@ function ProgramProblemPageImpl({
       : undefined),
     [canPretest, pretestUrl, recordDetailTemplate, samples],
   );
-  const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
   const acm = !ws.practice && isAcmWorkspace(ws);
   const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))
     ? `${ws.practice || contestPostPractice ? '补题得分' : '得分'} ${formatScaledScore(item.score, result.score, item.rawMax)} / ${item.score}`
     : null;
   const passed = result?.status === 1;
-  const attemptText = result && !deferred && !judging && reveal && result.status !== null && acm
+  const attemptText = result && !deferred && !judging && reveal && result.status !== null && acm && seenSubmits > 0
     ? (passed ? `第 ${seenSubmits} 次通过` : `错误 ${seenSubmits} 次`)
     : null;
   const timeText = result && !deferred && !judging && result.time !== null && item.feedback?.details !== false
@@ -1382,17 +1415,16 @@ function ProgramProblemPageImpl({
   );
   const historyPanel = hasHistory && recordsVisible ? (
     <SubmissionHistory
-      url={historyRecordsUrl}
-      pid={item.pid}
+      rows={history.rows}
+      error={history.error}
       detailTemplate={recordDetailTemplate}
       linkDetails
       allHref={sectionHref(ws, 'records')}
-      refreshKey={rid && result && !result.judging ? `${rid}:done` : rid}
-      onCountChange={setRecordsCount}
       onClose={handleCloseRecords}
     />
   ) : null;
   const statusSummary = <>
+    {feedback.refresh ? <Button variant="ghost" size="sm" loading={feedback.checking} onClick={feedback.refresh}>刷新反馈</Button> : null}
     {formalText ? <span>{textUnsaved ? '还有 1 道题的修改未保存' : '本题答案已保存'}</span> : null}
     {deferred ? <span>{DEFERRED_RESULT}</span> : null}
     {!reveal && !deferred && item.state !== 'empty' ? <span>待评测</span> : null}
@@ -1572,6 +1604,7 @@ function ProgramProblemPageImpl({
               </div>
             ) : null}
             {cacheWarning ? <div className="shrink-0 px-3 py-2"><Alert tone="warning">{cacheWarning}</Alert></div> : null}
+            {feedback.error ? <div className="shrink-0 px-3 py-2"><Alert tone="danger">{feedback.error}</Alert></div> : null}
             {error ? <div className="shrink-0 px-3 py-2"><Alert tone="danger">{error}</Alert></div> : null}
             {practice ? <p className="shrink-0 px-3 py-2 text-sm text-fg-muted">{practice}</p> : null}
             {paperHint ? <p className="shrink-0 px-3 py-2 text-sm text-fg-muted">{paperHint}</p> : null}

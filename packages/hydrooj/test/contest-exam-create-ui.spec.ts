@@ -66,7 +66,9 @@ describe('contest exam create UI handler lock', () => {
         expect(postUpdate).to.include("rule !== 'exam' && examAttemptLimit");
         expect(postUpdate).to.include('examPassScore: nextExamPassScore');
         expect(postUpdate).to.include('examAttemptLimit: nextExamAttemptLimit');
-        expect(postUpdate).to.include('assertExamPassScoreFitsPaper');
+        expect(postUpdate).to.include('assertLegacyExamPaper(');
+        expect(extractNamed(editor, 'async postUpdateProblems(')).to.include('assertLegacyExamPaper(');
+        expect(extractNamed(source, 'async function assertLegacyExamPaper(')).to.include('assertExamPassScoreFitsPaper');
         expect(postUpdate).to.include('unsetExamPassOnRuleChange');
         expect(postUpdate).to.include('unsetExamLimitOnRuleChange');
         expect(postUpdate).to.include('unsetExamShowVerdictOnRuleChange');

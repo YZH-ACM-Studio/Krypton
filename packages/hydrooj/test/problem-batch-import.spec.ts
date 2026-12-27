@@ -316,6 +316,25 @@ Promise.resolve(cli.runMatchedCommand()).catch((error) => {
         expect(batch.problems[0].configFile.name).to.equal('config.yaml');
     });
 
+    it('reports the case position for invalid hint fields during batch preflight', async () => {
+        const manifest = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+        const { config, cases } = manifest.problems[0].testdata;
+        const filename = path.join(root, config);
+        const original = await fsp.readFile(filename);
+        try {
+            const limits = { time: '1s', memory: '256m' };
+            cases[0].hintPublic = 'true';
+            await fsp.writeFile(filename, yaml.dump({ ...limits, cases }));
+            await expectReject(validateProblemBatchManifest(manifestPath), '测试点 1 提示公开标记必须是布尔值');
+            cases[0].hintPublic = false;
+            cases[1].hint = 42;
+            await fsp.writeFile(filename, yaml.dump({ ...limits, subtasks: [{ id: 5, type: 'sum', cases }] }));
+            await expectReject(validateProblemBatchManifest(manifestPath), '测试点 5-2 提示必须是文本');
+        } finally {
+            await fsp.writeFile(filename, original);
+        }
+    });
+
     it('validates fractional-score subtask cases and binds scoring changes to the batch fingerprint', async () => {
         const subtaskRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'problem-batch-subtasks-'));
         try {

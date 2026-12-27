@@ -41,8 +41,7 @@ export interface JudgeCase {
   memory?: string | number;
   /** PTA-style hint shown next to this case in the record (judge) detail. */
   hint?: string;
-  /** Keep the YAML value unchanged. Only boolean true grants visibility. */
-  hintPublic?: unknown;
+  hintPublic?: boolean;
   hintTeacher?: boolean;
   /** Per-test-point explainer video link, shown next to the hint. */
   videoUrl?: string;
@@ -185,17 +184,16 @@ function normalizeConfig(raw: unknown): JudgeConfig {
   return config;
 }
 
-function normalizeCases(cases: unknown): JudgeCase[] {
+function normalizeCases(cases: unknown, subtaskId?: number): JudgeCase[] {
   if (!Array.isArray(cases)) throw new TypeError('cases 必须是数组');
   return cases.map((raw: unknown, index) => {
     if (!isRecord(raw)) throw new TypeError(`第 ${index + 1} 个测试用例必须是对象`);
-    if (raw.hintTeacher !== undefined) {
-      const issue = caseHintVisibilityIssue(raw.hintPublic, raw.hintTeacher);
-      if (issue === 'invalid_type') throw new TypeError(`测试点 ${index + 1} 的提示公开标记必须是布尔值`);
-      if (issue === 'conflict') throw new TypeError(`测试点 ${index + 1} 的文字提示不能同时设为公开和允许组卷教师开放`);
-      if (raw.hint !== undefined && typeof raw.hint !== 'string') throw new TypeError(`测试点 ${index + 1} 的提示必须是文本`);
-    }
     const { input, output, in: src, out: dest, id, score, time, memory, hint, videoUrl, ...other } = raw;
+    const position = subtaskId === undefined ? index + 1 : `${subtaskId}-${index + 1}`;
+    if (hint !== undefined && typeof hint !== 'string') throw new TypeError(`测试点 ${position} 的提示必须是文本`);
+    const issue = caseHintVisibilityIssue(raw.hintPublic, raw.hintTeacher);
+    if (issue === 'invalid_type') throw new TypeError(`测试点 ${position} 的提示公开标记必须是布尔值`);
+    if (issue === 'conflict') throw new TypeError(`测试点 ${position} 的文字提示不能同时设为公开和允许组卷教师开放`);
     const c: JudgeCase = { ...other, input: String(input ?? src ?? ''), output: String(output ?? dest ?? '') };
     if (typeof id === 'number') c.id = id;
     if (score != null) {
@@ -204,7 +202,7 @@ function normalizeCases(cases: unknown): JudgeCase[] {
     }
     if (time != null) c.time = readLimit(time);
     if (memory != null) c.memory = readLimit(memory);
-    if (typeof hint === 'string' && hint) c.hint = hint;
+    if (hint) c.hint = hint;
     if (typeof videoUrl === 'string' && videoUrl) c.videoUrl = videoUrl;
     return c;
   });
@@ -214,7 +212,7 @@ function normalizeSubtask(raw: unknown, index: number): JudgeSubtask {
   if (!isRecord(raw)) throw new TypeError(`第 ${index + 1} 个子任务必须是对象`);
   const { id = index + 1, score, type, time, memory, if: deps, cases = [], ...other } = raw;
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new TypeError(`第 ${index + 1} 个子任务的编号必须是安全整数`);
-  const out: JudgeSubtask = { ...other, id, cases: normalizeCases(cases) };
+  const out: JudgeSubtask = { ...other, id, cases: normalizeCases(cases, id) };
   if (typeof score === 'number') out.score = score;
   const mode = scoreMode(type);
   if (mode) out.type = mode;

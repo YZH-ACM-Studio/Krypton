@@ -401,6 +401,7 @@ function sectionBody(ws: SetWorkspace, section: SectionQuery['section']): ReactE
 
 function ProblemBodyImpl({
   ws,
+  clock,
   focus,
   problems,
   langRange,
@@ -409,6 +410,7 @@ function ProblemBodyImpl({
   registerObjectiveAnswers,
 }: {
   ws: SetWorkspace;
+  clock: ExamServerClock;
   focus: ProblemFocus;
   problems: Map<number, WorkspaceProblem>;
   langRange: Record<string, string>;
@@ -432,6 +434,7 @@ function ProblemBodyImpl({
   return (
     <LazyProgramProblemPage
       ws={ws}
+      clock={clock}
       item={focus.item}
       problems={problems}
       langRange={langRange}
@@ -858,6 +861,7 @@ export function SetWorkspacePage(): ReactElement {
     body = (
       <ProblemBody
         ws={ws}
+        clock={clock}
         focus={focus}
         problems={problems}
         langRange={langRange}

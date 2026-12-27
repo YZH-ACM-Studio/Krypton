@@ -739,9 +739,13 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
         delete nextItem.syncRawMax;
         return nextItem;
       });
-      const savedPaper = revision === undefined ? snapshot : snapshot.setCodePolicy === 'acm'
-        ? { ...snapshot, hintEditor: { revision } }
-        : { ...snapshot, revision, items: normalizedItems, ...(snapshot.draw ? {} : { drawRounds: 1 }) };
+      let savedPaper = snapshot;
+      if (typeof revision === 'string') savedPaper = { ...snapshot, legacyPaperVersion: revision };
+      else if (revision !== undefined) {
+        savedPaper = snapshot.setCodePolicy === 'acm'
+          ? { ...snapshot, hintEditor: { revision } }
+          : { ...snapshot, revision, items: normalizedItems, ...(snapshot.draw ? {} : { drawRounds: 1 }) };
+      }
       if (!mountedRef.current) return;
       const savedState = composeReducer(stateRef.current, { type: 'saved', paper: savedPaper });
       const pending = takePendingEdits(savedState);

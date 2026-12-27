@@ -1,7 +1,7 @@
 import { beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
+import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS } from '@hydrooj/common';
 
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
 const { PERM, PRIV } = require('../src/model/builtin') as typeof import('../src/model/builtin');
@@ -70,6 +70,9 @@ Module._load = function load(request: string, parent: NodeModule, main: boolean)
         return {
             __esModule: true,
             default: {
+                getMulti: (_domain: string, query: { docId: { $in: number[] } }) => ({
+                    toArray: async () => query.docId.$in.map((docId) => ({ docId, problemKind: 'programming' })),
+                }),
                 get: async () => mockProblem,
                 getList: async (_domainId: string, pids: number[]) => Object.fromEntries(pids.map((pid) => [pid, { docId: pid, ...mockProblem }])),
             },
@@ -171,6 +174,27 @@ describe('registered formal-round route boundaries', () => {
             operationId: 'save-0001', items: [{ pid: 1, body: { q1: 'A' }, baseVersion: 0 }] }).post());
         await denied(() => handler('set_round_hand_in_paper', { roundId: round._id.toHexString() }).post());
         await denied(() => handler('set_round_answers_paper').get());
+    });
+    it('refreshes feedback only for the participant’s current paper and honors the latest release and detail policy', async () => {
+        const settings = container.setConfig.settings;
+        settings.feedback.code = { when: 'after_release', reveal: 'full', afterDeadline: 'same' };
+        const read = async (feedbackPid: string) => {
+            const h = handler('set_round_answers_paper');
+            h.args.feedbackPid = feedbackPid;
+            await h.get();
+            return h.response.body;
+        };
+        await denied(() => read('2'));
+        await denied(() => read('1.5'));
+        expect(await read('1')).to.deep.equal({
+            roundId: round._id.toHexString(), pid: 1, feedback: { score: false, verdict: false, details: false },
+        });
+        settings.feedback.gradesReleased = true;
+        expect((await read('1')).feedback).to.deep.equal({ score: true, verdict: true, details: true });
+        settings.experience = { ...SET_EXPERIENCE_DEFAULTS, hideTestCases: true };
+        expect((await read('1')).feedback).to.deep.equal({ score: true, verdict: true, details: false });
+        scope = false;
+        await denied(() => read('1'));
     });
     it('supports a homework preset on the Client paper alias and retains homework scope', async () => {
         container.setConfig = { ...createDraftConfig('homework'), publication: 'published' };

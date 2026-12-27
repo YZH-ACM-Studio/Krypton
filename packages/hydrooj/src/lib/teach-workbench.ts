@@ -23,6 +23,7 @@ import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, type LocalizedErrorText, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
 import { hintOverrideFor } from './set-hint-overrides';
+import { legacyPaperVersion } from './legacy-paper-edit';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { canManageTeamBatches } from '../model/contest-team-batch';
@@ -118,6 +119,7 @@ export interface TeachPaperStage {
 export interface TeachPaper {
     revision?: number;
     hintRevision?: number;
+    legacyPaperVersion?: string;
     target?: number | null;
     drawPools?: SetDrawPool[];
     drawRounds?: number;
@@ -942,6 +944,7 @@ async function loadTeachBase(
         problems,
         stages,
         ...(hintDoc && config?.settings.codePolicy === 'acm' ? { hintRevision: config.revision } : {}),
+        ...(hintDoc && !config ? { legacyPaperVersion: legacyPaperVersion(hintDoc) } : {}),
         ...(config && config.settings.codePolicy !== 'acm' ? {
             revision: config.revision,
             target: contestDoc.setTargetScore ?? null,

@@ -145,7 +145,7 @@ describe('评测配置编辑', () => {
   });
 
   it('修改相邻用例的时限保留数值单位和原有可见性', () => {
-    const first = { ...cases[0], time: 10.5, memory: 16.5, hintPublic: 'false', videoUrl: 'v', videoPublic: 'false' };
+    const first = { ...cases[0], time: 10.5, memory: 16.5, hintPublic: false, videoUrl: 'v', videoPublic: 'false' };
     const initial = { subtasks: [{ id: 1, type: 'sum', time: 12.5, cases: [first, cases[1]] }] };
     render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(initial)} />);
     const advanced = screen.getAllByRole('button', { name: '高级' });
@@ -171,6 +171,20 @@ describe('评测配置编辑', () => {
     fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
     const text = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'YAML' }).value;
     expect(YAML.parse(text)).toEqual({ subtasks: [{ id: 4, type: 'sum', cases: [{ ...first, hintTeacher: true }, cases[1]] }] });
+  });
+
+  it('旧配置的提示字段类型错误时保留原文，修正后才允许保存', () => {
+    const initialYaml = YAML.stringify({ cases: [{ ...cases[0], hintPublic: 'false' }, cases[1]] });
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={initialYaml} />);
+    const yamlInput = screen.getByRole('textbox', { name: 'YAML' });
+    expect(yamlInput).toHaveValue(initialYaml);
+    expect(screen.getByText(/提示公开标记必须是布尔值/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.change(yamlInput, { target: { value: YAML.stringify({ cases: [{ ...cases[0], hint: 123 }, cases[1]] }) } });
+    expect(screen.getByText(/提示必须是文本/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    fireEvent.change(yamlInput, { target: { value: YAML.stringify({ cases }) } });
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
   });
 
   it('在 YAML 中拒绝冲突与非布尔类型的提示权限', () => {

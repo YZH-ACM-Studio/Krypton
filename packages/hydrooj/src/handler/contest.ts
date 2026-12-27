@@ -68,6 +68,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
+import { planLegacyPaperEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
@@ -779,7 +780,7 @@ function serializedContestEdit(_target: unknown, _key: string, descriptor: Prope
         if (!tid) return original.apply(this, args);
         const domainId = String(this.domain?._id);
         return await withContestEditBoundary(domainId, tid, (waited) => withContestTeamBoundary(domainId, tid, async () => {
-            if (waited || storedSetConfigOrNull(this.tdoc)) this.tdoc = await contest.get(domainId, tid);
+            if (waited || this.tdoc.rule === 'exam' || storedSetConfigOrNull(this.tdoc)) this.tdoc = await contest.get(domainId, tid);
             if (!this.tdoc) throw new ContestNotFoundError(domainId, tid);
             const editAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
             if (!editAccess.canEditContent) {
@@ -1826,6 +1827,70 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
     }
 }
 
+async function assertLegacyExamPaper(
+    authoritativeDomainId: string, current: Tdoc | undefined, pids: number[], pidsChanged: boolean,
+    nextExamScores: Tdoc['score'], nextExamPaperQuotas: ExamPaperQuotas | null, nextExamPassScore: number | null,
+) {
+    const poolPids = normalizeExamPaperPids(pids);
+    let examPaperKinds: Map<number, ProblemKind> | undefined;
+    if (nextExamPaperQuotas) {
+        const pdict = await problem.getList(authoritativeDomainId, poolPids, true, true, ['docId', 'problemKind'], true);
+        examPaperKinds = new Map<number, ProblemKind>();
+        for (const pid of poolPids) {
+            const pdoc = pdict[pid];
+            if (!pdoc) throw new ValidationError('pids');
+            examPaperKinds.set(pid, effectiveProblemKind(pdoc));
+        }
+        try {
+            assertExamPaperPoolSatisfiesQuotas(poolPids, examPaperKinds, nextExamPaperQuotas);
+        } catch (error) {
+            if (error instanceof TypeError && error.message === 'exam_paper_pool_short') {
+                throw new ValidationError('examPaperQuotas', null, localizedErrorText`题型数量不足，不能保存抽题`);
+            }
+            throw error;
+        }
+    }
+    if (nextExamPassScore !== null) {
+        try {
+            assertExamPassScoreFitsPaper(
+                nextExamPassScore,
+                examDefinitePaperMax(
+                    { score: nextExamScores || current?.score, examPaperQuotas: nextExamPaperQuotas },
+                    poolPids,
+                    examPaperKinds,
+                ),
+            );
+        } catch (error) {
+            if (error instanceof TypeError && error.message === 'exam_pass_score_above_max') {
+                throw new ValidationError('examPassScore', null, localizedErrorText`及格分高于卷面满分`);
+            }
+            throw error;
+        }
+    }
+    if (current) {
+        let previousExamPaperQuotas: ExamPaperQuotas | null = null;
+        try {
+            previousExamPaperQuotas = readExamPaperQuotas(current.examPaperQuotas);
+        } catch {
+            if (nextExamPaperQuotas !== null) {
+                throw new ValidationError('examPaperQuotas', null, localizedErrorText`抽题配额无效`);
+            }
+        }
+        const examPaperDrawTouched = previousExamPaperQuotas !== null || nextExamPaperQuotas !== null;
+        const examPaperQuotasChanged = !examPaperQuotasEqual(previousExamPaperQuotas, nextExamPaperQuotas);
+        const examPaperPoolChanged = examPaperDrawTouched && pidsChanged;
+        if (examPaperQuotasChanged || examPaperPoolChanged) {
+            const started = await contest.countStatus(authoritativeDomainId, {
+                docId: current.docId,
+                $or: [{ startAt: { $exists: true } }, { examPaperPids: { $exists: true } }],
+            });
+            if (started) {
+                throw new ValidationError('examPaperQuotas', null, localizedErrorText`考试已有人开考，不能改抽题`);
+            }
+        }
+    }
+}
+
 export class ContestEditHandler extends Handler {
     tdoc: Tdoc;
 
@@ -1954,6 +2019,30 @@ export class ContestEditHandler extends Handler {
         const pids = parseProblemDocIds(rawPids);
         await assertProblemBankSelection(domainId, pids, this.user, this.tdoc.pids);
         await assertContainerProblemKinds(domainId, 'exam', pids, this.tdoc.pids);
+        if (!storedSetConfigOrNull(this.tdoc)) {
+            const legacy = await planLegacyPaperEdit(problem, this.tdoc, 'exam', pids, paperEdit, hintOverrides, problemScores, hintRevision);
+            const { patch, poolChanged, quotasChanged, quotas, unsetQuotas, version } = legacy;
+            if (patch.score || quotasChanged) {
+                await assertLegacyExamPaper(domainId, this.tdoc, pids, poolChanged, patch.score, quotas, parseExamPassScore(this.tdoc.examPassScore));
+            }
+            const visibility = poolChanged ? await preparePaperAutoHide(domainId, this.tdoc, pids, this.user) : null;
+            if (Object.keys(patch).length || unsetQuotas) {
+                await contest.edit(domainId, tid, { ...patch, ...visibility?.pendingPatch },
+                    unsetQuotas ? { unset: { examPaperQuotas: 1 } } : {});
+            }
+            if (visibility) await visibility.finish();
+            logger.info('Legacy exam paper saved domain=%s contest=%s actor=%d fields=%j unsetQuotas=%s recalc=%s',
+                domainId, tid, this.user._id, Object.keys(patch), unsetQuotas, Boolean(patch.statusRecalcToken));
+            if (patch.statusRecalcToken) {
+                await contest.recalcStatus(domainId, tid);
+                await document.coll.findOneAndUpdate(
+                    { domainId, docType: document.TYPE_CONTEST, docId: tid, statusRecalcToken: patch.statusRecalcToken },
+                    { $unset: { statusRecalcToken: '' } },
+                );
+            }
+            this.response.body = { tid, legacyPaperVersion: version };
+            return;
+        }
         const plan = await planSetPaperEdit(this.tdoc, pids, problemScores, paperEdit, this.user._id, { model: problem, hintOverrides, hintRevision });
         if (plan.confirmation) {
             this.response.body = { confirmation: plan.confirmation };
@@ -2095,7 +2184,9 @@ export class ContestEditHandler extends Handler {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const setConfig = this.tdoc ? storedSetConfigOrNull(this.tdoc) : null;
-        if (rawHintOverrides !== undefined && (setConfig || !tid)) throw new ValidationError('hintOverrides');
+        if (rawHintOverrides !== undefined) {
+            throw new ValidationError('hintOverrides', null, localizedErrorText`请刷新组卷页后再保存测试点提示。`);
+        }
         if (setConfig) {
             if (rule !== this.tdoc.rule) throw new ValidationError('rule', null, localizedErrorText`请在高级设置中调整计分方式。`);
             if (rated) throw new ValidationError('rated', null, localizedErrorText`新版题目集暂不支持开启 Rated 计分。`);
@@ -2319,64 +2410,9 @@ export class ContestEditHandler extends Handler {
         await assertContainerProblemKinds(authoritativeDomainId, setConfig ? 'exam' : teachTypeOfContestRule(rule), pids, this.tdoc?.pids ?? []);
         if (setConfig) {
             await assertSetBasicEdit(this.tdoc, { rule, pids, ...(nextExamScores ? { score: nextExamScores } : {}) });
-        }
-        const poolPids = normalizeExamPaperPids(pids);
-        let examPaperKinds: Map<number, ProblemKind> | undefined;
-        if (nextExamPaperQuotas) {
-            const pdict = await problem.getList(authoritativeDomainId, poolPids, true, true, ['docId', 'problemKind'], true);
-            examPaperKinds = new Map<number, ProblemKind>();
-            for (const pid of poolPids) {
-                const pdoc = pdict[pid];
-                if (!pdoc) throw new ValidationError('pids');
-                examPaperKinds.set(pid, effectiveProblemKind(pdoc));
-            }
-            try {
-                assertExamPaperPoolSatisfiesQuotas(poolPids, examPaperKinds, nextExamPaperQuotas);
-            } catch (error) {
-                if (error instanceof TypeError && error.message === 'exam_paper_pool_short') {
-                    throw new ValidationError('examPaperQuotas', null, localizedErrorText`题型数量不足，不能保存抽题`);
-                }
-                throw error;
-            }
-        }
-        if (nextExamPassScore !== null) {
-            try {
-                assertExamPassScoreFitsPaper(
-                    nextExamPassScore,
-                    examDefinitePaperMax(
-                        { score: nextExamScores || this.tdoc?.score, examPaperQuotas: nextExamPaperQuotas },
-                        poolPids,
-                        examPaperKinds,
-                    ),
-                );
-            } catch (error) {
-                if (error instanceof TypeError && error.message === 'exam_pass_score_above_max') {
-                    throw new ValidationError('examPassScore', null, localizedErrorText`及格分高于卷面满分`);
-                }
-                throw error;
-            }
-        }
-        if (tid && !setConfig) {
-            let previousExamPaperQuotas: ExamPaperQuotas | null = null;
-            try {
-                previousExamPaperQuotas = readExamPaperQuotas(this.tdoc.examPaperQuotas);
-            } catch {
-                if (nextExamPaperQuotas !== null) {
-                    throw new ValidationError('examPaperQuotas', null, localizedErrorText`抽题配额无效`);
-                }
-            }
-            const examPaperDrawTouched = previousExamPaperQuotas !== null || nextExamPaperQuotas !== null;
-            const examPaperQuotasChanged = !examPaperQuotasEqual(previousExamPaperQuotas, nextExamPaperQuotas);
-            const examPaperPoolChanged = examPaperDrawTouched && pidsChanged;
-            if (examPaperQuotasChanged || examPaperPoolChanged) {
-                const started = await contest.countStatus(authoritativeDomainId, {
-                    docId: tid,
-                    $or: [{ startAt: { $exists: true } }, { examPaperPids: { $exists: true } }],
-                });
-                if (started) {
-                    throw new ValidationError('examPaperQuotas', null, localizedErrorText`考试已有人开考，不能改抽题`);
-                }
-            }
+        } else {
+            await assertLegacyExamPaper(authoritativeDomainId, tid ? this.tdoc : undefined, pids, pidsChanged,
+                nextExamScores, nextExamPaperQuotas, nextExamPassScore);
         }
         if (autoHideTargets.length) await assertCanPublishAutoHiddenProblems(authoritativeDomainId, autoHideTargets, this.user);
         const actorUnhideTargets = Array.from(
@@ -2401,7 +2437,7 @@ export class ContestEditHandler extends Handler {
 
         const unsetExamPaperQuotas = !setConfig && !creatingContest && nextExamPaperQuotas === null && this.tdoc.examPaperQuotas != null;
         if (tid) {
-            const hints = setConfig ? undefined : await planFormHintOverrides(problem, this.tdoc, pids, rule, rawHintOverrides);
+            const hints = setConfig ? undefined : await planFormHintOverrides(problem, this.tdoc, pids, rule);
             await contest.edit(
                 authoritativeDomainId,
                 tid,

@@ -5,6 +5,7 @@ import { ObjectId } from 'mongodb';
 import { createDraftConfig, type SetConfig } from '@hydrooj/common';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
 import { registerStudentDirectory } from '../src/service/student-directory';
+import { legacyPaperVersion } from '../src/lib/legacy-paper-edit';
 
 const Module = require('node:module') as {
     _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
@@ -53,6 +54,7 @@ interface StatusDoc {
 }
 
 interface HomeworkDoc extends TimedDoc {
+    hintOverrides?: Record<number, 'on' | 'off'>;
     domainId: string;
     docId: ObjectId;
     owner: number;
@@ -669,6 +671,29 @@ function savePaperPoints(points: Record<number, number>) {
 }
 
 describe('homework personal limit', { concurrency: false }, () => {
+    it('keeps legacy deadlines exact and rejects a second teacher overwriting a newer hint choice', async () => {
+        const editor = makeEditor();
+        const { beginAt, endAt, penaltySince } = currentHomework;
+        const version = legacyPaperVersion(currentHomework);
+        const save = (base: unknown, score: number, hints: string) => editor.postUpdateProblems(
+            DOMAIN, homeworkId, '3', undefined, JSON.stringify({ version: base, scores: { 3: score }, quotas: null }), hints,
+        );
+        await save(version, 100, '{"3":"off"}');
+        expect(edits.map((edit) => edit[2])).to.deep.equal([{ hintOverrides: { 3: 'off' } }]);
+        expect(currentHomework).to.include({ beginAt, endAt, penaltySince });
+        expect(recalcIds).to.have.length(0);
+        const latest = editor.response.body.legacyPaperVersion;
+        expect(latest).to.equal(legacyPaperVersion(currentHomework)).and.not.equal(version);
+        const conflict = await save(version, 25, '{}').then(() => null, errorView);
+        expect(conflict?.field).to.equal('paperEdit');
+        expect(currentHomework.hintOverrides).to.deep.equal({ 3: 'off' });
+        expect(edits).to.have.length(1);
+        await save(latest, 25, '{}');
+        expect(currentHomework.hintOverrides).to.deep.equal({});
+        expect(currentHomework.score).to.deep.equal({ 3: 25 });
+        expect(recalcIds).to.have.length(1);
+    });
+
     [false, true].forEach((scheduled) => {
         it(`edits only the configured homework audience (scheduled=${scheduled})`, async () => {
             currentHomework.setConfig = createDraftConfig('homework');

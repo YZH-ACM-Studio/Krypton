@@ -32,6 +32,8 @@ export interface WsItem {
   submits: number;
   lastScore: number | null;
   feedback?: { score: boolean; verdict: boolean; details: boolean };
+  feedbackRefreshAt?: string;
+  feedbackOnRelease?: boolean;
 }
 
 export interface WsGroup {
@@ -180,6 +182,7 @@ export interface SetWorkspace {
   action: WsAction;
   urls: WsUrls;
   officialRound?: { id: string; roundNo: number; startedAt: string; closedAt: string | null } | null;
+  examJournalAfter?: string;
 }
 
 export interface WorkspaceProblem {
@@ -374,8 +377,7 @@ function parseWindow(value: unknown): WsWindow {
   };
 }
 
-function parseFeedback(value: unknown, path: string): WsItem['feedback'] {
-  if (value === undefined) return undefined;
+export function parseFeedback(value: unknown, path: string): NonNullable<WsItem['feedback']> {
   const record = requireRecord(value, path);
   return { score: requireBoolean(record.score, `${path}.score`), verdict: requireBoolean(record.verdict, `${path}.verdict`), details: requireBoolean(record.details, `${path}.details`) };
 }
@@ -384,6 +386,8 @@ function parseItem(value: unknown, path: string): WsItem {
   const record = requireRecord(value, path);
   return {
     ...(record.feedback === undefined ? {} : { feedback: parseFeedback(record.feedback, `${path}.feedback`) }),
+    ...(record.feedbackRefreshAt === undefined ? {} : { feedbackRefreshAt: requireIso(record.feedbackRefreshAt, `${path}.feedbackRefreshAt`) }),
+    ...(record.feedbackOnRelease === undefined ? {} : { feedbackOnRelease: requireBoolean(record.feedbackOnRelease, `${path}.feedbackOnRelease`) }),
     pid: requireInteger(read(record, 'pid', `${path}.pid`), `${path}.pid`),
     label: requireString(read(record, 'label', `${path}.label`), `${path}.label`),
     title: requireString(read(record, 'title', `${path}.title`), `${path}.title`),
@@ -727,6 +731,7 @@ export function parseSetWorkspace(raw: unknown): SetWorkspace {
       }),
     } }),
     ...(record.rules === undefined ? {} : { rules: parseWorkspaceRules(record.rules) }),
+    ...(record.examJournalAfter === undefined ? {} : { examJournalAfter: requireString(record.examJournalAfter, 'examJournalAfter') }),
     ...(record.officialRound === undefined ? {} : {
       officialRound: parseOfficialRound(record.officialRound),
       codePolicy: requireEnum(record.codePolicy, SET_CODE_POLICIES, 'codePolicy'),

@@ -366,6 +366,84 @@ function fetchTarget(input: RequestInfo | URL): string {
 }
 
 describe('program problem page', () => {
+  it.each(['browser', 'client'] as const)('restores only the latest formal record in this round on %s without resubmitting', async (mode) => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const recordDetail = mode === 'client' ? `/exam-mode/${TID}/record/__RID__` : `/record/__RID__?tid=${TID}`;
+    const records = mode === 'client' ? `/exam-mode/${TID}/record` : `/record?tid=${TID}&uidOrName=7`;
+    const ws = workspace({
+      kind: 'paper', mode, action: { canSubmit: false },
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: '2026-10-18T08:00:00Z' },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { recordDetail, records },
+    });
+    const record = { contest: TID, pid: 1001, status: 2, setRoundId: 'round-2' };
+    const rdocs = [
+      { ...record, _id: '656f10000000000000000007', status: 9 },
+      { ...record, _id: '656f10000000000000000006', pid: 1002 },
+      { ...record, _id: '656f10000000000000000005', setRoundId: 'round-1' },
+      { ...record, _id: '656f10000000000000000004', virtualAttemptId: 'virtual' },
+      { ...record, _id: '656f10000000000000000003', contest: 'another' },
+      { ...record, _id: '656f10000000000000000002', setAcceptedAt: '2026-10-18T06:05:00Z' },
+      { ...record, _id: '656f10000000000000000001', setAcceptedAt: '2026-10-18T06:06:00Z' },
+    ];
+    const detail = recordDetail.replace('__RID__', '656f10000000000000000001');
+    transport.getJson.mockImplementation(async (url) => {
+      const data = url === detail ? { rdoc: { status: 2 }, testHints: { '1-1': { hint: '检查末尾换行。' } } } : { rdocs };
+      return mode === 'client' ? { page: { data } } : data;
+    });
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    expect(await screen.findByText('检查末尾换行。')).toBeVisible();
+    expect(transport.getJson.mock.calls.map(([url]) => url)).toEqual([expect.stringContaining('pid=1001'), detail]);
+    expect(transport.postJson).not.toHaveBeenCalled();
+    expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('keeps records from the previous legacy exam attempt out of the result panel', async () => {
+    const current = item(1001);
+    const ws = { ...paperProgram(current), examJournalAfter: '656f10000000000000000002' };
+    transport.getJson.mockResolvedValue({ rdocs: [{ contest: TID, _id: '656f10000000000000000001', pid: 1001, status: 2 }] });
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    await screen.findByRole('link', { name: '详情' });
+    expect(transport.getJson).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks visibility at the server deadline before requesting any records or hints', async () => {
+    vi.useFakeTimers();
+    const current = item(1001, {
+      submits: 1, feedback: { score: false, verdict: false, details: false },
+      feedbackRefreshAt: new Date(Date.now() + 10_000).toISOString(),
+    });
+    const ws = workspace({
+      officialRound: { id: 'round-1', roundNo: 1, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { draftList: `/homework/${TID}/round/answers` },
+    });
+    const rid = '656f10000000000000000001';
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('feedbackPid=')) return { roundId: 'round-1', pid: 1001, feedback: { score: true, verdict: true, details: true } };
+      if (url.includes('/record?')) return { rdocs: [{ _id: rid, contest: TID, setRoundId: 'round-1', pid: 1001, status: 2 }] };
+      return { rdoc: { status: 2 }, testHints: { '1-1': { hint: '查看数据范围。' } } };
+    });
+    render(<BootstrapProvider bootstrap={bootstrap()}>
+      <ProgramProblemPage
+        ws={ws}
+        item={current}
+        clock={{ now: Date.now }}
+        problems={new Map([[1001, problemOf(1001, STATEMENT)]])}
+        langRange={BOTH_LANGS}
+      />
+    </BootstrapProvider>);
+    await advance(9999);
+    expect(transport.getJson).not.toHaveBeenCalled();
+    await advance(1);
+    await advance(0);
+    expect(screen.getByText('查看数据范围。')).toBeVisible();
+    await advance(60_000);
+    expect(transport.getJson.mock.calls.map(([url]) => url)).toEqual([
+      `${ws.urls.draftList}?feedbackPid=1001`, expect.stringContaining('pid=1001'), `/record/${rid}?tid=${TID}`,
+    ]);
+  });
+
   it.each(['browser', 'client'] as const)('shows case hints from the %s detail route after judging', async (mode) => {
     const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
     const recordDetail = mode === 'client' ? `/exam-mode/${TID}/record/__RID__` : `/record/__RID__?tid=${TID}`;

@@ -7,7 +7,10 @@ import type { Tdoc } from '../interface';
 import { withContestEditReadBoundary } from '../lib/contest-edit-boundary';
 import { parseRoundTid, parseSaveBody } from '../lib/set-answer-request';
 import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { loadSetProblemFacts } from '../lib/set-paper-facts';
 import { assertSetParticipation } from '../lib/set-participation-access';
+import { assertSetCapability } from '../lib/set-permissions';
+import { getSetResultVisibility } from '../lib/set-result-visibility';
 import { loadSetStudentState, setAnswerResponse } from '../lib/set-student-state';
 import { confirmVigilContestAttendance } from '../lib/vigil-integration-attendance';
 import { PRIV } from '../model/builtin';
@@ -167,6 +170,23 @@ class SetRoundSaveHandler extends SetRoundHandler {
 class SetRoundAnswersHandler extends SetRoundHandler {
     async get() {
         return this.run(false, async (loaded) => {
+            const requested = this.args?.feedbackPid;
+            if (requested !== undefined) {
+                await assertSetCapability(loaded.tdoc, this.user, 'view');
+                if (typeof requested !== 'string' || !/^[1-9]\d*$/.test(requested) || !Number.isSafeInteger(Number(requested))) {
+                    throw new ValidationError('feedbackPid');
+                }
+                const pid = Number(requested);
+                const round = await readParticipantRound(loaded.domainId, loaded.tid, loaded.uid, loaded.contestTeamId);
+                if (!round?.paperPids.includes(pid)) throw new ValidationError('feedbackPid');
+                const fact = (await loadSetProblemFacts(ProblemModel, loaded.domainId, [pid])).get(pid);
+                if (!fact?.judged) throw new ValidationError('feedbackPid');
+                const feedback = getSetResultVisibility(loaded.config.settings, fact, {
+                    now: new Date(), endAt: loaded.tdoc.endAt, roundClosedAt: round.closedAt,
+                });
+                this.response.body = { pid, roundId: round._id.toHexString(), feedback };
+                return;
+            }
             this.response.body = setAnswerResponse(
                 await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, undefined, { includeJournalAndResult: false }),
             );

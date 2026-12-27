@@ -717,9 +717,9 @@ beforeEach(() => {
     problems.clear();
     systemStore.clear();
     liveUsers.clear();
-    for (const uid of Object.keys(USER_NAMES).map(Number)) liveUsers.set(uid, makeActor(uid, []));
+    for (const uid of Object.keys(USER_NAMES).map(Number)) liveUsers.set(uid, makeActor(uid, [PERM.PERM_VIEW]));
     liveUsers.set(OWNER_UID, makeActor(OWNER_UID, [
-        PERM.PERM_EDIT_HOMEWORK_SELF, PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_EDIT_TRAINING_SELF,
+        PERM.PERM_VIEW, PERM.PERM_EDIT_HOMEWORK_SELF, PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_EDIT_TRAINING_SELF,
     ]));
     oplogEntries.length = 0;
     rateLimitCalls.length = 0;
@@ -866,7 +866,7 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         stored.sealedCode = codesColl.rows.find((row) => row._id.toHexString() === second.item._id)!.sealedCode;
         await rejectionOf(() => reveal(owner));
         stored.sealedCode = original;
-        liveUsers.set(OWNER_UID, makeActor(OWNER_UID, []));
+        liveUsers.set(OWNER_UID, makeActor(OWNER_UID, [PERM.PERM_VIEW]));
         expect((await rejectionOf(() => reveal(owner))).name).to.equal('NotFoundError');
         const recipient = makeActor(RECIPIENT_UID, [PERM.PERM_CREATE_HOMEWORK]);
         const claim = () => teachShareCode.claimShareCode(DOMAIN, recipient, created.code);
@@ -876,6 +876,35 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         await claim();
         expect(stored.usedCount).to.equal(1);
         expect((await rejectionOf(() => reveal(owner))).name).to.equal('NotFoundError');
+    });
+
+    it('requires domain access or the global domain privilege alongside the copy grant', async () => {
+        const hwId = putContest(DOMAIN, { pids: [] });
+        const owner = liveUsers.get(OWNER_UID)!;
+        const { code } = await teachShareCode.createShareCode({
+            domainId: DOMAIN, actor: owner, type: 'homework', id: hwId, mode: 'copy', maxUses: 1,
+        });
+        const record = codesColl.rows[0];
+        const recipient = makeActor(RECIPIENT_UID, [PERM.PERM_VIEW, PERM.PERM_CREATE_HOMEWORK]);
+        const reveal = () => teachShareCode.revealShareCode(DOMAIN, owner, 'homework', hwId, record._id);
+        const preview = () => teachShareCode.previewShareCode(DOMAIN, recipient, code);
+        const claim = () => teachShareCode.claimShareCode(DOMAIN, recipient, code);
+
+        liveUsers.set(OWNER_UID, makeActor(OWNER_UID, [PERM.PERM_EDIT_HOMEWORK_SELF]));
+        for (const fn of [reveal, preview, claim]) expect((await rejectionOf(fn)).name).to.equal('NotFoundError');
+        expect(record.usedCount).to.equal(0);
+        expect(record.claimedByUids).to.deep.equal([]);
+        expect(claimsColl.rows).to.have.lengthOf(0);
+        expect(contests.size).to.equal(1);
+
+        const globalAccess = [PRIV.PRIV_USER_PROFILE, PRIV.PRIV_VIEW_ALL_DOMAIN];
+        liveUsers.set(OWNER_UID, makeActor(OWNER_UID, [], globalAccess));
+        expect((await rejectionOf(claim)).name).to.equal('NotFoundError');
+        liveUsers.set(OWNER_UID, makeActor(OWNER_UID, [PERM.PERM_EDIT_HOMEWORK_SELF], globalAccess));
+        expect((await reveal()).code).to.equal(code);
+        expect((await preview()).mode).to.equal('copy');
+        await claim();
+        expect(record.usedCount).to.equal(1);
     });
 
     it('keeps digest-only codes redeemable and revocable, with no recovery or permission grandfathering', async () => {
@@ -951,18 +980,30 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         const list = await teachShareCode.listShareCodesForContainer(DOMAIN, issuer, 'homework', hwId);
         expect(list.codes[0]).to.include({ canReveal: false, canRevoke: true });
 
-        // Change account-level access after the atomic reservation but before the collaborator write.
+        // A collaborator can retain the entire grant after losing domain access.
         await setRights([...granted, 'manage_collaborators']);
-        const reserve = codesColl.findOneAndUpdate;
-        codesColl.findOneAndUpdate = async (...args) => {
-            const row = await reserve(...args);
-            liveUsers.set(issuer._id, makeActor(issuer._id, [], []));
-            return row;
-        };
-        expect((await rejectionOf(claim)).name).to.equal('NotFoundError');
+        liveUsers.set(issuer._id, makeActor(issuer._id, []));
+        for (const fn of [reveal, preview, claim]) expect((await rejectionOf(fn)).name).to.equal('NotFoundError');
         expect(record.usedCount).to.equal(1);
-        expect(record.claimedByUids).to.deep.equal([RECIPIENT_UID]);
-        expect(await teachCollaborator.getForUser(DOMAIN, TYPE_CONTEST, hwId, second._id)).to.equal(null);
+
+        // Change domain or profile access after the reservation but before the collaborator write.
+        const reserve = codesColl.findOneAndUpdate;
+        for (const revoked of [makeActor(issuer._id, []), makeActor(issuer._id, [PERM.PERM_VIEW], [])]) {
+            liveUsers.set(issuer._id, issuer);
+            codesColl.findOneAndUpdate = async (...args) => {
+                const row = await reserve(...args);
+                liveUsers.set(issuer._id, revoked);
+                return row;
+            };
+            expect((await rejectionOf(claim)).name).to.equal('NotFoundError');
+            expect(liveUsers.get(issuer._id)).to.equal(revoked);
+            expect(record.usedCount).to.equal(1);
+            expect(record.claimedByUids).to.deep.equal([RECIPIENT_UID]);
+            expect(claimsColl.rows).to.have.lengthOf(1);
+            expect((await teachCollaborator.getForUser(DOMAIN, TYPE_CONTEST, hwId, first._id))?.capabilities).to.have.members(granted);
+            expect(await teachCollaborator.getForUser(DOMAIN, TYPE_CONTEST, hwId, second._id)).to.equal(null);
+        }
+        codesColl.findOneAndUpdate = reserve;
         liveUsers.set(issuer._id, issuer);
         await teachShareCode.revokeShareCode(DOMAIN, issuer, 'homework', hwId, record._id);
         expect((await rejectionOf(reveal)).name).to.equal('NotFoundError');

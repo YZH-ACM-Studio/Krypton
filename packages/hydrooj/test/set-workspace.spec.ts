@@ -1704,7 +1704,22 @@ describe('configured problem-set workspace', () => {
         expect(ws.groups[0].items[0]).to.include({ state: 'submitted', lastScore: 5 });
         expect(ws.groups[1].items[0]).to.include({ state: 'submitted', lastScore: null });
         expect(ws.groups[1].items[0].feedback).to.deep.equal({ score: false, verdict: false, details: false });
+        expect(ws.groups[1].items[0].feedbackRefreshAt).to.equal(tdoc.endAt.toISOString());
         expect(ws.paper).to.equal(null);
+    });
+
+    it('identifies delayed feedback for judged code only and respects hidden details', () => {
+        const tdoc = configured('paper');
+        const settings = tdoc.setConfig.settings;
+        settings.feedback.code = { when: 'after_release', reveal: 'full', afterDeadline: 'same' };
+        const items = () => built({
+            kind: 'paper', tdoc,
+            officialRound: { id: 'r', roundNo: 1, startedAt: at('09:30:00'), closedAt: null },
+            problems: [{ ...problem(1, 'program_fill', '文本', 5), judged: false }, problem(2, 'function', '函数', 10)],
+        }).ws.groups.flatMap((group) => group.items);
+        expect(items().map((item) => item.feedbackOnRelease)).to.deep.equal([undefined, true]);
+        settings.experience = { ...SET_EXPERIENCE_DEFAULTS, hideTestCases: true };
+        expect(items()[1].feedbackOnRelease).to.equal(undefined);
     });
 
     it('opens post-contest practice submit and relaxes live-only rules for ended configured contests', () => {

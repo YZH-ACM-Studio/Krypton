@@ -537,13 +537,16 @@ async function assertCurrentIssuer(
     stage: 'preview' | 'reveal' | 'claim' | 'grant',
 ): Promise<void> {
     const issuer = await user.getById(code.domainId, code.createdBy);
-    if (issuer && issuer._id === code.createdBy && issuer.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+    // The HTTP domain gate only checked the current caller, who may be the recipient.
+    const canViewDomain = issuer?.hasPerm(PERM.PERM_VIEW) || issuer?.hasPriv(PRIV.PRIV_VIEW_ALL_DOMAIN);
+    if (issuer && issuer._id === code.createdBy && issuer.hasPriv(PRIV.PRIV_USER_PROFILE) && canViewDomain) {
         const access = await resolveTeachCapabilities(code.domainId, issuer, type, doc);
         if (canStillIssue(actorShareCapabilitiesOf(access), code)) return;
     }
     logger.warn(
-        'Teach share code denied domain=%s docId=%s codeId=%s creator=%d stage=%s reason=issuer_access',
+        'Teach share code denied domain=%s docId=%s codeId=%s creator=%d stage=%s reason=%s',
         code.domainId, code.docId.toHexString(), code._id.toHexString(), code.createdBy, stage,
+        issuer && !canViewDomain ? 'issuer_domain' : 'issuer_access',
     );
     throw genericInvalidShareCodeError();
 }

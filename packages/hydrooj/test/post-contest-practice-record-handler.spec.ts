@@ -104,6 +104,18 @@ let listedProblems: Record<string, unknown> = {};
 let inAudience = true;
 let validClient = false;
 let attended = true;
+let beforeProjection: (() => Promise<void>) | undefined;
+
+function delayNextProjection() {
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    beforeProjection = () => {
+        beforeProjection = undefined;
+        started.resolve();
+        return resume.promise;
+    };
+    return { started: started.promise, resume: resume.resolve };
+}
 
 function cursor(rows: any[]) {
     const value: any = {
@@ -130,7 +142,7 @@ const recordStub: any = {
     RECORD_PRETEST: new ObjectId('000000000000000000000000'),
     RECORD_GENERATE: new ObjectId('000000000000000000000001'),
     RECORD_VERIFY: new ObjectId('000000000000000000000002'),
-    PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'contestTeamId', 'hackTarget', 'status'],
+    PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'contestTeamId', 'hackTarget', 'status', 'files', 'scoreCancellation'],
     getMulti(_domainId: string, query: any) {
         calls.recordQueries.push(query);
         return cursor([currentRecord]);
@@ -155,7 +167,8 @@ const contestStub: any = {
     studentRecordHitsContestScope: async () => inAudience,
     isClientFinished: () => false,
     async get() {
-        return tdoc;
+        // A previously loaded contest does not see a later replacement of hintOverrides.
+        return { ...tdoc };
     },
     async getStatus() {
         return { attend: attended ? 1 : 0 };
@@ -184,7 +197,8 @@ const contestStub: any = {
     canFilterRecordStatus() {
         return true;
     },
-    applyProjection(_tdoc: unknown, rdoc: unknown) {
+    async applyProjection(_tdoc: unknown, rdoc: unknown) {
+        await beforeProjection?.();
         if (concealScore) return { ...(rdoc as object), score: null, testCases: [] };
         return rdoc;
     },
@@ -270,6 +284,8 @@ class HandlerStub {
 }
 
 class ConnectionHandlerStub extends HandlerStub {
+    active = true;
+
     send(payload: unknown) {
         calls.sent.push(payload);
     }
@@ -391,8 +407,12 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (fromRecordHandler && request === './contest') {
         return {
             ContestDetailBaseHandler: HandlerStub,
-            async hideAssignRestrictedContest() { return undefined; },
-            async assertHomeworkAccessOrHide() { return undefined; },
+            async hideAssignRestrictedContest() {
+                if (!inAudience) throw new TestNotFoundError('contest audience');
+            },
+            async assertHomeworkAccessOrHide() {
+                if (!inAudience) throw new TestNotFoundError('homework audience');
+            },
         };
     }
     if (fromRecordHandler && request === './judge') return { postJudge: async () => undefined };
@@ -430,12 +450,13 @@ try {
     Module._load = originalLoad;
 }
 
-function makeUser(uid = 42) {
+function makeUser(uid = 42, ...grants: bigint[]) {
     return {
         _id: uid,
         group: [],
         own: () => false,
-        hasPerm: (perm?: bigint) => perm === PERM.PERM_ATTEND_CONTEST || perm === PERM.PERM_ATTEND_HOMEWORK,
+        hasPerm: (perm?: bigint) => perm === PERM.PERM_ATTEND_CONTEST || perm === PERM.PERM_ATTEND_HOMEWORK
+            || (perm !== undefined && grants.includes(perm)),
         hasPriv: () => false,
     };
 }
@@ -462,6 +483,7 @@ registerStudentDirectory(
 );
 
 beforeEach(() => {
+    beforeProjection = undefined;
     virtualAttempt = null;
     calls.recordQueries.length = 0;
     calls.rawProblems.length = 0;
@@ -486,6 +508,7 @@ beforeEach(() => {
     validClient = false;
     attended = true;
     delete tdoc._code;
+    tdoc.rule = 'acm';
     tdoc.beginAt = beginAt;
     tdoc.endAt = endAt;
     (global.Hydro.model as unknown as Record<string, unknown>).vigilguard = {
@@ -495,6 +518,14 @@ beforeEach(() => {
 });
 
 describe('configured record socket permissions', () => {
+    async function listSocket() {
+        const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
+        socket.args.domainId = 'd';
+        await socket.prepare('d', tid);
+        socket.noTemplate = true;
+        return socket;
+    }
+
     function configureRecord(purpose: 'exam' | 'homework' = 'exam') {
         tdoc.setConfig = { ...createDraftConfig(purpose), publication: 'published' };
         tdoc.setConfig.settings.authorization = { defaults: { ...SET_DEFAULT_PERMISSIONS, records: 'details' }, groups: [] };
@@ -576,6 +607,63 @@ describe('configured record socket permissions', () => {
         concealScore = true;
         await socket.sendUpdate(currentRecord);
         assert.deepEqual(calls.sent.at(-1).testHints, {});
+    });
+
+    (['homework', 'exam'] as const).forEach((rule) => {
+        it(`reloads legacy ${rule} hints, feedback and audience before each detail push`, async () => {
+            configureHints();
+            delete tdoc.setConfig;
+            tdoc.rule = rule;
+            tdoc.hintOverrides = { 7: 'on' };
+            currentRecord.status = STATUS.STATUS_JUDGING;
+            const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+            socket.onRecordChange = async (rdoc: unknown) => { await socket.sendUpdate(rdoc); };
+            const closed: number[] = [];
+            socket.close = (code: number) => closed.push(code);
+            await socket.prepare('d', rid, undefined, false, true);
+            assert.deepEqual(calls.sent.at(-1).testHints, {});
+
+            currentRecord.status = STATUS.STATUS_ACCEPTED;
+            tdoc.hintOverrides = { 7: 'off' };
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(calls.sent.at(-1).testHints, { '9-3': { videoUrl: 'old video' }, '9-2': { videoUrl: 'open video' } });
+            tdoc.hintOverrides = { 7: 'on' };
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(calls.sent.at(-1).testHints['9-1'], { hint: 'teacher text' });
+            concealScore = true;
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(calls.sent.at(-1).testHints, {});
+
+            inAudience = false;
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(closed, [4003]);
+            assert.equal(calls.sent.length, 4);
+            await socket.cleanup();
+        });
+    });
+
+    it('drops a slow projection after a later legacy detail push has disabled hints', async () => {
+        configureHints();
+        delete tdoc.setConfig;
+        tdoc.rule = 'homework';
+        tdoc.hintOverrides = { 7: 'on' };
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.onRecordChange = async () => undefined;
+        await socket.prepare('d', rid, undefined, false, true);
+        const { started, resume } = delayNextProjection();
+        try {
+            const first = socket.sendUpdate(currentRecord);
+            await started;
+            tdoc.hintOverrides = { 7: 'off' };
+            await socket.sendUpdate(currentRecord);
+            resume();
+            await first;
+            assert.equal(calls.sent.length, 1);
+            assert.deepEqual(calls.sent[0].testHints, { '9-3': { videoUrl: 'old video' }, '9-2': { videoUrl: 'open video' } });
+        } finally {
+            resume();
+            await socket.cleanup();
+        }
     });
 
     it('delivers only authorized case hint text to the live exam client', async () => {
@@ -744,13 +832,11 @@ describe('configured record socket permissions', () => {
             inAudience = true;
             clientRequired = false;
             allowRecordList = true;
-            const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
-            socket.tdoc = tdoc;
-            socket.args = { domainId: 'd' };
+            const socket = await listSocket();
             socket.throttleQueueClear = () => undefined;
             const closed: number[] = [];
             socket.close = (code: number) => closed.push(code);
-            socket.queueSend(rid.toHexString(), async (rdoc: unknown) => ({ rdoc }), currentRecord);
+            await socket.onRecordChange(currentRecord);
             revoke();
             await socket.queueClear();
             assert.deepEqual(closed, [4003]);
@@ -760,10 +846,9 @@ describe('configured record socket permissions', () => {
 
     it('projects queued list results with the latest feedback settings', async () => {
         configureRecord();
-        const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
-        socket.tdoc = tdoc;
+        const socket = await listSocket();
         socket.throttleQueueClear = () => undefined;
-        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => ({ rdoc }), currentRecord);
+        await socket.onRecordChange(currentRecord);
         concealScore = true;
         await socket.queueClear();
         assert.equal(calls.sent[0].rdoc.score, null);
@@ -771,24 +856,17 @@ describe('configured record socket permissions', () => {
 
     it('sends the newest snapshot and other records queued while a list update is in flight', async () => {
         configureRecord();
-        const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
-        socket.tdoc = tdoc;
+        const socket = await listSocket();
         const batches: Promise<void>[] = [];
         socket.throttleQueueClear = () => batches.push(socket.queueClear());
-        const started = Promise.withResolvers<void>();
-        const resume = Promise.withResolvers<void>();
-        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => {
-            started.resolve();
-            await resume.promise;
-            return { rdoc };
-        }, { ...currentRecord, status: STATUS.STATUS_WAITING });
-        await started.promise;
+        const { started, resume } = delayNextProjection();
+        await socket.onRecordChange({ ...currentRecord, status: STATUS.STATUS_WAITING });
+        await started;
         const other = new ObjectId();
-        const snapshot = async (rdoc: unknown) => ({ rdoc });
-        socket.queueSend(rid.toHexString(), snapshot, { ...currentRecord, status: STATUS.STATUS_JUDGING });
-        socket.queueSend(other.toHexString(), snapshot, { ...currentRecord, _id: other });
-        socket.queueSend(rid.toHexString(), snapshot, currentRecord);
-        resume.resolve();
+        await socket.onRecordChange({ ...currentRecord, status: STATUS.STATUS_JUDGING });
+        await socket.onRecordChange({ ...currentRecord, _id: other });
+        await socket.onRecordChange(currentRecord);
+        resume();
         await batches[0];
         await Promise.all(batches);
         assert.deepEqual(calls.sent.filter(({ rdoc }) => rid.equals(rdoc._id)).map(({ rdoc }) => rdoc.status),
@@ -799,19 +877,22 @@ describe('configured record socket permissions', () => {
 
     it('keeps a final verdict received before the trailing throttle tick', async () => {
         configureRecord();
-        const socket = makeHandler(recordHandlerModule.RecordMainConnectionHandler);
-        socket.args.domainId = 'd';
-        await socket.prepare('d', tid);
-        const resume = Promise.withResolvers<void>();
-        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => {
-            await resume.promise;
-            return { rdoc };
-        }, { ...currentRecord, status: STATUS.STATUS_WAITING });
-        const first = socket.throttleQueueClear.flush();
-        socket.queueSend(rid.toHexString(), async (rdoc: unknown) => ({ rdoc }), currentRecord);
-        resume.resolve();
-        await first;
-        await socket.throttleQueueClear.flush();
+        const socket = await listSocket();
+        const batches: Promise<void>[] = [];
+        const clear = socket.queueClear.bind(socket);
+        socket.queueClear = () => {
+            const batch = clear();
+            batches.push(batch);
+            return batch;
+        };
+        const { started, resume } = delayNextProjection();
+        await socket.onRecordChange({ ...currentRecord, status: STATUS.STATUS_WAITING });
+        await started;
+        await socket.onRecordChange(currentRecord);
+        resume();
+        await batches[0];
+        socket.throttleQueueClear.flush();
+        await Promise.all(batches);
         socket.throttleQueueClear.cancel();
         assert.deepEqual(calls.sent.map(({ rdoc }) => rdoc.status), [STATUS.STATUS_WAITING, STATUS.STATUS_ACCEPTED]);
     });
@@ -823,7 +904,7 @@ describe('configured record socket permissions', () => {
         handler.tdoc = tdoc;
         handler.pdoc = hiddenProblem;
         handler.noTemplate = true;
-        handler.canViewCode = true;
+        handler.user = makeUser(42, PERM.PERM_READ_RECORD_CODE);
         const closed: number[] = [];
         handler.close = (code: number) => closed.push(code);
         const queuedRecord = { ...ordinaryRecord, uid: 43, contest: tid };
@@ -841,15 +922,14 @@ describe('configured record socket permissions', () => {
         handler.tid = tid.toHexString();
         handler.tdoc = tdoc;
         handler.noTemplate = true;
-        let payload: unknown;
-        handler.queueSend = async (_id: string, read: () => Promise<unknown>) => { payload = await read(); };
         await handler.onRecordChange({
             ...ordinaryRecord, uid: 43, contest: tid,
-            compilerTexts: ['private diagnostic'], files: { code: 'private source key' },
+            compilerTexts: ['private diagnostic'], files: { code: 'private source key' }, scoreCancellation: { reason: 'private reason' },
         });
-        assert.deepEqual(payload, { rdoc: {
+        await handler.queueClear();
+        assert.deepEqual(calls.sent, [{ rdoc: {
             _id: rid, domainId: 'd', uid: 43, pid: 7, contest: tid, status: STATUS.STATUS_ACCEPTED,
-        }, recordScoreAction: null });
+        }, recordScoreAction: null }]);
     });
 });
 
@@ -882,14 +962,13 @@ describe('post-contest practice record handlers', () => {
         handler.args.domainId = 'd';
         handler.user.hasPriv = (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM;
         await handler.prepare('d', tid, false, false, undefined, '学生甲', undefined, undefined, false, false, false, true, '2026-10-01', '2026-10-31');
-        const queued: string[] = [];
-        handler.queueSend = (id: string) => queued.push(id);
+        handler.throttleQueueClear = () => undefined;
         const within = ObjectId.createFromTime(Date.parse('2026-10-31T15:59:59Z') / 1000);
         await handler.onRecordChange({ ...ordinaryRecord, contest: tid, _id: ObjectId.createFromTime(Date.parse('2026-10-31T16:00:00Z') / 1000) });
         await handler.onRecordChange({ ...ordinaryRecord, contest: tid, _id: within, uid: 99 });
-        expect(queued).to.deep.equal([]);
+        expect([...handler.queue.keys()]).to.deep.equal([]);
         await handler.onRecordChange({ ...ordinaryRecord, contest: tid, _id: within });
-        expect(queued).to.deep.equal([within.toHexString()]);
+        expect([...handler.queue.keys()]).to.deep.equal([within.toHexString()]);
     });
 
     it('queries only the current user ordinary records under an explicit practice scope', async () => {
@@ -1034,9 +1113,9 @@ describe('post-contest practice record handlers', () => {
         expect(handler.practice).to.equal(true);
         expect(handler.tid).to.equal(undefined);
 
+        handler.throttleQueueClear = () => undefined;
         await handler.onRecordChange(currentRecord);
-        await handler.throttleQueueClear.flush();
-        handler.throttleQueueClear.cancel();
+        await handler.queueClear();
         assert.deepEqual(calls.sent.map(({ rdoc }) => rdoc._id), [rid]);
     });
 
@@ -1173,7 +1252,7 @@ describe('live client-required record detail boundary', () => {
     it('does not push source to a record viewer without code permission', async () => {
         viewableProblemAvailable = true;
         const handler = makeHandler(recordHandlerModule.RecordDetailConnectionHandler) as any;
-        handler.user = makeUser(43);
+        handler.user = makeUser(43, PERM.PERM_VIEW_RECORD);
         handler.args = { domainId: 'd' };
 
         await handler.prepare('d', rid, undefined, false, true);

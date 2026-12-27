@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { before, beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
 import { createDraftConfig, type SetConfig } from '@hydrooj/common';
+import { legacyPaperVersion } from '../src/lib/legacy-paper-edit';
 
 const Module = require('node:module') as {
     _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
@@ -51,6 +52,8 @@ interface Editor {
         lockAt: Date | null;
         statusRecalcToken?: string;
         score: Record<string, number>;
+        hintOverrides?: Record<number, 'on' | 'off'>;
+        examPassScore?: number;
         _code?: string;
         setConfig?: SetConfig;
         setPoints?: Record<number, { points: number; rawMax: number }>;
@@ -575,6 +578,47 @@ beforeEach(() => {
 });
 
 describe('contest handler scores and kind guard', { concurrency: false }, () => {
+    it('edits legacy exam hints without touching the schedule or replaying a stale paper', async () => {
+        const handler = makeEditor('exam', [5]);
+        problemRows.set(5, { docId: 5, pid: 'P5', title: 'Code', problemKind: 'programming' });
+        handler.tdoc.beginAt = new Date('2099-01-01T01:00:12.345Z');
+        const stale = { ...handler.tdoc };
+        const version = legacyPaperVersion(stale);
+        const compose = (base: unknown, score: number, hints: string) => handler.postUpdateProblems(
+            'system', 'contest', '5', undefined, JSON.stringify({ version: base, scores: { 5: score }, quotas: null }), hints,
+        );
+        await compose(version, 100, '{"5":"off"}');
+        expect(edits.map((edit) => edit[2])).to.deep.equal([{ hintOverrides: { 5: 'off' } }]);
+        expect(handler.tdoc.beginAt.toISOString()).to.equal('2099-01-01T01:00:12.345Z');
+        expect(recalcCalls).to.have.length(0);
+        expect(handler.response.body.legacyPaperVersion).to.equal(legacyPaperVersion(handler.tdoc)).and.not.equal(version);
+        handler.tdoc = stale;
+        const conflict = await compose(version, 30, '{}').then(() => null, errorView);
+        expect(conflict?.field).to.equal('paperEdit');
+        expect(edits).to.have.length(1);
+        expect(currentEditorDoc?.hintOverrides).to.deep.equal({ 5: 'off' });
+        await compose(handler.response.body.legacyPaperVersion, 30, '{"5":"off"}');
+        expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
+        expect(currentEditorDoc?.score).to.deep.equal({ 5: 30 });
+        expect(currentEditorDoc?.hintOverrides).to.deep.equal({ 5: 'off' });
+    });
+
+    it('retains exam quota and pass-score checks on the legacy paper-only path', async () => {
+        const handler = makeEditor('exam', [5]);
+        handler.tdoc.examPassScore = 50;
+        problemRows.set(5, { docId: 5, pid: 'P5', title: 'Code', problemKind: 'programming' });
+        const version = legacyPaperVersion(handler.tdoc);
+        const saveExam = (score: number, count: number) => handler.postUpdateProblems('system', 'contest', '5', undefined,
+            JSON.stringify({ version, scores: { 5: score }, quotas: { programming: count } }), '{}');
+        expect((await saveExam(40, 1).then(() => null, errorView))?.field).to.equal('examPassScore');
+        expect((await saveExam(100, 2).then(() => null, errorView))?.field).to.equal('examPaperQuotas');
+        const stale = await handler.postUpdate(...postUpdateArgs('exam', '5'), false, '{}').then(() => null, errorView);
+        expect(stale?.field).to.equal('hintOverrides');
+        expect(edits).to.have.length(0);
+        await saveExam(100, 1);
+        expect(edits.map((edit) => edit[2])).to.deep.equal([{ examPaperQuotas: { programming: 1 } }]);
+    });
+
     for (const rule of ['contest', 'exam'] as const) {
         for (const scheduled of [false, true]) {
             it(`preserves configured ${rule} visibility and dates during audience edits (scheduled=${scheduled})`, async () => {

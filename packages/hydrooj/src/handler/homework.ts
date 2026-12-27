@@ -41,6 +41,7 @@ import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
+import { planLegacyPaperEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
@@ -1175,6 +1176,21 @@ class HomeworkEditHandler extends Handler {
         const pids = parseProblemDocIds(rawPids);
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, tdoc.pids);
         await assertHomeworkProblemKinds(authoritativeDomainId, pids, tdoc.pids);
+        if (!storedSetConfigOrNull(tdoc)) {
+            const { patch, version } = await planLegacyPaperEdit(problem, tdoc, 'homework', pids, paperEdit, hintOverrides, problemScores, hintRevision);
+            if (Object.keys(patch).length) await contest.edit(authoritativeDomainId, tid, patch);
+            logger.info('Legacy homework paper saved domain=%s homework=%s actor=%d fields=%j recalc=%s',
+                authoritativeDomainId, tid, this.user._id, Object.keys(patch), Boolean(patch.statusRecalcToken));
+            if (patch.statusRecalcToken) {
+                await contest.recalcStatus(authoritativeDomainId, tid);
+                await document.coll.findOneAndUpdate(
+                    { domainId: authoritativeDomainId, docType: document.TYPE_CONTEST, docId: tid, statusRecalcToken: patch.statusRecalcToken },
+                    { $unset: { statusRecalcToken: '' } },
+                );
+            }
+            this.response.body = { tid, legacyPaperVersion: version };
+            return;
+        }
         const plan = await planSetPaperEdit(tdoc, pids, problemScores, paperEdit, this.user._id, { model: problem, hintOverrides, hintRevision });
         if (plan.confirmation) {
             this.response.body = { confirmation: plan.confirmation };
@@ -1251,7 +1267,9 @@ class HomeworkEditHandler extends Handler {
         const pids = parseProblemDocIds(_pids);
         const tdoc = tid ? await contest.get(authoritativeDomainId, tid) : null;
         const setConfig = tdoc ? storedSetConfigOrNull(tdoc) : null;
-        if (rawHintOverrides !== undefined && (setConfig || !tid)) throw new ValidationError('hintOverrides');
+        if (rawHintOverrides !== undefined) {
+            throw new ValidationError('hintOverrides', null, localizedErrorText`请刷新组卷页后再保存测试点提示。`);
+        }
         if (tid && (fromCourse || chapter)) throw new ValidationError('fromCourse', 'chapter');
         if (tid) {
             await assertHomeworkManageOrHide(
@@ -1411,7 +1429,7 @@ class HomeworkEditHandler extends Handler {
                 || (!setConfig && tdoc.penaltySince?.getTime() !== effectivePenaltySince.getTime())
                 || tdoc.pids.join(' ') !== pids.join(' ');
             const statusRecalcToken = needsRecalc ? randomstring(24) : null;
-            const hints = setConfig ? undefined : await planFormHintOverrides(problem, tdoc, pids, 'homework', rawHintOverrides);
+            const hints = setConfig ? undefined : await planFormHintOverrides(problem, tdoc, pids, 'homework');
             await contest.edit(authoritativeDomainId, tid, {
                 title,
                 content,

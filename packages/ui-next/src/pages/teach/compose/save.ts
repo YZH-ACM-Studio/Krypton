@@ -1,18 +1,17 @@
-/** Configured sets save only paper fields; legacy containers keep their full-form contract. */
+/** Only practice and legacy competitions need the full settings form. */
 import { TEACH_SCORED_CONTEST_RULES } from '@hydrooj/common';
 import type { TeachType } from '@hydrooj/common';
 import { promptDialog } from '@/components/ui/dialog';
 import { getJson, postForm } from '../api';
 import {
   contestFormBody,
-  homeworkFormBody,
   legacyEditPath,
   parseContestSnapshot,
   parseHomeworkSnapshot,
   parsePracticeSnapshot,
   practiceFormBody,
 } from '../legacy-forms';
-import type { ContestFormState, HomeworkFormState, PracticeFormState } from '../legacy-forms';
+import type { ContestFormState, PracticeFormState } from '../legacy-forms';
 import {
   paperHintOverrides,
   paperIssues,
@@ -38,15 +37,6 @@ function contestState(state: ContestFormState, current: PaperState): ContestForm
   };
 }
 
-function homeworkState(state: HomeworkFormState, current: PaperState): HomeworkFormState {
-  if (state.setCodePolicy !== current.setCodePolicy) throw new Error('题目集设置已变更，请刷新后重新组卷。');
-  return {
-    ...state,
-    pids: paperPids(current),
-    scores: paperScores(current),
-  };
-}
-
 function practiceState(state: PracticeFormState, current: PaperState): PracticeFormState {
   return {
     ...state,
@@ -64,8 +54,8 @@ function configuredPaperBody(current: PaperState): URLSearchParams {
 function formBody(type: TeachType, raw: unknown, current: PaperState): URLSearchParams {
   switch (type) {
     case 'homework': {
-      const state = homeworkState(parseHomeworkSnapshot(raw).state, current);
-      return state.setCodePolicy !== undefined ? configuredPaperBody(current) : homeworkFormBody(state);
+      if (parseHomeworkSnapshot(raw).state.setCodePolicy !== current.setCodePolicy) throw new Error('题目集设置已变更，请刷新后重新组卷。');
+      return configuredPaperBody(current);
     }
     case 'practice':
       return practiceFormBody(practiceState(parsePracticeSnapshot(raw).state, current));
@@ -116,11 +106,24 @@ async function savePaperPoints(path: string, paper: PaperState): Promise<number>
   }
 }
 
-export async function saveComposition(args: { type: TeachType; id: string; current: PaperState }): Promise<number | undefined> {
+async function saveLegacyPaper(path: string, paper: PaperState): Promise<string> {
+  if (!paper.legacyPaperVersion || !paper.hintEditor) throw new Error('请刷新组卷页后再保存试卷。');
+  const body = new URLSearchParams({
+    operation: 'update_problems', pids: paperPids(paper).join(','),
+    paperEdit: JSON.stringify({ version: paper.legacyPaperVersion, scores: paperScores(paper), quotas: paperQuotas(paper) }),
+    hintOverrides: JSON.stringify(paperHintOverrides(paper)),
+  });
+  const result = await postForm(path, body, SAVE_FAILED);
+  if (typeof result.legacyPaperVersion !== 'string' || !result.legacyPaperVersion) throw new Error('服务器没有返回试卷版本。');
+  return result.legacyPaperVersion;
+}
+
+export async function saveComposition(args: { type: TeachType; id: string; current: PaperState }): Promise<number | string | undefined> {
   const { type, id, current } = args;
   if (paperIssues(current).length > 0) throw new Error(PAPER_BLOCKED);
   if (current.type !== type) throw new TypeError('teach_compose_type_mismatch');
   const path = legacyEditPath(type, id);
+  if (current.setCodePolicy === undefined && (type === 'homework' || type === 'exam')) return saveLegacyPaper(path, current);
   if (current.setCodePolicy !== undefined && current.setCodePolicy !== 'acm') return savePaperPoints(path, current);
   const raw = await getJson(path, SAVE_FAILED);
   const body = formBody(type, raw, current);

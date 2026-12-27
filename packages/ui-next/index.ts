@@ -16,6 +16,7 @@ import {
   resolveTeachCapability,
 } from './capabilities';
 import release from './release.cjs';
+import { examLoadProbe } from './exam-load';
 import {
   type BrowserCompatConfig,
   type BrowserTier,
@@ -688,7 +689,7 @@ async function renderApp(
   if (vite) {
     const template = applyReplacements(readTemplate(), {
       bootstrap: serializedBootstrap,
-      head: '',
+      head: examLoadProbe(context.handler?.examLoad),
       bodyTop,
       entry: devEntryTag,
     });
@@ -708,7 +709,7 @@ async function renderApp(
 
   return applyReplacements(readTemplate(), {
     bootstrap: serializedBootstrap,
-    head: assets.head,
+    head: examLoadProbe(context.handler?.examLoad, version?.commit) + assets.head,
     bodyTop,
     entry: assets.entry,
   });

@@ -64,6 +64,7 @@ import { buildSetWorkspace, scoreWorkspaceProblems, type DraftFacts, type SetWor
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { projectStudentPdict } from '../lib/student-pdict';
 import { buildExamModeRecordCodePayload } from '../lib/exam-mode-record';
+import { logExamWorkspace, readExamLoad } from '../lib/exam-load';
 import {
     canRetakeExamPaper,
     canStartExamPaper,
@@ -1001,6 +1002,12 @@ function workspaceStudentName(row: { realName?: string; studentId?: string } | n
 }
 
 class PaperLayoutHandler extends PaperBaseHandler {
+    examLoad?: ReturnType<typeof logExamWorkspace>;
+
+    after() {
+        this.examLoad = logExamWorkspace(this, 'paper');
+    }
+
     protected allowsClientOnlyView(): boolean {
         return this.request.method === 'get';
     }
@@ -1816,9 +1823,37 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
     handler.response.template = 'set_workspace.html';
 }
 
+interface ExamLoadGate {
+    isValidClientSessionForContest(key: string, domainId: string, contestId: ObjectId, uid: number): Promise<boolean>;
+}
+
 class ExamModeEntryHandler extends Handler {
+    examLoad?: ReturnType<typeof logExamWorkspace>;
+
     async prepare() {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
+    }
+
+    after() {
+        this.examLoad = logExamWorkspace(this, 'entry');
+    }
+
+    /** Same bound workspace URL. Timing reports never load a paper or start a round. */
+    @param('tid', Types.ObjectId)
+    async post(_domainId: string, tid: ObjectId) {
+        tid = resolveAuthoritativeRouteTid(this, tid);
+        const sid: unknown = this.session?.sessionId;
+        if (!this.request.json || this.request.querystring || typeof sid !== 'string' || !sid
+            || this.session.examContestId !== tid.toHexString()) throw new ValidationError('timing');
+        const timing = readExamLoad(this.request.body, sid);
+        if (!timing) throw new ValidationError('timing');
+        const guard = (global.Hydro.model as { vigilguard?: ExamLoadGate }).vigilguard;
+        if (!guard || !await guard.isValidClientSessionForContest(sid, this.domain._id, tid, this.user._id)) {
+            throw new ContestNotFoundError(this.domain._id, tid);
+        }
+        logger.info('exam-load trace=%s page=%d stage=browser phase=%s navigation=%s release=%s assetErrors=%d ms=%s',
+            timing.trace, timing.page, timing.phase, timing.navigation, timing.release, timing.assetErrors, JSON.stringify(timing.ms));
+        this.response.body = { ok: true };
     }
 
     /**

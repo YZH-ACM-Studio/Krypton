@@ -604,6 +604,14 @@ function EndSaveBanner({
 
 const ProblemBody = memo(ProblemBodyImpl);
 
+/** Inside Suspense so the fallback never counts as a usable first screen. */
+function WorkspaceMounted() {
+  useEffect(() => {
+    window.dispatchEvent(new Event('krypton:workspace'));
+  }, []);
+  return null;
+}
+
 export function SetWorkspacePage(): ReactElement {
   const bootstrap = useBootstrap();
   const clock = useExamClock(bootstrap.generatedAt);
@@ -897,6 +905,7 @@ export function SetWorkspacePage(): ReactElement {
         ) : null}
         <Suspense fallback={<div className="min-h-0 flex-1" aria-busy="true" />}>
           {body}
+          {ws.mode === 'client' && (other || !waitingForDrafts) ? <WorkspaceMounted /> : null}
         </Suspense>
       </div>
       {startOpen ? (

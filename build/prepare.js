@@ -142,6 +142,7 @@ const UINextConfig = {
         `packages/ui-next/vitest.config.${ext}`,
         `packages/ui-next/capabilities.${ext}`,
         `packages/ui-next/browser-compat.${ext}`,
+        `packages/ui-next/exam-load.${ext}`,
         `packages/ui-next/ui-locale.${ext}`,
     ]),
     compilerOptions: {
@@ -206,6 +207,7 @@ const CheckConfig = {
         'packages/ui-next/index.ts',
         'packages/ui-next/capabilities.ts',
         'packages/ui-next/browser-compat.ts',
+        'packages/ui-next/exam-load.ts',
         'packages/ui-next/ui-locale.ts',
     ],
     compilerOptions: {
@@ -321,6 +323,7 @@ const UINextPackageConfig = {
         'vitest.config.ts',
         'capabilities.ts',
         'browser-compat.ts',
+        'exam-load.ts',
         'ui-locale.ts',
     ],
     exclude: ['node_modules', 'public'],

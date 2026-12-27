@@ -9,6 +9,9 @@ import { AppShell } from '@/router';
 import './styles.css';
 
 const bootstrap = getBootstrapFromWindow();
+if (bootstrap.page.templateName === 'set_workspace.html' || bootstrap.page.templateName === 'exam_paper.html') {
+  window.dispatchEvent(new Event('krypton:entry'));
+}
 preloadTemplate(bootstrap.page.templateName);
 
 createRoot(document.getElementById('root')!).render(

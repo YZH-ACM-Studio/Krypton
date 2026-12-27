@@ -49,6 +49,7 @@ interface HandlerRequest {
     method: string;
     body?: Record<string, unknown>;
     params?: Record<string, string>;
+    querystring?: string;
 }
 
 interface StatusDoc {
@@ -163,7 +164,11 @@ interface ExamModeHandler {
     user: Actor;
     response: ResponseBag;
     request: HandlerRequest;
-    session?: { sessionId?: string };
+    session?: { sessionId?: string; examContestId?: string };
+    args?: Record<string, unknown>;
+    examLoad?: { trace: string; page: number };
+    after: () => void;
+    post: (domainId: string, tid: ObjectId) => Promise<void>;
     url: UrlFn;
     get: (domainId: string, tid: ObjectId) => Promise<void>;
 }
@@ -804,6 +809,7 @@ const paperPassthrough = new Set([
     '../lib/contest-problem-status',
     '../lib/student-pdict',
     '../lib/exam-mode-record',
+    '../lib/exam-load',
     '../lib/exam-paper',
     'js-yaml',
     'mongodb',
@@ -1153,6 +1159,49 @@ after(() => {
 });
 
 describe('contest and paper workspace routes', { concurrency: false }, () => {
+    it('correlates the first client workspace and rejects unbound, mixed-session or non-timing reports', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'acm', ...runningWindow() });
+        const handler = bindExamMode(makeUser(CLIENT_UID), doc, attendedStatus());
+        const started = Date.now() - 12;
+        handler.args = { __start: started, __prepare: started + 1, __prepareDone: started + 5, __method: started + 6, __methodDone: started + 12 };
+        handler.request.params = { tid: tid.toHexString() };
+        handler.response.body = { workspace: { mode: 'client' } };
+        handler.after();
+        expect(handler.examLoad).to.equal(undefined);
+        handler.session = { sessionId: 'bound-session', examContestId: tid.toHexString() };
+        handler.request.querystring = 'section=records';
+        handler.after();
+        expect(handler.examLoad).to.equal(undefined);
+        handler.request.querystring = '';
+        handler.after();
+        expect(handler.examLoad?.trace).to.match(/^[0-9a-f]{16}$/);
+        expect(handler.examLoad?.page).to.equal(started);
+        expect(handler.response.body).to.deep.equal({ workspace: { mode: 'client' } });
+        const body = {
+            ...handler.examLoad, release: 'f'.repeat(40), phase: 'visible', navigation: 'reload', assetErrors: 0,
+            redirect: 0, request: 1, response: 2, received: 3, probe: 3, entry: 10, load: 20,
+            contentPaint: null, assetMax: 4, assetEnd: 15, workspace: 30, elapsed: 50,
+        };
+        handler.request = { ...handler.request, method: 'post', json: true, body };
+        expect(errorName(await settle(handler.post(DOMAIN, tid)))).to.equal('ContestNotFoundError');
+        clientSession = { domainId: DOMAIN, contestId: tid, uid: CLIENT_UID };
+        for (const change of [{ trace: '0123456789abcdef' }, { request: -1 }, { phase: 'custom' }, { workspace: null },
+            { elapsed: '50' }, { assetErrors: 1.2 }, { token: 'private' }, { release: 'arbitrary' }]) {
+            handler.request.body = { ...body, ...change };
+            expect(errorName(await settle(handler.post(DOMAIN, tid)))).to.equal('ValidationError');
+        }
+        handler.request.body = body;
+        clientSession = { domainId: 'other', contestId: tid, uid: CLIENT_UID };
+        expect(errorName(await settle(handler.post(DOMAIN, tid)))).to.equal('ContestNotFoundError');
+        clientSession = { domainId: DOMAIN, contestId: tid, uid: CLIENT_UID + 1 };
+        expect(errorName(await settle(handler.post(DOMAIN, tid)))).to.equal('ContestNotFoundError');
+        clientSession = { domainId: DOMAIN, contestId: tid, uid: CLIENT_UID };
+        await handler.post(DOMAIN, tid);
+        expect(handler.response.body).to.deep.equal({ ok: true });
+        expect([attendCalls, codeInserts, problemGets, storedRounds.length]).to.deep.equal([0, 0, 0, 0]);
+    });
+
     it('reuses the accepted code record on retry and rejects reuse of its key for changed code', async () => {
         const tid = new ObjectId();
         const config: SetConfig = { ...createDraftConfig('exam'), publication: 'published' };

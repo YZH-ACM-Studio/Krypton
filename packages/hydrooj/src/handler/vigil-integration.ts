@@ -52,6 +52,7 @@ import {
 } from '../service/vigil-bridge';
 import { studentDirectory } from '../service/student-directory';
 import { ensureVigilContestParticipation } from '../lib/vigil-integration-attendance';
+import { logExamLaunch } from '../lib/exam-load';
 import {
     ExamNetworkExecutionError,
     examNetworkExecutionService,
@@ -622,6 +623,14 @@ function entryFailure(status: number, error: string | { error: string; status?: 
 
 async function enterVigilSession(handler: Handler, sessionId: string, accessToken: string) {
     let stage = 'verify';
+    const phases: Record<string, number> = {};
+    let started = performance.now();
+    const nextStage = (next: string) => {
+        const now = performance.now();
+        phases[stage] = Math.round(now - started);
+        started = now;
+        stage = next;
+    };
     let verified: VerifiedVigilSession | undefined;
     try {
         const result = await verifyAccessTokenWithVigil(sessionId, accessToken);
@@ -630,7 +639,7 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         }
         verified = result;
         const { ojDomainId: domainId, ojContestId: contestId, ojUserId: uid } = result;
-        stage = 'role';
+        nextStage('role');
         const tid = new ObjectId(contestId);
         const tdoc = await contestModel.get(domainId, tid);
         const role = await resolveRoleForContest(domainId, tdoc, uid);
@@ -640,7 +649,7 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
             return entryFailure(denied.status, denied, title, denied.error);
         }
 
-        stage = 'scope';
+        nextStage('scope');
         const guard = (global as any).Hydro?.model?.vigilguard;
         if (!guard?.hitsParticipantScope && contestModel.hasParticipantScope(tdoc)) {
             throw new Error('Vigil participant scope service is unavailable');
@@ -651,20 +660,22 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
             return entryFailure(403, 'scope_miss', '无权进入比赛', message);
         }
 
-        stage = 'status';
+        nextStage('status');
         if (contestModel.isClientRequired(tdoc) && contestModel.isClientFinished(await contestModel.getStatus(domainId, tid, uid))) {
             return entryFailure(403, 'student_finished', '已主动结束', '你已在客户端主动结束本场比赛/考试，不能再次进入。请联系监考老师重置主动结束状态。');
         }
-        stage = 'attend';
+        nextStage('attend');
         await ensureVigilContestParticipation(handler, domainId, contestId, uid);
 
-        stage = 'bind';
+        nextStage('bind');
         const sid = randomBytes(16).toString('hex');
         await persistVigilClientSession(sid, result, sessionId, role);
         handler.session.sessionId = sid;
         handler.session.examSessionId = sessionId;
         handler.session.examContestId = contestId;
         handler.session.uid = uid;
+        nextStage('redirect');
+        logExamLaunch(sid, result.clientVersion, phases);
         return { ok: true as const, redirect: `/exam-mode/${contestId}`, role };
     } catch (error) {
         if (stage === 'role' && error instanceof UserFacingError && error.code < 500) {

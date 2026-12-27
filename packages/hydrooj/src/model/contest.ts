@@ -33,6 +33,7 @@ import avatar from '../lib/avatar';
 import { getPostContestPracticeState } from '../lib/contest-correction';
 import { postContestPracticeCells } from '../lib/contest-problem-status';
 import { contestScoreboardRankValue, isContestUnofficial } from '../lib/contest-unrank';
+import { hasIndividualPaper, resolveLegacyIssuedPids } from '../lib/legacy-paper-start';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { parseProblemConfigObject } from '../lib/problem-config';
@@ -1323,7 +1324,37 @@ export async function addDraft(domainId: string, owner: number, purpose: SetPurp
     return docId;
 }
 
+/** A fixed paper may be reordered or restored only if the issued questions remain intact. */
+async function checkLegacyFixedPaper(current: Tdoc, pids: number[]) {
+    if (!hasIndividualPaper(current) || (current.rule === 'exam' && current.examPaperQuotas != null)
+        || current.pids.join(',') === pids.join(',')) return;
+    const { domainId, docId } = current;
+    // A visit alone used to start the clock for an untimed contest.
+    const personalClock = current.rule === 'exam' || current.duration > 0;
+    const issued = await document.collStatus.find({
+        domainId, docType: document.TYPE_CONTEST, docId,
+        $or: [
+            { issuedPaperPids: { $exists: true } }, { issuedStatements: { $exists: true } },
+            { paperFinalizedAt: { $exists: true } }, { 'journal.0': { $exists: true } },
+            ...(personalClock ? [{ startAt: { $type: 'date' as const } }] : []),
+        ],
+    }, { projection: { issuedPaperPids: 1, issuedStatements: 1 } }).toArray();
+    for (const status of issued) {
+        if (status.issuedPaperPids === undefined && status.issuedStatements === undefined) {
+            throw new ValidationError('pids', null, localizedErrorText`已有学生开卷，旧试卷未保存原始题单，不能修改题目或顺序。`);
+        }
+        try {
+            resolveLegacyIssuedPids(pids, status, false);
+        } catch (error) {
+            if (!(error instanceof TypeError)) throw error;
+            logger.warn('legacy paper edit rejected domain=%s tid=%s reason=%s', domainId, docId, error.message);
+            throw new ValidationError('pids', null, localizedErrorText`已有学生开卷，请保留原卷的全部题目，不能增删或替换。`);
+        }
+    }
+}
+
 async function rejectStartedStructureChange(domainId: string, tid: ObjectId, current: Tdoc, $set: Partial<Tdoc>, confirmedCorrection: boolean) {
+    if ($set.pids) await checkLegacyFixedPaper(current, $set.pids);
     const started = await db.collection('contest.rounds').countDocuments({ domainId, tid });
     if (started === 0) return;
     if ($set.beginAt && $set.beginAt.getTime() !== current.beginAt.getTime()) {
@@ -1357,6 +1388,11 @@ async function rejectStartedStructureChange(domainId: string, tid: ObjectId, cur
 }
 
 export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions = {}) {
+    const write = () => applyContestEdit(domainId, tid, $set, options);
+    return $set.pids ? withContestTeamBoundary(domainId, tid, write) : write();
+}
+
+async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions) {
     if ($set.rule && $set.rule !== 'contest' && !RULES[$set.rule]) throw new ValidationError('rule');
     const current = await document.get(domainId, document.TYPE_CONTEST, tid);
     if (!current) throw new ContestNotFoundError(domainId, tid);

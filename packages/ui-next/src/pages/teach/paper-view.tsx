@@ -17,7 +17,7 @@ import {
   paperNumbering,
 } from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
-import { poolSections, poolShortages } from './paper-pools';
+import { mixedPoolMessage, poolRepairs, poolSections, poolShortages } from './paper-pools';
 
 const HEADER_CLASS = 'flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm tabular';
 const EMPTY_TITLE = '还没有题目';
@@ -81,10 +81,13 @@ function GroupedPaper({
   if (shown === null) return <PaperEmpty />;
   const numbers = paperNumbering(state);
   const shortages = poolShortages(state);
+  const repairs = poolRepairs(state);
   const counts: Partial<Record<ProblemKind, number>> = {};
   for (const kind of occupied) counts[kind] = state.items.filter((item) => item.kind === kind).length;
   return (
     <div className="grid min-w-0 gap-3">
+      {repairs.missing > 0 ? <Alert tone="warning">随机池引用了已移出题单的 {repairs.missing} 道题。请在「编辑题目」中清理失效引用。</Alert> : null}
+      {repairs.mixed.length ? <Alert tone="warning">{mixedPoolMessage(repairs.mixed)}</Alert> : null}
       {shortages.length ? <Alert tone="warning">{shortages.join('，')}。</Alert> : null}
       <KindTabs
         kinds={occupied}
@@ -94,7 +97,7 @@ function GroupedPaper({
       />
       {poolSections(state, shown).map(({ pool, items }) => {
         const active = items.filter((item) => !item.excluded);
-        const points = active[0]?.score;
+        const points = pool && repairs.mixed.includes(pool) ? null : active[0]?.score;
         const subtotal = pool ? (points != null && active.length >= pool.count ? roundPaperPoints(points * pool.count) : '—')
           : roundPaperPoints(sumScores(active));
         if (state.pools?.length && !pool && !items.length) return null;

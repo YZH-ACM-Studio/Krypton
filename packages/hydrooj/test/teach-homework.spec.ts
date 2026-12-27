@@ -521,6 +521,7 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         if (request === '../model/document') {
             return {
                 TYPE_CONTEST: 30,
+                get: async () => currentHomework,
                 collStatus: {
                     async updateOne(filter: Record<string, unknown>, { $set }: {
                         $set: Pick<StatusWrite, 'startAt' | 'issuedStatements' | 'issuedPaperPids'>;

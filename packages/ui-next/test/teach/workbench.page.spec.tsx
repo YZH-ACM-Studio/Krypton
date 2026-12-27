@@ -40,6 +40,7 @@ vi.mock('@/pages/teach/tabs/problems', () => ({
   ProblemsTab: ({ payload }: { payload: TeachWorkbenchPayload }) => (
     <div>
       页签-题目
+      <p>{`题单 ${payload.paper.problems.map((row) => row.docId).join(',')}`}</p>
       {poolShortages(paperFromPayload(payload.paper, payload.container)).map((message) => <p key={message}>{message}</p>)}
     </div>
   ),
@@ -327,6 +328,8 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
   }
   data.container.setPurpose = purpose;
   data.container.setCodePolicy = 'highest';
+  data.paper.revision = 3;
+  data.paper.target = null;
   data.container.setSummary = '配置摘要';
   const basic = { title: EXAM_TITLE, content: '说明', beginAt: unscheduled ? null : '2024-06-15T02:00:15.125Z', endAt: unscheduled ? null : '2024-06-15T06:00:30.500Z', maintainer: [], hidden: false };
   const settings = createDraftConfig(purpose).settings;
@@ -362,6 +365,7 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
     legacyAssign: [],
   };
   let fail = false;
+  let freshPaper: TeachWorkbenchPayload['paper'] | undefined;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
     let body: unknown = {};
@@ -383,6 +387,8 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
         };
       }
       body = saved;
+    } else if (path === `/teach/${data.container.type}/${EXAM_ID}`) {
+      body = { ...data, paper: freshPaper ?? data.paper };
     } else if (path === `/contest/${EXAM_ID}/edit` && purpose !== 'homework') {
       if (init?.method === 'POST') {
         audienceWrites.push(new URLSearchParams(String(init.body)));
@@ -414,7 +420,8 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   });
   vi.stubGlobal('fetch', fetchMock);
-  return { data, basic, settings, writes, reload, visibilityReads, audienceWrites, failSave: (value: boolean) => { fail = value; } };
+  return { data, basic, settings, writes, reload, visibilityReads, audienceWrites, failSave: (value: boolean) => { fail = value; },
+    setFreshPaper: (paper: TeachWorkbenchPayload['paper']) => { freshPaper = paper; } };
 }
 
 beforeEach(() => {
@@ -615,6 +622,61 @@ describe('teach workbench page', () => {
     const dialog = await screen.findByRole('dialog', { name: '切换到 ACM 计分？' });
     await user.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(trigger).toHaveTextContent('最高分');
+    expect(fixture.writes).toHaveLength(0);
+  });
+
+  it('confirms clearing the same revision of a paper populated since opening the workbench', async () => {
+    const fixture = unifiedFixture('contest', true);
+    fixture.setFreshPaper({ ...fixture.data.paper, target: 40 });
+    fixture.data.paper = { ...fixture.data.paper, problems: [], revision: 2 };
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '成绩与反馈' }));
+    await user.click(screen.getByRole('combobox', { name: '代码题计分' }));
+    await user.click(await screen.findByRole('option', { name: 'ACM' }));
+    const dialog = await screen.findByRole('dialog', { name: '切换到 ACM 计分？' });
+    expect(dialog).toHaveTextContent('2 道');
+    expect(dialog).toHaveTextContent('40 分');
+    await user.click(within(dialog).getByRole('button', { name: '切换到 ACM' }));
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    expect(fixture.writes[0]).toMatchObject({ settings: { codePolicy: 'acm' }, expectedRevision: 3, confirmClearPointsRevision: 3 });
+  });
+
+  it('refuses ACM while a fixed paper has a withdrawn question', async () => {
+    const fixture = unifiedFixture('contest', true);
+    fixture.data.paper.problems[0]!.excluded = true;
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '成绩与反馈' }));
+    expect(screen.getByText(/已剔除的题目/)).toBeVisible();
+    await user.click(screen.getByRole('combobox', { name: '代码题计分' }));
+    expect(await screen.findByRole('option', { name: 'ACM' })).toHaveAttribute('aria-disabled', 'true');
+    expect(fixture.writes).toHaveLength(0);
+  });
+
+  it('reads the paper at the settings revision before combining a new retake rule with another teacher’s pool', async () => {
+    const fixture = unifiedFixture('exam', true);
+    const pool = { id: 'p1', kind: 'programming' as const, name: '数组', count: 1, pids: [101, 102] };
+    fixture.data.paper = { ...fixture.data.paper, drawPools: [pool], drawRounds: 1, revision: 2 };
+    const updatedPool = { ...pool, pids: [101, 102, 103] };
+    const problems = [...fixture.data.paper.problems, { ...fixture.data.paper.problems[0]!, docId: 103, pid: 'P103' }];
+    fixture.setFreshPaper({ ...fixture.data.paper, revision: 3, problems, drawPools: [updatedPool] });
+    fixture.settings.draw = { enabled: true, pools: [updatedPool], quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: false };
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '高级规则' }));
+    fireEvent.change(screen.getByLabelText('允许重新作答次数'), { target: { value: '2' } });
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    await user.click(screen.getByRole('button', { name: '前往题目' }));
+    expect(await screen.findByText('题单 101,102,103')).toBeVisible();
+    expect(screen.queryByText(/还缺/)).toBeNull();
+    expect(fixture.reload).not.toHaveBeenCalled();
+  });
+
+  it('requires a new read when the paper changes again while settings are loading', async () => {
+    const fixture = unifiedFixture('contest', true);
+    fixture.data.paper.revision = 2;
+    fixture.setFreshPaper({ ...fixture.data.paper, revision: 4 });
+    renderWorkbench(fixture.data, 'settings');
+    expect(await screen.findByText(/题单.*再次变化/)).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '成绩与反馈' })).toBeNull();
     expect(fixture.writes).toHaveLength(0);
   });
 

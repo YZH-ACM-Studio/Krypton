@@ -70,9 +70,11 @@ Module._load = function load(request, parent, isMain) {
     if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
     if (request === '../model/contest') {
  return {
-        edit: async (_domain: string, _id: ObjectId, patch: Partial<Tdoc>) => {
+        edit: async (_domain: string, _id: ObjectId, patch: Partial<Tdoc>, options?: { unset?: { setPoints?: true; setTargetScore?: true } }) => {
             writes.push(patch);
             current = { ...current, ...patch };
+            if (options?.unset?.setPoints) delete current.setPoints;
+            if (options?.unset?.setTargetScore) delete current.setTargetScore;
         },
         recalcStatus: async () => { recalcCalls += 1; if (failRecalc) throw new Error('fixture recalc failure'); },
         recalcConfiguredSet: async () => {
@@ -124,6 +126,49 @@ beforeEach(() => {
 });
 
 describe('set settings persistence', () => {
+    it('keeps withdrawn questions excluded when switching a fixed paper to ACM', async () => {
+        current.pids = [1, 2];
+        current.setPoints = { 1: { rawMax: 100, points: 10 }, 2: { rawMax: 50, points: 10, excluded: true } };
+        current.setTargetScore = 10;
+        const { revision, settings } = current.setConfig;
+        const before = JSON.stringify(current);
+        await rejects(handler({ settings: { ...settings, codePolicy: 'acm' }, expectedRevision: revision, confirmClearPointsRevision: revision })
+            .post('system', 'exam', String(id)), (e: unknown) => e instanceof ValidationError && /剔除.*移出.*ACM/.test(e.params[2]));
+        expect(writes).to.have.length(0);
+        expect(JSON.stringify(current)).to.equal(before);
+    });
+
+    it('clears fixed paper marks only after confirming the displayed revision for ACM', async () => {
+        current.pids = [1];
+        current.setPoints = { 1: { rawMax: 100, points: 10 } };
+        current.setTargetScore = 10;
+        current.setConfig.revision = 2;
+        const { revision, settings } = current.setConfig;
+        const request = { settings: { ...settings, codePolicy: 'acm' }, expectedRevision: revision };
+        for (const confirmation of [{}, { confirmClearPointsRevision: revision - 1 }, { confirmClearPointsRevision: String(revision) }]) {
+            await rejects(handler({ ...request, ...confirmation }).post('system', 'exam', String(id)),
+                (e: unknown) => e instanceof ValidationError && /确认.*配分/.test(e.params[2]));
+            expect(writes).to.have.length(0);
+        }
+        await handler({ ...request, confirmClearPointsRevision: revision }).post('system', 'exam', String(id));
+        expect(current.setConfig.settings.codePolicy).to.equal('acm');
+        expect(current.setConfig.revision).to.equal(revision + 1);
+        expect(current.setPoints).to.equal(undefined);
+        expect(current.setTargetScore).to.equal(undefined);
+        expect(current.pids).to.deep.equal([1]);
+    });
+
+    it('allows an empty draft to switch to ACM but protects an advisory target even without questions', async () => {
+        const { revision, settings } = current.setConfig;
+        const request = { settings: { ...settings, codePolicy: 'acm' }, expectedRevision: revision };
+        current.setTargetScore = 100;
+        await rejects(handler(request).post('system', 'exam', String(id)), ValidationError);
+        expect(writes).to.have.length(0);
+        delete current.setTargetScore;
+        await handler(request).post('system', 'exam', String(id));
+        expect(current.setConfig.settings.codePolicy).to.equal('acm');
+    });
+
     it('refuses to switch a draft with a draw to ACM before clearing marks or changing the revision', async () => {
         current.pids = [1, 2];
         current.setPoints = { 1: { rawMax: 100, points: 10 }, 2: { rawMax: 50, points: 10 } };

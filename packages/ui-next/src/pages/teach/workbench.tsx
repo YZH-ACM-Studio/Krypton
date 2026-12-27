@@ -27,7 +27,7 @@ import { SettingsContestTab } from './tabs/settings-contest';
 import { SettingsHomeworkTab } from './tabs/settings-homework';
 import { SettingsPracticeTab } from './tabs/settings-practice';
 import { SetSettingsTab } from './tabs/set-advanced-settings';
-import type { SettingsResponse } from './tabs/set-settings-model';
+import { readCurrentWorkbench, type SettingsResponse } from './tabs/set-settings-model';
 import { StudentsTab } from './tabs/students';
 import { postJson } from './api';
 import { teachSetTypeLabel } from './shared-preview-dialog';
@@ -129,6 +129,7 @@ interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
   onSettingsSaved?: (result: SettingsResponse) => void;
+  onRefresh?: (payload: TeachWorkbenchPayload) => void;
   exportFilter?: { current: GradeFilter | null };
 }
 
@@ -206,6 +207,7 @@ function SettingsTab(props: TeachTabProps) {
       <SetSettingsTab
         payload={props.payload}
         onSaved={props.onSettingsSaved}
+        onRefresh={props.onRefresh}
         onNavigateTab={props.onNavigateTab}
       />
     );
@@ -274,9 +276,19 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     } }
     : saved;
   const legacyStale = useRef(false);
+  const paperStale = useRef(false);
   const [navigationError, setNavigationError] = useState('');
+  const refreshWorkbench = (refreshed: TeachWorkbenchPayload) => {
+    paperStale.current = false;
+    setPayload(refreshed);
+  };
   const onSettingsSaved = (result: SettingsResponse) => {
     legacyStale.current = true;
+    const nowAcm = result.settings.codePolicy === 'acm';
+    // A policy switch changes the meaning of each displayed score. Only advance a matching paper in place.
+    const needsPaper = nowAcm !== (payload.container.setCodePolicy === 'acm')
+      || (!nowAcm && payload.paper.revision !== result.revision - 1);
+    if (needsPaper) paperStale.current = true;
     const now = clock.now();
     setPayload((current) => {
       const nextCodePolicy = result.settings.codePolicy;
@@ -312,8 +324,9 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       return {
         ...current,
         legacyAssign: result.legacyAssign,
-        paper: {
+        paper: needsPaper || nowAcm ? current.paper : {
           ...current.paper,
+          revision: result.revision,
           drawRounds: setDrawRounds(result.settings),
           ...(result.settings.draw.enabled ? {} : { drawPools: undefined, examPaperQuotas: null }),
         },
@@ -380,6 +393,18 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         legacyStale.current = false;
       } catch (cause) {
         setNavigationError(cause instanceof Error ? cause.message : '无法读取最新设置。');
+        return;
+      } finally {
+        switching.current = false;
+      }
+    }
+    if (paperStale.current) {
+      switching.current = true;
+      setNavigationError('');
+      try {
+        refreshWorkbench(await readCurrentWorkbench(container.type, container.id));
+      } catch (cause) {
+        setNavigationError(cause instanceof Error ? cause.message : '无法读取最新题单。');
         return;
       } finally {
         switching.current = false;
@@ -504,7 +529,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         )
       ) : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
-      <WorkbenchTab tab={activeTab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} exportFilter={exportFilter} />
+      <WorkbenchTab tab={activeTab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} onRefresh={refreshWorkbench} exportFilter={exportFilter} />
     </Page>
   );
 }

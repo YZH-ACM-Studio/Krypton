@@ -1,4 +1,4 @@
-import { setDrawShortages, TEACH_KIND_ORDER, type ProblemKind, type SetDraw, type SetDrawPool } from '@hydrooj/common';
+import { inspectSetDrawPools, setDrawShortages, TEACH_KIND_ORDER, type ProblemKind, type SetDraw, type SetDrawPool } from '@hydrooj/common';
 import { TEACH_KIND_LABEL } from './model';
 import type { PaperItem, PaperState } from './paper';
 
@@ -31,6 +31,24 @@ export function poolSections(paper: PaperState, kind: ProblemKind) {
 
 export function poolName(pool: SetDrawPool) {
   return pool.name.trim() || '未命名随机池';
+}
+
+export function poolFacts(pools: SetDrawPool[], items: PaperItem[]) {
+  return [
+    pools, items.map((item) => item.docId),
+    new Map(items.map((item) => [item.docId, item.kind])),
+    Object.fromEntries(items.map((item) => [item.docId, item.score])),
+  ] as const;
+}
+
+export function poolRepairs(paper: PaperState) {
+  if (!paper.pools?.length) return { missing: 0, mixed: [] };
+  const { missing, mixed } = inspectSetDrawPools(...poolFacts(paper.pools, paper.items));
+  return { missing: missing.size, mixed: paper.pools.filter((pool) => mixed.has(pool.id)) };
+}
+
+export function mixedPoolMessage(pools: SetDrawPool[]) {
+  return `${pools.map((pool) => `${TEACH_KIND_LABEL[pool.kind]}「${poolName(pool)}」`).join('、')}的分值不一致，请统一每题分值后保存。`;
 }
 
 export function createPool(paper: PaperState, kind: ProblemKind): PaperState {

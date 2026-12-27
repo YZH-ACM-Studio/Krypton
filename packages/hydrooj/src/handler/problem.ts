@@ -1,4 +1,4 @@
-import { readStoredSetConfig } from '@hydrooj/common';
+import { hasTeachPaperScores, readStoredSetConfig } from '@hydrooj/common';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
@@ -80,6 +80,7 @@ import {
     allowsPostContestSubmit,
     allowsPostContestView,
     canUsePostContestPractice,
+    contestMembershipUsesContainerFace,
     getContestSubmissionScope,
     resolvePostContestProblemMode,
 } from '../lib/contest-correction';
@@ -91,6 +92,7 @@ import {
 } from '../lib/contest-problem-status';
 import { contestViewerClass, loadTeacherContainerScope, teacherContestFilter, teacherSeesContest } from '../lib/container-visibility';
 import { examShowsVerdict, isExamPaperDrawEnabled, projectStudentContestTdoc, resolveExamPaperPids } from '../lib/exam-paper';
+import { openLegacyPaperOnEntry } from '../lib/legacy-paper-start';
 import { getProblemConfigErrorText, isProblemConfigFilename, parseProblemConfigObject, parseStructuredRegionSubmission } from '../lib/problem-config';
 import { assertDistinctFileTargets, assertProblemFileRename, testdataConfigName } from '../lib/problem-testdata-files';
 import { problemSetIdFromSubmission } from '../lib/problem-set-submit-enroll';
@@ -2074,6 +2076,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
     psdoc: ProblemStatusDoc;
     protected canEditLoadedProblem = false;
     protected canSubmitLoadedProblem = false;
+    private studentPaper?: Tdoc;
     protected virtualAttempt?: import('../model/virtual-contest').VirtualContestAttemptDoc;
     protected knowledgeNodeIdsForDetail: string[] = [];
     protected practicePageContext?: {
@@ -2334,6 +2337,17 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                     throw new ValidationError('contest', null, localizedErrorText`比赛结束后不能查看题目。`);
                 }
                 if (postContestProblemMode === 'none') throw new ProblemNotFoundError(domainId, pid);
+                // File management, statistics and other handlers also inherit this preparation.
+                const opensPaper = (this.constructor === ProblemDetailHandler && this.request.method === 'get')
+                    || (this instanceof ProblemSubmitHandler && this.canSubmitLoadedProblem);
+                if (!canManageContest && !this.staffSchoolContestView && !this.teachAccess?.canView
+                    && !canManageHomeworkDocument(this.user, this.tdoc) && this.tsdoc?.attend === 1
+                    && postContestProblemMode !== 'correction' && contest.getParticipationMode(this.tdoc) === 'individual'
+                    && hasTeachPaperScores(this.tdoc.rule, this.tdoc.setConfig?.settings.codePolicy)
+                    && contestMembershipUsesContainerFace(this.tdoc, this.tsdoc, false)) {
+                    if (opensPaper) await openLegacyPaperOnEntry(domainId, this.tdoc, this.tsdoc, this.user._id, contest);
+                    if (this.tdoc.setConfig || this.tsdoc.startAt instanceof Date) this.studentPaper = this.tdoc;
+                }
             }
             // Delete problem-related info in contest mode
             if (this.pdoc.tag) this.pdoc.tag.length = 0;
@@ -2719,9 +2733,20 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         this.response.body.practiceBar = bar;
     }
 
+    /** Apply the edition only to the student projection. Submission validation still reads the original problem. */
+    protected async restoreStudentQuestion() {
+        if (!this.studentPaper) return;
+        const { restoreWorkspaceQuestion } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
+        const { pdoc } = this.response.body;
+        await restoreWorkspaceQuestion(this.studentPaper, this.user._id, this.tsdoc, pdoc);
+        this.response.body.title = pdoc.title;
+        this.UiContext.extraTitleContent = pdoc.title;
+    }
+
     @query('tid', Types.ObjectId, true)
     @query('pjax', Types.Boolean)
     async get(...args: any[]) {
+        await this.restoreStudentQuestion();
         // Navigate to current additional file download
         // e.g. ![img](file://a.jpg) will navigate to ![img](./pid/file/a.jpg)
         const rewriteFileUrls = (source: string) => {
@@ -3123,6 +3148,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             );
             throw new ValidationError('practiceContext', null, localizedErrorText`当前真实性训练只能使用题面内的 Krypton IDE 提交`);
         }
+        await this.restoreStudentQuestion();
         this.response.template = 'problem_submit.html';
         if (this.practicePageContext) this.response.body.practiceIntegrity = this.practicePageContext;
         if (inheritedPracticeEnforcementIsActive(this.practiceEnforcement)) this.response.body.practiceEnforcement = this.practiceEnforcement;

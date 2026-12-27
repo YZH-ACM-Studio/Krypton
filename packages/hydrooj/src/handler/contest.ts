@@ -46,7 +46,9 @@ import {
 } from '../error';
 import { FileInfo, type ProblemDict, ScoreboardConfig, ScoreboardRow, Tdoc } from '../interface';
 import { scoreboardLockView } from '../lib/contest-scoreboard-live';
-import { startLegacyClock } from '../lib/legacy-paper-start';
+import { openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
+import type { IssuedViews } from '../lib/issued-paper';
+import { workspaceEdition } from '../lib/issued-workspace';
 import {
     concealHomeworkObjectiveFromStudent,
     loadHomeworkProblemKinds,
@@ -191,6 +193,8 @@ type ProjectStudentPdict = (
     handler: Handler,
     pdict: Record<string | number, Record<string, unknown>>,
     tid: ObjectId | string,
+    practice?: boolean,
+    views?: IssuedViews,
 ) => Record<string, Record<string, unknown>>;
 
 let projectStudentPdictForWorkspace: ProjectStudentPdict | null = null;
@@ -280,10 +284,10 @@ export function buildWorkspaceUrls(
     };
 }
 
-export function workspaceProblemInput(pid: number, pdoc: { title?: unknown; problemKind?: unknown; config?: unknown }) {
+export function workspaceProblemInput(pid: number, pdoc: { title?: unknown; problemKind?: unknown; config?: unknown }, views?: IssuedViews) {
     return {
         pid,
-        title: typeof pdoc.title === 'string' ? pdoc.title : '',
+        title: views?.get(pid)?.title ?? (typeof pdoc.title === 'string' ? pdoc.title : ''),
         kind: effectiveProblemKind(pdoc),
         judged: setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }).judged,
     };
@@ -462,6 +466,7 @@ async function loadContestStatements(
     authoritativeDomainId: string,
     tdoc: Tdoc,
     pids: number[],
+    views?: IssuedViews,
 ): Promise<{ problems: ReturnType<typeof workspaceProblemInput>[]; workspaceProblems: Record<string, Record<string, unknown>> }> {
     const raw: Record<number, any> = {};
     await Promise.all(pids.map(async (pid) => {
@@ -470,11 +475,9 @@ async function loadContestStatements(
         pdoc.config = parseProblemConfigObject(pdoc);
         raw[pid] = pdoc;
     }));
-    const problems = pids.filter((pid) => raw[pid]).map((pid) => workspaceProblemInput(pid, raw[pid]));
-    return {
-        problems,
-        workspaceProblems: registeredProjectStudentPdict()(handler, raw, tdoc.docId),
-    };
+    const workspaceProblems = registeredProjectStudentPdict()(handler, raw, tdoc.docId, false, views);
+    const problems = pids.filter((pid) => raw[pid]).map((pid) => workspaceProblemInput(pid, raw[pid], views));
+    return { problems, workspaceProblems };
 }
 
 async function contestWorkspaceFields(
@@ -584,7 +587,13 @@ async function contestWorkspaceFields(
         // problem.get does not, so statements follow that table and nothing else.
         const listed = facts.pdict as Record<string, unknown>;
         const statementPids = visiblePids.filter((pid) => listed[String(pid)] != null);
-        const loaded = await loadContestStatements(handler, authoritativeDomainId, handler.tdoc, statementPids);
+        if (statementPids.length && mode === 'browser' && !clientOnly && !canManageContest && !handler.teachAccess?.canView
+            && await openLegacyPaperOnEntry(authoritativeDomainId, handler.tdoc, handler.tsdoc, handler.user._id, contest)) {
+            handler.response.body.tsdoc = handler.tsdocAsPublic();
+        }
+        const edition = mode === 'preview' ? { pids: statementPids, views: undefined }
+            : await workspaceEdition(handler.tdoc, handler.user._id, handler.tsdoc, official?.round, statementPids);
+        const loaded = await loadContestStatements(handler, authoritativeDomainId, handler.tdoc, edition.pids, edition.views);
         rows = loaded.problems;
         workspaceProblems = loaded.workspaceProblems;
     }

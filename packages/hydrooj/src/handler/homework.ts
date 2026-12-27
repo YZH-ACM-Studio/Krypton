@@ -35,6 +35,8 @@ import {
 } from '../lib/set-workspace';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { startLegacyClock } from '../lib/legacy-paper-start';
+import type { IssuedViews } from '../lib/issued-paper';
+import { workspaceEdition } from '../lib/issued-workspace';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
@@ -507,21 +509,24 @@ function projectHomeworkStatements(
     handler: HomeworkWorkspaceHost,
     pdict: Record<number, Record<string, unknown>>,
     tid: ObjectId,
+    views?: IssuedViews,
 ): Record<string, Record<string, unknown>> {
     const bridge = loadOptionalModule<{
         projectAndAbsolutizeStudentPdict?: (
             host: HomeworkWorkspaceHost,
             docs: Record<number, Record<string, unknown>>,
             contestId: ObjectId,
+            practice?: boolean,
+            views?: IssuedViews,
         ) => Record<string, Record<string, unknown>>;
     }>('./paper');
     if (bridge) {
         if (typeof bridge.projectAndAbsolutizeStudentPdict !== 'function') {
             throw new TypeError('projectAndAbsolutizeStudentPdict is missing');
         }
-        return bridge.projectAndAbsolutizeStudentPdict(handler, pdict, tid);
+        return bridge.projectAndAbsolutizeStudentPdict(handler, pdict, tid, false, views);
     }
-    const projected = projectStudentPdict(pdict);
+    const projected = projectStudentPdict(pdict, views);
     for (const pdoc of Object.values(projected)) {
         if (typeof pdoc.content === 'string') pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, pdoc, tid);
         if (pdoc.programmingStatementView) absolutizeProgrammingStatementFileUrls(handler, pdoc.programmingStatementView, pdoc, tid);
@@ -808,14 +813,14 @@ async function readHomeworkStatements(
         const config = await rawHomeworkProblemConfig(authoritativeDomainId, pdoc.docId);
         raw[pdoc.docId] = config === HOMEWORK_RAW_CONFIG_UNAVAILABLE ? statement : { ...statement, config };
     }
-    return projectHomeworkStatements(handler, raw, homeworkDocId(handler.tdoc));
+    return raw;
 }
 
 async function attachHomeworkWorkspace(
     handler: HomeworkWorkspaceHost & Pick<Handler, 'domain' | 'session' | 'user'>,
     authoritativeDomainId: string,
     tsdoc: { attend?: number; startAt?: Date | null; journal?: unknown } | null | undefined,
-    workspaceProblems: Record<string, Record<string, unknown>>,
+    raw: Record<string, Record<string, unknown>>,
 ) {
     const now = new Date();
     const tid = homeworkDocId(handler.tdoc);
@@ -824,14 +829,18 @@ async function attachHomeworkWorkspace(
     const postContestViewClosed = contest.isDone(handler.tdoc) && !allowsPostContestView(handler.tdoc) && !preview;
     const official = configured && !preview && !postContestViewClosed ? await loadSetStudentState(handler.tdoc, handler.user._id, undefined, now) : null;
     if (configured && !preview) {
-        workspaceProblems = Object.fromEntries(Object.entries(workspaceProblems).filter(([pid]) => official?.pids.includes(Number(pid))));
+        raw = Object.fromEntries(Object.entries(raw).filter(([pid]) => official?.pids.includes(Number(pid))));
     }
+    const visible = (official?.pids ?? handler.tdoc.pids).filter((pid) => raw[pid]);
+    const edition = preview ? undefined : await workspaceEdition(handler.tdoc, handler.user._id, tsdoc, official?.round, visible);
+    const workspaceProblems = projectHomeworkStatements(handler, raw, tid, edition?.views);
     const timed = positiveDurationHours(handler.tdoc.duration) != null;
     const canAttend = (configured ? !!handler.tdoc._code : !timed)
         && !preview && tsdoc?.attend !== 1 && !contest.isDone(handler.tdoc) && handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK);
     const status = (tsdoc ?? null) as Record<string, unknown> | null;
     const kindMeta = Object.keys(workspaceProblems).length === 0 ? await readHomeworkProblemMeta(handler, authoritativeDomainId) : null;
-    const rows = homeworkProblemInputs(handler.tdoc, workspaceProblems, handler.response.body.pdict, kindMeta)
+    const listed = edition?.pids.length ? { ...handler.tdoc, pids: edition.pids } : handler.tdoc;
+    const rows = homeworkProblemInputs(listed, workspaceProblems, handler.response.body.pdict, kindMeta)
         .filter((item) => !configured || preview || official?.pids.includes(item.pid));
     handler.response.body.workspace = buildSetWorkspace({
         kind: 'homework',

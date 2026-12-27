@@ -163,6 +163,13 @@ describe('legacy teacher exports', () => {
         assert.deepEqual(paper.problems[0].paper.submissions, []);
     });
 
+    it('applies old exam quotas only to exams when reading a fixed homework', async () => {
+        const homework = tdoc('homework', { examPaperQuotas: { programming: 1 } });
+        statuses.push({ uid: 3, startAt, ...await captureLegacyPaper(domainId, homework, [10]) });
+        const [row] = await legacyStudentExports(homework, [student], grades, now);
+        assert.deepEqual(row.problems.map((question) => question.pid), [10]);
+    });
+
     it('rejects a partial untimed paper or an edition without a valid start', async () => {
         const homework = tdoc('homework');
         statuses.push({ uid: 3, ...await captureLegacyPaper(domainId, homework, [10]) });

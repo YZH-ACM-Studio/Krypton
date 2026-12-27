@@ -2,14 +2,13 @@ import { expect } from 'chai';
 import { rejects } from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, parseSetConfig, STATUS, type SetSettings } from '@hydrooj/common';
+import { createDraftConfig, parseSetConfig, SET_EXPERIENCE_DEFAULTS, STATUS, type SetSettings } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
 import type { RecordDoc, Tdoc } from '../src/interface';
 import { normalizeParticipationConfig, usesAcmScoring } from '../src/model/contest-participation';
 import { buildVirtualContestSnapshot, evaluateVirtualContestEligibility, issueVirtualContestSnapshot } from '../src/lib/virtual-contest';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../src/lib/set-problem-access';
-import { SET_EXPERIENCE_DEFAULTS } from '../../common/set-experience';
 
 const Module = require('module');
 const originalLoad = Module._load;

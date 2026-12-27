@@ -874,11 +874,38 @@ const trainingStub = {
 const originalLoad = Module._load;
 const cacheBefore = new Set(Object.keys(requireFromTest.cache));
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+    if (parent?.filename.endsWith('/lib/issued-workspace.ts') && request === './issued-paper') {
+        return { loadIssuedViews: async (doc: ContestDoc, versions: Record<number, string>, pids: number[]) => {
+            expect(doc.domainId).to.equal(DOMAIN);
+            return new Map(pids.map((pid) => {
+                expect(versions[pid]).to.equal(`version-${pid}`);
+                return [pid, { title: 'Original sum', kind: 'programming', view: { content: 'Original (file://statement.png)' } }];
+            }));
+        } };
+    }
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts') && request === './issued-paper') {
         return { captureIssuedStatements: async (doc: ContestDoc, pids: number[]) => {
             expect(doc.domainId).to.equal(DOMAIN);
             return Object.fromEntries(pids.map((pid) => [pid, `version-${pid}`]));
         } };
+    }
+    if (parent?.filename.endsWith('/lib/legacy-paper-start.ts') && request === '../model/document') {
+        return {
+            TYPE_CONTEST: 30,
+            get: async () => currentDoc,
+            collStatus: {
+                async updateOne(filter: { docId: ObjectId; uid: number }, { $set }: { $set: StatusDoc }) {
+                    expect(filter.docId.equals(currentDoc!.docId)).to.equal(true);
+                    expect(filter.uid).to.equal(CLIENT_UID);
+                    if (!currentStatus?.attend || currentStatus.startAt || Boolean(currentStatus.journal?.length) === !!$set.issuedStatements) {
+                        return { matchedCount: 0 };
+                    }
+                    currentStatus = { ...currentStatus, ...$set };
+                    return { matchedCount: 1 };
+                },
+                async findOne() { return currentStatus; },
+            },
+        };
     }
     if (parent?.filename === visibilityPath && request === '../model/training') return trainingStub;
     if (parent?.filename === setProblemAccessPath && request === '../model/set-round') return roundStub;
@@ -1092,6 +1119,7 @@ async function checkConfiguredClientPaper(entryMode: string, ended: boolean) {
 }
 
 async function checkWeightedClientPaper(configured: boolean) {
+    const issuedStatements = { [PROBLEM_PID]: `version-${PROBLEM_PID}` };
     const tid = new ObjectId();
     const config: SetConfig = { ...createDraftConfig('exam'), publication: 'published' };
     const weight = configured ? 100 : 50;
@@ -1105,13 +1133,13 @@ async function checkWeightedClientPaper(configured: boolean) {
     if (configured) {
         storedRounds = [{
             _id: new ObjectId(), domainId: DOMAIN, tid, participantKey: `u:${CLIENT_UID}`, roundNo: 1,
-            state: 'open', startedAt, closedAt: null, paperPids: [PROBLEM_PID], total: 10, passed: false,
+            issuedStatements, state: 'open', startedAt, closedAt: null, paperPids: [PROBLEM_PID], total: 10, passed: false,
             detail: { [PROBLEM_PID]: { pid: PROBLEM_PID, status: 1, score: 10 } }, scoreRevision: config.revision,
         }];
     }
     clientSession = { domainId: DOMAIN, contestId: tid, uid: CLIENT_UID };
     const page = bindPaper(makeUser(CLIENT_UID), doc, {
-        attend: 1, startAt: startedAt, journal: [{ pid: PROBLEM_PID, status: 1, score: 10 }],
+        attend: 1, startAt: startedAt, issuedPaperPids: [PROBLEM_PID], issuedStatements, journal: [{ pid: PROBLEM_PID, status: 1, score: 10 }],
     }, 'bound-session');
     await page._prepare(DOMAIN, tid);
     await page.get({ domainId: DOMAIN });
@@ -1127,6 +1155,10 @@ async function checkWeightedClientPaper(configured: boolean) {
     expect(problems).to.have.property(String(PROBLEM_PID));
     expect(problems[PROBLEM_PID]).not.to.have.property('reactions');
     expect(problems[PROBLEM_PID]).not.to.have.property('difficulty');
+    expect(problems[PROBLEM_PID]).to.have.property('title', 'Original sum');
+    expect(problems[PROBLEM_PID]).to.have.property('content').that.includes('Original (').and.includes('tid=');
+    expect(workspace?.groups?.[0]?.items?.[0]?.title).to.equal('Original sum');
+    expect(JSON.stringify(page.response.body)).not.to.include('issuedStatements');
 }
 
 before(async () => {
@@ -1289,6 +1321,7 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const doc = makeContest({ docId: tid, rule: 'contest', ...runningWindow(), pids: [PROBLEM_PID], setConfig: config });
         const startedAt = at(-HOUR / 2);
         storedRounds = [{ _id: new ObjectId(), domainId: DOMAIN, tid, participantKey: `u:${CLIENT_UID}`, roundNo: 1,
+            issuedStatements: { [PROBLEM_PID]: `version-${PROBLEM_PID}` },
             state: 'open', startedAt, closedAt: null, paperPids: [PROBLEM_PID], total: 93, passed: false,
             detail: { [PROBLEM_PID]: { pid: PROBLEM_PID, score: 93, status: 1 } }, scoreRevision: config.revision }];
         storedRecords = [{ pid: PROBLEM_PID, status: 1 }];
@@ -1299,6 +1332,8 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(Object.keys(handler.response.body).sort()).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
         expect(readWorkspace(handler.response.body)?.totals?.score).to.equal(null);
         expect(JSON.stringify(handler.response.body)).not.to.include('legacy-result');
+        expect(readWorkspace(handler.response.body)?.groups?.[0]?.items?.[0]?.title).to.equal('Original sum');
+        expect(handler.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.title`, 'Original sum');
         expect(JSON.stringify(handler.response.body)).not.to.include(SECRET_ANSWER);
     });
 
@@ -1556,6 +1591,49 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const handler = bindDetail(makeUser(CLIENT_UID), doc, attendedStatus());
         await handler.get(DOMAIN, tid);
         expect(handler.response.redirect, 'exam detail redirect').to.equal(handler.url('paper_layout', { tid }));
+    });
+
+    for (const rule of ['oi', 'ioi', 'strictioi', 'ledo']) {
+        it(`issues a legacy ${rule} paper when the student opens the contest workspace directly`, async () => {
+            const tid = new ObjectId();
+            const doc = makeContest({ docId: tid, rule, ...runningWindow(), pids: [PROBLEM_PID], duration: 1 });
+            const handler = bindDetail(makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, { attend: 1 });
+            await handler.__prepare(DOMAIN, tid);
+            await handler.get(DOMAIN, tid);
+            expect(readWorkspace(handler.response.body)?.phase).to.equal('answering');
+            expect(currentStatus?.issuedPaperPids).to.deep.equal(doc.pids);
+            expect(readWorkspace(handler.response.body)?.groups?.[0]?.items?.[0]?.title).to.equal('Original sum');
+            expect(handler.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.title`, 'Original sum');
+            expect(currentStatus?.issuedStatements).to.deep.equal({ [PROBLEM_PID]: `version-${PROBLEM_PID}` });
+            const startAt = currentStatus!.startAt!;
+            expect(handler.response.body.tsdoc).to.include({ startAt });
+            expect(handler.response.body.workspace).to.have.deep.property('window').that.includes({
+                startAt: startAt.toISOString(), personalEndAt: new Date(+startAt + HOUR).toISOString(),
+            });
+            expect(JSON.stringify(handler.response.body)).not.to.include('issuedStatements');
+            expect(JSON.stringify(handler.response.body)).not.to.include(`version-${PROBLEM_PID}`);
+        });
+    }
+
+    it('leaves legacy contest clocks untouched outside the actual student workspace', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'oi', ...runningWindow(), pids: [PROBLEM_PID] });
+        const student = makeUser(CLIENT_UID);
+        const scenarios: [Actor, ContestDoc, StatusDoc][] = [
+            [student, doc, { attend: 0 }],
+            [student, { ...doc, beginAt: at(HOUR) }, { attend: 1 }],
+            [student, { ...doc, endAt: at(-1000) }, { attend: 1 }],
+            [student, { ...doc, entryMode: 'client_required' }, { attend: 1 }],
+            [student, { ...doc, rule: 'acm' }, { attend: 1 }],
+            [makeUser(doc.owner, [PERM.PERM_EDIT_CONTEST_SELF]), doc, { attend: 1 }],
+            [student, doc, attendedStatus()],
+        ];
+        for (const [actor, contest, status] of scenarios) {
+            const before = { ...status };
+            const handler = bindDetail(actor, contest, status);
+            await handler.get(DOMAIN, tid);
+            expect(currentStatus).to.deep.equal(before);
+        }
     });
 
     it('renders an acm contest detail with letter numbering', async () => {

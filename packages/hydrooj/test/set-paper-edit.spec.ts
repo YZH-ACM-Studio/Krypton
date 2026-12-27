@@ -111,6 +111,19 @@ it('allows a withdrawal and replacement or lower draw quota in the same edit', a
 
 const arrayPool = { id: 'arrays', name: '数组', kind: 'programming' as const, pids: [2, 3], count: 1 };
 
+it('lets the composer repair a mixed-score draft after a historical policy change removed its marks', async () => {
+    doc.setConfig.publication = 'draft';
+    doc.setConfig.settings.draw = { ...doc.setConfig.settings.draw, enabled: true, pools: [{ ...arrayPool, pids: [2, 3, 4] }] };
+    const repair = { pools: [arrayPool], points: { 1: 2, 2: 10, 3: 10 } };
+    await assert.rejects(save({ pools: [arrayPool] }), ValidationError);
+    await assert.rejects(save({ ...repair, revision: edit.revision - 1 }), ValidationError);
+    const { patch } = await save(repair);
+    assert.deepEqual(patch?.setConfig?.settings.draw.pools, [arrayPool]);
+    assert.equal(patch?.setConfig?.revision, edit.revision + 1);
+    assert.equal(patch?.setPoints?.[2]?.points, 10);
+    assert.equal(patch?.setPoints?.[3]?.points, 10);
+});
+
 it('requires explicit draw removal to repair an old ACM draft and rejects edits to hidden pools', async () => {
     const config = createDraftConfig('exam');
     const disabled = config.settings.draw;

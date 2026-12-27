@@ -590,6 +590,13 @@ class SetSettingsHandler extends Handler {
             }
             clearPoints = before.codePolicy !== 'acm' && result.setConfig.settings.codePolicy === 'acm';
             if (clearPoints) {
+                // The exclusion flags live in setPoints. Dropping them would put withdrawn questions back on the paper.
+                if (candidate.pids.some((pid) => candidate.setPoints?.[pid]?.excluded)) {
+                    throw new ValidationError('setPoints', null, localizedErrorText`请先在组卷页恢复已剔除的题目，或将其移出题单，再切换到 ACM 计分。`);
+                }
+                if ((candidate.pids.length || candidate.setTargetScore != null) && body.confirmClearPointsRevision !== beforeConfig.revision) {
+                    throw new ValidationError('confirmClearPointsRevision', null, localizedErrorText`请核对当前试卷并确认清除配分和目标总分，再切换到 ACM 计分。`);
+                }
                 delete candidate.setPoints;
                 delete candidate.setTargetScore;
             }
@@ -706,12 +713,12 @@ class SetSettingsHandler extends Handler {
                 throw error;
             }
         }
-        if (needsRecalc) await contest.recalcConfiguredSet({ ...loaded.tdoc, ...patch });
         const savedDoc: Tdoc = {
-            ...loaded.tdoc,
+            ...candidate,
             ...patch,
             ...(participationChanged ? { participationRevision: (loaded.tdoc.participationRevision ?? 0) + 1 } : {}),
         };
+        if (needsRecalc) await contest.recalcConfiguredSet(savedDoc);
         const activeTeamCount = await loadActiveTeamCount(loaded.domainId, loaded.id, getParticipationMode(savedDoc));
         logger.info(
             'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s audience=%s deadline=%s draw=%s->%s policy=%s->%s',

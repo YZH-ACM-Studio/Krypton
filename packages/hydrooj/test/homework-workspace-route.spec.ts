@@ -402,11 +402,11 @@ function projectAndAbsolutizeStudentPdict(
     handler: UrlHandler,
     pdict: Record<string | number, Record<string, unknown>>,
     tid: ObjectId | string,
+    _practice = false,
+    views?: import('../src/lib/issued-paper').IssuedViews,
 ): Record<string, Record<string, unknown>> {
-    const studentPdict = require('../src/lib/student-pdict') as {
-        projectStudentPdict: (docs: Record<string | number, Record<string, unknown>>) => Record<string, Record<string, unknown>>;
-    };
-    const projected = studentPdict.projectStudentPdict(pdict);
+    const studentPdict = require('../src/lib/student-pdict') as typeof import('../src/lib/student-pdict');
+    const projected = studentPdict.projectStudentPdict(pdict, views);
     for (const pdoc of Object.values(projected)) {
         if (typeof pdoc.content === 'string') pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, fileCarrier(pdoc), tid);
     }
@@ -482,6 +482,7 @@ const contestStub = {
 
 const homeworkPath = require.resolve('../src/handler/homework.ts');
 const isolatedHelpers = new Set([
+    '../src/lib/issued-workspace.ts',
     '../src/lib/legacy-paper-start.ts',
     '../src/lib/set-student-state.ts', '../src/lib/set-publish-facts.ts',
     '../src/lib/set-participation-access.ts', '../src/lib/container-visibility.ts',
@@ -522,6 +523,13 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         };
     }
     if (request === '../model/contest') return contestStub;
+    if (parent?.filename.endsWith('/lib/issued-workspace.ts') && request === './issued-paper') {
+        return { loadIssuedViews: async (_doc: unknown, versions: Record<number, string>, pids: number[]) => {
+            expect(pids).to.deep.equal([FILL_PID]);
+            expect(versions[FILL_PID]).to.equal('fill-edition');
+            return new Map([[FILL_PID, { title: '原程序填空题', kind: 'program_fill', view: { content: '原内容' } }]]);
+        } };
+    }
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
         if (request === './issued-paper') {
             return {
@@ -532,7 +540,9 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         if (request === '../model/document') {
             return {
                 TYPE_CONTEST: 30,
+                get: async () => currentHomework,
                 collStatus: {
+                    async findOne() { return status; },
                     async updateOne(filter: Record<string, unknown>, { $set }: {
                         $set: { startAt: Date; issuedPaperPids: number[]; issuedStatements: Record<number, string> };
                     }) {
@@ -781,6 +791,18 @@ describe('homework workspace route', { concurrency: false }, () => {
         expect(currentHomework.beginAt).to.equal(undefined);
         expect(currentHomework.endAt).to.equal(undefined);
         expect(storedRounds).to.deep.equal([]);
+    });
+
+    it('uses the original homework edition when resuming a configured attempt', async () => {
+        const config: SetConfig = { ...createDraftConfig('homework'), publication: 'published' };
+        currentHomework = openHomework({ pids: [FILL_PID], setConfig: config });
+        storedRounds = [{ _id: new ObjectId(), domainId: DOMAIN, tid: homeworkId, participantKey: `u:${STUDENT_UID}`, roundNo: 1,
+            state: 'open', startedAt: at(-HOUR / 2), closedAt: null, paperPids: [FILL_PID], total: 0, passed: false,
+            issuedStatements: { [FILL_PID]: 'fill-edition' }, detail: {}, scoreRevision: config.revision }];
+        const { body } = await readBody(student());
+        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.content`, '原内容');
+        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.title`, '原程序填空题');
+        expect(JSON.stringify(body)).not.to.include('fill-edition');
     });
 
     it('uses code feedback for compiled program fills and objective feedback for text fills', async () => {

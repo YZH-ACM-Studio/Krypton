@@ -2,9 +2,9 @@
  * Pure paper model shared by the read-only problems tab and the composer.
  * Mutations return a new state and normalize it; they do not mutate the input.
  */
-import { assertSetDrawPools, drawnPaperRange, roundPaperPoints, setDrawCount, TEACH_ALLOWED_KINDS, TEACH_KIND_ORDER, isTeachGroupedByKind, ptaLabel, validPaperPoints } from '@hydrooj/common';
+import { assertSetDrawPools, inspectSetDrawPools, drawnPaperRange, roundPaperPoints, setDrawCount, TEACH_ALLOWED_KINDS, TEACH_KIND_ORDER, isTeachGroupedByKind, ptaLabel, validPaperPoints } from '@hydrooj/common';
 import type { ProblemKind, SetCodePolicy, SetDrawPool, TeachType } from '@hydrooj/common';
-import { draftDraw, poolIndex } from './paper-pools';
+import { draftDraw, poolFacts, poolIndex, poolRepairs } from './paper-pools';
 import type { TeachContainerSummary, TeachPaper } from './model';
 
 export interface PaperItem {
@@ -53,7 +53,7 @@ export interface PaperTarget {
   poolId?: string | null;
 }
 
-type PaperIssueCode = 'quota_exceeds_pool' | 'mixed_scores_in_draw' | 'quota_invalid' | 'pool_required' | 'pool_name_required';
+type PaperIssueCode = 'quota_exceeds_pool' | 'mixed_scores_in_draw' | 'quota_invalid' | 'pool_required' | 'pool_name_required' | 'pool_missing_candidates';
 
 export interface PaperIssue {
   kind: ProblemKind | null;
@@ -187,7 +187,9 @@ function finish(state: PaperState, items: readonly PaperItem[], patch?: Partial<
   next.items = normalizeItems(next, items);
   if (next.pools?.length) {
     const membership = poolIndex(next.pools);
-    const pools = next.pools.map((pool) => ({ ...pool, pids: [] as number[] }));
+    // Keep old references visible until the teacher explicitly clears them or restores the candidate.
+    const known = new Set([...state.items, ...items].map((item) => item.docId));
+    const pools = next.pools.map((pool) => ({ ...pool, pids: pool.pids.filter((pid) => !known.has(pid)) }));
     for (const item of next.items) {
       const index = membership.get(item.docId);
       if (index !== undefined) pools[index]!.pids.push(item.docId);
@@ -353,7 +355,7 @@ export function paperAllowedKinds(state: PaperState): readonly ProblemKind[] {
   return state.setCodePolicy !== undefined ? TEACH_KIND_ORDER : TEACH_ALLOWED_KINDS[state.type];
 }
 
-export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContainerSummary, 'type' | 'rule' | 'setCodePolicy' | 'setPurpose'>): PaperState {
+export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContainerSummary, 'type' | 'rule' | 'setCodePolicy' | 'setPurpose' | 'setPublication'>): PaperState {
   const purpose = container.setPurpose ?? container.rule;
   const practice = container.type === 'practice';
   const stages = practice && paper.stages
@@ -401,12 +403,8 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
   }
   if (paper.drawPools) {
     if (container.setCodePolicy == null || container.setCodePolicy === 'acm') throw new TypeError('paper_pool_mode_invalid');
-    assertSetDrawPools(
-      paper.drawPools,
-      items.map((item) => item.docId),
-      new Map(items.map((item) => [item.docId, item.kind])),
-      Object.fromEntries(items.map((item) => [item.docId, item.score])),
-    );
+    const check = container.setPublication === 'draft' ? inspectSetDrawPools : assertSetDrawPools;
+    check(...poolFacts(paper.drawPools, items));
   }
   return {
     ...(paper.revision === undefined ? {} : { revision: paper.revision, target: paper.target ?? null }),
@@ -499,7 +497,7 @@ export function assignPool(state: PaperState, ids: readonly number[], poolId: st
     const pids = pool.pids.filter((pid) => !moving.has(pid));
     return { ...pool, pids: pool === target ? [...pids, ...moving] : pids };
   });
-  const first = target?.pids[0];
+  const first = target?.pids.find((pid) => state.items.some((item) => item.docId === pid));
   const score = first !== undefined ? requireItem(state, first).score : items[0]?.score;
   const remaining = state.items.filter((item) => !moving.has(item.docId));
   const index = remaining.findIndex((item) => item.docId === beforeDocId);
@@ -690,7 +688,11 @@ export function paperIssues(state: PaperState): PaperIssue[] {
   if ((state.type !== 'exam' && state.setCodePolicy === undefined) || !state.draw) return [];
   if (state.pools) {
     if (state.pools.length === 0) return [{ kind: null, issue: 'pool_required' }];
-    return state.pools.filter((pool) => !pool.name.trim()).map((pool) => ({ kind: pool.kind, issue: 'pool_name_required' }));
+    const { missing, mixed } = poolRepairs(state);
+    const issues: PaperIssue[] = state.pools.filter((pool) => !pool.name.trim()).map((pool) => ({ kind: pool.kind, issue: 'pool_name_required' }));
+    if (missing) issues.push({ kind: null, issue: 'pool_missing_candidates' });
+    for (const pool of mixed) issues.push({ kind: pool.kind, issue: 'mixed_scores_in_draw' });
+    return issues;
   }
   const counts = countByKind(state.items.filter((item) => !item.excluded));
   const groups = itemsByKind(state.items.filter((item) => !item.excluded));

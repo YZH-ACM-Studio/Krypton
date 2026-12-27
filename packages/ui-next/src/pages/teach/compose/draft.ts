@@ -48,6 +48,7 @@ export type ComposeAction =
   | { type: 'createPool'; kind: ProblemKind }
   | { type: 'editPool'; id: string; patch: { name: string } | { count: number } }
   | { type: 'removePool'; id: string }
+  | { type: 'removeMissingCandidates' }
   | { type: 'assignPool'; docId: number; id: string | null }
   | { type: 'selectMany'; ids: number[] }
   | { type: 'setActiveKind'; kind: ProblemKind }
@@ -108,11 +109,14 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
   switch (action.type) {
     case 'add':
       return applyPaper(state, (paper) => {
-        const next = insertItems(paper, action.items, action.target);
-        if (!action.target.poolId) return next;
+        if (!paper.pools?.length) return insertItems(paper, action.items, action.target);
         const existing = new Set(paper.items.map((item) => item.docId));
-        const added = next.items.filter((item) => !existing.has(item.docId)).map((item) => item.docId);
-        return added.length ? assignPool(next, added, action.target.poolId, action.target.beforeDocId) : paper;
+        const added = new Set(action.items.map((item) => item.docId).filter((pid) => !existing.has(pid)));
+        if (!added.size) return paper;
+        // Re-adding a removed question uses the selected destination, even if an old pool still references it.
+        const pools = paper.pools.map((pool) => ({ ...pool, pids: pool.pids.filter((pid) => !added.has(pid)) }));
+        const next = insertItems({ ...paper, pools }, action.items, action.target);
+        return action.target.poolId ? assignPool(next, [...added], action.target.poolId, action.target.beforeDocId) : next;
       });
     case 'move':
       return applyPaper(state, (paper) => {
@@ -151,6 +155,12 @@ export function composeReducer(state: ComposeState, action: ComposeAction): Comp
       return applyPaper(state, (paper) => editPool(paper, action.id, action.patch));
     case 'removePool':
       return applyPaper(state, (paper) => removePool(paper, action.id));
+    case 'removeMissingCandidates':
+      return applyPaper(state, (paper) => {
+        const available = new Set(paper.items.map((item) => item.docId));
+        const pools = paper.pools?.map((pool) => ({ ...pool, pids: pool.pids.filter((pid) => available.has(pid)) }));
+        return { ...paper, pools };
+      });
     case 'assignPool':
       return applyPaper(state, (paper) => assignPool(paper, [action.docId], action.id));
     case 'selectMany':

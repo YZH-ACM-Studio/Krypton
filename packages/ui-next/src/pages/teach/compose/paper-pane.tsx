@@ -34,7 +34,7 @@ import {
 } from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
 import { PaperHintSelect } from './paper-hint-select';
-import { convertQuotas, poolName, poolSections, poolShortages } from '../paper-pools';
+import { convertQuotas, mixedPoolMessage, poolName, poolRepairs, poolSections, poolShortages } from '../paper-pools';
 
 const HEADER_CLASS = 'flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line-subtle px-4 py-3 text-sm tabular';
 const SCORE_MIN = 1;
@@ -48,7 +48,8 @@ const QUOTA_ALERT = '打开了随机抽题，但每组都是 0 道。';
 const MIXED_BADGE = '抽题时本组必须同分';
 const EXCEEDS_BADGE = '抽题数超过题数';
 
-function targetSummary(paper: PaperState): string {
+function targetSummary(paper: PaperState, hasMixedPool: boolean): string {
+  if (hasMixedPool) return '请统一随机池分值';
   const range = configuredPaperRange(paper);
   if (!range) return '请补足抽题数量';
   const { min, max } = range;
@@ -73,6 +74,7 @@ export function PaperPane({
   const hint = footerHint(paper);
   const quotaInvalid = paperIssues(paper).some((issue) => issue.issue === 'quota_invalid');
   const shortages = poolShortages(paper);
+  const repairs = poolRepairs(paper);
   const driftedItems = paperIsScored(paper) ? paper.items.filter((item) => itemHasRawMaxDrift(item) && !item.syncRawMax) : [];
   return (
     <section aria-label="试卷" className="flex h-full min-h-0 flex-col">
@@ -92,7 +94,7 @@ export function PaperPane({
                 onCommit={(target) => dispatch({ type: 'setTarget', target })}
               />
               <span aria-live="polite" className="text-fg-muted tabular">
-                {targetSummary(paper)}
+                {targetSummary(paper, repairs.mixed.length > 0)}
               </span>
             </div>
           ) : null}
@@ -115,6 +117,15 @@ export function PaperPane({
             </Alert>
           ) : null}
           {quotaInvalid ? <Alert tone="warning">{QUOTA_ALERT}</Alert> : null}
+          {repairs.missing > 0 ? (
+            <Alert
+              tone="warning"
+              action={<Button type="button" size="sm" variant="secondary" disabled={state.locked} onClick={() => dispatch({ type: 'removeMissingCandidates' })}>清理失效引用</Button>}
+            >
+              随机池引用了已移出题单的 {repairs.missing} 道题。请清理引用后保存，现有题目和分值会保留。
+            </Alert>
+          ) : null}
+          {repairs.mixed.length ? <Alert tone="warning">{mixedPoolMessage(repairs.mixed)}</Alert> : null}
           {drawModeLocked ? (
             <Alert tone="info">已有学生开卷，不能切换抽题方式。剔题时可一并调整抽题数，已发试卷不会重抽。</Alert>
           ) : null}
@@ -347,7 +358,7 @@ function GroupHeader({
     : paper.setCodePolicy !== undefined ? groupPointTotal(paper, kind, activeItems)
       : uniform !== null && draw ? roundPaperPoints(quota * uniform) : roundPaperPoints(sumScores(activeItems));
   const issues = paperIssues(paper).filter((issue) => issue.kind === kind);
-  const mixed = issues.some((issue) => issue.issue === 'mixed_scores_in_draw');
+  const mixed = !fixed && issues.some((issue) => issue.issue === 'mixed_scores_in_draw');
   const exceeds = issues.some((issue) => issue.issue === 'quota_exceeds_pool');
   return (
     <div className={HEADER_CLASS}>
@@ -401,7 +412,8 @@ function PoolHeader({ pool, items, rounds, locked, dispatch }: {
   const first = items[0];
   const name = poolName(pool);
   const active = items.filter((item) => !item.excluded).length;
-  const subtotal = first?.score != null && active >= pool.count ? roundPaperPoints(first.score * pool.count) : '—';
+  const poolScore = first && items.every((item) => item.score === first.score) ? first.score : null;
+  const subtotal = poolScore != null && active >= pool.count ? roundPaperPoints(poolScore * pool.count) : '—';
   async function remove() {
     if (items.length && !await confirmDialog(`移除「${name}」后，池内 ${items.length} 道题将移入固定题区并保留分值。`, {
       title: '移除随机池？', confirmLabel: '移入固定题区',
@@ -439,7 +451,7 @@ function PoolHeader({ pool, items, rounds, locked, dispatch }: {
           {'每题 '}
           <CommitNumber
             label={`${name}每题分值`}
-            value={first.score}
+            value={poolScore}
             live
             disabled={locked}
             allow={validPaperPoints}

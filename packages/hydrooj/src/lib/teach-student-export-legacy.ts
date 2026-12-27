@@ -1,8 +1,7 @@
 import yaml from 'js-yaml';
 import { ObjectId } from 'mongodb';
 import {
-    EXAM_ATTEMPT_PENDING_STATUSES, isExamPaperDrawEnabled, LEGACY_CONTEST_RULES, paperProblemMaximum, proveLegacyRound,
-    resolveExamPaperPids, scaleByContestProblemScore, STATUS,
+    EXAM_ATTEMPT_PENDING_STATUSES, LEGACY_CONTEST_RULES, paperProblemMaximum, proveLegacyRound, scaleByContestProblemScore, STATUS,
     type TeachExportProblem, type TeachExportStudent, type TeachStudentExportRequest,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
@@ -13,7 +12,7 @@ import { coll as draftCollection, type PaperDraft } from '../model/paper-draft';
 import record from '../model/record';
 import { examStatusAcceptsJournalRid } from './exam-paper';
 import { restoreIssuedStatements } from './issued-paper';
-import { resolveLegacyIssuedPids } from './legacy-paper-start';
+import { legacyPaperOrder } from './legacy-paper-start';
 import { canonicalJson } from './homework-kind-submit';
 import { legacyCodeScoreBreakdown, setRecordAcceptedAt } from './set-judged-attempts';
 import type { TeachParticipant } from './teach-participants';
@@ -221,8 +220,7 @@ function readRound(input: Parameters<typeof proveLegacyRound>[0], tdoc: Tdoc, st
         const round = proveLegacyRound(input);
         if (!round) return null;
         if (preview) return { round, pids: [] };
-        const expected = resolveExamPaperPids(tdoc, status);
-        return { round, pids: resolveLegacyIssuedPids(expected, status, isExamPaperDrawEnabled(tdoc)) };
+        return { round, pids: legacyPaperOrder(tdoc, status) };
     } catch (error) {
         if (!(error instanceof TypeError)) throw error;
         logger.error('legacy export domain=%s tid=%s uid=%d stage=restore-paper reason=%s',

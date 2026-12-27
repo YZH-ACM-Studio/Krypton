@@ -45,6 +45,8 @@ import { ContestClientFinishedError, ContestNotAttendedError, ContestNotFoundErr
 import type { Tdoc } from '../interface';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { captureLegacyPaper, startLegacyClock } from '../lib/legacy-paper-start';
+import type { IssuedViews } from '../lib/issued-paper';
+import { workspaceEdition } from '../lib/issued-workspace';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
@@ -181,8 +183,9 @@ export function projectAndAbsolutizeStudentPdict(
     pdict: Record<string | number, Record<string, unknown>>,
     tid: ObjectId | string,
     practice = false,
+    views?: IssuedViews,
 ): Record<string, Record<string, unknown>> {
-    const projected = projectStudentPdict(pdict);
+    const projected = projectStudentPdict(pdict, views);
     for (const pdoc of Object.values(projected)) {
         if (typeof pdoc.content === 'string') {
             pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, pdoc, tid, practice);
@@ -1015,11 +1018,11 @@ class PaperLayoutHandler extends PaperBaseHandler {
         return this.request.method === 'get';
     }
 
-    private renderWorkspace(tdoc: Tdoc, workspace: SetWorkspace, pdict: Record<number, Record<string, unknown>>) {
+    private renderWorkspace(tdoc: Tdoc, workspace: SetWorkspace, pdict: Record<number, Record<string, unknown>>, views?: IssuedViews) {
         this.response.template = 'exam_paper.html';
         this.response.body = setWorkspaceResponse(tdoc, {
             workspace,
-            workspaceProblems: workspace.locked === null ? projectAndAbsolutizeStudentPdict(this, pdict, this.tid) : {},
+            workspaceProblems: workspace.locked === null ? projectAndAbsolutizeStudentPdict(this, pdict, this.tid, false, views) : {},
             langRange: workspaceCodeLangRange(),
         });
     }
@@ -1030,9 +1033,10 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const paperStarted = isExamPaperStarted(this.tsdoc);
         const paperFinalized = isExamPaperFinalized(this.tsdoc);
         const canViewPaper = (!this.clientOnlyView || contest.isDone(this.tdoc)) && (paperStarted || this.examPaperAdminPreview);
-        const paperPids = canViewPaper ? examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAdminPreview) : [];
+        const visible = canViewPaper ? examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAdminPreview) : [];
+        const { pids: paperPids, views } = await workspaceEdition(this.tdoc, this.user._id, this.examPaperAdminPreview ? null : this.tsdoc, null, visible);
         const pdict = await this.getProblemDict(paperPids);
-        const rows = paperPids.flatMap((pid) => pdict[pid] ? [workspaceProblemInput(pid, pdict[pid])] : []);
+        const rows = paperPids.flatMap((pid) => pdict[pid] ? [workspaceProblemInput(pid, pdict[pid], views)] : []);
         const workspaceProblemRows = await scoreWorkspaceProblems(ProblemModel, this.domain._id, this.tdoc, rows);
         const now = new Date();
         const mode: SetWorkspace['mode'] = await boundPaperClientSession(this)
@@ -1104,7 +1108,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
             }),
         });
         workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
-        this.renderWorkspace({ ...formal, endAt: examPaperPersonalEnd(formal, this.tsdoc) }, workspace, pdict);
+        this.renderWorkspace({ ...formal, endAt: examPaperPersonalEnd(formal, this.tsdoc) }, workspace, pdict, views);
     }
 
     async getConfigured() {
@@ -1118,8 +1122,9 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const official = mode === 'preview' || postContestViewClosed ? null
             : await loadSetStudentState(this.tdoc, this.user._id, this.officialTeam?.teamId, now);
         const pids: number[] = mode === 'preview' ? this.tdoc.pids : official?.pids ?? [];
+        const { views } = await workspaceEdition(this.tdoc, this.user._id, this.tsdoc, official?.round, pids);
         const pdict = await this.getProblemDict(pids);
-        const rows = pids.map((pid) => workspaceProblemInput(pid, pdict[pid]));
+        const rows = pids.map((pid) => workspaceProblemInput(pid, pdict[pid], views));
         const problems = await scoreWorkspaceProblems(ProblemModel, domainId, this.tdoc, rows);
         const kind = config.purpose === 'exam' ? 'paper' : config.purpose;
         const canManage = canManageWorkspaceContainer(this.user, this.tdoc);
@@ -1151,7 +1156,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
             }),
         });
         if (config.purpose !== 'contest') workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
-        this.renderWorkspace(this.tdoc, workspace, pdict);
+        this.renderWorkspace(this.tdoc, workspace, pdict, views);
     }
 }
 
@@ -1764,8 +1769,9 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
             pdict[pid] = pdoc;
         }));
     }
-    const projected = open ? projectAndAbsolutizeStudentPdict(handler, pdict, tdoc.docId) : {};
-    const rows = pids.filter((pid) => pdict[pid]).map((pid) => workspaceProblemInput(pid, pdict[pid]));
+    const edition = await workspaceEdition(tdoc, handler.user._id, manager ? null : tsdoc, null, open ? pids : []);
+    const projected = open ? projectAndAbsolutizeStudentPdict(handler, pdict, tdoc.docId, false, edition.views) : {};
+    const rows = edition.pids.filter((pid) => pdict[pid]).map((pid) => workspaceProblemInput(pid, pdict[pid], edition.views));
     const problems = await scoreWorkspaceProblems(ProblemModel, domainId, tdoc, rows);
     const now = new Date();
     const showRanking = (await contest.canShowScoreboardForUser.call(handler, tdoc, true));
@@ -1912,7 +1918,8 @@ class ExamModeEntryHandler extends Handler {
             );
         }
 
-        const projectedPdict = projectAndAbsolutizeStudentPdict(this, pdict, tdoc.docId);
+        const edition = await workspaceEdition(tdoc, this.user._id, previewMode ? null : tsdoc, null, hideProblemsBeforeStart ? [] : tdoc.pids);
+        const projectedPdict = projectAndAbsolutizeStudentPdict(this, pdict, tdoc.docId, false, edition.views);
         const now = new Date();
         const mode: SetWorkspace['mode'] = previewMode ? 'preview' : 'client';
         const teachType = teachTypeOfContestRule(tdoc.rule);
@@ -1934,14 +1941,14 @@ class ExamModeEntryHandler extends Handler {
         const contestPids = (Array.isArray(tdoc.pids) ? tdoc.pids : []).filter((pid: unknown): pid is number => (
             typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0
         ));
-        const visiblePids = contestPids.filter((pid) => pdict[pid]);
+        const visiblePids = edition.pids.filter((pid) => pdict[pid]);
         const rows = hideProblemsBeforeStart
             ? contestPids.map((pid) => ({
                 pid,
                 title: '',
                 kind: 'programming' as const,
             }))
-            : visiblePids.map((pid) => workspaceProblemInput(pid, pdict[pid]));
+            : visiblePids.map((pid) => workspaceProblemInput(pid, pdict[pid], edition.views));
         const workspaceProblemRows = await scoreWorkspaceProblems(ProblemModel, authoritativeDomainId, tdoc, rows);
         const messages = workspaceMessages(
             await contest.getMultiClarification(authoritativeDomainId, tdoc.docId, this.user._id),

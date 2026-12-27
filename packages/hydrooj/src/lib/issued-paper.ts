@@ -7,7 +7,7 @@ import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { settleDomainCleanupOperations } from '../model/domain-lifecycle-boundary';
 import db from '../service/db';
-import { loadExportProblems } from './teach-student-export-content';
+import { loadExportProblems, type IssuedView } from './teach-student-export-content';
 
 const logger = new Logger('issued-paper');
 const collection = () => db.collection<Statement>('contest.issuedStatements');
@@ -32,11 +32,12 @@ interface Statement {
     displayPid?: string;
     statement: string;
     options: string[] | null;
+    view?: IssuedView;
 }
 
 function editionId(doc: Omit<Statement, '_id'>) {
     return createHash('sha256').update(JSON.stringify([
-        doc.domainId, doc.tid, doc.pid, doc.kind, doc.title, doc.displayPid, doc.statement, doc.options,
+        doc.domainId, doc.tid, doc.pid, doc.kind, doc.title, doc.displayPid, doc.statement, doc.options, ...(doc.view ? [doc.view] : []),
     ])).digest('hex');
 }
 
@@ -45,9 +46,10 @@ export async function captureIssuedStatements(tdoc: Tdoc, pids: number[]): Promi
     const questions = await loadExportProblems(tdoc, pids, true, true);
     const versions: Record<number, string> = {};
     const editions = Array.from(questions, ([pid, question]) => {
-        const { kind, title, displayPid, statement, options } = question;
+        const { kind, title, displayPid, statement, options, view } = question;
+        if (!view) invalid(tdoc, pid);
         const edition = {
-            domainId: tdoc.domainId, tid: tdoc.docId, pid, kind, title, ...(displayPid ? { displayPid } : {}), statement, options,
+            domainId: tdoc.domainId, tid: tdoc.docId, pid, kind, title, ...(displayPid ? { displayPid } : {}), statement, options, view,
         };
         const _id = editionId(edition);
         versions[pid] = _id;
@@ -75,7 +77,33 @@ interface IssuedPaper {
 
 function invalid(tdoc: Tdoc, pid: number): never {
     logger.error('missing or inconsistent statement domain=%s tid=%s pid=%d', tdoc.domainId, tdoc.docId, pid);
-    throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的原卷题面版本缺失或不一致，无法导出完整答卷。`);
+    throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的原卷题面版本缺失或不一致，请联系老师核对试卷。`);
+}
+
+export type IssuedViews = ReadonlyMap<number, { title: string; kind: ProblemKind; view: IssuedView }>;
+
+/** A workspace only restores questions already authorized for that student and round. */
+export async function loadIssuedViews(tdoc: Tdoc, versions: Record<number, string>, pids: number[]): Promise<IssuedViews> {
+    const ids = pids.map((pid) => {
+        const id = isPlainObject(versions) && versions[pid];
+        if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) invalid(tdoc, pid);
+        return id;
+    });
+    const docs = await collection().find({ domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: ids } }).toArray();
+    const byId = new Map(docs.map((doc) => [doc._id, doc]));
+    // Earlier editions only contain Word text. Reuse live descriptors only when the whole
+    // visible statement, option order and file versions still match.
+    const older = docs.filter((doc) => doc.view === undefined).map((doc) => doc.pid);
+    const live = older.length ? await loadExportProblems(tdoc, older, true, true) : null;
+    return new Map(pids.map((pid, i) => {
+        const doc = byId.get(ids[i]);
+        if (!doc || doc.pid !== pid || editionId(doc) !== ids[i]) invalid(tdoc, pid);
+        const current = live?.get(pid);
+        const view = doc.view ?? (current && current.kind === doc.kind && current.statement === doc.statement
+            && JSON.stringify(current.options) === JSON.stringify(doc.options) ? current.view : undefined);
+        if (!view || typeof view.content !== 'string') invalid(tdoc, pid);
+        return [pid, { title: doc.title, kind: doc.kind, view }];
+    }));
 }
 
 /** Both exports use issued titles. A grade-only query never reads a statement, options or code. */

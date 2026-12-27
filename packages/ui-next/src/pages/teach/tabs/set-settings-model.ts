@@ -1,5 +1,7 @@
 import { currentDeadlineTerms, parseSetSettings, type SetDeadlineTerms, type SetSettings } from '@hydrooj/common';
 import { parseGroupRefOptions, type GroupRefOption } from '@/components/teach/group-ref-picker';
+import { getJson } from '../api';
+import { parseTeachWorkbenchPayload } from '../model';
 
 export const CONTEST_DEFAULTS = {
   allowVirtual: true,
@@ -58,6 +60,15 @@ export interface SettingsResponse {
   schools: SettingsSchoolOption[];
   audience?: SetAudienceState;
   legacyAssign: string[];
+}
+
+export async function readCurrentWorkbench(type: string, id: string, settings?: SettingsResponse) {
+  const latest = parseTeachWorkbenchPayload(await getJson(`/teach/${type}/${id}`, '无法读取最新题单。'));
+  if (latest.container.type !== type || latest.container.id !== id) throw new Error('题目集已变化，请重新打开工作台。');
+  if (settings && (latest.paper.revision !== settings.revision || latest.container.setCodePolicy !== settings.settings.codePolicy)) {
+    throw new Error('读取期间题单再次变化，请重新读取设置。');
+  }
+  return latest;
 }
 
 export interface LateTier {

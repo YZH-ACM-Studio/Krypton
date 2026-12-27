@@ -114,6 +114,68 @@ describe('named random pools in the paper editor', () => {
     expect(() => paperFromPayload({ ...payload, drawPools: [{ ...pool, pids: [1, 2] }] }, container)).toThrow('score_mixed');
   });
 
+  it('lets a teacher repair a draft with lost marks and a removed candidate without guessing a score', async () => {
+    const problems = [item(1, 100), item(2, 50)].map((row) => ({ ...row, mine: true, difficulty: null }));
+    const pool = { id: 'x', name: '数组', kind: 'single' as const, pids: [3, 1, 2], count: 1 };
+    const payload = { revision: 5, target: null, problems, stages: null, examPaperQuotas: null, drawPools: [pool] };
+    const container = { type: 'exam', rule: 'contest', setCodePolicy: 'highest', setPublication: 'draft' } as const;
+    const mixed = paperFromPayload({ ...payload, drawPools: [{ ...pool, pids: [1, 2] }] }, container);
+    expect(paperIssues(mixed)).toMatchObject([{ issue: 'mixed_scores_in_draw' }]);
+    const initial = paperFromPayload(payload, container);
+    expect(paperScores(initial)).toEqual({ 1: 100, 2: 50 });
+    expect(paperFullScore(initial)).toBeNull();
+    await expect(saveComposition({ type: 'exam', current: initial, id: 'abc' })).rejects.toThrow('不能保存');
+    const preview = render(<PaperView state={initial} activeKind="single" onActiveKindChange={vi.fn()} />);
+    expect(screen.getByText(/「数组」.*分值不一致/)).toBeVisible();
+    expect(screen.queryByText('每题 100 分')).toBeNull();
+    preview.unmount();
+
+    let edited = initial;
+    function Editor() {
+      const [state, dispatch] = useReducer(composeReducer, initialComposeState(initial, 'upcoming'));
+      edited = state.current;
+      return <DndContext><PaperPane state={state} dispatch={dispatch} /></DndContext>;
+    }
+    const user = userEvent.setup();
+    render(<Editor />);
+    expect(screen.getByText(/「数组」.*分值不一致/)).toBeVisible();
+    expect(screen.getByLabelText('数组每题分值')).toHaveValue(null);
+    await user.click(screen.getByRole('button', { name: '清理失效引用' }));
+    expect(paperIssues(edited)).toMatchObject([{ issue: 'mixed_scores_in_draw' }]);
+    await expect(saveComposition({ type: 'exam', current: edited, id: 'abc' })).rejects.toThrow('不能保存');
+    expect(api.postForm).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('数组每题分值'), { target: { value: '100' } });
+    expect(paperIssues(edited)).toEqual([]);
+    expect(paperFullScore(edited)).toBe(100);
+    expect(await saveComposition({ type: 'exam', current: edited, id: 'abc' })).toBe(6);
+    const sent = JSON.parse(api.postForm.mock.calls[0]![1].get('paperEdit')!);
+    expect(sent).toMatchObject({ points: { 1: 100, 2: 100 }, pools: [{ ...pool, pids: [1, 2] }] });
+    expect(() => paperFromPayload(payload, { ...container, setPublication: 'published' })).toThrow('membership');
+    expect(() => paperFromPayload({ ...payload, drawPools: [{ ...pool, kind: 'multi' }] }, container)).toThrow('membership');
+  });
+
+  it('keeps a draft repair pending across unrelated edits until cleanup is explicitly accepted', () => {
+    const pool = { id: 'x', name: '数组', kind: 'single' as const, pids: [3, 1], count: 1 };
+    const problems = [{ ...item(1, 10), mine: true, difficulty: null }];
+    const initial = paperFromPayload({ revision: 5, target: null, problems, stages: null, examPaperQuotas: null, drawPools: [pool] },
+      { type: 'exam', rule: 'contest', setCodePolicy: 'highest', setPublication: 'draft' });
+    expect(paperIssues(initial)).toHaveLength(1);
+    expect(paperChangeCount(initial, initial)).toBe(0);
+    const added = edit(initial, { type: 'add', items: [item(4, 10)], target });
+    expect(paperIssues(added)).toHaveLength(1);
+    const cleaned = edit(initial, { type: 'removeMissingCandidates' });
+    expect(paperIssues(cleaned)).toEqual([]);
+    expect(paperChangeCount(initial, cleaned)).toBe(1);
+    expect(cleaned.pools?.[0]?.pids).toEqual([1]);
+    const restored = edit(initial, { type: 'add', items: [item(3, 20)], target });
+    expect(restored.pools?.[0]?.pids).toEqual([1]);
+    expect(paperIssues(restored)).toEqual([]);
+    expect(paperScores(restored)).toEqual({ 1: 10, 3: 20 });
+    const restoredToPool = edit(initial, { type: 'add', items: [item(3, 20)], target: { ...target, poolId: 'x' } });
+    expect(restoredToPool.pools?.[0]?.pids).toEqual([1, 3]);
+    expect(paperScores(restoredToPool)).toEqual({ 1: 10, 3: 10 });
+  });
+
   it('keeps old quota draws intact and requires an explicit lossless conversion', () => {
     const old: PaperState = { ...paper(), pools: undefined, quotas: { single: 1 }, items: [item(1, 3), item(2, 4)] };
     expect(paperQuotas(old)).toEqual({ single: 1 });

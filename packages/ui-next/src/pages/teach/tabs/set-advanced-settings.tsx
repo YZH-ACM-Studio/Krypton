@@ -44,6 +44,7 @@ import {
   draftOf,
   localDate,
   parseResponse,
+  readCurrentWorkbench,
   settingsRequest,
   type SettingsDraft,
   type SettingsResponse,
@@ -505,10 +506,12 @@ function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): Au
 export function SetSettingsTab({
   payload,
   onSaved,
+  onRefresh,
   onNavigateTab,
 }: {
   payload: TeachWorkbenchPayload;
   onSaved?: (result: SettingsResponse) => void;
+  onRefresh?: (payload: TeachWorkbenchPayload) => void;
   onNavigateTab?: (tab: TeachTab) => void;
 }) {
   const { setTabDirty } = useWorkbenchDirty();
@@ -520,6 +523,7 @@ export function SetSettingsTab({
       workbench={payload}
       onDirtyChange={onDirtyChange}
       onSaved={onSaved}
+      onRefresh={onRefresh}
       onNavigateTab={onNavigateTab}
     />
   );
@@ -531,11 +535,13 @@ export function SetAdvancedSettings({
   onDirtyChange,
   workbench,
   onSaved,
+  onRefresh,
   onNavigateTab,
 }: {
   type: string;
   id: string;
   workbench?: TeachWorkbenchPayload;
+  onRefresh?: (payload: TeachWorkbenchPayload) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onSaved?: (result: SettingsResponse) => void;
   onNavigateTab?: (tab: TeachTab) => void;
@@ -550,6 +556,7 @@ export function SetAdvancedSettings({
   const [saving, setSaving] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const activeRequest = useRef(false);
+  const clearPointsRevision = useRef<number | null>(null);
   const mounted = useRef(true);
   const loadedRef = useRef(loaded);
   const draftRef = useRef(draft);
@@ -580,10 +587,16 @@ export function SetAdvancedSettings({
     setDeadlineDraft(null);
     setDeadlineError(null);
     setError(null);
+    clearPointsRevision.current = null;
     getJson(`/teach/${type}/${id}/set-settings`, '无法读取题目集设置。')
-      .then((raw) => {
+      .then(async (raw) => {
         const result = parseResponse(raw);
         if (cancelled) return;
+        if (workbench && result.settings.codePolicy !== 'acm' && workbench.paper.revision !== result.revision) {
+          const current = await readCurrentWorkbench(type, id, result);
+          if (cancelled) return;
+          onRefresh?.(current);
+        }
         setLoaded(result);
         setDraft(draftOf(result));
         setDeadlineDraft({ late: result.settings.late, tiers: tiersOf(result.settings) });
@@ -646,7 +659,12 @@ export function SetAdvancedSettings({
       const request = action === 'repairDraw'
         ? { expectedRevision: initial.revision, settings: { ...initial.settings, draw: disabledDraw() } }
         : settingsRequest(candidate, initial);
-      const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, request, '保存失败'));
+      const confirmClearPointsRevision = initial.settings.codePolicy !== 'acm' && candidate.settings.codePolicy === 'acm'
+        ? clearPointsRevision.current : null;
+      const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, {
+        ...request,
+        ...(confirmClearPointsRevision !== null ? { confirmClearPointsRevision } : {}),
+      }, '保存失败'));
       if (!mounted.current) return;
       if (action === 'repairDraw' && (response.revision <= initial.revision || response.settings.codePolicy !== 'acm' || response.settings.draw.enabled)) {
         throw new Error('服务器未确认关闭随机抽题，请重新读取设置。');
@@ -757,6 +775,7 @@ export function SetAdvancedSettings({
     );
   }
   const current = draft.settings;
+  const hasWithdrawn = workbench?.paper.problems.some((problem) => problem.excluded);
   const basic = draft.basic;
   const feedback = current.feedback;
   const retake = current.retake;
@@ -769,11 +788,28 @@ export function SetAdvancedSettings({
     update({ ...draft!, settings: next });
   }
   async function changeCodePolicy(codePolicy: SetSettings['codePolicy']) {
-    if (codePolicy === 'acm' && workbench && (workbench.paper.problems.length || workbench.paper.target != null)) {
-      const confirmed = await confirmDialog('切换后会清除卷面配分和目标总分。切回按分数计分时需要重新配分。', {
-        title: '切换到 ACM 计分？', confirmLabel: '切换到 ACM', destructive: true,
-      });
-      if (!confirmed || !mounted.current) return;
+    const initial = loadedRef.current;
+    if (!initial) return;
+    clearPointsRevision.current = null;
+    if (codePolicy === 'acm' && initial.settings.codePolicy !== 'acm') {
+      try {
+        const source = workbench?.paper.revision === initial.revision ? workbench : await readCurrentWorkbench(type, id, initial);
+        if (!mounted.current || loadedRef.current !== initial) return;
+        if (source !== workbench) onRefresh?.(source);
+        const { problems, target } = source.paper;
+        if (problems.some((problem) => problem.excluded)) throw new Error('请先在组卷页恢复已剔除的题目，或将其移出题单。');
+        if (problems.length || target != null) {
+          const targetText = target != null ? `和目标总分 ${target} 分` : '';
+          const confirmed = await confirmDialog(`切换后会清除当前 ${problems.length} 道题的卷面配分${targetText}。切回按分数计分时需要重新配分。`, {
+            title: '切换到 ACM 计分？', confirmLabel: '切换到 ACM', destructive: true,
+          });
+          if (!confirmed || !mounted.current || loadedRef.current !== initial) return;
+          clearPointsRevision.current = initial.revision;
+        }
+      } catch (caught) {
+        if (mounted.current) setError(errorText(caught));
+        return;
+      }
     }
     const latest = draftRef.current;
     if (latest) update({ ...latest, settings: { ...latest.settings, codePolicy } });
@@ -1046,7 +1082,7 @@ export function SetAdvancedSettings({
                 value={current.codePolicy}
                 values={SET_CODE_POLICIES}
                 labels={CODE_LABELS}
-                disabledValue={current.draw.enabled ? 'acm' : undefined}
+                disabledValue={current.draw.enabled || hasWithdrawn || saving ? 'acm' : undefined}
                 onChange={(codePolicy) => { void changeCodePolicy(codePolicy); }}
               />
               <Choice
@@ -1058,9 +1094,11 @@ export function SetAdvancedSettings({
               />
               <NumberField label="及格线（分，留空不设）" value={retake.passScore} min={1} onChange={(passScore) => patchRetake({ passScore })} />
             </div>
-            {current.draw.enabled ? (
+            {current.draw.enabled || hasWithdrawn ? (
               <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-fg-muted">
-                切换到 ACM 计分前，请在「编辑题目」中关闭随机抽题并保存。
+                {current.draw.enabled
+                  ? '切换到 ACM 计分前，请在「编辑题目」中关闭随机抽题并保存。'
+                  : '切换到 ACM 计分前，请在「编辑题目」中恢复已剔除的题目，或将其移出题单。'}
                 {onNavigateTab ? (
                   <Button type="button" variant="secondary" size="sm" onClick={() => onNavigateTab('problems')}>
                     前往题目

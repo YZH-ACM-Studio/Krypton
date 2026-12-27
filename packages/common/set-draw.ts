@@ -34,6 +34,39 @@ export function formatSetDrawShortages(shortages: readonly SetDrawShortage[]): s
     }).join('');
 }
 
+/** Old drafts can lose a candidate or its assigned marks when changing scoring policies. */
+export function inspectSetDrawPools(
+    pools: readonly SetDrawPool[],
+    allPids: readonly number[],
+    kinds: ReadonlyMap<number, ProblemKind>,
+    scores: Readonly<Record<number, unknown>>,
+) {
+    const present = new Set(allPids);
+    if (present.size !== allPids.length) throw new TypeError('set_config_draw_membership');
+    const assigned = new Set<number>();
+    const missing = new Set<number>();
+    const mixed = new Set<string>();
+    for (const pool of pools) {
+        let points: number | undefined;
+        for (const pid of pool.pids) {
+            if (assigned.has(pid)) throw new TypeError('set_config_draw_membership');
+            assigned.add(pid);
+            if (!present.has(pid)) {
+                missing.add(pid);
+                continue;
+            }
+            if (kinds.get(pid) !== pool.kind) throw new TypeError('set_config_draw_membership');
+            const value = scores[pid];
+            if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+                throw new TypeError('set_config_draw_score_mixed');
+            }
+            if (points !== undefined && points !== value) mixed.add(pool.id);
+            points = value;
+        }
+    }
+    return { missing, mixed };
+}
+
 /** Validate against the entire paper on edit, including questions withdrawn from future draws. */
 export function assertSetDrawPools(
     pools: readonly SetDrawPool[],
@@ -41,19 +74,9 @@ export function assertSetDrawPools(
     kinds: ReadonlyMap<number, ProblemKind>,
     scores: Readonly<Record<number, unknown>>,
 ): void {
-    const unassigned = new Set(allPids);
-    if (unassigned.size !== allPids.length) throw new TypeError('set_config_draw_membership');
-    for (const pool of pools) {
-        let points: number | undefined;
-        for (const pid of pool.pids) {
-            if (!unassigned.delete(pid) || kinds.get(pid) !== pool.kind) throw new TypeError('set_config_draw_membership');
-            const value = scores[pid];
-            if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (points !== undefined && points !== value)) {
-                throw new TypeError('set_config_draw_score_mixed');
-            }
-            points = value;
-        }
-    }
+    const { missing, mixed } = inspectSetDrawPools(pools, allPids, kinds, scores);
+    if (missing.size) throw new TypeError('set_config_draw_membership');
+    if (mixed.size) throw new TypeError('set_config_draw_score_mixed');
 }
 
 export function setDrawCount(draw: SetDraw, activePids: readonly number[]): number {

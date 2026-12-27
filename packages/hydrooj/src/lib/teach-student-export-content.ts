@@ -3,14 +3,25 @@ import {
     type ProblemKind, type TeachExportStudent,
 } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
-import type { Tdoc } from '../interface';
+import type { ProblemConfig, Tdoc } from '../interface';
+import { compileProgrammingStatement, programmingStatementClientView, type ProgrammingStatementClientView } from './programming-statement';
 import problem from '../model/problem';
 import { bindIssuedPaperFiles } from './issued-paper-files';
 import { setProblemFact } from './set-problem-fact';
 import { publicStatement } from './teach-paper-statement';
 import type { TeachParticipant } from './teach-participants';
 
+// Only the public descriptors returned by getList may enter an edition. The teacher document
+// is formatted for Word and cannot reconstruct the interactive question keys or code regions.
+export interface IssuedView {
+    content: string;
+    questions?: ProblemConfig['questions'];
+    surface?: NonNullable<ProblemConfig['template']>['surface'];
+    programmingStatementView?: ProgrammingStatementClientView;
+}
+
 export interface ExportProblemInfo {
+    view?: IssuedView;
     title: string;
     displayPid?: string;
     kind: ProblemKind;
@@ -71,7 +82,7 @@ export async function loadExportProblems(
     const docs = await problem.getList(tdoc.domainId, ids, true, true, [
         'docId', 'pid', 'title', 'problemKind', 'config',
         ...(scope ? ['content'] as const : []),
-        ...(scope && capture ? ['domainId', 'reference', 'additional_file'] as const : []),
+        ...(scope && capture ? ['domainId', 'reference', 'additional_file', 'statementFormat', 'programmingStatement'] as const : []),
     ], true);
     const result = new Map<number, ExportProblemInfo>();
     for (const pid of ids) {
@@ -80,8 +91,21 @@ export async function loadExportProblems(
             throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的题面或评分配置缺失，无法导出。`);
         }
         const fact = setProblemFact(doc);
+        let view: IssuedView | undefined;
+        if (capture && scope) {
+            view = { content: doc.content };
+            if (doc.config.questions) view.questions = doc.config.questions;
+            if (doc.config.template) view.surface = doc.config.template.surface;
+            if (doc.statementFormat === 'structured-v1') {
+                if (compileProgrammingStatement(doc.programmingStatement) !== doc.content) {
+                    throw new ValidationError('content', null, localizedErrorText`结构化题面投影不一致`);
+                }
+                view.programmingStatementView = programmingStatementClientView(doc.programmingStatement, doc.config);
+            }
+        }
         result.set(pid, {
             ...fact,
+            ...(view ? { view } : {}),
             title: doc.title,
             ...(doc.pid ? { displayPid: doc.pid } : {}),
             rawMax: judgePointMaximum(fact.kind, doc.config),

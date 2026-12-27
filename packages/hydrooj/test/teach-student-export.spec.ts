@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, beforeEach, describe, it } from 'node:test';
 import { ObjectId, type Document } from 'mongodb';
 import { createDraftConfig, STATUS, type TeachStudentExport } from '@hydrooj/common';
@@ -78,7 +79,14 @@ function stub(path: string, exports: unknown) {
 }
 stub('service/server', { Handler: class {} });
 stub('service/db', { __esModule: true, default: { collection } });
-stub('model/set-round', { participantKey: (uid: number) => `u:${uid}` });
+stub('model/set-round', {
+    participantKey: (uid: number) => `u:${uid}`,
+    listRounds: async (domain: string, id: ObjectId, key: string) => {
+        assert.equal(domain, domainId);
+        assert.ok(tid.equals(id));
+        return tables['contest.rounds'].filter((round) => round.participantKey === key);
+    },
+});
 stub('model/record', { __esModule: true, default: { coll: collection('record') } });
 stub('model/problem', { __esModule: true, default: {
     async getList(_domain: string, pids: number[]) {
@@ -197,6 +205,59 @@ describe('teacher student export', () => {
         const [paper] = (await run({ kind: 'papers' })).students;
         assert.deepEqual(sheet.problems.map(({ title }) => title), paper.problems.map(({ title }) => title));
         assert.equal(sheet.problems[1].title, '题2');
+    });
+    it('uses the issued question and choice order on a resumed paper without exposing answers or code', async () => {
+        const { captureIssuedStatements, loadIssuedViews } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        const { projectStudentPdict } = require('../src/lib/student-pdict') as typeof import('../src/lib/student-pdict');
+        const doc = tdoc as import('../src/interface').Tdoc;
+        const versions = await captureIssuedStatements(doc, [2, 5]);
+        changed = true;
+        const current = { 2: { docId: 2, title: '已改名', problemKind: 'single', content: '已改题', config: {
+            type: 'objective', answers: { main: ['A', 100] }, options: { main: ['二', '一'] },
+        } } };
+        const archive = tables['contest.issuedStatements'];
+        assert.doesNotMatch(JSON.stringify(archive), /PRIVATE/);
+        const views = await loadIssuedViews(doc, versions, [2]);
+        const visible = projectStudentPdict(current, views);
+        assert.equal(visible[2].title, '题2');
+        assert.equal(visible[2].content, '图片 file://x.png');
+        assert.deepEqual(visible[2].config, {
+            type: 'objective', questions: [{ key: 'main', choices: ['一', '二'] }], options: { main: ['一', '二'] },
+        });
+        assert.equal(visible[5], undefined);
+        assert.equal(current[2].content, '已改题');
+        assert.equal(projectStudentPdict(current)[2].title, '已改名');
+        archive.find((entry) => entry.pid === 2)!.view.content = '被改写';
+        await assert.rejects(loadIssuedViews(doc, versions, [2]), ValidationError);
+        await assert.rejects(loadIssuedViews(doc, {}, [2]), ValidationError);
+    });
+    it('reads the open personal edition for single-question views without settling grades', async () => {
+        const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        const { restoreWorkspaceQuestion, workspaceEdition } = require('../src/lib/issued-workspace') as typeof import('../src/lib/issued-workspace');
+        const doc = tdoc as import('../src/interface').Tdoc;
+        const round = { state: 'open', participantKey: 'u:8', paperPids: [2], issuedStatements: await captureIssuedStatements(doc, [2]) };
+        tables['contest.rounds'].push(round);
+        changed = true;
+        const current = { docId: 2, title: '改后题名', problemKind: 'single', content: '已更换题面', config: {} };
+        await restoreWorkspaceQuestion(doc, 8, null, current);
+        assert.equal(current.title, '题2');
+        assert.equal(current.content, '图片 file://x.png');
+        await assert.rejects(restoreWorkspaceQuestion(doc, 8, null, { ...current, docId: 1 }), ValidationError);
+        await assert.rejects(workspaceEdition(doc, 8, null, { ...round, issuedStatements: null }, [2]), ValidationError);
+        assert.deepEqual(await workspaceEdition(doc, 8, null, { paperPids: [2] }, [2]), { pids: [2] });
+    });
+    it('checks old Word-only editions before using live descriptors', async () => {
+        const { captureIssuedStatements, loadIssuedViews } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        const doc = tdoc as import('../src/interface').Tdoc;
+        await captureIssuedStatements(doc, [2]);
+        const archived = tables['contest.issuedStatements'][0];
+        delete archived.view;
+        const { pid, kind, title, displayPid, statement, options } = archived;
+        archived._id = createHash('sha256').update(JSON.stringify([domainId, tid, pid, kind, title, displayPid, statement, options])).digest('hex');
+        const versions = { 2: archived._id };
+        assert.equal((await loadIssuedViews(doc, versions, [2])).get(2).view.content, '图片 file://x.png');
+        changed = true;
+        await assert.rejects(loadIssuedViews(doc, versions, [2]), ValidationError);
     });
     it('retains issued text and option order, marks older papers and rejects incomplete or damaged editions', async () => {
         const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');

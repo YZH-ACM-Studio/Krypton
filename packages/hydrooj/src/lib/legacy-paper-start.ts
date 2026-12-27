@@ -1,10 +1,30 @@
-import { isPlainObject, normalizeExamPaperPids, TEACH_SCORED_CONTEST_RULES } from '@hydrooj/common';
+import {
+    examPaperDurationMs, hasTeachPaperScores, isExamPaperDrawEnabled, isPlainObject, normalizeExamPaperPids, resolveExamPaperPids,
+    type ExamPaperStatusClock,
+} from '@hydrooj/common';
+import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 
-function hasIndividualPaper(tdoc: Tdoc) {
-    return !tdoc.setConfig && tdoc.participationMode !== 'team'
-        && (tdoc.rule === 'homework' || tdoc.rule === 'ledo' || TEACH_SCORED_CONTEST_RULES.includes(tdoc.rule));
+const logger = new Logger('legacy-paper-start');
+
+export function hasIndividualPaper(tdoc: Tdoc) {
+    return !tdoc.setConfig && tdoc.participationMode !== 'team' && hasTeachPaperScores(tdoc.rule);
+}
+
+/** Direct entry can serve the full statement before the participant visits the problem list. */
+export async function openLegacyPaperOnEntry(
+    domainId: string, tdoc: Tdoc, tsdoc: { attend?: number; startAt?: Date; endAt?: Date } | null | undefined,
+    uid: number, contest: Pick<typeof import('../model/contest'), 'isOngoing' | 'setStatus'>,
+) {
+    if (!hasIndividualPaper(tdoc) || tdoc.rule === 'exam' || tsdoc?.attend !== 1 || tsdoc.startAt || !contest.isOngoing(tdoc)) return false;
+    const duration = examPaperDurationMs(tdoc);
+    if (tdoc.rule === 'homework' && duration !== null) return false;
+    const { startAt } = await startLegacyClock(domainId, tdoc, uid, contest.setStatus);
+    tsdoc.startAt = startAt;
+    if (duration !== null) tsdoc.endAt = new Date(Math.min(+tdoc.endAt, +startAt + duration));
+    return true;
 }
 
 export async function captureLegacyPaper(domainId: string, tdoc: Tdoc, pids: number[]) {
@@ -33,6 +53,14 @@ export function resolveLegacyIssuedPids(
     return issued;
 }
 
+export function legacyPaperOrder(
+    tdoc: Tdoc, status: ExamPaperStatusClock & { issuedPaperPids?: unknown; issuedStatements?: unknown },
+) {
+    const drawn = tdoc.rule === 'exam' && isExamPaperDrawEnabled(tdoc);
+    const expected = drawn ? resolveExamPaperPids(tdoc, status) : normalizeExamPaperPids(tdoc.pids);
+    return resolveLegacyIssuedPids(expected, status, drawn);
+}
+
 /** Two entry points can open the same homework or contest concurrently. Only the first write owns the paper. */
 export async function startLegacyClock(
     domainId: string, tdoc: Tdoc, uid: number, setStatus: typeof import('../model/contest').setStatus,
@@ -42,9 +70,17 @@ export async function startLegacyClock(
         await setStatus(domainId, tdoc.docId, uid, { startAt });
         return { startAt, wroteStart: true };
     }
-    if (tdoc.rule === 'exam') throw new ValidationError('contest');
+    if (tdoc.domainId !== domainId || tdoc.rule === 'exam') throw new ValidationError('contest');
+    return withContestTeamReadBoundary(domainId, tdoc.docId, () => issueLegacyClock(domainId, tdoc, uid));
+}
+
+async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number) {
     const document = require('../model/document') as typeof import('../model/document');
-    const issued = await captureLegacyPaper(domainId, tdoc, tdoc.pids);
+    const live = await document.get(domainId, document.TYPE_CONTEST, tdoc.docId);
+    if (!live || !hasIndividualPaper(live) || live.rule !== tdoc.rule || live.pids.join(',') !== tdoc.pids.join(',')) {
+        throw new ValidationError('pids', null, localizedErrorText`试卷已修改，请刷新后重新进入。`);
+    }
+    const issued = await captureLegacyPaper(domainId, live, live.pids);
     const startAt = new Date();
     const scope = { domainId, docType: document.TYPE_CONTEST, docId: tdoc.docId, uid, attend: 1 };
     const unstarted = { ...scope, startAt: null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false } };
@@ -63,4 +99,21 @@ export async function startLegacyClock(
         throw new ValidationError('startAt', null, localizedErrorText`开卷状态已变化，请刷新后重新进入。`);
     }
     return { startAt: current.startAt, wroteStart: false };
+}
+
+/** Participant-facing status deliberately omits edition keys. Read them only for the same personal start. */
+export async function readLegacyWorkspaceEdition(tdoc: Tdoc, uid: number, startAt: Date) {
+    const document = require('../model/document') as typeof import('../model/document');
+    const status = await document.collStatus.findOne({
+        domainId: tdoc.domainId, docType: document.TYPE_CONTEST, docId: tdoc.docId, uid, startAt,
+    }, { projection: { issuedPaperPids: 1, issuedStatements: 1, examPaperPids: 1 } });
+    if (!status) throw new ValidationError('startAt', null, localizedErrorText`开卷状态已变化，请刷新后重新进入。`);
+    if (status.issuedPaperPids === undefined && status.issuedStatements === undefined) return null;
+    try {
+        return { paperPids: legacyPaperOrder(tdoc, { ...status, startAt }), issuedStatements: status.issuedStatements };
+    } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        logger.error('resume failed domain=%s tid=%s uid=%d reason=%s', tdoc.domainId, tdoc.docId, uid, error.message);
+        throw new ValidationError('paperPids', null, localizedErrorText`无法还原已发试卷的题单，请联系老师核对。`);
+    }
 }

@@ -548,10 +548,10 @@ const documentApi = {
     },
 };
 
+const liveUsers = new Map<number, TestActor>();
 const userApi = {
-    async getById(_domainId: string, uid: number) {
-        const uname = USER_NAMES[uid];
-        return uname ? { _id: uid, uname } : null;
+    async getById(domainId: string, uid: number) {
+        return domainId === DOMAIN ? liveUsers.get(uid) ?? null : null;
     },
     async getList(_domainId: string, uids: number[]) {
         const out: Record<number, { _id: number; uname: string }> = {};
@@ -716,6 +716,11 @@ beforeEach(() => {
     trainings.clear();
     problems.clear();
     systemStore.clear();
+    liveUsers.clear();
+    for (const uid of Object.keys(USER_NAMES).map(Number)) liveUsers.set(uid, makeActor(uid, []));
+    liveUsers.set(OWNER_UID, makeActor(OWNER_UID, [
+        PERM.PERM_EDIT_HOMEWORK_SELF, PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_EDIT_TRAINING_SELF,
+    ]));
     oplogEntries.length = 0;
     rateLimitCalls.length = 0;
     syncVerifyCalls.length = 0;
@@ -812,6 +817,155 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         expect(oplogEntries).to.have.lengthOf(1);
         expect(oplogEntries[0].type).to.equal('teach.share_code.create');
         expect(JSON.stringify(oplogEntries[0])).to.not.include(body.code);
+    });
+
+    it('returns only the selected code to its current creator without using quota or leaking secrets to lists or audit', async () => {
+        const hwId = putContest(DOMAIN, { pids: [] });
+        const params = { type: 'homework', id: hwId.toHexString() };
+        const owner = liveUsers.get(OWNER_UID)!;
+        const admin = makeActor(ADMIN_UID, [PERM.PERM_EDIT_HOMEWORK]);
+        const [created, second] = await Promise.all([1, 2].map(async (maxUses) => {
+            const res = await callHandler('teach_share_codes', 'post', owner, params, { mode: 'copy', maxUses });
+            return res.body as { code: string; sharePath: string; item: { _id: string; canReveal: boolean } };
+        }));
+        const target = { ...params, codeId: created.item._id };
+        const reveal = (actor: TestActor, route = target, domain = DOMAIN) =>
+            callHandler('teach_share_code_reveal', 'post', actor, route, {}, domain);
+        const stored = codesColl.rows.find((row) => row._id.toHexString() === target.codeId)!;
+        expect(stored.sealedCode?.version).to.equal(1);
+        expect(created.item.canReveal).to.equal(true);
+        const list = await teachShareCode.listShareCodesForContainer(DOMAIN, owner, 'homework', hwId);
+        expect(list.codes.every((row) => row.canReveal && !row.legacyDigestOnly)).to.equal(true);
+        const publicJson = JSON.stringify(list);
+        expect(publicJson).not.to.include(created.code);
+        expect(publicJson).not.to.include(second.code);
+        expect(publicJson).not.to.include(stored.sealedCode!.ciphertext);
+        expect(publicJson).not.to.include(stored.digest);
+
+        const ring = systemStore.get('teach.shareCodeHmacKeys') as { current: number; keys: Record<string, string> };
+        ring.current = 2;
+        ring.keys[2] = 'ab'.repeat(32);
+        for (const item of [created, second, created]) {
+            const result = await reveal(owner, { ...params, codeId: item.item._id });
+            expect(result.headers['Cache-Control']).to.equal('no-store');
+            expect(result.body).to.deep.equal({ code: item.code, sharePath: item.sharePath });
+        }
+        expect(codesColl.rows.map((row) => row.usedCount)).to.deep.equal([0, 0]);
+        expect(claimsColl.rows).to.have.lengthOf(0);
+        expect(oplogEntries.filter((entry) => entry.type === 'teach.share_code.reveal')).to.have.lengthOf(3);
+        expect(JSON.stringify(oplogEntries)).not.to.include(created.code);
+        const adminList = await teachShareCode.listShareCodesForContainer(DOMAIN, admin, 'homework', hwId);
+        expect(adminList.codes.some((row) => row.canReveal)).to.equal(false);
+        for (const fn of [
+            () => reveal(admin),
+            () => reveal(owner, { ...target, id: putContest(DOMAIN).toHexString() }),
+            () => reveal(owner, target, OTHER_DOMAIN),
+        ]) expect((await rejectionOf(fn)).name).to.equal('NotFoundError');
+
+        const original = stored.sealedCode;
+        stored.sealedCode = codesColl.rows.find((row) => row._id.toHexString() === second.item._id)!.sealedCode;
+        await rejectionOf(() => reveal(owner));
+        stored.sealedCode = original;
+        liveUsers.set(OWNER_UID, makeActor(OWNER_UID, []));
+        expect((await rejectionOf(() => reveal(owner))).name).to.equal('NotFoundError');
+        const recipient = makeActor(RECIPIENT_UID, [PERM.PERM_CREATE_HOMEWORK]);
+        const claim = () => teachShareCode.claimShareCode(DOMAIN, recipient, created.code);
+        expect((await rejectionOf(claim)).name).to.equal('NotFoundError');
+        expect(stored.usedCount).to.equal(0);
+        liveUsers.set(OWNER_UID, owner);
+        await claim();
+        expect(stored.usedCount).to.equal(1);
+        expect((await rejectionOf(() => reveal(owner))).name).to.equal('NotFoundError');
+    });
+
+    it('keeps digest-only codes redeemable and revocable, with no recovery or permission grandfathering', async () => {
+        const hwId = putContest(DOMAIN, { pids: [] });
+        const owner = liveUsers.get(OWNER_UID)!;
+        const { code } = await teachShareCode.createShareCode({
+            domainId: DOMAIN, actor: owner, type: 'homework', id: hwId, mode: 'copy', maxUses: 2,
+        });
+        const record = codesColl.rows[0];
+        delete record.sealedCode;
+        const list = await teachShareCode.listShareCodesForContainer(DOMAIN, owner, 'homework', hwId);
+        expect(list.codes[0]).to.include({ legacyDigestOnly: true, canReveal: false, canRevoke: true });
+        const reveal = () => teachShareCode.revealShareCode(DOMAIN, owner, 'homework', hwId, record._id);
+        expect((await rejectionOf(reveal)).name).to.equal('NotFoundError');
+        const recipient = makeActor(RECIPIENT_UID, [PERM.PERM_CREATE_HOMEWORK]);
+        const claim = () => teachShareCode.claimShareCode(DOMAIN, recipient, code);
+        liveUsers.delete(OWNER_UID);
+        expect((await rejectionOf(claim)).name).to.equal('NotFoundError');
+        expect(record.usedCount).to.equal(0);
+        liveUsers.set(OWNER_UID, owner);
+        await claim();
+        expect(record.usedCount).to.equal(1);
+        await teachShareCode.revokeShareCode(DOMAIN, owner, 'homework', hwId, record._id);
+        expect(record.status).to.equal('revoked');
+        expect(record.sealedCode).to.equal(undefined);
+    });
+
+    it('does not generate a replacement key for missing or malformed saved keys', async () => {
+        const id = putContest(DOMAIN, { pids: [] });
+        const actor = liveUsers.get(OWNER_UID)!;
+        const input = { domainId: DOMAIN, actor, type: 'homework' as const, id, mode: 'copy', maxUses: 1 };
+        await teachShareCode.createShareCode(input);
+        const field = 'teach.shareCodeHmacKeys';
+        systemStore.delete(field);
+        const reveal = () => teachShareCode.revealShareCode(DOMAIN, actor, 'homework', id, codesColl.rows[0]._id);
+        expect((await rejectionOf(reveal)).message).to.include('key ring missing');
+        expect(systemStore.has(field)).to.equal(false);
+        systemStore.set(field, { current: 1, keys: {} });
+        expect((await rejectionOf(() => teachShareCode.createShareCode(input))).message).to.include('Invalid teach share code key ring');
+        expect(systemStore.get(field)).to.deep.equal({ current: 1, keys: {} });
+        expect(codesColl.rows).to.have.lengthOf(1);
+    });
+
+    it('requires the full current grant for a multi-use code and preserves earlier claims after partial issuer revocation', async () => {
+        const hwId = putContest(DOMAIN, { pids: [] });
+        const issuer = liveUsers.get(LIMITED_COLLAB_MGR_UID)!;
+        const setRights = async (caps: TeachCollaboratorCapability[]) => teachCollaborator.upsertCollaborator({
+            domainId: DOMAIN, docType: TYPE_CONTEST, docId: hwId, uid: issuer._id, capabilities: caps,
+            syncProblemVerify: false, source: 'direct', actorUid: OWNER_UID,
+        });
+        const granted: TeachCollaboratorCapability[] = ['view_set', 'view_grades', 'export_student_papers'];
+        await setRights([...granted, 'manage_collaborators']);
+        const { code } = await teachShareCode.createShareCode({
+            domainId: DOMAIN, actor: issuer, type: 'homework', id: hwId, mode: 'collaborate', maxUses: 3,
+            collabConfig: { preset: 'custom', capabilities: granted, syncProblemVerify: false },
+        });
+        const record = codesColl.rows[0];
+        const reveal = () => teachShareCode.revealShareCode(DOMAIN, issuer, 'homework', hwId, record._id);
+        const first = liveUsers.get(RECIPIENT_UID)!;
+        const second = liveUsers.get(RECIPIENT_B_UID)!;
+        const preview = () => teachShareCode.previewShareCode(DOMAIN, second, code);
+        const claim = () => teachShareCode.claimShareCode(DOMAIN, second, code);
+        expect((await reveal()).code).to.equal(code);
+        await teachShareCode.claimShareCode(DOMAIN, first, code);
+        await preview();
+        await setRights(['view_set', 'view_grades', 'manage_collaborators']);
+        for (const fn of [reveal, preview, claim]) expect((await rejectionOf(fn)).name).to.equal('NotFoundError');
+        expect(record.usedCount).to.equal(1);
+        expect(record.claimedByUids).to.deep.equal([RECIPIENT_UID]);
+        expect(claimsColl.rows).to.have.lengthOf(1);
+        expect((await teachCollaborator.getForUser(DOMAIN, TYPE_CONTEST, hwId, first._id))?.capabilities).to.have.members(granted);
+        expect(await teachCollaborator.getForUser(DOMAIN, TYPE_CONTEST, hwId, second._id)).to.equal(null);
+        const list = await teachShareCode.listShareCodesForContainer(DOMAIN, issuer, 'homework', hwId);
+        expect(list.codes[0]).to.include({ canReveal: false, canRevoke: true });
+
+        // Change account-level access after the atomic reservation but before the collaborator write.
+        await setRights([...granted, 'manage_collaborators']);
+        const reserve = codesColl.findOneAndUpdate;
+        codesColl.findOneAndUpdate = async (...args) => {
+            const row = await reserve(...args);
+            liveUsers.set(issuer._id, makeActor(issuer._id, [], []));
+            return row;
+        };
+        expect((await rejectionOf(claim)).name).to.equal('NotFoundError');
+        expect(record.usedCount).to.equal(1);
+        expect(record.claimedByUids).to.deep.equal([RECIPIENT_UID]);
+        expect(await teachCollaborator.getForUser(DOMAIN, TYPE_CONTEST, hwId, second._id)).to.equal(null);
+        liveUsers.set(issuer._id, issuer);
+        await teachShareCode.revokeShareCode(DOMAIN, issuer, 'homework', hwId, record._id);
+        expect((await rejectionOf(reveal)).name).to.equal('NotFoundError');
     });
 
     it('enforces creation/list permissions and blocks capability escalation via collaborate share codes', async () => {
@@ -1216,6 +1370,7 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         const landing = await callHandler('teach_share_landing', 'get', recipient, { code: created.code });
         expect(landing.template).to.equal('teach_share_claim.html');
         expect(landing.headers['Cache-Control']).to.equal('no-store');
+        expect(landing.headers['Referrer-Policy']).to.equal('no-referrer');
         expect(landing.body).to.deep.equal({ initialCode: created.code });
 
         // Invalid code, cross-domain code, expired code -> ALL throw NotFoundError
@@ -1223,6 +1378,8 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         const crossDomainErr = await rejectionOf(() => callHandler('teach_share_code_preview', 'post', recipient, {}, { code: created.code }, OTHER_DOMAIN));
         currentNow = new Date('2026-12-25T12:00:00.000Z');
         const expiredErr = await rejectionOf(() => callHandler('teach_share_code_preview', 'post', recipient, {}, { code: created.code }));
+        const expiredReveal = await rejectionOf(() => teachShareCode.revealShareCode(DOMAIN, owner, 'homework', hwId, codesColl.rows[0]._id));
+        expect(expiredReveal.name).to.equal('NotFoundError');
         expect(invalidErr.name).to.equal('NotFoundError');
         expect(crossDomainErr.name).to.equal('NotFoundError');
         expect(expiredErr.name).to.equal('NotFoundError');
@@ -1386,6 +1543,8 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
 
         const revokeMatch = router.match('/teach/homework/64b7c3a2e4b0f96d1a2c3d4f/share-codes/64b7c3a2e4b0f96d1a2c3d50/revoke', 'POST');
         expect(revokeMatch.pathAndMethod[0]?.name).to.equal('teach_share_code_revoke');
+        const revealMatch = router.match('/teach/homework/64b7c3a2e4b0f96d1a2c3d4f/share-codes/64b7c3a2e4b0f96d1a2c3d50/reveal', 'POST');
+        expect(revealMatch.pathAndMethod[0]?.name).to.equal('teach_share_code_reveal');
 
         const workbenchMatch = router.match('/teach/homework/64b7c3a2e4b0f96d1a2c3d4f', 'GET');
         expect(workbenchMatch.pathAndMethod[0]?.name).to.equal('teach_workbench');

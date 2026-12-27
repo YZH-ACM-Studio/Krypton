@@ -142,9 +142,10 @@ describe('share code panel, share panel side-by-side layout & share claim page',
     cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    window.history.replaceState(null, '', '/');
   });
 
-  it('creates a copy share code with hidden-problem directional grant CAS, displays one-time plaintext reveal, lists claims, and revokes', async () => {
+  it('creates a copy share code, explains digest-only rows, lists claims and revokes', async () => {
     const user = userEvent.setup();
     const codeId = '64b7c3a2e4b0f96d1a2c3d91';
     const existingCode = {
@@ -166,6 +167,8 @@ describe('share code panel, share panel side-by-side layout & share claim page',
       revokedByName: null,
       revokedAt: null,
       canRevoke: true,
+      canReveal: false,
+      legacyDigestOnly: true,
       claims: [
         {
           claimedBy: 20,
@@ -188,6 +191,8 @@ describe('share code panel, share panel side-by-side layout & share claim page',
           _id: '64b7c3a2e4b0f96d1a2c3d92',
           hint: '99887766',
           usedCount: 0,
+          canReveal: true,
+          legacyDigestOnly: false,
           claims: [],
         };
         listItems = [createdItem, ...listItems];
@@ -217,6 +222,8 @@ describe('share code panel, share panel side-by-side layout & share claim page',
 
     expect(await screen.findByText('···a1b2c3d4')).toBeVisible();
     expect(screen.getByText('已用 1 / 3')).toBeVisible();
+    expect(screen.getByText(/旧分享码仅保存了摘要/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '复制分享码' })).not.toBeInTheDocument();
 
     // Expand claims audit
     await user.click(screen.getByRole('button', { name: /领取记录 \(1\)/ }));
@@ -231,8 +238,7 @@ describe('share code panel, share panel side-by-side layout & share claim page',
     await user.click(grantCheckbox);
     await user.click(within(dialog).getByRole('button', { name: '生成分享码' }));
 
-    // One-time plaintext reveal dialog appears
-    const revealDialog = await screen.findByRole('dialog', { name: '分享码已生成（仅显示这一次）' });
+    const revealDialog = await screen.findByRole('dialog', { name: '分享码已生成' });
     expect(within(revealDialog).getByText('KT-ABCD-EFGH-JKLM-NPQR-2345')).toBeVisible();
     expect(within(revealDialog).getByText(/\/teach\/share\/KT-ABCD-EFGH-JKLM-NPQR-2345/)).toBeVisible();
 
@@ -243,7 +249,9 @@ describe('share code panel, share panel side-by-side layout & share claim page',
     expect(posted.grantOwnHidden).toBe(true);
     expect(posted.expectedOwnDocIds).toEqual([102]);
 
-    await user.click(within(revealDialog).getByRole('button', { name: '我已保存，关闭' }));
+    await user.click(within(revealDialog).getByRole('button', { name: '完成' }));
+    expect(await screen.findByRole('button', { name: '复制分享码' })).toBeVisible();
+    await waitFor(() => expect(screen.queryByText('KT-ABCD-EFGH-JKLM-NPQR-2345')).not.toBeInTheDocument());
 
     // Revoke the original code
     const revokeButtons = screen.getAllByRole('button', { name: '撤销' });
@@ -255,6 +263,87 @@ describe('share code panel, share panel side-by-side layout & share claim page',
 
     await waitFor(() => {
       expect(calls.some((c) => c.method === 'POST' && c.pathname === `${SHARE_CODES_URL}/${codeId}/revoke`)).toBe(true);
+    });
+  });
+
+  it('revalidates each clipboard action on the selected code, keeps the path domain, and handles clipboard denial and lost access', async () => {
+    window.history.replaceState(null, '', `/d/math/teach/homework/${CONTAINER_ID}`);
+    const user = userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    const code = 'KT-ABCD-EFGH-JKLM-NPQR-2345';
+    const id = '64b7c3a2e4b0f96d1a2c3d91';
+    const path = `/d/math${SHARE_CODES_URL}`;
+    const target = `${path}/${id}/reveal`;
+    const row = {
+      _id: id, mode: 'collaborate', hint: '12345678', status: 'active', effectiveStatus: 'active',
+      maxUses: 3, usedCount: 1, expiresAt: null, note: '', grantOwnHiddenPids: [],
+      collabConfig: { preset: 'custom', capabilities: ['view_set', 'export_student_papers'], syncProblemVerify: false },
+      createdBy: 10, createdByName: '陈老师', createdAt: '2026-12-25T08:00:00.000Z',
+      canRevoke: true, legacyDigestOnly: false, claims: [],
+    };
+    let allowed = true;
+    const calls = installFetch((req) => {
+      if (req.method === 'GET' && req.pathname === path) {
+        return jsonResponse(sampleListPayload([
+          { ...row, canReveal: allowed },
+          { ...row, _id: '64b7c3a2e4b0f96d1a2c3d92', createdBy: 11, canReveal: false },
+          { ...row, _id: '64b7c3a2e4b0f96d1a2c3d93', effectiveStatus: 'exhausted', usedCount: 3, canReveal: false },
+        ]));
+      }
+      if (req.method === 'POST' && req.pathname === target && allowed) {
+        return jsonResponse({ code, sharePath: `/teach/share/${code}` });
+      }
+      return jsonResponse({ error: {
+        name: 'NotFoundError', errorCode: 'NOT_FOUND', code: 404, status: 404, params: [], message: '分享码无效或已失效',
+      } }, 404);
+    });
+    render(<ShareCodePanel type="homework" id={CONTAINER_ID} canGenerateCopy canGenerateCollaborate />);
+    const copy = await screen.findByRole('button', { name: '复制分享码' });
+    const link = screen.getByRole('button', { name: '复制链接' });
+    expect(calls).toHaveLength(1);
+    await user.click(copy);
+    await waitFor(() => expect(write).toHaveBeenLastCalledWith(code));
+    await user.click(link);
+    await waitFor(() => expect(write).toHaveBeenLastCalledWith(`${window.location.origin}/d/math/teach/share/${code}`));
+    expect(screen.queryByText(code)).not.toBeInTheDocument();
+    write.mockRejectedValueOnce(new Error('denied'));
+    await user.click(copy);
+    const manual = await screen.findByRole('dialog', { name: '手动复制分享码' });
+    expect(within(manual).getByText(code)).toBeVisible();
+    allowed = false;
+    await user.click(within(manual).getByRole('button', { name: '复制链接' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '复制分享码' })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText(code)).not.toBeInTheDocument());
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(calls.filter((req) => req.method === 'POST')).toEqual(
+      Array.from({ length: 4 }, () => ({ method: 'POST', pathname: target, search: '', body: '{}' })),
+    );
+  });
+
+  it.each([1, 5])('requires explicit student-paper export selection on a %i-use invitation', async (uses) => {
+    const user = userEvent.setup();
+    const calls = installFetch((req) => {
+      if (req.method === 'GET') {
+        return jsonResponse({ ...sampleListPayload(), canGenerateCopy: false,
+          grantableCapabilities: ['view_set', 'manage_collaborators', 'export_student_papers'] });
+      }
+      return jsonResponse({ error: {
+        name: 'PermissionError', errorCode: 'PERMISSION_DENIED', code: 403, status: 403, params: [], message: '当前无权生成此邀请码',
+      } }, 403);
+    });
+    render(<ShareCodePanel type="homework" id={CONTAINER_ID} canGenerateCopy={false} canGenerateCollaborate />);
+    await user.click(await screen.findByRole('button', { name: '生成分享码' }));
+    const form = within(await screen.findByRole('dialog', { name: '生成题目集分享码' }));
+    if (uses > 1) await user.click(form.getByRole('button', { name: '限量多次' }));
+    await user.click(form.getByRole('button', { name: /展开细粒度权限微调/ }));
+    const check = form.getByLabelText('导出学生答卷');
+    expect(check).not.toBeChecked();
+    await user.click(check);
+    await user.click(form.getByRole('button', { name: '生成分享码' }));
+    expect(await form.findByText('当前无权生成此邀请码')).toBeVisible();
+    const request = calls.find((req) => req.method === 'POST');
+    expect(JSON.parse(request?.body ?? '{}')).toMatchObject({
+      mode: 'collaborate', maxUses: uses, collabConfig: { capabilities: expect.arrayContaining(['export_student_papers']) },
     });
   });
 
@@ -412,6 +501,8 @@ describe('share code panel, share panel side-by-side layout & share claim page',
             revokedByName: null,
             revokedAt: null,
             canRevoke: true,
+            canReveal: true,
+            legacyDigestOnly: false,
             claims: [],
           },
         });
@@ -482,7 +573,7 @@ describe('share code panel, share panel side-by-side layout & share claim page',
     await user.click(within(dialog).getByLabelText(/同步授予赛内题目验题权/));
     await user.click(within(dialog).getByRole('button', { name: '生成分享码' }));
 
-    await screen.findByRole('dialog', { name: '分享码已生成（仅显示这一次）' });
+    await screen.findByRole('dialog', { name: '分享码已生成' });
     const postCreate = calls.find((c) => c.method === 'POST' && c.pathname === SHARE_CODES_URL);
     const posted = JSON.parse(postCreate?.body ?? '{}') as {
       mode: string;

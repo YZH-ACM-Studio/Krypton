@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 import {
     canGrantTeachShareCodeCapabilities,
     canManageTeachShareCodeMode,
@@ -95,6 +95,7 @@ export interface TeachShareCodeDoc {
     keyVersion: number;
     digest: string;
     hint: string;
+    sealedCode?: { version: 1; iv: string; tag: string; ciphertext: string };
     status: TeachShareCodeStatus;
     maxUses: number;
     usedCount: number;
@@ -156,6 +157,8 @@ export interface SerializedTeachShareCode {
     revokedByName: string | null;
     revokedAt: string | null;
     canRevoke: boolean;
+    canReveal: boolean;
+    legacyDigestOnly: boolean;
     claims: SerializedTeachShareCodeClaim[];
 }
 
@@ -423,22 +426,69 @@ export async function ensureIndexes(): Promise<void> {
 
 async function loadHmacKeys(): Promise<HmacKeyRing> {
     if (overrideHmacKeys) return overrideHmacKeys();
-    const stored = system.get(HMAC_SETTING);
-    if (
-        isRecord(stored)
-        && Number.isSafeInteger(stored.current)
-        && isRecord(stored.keys)
-        && typeof stored.keys[String(stored.current)] === 'string'
-    ) {
-        return stored as unknown as HmacKeyRing;
+    const stored: unknown = system.get(HMAC_SETTING);
+    if (stored !== undefined) return validateKeyRing(stored);
+    // Two teachers creating the first codes concurrently must use the same key.
+    return withCodeGate(HMAC_SETTING, async () => {
+        const existing: unknown = system.get(HMAC_SETTING);
+        if (existing !== undefined) return validateKeyRing(existing);
+        if (await requireCodesColl().findOne({})) {
+            throw new Error('Teach share code key ring missing while codes already exist');
+        }
+        const generated: HmacKeyRing = {
+            current: 1,
+            keys: { 1: randomBytes(32).toString('hex') },
+        };
+        await system.set(HMAC_SETTING, generated);
+        logger.info('Teach share code HMAC key created version=1 stage=hmac result=generated');
+        return generated;
+    });
+}
+
+function validateKeyRing(value: unknown): HmacKeyRing {
+    if (!isRecord(value) || !positiveId(value.current) || !isRecord(value.keys)
+        || !Object.hasOwn(value.keys, String(value.current))
+        || !Object.values(value.keys).every((key) => typeof key === 'string' && /^[0-9a-f]{64}$/i.test(key))) {
+        throw new Error('Invalid teach share code key ring');
     }
-    const generated: HmacKeyRing = {
-        current: 1,
-        keys: { 1: randomBytes(32).toString('hex') },
-    };
-    await system.set(HMAC_SETTING, generated);
-    logger.info('Teach share code HMAC key created version=1 stage=hmac result=generated');
-    return generated;
+    return { current: value.current, keys: value.keys as Record<string, string> };
+}
+
+// Use a dedicated per-record encryption key, separate from the lookup HMAC.
+function sealParameters(record: TeachShareCodeDoc, keyHex: string) {
+    const key = hkdfSync('sha256', Buffer.from(keyHex, 'hex'), record._id.toHexString(), 'teach.share-code.reveal.v1', 32);
+    const aad = Buffer.from(JSON.stringify([
+        record.domainId, record.docType, record.docId.toHexString(), record.mode,
+        record.createdBy, record.keyVersion, record.digest,
+    ]));
+    return { key: Buffer.from(key), aad };
+}
+
+function sealShareCode(record: TeachShareCodeDoc, keyHex: string, code: string): NonNullable<TeachShareCodeDoc['sealedCode']> {
+    const { key, aad } = sealParameters(record, keyHex);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    cipher.setAAD(aad);
+    const ciphertext = Buffer.concat([cipher.update(code, 'utf8'), cipher.final()]);
+    return { version: 1, iv: iv.toString('hex'), tag: cipher.getAuthTag().toString('hex'), ciphertext: ciphertext.toString('hex') };
+}
+
+function unsealShareCode(record: TeachShareCodeDoc, keys: HmacKeyRing): string {
+    const sealed = record.sealedCode;
+    const keyHex = keys.keys[String(record.keyVersion)];
+    if (!keyHex || sealed?.version !== 1 || !/^[0-9a-f]{24}$/.test(sealed.iv)
+        || !/^[0-9a-f]{32}$/.test(sealed.tag) || !/^(?:[0-9a-f]{2})+$/.test(sealed.ciphertext)) {
+        throw new Error(`Invalid sealed share code id=${record._id.toHexString()} keyVersion=${record.keyVersion}`);
+    }
+    const { key, aad } = sealParameters(record, keyHex);
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'hex'), { authTagLength: 16 });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(Buffer.from(sealed.tag, 'hex'));
+    const code = Buffer.concat([decipher.update(sealed.ciphertext, 'hex'), decipher.final()]).toString('utf8');
+    if (computeShareCodeDigest(keyHex, record.domainId, code) !== record.digest) {
+        throw new Error(`Share code digest mismatch id=${record._id.toHexString()}`);
+    }
+    return code;
 }
 
 export function generatePlaintextShareCode(): string {
@@ -467,6 +517,33 @@ function actorShareCapabilitiesOf(access: Awaited<ReturnType<typeof resolveTeach
         isAdmin: access.role === 'admin',
         capabilities: [...access.capabilities],
     };
+}
+
+function canStillIssue(actor: TeachShareCodeActorCapabilities, code: TeachShareCodeDoc): boolean {
+    if (!canManageTeachShareCodeMode(actor, code.mode)) return false;
+    if (code.mode === 'copy') return true;
+    const config = code.collabConfig;
+    if (!config || !Array.isArray(config.capabilities)) return false;
+    return canGrantTeachShareCodeCapabilities(actor, config.capabilities)
+        && (!config.syncProblemVerify || config.capabilities.includes('verify_set'));
+}
+
+async function assertCurrentIssuer(
+    code: TeachShareCodeDoc,
+    type: TeachType,
+    doc: TeachDoc,
+    stage: 'preview' | 'reveal' | 'claim' | 'grant',
+): Promise<void> {
+    const issuer = await user.getById(code.domainId, code.createdBy);
+    if (issuer && issuer._id === code.createdBy && issuer.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+        const access = await resolveTeachCapabilities(code.domainId, issuer, type, doc);
+        if (canStillIssue(actorShareCapabilitiesOf(access), code)) return;
+    }
+    logger.warn(
+        'Teach share code denied domain=%s docId=%s codeId=%s creator=%d stage=%s reason=issuer_access',
+        code.domainId, code.docId.toHexString(), code._id.toHexString(), code.createdBy, stage,
+    );
+    throw genericInvalidShareCodeError();
 }
 
 function positiveId(value: unknown): value is number {
@@ -527,7 +604,7 @@ function effectiveStatusOf(code: TeachShareCodeDoc, now: Date): TeachShareCodeEf
 }
 
 function isCodeUsableNow(code: TeachShareCodeDoc | null | undefined, now: Date): code is TeachShareCodeDoc {
-    if (!code) return false;
+    if (!code || code.status !== 'active') return false;
     return effectiveStatusOf(code, now) === 'active';
 }
 
@@ -552,6 +629,7 @@ function serializeCodeRow(
     claims: readonly TeachShareCodeClaimDoc[],
     names: ReadonlyMap<number, string>,
     actorCaps: TeachShareCodeActorCapabilities,
+    actorUid: number,
     now: Date,
 ): SerializedTeachShareCode {
     const canManageMode = canManageTeachShareCodeMode(actorCaps, code.mode);
@@ -580,6 +658,9 @@ function serializeCodeRow(
         revokedByName: positiveId(code.revokedBy) ? (names.get(code.revokedBy) ?? DELETED_USER_NAME) : null,
         revokedAt: code.revokedAt ? code.revokedAt.toISOString() : null,
         canRevoke: code.status === 'active' && canManageMode,
+        canReveal: actorUid === code.createdBy && code.sealedCode !== undefined
+            && isCodeUsableNow(code, now) && canStillIssue(actorCaps, code),
+        legacyDigestOnly: code.sealedCode === undefined,
         claims: claims.map((claim) => ({
             claimedBy: claim.claimedBy,
             claimedByName: names.get(claim.claimedBy) ?? DELETED_USER_NAME,
@@ -803,7 +884,7 @@ export async function listShareCodesForContainer(
             ownerName: names.get(problem.owner) ?? DELETED_USER_NAME,
         })),
         codes: visibleCodes.map((row) =>
-            serializeCodeRow(row, claimsByCode.get(row._id.toHexString()) ?? [], names, actorCaps, now),
+            serializeCodeRow(row, claimsByCode.get(row._id.toHexString()) ?? [], names, actorCaps, actor._id, now),
         ),
     };
 }
@@ -933,6 +1014,7 @@ export async function createShareCode(input: TeachShareCodeCreateInput): Promise
             createdBy: input.actor._id,
             createdAt: now,
         };
+        record.sealedCode = sealShareCode(record, keyHex, candidate);
         try {
             await codesColl.insertOne(record);
             insertedDoc = record;
@@ -966,7 +1048,7 @@ export async function createShareCode(input: TeachShareCodeCreateInput): Promise
     return {
         code: plaintextCode,
         sharePath: `/teach/share/${plaintextCode}`,
-        item: serializeCodeRow(insertedDoc, [], names, actorCaps, now),
+        item: serializeCodeRow(insertedDoc, [], names, actorCaps, input.actor._id, now),
         audit: {
             codeId: insertedDoc._id.toHexString(),
             hint: insertedDoc.hint,
@@ -981,7 +1063,45 @@ export async function createShareCode(input: TeachShareCodeCreateInput): Promise
     };
 }
 
+export async function revealShareCode(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+    codeId: ObjectId,
+) {
+    return withCodeGate(codeId, () => withContestEditBoundary(domainId, id, async () => {
+        const docType = teachCollaborator.teachCollaboratorDocTypeFor(type);
+        const record = await requireCodesColl().findOne({ _id: codeId, domainId, docType, docId: id, createdBy: actor._id });
+        if (!isCodeUsableNow(record, nowDate()) || record.sealedCode === undefined) {
+            throw genericInvalidShareCodeError();
+        }
+        const doc = await loadTeachContainer(domainId, type, id);
+        const access = await resolveTeachCapabilities(domainId, actor, type, doc);
+        if (!canStillIssue(actorShareCapabilitiesOf(access), record)) throw genericInvalidShareCodeError();
+        const keys = await loadHmacKeys();
+        await assertCurrentIssuer(record, type, doc, 'reveal');
+        if (!isCodeUsableNow(record, nowDate())) throw genericInvalidShareCodeError();
+        const code = unsealShareCode(record, keys);
+        return {
+            code,
+            sharePath: `/teach/share/${code}`,
+            audit: { codeId: codeId.toHexString(), mode: record.mode, docType, docId: id.toHexString() },
+        };
+    }, 'read'));
+}
+
 export async function revokeShareCode(
+    domainId: string,
+    actor: TeachActor,
+    type: TeachType,
+    id: ObjectId,
+    codeId: ObjectId,
+) {
+    return withCodeGate(codeId, () => revokeShareCodeInGate(domainId, actor, type, id, codeId));
+}
+
+async function revokeShareCodeInGate(
     domainId: string,
     actor: TeachActor,
     type: TeachType,
@@ -1032,7 +1152,7 @@ export async function revokeShareCode(
         ...claims.map((claim) => claim.claimedBy),
     ]);
     return {
-        item: serializeCodeRow(latest, claims, names, actorCaps, now),
+        item: serializeCodeRow(latest, claims, names, actorCaps, actor._id, now),
         audit: {
             codeId: latest._id.toHexString(),
             hint: latest.hint,
@@ -1140,6 +1260,7 @@ export async function previewShareCode(
         throw genericInvalidShareCodeError();
     }
     const { type, doc } = await loadTargetContainerForCode(domainId, codeDoc.docType, codeDoc.docId);
+    await assertCurrentIssuer(codeDoc, type, doc, 'preview');
     const names = await resolveUserNames(domainId, [doc.owner, codeDoc.createdBy]);
     const ownerName = names.get(doc.owner) ?? DELETED_USER_NAME;
     const createdByName = names.get(codeDoc.createdBy) ?? DELETED_USER_NAME;
@@ -1214,11 +1335,14 @@ export async function claimShareCode(
 ): Promise<TeachShareCodeClaimResponse> {
     const initialCode = await findCodeByPlaintext(domainId, rawCode);
 
-    return withCodeGate(initialCode._id, async () => {
-        const now = nowDate();
+    // Serialize with direct collaborator edits as well as other uses of this code.
+    return withCodeGate(initialCode._id, () => withContestEditBoundary(domainId, initialCode.docId, async (): Promise<TeachShareCodeClaimResponse> => {
         const codesColl = requireCodesColl();
-        const current = await codesColl.findOne({ _id: initialCode._id, domainId });
-        if (!isCodeUsableNow(current, now)) {
+        const current = await codesColl.findOne({
+            _id: initialCode._id, domainId, docType: initialCode.docType, docId: initialCode.docId,
+            mode: initialCode.mode, digest: initialCode.digest, keyVersion: initialCode.keyVersion,
+        });
+        if (!isCodeUsableNow(current, nowDate())) {
             throw genericInvalidShareCodeError();
         }
         if (Array.isArray(current.claimedByUids) && current.claimedByUids.includes(actor._id)) {
@@ -1227,6 +1351,7 @@ export async function claimShareCode(
 
         const { type: targetType, doc } = await loadTargetContainerForCode(domainId, current.docType, current.docId);
 
+        await assertCurrentIssuer(current, targetType, doc, 'claim');
         // Pre-decrement business gate checks so unauthorized callers never burn quota.
         let copiedTitle = '';
         let collabConfig: TeachShareCodeCollabConfig | null = null;
@@ -1243,6 +1368,7 @@ export async function claimShareCode(
             collabConfig = parseTeachShareCodeCollabConfig(current.collabConfig);
         }
 
+        const now = nowDate();
         const claimed = await codesColl.findOneAndUpdate(
             {
                 _id: current._id,
@@ -1262,12 +1388,19 @@ export async function claimShareCode(
             throw genericInvalidShareCodeError();
         }
 
+        const assertGrant = async () => {
+            const live = await loadTargetContainerForCode(domainId, current.docType, current.docId);
+            if (live.type !== targetType || live.doc.owner !== doc.owner) throw genericInvalidShareCodeError();
+            await assertCurrentIssuer(current, live.type, live.doc, 'grant');
+            if (current.expiresAt && current.expiresAt <= nowDate()) throw genericInvalidShareCodeError();
+        };
         try {
             if (current.mode === 'copy') {
                 const copyPlan = await planCopyShareCodeProblems(domainId, actor, targetType, doc, current);
                 let grantedPids: number[] = [];
                 let skippedGrantPids: number[] = [];
                 if (copyPlan.willGrantHiddenPids.length > 0) {
+                    await assertGrant();
                     const grantResult = await problemShareGrant.grantProblemsFromShareCode({
                         domainId,
                         pids: copyPlan.willGrantHiddenPids,
@@ -1298,6 +1431,7 @@ export async function claimShareCode(
                     if (keptPids.length > 0) {
                         await assertProblemBankSelection(domainId, keptPids, actor, []);
                     }
+                    if (!copyPlan.willGrantHiddenPids.length) await assertGrant();
                     resultDocId = await training.add(
                         domainId,
                         copiedTitle,
@@ -1346,6 +1480,7 @@ export async function claimShareCode(
                         await assertProblemBankSelection(domainId, fields.pids, actor, []);
                     }
                     const cleanedSetPoints = sanitizeCopiedSetPoints(source.setPoints, fields.pids);
+                    if (!copyPlan.willGrantHiddenPids.length) await assertGrant();
                     resultDocId = await contest.addDraft(domainId, actor._id, purpose, copiedTitle);
                     await contest.edit(domainId, resultDocId, {
                         pids: fields.pids,
@@ -1409,51 +1544,43 @@ export async function claimShareCode(
             }
 
             // mode === 'collaborate'
-            const outcome = await withContestEditBoundary(domainId, current.docId, async () => {
-                const { type: liveType, doc: liveDoc } = await loadTargetContainerForCode(domainId, current.docType, current.docId);
-                if (liveDoc.owner === actor._id) {
-                    throw new ValidationError('code', null, localizedErrorText`你是该题目集的所有者，无需通过协作分享码加入。`);
-                }
-                const existing = await teachCollaborator.getForUser(domainId, current.docType, current.docId, actor._id);
-                const mergedCapabilities = existing
-                    ? mergeTeachCollaboratorCapabilities(existing.capabilities, collabConfig!.capabilities)
-                    : [...collabConfig!.capabilities];
-                const mergedSyncProblemVerify = (existing?.syncProblemVerify === true) || collabConfig!.syncProblemVerify;
-                const mergedPreset = detectTeachCollaboratorPreset(mergedCapabilities);
+            if (!collabConfig) throw genericInvalidShareCodeError();
+            const existing = await teachCollaborator.getForUser(domainId, current.docType, current.docId, actor._id);
+            const mergedCapabilities = existing
+                ? mergeTeachCollaboratorCapabilities(existing.capabilities, collabConfig.capabilities)
+                : [...collabConfig.capabilities];
+            const mergedSyncProblemVerify = (existing?.syncProblemVerify === true) || collabConfig.syncProblemVerify;
+            const mergedPreset = detectTeachCollaboratorPreset(mergedCapabilities);
 
-                const { doc: savedRow } = await teachCollaborator.upsertCollaborator({
-                    domainId,
-                    docType: current.docType,
-                    docId: current.docId,
-                    uid: actor._id,
-                    preset: mergedPreset,
-                    capabilities: mergedCapabilities,
-                    syncProblemVerify: mergedSyncProblemVerify,
-                    source: 'share_code',
-                    sourceShareCodeId: current._id,
-                    note: existing?.note || current.note || '',
-                    actorUid: current.createdBy,
-                });
-
-                if (mergedSyncProblemVerify) {
-                    await syncEffectiveContainerVerifiers(
-                        domainId,
-                        liveType,
-                        liveDoc,
-                        current.docId,
-                        current.createdBy,
-                        `teach-share-code-claim:${domainId}:${current.docType}:${current.docId.toHexString()}:${actor._id}:${now.getTime()}`,
-                    );
-                }
-
-                teachCollaborator.invalidateVigilLockoutCacheForUsers(domainId, [actor._id]);
-                return {
-                    liveType,
-                    liveTitle: typeof liveDoc.title === 'string' ? liveDoc.title : '',
-                    savedRow,
-                    upgraded: existing !== null,
-                };
+            await assertGrant();
+            const { doc: savedRow } = await teachCollaborator.upsertCollaborator({
+                domainId,
+                docType: current.docType,
+                docId: current.docId,
+                uid: actor._id,
+                preset: mergedPreset,
+                capabilities: mergedCapabilities,
+                syncProblemVerify: mergedSyncProblemVerify,
+                source: 'share_code',
+                sourceShareCodeId: current._id,
+                note: existing?.note || current.note || '',
+                actorUid: current.createdBy,
             });
+
+            if (mergedSyncProblemVerify) {
+                await syncEffectiveContainerVerifiers(
+                    domainId,
+                    targetType,
+                    doc,
+                    current.docId,
+                    current.createdBy,
+                    `teach-share-code-claim:${domainId}:${current.docType}:${current.docId.toHexString()}:${actor._id}:${now.getTime()}`,
+                );
+            }
+
+            teachCollaborator.invalidateVigilLockoutCacheForUsers(domainId, [actor._id]);
+            const upgraded = existing !== null;
+            const title = typeof doc.title === 'string' ? doc.title : '';
 
             const claimDoc: TeachShareCodeClaimDoc = {
                 _id: new ObjectId(),
@@ -1474,31 +1601,31 @@ export async function claimShareCode(
                 current.hint,
                 actor._id,
                 current.docId.toHexString(),
-                outcome.savedRow.preset,
-                String(outcome.savedRow.syncProblemVerify),
-                String(outcome.upgraded),
+                savedRow.preset,
+                String(savedRow.syncProblemVerify),
+                String(upgraded),
             );
 
             return {
                 ok: true,
                 mode: 'collaborate',
-                type: outcome.liveType,
+                type: targetType,
                 id: current.docId.toHexString(),
-                title: outcome.liveTitle,
-                redirectUrl: teachPath(outcome.liveType, current.docId.toHexString()),
-                preset: outcome.savedRow.preset,
-                capabilities: [...outcome.savedRow.capabilities],
-                syncProblemVerify: outcome.savedRow.syncProblemVerify,
-                upgraded: outcome.upgraded,
+                title,
+                redirectUrl: teachPath(targetType, current.docId.toHexString()),
+                preset: savedRow.preset,
+                capabilities: [...savedRow.capabilities],
+                syncProblemVerify: savedRow.syncProblemVerify,
+                upgraded,
                 audit: {
                     codeId: current._id.toHexString(),
                     hint: current.hint,
                     mode: 'collaborate',
                     docType: current.docType,
                     docId: current.docId.toHexString(),
-                    preset: outcome.savedRow.preset,
-                    capabilities: [...outcome.savedRow.capabilities],
-                    syncProblemVerify: outcome.savedRow.syncProblemVerify,
+                    preset: savedRow.preset,
+                    capabilities: [...savedRow.capabilities],
+                    syncProblemVerify: savedRow.syncProblemVerify,
                 },
             };
         } catch (error) {
@@ -1518,7 +1645,7 @@ export async function claimShareCode(
             }
             throw error;
         }
-    });
+    }, initialCode.mode === 'copy' ? 'read' : 'write'));
 }
 
 export async function deleteForContainer(
@@ -1562,6 +1689,7 @@ const teachShareCodeModel = {
     genericInvalidShareCodeError,
     listShareCodesForContainer,
     createShareCode,
+    revealShareCode,
     revokeShareCode,
     previewShareCode,
     claimShareCode,

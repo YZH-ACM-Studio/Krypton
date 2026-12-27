@@ -144,6 +144,7 @@ export const teachApi: {
   provenance(type: TeachType, id: string): string;
   share(type: TeachType, id: string): string;
   shareCodes(type: TeachType, id: string): string;
+  shareCodeReveal(type: TeachType, id: string, codeId: string): string;
   shareCodeRevoke(type: TeachType, id: string, codeId: string): string;
   shareCodePreview: '/teach/share-codes/preview';
   shareCodeClaim: '/teach/share-codes/claim';
@@ -170,6 +171,9 @@ export const teachApi: {
   },
   shareCodes(type: TeachType, id: string): string {
     return teachResourcePath(type, id, 'share-codes');
+  },
+  shareCodeReveal(type: TeachType, id: string, codeId: string): string {
+    return `${teachResourcePath(type, id, 'share-codes')}/${encodeURIComponent(codeId)}/reveal`;
   },
   shareCodeRevoke(type: TeachType, id: string, codeId: string): string {
     return `${teachResourcePath(type, id, 'share-codes')}/${encodeURIComponent(codeId)}/revoke`;

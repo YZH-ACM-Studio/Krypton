@@ -5,6 +5,7 @@ import {
   isTeachCollaboratorPreset,
   isTeachShareCodeMode,
   isTeachShareCodeStatus,
+  normalizeTeachShareCode,
   TEACH_COLLABORATOR_CAPABILITIES,
   TEACH_COLLABORATOR_PRESETS,
   type TeachCollaboratorCapability,
@@ -98,6 +99,8 @@ interface ShareCodeItem {
   revokedByName: string | null;
   revokedAt: string | null;
   canRevoke: boolean;
+  canReveal: boolean;
+  legacyDigestOnly: boolean;
   claims: ShareCodeClaimItem[];
 }
 
@@ -125,15 +128,16 @@ interface ShareCodesListData {
   codes: ShareCodeItem[];
 }
 
-interface CreatedShareCodeReveal {
+interface ShareCodeReveal {
+  id: string;
   code: string;
-  sharePath: string;
-  mode: TeachShareCodeMode;
-  hint: string;
+  url: string;
+  manual: boolean;
 }
 
 const LOAD_FAILED = '分享码列表加载失败。';
 const CREATE_FAILED = '生成分享码失败。';
+const REVEAL_FAILED = '无法重新复制分享码，请检查分享码状态和当前权限。';
 const REVOKE_FAILED = '撤销分享码失败。';
 
 const EXPIRY_OPTIONS: ReadonlyArray<{ value: ExpiryPreset; label: string }> = [
@@ -258,6 +262,8 @@ function parseCodeItem(raw: unknown): ShareCodeItem {
     revokedByName: readOptionalStringOrNull(raw, 'revokedByName'),
     revokedAt: readOptionalStringOrNull(raw, 'revokedAt'),
     canRevoke: readBoolean(raw, 'canRevoke'),
+    canReveal: readBoolean(raw, 'canReveal'),
+    legacyDigestOnly: readBoolean(raw, 'legacyDigestOnly'),
     claims,
   };
 }
@@ -298,13 +304,13 @@ function parseShareCodesList(raw: unknown): ShareCodesListData {
   };
 }
 
-function parseCreateResponse(raw: unknown): { code: string; sharePath: string; item: ShareCodeItem } {
-  if (!isRecord(raw)) throw new TypeError('share_code_create_invalid');
-  return {
-    code: readString(raw, 'code'),
-    sharePath: readString(raw, 'sharePath'),
-    item: parseCodeItem(raw.item),
-  };
+function parseReveal(raw: Record<string, unknown>, codeId: string, manual: boolean): ShareCodeReveal {
+  const code = readString(raw, 'code');
+  const path = readString(raw, 'sharePath');
+  if (normalizeTeachShareCode(code) !== code || path !== `/teach/share/${code}`) {
+    throw new TypeError('share_code_reveal_invalid');
+  }
+  return { id: codeId, code, url: `${window.location.origin}${domainPath(path)}`, manual };
 }
 
 function formatDateTime(iso: string): string {
@@ -374,8 +380,8 @@ export function ShareCodePanel({
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // One-time plaintext reveal dialog state
-  const [reveal, setReveal] = useState<CreatedShareCodeReveal | null>(null);
+  const [reveal, setReveal] = useState<ShareCodeReveal | null>(null);
+  const [copyingId, setCopyingId] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<'code' | 'link' | null>(null);
 
   const load = useCallback(async () => {
@@ -389,6 +395,7 @@ export function ShareCodePanel({
       const raw = await getJson(teachApi.shareCodes(type, id), LOAD_FAILED);
       setData(parseShareCodesList(raw));
     } catch (error) {
+      setData(null);
       setLoadError(errorMessage(error, LOAD_FAILED));
     } finally {
       setLoading(false);
@@ -494,15 +501,10 @@ export function ShareCodePanel({
     setCreateError(null);
     try {
       const raw = await postJson(teachApi.shareCodes(type, id), payload, CREATE_FAILED);
-      const created = parseCreateResponse(raw);
+      const created = parseReveal(raw, parseCodeItem(raw.item)._id, false);
       setCreateOpen(false);
       setCopiedField(null);
-      setReveal({
-        code: created.code,
-        sharePath: created.sharePath,
-        mode: created.item.mode,
-        hint: created.item.hint,
-      });
+      setReveal(created);
       await load();
     } catch (error) {
       setCreateError(errorMessage(error, CREATE_FAILED));
@@ -543,13 +545,27 @@ export function ShareCodePanel({
     });
   };
 
-  const copyText = async (text: string, field: 'code' | 'link') => {
+  const copyShareCode = async (codeId: string, field: 'code' | 'link') => {
+    if (copyingId !== null || revokingId === codeId) return;
+    setCopyingId(codeId);
+    setCopiedField(null);
     try {
-      await navigator.clipboard.writeText(text);
+      const raw = await postJson(teachApi.shareCodeReveal(type, id, codeId), {}, REVEAL_FAILED);
+      const current = parseReveal(raw, codeId, true);
+      try {
+        await navigator.clipboard.writeText(field === 'code' ? current.code : current.url);
+      } catch {
+        setReveal(current);
+        return;
+      }
       setCopiedField(field);
       toast.success(field === 'code' ? '已复制分享码' : '已复制分享链接');
-    } catch {
-      toast.error('无法写入剪贴板，请手动选中复制。');
+    } catch (error) {
+      setReveal(null);
+      toast.error(errorMessage(error, REVEAL_FAILED));
+      await load();
+    } finally {
+      setCopyingId(null);
     }
   };
 
@@ -560,15 +576,6 @@ export function ShareCodePanel({
     return all;
   }, [data, filter]);
 
-  const shareUrl = useMemo(() => {
-    if (!reveal) return '';
-    const path = domainPath(reveal.sharePath);
-    if (typeof window !== 'undefined' && window.location?.origin) {
-      return `${window.location.origin}${path}`;
-    }
-    return path;
-  }, [reveal]);
-
   return (
     <Panel
       title={(
@@ -577,7 +584,7 @@ export function ShareCodePanel({
           <span>手动分享码（推荐）</span>
         </span>
       )}
-      description="定向发给指定老师或助教：支持「复制为独立草稿」与「邀请加入协作者」两种模式，无需公开到全校，支持限量、限时与随时撤销。"
+      description="可邀请老师或助教加入协作，也可让对方复制一份独立草稿。创建者可在有效期内重新复制分享码和链接。"
       actions={canAccessPanel && (allowCopy || allowCollab) ? (
         <Button
           type="button"
@@ -657,6 +664,9 @@ export function ShareCodePanel({
                               ) : null}
                             </div>
                             {item.note ? <p className="text-xs text-fg-muted">{`备注：${item.note}`}</p> : null}
+                            {item.legacyDigestOnly && item.effectiveStatus === 'active' ? (
+                              <p className="text-xs text-fg-subtle">旧分享码仅保存了摘要，无法重新复制。已保存的原码仍可领取。</p>
+                            ) : null}
                             {item.mode === 'copy' && item.grantOwnHiddenPids.length > 0 ? (
                               <p className="text-xs text-fg-muted">
                                 {`随码定向授权 ${item.grantOwnHiddenPids.length} 道本人隐藏题（不入学校题库、禁止二次分享）`}
@@ -678,7 +688,31 @@ export function ShareCodePanel({
                               </div>
                             ) : null}
                           </div>
-                          <div className="flex shrink-0 items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {item.canReveal && !item.legacyDigestOnly && item.effectiveStatus === 'active' ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={copyingId !== null || revokingId === item._id}
+                                  onClick={() => { void copyShareCode(item._id, 'code'); }}
+                                >
+                                  <Copy className="size-3.5" aria-hidden="true" />
+                                  复制分享码
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={copyingId !== null || revokingId === item._id}
+                                  onClick={() => { void copyShareCode(item._id, 'link'); }}
+                                >
+                                  <Link2 className="size-3.5" aria-hidden="true" />
+                                  复制链接
+                                </Button>
+                              </>
+                            ) : null}
                             <Button
                               type="button"
                               size="sm"
@@ -693,7 +727,7 @@ export function ShareCodePanel({
                                 type="button"
                                 size="sm"
                                 variant="danger-soft"
-                                disabled={revokingId === item._id}
+                                disabled={revokingId === item._id || copyingId === item._id}
                                 onClick={() => { void handleRevoke(item); }}
                               >
                                 <XCircle className="size-3.5" aria-hidden="true" />
@@ -746,7 +780,7 @@ export function ShareCodePanel({
             <DialogHeader>
               <DialogTitle>生成题目集分享码</DialogTitle>
               <DialogDescription>
-                明文分享码仅在生成后展示一次，服务端仅保存摘要。随时可撤销，且不影响已领取结果。
+                创建者保有相应权限时，可在有效期内重新复制分享码和链接。撤销后不影响已领取的结果。
               </DialogDescription>
             </DialogHeader>
             <DialogBody className="flex flex-col gap-4">
@@ -988,6 +1022,11 @@ export function ShareCodePanel({
                     ) : null}
                   </div>
 
+                  {collabCaps.includes('export_student_papers') ? (
+                    <p className="text-xs text-fg-muted">
+                      导出学生答卷还需要查看成绩、花名册和学生代码的权限。可在上方一并勾选。
+                    </p>
+                  ) : null}
                   <label className="flex items-start gap-2.5 rounded-md border border-line-subtle bg-surface-sunken/50 px-3 py-2.5 text-xs">
                     <Checkbox
                       checked={collabCaps.includes('verify_set') && (data?.canGrantSyncProblemVerify ?? false) && collabSyncVerify}
@@ -1016,12 +1055,14 @@ export function ShareCodePanel({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={reveal !== null} onOpenChange={(open) => { if (!open) setReveal(null); }}>
+      <Dialog open={reveal !== null} onOpenChange={(open) => { if (!open && copyingId === null) setReveal(null); }}>
         <DialogContent size="sm">
           <DialogHeader>
-            <DialogTitle>分享码已生成（仅显示这一次）</DialogTitle>
+            <DialogTitle>{reveal?.manual ? '手动复制分享码' : '分享码已生成'}</DialogTitle>
             <DialogDescription>
-              服务端仅保存摘要，关闭此弹窗后将无法再次查看完整明文，请立即复制发给指定老师或助教。
+              {reveal?.manual
+                ? '浏览器无法写入剪贴板，请手动选中下方的分享码或链接复制。'
+                : '关闭后，可在「手动分享码」列表中重新复制有效的分享码和链接。'}
             </DialogDescription>
           </DialogHeader>
           {reveal ? (
@@ -1036,7 +1077,8 @@ export function ShareCodePanel({
                     type="button"
                     size="sm"
                     variant="secondary"
-                    onClick={() => { void copyText(reveal.code, 'code'); }}
+                    disabled={copyingId !== null}
+                    onClick={() => { void copyShareCode(reveal.id, 'code'); }}
                   >
                     {copiedField === 'code' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
                     复制码
@@ -1047,13 +1089,14 @@ export function ShareCodePanel({
                 <p className="text-xs font-medium text-fg-muted">直达分享链接</p>
                 <div className="flex items-center gap-2 rounded-md border border-line bg-surface-sunken px-3 py-2">
                   <span className="min-w-0 flex-1 break-all font-mono text-xs text-fg-muted">
-                    {shareUrl}
+                    {reveal.url}
                   </span>
                   <Button
                     type="button"
                     size="sm"
                     variant="secondary"
-                    onClick={() => { void copyText(shareUrl, 'link'); }}
+                    disabled={copyingId !== null}
+                    onClick={() => { void copyShareCode(reveal.id, 'link'); }}
                   >
                     {copiedField === 'link' ? <Check className="size-3.5" /> : <Link2 className="size-3.5" />}
                     复制链接
@@ -1063,8 +1106,8 @@ export function ShareCodePanel({
             </DialogBody>
           ) : null}
           <DialogFooter>
-            <Button type="button" variant="primary" onClick={() => setReveal(null)}>
-              我已保存，关闭
+            <Button type="button" variant="primary" disabled={copyingId !== null} onClick={() => setReveal(null)}>
+              完成
             </Button>
           </DialogFooter>
         </DialogContent>

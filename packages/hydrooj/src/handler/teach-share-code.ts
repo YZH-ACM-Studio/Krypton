@@ -71,6 +71,22 @@ class TeachShareCodesHandler extends Handler {
     }
 }
 
+class TeachShareCodeRevealHandler extends Handler {
+    @param('type', Types.String)
+    @param('id', Types.String)
+    @param('codeId', Types.String)
+    async post(_domainId: string, typeRaw: string, idRaw: string, codeIdRaw: string) {
+        this.checkPriv(PRIV.PRIV_USER_PROFILE);
+        this.response.template = null;
+        this.response.addHeader('Cache-Control', 'no-store');
+        const revealed = await teachShareCode.revealShareCode(
+            teachDomainId(this), this.user, teachRouteType(typeRaw), teachRouteId(idRaw), parseCodeObjectId(codeIdRaw),
+        );
+        await oplog.log(this, 'teach.share_code.reveal', revealed.audit);
+        this.response.body = { code: revealed.code, sharePath: revealed.sharePath };
+    }
+}
+
 class TeachShareCodeRevokeHandler extends Handler {
     @param('type', Types.String)
     @param('id', Types.String)
@@ -133,6 +149,7 @@ class TeachShareLandingHandler extends Handler {
     async get(_domainId: string, code: string) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         this.response.addHeader('Cache-Control', 'no-store');
+        this.response.addHeader('Referrer-Policy', 'no-referrer');
         this.response.template = 'teach_share_claim.html';
         this.response.body = {
             initialCode: typeof code === 'string' ? code.trim() : '',
@@ -145,6 +162,12 @@ export async function apply(ctx: Context) {
     ctx.Route('teach_share_code_claim', '/teach/share-codes/claim', TeachShareCodeClaimHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('teach_share_landing', '/teach/share/:code', TeachShareLandingHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route(
+        'teach_share_code_reveal',
+        '/teach/:type/:id/share-codes/:codeId/reveal',
+        TeachShareCodeRevealHandler,
+        PRIV.PRIV_USER_PROFILE,
+    );
+    ctx.Route(
         'teach_share_code_revoke',
         '/teach/:type/:id/share-codes/:codeId/revoke',
         TeachShareCodeRevokeHandler,
@@ -156,6 +179,7 @@ export async function apply(ctx: Context) {
 export {
     TeachShareCodeClaimHandler,
     TeachShareCodePreviewHandler,
+    TeachShareCodeRevealHandler,
     TeachShareCodeRevokeHandler,
     TeachShareCodesHandler,
     TeachShareLandingHandler,

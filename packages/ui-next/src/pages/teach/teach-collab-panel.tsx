@@ -38,6 +38,7 @@ export const TEACH_COLLAB_CAPABILITY_LABELS: Readonly<Record<TeachCollaboratorCa
   view_roster: '查看花名册与速通',
   view_code: '查看与导出代码',
   export_answers: '导出带答案试卷',
+  export_student_papers: '导出学生答卷',
   verify_set: '题目集内验题试跑',
   grade_manual: '主观题批改',
   rejudge_records: '本场重测与取消成绩',
@@ -52,6 +53,7 @@ const TEACH_CAPABILITY_DESCRIPTIONS: Readonly<Record<TeachCollaboratorCapability
   view_roster: '查看本场学生实名花名册与速通分析（无需全站权限）。',
   view_code: '查看本场学生提交代码与 ZIP 导出（仅限本场）。',
   export_answers: '导出含标准答案的 Word 或打印试卷。',
+  export_student_papers: '导出学生的 Word 答卷，还需同时具备查看成绩、花名册和学生代码的权限。',
   verify_set: '在工作台内进行客观题判分与代码验题试跑。',
   grade_manual: '批改本场主观题并人工打分。',
   rejudge_records: '对本场正式提交记录执行单条重测、取消或恢复成绩。',
@@ -214,7 +216,7 @@ export function TeachCollaboratorsPanel({
 
   const presets = useMemo<readonly CollabPresetOption<TeachCollaboratorCapability, TeachCollaboratorPreset>[]>(() => {
     const names = ['viewer', 'verifier', 'ta', 'manager'] as const;
-    return names.map((presetName) => {
+    const options: CollabPresetOption<TeachCollaboratorCapability, TeachCollaboratorPreset>[] = names.map((presetName) => {
       const caps = TEACH_COLLABORATOR_PRESETS[presetName];
       const allowed = caps.every((cap) => grantableSet.has(cap));
       return {
@@ -226,6 +228,15 @@ export function TeachCollaboratorsPanel({
         disabledReason: allowed ? undefined : '包含您未持有的能力',
       };
     });
+    if (grantableSet.has('view_set') && options.every((option) => option.disabled)) {
+      options.push({
+        value: 'custom',
+        label: TEACH_COLLAB_PRESET_LABELS.custom,
+        description: '从查看工作台与题面开始，展开细粒度权限选择其他授权。',
+        capabilities: ['view_set'],
+      });
+    }
+    return options;
   }, [grantableSet]);
 
   const capabilityOptions = useMemo<readonly CollabCapabilityOption<TeachCollaboratorCapability>[]>(() => {

@@ -8,6 +8,7 @@ import {
   type TeachBankQuery,
 } from '@/pages/teach/api';
 import {
+  effectiveTeachCapabilities,
   formatTeachWindow,
   OI_RULE_LABEL,
   parseTeachBankPage,
@@ -271,6 +272,27 @@ describe('teach model and api', () => {
     });
     expect(message).toContain('teach_payload_invalid:');
     expect(message).toContain('container.links');
+  });
+
+  it('only enables individual student papers with explicit permission and access to all three data sources', () => {
+    const legacy = parseTeachWorkbenchPayload(workbenchFixture());
+    expect(effectiveTeachCapabilities(legacy.capabilities).canExportStudentPapers).toBe(false);
+    const capabilities = {
+      ...legacy.capabilities,
+      canExportAnswers: false,
+      canViewGrades: true,
+      canViewRoster: true,
+      canViewCode: true,
+      canExportStudentPapers: true,
+    };
+    const parsed = parseTeachWorkbenchPayload({ ...legacy, capabilities });
+    expect(effectiveTeachCapabilities(parsed.capabilities).canExportStudentPapers).toBe(true);
+    for (const flag of ['canExportStudentPapers', 'canViewGrades', 'canViewRoster', 'canViewCode']) {
+      expect(effectiveTeachCapabilities({ ...capabilities, canExportAnswers: true, [flag]: false }).canExportStudentPapers).toBe(false);
+    }
+    expect(() => parseTeachWorkbenchPayload({
+      ...legacy, capabilities: { ...capabilities, canExportStudentPapers: 1 },
+    })).toThrow('capabilities.canExportStudentPapers');
   });
 
   it('parses a bank page and rejects a kind that is not a problem kind', () => {

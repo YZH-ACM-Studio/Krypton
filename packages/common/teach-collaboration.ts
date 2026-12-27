@@ -6,6 +6,7 @@ export const TEACH_COLLABORATOR_CAPABILITIES = Object.freeze([
     'view_roster',
     'view_code',
     'export_answers',
+    'export_student_papers',
     'verify_set',
     'grade_manual',
     'rejudge_records',

@@ -296,6 +296,29 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.getByRole('button', { name: /验题人/ })).not.toBeDisabled();
   });
 
+  it('allows an explicit student paper grant even when the issuer holds no complete named preset', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({
+      owner: { uid: 10, name: '张老师' },
+      canManage: true,
+      grantableCapabilities: ['view_set', 'manage_collaborators', 'export_student_papers'],
+      canGrantSyncProblemVerify: false,
+      collaborators: [],
+    })));
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap({})}>
+        <TeachCollaboratorsPanel type="exam" id={CONTEST_ID} />
+      </BootstrapProvider>,
+    );
+    await user.click(await screen.findByRole('button', { name: '添加协作者' }));
+    await user.click(screen.getByRole('button', { name: /^展开细粒度权限/, expanded: false }));
+    const papers = screen.getByRole('checkbox', { name: /导出学生答卷/ });
+    expect(papers).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: /导出带答案试卷/ })).toBeDisabled();
+    await user.click(papers);
+    expect(papers).toBeChecked();
+  });
+
   it('renders unified /permits/inbox with top-level MiniTabs for 全部 / 题目协作 / 题目集协作', async () => {
     const user = userEvent.setup();
     const inboxData = {

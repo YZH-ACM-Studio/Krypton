@@ -227,6 +227,7 @@ export interface TeachCapabilities {
   canViewRoster?: boolean;
   canViewCode?: boolean;
   canExportAnswers?: boolean;
+  canExportStudentPapers?: boolean;
   canVerify?: boolean;
   canRejudgeRecords?: boolean;
   canOperateRuntime?: boolean;
@@ -251,6 +252,7 @@ export interface EffectiveTeachCapabilities {
   canViewRoster: boolean;
   canViewCode: boolean;
   canExportAnswers: boolean;
+  canExportStudentPapers: boolean;
   canVerify: boolean;
   canRejudgeRecords: boolean;
   canOperateRuntime: boolean;
@@ -276,6 +278,10 @@ export function effectiveTeachCapabilities(capabilities: TeachCapabilities | und
     canViewRoster: capabilities?.canViewRoster ?? true,
     canViewCode: capabilities?.canViewCode ?? true,
     canExportAnswers: capabilities?.canExportAnswers ?? true,
+    canExportStudentPapers: capabilities?.canExportStudentPapers === true
+      && capabilities.canViewGrades === true
+      && capabilities.canViewRoster === true
+      && capabilities.canViewCode === true,
     canVerify: capabilities?.canVerify ?? true,
     canRejudgeRecords: capabilities?.canRejudgeRecords ?? true,
     canOperateRuntime: capabilities?.canOperateRuntime ?? true,
@@ -1059,6 +1065,7 @@ function readCapabilities(record: JsonRecord, key: string, parent: string): Teac
     'canViewRoster',
     'canViewCode',
     'canExportAnswers',
+    'canExportStudentPapers',
     'canVerify',
     'canRejudgeRecords',
     'canOperateRuntime',

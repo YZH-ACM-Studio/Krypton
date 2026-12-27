@@ -1,10 +1,13 @@
 import { expect } from 'chai';
+import { rejects } from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import {
+    canGrantTeachShareCodeCapabilities,
+    parseTeachShareCodeCollabConfig,
     PERM,
     TEACH_COLLABORATOR_CAPABILITIES,
     TEACH_COLLABORATOR_PRESETS,
@@ -220,6 +223,35 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         (globalThis as { Hydro?: unknown }).Hydro = savedHydro;
     });
 
+    it('keeps student papers out of every preset and limits explicit invitation grants to the issuer’s scope', () => {
+        for (const preset of Object.keys(TEACH_COLLABORATOR_PRESETS)) {
+            const grant = parseTeachShareCodeCollabConfig({ preset, syncProblemVerify: false });
+            expect(grant.capabilities, preset).not.to.include('export_student_papers');
+        }
+        const existing = parseTeachShareCodeCollabConfig({
+            preset: 'manager',
+            capabilities: [...TEACH_COLLABORATOR_PRESETS.manager],
+            syncProblemVerify: false,
+        });
+        expect(existing.capabilities).to.include('export_answers').and.not.include('export_student_papers');
+        const explicit = parseTeachShareCodeCollabConfig({
+            capabilities: [...TEACH_COLLABORATOR_PRESETS.ta, 'export_student_papers'],
+            syncProblemVerify: false,
+        });
+        expect(explicit.preset).to.equal('custom');
+        expect(explicit.capabilities).to.include('export_student_papers').and.not.include('export_answers');
+        const actor = {
+            isOwner: false,
+            isAdmin: false,
+            capabilities: [...TEACH_COLLABORATOR_PRESETS.manager, 'manage_collaborators'] as const,
+        };
+        expect(canGrantTeachShareCodeCapabilities(actor, explicit.capabilities)).to.equal(false);
+        expect(canGrantTeachShareCodeCapabilities({
+            ...actor,
+            capabilities: [...actor.capabilities, 'export_student_papers'],
+        }, explicit.capabilities)).to.equal(true);
+    });
+
     it('creates the 3 required indexes and enforces CAS revision & vigil cache invalidation on upsert/revoke', async () => {
         await teachCollaborator.ensureIndexes();
         expect(coll.indexes.map((idx) => idx.options.name)).to.deep.equal([
@@ -431,6 +463,27 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
 
         const ownerActor = makeActor(ownerUid, [PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_EDIT_TRAINING_SELF]);
 
+        const { assertTeachCapability, resolveTeachCapabilities } = require(accessPath) as typeof import('../src/lib/teach-access');
+        const exportPapers = (actor: ReturnType<typeof makeActor>) =>
+            assertTeachCapability(domainId, actor, 'acm', contestId, 'export_student_papers');
+        expect(await exportPapers(ownerActor)).to.equal(contestDoc);
+        expect(await exportPapers(makeActor(88, [PERM.PERM_EDIT_CONTEST]))).to.equal(contestDoc);
+
+        const paperGrant = new TeachCollaboratorsHandler();
+        paperGrant.user = ownerActor;
+        const paperActor = makeActor(taUid);
+        const required = ['view_grades', 'view_roster', 'view_code', 'export_student_papers'];
+        for (const omitted of [null, ...required]) {
+            const capabilities = ['view_set', ...required.filter((cap) => cap !== omitted)];
+            paperGrant.request = { body: { uid: taUid, capabilities } };
+            await paperGrant.post(domainId, 'acm', contestId.toHexString());
+            const access = await resolveTeachCapabilities(domainId, paperActor, 'acm', contestDoc);
+            expect(access.canExportStudentPapers, String(omitted)).to.equal(omitted === null);
+            expect(access.canExportAnswers).to.equal(false);
+            if (omitted === null) expect(await exportPapers(paperActor)).to.equal(contestDoc);
+            else await rejects(exportPapers(paperActor), { name: 'PermissionError' });
+        }
+
         // 1. Owner adds a verifier with syncProblemVerify: true on contest AND practice
         const grantH = new TeachCollaboratorsHandler();
         grantH.user = ownerActor;
@@ -487,8 +540,13 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
             },
         };
         await grantMgr.post(domainId, 'acm', contestId.toHexString());
+        await rejects(exportPapers(makeActor(managerUid)), { name: 'PermissionError' });
 
         const restrictedActor = makeActor(restrictedManagerUid);
+        const overGrant = new TeachCollaboratorsHandler();
+        overGrant.user = restrictedActor;
+        overGrant.request = { body: { uid: viewerUid, capabilities: ['view_set', 'export_student_papers'] } };
+        await rejects(overGrant.post(domainId, 'acm', contestId.toHexString()), { name: 'PermissionError' });
 
         // 3a. Restricted manager CAN grant subset (view_set + view_grades) to viewerUid
         const subsetH = new TeachCollaboratorsHandler();

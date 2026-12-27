@@ -148,6 +148,7 @@ export interface TeachCapabilities {
     canViewRoster: boolean;
     canViewCode: boolean;
     canExportAnswers: boolean;
+    canExportStudentPapers: boolean;
     canVerify: boolean;
     canRejudgeRecords: boolean;
     canOperateRuntime: boolean;
@@ -977,6 +978,7 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
             canViewRoster: access.canViewRoster,
             canViewCode: access.canViewCode,
             canExportAnswers: access.canExportAnswers,
+            canExportStudentPapers: access.canExportStudentPapers,
             canVerify: access.canVerify,
             canRejudgeRecords: access.canRejudgeRecords,
             canOperateRuntime: access.canOperateRuntime,

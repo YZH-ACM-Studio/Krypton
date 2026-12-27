@@ -39,6 +39,7 @@ export interface ResolvedTeachAccess {
     canViewRoster: boolean;
     canViewCode: boolean;
     canExportAnswers: boolean;
+    canExportStudentPapers: boolean;
     canVerify: boolean;
     canGrade: boolean;
     canRejudgeRecords: boolean;
@@ -128,6 +129,7 @@ function buildResolvedAccess(input: {
         canViewRoster: has('view_roster'),
         canViewCode: has('view_code'),
         canExportAnswers: has('export_answers'),
+        canExportStudentPapers: has('export_student_papers') && has('view_grades') && has('view_roster') && has('view_code'),
         canVerify: has('verify_set'),
         canGrade: has('grade_manual'),
         canRejudgeRecords: has('rejudge_records'),

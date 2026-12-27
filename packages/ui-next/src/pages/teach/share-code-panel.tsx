@@ -427,7 +427,7 @@ export function ShareCodePanel({
       setCollabPreset(firstAllowedPreset);
       setCollabCaps([...TEACH_COLLABORATOR_PRESETS[firstAllowedPreset]]);
     } else {
-      const fallbackCaps = TEACH_COLLABORATOR_CAPABILITIES.filter((cap) => cap === 'view_set' || grantableSet.has(cap));
+      const fallbackCaps = TEACH_COLLABORATOR_CAPABILITIES.filter((cap) => cap === 'view_set' || (cap !== 'export_student_papers' && grantableSet.has(cap)));
       setCollabPreset(fallbackCaps.includes('view_set') ? detectTeachCollaboratorPreset(fallbackCaps) : 'custom');
       setCollabCaps(fallbackCaps.includes('view_set') ? fallbackCaps : ['view_set']);
     }

@@ -118,6 +118,9 @@ export async function assertTeachAccess(
     if (!access.capabilities.has(capability)) {
         denyTeachAccess(options?.message);
     }
+    if (capability === 'export_student_papers' && !access.canExportStudentPapers) {
+        denyTeachAccess('导出学生答卷还需同时具备本场成绩、花名册和学生代码的查看权限。');
+    }
     return { doc, access };
 }
 

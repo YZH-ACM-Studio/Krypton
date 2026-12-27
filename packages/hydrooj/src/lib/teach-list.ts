@@ -1,7 +1,9 @@
 import { ObjectId } from 'mongodb';
 import {
+    activePaperPids,
     examPaperQuotaTotal,
     readExamPaperQuotas,
+    setDrawCount,
     storedSetConfigOrNull,
     teachStatusOf,
     teachTypeOfContestRule,
@@ -352,7 +354,8 @@ function describeContainer(doc: TeachContainerDoc, now: Date): ContainerFacts {
         endAt: endAt ? endAt.toISOString() : null,
         durationMinutes: durationMinutesOf(config ? config.settings.personalLimit.hours : doc.duration),
         problemCount: readCountList(doc.pids, 'pids').length,
-        drawCount: config ? config.settings.draw.enabled ? examPaperQuotaTotal(config.settings.draw.quotas) : null : drawCountOf(doc.rule, doc.examPaperQuotas),
+        drawCount: config ? config.settings.draw.enabled ? setDrawCount(config.settings.draw, activePaperPids(doc.pids, doc.setPoints)) : null
+            : drawCountOf(doc.rule, doc.examPaperQuotas),
         stageCount: null,
         owner,
         createdAt,

@@ -43,9 +43,11 @@ import {
 import type { Tdoc, TrainingDoc, TrainingNode } from '../interface';
 import { withCodeGate } from '../lib/code-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
+import { copiedHintOverrides } from '../lib/set-hint-overrides';
 import {
     copiedDraftUpdate,
     isExcludedPointEntry,
+    sanitizeCopiedSetDraw,
     sanitizeCopiedSetPoints,
     selectCopiedDraftFields,
 } from '../lib/set-publication';
@@ -1480,11 +1482,13 @@ export async function claimShareCode(
                         await assertProblemBankSelection(domainId, fields.pids, actor, []);
                     }
                     const cleanedSetPoints = sanitizeCopiedSetPoints(source.setPoints, fields.pids);
+                    const copiedHints = copiedHintOverrides(source, fields.pids);
                     if (!copyPlan.willGrantHiddenPids.length) await assertGrant();
                     resultDocId = await contest.addDraft(domainId, actor._id, purpose, copiedTitle);
                     await contest.edit(domainId, resultDocId, {
                         pids: fields.pids,
-                        setConfig: copied.setConfig,
+                        ...copiedHints,
+                        setConfig: sanitizeCopiedSetDraw(copied.setConfig, fields.pids),
                         ...(cleanedSetPoints ? { setPoints: cleanedSetPoints } : {}),
                         ...(source.setTargetScore != null && (cleanedSetPoints !== undefined || !source.setPoints)
                             ? { setTargetScore: source.setTargetScore }

@@ -1,5 +1,6 @@
 import {
-    changeDeadlinePolicy, currentDeadlineTerms, deadlineMode, legacyHomeworkLate, parseSetConfig, parseSetSettings, readDeadlineTerms, readLate,
+    changeDeadlinePolicy, currentDeadlineTerms, deadlineMode, examPaperQuotasEqual, legacyHomeworkLate, parseSetConfig, parseSetSettings,
+    readDeadlineTerms, readLate,
     type SetDeadlineTerms, type SetLatePolicy,
 } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
@@ -58,6 +59,11 @@ export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, r
         )
     ) {
         throw new TypeError('set_structure_locked');
+    }
+    const draw = currentConfig.settings.draw;
+    if (parsed.draw.enabled !== draw.enabled || !examPaperQuotasEqual(parsed.draw.quotas, draw.quotas)
+        || JSON.stringify(parsed.draw.pools) !== JSON.stringify(draw.pools)) {
+        throw new ValidationError('setConfig', null, localizedErrorText`请在「编辑题目」中修改抽题开关、题池及抽题数量。`);
     }
     return { ...practiceSubmitOption(next), setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
 }

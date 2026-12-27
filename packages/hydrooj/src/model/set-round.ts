@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
     formalSetEnd, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
-    roundPersonalEnd, roundTotal, selectRound, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
+    roundPersonalEnd, roundTotal, selectRound, SetDrawShortageError, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
     type SavePlanItem, type SetSettings,
 } from '@hydrooj/common';
@@ -331,8 +331,17 @@ export async function openOrResumeRound(input: {
     const key = participantKey(input.uid, input.contestTeamId);
     return withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
         const existing = await settleParticipantRounds(input.domainId, input.tid, input.uid, input.contestTeamId, input.now);
-        const decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: input.now }, existing,
-            input.poolPids, input.poolKinds, input.randomInt);
+        let decision: ReturnType<typeof planRoundStart>;
+        try {
+            decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: input.now }, existing,
+                input.poolPids, input.poolKinds, input.randomInt);
+        } catch (error) {
+            if (!(error instanceof SetDrawShortageError)) throw error;
+            logger.warn('problem set draw rejected domain=%s tid=%s key=%s issued=%d shortages=%o',
+                input.domainId, input.tid.toHexString(), key, existing.length, error.shortages);
+            const missing = error.shortages.reduce((sum, pool) => sum + pool.missing, 0);
+            throw new ValidationError('draw', null, localizedErrorText`本轮抽题还缺 ${missing} 道题，请联系老师补充题池。`);
+        }
         if (decision.action === 'deny') deny(decision.code);
         if (decision.action === 'resume') {
             const open = existing.find((round) => round.roundNo === decision.roundNo);

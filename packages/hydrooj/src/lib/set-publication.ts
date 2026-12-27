@@ -141,6 +141,15 @@ export function isExcludedPointEntry(sourceSetPoints: unknown, pid: number): boo
     return isRecord(entry) && entry.excluded === true;
 }
 
+/** Keep the intended quota even if no candidate survived the copy. An incomplete draft must be replenished before publication. */
+export function sanitizeCopiedSetDraw(config: SetConfig, pids: readonly number[]): SetConfig {
+    const { draw } = config.settings;
+    if (!draw.pools) return config;
+    const retained = new Set(pids);
+    const pools = draw.pools.map((pool) => ({ ...pool, pids: pool.pids.filter((pid) => retained.has(pid)) }));
+    return { ...config, settings: { ...config.settings, draw: { ...draw, pools } } };
+}
+
 export function sanitizeCopiedSetPoints(sourceSetPoints: unknown, pids: readonly number[]): SetPaperPoints | undefined {
     if (!isRecord(sourceSetPoints) || pids.length === 0) return undefined;
     const entries: Array<[number, SetProblemPoints]> = [];

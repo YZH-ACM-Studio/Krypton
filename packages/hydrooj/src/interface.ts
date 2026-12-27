@@ -544,6 +544,8 @@ export interface Tdoc extends Document {
     legacyDeadline?: { revision: number; late: import('@hydrooj/common').SetLatePolicy };
     setPoints?: import('@hydrooj/common').SetPaperPoints;
     setTargetScore?: number | null;
+    /** Missing entries follow the author's visibility for test-point text. */
+    hintOverrides?: Record<number, 'on' | 'off'>;
     /** True only after the teacher confirms who the set is for. Missing is unconfirmed. */
     setAudienceConfirmed?: boolean;
     pids: number[];

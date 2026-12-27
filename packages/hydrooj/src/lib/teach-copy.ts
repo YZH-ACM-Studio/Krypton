@@ -1,5 +1,6 @@
 import { ObjectId, type Filter } from 'mongodb';
 import {
+    activePaperPids,
     effectiveProblemKind,
     isPlainObject,
     isRecord,
@@ -9,6 +10,7 @@ import {
     readExamAttemptLimit,
     readExamPaperQuotas,
     readExamPassScore,
+    setDrawCount,
     TEACH_TYPES,
     type ProblemKind,
     type TeachType,
@@ -114,6 +116,7 @@ export interface TeachCopySource {
     problems: TeachCopyProblem[];
     scores: Record<string, number>;
     examPaperQuotas: Partial<Record<ProblemKind, number>> | null;
+    drawCount?: number | null;
     stages: TeachCopyStage[] | null;
     settings: TeachCopySettings;
     unusablePids: number[];
@@ -547,6 +550,8 @@ export async function buildTeachCopySource(domainId: string, actor: TeachActor, 
         problems,
         scores: practice ? readScores(undefined, pids) : readScores(contestDoc.score, pids),
         examPaperQuotas: config ? config.settings.draw.quotas : readQuotas(type, contestDoc.examPaperQuotas),
+        ...(config ? { drawCount: config.settings.draw.enabled
+            ? setDrawCount(config.settings.draw, activePaperPids(pids, contestDoc.setPoints)) : null } : {}),
         stages,
         settings,
         unusablePids: pids.filter((docId) => !usable.has(docId)),

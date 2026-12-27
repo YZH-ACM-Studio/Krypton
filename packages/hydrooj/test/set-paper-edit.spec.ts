@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { beforeEach, it } from 'node:test';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig } from '@hydrooj/common';
+import { createDraftConfig, projectStudentContestTdoc } from '@hydrooj/common';
+import { ValidationError } from '../src/error';
 import type { Tdoc } from '../src/interface';
+import { copiedHintOverrides, hintOverrideFor, planFormHintOverrides, planHintOverrides } from '../src/lib/set-hint-overrides';
+import { sanitizeCopiedSetDraw } from '../src/lib/set-publication';
+import { planSetSettingsUpdate } from '../src/lib/set-settings-edit';
 
 const Module = require('module');
 const originalLoad = Module._load;
-let issued: { participantKey: string; paperPids: number[]; legacy?: { scoreLocked: boolean } }[];
+let issued: { participantKey: string; paperPids: number[]; roundNo?: number; legacy?: { scoreLocked: boolean } }[];
 const bank = { getList: async (_domain: string, pids: number[]) => Object.fromEntries(pids.map((pid) => [
     pid, { docId: pid, problemKind: 'programming', config: { type: 'default', maxScore: pid === 1 ? 10 : 100 } },
 ])) };
@@ -18,8 +22,10 @@ Module._load = function load(request: string, parent: NodeModule, main: boolean)
     return originalLoad.call(this, request, parent, main);
 };
 let plan: typeof import('../src/lib/set-paper-edit').planPaperPointsEdit;
+let planForm: typeof import('../src/lib/set-basic-edit').planSetPaperEdit;
 try {
     ({ planPaperPointsEdit: plan } = require('../src/lib/set-paper-edit'));
+    ({ planSetPaperEdit: planForm } = require('../src/lib/set-basic-edit'));
 } finally {
     Module._load = originalLoad;
 }
@@ -103,6 +109,70 @@ it('allows a withdrawal and replacement or lower draw quota in the same edit', a
     await assert.rejects(save());
 });
 
+const arrayPool = { id: 'arrays', name: '数组', kind: 'programming' as const, pids: [2, 3], count: 1 };
+
+it('accepts named pools only in the composer, protects revisions and preserves the other draw settings', async () => {
+    const points = { 1: 2, 2: 5, 3: 5 };
+    await assert.rejects(save({ points, pools: [arrayPool], revision: 0 }));
+    const update = await save({ points, pools: [arrayPool] });
+    assert.ok(update.patch?.setConfig);
+    doc = { ...doc, ...update.patch };
+    const config = doc.setConfig;
+    assert.equal(config.revision, edit.revision + 1);
+    assert.deepEqual(config.settings.draw, { enabled: true, quotas: null, pools: [arrayPool], redrawEachRound: true, allowRepeatAcrossRounds: true });
+    edit.revision = config.revision;
+    edit.points = points;
+    await assert.rejects(save(), 'an old client cannot silently disable existing pools');
+    await assert.rejects(save({ pools: [arrayPool], quotas: { programming: 1 } }));
+    assert.throws(() => planSetSettingsUpdate(config, { ...config.settings,
+        draw: { ...config.settings.draw, pools: [{ ...arrayPool, count: 2 }] } }, 0), ValidationError);
+    const changed = planSetSettingsUpdate(config, { ...config.settings,
+        draw: { ...config.settings.draw, allowRepeatAcrossRounds: false } }, 0);
+    assert.equal(changed.setConfig.settings.draw.allowRepeatAcrossRounds, false);
+    assert.deepEqual(changed.setConfig.settings.draw.pools, [arrayPool]);
+    const disabled = await save({ pools: null });
+    assert.equal(disabled.patch?.setConfig?.settings.draw.enabled, false);
+    assert.equal(disabled.patch?.setConfig?.settings.draw.pools, undefined);
+});
+
+it('rejects duplicate membership, foreign ids, mixed kinds or mixed scores, even on a draft', async () => {
+    doc.setConfig.publication = 'draft';
+    const points = { 1: 2, 2: 5, 3: 5 };
+    await assert.rejects(save({ pools: [arrayPool] }), ValidationError);
+    await assert.rejects(save({ points, pools: [arrayPool, { ...arrayPool, id: 'loops' }] }), ValidationError);
+    await assert.rejects(save({ points, pools: [{ ...arrayPool, pids: [2, 4] }] }), ValidationError);
+    await assert.rejects(save({ points, pools: [{ ...arrayPool, kind: 'single' }] }), ValidationError);
+    const saved = await save({ points, pools: [{ ...arrayPool, count: 4 }] });
+    assert.ok(saved.patch?.setConfig);
+    const copy = sanitizeCopiedSetDraw(saved.patch.setConfig, [1]);
+    assert.deepEqual(copy.settings.draw.pools, [{ ...arrayPool, count: 4, pids: [] }]);
+    assert.deepEqual(saved.patch.setConfig.settings.draw.pools?.[0].pids, [2, 3]);
+});
+
+it('checks remaining attempts against each issued paper and binds pool corrections to the confirmation', async () => {
+    // Three active candidates suffice for a newcomer. This participant drew two before the quota was reduced.
+    doc.pids = [1, 2, 3, 4, 5];
+    const points = { 1: 2, 2: 5, 3: 5, 4: 5, 5: 5 };
+    doc.setPoints = Object.fromEntries(doc.pids.map((pid) => [pid, { points: pid === 1 ? 2 : 5, rawMax: pid === 1 ? 10 : 100 }]));
+    doc.setConfig.settings.retake.extra = 2;
+    const pool = { ...arrayPool, pids: [2, 3, 4, 5] };
+    doc.setConfig.settings.draw = { enabled: true, quotas: null, pools: [{ ...pool, count: 2 }],
+        redrawEachRound: true, allowRepeatAcrossRounds: false };
+    issued = [{ participantKey: 'u:1', roundNo: 1, paperPids: [1, 2, 3] }];
+    const input = { points, pools: [pool], excluded: [5] };
+    await assert.rejects(save(input), (e: unknown) => e instanceof ValidationError && /数组.*还缺 1 道题/.test(e.params[2]));
+    await assert.rejects(save({ ...input, excluded: [] }), ValidationError);
+    await assert.rejects(save({ ...input, pools: [{ ...pool, pids: [3, 4, 5] }] }), ValidationError);
+    const withdrawal = { ...input, excluded: [3] };
+    const preview = await save(withdrawal);
+    assert.ok(preview.confirmation);
+    const confirmation = { ...withdrawal, confirm: preview.confirmation.fingerprint, reason: '剔题并下调每轮题数' };
+    assert.ok((await save({ ...confirmation, pools: [{ ...pool, name: '排序' }] })).confirmation);
+    const result = await save(confirmation);
+    assert.deepEqual(result.patch?.setConfig?.settings.draw.pools, [pool]);
+    assert.deepEqual(issued[0].paperPids, [1, 2, 3]);
+});
+
 it('auto-refreshes stale rawMax when unstarted and requires explicit syncRawMax with confirmation after rounds exist', async () => {
     doc.setPoints = {
         1: { rawMax: 25, points: 20 },
@@ -142,4 +212,65 @@ it('auto-refreshes stale rawMax when unstarted and requires explicit syncRawMax 
     // Rejects invalid syncRawMax entries (outside pool or duplicate).
     await assert.rejects(save({ syncRawMax: [999] }));
     await assert.rejects(save({ syncRawMax: [1, 1] }));
+});
+
+it('changes only test-point visibility under the paper revision and keeps issued grades intact', async () => {
+    issued = [{ participantKey: 'u:1', paperPids: [1, 2, 3] }];
+    const changed = await save({ hintOverrides: { 1: 'on', 3: 'off' } });
+    assert.ok(changed.patch);
+    assert.equal(changed.revision, edit.revision + 1);
+    assert.equal(changed.needsRecalc, false);
+    assert.deepEqual(changed.changedPids, []);
+    assert.equal(changed.patch.setPoints, undefined);
+    assert.equal(doc.hintOverrides, undefined);
+    doc = { ...doc, ...changed.patch };
+    assert.equal(hintOverrideFor(doc, 1), 'on');
+    assert.equal(hintOverrideFor(doc, 2), undefined);
+    assert.equal(hintOverrideFor(doc, 3), 'off');
+    assert.equal(projectStudentContestTdoc(doc).hintOverrides, undefined);
+    assert.deepEqual(projectStudentContestTdoc(doc, undefined, true).hintOverrides, { 1: 'on', 3: 'off' });
+    await assert.rejects(save({ hintOverrides: {} }), ValidationError);
+    edit.revision = changed.revision;
+    assert.equal((await save()).patch?.hintOverrides, undefined);
+    assert.deepEqual((await save({ hintOverrides: {} })).patch?.hintOverrides, {});
+    const change = { points: { ...edit.points, 1: 3 }, hintOverrides: { 1: 'on' } };
+    const { confirmation } = await save(change);
+    assert.ok(confirmation);
+    const altered = await save({ ...change, confirm: confirmation.fingerprint, reason: '改分', hintOverrides: { 1: 'off' } });
+    assert.ok(altered.confirmation);
+    assert.notEqual(altered.confirmation.fingerprint, confirmation.fingerprint);
+});
+
+it('only accepts current paper code problems and keeps each copied policy independent', async () => {
+    for (const raw of [null, [], { 4: 'on' }, { '01': 'off' }, { 1: true }, { 2: 'inherit' }, { 2: { mode: 'on' } }]) {
+        await assert.rejects(save({ hintOverrides: raw }), ValidationError);
+    }
+    const facts = new Map<number, import('@hydrooj/common').SetProblemFact>([
+        [1, { kind: 'function', judged: true }],
+        [2, { kind: 'program_fill', judged: false }],
+        [3, { kind: 'program_fill', judged: true }],
+    ]);
+    assert.throws(() => planHintOverrides(doc, doc.pids, 'exam', { 2: 'on' }, facts), ValidationError);
+    assert.throws(() => planHintOverrides(doc, doc.pids, 'contest', { 1: 'on' }, facts), ValidationError);
+    doc.hintOverrides = planHintOverrides(doc, doc.pids, 'exam', { 1: 'on', 3: 'off' }, facts);
+    const copy = copiedHintOverrides(doc, [2, 3]);
+    assert.deepEqual(copy, { hintOverrides: { 3: 'off' } });
+    assert.deepEqual(copiedHintOverrides(doc, [2]), {});
+    assert.deepEqual(planHintOverrides(doc, [1, 2], 'exam', undefined, facts), { 1: 'on' });
+    copy.hintOverrides![3] = 'on';
+    assert.equal(hintOverrideFor(doc, 3), 'off');
+    assert.deepEqual(await planFormHintOverrides(bank, doc, doc.pids, 'homework', '{"2":"off"}'), { 2: 'off' });
+    await assert.rejects(planFormHintOverrides(bank, doc, doc.pids, 'homework', '{'), ValidationError);
+});
+
+it('checks the paper revision for an ACM-scored exam without requiring a score change', async () => {
+    doc.setConfig = createDraftConfig('exam');
+    doc.setConfig.settings.codePolicy = 'acm';
+    const form = { model: bank, hintOverrides: '{"2":"on"}', hintRevision: doc.setConfig.revision };
+    const changed = await planForm(doc, doc.pids, undefined, undefined, 17, form);
+    assert.ok(changed.patch);
+    assert.deepEqual(changed.patch.hintOverrides, { 2: 'on' });
+    assert.equal(changed.revision, form.hintRevision + 1);
+    assert.equal(changed.needsRecalc, false);
+    await assert.rejects(planForm({ ...doc, ...changed.patch }, doc.pids, undefined, undefined, 17, form), ValidationError);
 });

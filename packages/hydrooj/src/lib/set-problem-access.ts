@@ -1,3 +1,4 @@
+import { projectSetDrawForStudent } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
 import { ValidationError } from '../error';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
@@ -38,9 +39,12 @@ export async function projectCurrentSetTdoc(tdoc: Tdoc, uid: number, manager: bo
     if (pids === null || manager) return projectStudentContestTdoc(tdoc, legacyStatus, manager);
     const visible = new Set(pids);
     const copy = { ...tdoc, pids };
-    const { authorization: _authorization, ...settings } = storedSetConfigOrNull(tdoc)!.settings;
-    copy.setConfig = { ...storedSetConfigOrNull(tdoc)!, settings: {
-        ...settings, ...(settings.experience ? { experience: { ...settings.experience, announcement: '' } } : {}),
+    delete copy.hintOverrides;
+    const config = storedSetConfigOrNull(tdoc)!;
+    const { authorization: _authorization, ...settings } = config.settings;
+    copy.setConfig = { ...config, settings: {
+        ...settings, draw: projectSetDrawForStudent(settings.draw),
+        ...(settings.experience ? { experience: { ...settings.experience, announcement: '' } } : {}),
     } };
     if (tdoc.setPoints) copy.setPoints = Object.fromEntries(Object.entries(tdoc.setPoints).filter(([pid]) => visible.has(Number(pid))));
     if (tdoc.score) copy.score = Object.fromEntries(Object.entries(tdoc.score).filter(([pid]) => visible.has(Number(pid))));

@@ -3,9 +3,10 @@ import { rejects } from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, parseSetConfig, STATUS, type SetSettings } from '@hydrooj/common';
+import { ValidationError } from '../src/error';
 import type { RecordDoc, Tdoc } from '../src/interface';
 import { normalizeParticipationConfig, usesAcmScoring } from '../src/model/contest-participation';
-import { buildVirtualContestSnapshot, evaluateVirtualContestEligibility } from '../src/lib/virtual-contest';
+import { buildVirtualContestSnapshot, evaluateVirtualContestEligibility, issueVirtualContestSnapshot } from '../src/lib/virtual-contest';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../src/lib/set-problem-access';
 
@@ -177,6 +178,66 @@ beforeEach(() => {
 });
 
 describe('configured sets runtime integrations', () => {
+    it('issues a new draw after hand-in, resumes it unchanged, and hides the pool from participants', async () => {
+        const { openOrResumeRound } = require(roundPath) as typeof import('../src/model/set-round');
+        const settings = storedContest.setConfig.settings;
+        settings.draw = { enabled: true, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: false,
+            pools: [{ id: 'a', name: '内部题组', kind: 'programming', pids: [2, 3], count: 1 }] };
+        settings.retake.extra = 1;
+        storedContest.pids = [1, 2, 3];
+        storedContest.score = { 1: 10, 2: 20, 3: 20 };
+        for (const pid of [2, 3]) problems.set(pid, { ...problems.get(1), docId: pid });
+        addRound(1, true).paperPids = [1, 2];
+        const input = {
+            domainId: 'test', tid: storedContest.docId, uid: 7, settings, now: new Date(),
+            beginAt: storedContest.beginAt, endAt: storedContest.endAt, poolPids: storedContest.pids,
+            poolKinds: new Map(storedContest.pids.map((pid) => [pid, 'programming' as const])), randomInt: () => 0,
+        };
+        const issued = await openOrResumeRound(input);
+        expect(issued.roundNo).to.equal(2);
+        expect(issued.paperPids).to.deep.equal([1, 3]);
+        const resumed = await openOrResumeRound({ ...input, randomInt: () => { throw new Error('a resumed paper was redrawn'); } });
+        expect(resumed._id.equals(issued._id)).to.equal(true);
+        const projected = await projectCurrentSetTdoc(storedContest, 7, false);
+        expect(projected.pids).to.deep.equal([1, 3]);
+        expect(projected.setConfig.settings.draw.pools).to.equal(undefined);
+        expect(projected.score).to.deep.equal({ 1: 10, 3: 20 });
+        expect(storedContest.setConfig.settings.draw.pools?.[0].pids).to.deep.equal([2, 3]);
+    });
+
+    it('reports a legacy strict redraw shortage without issuing a duplicate paper', async () => {
+        const { openOrResumeRound } = require(roundPath) as typeof import('../src/model/set-round');
+        const settings = storedContest.setConfig.settings;
+        settings.draw = { enabled: true, quotas: { programming: 1 }, redrawEachRound: true, allowRepeatAcrossRounds: false };
+        settings.retake.extra = 1;
+        addRound(1, true);
+        await rejects(openOrResumeRound({
+            domainId: 'test', tid: storedContest.docId, uid: 7, settings, now: new Date(),
+            beginAt: storedContest.beginAt, endAt: storedContest.endAt, poolPids: storedContest.pids,
+            poolKinds: new Map([[1, 'programming']]), randomInt: () => 0,
+        }), (e: unknown) => e instanceof ValidationError && /还缺 1 道题/.test(e.params[2]));
+        expect(data.get('contest.rounds')).to.have.length(1);
+    });
+
+    it('uses one virtual draw signature per distribution and filters the virtual score map to issued ids', () => {
+        storedContest.pids = [1, 2, 3, 4, 5];
+        storedContest.score = { 1: 10, 2: 20, 3: 20, 4: 20, 5: 20 };
+        const rows = storedContest.pids.map((docId) => ({ ...problems.get(1), docId }));
+        const pools = [{ id: 'a', name: '数组', kind: 'programming' as const, pids: [2, 3], count: 1 },
+            { id: 'b', name: '循环', kind: 'programming' as const, pids: [4, 5], count: 1 }];
+        storedContest.setConfig.settings.draw = { enabled: true, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: true, pools };
+        const issued = issueVirtualContestSnapshot(storedContest, rows);
+        expect(issued.pids).to.have.length(3);
+        expect(issued.pids).to.include(1);
+        for (const pool of pools) expect(issued.pids.filter((pid) => pool.pids.includes(pid))).to.have.length(1);
+        expect(Object.keys(issued.score).map(Number)).to.deep.equal(issued.pids);
+        expect(issued.drawSignature).to.be.a('string');
+        pools[0].name = '改名';
+        expect(buildVirtualContestSnapshot(storedContest).drawSignature).to.equal(issued.drawSignature);
+        pools[0].pids = [2, 4];
+        pools[1].pids = [3, 5];
+        expect(buildVirtualContestSnapshot(storedContest).drawSignature).not.to.equal(issued.drawSignature);
+    });
     it('opens own record routes for a published contest preset without looking up a missing RULES key', () => {
         expect(contest.canShowSelfRecord.call({ user: student } as never, storedContest)).to.equal(true);
         expect(contest.canShowRecord.call({ user: student } as never, storedContest)).to.equal(false);

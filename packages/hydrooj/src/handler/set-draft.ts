@@ -10,9 +10,10 @@ import {
 import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError, localizedErrorText, ValidationError } from '../error';
 import { rejectSetConfigError } from '../lib/set-config-error';
+import { copiedHintOverrides } from '../lib/set-hint-overrides';
 import type { TeachActor } from '../lib/teach-access';
 import { canReadTeachCopyInDomain, loadUsableDocIds } from '../lib/teach-copy';
-import { copiedDraftUpdate, isExcludedPointEntry, sanitizeCopiedSetPoints, selectCopiedDraftFields } from '../lib/set-publication';
+import { copiedDraftUpdate, isExcludedPointEntry, sanitizeCopiedSetDraw, sanitizeCopiedSetPoints, selectCopiedDraftFields } from '../lib/set-publication';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { assertProblemBankSelection, type ProblemAclUser } from '../model/problem-access';
@@ -130,6 +131,7 @@ class SetDraftCreateHandler extends Handler {
                 await assertProblemBankSelection(domainId, fields.pids, actor as ProblemAclUser, []);
             }
             const cleanedSetPoints = sanitizeCopiedSetPoints(source.setPoints, fields.pids);
+            const copiedHints = copiedHintOverrides(source, fields.pids);
             let docId;
             try {
                 docId = await contest.addDraft(domainId, this.user._id, kind, raw.title);
@@ -138,7 +140,8 @@ class SetDraftCreateHandler extends Handler {
             }
             await contest.edit(domainId, docId, {
                 pids: fields.pids,
-                setConfig: copied.setConfig,
+                ...copiedHints,
+                setConfig: sanitizeCopiedSetDraw(copied.setConfig, fields.pids),
                 ...(cleanedSetPoints ? { setPoints: cleanedSetPoints } : {}),
                 ...(source.setTargetScore != null && (cleanedSetPoints !== undefined || !source.setPoints)
                     ? { setTargetScore: source.setTargetScore }

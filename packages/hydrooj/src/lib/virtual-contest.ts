@@ -1,7 +1,7 @@
 import { createHash, randomInt } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import { Time } from '@hydrooj/utils/lib/utils';
-import { activePaperPids, comparePaperScores, drawExamPaperPids, effectiveProblemKind, PROBLEM_KINDS, readStoredSetConfig,
+import { activePaperPids, comparePaperScores, drawSetPaperPids, effectiveProblemKind, PROBLEM_KINDS, readStoredSetConfig,
     type SetCodePolicy, type SetLatePolicy, type SetPaperPoints } from '@hydrooj/common';
 import { parseProblemConfigObject } from './problem-config';
 import { setProblemFact } from './set-problem-fact';
@@ -130,7 +130,13 @@ export function buildVirtualContestSnapshot(tdoc: Tdoc): VirtualContestSnapshot 
     }
     const config = tdoc.setConfig && readStoredSetConfig(tdoc);
     const settings = config?.purpose === 'contest' ? config.settings : undefined;
-    const quotas = settings?.draw.enabled ? settings.draw.quotas : null;
+    const draw = settings?.draw.enabled ? settings.draw : undefined;
+    const quotas = draw?.quotas;
+    const active = new Set(pids);
+    // The pool membership and quotas define comparable attempts. Neither sampled ids nor teacher-facing labels do.
+    const distribution = draw?.pools
+        ? draw.pools.map((pool) => [pool.kind, pool.count, pool.pids.filter((pid) => active.has(pid))])
+        : quotas && PROBLEM_KINDS.map((kind) => quotas[kind] ?? 0);
     return {
         rule,
         pids,
@@ -145,8 +151,8 @@ export function buildVirtualContestSnapshot(tdoc: Tdoc): VirtualContestSnapshot 
             pointSignature: createHash('sha256').update(JSON.stringify(tdoc.pids.map((pid) => [pid, points[pid].points, points[pid].rawMax,
                 !!points[pid].excluded, !!points[pid].fromLegacyWeight]))).digest('hex'),
             setCodePolicy: config.settings.codePolicy } : {}),
-        ...(quotas ? { drawSignature: createHash('sha256').update(JSON.stringify([
-            pids.map((pid) => [pid, score[pid] ?? 100]), PROBLEM_KINDS.map((kind) => quotas[kind] ?? 0),
+        ...(distribution ? { drawSignature: createHash('sha256').update(JSON.stringify([
+            pids.map((pid) => [pid, score[pid] ?? 100]), distribution,
         ])).digest('hex') } : {}),
         ...(settings && (points || rule === 'ioi' || rule === 'acm') ? { setLate: settings.late } : {}),
     };
@@ -157,9 +163,8 @@ export function issueVirtualContestSnapshot(tdoc: Tdoc, problems: readonly { doc
     if (!snapshot.drawSignature && !snapshot.setLate) return snapshot;
     const { draw } = readStoredSetConfig(tdoc).settings;
     if (draw.enabled) {
-        if (!draw.quotas) throw new TypeError('set_config_draw_quotas_invalid');
         const kinds = new Map(problems.map((doc) => [doc.docId, effectiveProblemKind(doc)]));
-        snapshot.pids = drawExamPaperPids(snapshot.pids, kinds, draw.quotas, randomInt);
+        snapshot.pids = drawSetPaperPids(draw, snapshot.pids, kinds, randomInt);
         if (snapshot.setPoints) snapshot.setPoints = Object.fromEntries(snapshot.pids.map((pid) => [pid, snapshot.setPoints![pid]]));
         snapshot.score = Object.fromEntries(snapshot.pids.filter((pid) => snapshot.score[pid] !== undefined).map((pid) => [pid, snapshot.score[pid]]));
     }

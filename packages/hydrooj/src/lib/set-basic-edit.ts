@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { assertSetPublishable, contestProblemScoreWeight, examScoresForPool, parseContestProblemScores, setConfigMessage } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
+import { planFormHintOverrides, type HintProblemSource } from './set-hint-overrides';
 import { planPaperPointsEdit } from './set-paper-edit';
 import { storedSetConfigOrNull } from './set-publication';
 import { loadSetPublishFacts } from './set-publish-facts';
@@ -31,16 +32,24 @@ export async function assertSetBasicEdit(current: Tdoc, patch: Partial<Tdoc>): P
 }
 
 /** Composer saves only the paper; synthetic edit-form dates must never become real settings. */
-export async function planSetPaperEdit(current: Tdoc, pids: number[], rawScores?: string, paperEdit?: string, actor?: number) {
+export async function planSetPaperEdit(current: Tdoc, pids: number[], rawScores?: string, paperEdit?: string, actor?: number,
+    form?: { model: HintProblemSource; hintOverrides?: string; hintRevision?: number }) {
     const config = storedSetConfigOrNull(current);
     if (!config) throw new ValidationError('setConfig');
     if (paperEdit !== undefined) {
-        if (rawScores !== undefined || !Number.isSafeInteger(actor)) throw new ValidationError('paperEdit');
+        if (rawScores !== undefined || !Number.isSafeInteger(actor) || form?.hintOverrides !== undefined || form?.hintRevision !== undefined) {
+            throw new ValidationError('paperEdit');
+        }
         return planPaperPointsEdit(current, pids, paperEdit, actor!);
     }
     if (config.settings.codePolicy !== 'acm') {
         throw new ValidationError('paperEdit', null, localizedErrorText`请刷新教师组卷页，按卷内满分保存。`);
     }
+    if (form?.hintRevision !== undefined && form.hintOverrides === undefined) throw new ValidationError('hintOverrides');
+    if (form?.hintOverrides !== undefined && form.hintRevision !== config.revision) {
+        throw new ValidationError('hintRevision', null, localizedErrorText`试卷已被修改，请刷新后再保存。`);
+    }
+    const hints = form ? await planFormHintOverrides(form.model, current, pids, config.purpose, form.hintOverrides) : undefined;
     let score: Record<number, number>;
     try {
         score = examScoresForPool(rawScores
@@ -53,12 +62,14 @@ export async function planSetPaperEdit(current: Tdoc, pids: number[], rawScores?
     const scoresChanged = pids.some((pid) => contestProblemScoreWeight(current, pid) !== score[pid]);
     const pidsChanged = current.pids.join(',') !== pids.join(',');
     const needsRecalc = scoresChanged || pidsChanged || Boolean(current.statusRecalcToken);
+    const revision = config.revision + Number(scoresChanged || pidsChanged || hints !== undefined);
     return {
         patch: {
             pids, score,
-            ...(scoresChanged ? { setConfig: { ...config, revision: config.revision + 1 } } : {}),
+            ...(hints !== undefined ? { hintOverrides: hints } : {}),
+            ...(revision !== config.revision ? { setConfig: { ...config, revision } } : {}),
             ...(needsRecalc ? { statusRecalcToken: randomUUID() } : {}),
         },
-        needsRecalc, confirmation: undefined, audit: undefined, revision: config.revision, changedPids: undefined,
+        needsRecalc, confirmation: undefined, audit: undefined, revision, changedPids: undefined,
     };
 }

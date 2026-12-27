@@ -1,10 +1,12 @@
 import { ObjectId } from 'mongodb';
 import {
+    activePaperPids,
     EXAM_PAPER_HOUR_MS,
     examPaperQuotaTotal,
     isExamPaperStarted,
     readExamPaperQuotas,
     roundPersonalEnd,
+    setDrawCount,
     studentContestProblemPids,
     type SetConfig,
     type SetPermissions,
@@ -269,7 +271,7 @@ export function serializeContestRow(input: SerializeContestRowInput, config = st
     const answered = config ? formalAnswered(currentRound?.paperPids ?? [], currentRound?.detail, input.submittedPids)
         : flavor === 'homework' ? homeworkAnswered(pids, tsdoc?.detail) : 0;
     const problemCount = config
-        ? currentRound?.paperPids.length ?? (config.settings.draw.enabled ? examPaperQuotaTotal(config.settings.draw.quotas) : pids.length)
+        ? currentRound?.paperPids.length ?? setDrawCount(config.settings.draw, activePaperPids(pids, tdoc.setPoints))
         : problemCountOf(tdoc, tsdoc, started);
     return {
         kind: flavor === 'homework' ? 'homework' : 'exam',

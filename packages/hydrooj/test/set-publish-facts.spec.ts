@@ -1,8 +1,10 @@
 import { beforeEach, describe, it } from 'node:test';
+import { rejects } from 'node:assert/strict';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { assertSetPublishable, createDraftConfig } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
+import { ValidationError } from '../src/error';
 
 const Module = require('module');
 const originalLoad = Module._load;
@@ -39,6 +41,26 @@ beforeEach(() => {
 });
 
 describe('publication uses the actual paper and weights', () => {
+    it('reports every shortage and uses the fixed plus per-pool total for the pass mark', async () => {
+        doc.pids = [1, 2, 3, 4, 5, 6, 7, 8];
+        for (const pid of doc.pids) problems.set(pid, { problemKind: 'single', config: { maxScore: 100, type: 'objective' } });
+        doc.score = { 1: 4, 2: 3, 3: 3, 4: 3, 5: 3, 6: 3, 7: 5, 8: 5 };
+        const settings = doc.setConfig.settings;
+        settings.draw = { enabled: true, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: false, pools: [
+            { id: 'a', name: '数组', kind: 'single', pids: [2, 3, 4, 5, 6], count: 2 },
+            { id: 'b', name: '循环', kind: 'single', pids: [7, 8], count: 1 },
+        ] };
+        settings.retake.extra = 2;
+        settings.retake.passScore = 15;
+        await rejects(loadFacts(doc), (e: unknown) => e instanceof ValidationError && /数组.*还缺 1 道题.*循环.*还缺 1 道题/.test(e.params[2]));
+        settings.draw.allowRepeatAcrossRounds = true;
+        const facts = await loadFacts(doc);
+        expect(facts.paperMax).to.equal(15);
+        expect(facts.paperRange).to.deep.equal({ min: 15, max: 15 });
+        expect(() => assertSetPublishable(doc.setConfig, facts)).not.to.throw();
+        settings.retake.passScore = 16;
+        expect(() => assertSetPublishable(doc.setConfig, facts)).to.throw('set_config_pass_above_max');
+    });
     it('preserves a published legacy audience without backfilling its confirmation flag', async () => {
         delete doc.setAudienceConfirmed;
         doc.setConfig.publication = 'published';

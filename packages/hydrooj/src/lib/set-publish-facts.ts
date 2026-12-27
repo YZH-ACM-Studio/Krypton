@@ -1,19 +1,54 @@
 import {
-    activePaperPids, drawnPaperRange, examPaperQuotaTotal, paperProblemMaximum,
-    readStoredSetConfig, roundPaperPoints, setAudienceConfirmed, type ProblemKind, type SetConfig, type SetPublishFacts,
+    activePaperPids, assertSetDrawPools, drawnPaperRange, formatSetDrawShortages, paperProblemMaximum,
+    readStoredSetConfig, roundPaperPoints, setAudienceConfirmed, setDrawShortages,
+    type ProblemKind, type SetConfig, type SetDrawShortage, type SetPublishFacts,
 } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
-import { ValidationError } from '../error';
+import type { RoundDoc } from '../model/set-round';
+import { localizedErrorText, ValidationError } from '../error';
 import ProblemModel from '../model/problem';
 import { loadPaperProblemFacts } from './set-paper-facts';
 
+type IssuedPaper = Pick<RoundDoc, 'participantKey' | 'roundNo' | 'paperPids'>;
+
+/** A smaller new quota may still leave students who drew the old quota short. Report the worst deficit in each pool. */
+function checkDrawCapacity(config: SetConfig, active: number[], kinds: Map<number, ProblemKind>, issued: readonly IssuedPaper[]) {
+    const { settings } = config;
+    if (!settings.draw.enabled) return;
+    const shortages = new Map<string, SetDrawShortage>();
+    for (const shortage of setDrawShortages(settings, active, kinds)) shortages.set(shortage.id, shortage);
+    if (settings.draw.redrawEachRound && !settings.draw.allowRepeatAcrossRounds && settings.retake.extra > 0) {
+        const histories = new Map<string, IssuedPaper[]>();
+        for (const round of issued) {
+            const history = histories.get(round.participantKey);
+            if (history) history.push(round);
+            else histories.set(round.participantKey, [round]);
+        }
+        for (const rounds of histories.values()) {
+            for (const shortage of setDrawShortages(settings, active, kinds, rounds)) {
+                if (shortage.missing > (shortages.get(shortage.id)?.missing ?? 0)) shortages.set(shortage.id, shortage);
+            }
+        }
+    }
+    if (shortages.size) {
+        const message = formatSetDrawShortages([...shortages.values()]);
+        throw new ValidationError('setConfig', null, localizedErrorText`${message}`);
+    }
+}
+
 /** Publishing and editing a published set validate the paper that will actually be issued. */
 export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readStoredSetConfig(doc),
-    known?: Awaited<ReturnType<typeof loadPaperProblemFacts>>): Promise<SetPublishFacts> {
+    known?: Awaited<ReturnType<typeof loadPaperProblemFacts>>, issued: readonly IssuedPaper[] = []): Promise<SetPublishFacts> {
     if (!Array.isArray(doc.pids) || new Set(doc.pids).size !== doc.pids.length
         || doc.pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) throw new ValidationError('pids');
     const pids = activePaperPids(doc.pids, doc.setPoints);
-    const facts = known ?? await loadPaperProblemFacts(ProblemModel, doc.domainId, pids);
+    const { draw } = config.settings;
+    const facts = known ?? await loadPaperProblemFacts(ProblemModel, doc.domainId, draw.pools ? doc.pids : pids);
+    if (draw.pools) {
+        const fullKinds = new Map(doc.pids.map((pid) => [pid, facts.get(pid)!.kind]));
+        const fullScores = Object.fromEntries(doc.pids.map((pid) => [pid, paperProblemMaximum(doc, pid, facts.get(pid)!.rawMax)]));
+        assertSetDrawPools(draw.pools, doc.pids, fullKinds, fullScores);
+    }
     const problems = pids.map((pid) => {
         const fact = facts.get(pid);
         if (!fact) throw new ValidationError('pids');
@@ -21,9 +56,11 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
     });
     const poolKinds = new Map<number, ProblemKind>(pids.map((pid, i) => [pid, problems[i].kind]));
     const score = Object.fromEntries(pids.map((pid, i) => [pid, paperProblemMaximum(doc, pid, problems[i].rawMax)]));
-    const quotas = config.settings.draw.enabled ? config.settings.draw.quotas : undefined;
-    const paperRange = drawnPaperRange(problems.map((problem, i) => ({ kind: problem.kind, points: score[pids[i]] })), quotas ?? null);
-    const maximum = config.settings.codePolicy === 'acm' ? quotas ? examPaperQuotaTotal(quotas) : pids.length
+    checkDrawCapacity(config, pids, poolKinds, issued);
+    const paperRange = drawnPaperRange(problems.map((problem, i) => ({
+        pid: pids[i], kind: problem.kind, points: score[pids[i]],
+    })), draw.quotas, draw.pools);
+    const maximum = config.settings.codePolicy === 'acm' ? pids.length
         : paperRange && paperRange.min === paperRange.max ? paperRange.min : null;
     const participantScopeMode = doc.participantScopeMode === 'groups'
         || doc.participantScopeMode === 'schools'
@@ -41,6 +78,7 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
         ...(participantScopeMode !== undefined ? { participantScopeMode } : {}),
         ...(participantGroupIds !== undefined ? { participantGroupIds } : {}),
         problems, poolPids: pids, poolKinds, score, paperRange: config.settings.codePolicy === 'acm' ? undefined : paperRange,
+        ...(draw.pools ? { excludedPids: doc.pids.filter((pid) => doc.setPoints?.[pid]?.excluded) } : {}),
         paperMax: maximum === null ? null : roundPaperPoints(maximum),
     };
 }

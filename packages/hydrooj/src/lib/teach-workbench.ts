@@ -12,6 +12,7 @@ import {
     teachStatusOf,
     TEACH_SCORED_CONTEST_RULES,
     type ProblemKind,
+    type SetDrawPool,
     type SetSettings,
     type SetCodePolicy,
     type TeachCollaboratorPreset,
@@ -21,6 +22,7 @@ import {
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, type LocalizedErrorText, ValidationError } from '../error';
 import type { Tdoc, TrainingDoc } from '../interface';
+import { hintOverrideFor } from './set-hint-overrides';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { canManageTeamBatches } from '../model/contest-team-batch';
@@ -92,6 +94,8 @@ export interface TeachContainerSummary {
 
 export interface TeachPaperProblem {
     excluded?: boolean;
+    hintOverride?: 'on' | 'off';
+    compiledFill?: boolean;
     docId: number;
     pid: string;
     title: string;
@@ -113,7 +117,10 @@ export interface TeachPaperStage {
 
 export interface TeachPaper {
     revision?: number;
+    hintRevision?: number;
     target?: number | null;
+    drawPools?: SetDrawPool[];
+    drawRounds?: number;
     problems: TeachPaperProblem[];
     stages: TeachPaperStage[] | null;
     examPaperQuotas: Partial<Record<ProblemKind, number>> | null;
@@ -524,15 +531,22 @@ async function paperProblems(
     score: unknown,
     actorId: number,
     scoredDoc?: Tdoc,
+    hintDoc?: Tdoc,
 ): Promise<TeachPaperProblem[]> {
     // indexByDocIdOnly keeps a missing docId absent. The default filler would look like a real problem.
     const listed = pids.length
-        ? await problem.getList(domainId, [...pids], true, false, scoredDoc ? [...PAPER_PROJECTION, 'config'] : PAPER_PROJECTION, true)
+        ? await problem.getList(domainId, [...pids], true, false, scoredDoc || hintDoc ? [...PAPER_PROJECTION, 'config'] : PAPER_PROJECTION, true)
         : {};
     return pids.map((docId) => {
         const weight = scoreFor(type, rule, score, docId);
         const row = readProblemRow(docId, listed[docId], actorId);
         if (row) {
+            if (hintDoc) {
+                const mode = hintOverrideFor(hintDoc, docId);
+                if (mode !== undefined) row.hintOverride = mode;
+                const config = listed[docId].config;
+                if (row.kind === 'program_fill' && isRecord(config) && config.mode === 'compile') row.compiledFill = true;
+            }
             if (scoredDoc) {
                 let liveRawMax: number | undefined;
                 try {
@@ -885,10 +899,13 @@ async function loadTeachBase(
     const nameUids = [ownerUid, ...displayCollaboratorUids];
     if (shared) nameUids.push(shared.sharedBy);
     if (copied) nameUids.push(copied.ownerUid);
+    const purpose = config?.purpose ?? rule;
+    const hintDoc = purpose === 'homework' || purpose === 'exam' ? contestDoc : undefined;
     const [names, audience, problems] = await Promise.all([
         namesFor(domainId, nameUids),
         audienceFor(domainId, type, doc),
-        paperProblems(domainId, type, config ? config.settings.codePolicy === 'acm' ? 'acm' : 'exam' : rule, idText, pids, contestDoc.score, actor._id, config && config.settings.codePolicy !== 'acm' ? contestDoc : undefined),
+        paperProblems(domainId, type, config ? config.settings.codePolicy === 'acm' ? 'acm' : 'exam' : rule, idText, pids, contestDoc.score,
+            actor._id, config && config.settings.codePolicy !== 'acm' ? contestDoc : undefined, hintDoc),
     ]);
     const links = linksFor(type, rule, idText, actor, access, participationMode, config ? { settings: config.settings, allowPrint: contestDoc.allowPrint === true } : null);
     const container: TeachContainerSummary = {
@@ -924,7 +941,14 @@ async function loadTeachBase(
     const paper: TeachPaper = {
         problems,
         stages,
-        ...(config && config.settings.codePolicy !== 'acm' ? { revision: config.revision, target: contestDoc.setTargetScore ?? null } : {}),
+        ...(hintDoc && config?.settings.codePolicy === 'acm' ? { hintRevision: config.revision } : {}),
+        ...(config && config.settings.codePolicy !== 'acm' ? {
+            revision: config.revision,
+            target: contestDoc.setTargetScore ?? null,
+            ...(config.settings.draw.pools ? { drawPools: config.settings.draw.pools } : {}),
+            drawRounds: config.settings.draw.redrawEachRound && !config.settings.draw.allowRepeatAcrossRounds
+                ? 1 + config.settings.retake.extra : 1,
+        } : {}),
         examPaperQuotas,
     };
     return { container, paper, links };

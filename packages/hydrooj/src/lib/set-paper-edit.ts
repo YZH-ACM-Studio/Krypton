@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
     isRecord,
-    activePaperPids, assertExamPaperPoolSatisfiesQuotas, assertSetPublishable, examPaperQuotasEqual,
-    paperMaximum, paperProblemMaximum, parseExamPaperQuotas, readStoredSetConfig, roundPaperPoints,
-    setConfigMessage, validPaperPoints, type SetPaperPoints,
+    assertSetDrawPools, assertSetPublishable, examPaperQuotasEqual,
+    paperMaximum, paperProblemMaximum, parseExamPaperQuotas, parseSetDrawPools, presetSettings, readStoredSetConfig, roundPaperPoints,
+    setConfigMessage, validPaperPoints, type SetDraw, type SetPaperPoints, type SetPurpose,
 } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
@@ -11,13 +11,44 @@ import type { RoundDoc } from '../model/set-round';
 import db from '../service/db';
 import ProblemModel from '../model/problem';
 import { loadPaperProblemFacts } from './set-paper-facts';
+import { planHintOverrides } from './set-hint-overrides';
 import { loadSetPublishFacts } from './set-publish-facts';
 
 function reject(message: string): never {
     throw new ValidationError('problemScores', null, localizedErrorText`${message}`);
 }
 
+/** Old clients omit pools. They must never silently turn an existing draw off or replace named pools with quotas. */
+function editedDraw(draw: SetDraw, purpose: SetPurpose, input: Record<string, unknown>): SetDraw {
+    try {
+        if (input.pools != null) {
+            if (input.quotas !== null) reject('不能同时设置随机池和按题型抽题。');
+            return { ...draw, enabled: true, quotas: null, pools: parseSetDrawPools(input.pools) };
+        }
+        if (input.pools === null && input.quotas === null) return presetSettings(purpose).draw;
+        const quotas = input.quotas == null ? null : parseExamPaperQuotas(input.quotas);
+        if (draw.pools || draw.enabled !== (quotas !== null)) reject('抽题设置已变化，请重新打开组卷页。');
+        return examPaperQuotasEqual(draw.quotas, quotas) ? draw : { ...draw, quotas };
+    } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        if (error.message === 'exam_paper_quotas_invalid') reject('抽题配额无效。');
+        reject(setConfigMessage(error.message));
+    }
+}
+
 interface ImpactRound { participantKey: string; paperPids: number[]; legacy?: { scoreLocked?: boolean } }
+
+function assertIssuedDrawCorrection(before: SetDraw, after: SetDraw, rounds: readonly ImpactRound[]) {
+    if (before.enabled !== after.enabled || Boolean(before.pools) !== Boolean(after.pools)) {
+        reject('已有学生开卷，不能切换抽题方式。');
+    }
+    if (!before.pools || !after.pools) return;
+    const previous = new Map(before.pools.flatMap((pool) => pool.pids.map((pid) => [pid, pool.id] as const)));
+    const next = new Map(after.pools.flatMap((pool) => pool.pids.map((pid) => [pid, pool.id] as const)));
+    if (rounds.some((round) => round.paperPids.some((pid) => previous.get(pid) !== next.get(pid)))) {
+        reject('已发卷中的题目不能移动到其他区域，请保留原归属并使用「剔除」。');
+    }
+}
 
 export function paperEditImpact(rounds: ImpactRound[], old: SetPaperPoints, next: SetPaperPoints, changed: Set<number>,
     passScore: number | null) {
@@ -53,7 +84,7 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
     if (config.settings.codePolicy === 'acm') reject('ACM 按通过题数和罚时排名。');
     if (!isRecord(input) || !isRecord(input.points) || !Array.isArray(input.excluded) || !Number.isSafeInteger(input.revision)
         || (input.syncRawMax !== undefined && !Array.isArray(input.syncRawMax))
-        || Object.keys(input).some((k) => !['revision', 'points', 'excluded', 'target', 'quotas', 'confirm', 'reason', 'syncRawMax'].includes(k))) reject('试卷配分格式无效。');
+        || Object.keys(input).some((k) => !['revision', 'points', 'excluded', 'target', 'quotas', 'pools', 'confirm', 'reason', 'syncRawMax', 'hintOverrides'].includes(k))) reject('试卷配分格式无效。');
     const target = input.target;
     if (target !== null && (typeof target !== 'number' || target <= 0 || !Number.isSafeInteger(Math.round(target * 100))
         || roundPaperPoints(target) !== target)) reject('目标总分须为正数，最多两位小数。');
@@ -70,24 +101,25 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
         || Object.keys(posted).length !== pool.size || !pids.every((pid) => Object.hasOwn(posted, pid))) reject('配分必须与卷内题目一一对应。');
     const all = [...new Set([...pids, ...doc.pids])];
     const facts = await loadPaperProblemFacts(ProblemModel, doc.domainId, all);
+    const hints = planHintOverrides(doc, pids, config.purpose, input.hintOverrides, facts);
     const previous: SetPaperPoints = {};
     for (const pid of doc.pids) {
         const rawMax = facts.get(pid)!.rawMax;
         previous[pid] = doc.setPoints?.[pid] ?? { rawMax, points: paperProblemMaximum(doc, pid, rawMax) };
     }
     const draw = config.settings.draw;
-    const quotas = input.quotas == null ? null : parseExamPaperQuotas(input.quotas);
-    if (draw.enabled !== (quotas !== null)) reject('抽题设置已变化，请重新打开组卷页。');
-    const quotaChanged = !examPaperQuotasEqual(draw.quotas, quotas);
+    const nextDraw = editedDraw(draw, config.purpose, input);
+    const drawChanged = !examPaperQuotasEqual(draw.quotas, nextDraw.quotas) || JSON.stringify(draw.pools) !== JSON.stringify(nextDraw.pools);
+    const orderChanged = pids.join(',') !== doc.pids.join(',');
     const hasPointOrExclusionChange = all.some((pid) => {
         const prev = previous[pid];
         if (!pool.has(pid)) return Boolean(prev);
         return !prev || prev.points !== posted[pid] || Boolean(prev.excluded) !== excluded.has(pid);
     });
     const hasRawMaxDrift = pids.some((pid) => previous[pid] !== undefined && previous[pid].rawMax !== facts.get(pid)!.rawMax);
-    const rounds = hasPointOrExclusionChange || quotaChanged || hasRawMaxDrift || syncRawMax.size > 0
+    const rounds = hasPointOrExclusionChange || drawChanged || orderChanged || hasRawMaxDrift || syncRawMax.size > 0
         ? await db.collection<RoundDoc>('contest.rounds')
-            .find({ domainId: doc.domainId, tid: doc.docId }, { projection: { paperPids: 1, participantKey: 1, legacy: 1 } }).toArray()
+            .find({ domainId: doc.domainId, tid: doc.docId }, { projection: { paperPids: 1, participantKey: 1, roundNo: 1, legacy: 1 } }).toArray()
         : [];
     const next: SetPaperPoints = {};
     for (const pid of pids) {
@@ -105,32 +137,33 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
     const changed = new Set(all.filter((pid) => previous[pid]?.points !== next[pid]?.points
         || previous[pid]?.excluded !== next[pid]?.excluded
         || previous[pid]?.rawMax !== next[pid]?.rawMax));
-    const edited = changed.size > 0 || quotaChanged || pids.join(',') !== doc.pids.join(',') || (doc.setTargetScore ?? null) !== target;
+    const edited = hints !== undefined || changed.size > 0 || drawChanged || orderChanged || (doc.setTargetScore ?? null) !== target;
     if (edited && input.revision !== config.revision) reject('试卷已被修改，请刷新后再保存。');
-    const settings = quotaChanged ? { ...config.settings, draw: { ...draw, quotas } } : config.settings;
+    const settings = drawChanged ? { ...config.settings, draw: nextDraw } : config.settings;
     const revision = config.revision + Number(edited);
     const candidate = { ...doc, pids, setPoints: next, setConfig: { ...config, settings, revision } };
     const withdrawal = [...changed].some((pid) => next[pid]?.excluded && !previous[pid]?.excluded);
-    if (rounds.length && pids.join(',') !== doc.pids.join(',') && !withdrawal) {
+    if (rounds.length && orderChanged && !withdrawal) {
         reject('已有学生开卷，只有在剔题时可以同时调整题池。');
     }
-    if (quotaChanged && rounds.length && !withdrawal) {
-        reject('已有学生开卷，只能在剔题时一并调整抽题数。');
+    if (drawChanged && rounds.length) {
+        if (!withdrawal) reject('已有学生开卷，只能在剔题时一并调整题池和抽题数。');
+        assertIssuedDrawCorrection(draw, nextDraw, rounds);
     }
     const impact = paperEditImpact(rounds, previous, next, changed, settings.retake.passScore);
     try {
-        if (quotas) assertExamPaperPoolSatisfiesQuotas(activePaperPids(pids, next), new Map([...facts].map(([pid, f]) => [pid, f.kind])), quotas);
         if (config.publication === 'published') {
-            assertSetPublishable(candidate.setConfig, await loadSetPublishFacts(candidate, candidate.setConfig, facts));
+            assertSetPublishable(candidate.setConfig, await loadSetPublishFacts(candidate, candidate.setConfig, facts, rounds));
+        } else if (nextDraw.pools) {
+            assertSetDrawPools(nextDraw.pools, pids, new Map([...facts].map(([pid, f]) => [pid, f.kind])), posted);
         }
     } catch (error) {
         if (!(error instanceof TypeError)) throw error;
-        if (error.message === 'exam_paper_pool_short') reject('剩余题目不够抽取。请补充同题型题目或下调该题型抽题数，再一起保存。');
         reject(setConfigMessage(error.message));
     }
     let reason = '';
     if (rounds.length && changed.size) {
-        const fingerprint = createHash('sha256').update(JSON.stringify([doc.docId, revision, next, quotas, impact])).digest('hex');
+        const fingerprint = createHash('sha256').update(JSON.stringify([doc.docId, revision, pids, next, nextDraw, impact, hints])).digest('hex');
         if (input.confirm !== fingerprint) return { confirmation: { ...impact, fingerprint } } as const;
         reason = typeof input.reason === 'string' ? input.reason.trim() : '';
         if (!reason || reason.length > 500) reject('请输入 1 至 500 字的修改理由。');
@@ -138,10 +171,13 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
     const needsRecalc = changed.size > 0 || Boolean(doc.statusRecalcToken);
     const patch: Partial<Tdoc> = {
         pids, setConfig: candidate.setConfig, setTargetScore: typeof target === 'number' ? target : null,
-        ...(changed.size ? { setPoints: next, score: Object.fromEntries(Object.entries(doc.score ?? {}).filter(([pid]) => pool.has(Number(pid)))) } : {}),
+        ...(hints !== undefined ? { hintOverrides: hints } : {}),
+        ...(changed.size || (drawChanged && nextDraw.pools && !doc.setPoints)
+            ? { setPoints: next, score: Object.fromEntries(Object.entries(doc.score ?? {}).filter(([pid]) => pool.has(Number(pid)))) } : {}),
         ...(needsRecalc ? { statusRecalcToken: randomUUID() } : {}),
     };
     const audit = reason ? { domainId: doc.domainId, contestId: doc.docId, operator: actor, revision,
+        ...(drawChanged ? { drawBefore: draw, drawAfter: nextDraw } : {}),
         changed: [...changed].map((pid) => ({ pid, before: previous[pid], after: next[pid] })), reason, impact } : null;
     return { patch, needsRecalc, audit, revision, changedPids: doc.statusRecalcToken ? all : [...changed] } as const;
 }

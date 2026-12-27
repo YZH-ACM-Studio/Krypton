@@ -40,6 +40,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
+import { planFormHintOverrides } from '../lib/set-hint-overrides';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
@@ -1154,8 +1155,11 @@ class HomeworkEditHandler extends Handler {
     @param('pids', Types.Content, true)
     @param('problemScores', Types.Content, true)
     @param('paperEdit', Types.Content, true)
+    @param('hintOverrides', Types.Content, true)
+    @param('hintRevision', Types.PositiveInt, true)
     @serializedHomeworkEdit
-    async postUpdateProblems(_domainId: string, tid: ObjectId, rawPids = '', problemScores?: string, paperEdit?: string) {
+    async postUpdateProblems(_domainId: string, tid: ObjectId, rawPids = '', problemScores?: string, paperEdit?: string,
+        hintOverrides?: string, hintRevision?: number) {
         const authoritativeDomainId = String(this.domain._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const tdoc = await contest.get(authoritativeDomainId, tid);
@@ -1171,7 +1175,7 @@ class HomeworkEditHandler extends Handler {
         const pids = parseProblemDocIds(rawPids);
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, tdoc.pids);
         await assertHomeworkProblemKinds(authoritativeDomainId, pids, tdoc.pids);
-        const plan = await planSetPaperEdit(tdoc, pids, problemScores, paperEdit, this.user._id);
+        const plan = await planSetPaperEdit(tdoc, pids, problemScores, paperEdit, this.user._id, { model: problem, hintOverrides, hintRevision });
         if (plan.confirmation) {
             this.response.body = { confirmation: plan.confirmation };
             return;
@@ -1210,6 +1214,7 @@ class HomeworkEditHandler extends Handler {
     @param('endAtTime', Types.Time, true)
     @param('deadlinePractice', Types.Boolean, true)
     @param('deadlineRevision', Types.PositiveInt, true)
+    @param('hintOverrides', Types.Content, true)
     @serializedHomeworkEdit
     async postUpdate(
         _domainId: string,
@@ -1239,12 +1244,14 @@ class HomeworkEditHandler extends Handler {
         endAtTime?: string,
         deadlinePractice?: boolean,
         deadlineRevision?: number,
+        rawHintOverrides?: string,
     ) {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const pids = parseProblemDocIds(_pids);
         const tdoc = tid ? await contest.get(authoritativeDomainId, tid) : null;
         const setConfig = tdoc ? storedSetConfigOrNull(tdoc) : null;
+        if (rawHintOverrides !== undefined && (setConfig || !tid)) throw new ValidationError('hintOverrides');
         if (tid && (fromCourse || chapter)) throw new ValidationError('fromCourse', 'chapter');
         if (tid) {
             await assertHomeworkManageOrHide(
@@ -1404,12 +1411,14 @@ class HomeworkEditHandler extends Handler {
                 || (!setConfig && tdoc.penaltySince?.getTime() !== effectivePenaltySince.getTime())
                 || tdoc.pids.join(' ') !== pids.join(' ');
             const statusRecalcToken = needsRecalc ? randomstring(24) : null;
+            const hints = setConfig ? undefined : await planFormHintOverrides(problem, tdoc, pids, 'homework', rawHintOverrides);
             await contest.edit(authoritativeDomainId, tid, {
                 title,
                 content,
                 beginAt: beginAt.toDate(),
                 endAt: effectiveEndAt,
                 pids,
+                ...(hints !== undefined ? { hintOverrides: hints } : {}),
                 ...(!setConfig ? { penaltySince: penaltySince.toDate(), penaltyRules, ...deadlinePatch } : {}),
                 rated,
                 ...(assign !== undefined ? { assign } : {}),

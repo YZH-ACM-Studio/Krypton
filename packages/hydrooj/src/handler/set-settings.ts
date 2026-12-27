@@ -39,6 +39,7 @@ import {
 import { resolveStaffSchoolScope } from '../lib/staff-school-scope';
 import { studentDirectory, StudentDirectoryUnavailableError } from '../service/student-directory';
 import type { Tdoc } from '../interface';
+import type { RoundDoc } from '../model/set-round';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import * as document from '../model/document';
@@ -593,7 +594,13 @@ class SetSettingsHandler extends Handler {
                 delete candidate.setTargetScore;
             }
             if (result.setConfig.publication === 'published') {
-                assertSetPublishable(result.setConfig, await loadSetPublishFacts(candidate, result.setConfig));
+                const { draw, retake } = result.setConfig.settings;
+                const issued = roundCount > 0 && draw.enabled && draw.redrawEachRound && !draw.allowRepeatAcrossRounds
+                    && retake.extra !== before.retake.extra && retake.extra > 0
+                    ? await db.collection<RoundDoc>('contest.rounds').find({ domainId: loaded.domainId, tid: loaded.id },
+                        { projection: { participantKey: 1, roundNo: 1, paperPids: 1 } }).toArray()
+                    : [];
+                assertSetPublishable(result.setConfig, await loadSetPublishFacts(candidate, result.setConfig, undefined, issued));
             }
         } catch (error) {
             rejectSetConfigError('setConfig', error);

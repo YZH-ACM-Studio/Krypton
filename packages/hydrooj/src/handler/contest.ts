@@ -67,6 +67,7 @@ import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
+import { planFormHintOverrides } from '../lib/set-hint-overrides';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
@@ -1943,14 +1944,17 @@ export class ContestEditHandler extends Handler {
     @param('pids', Types.Content, true)
     @param('problemScores', Types.Content, true)
     @param('paperEdit', Types.Content, true)
+    @param('hintOverrides', Types.Content, true)
+    @param('hintRevision', Types.PositiveInt, true)
     @serializedContestEdit
-    async postUpdateProblems(_domainId: string, tid: ObjectId, rawPids = '', problemScores?: string, paperEdit?: string) {
+    async postUpdateProblems(_domainId: string, tid: ObjectId, rawPids = '', problemScores?: string, paperEdit?: string,
+        hintOverrides?: string, hintRevision?: number) {
         const domainId = String(this.domain._id);
         problem.assertProblemAclDomain(this.user, domainId);
         const pids = parseProblemDocIds(rawPids);
         await assertProblemBankSelection(domainId, pids, this.user, this.tdoc.pids);
         await assertContainerProblemKinds(domainId, 'exam', pids, this.tdoc.pids);
-        const plan = await planSetPaperEdit(this.tdoc, pids, problemScores, paperEdit, this.user._id);
+        const plan = await planSetPaperEdit(this.tdoc, pids, problemScores, paperEdit, this.user._id, { model: problem, hintOverrides, hintRevision });
         if (plan.confirmation) {
             this.response.body = { confirmation: plan.confirmation };
             return;
@@ -2024,6 +2028,7 @@ export class ContestEditHandler extends Handler {
     @param('examAttemptLimit', Types.Content, true)
     @param('examScores', Types.Content, true)
     @param('audienceOnly', Types.Boolean, true)
+    @param('hintOverrides', Types.Content, true)
     @serializedContestEdit
     async postUpdate(
         _domainId: string,
@@ -2083,12 +2088,14 @@ export class ContestEditHandler extends Handler {
         examAttemptLimit = '',
         examScores = '',
         audienceOnly = false,
+        rawHintOverrides?: string,
     ) {
         content = content ?? '';
         const creatingContest = !tid;
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const setConfig = this.tdoc ? storedSetConfigOrNull(this.tdoc) : null;
+        if (rawHintOverrides !== undefined && (setConfig || !tid)) throw new ValidationError('hintOverrides');
         if (setConfig) {
             if (rule !== this.tdoc.rule) throw new ValidationError('rule', null, localizedErrorText`请在高级设置中调整计分方式。`);
             if (rated) throw new ValidationError('rated', null, localizedErrorText`新版题目集暂不支持开启 Rated 计分。`);
@@ -2394,12 +2401,14 @@ export class ContestEditHandler extends Handler {
 
         const unsetExamPaperQuotas = !setConfig && !creatingContest && nextExamPaperQuotas === null && this.tdoc.examPaperQuotas != null;
         if (tid) {
+            const hints = setConfig ? undefined : await planFormHintOverrides(problem, this.tdoc, pids, rule, rawHintOverrides);
             await contest.edit(
                 authoritativeDomainId,
                 tid,
                 {
                     rule,
                     pids,
+                    ...(hints !== undefined ? { hintOverrides: hints } : {}),
                     rated,
                     ...(!setConfig ? { title, content, beginAt, endAt, duration: contestDuration } : {}),
                     participationMode: effectiveParticipationMode,

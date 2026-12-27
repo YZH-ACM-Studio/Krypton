@@ -407,6 +407,106 @@ describe('program problem page', () => {
     expect(transport.getJson).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['browser', 'client'] as const)('finds the current round past a full page of unrelated %s records', async (mode) => {
+    const current = item(1001, { submits: 1, feedback: { score: true, verdict: true, details: true } });
+    const recordDetail = mode === 'client' ? `/exam-mode/${TID}/record/__RID__` : `/record/__RID__?tid=${TID}`;
+    const records = mode === 'client' ? `/exam-mode/${TID}/record` : `/record?tid=${TID}&uidOrName=7`;
+    const ws = workspace({
+      mode, officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { records, recordDetail },
+    });
+    const record = { contest: TID, pid: 1001, status: 2, setRoundId: 'round-2' };
+    const first = [
+      { ...record, _id: '656f10000000000000000003', status: 9 },
+      { ...record, _id: '656f10000000000000000002', setRoundId: 'round-1' },
+    ];
+    const target = '656f10000000000000000001';
+    const detail = recordDetail.replace('__RID__', target);
+    transport.getJson.mockImplementation(async (url) => {
+      const page = Number(new URL(url, window.location.origin).searchParams.get('page') ?? '1');
+      const data = url === detail ? { rdoc: { status: 2 }, testHints: { '1-1': { hint: '本轮分页提示' } } }
+        : { page, pageSize: 2, rdocs: page === 1 ? first : [{ ...record, _id: target }] };
+      return mode === 'client' ? { page: { data } } : data;
+    });
+    await act(async () => { mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]])); });
+    expect(transport.getJson.mock.calls.map(([url]) => url)).toEqual([
+      expect.stringContaining('pid=1001'), expect.stringMatching(/pid=1001&page=2/), detail,
+    ]);
+    expect(screen.getByText('本轮分页提示')).toBeVisible();
+  });
+
+  it.each([true, false])('follows the deadline code receipt after a manual submission with visible feedback = %s', async (visible) => {
+    const current = item(1001, { feedback: { score: visible, verdict: visible, details: visible } });
+    const ws = workspace({
+      kind: 'paper',
+      rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    const first = '656f10000000000000000001';
+    const last = '656f10000000000000000002';
+    const lastDetail = ws.urls.recordDetail.replace('__RID__', last);
+    transport.postJson.mockResolvedValue({ rid: first });
+    transport.getJson.mockImplementation(async (url) => url.includes('/record?') ? { rdocs: [] } : {
+      rdoc: { status: 2 }, testHints: { '1-1': { hint: url === lastDetail ? '截止前提交的提示' : '手动提交的提示' } },
+    });
+    seedCode(ws, 1001);
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    await act(async () => clickSubmit());
+    if (visible) expect(screen.getByText('手动提交的提示')).toBeVisible();
+    act(() => replaceEditor('int main(){return 1;}'));
+    const post = vi.fn(async () => ({ rid: last }));
+    await act(async () => { await saveEndCodeDrafts(ws, bootstrap(), post); });
+    expect(post).toHaveBeenCalledTimes(1);
+    if (visible) {
+      expect(transport.getJson.mock.calls.map(([url]) => url)).toContain(lastDetail);
+      expect(screen.getByText('截止前提交的提示')).toBeVisible();
+      expect(screen.queryByText('手动提交的提示')).toBeNull();
+    } else {
+      expect(transport.getJson).not.toHaveBeenCalled();
+      expect(screen.getByText(DEFERRED)).toBeVisible();
+    }
+  });
+
+  it('keeps the later accepted manual result when the previous deadline receipt is delayed across pages', async () => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const ws = workspace({
+      kind: 'paper',
+      rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    const first = '656f10000000000000000002';
+    const last = '656f10000000000000000001';
+    const at = Number.parseInt(first.slice(0, 8), 16) * 1000;
+    const record = { contest: TID, pid: 1001, status: 2, setRoundId: 'round-2' };
+    const rows = [
+      { ...record, _id: first, setAcceptedAt: new Date(at + 50).toISOString() },
+      { ...record, _id: last, setAcceptedAt: new Date(at + 90).toISOString() },
+    ];
+    transport.postJson.mockResolvedValue({ rid: last });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        const page = Number(new URL(url, window.location.origin).searchParams.get('page') ?? '1');
+        return { page, pageSize: 1, rdocs: transport.postJson.mock.calls.length ? rows.slice(page - 1, page) : [] };
+      }
+      return { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(last) ? '后接受的提交' : '先接受的提交' } } };
+    });
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    act(() => replaceEditor(CODE));
+    const receipt = Promise.withResolvers<{ rid: string }>();
+    const pending = saveEndCodeDrafts(ws, bootstrap(), () => receipt.promise);
+    act(() => replaceEditor('int main(){return 1;}'));
+    await act(async () => clickSubmit());
+    expect(screen.getByText('后接受的提交')).toBeVisible();
+    await act(async () => { receipt.resolve({ rid: first }); await pending; });
+    expect(shows('后接受的提交')).toBe(true);
+    expect(transport.getJson.mock.calls.map(([url]) => url)).not.toContain(ws.urls.recordDetail.replace('__RID__', first));
+  });
+
   it('checks visibility at the server deadline before requesting any records or hints', async () => {
     vi.useFakeTimers();
     const current = item(1001, {

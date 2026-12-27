@@ -427,6 +427,11 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
         const problemStub = {
             PROJECTION_LIST: ['docId', 'title'],
             PROJECTION_PUBLIC: ['docId', 'title'],
+            PROJECTION_CONTEST_LIST: ['docId', 'title'],
+            getList: async () => {
+                problemGetCalls++;
+                return {};
+            },
             get: async () => {
                 problemGetCalls++;
                 return { docId: 1, title: 'P1', config: {} };
@@ -447,7 +452,10 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
             if (parent?.filename === recordHandlerPath) {
                 if (request === 'js-yaml') return { load: (v: unknown) => v };
                 if (request === '../error') return errProxy;
-                if (request === '../lib/teach-access') return { canManageTeachContainer: () => false };
+                if (request === '../lib/teach-permissions') return {
+                    canManageTeachContainer: () => false,
+                    resolveTeachCapabilitiesForContestDoc: async () => ({ canView: false, canViewCode: false, canRejudgeRecords: false }),
+                };
                 if (request === '../lib/set-problem-access') return { currentSetProblemPids: async () => null, projectCurrentSetTdoc: async (d: any) => d };
                 if (request === '../lib/set-participation-access') return { assertSetParticipation: () => assertSetParticipationHandler() };
                 if (request === '../lib/set-permissions') return { canUseSetCapability: async () => true, isSetManager: () => false };
@@ -478,6 +486,10 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
                 if (request === '../model/user') {
                     return {
                         default: {
+                            getList: async () => {
+                                userGetCalls++;
+                                return {};
+                            },
                             getById: async () => {
                                 userGetCalls++;
                                 return { _id: 1, uname: 'u1' };
@@ -562,15 +574,17 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
             },
         });
         handler.throttleQueueClear = throttleStub;
-        handler.queueSend('r1', async () => ({ rdoc: { id: 'r1' } }), { _id: new ObjectId(), uid: 1 } as any);
+        const row = { _id: new ObjectId(), domainId: 'system', uid: 1, pid: 1 };
+        await handler.onRecordChange(row);
         expect(handler.queue.size).to.equal(1);
+        expect(handler.queue.get(row._id.toHexString())).to.equal(row);
 
         await handler.cleanup();
         expect(canceled).to.equal(1);
         expect(handler.queue.size).to.equal(0);
         expect(handler.active).to.equal(false);
 
-        handler.queueSend('r2', async () => ({ rdoc: { id: 'r2' } }), { _id: new ObjectId(), uid: 1 } as any);
+        await handler.onRecordChange({ ...row, _id: new ObjectId() });
         expect(handler.queue.size).to.equal(0);
         await handler.queueClear();
         expect(sent).to.deep.equal([]);
@@ -582,6 +596,7 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
             StubPermissionError,
             STATUS,
             closed,
+            sent,
             getDbCounts,
             setContestGet,
             setCanFilterStatus,
@@ -600,16 +615,24 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
                     releaseContestGet = resolve;
                 }),
         );
-        setCanFilterStatus(async () => false);
+        let filterChecks = 0;
+        setCanFilterStatus(async () => {
+            filterChecks++;
+            return false;
+        });
         const h1 = new (RecordMainConnectionHandler as any)();
         h1.tdoc = { domainId: 'system', docId: tid, setConfig: { mode: 'contest' } };
         h1.tid = tid.toHexString();
         h1.applyProjection = true;
         h1.status = STATUS.STATUS_ACCEPTED;
-        const p1 = h1.onRecordChange({ _id: new ObjectId(), domainId: 'system', uid: 1, pid: 1, contest: tid, status: STATUS.STATUS_ACCEPTED });
+        const row = { _id: new ObjectId(), domainId: 'system', uid: 1, pid: 1, contest: tid, status: STATUS.STATUS_ACCEPTED };
+        await h1.onRecordChange(row);
+        expect(h1.queue.size).to.equal(1);
+        const p1 = h1.queueClear();
         await h1.cleanup();
         releaseContestGet(null);
         await p1;
+        expect(filterChecks).to.equal(0);
         expect(closed).to.deep.equal([]);
         expect(getDbCounts()).to.deep.equal({ userGetCalls: 0, problemGetCalls: 0 });
 
@@ -625,15 +648,9 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
         h2.tdoc = { domainId: 'system', docId: tid };
         h2.tid = tid.toHexString();
         h2.teamId = teamId;
-        const p2 = h2.onRecordChange({
-            _id: new ObjectId(),
-            domainId: 'system',
-            uid: 1,
-            pid: 1,
-            contest: tid,
-            contestTeamId: teamId,
-            status: STATUS.STATUS_ACCEPTED,
-        });
+        await h2.onRecordChange({ ...row, contestTeamId: teamId });
+        expect(h2.queue.size).to.equal(1);
+        const p2 = h2.queueClear();
         await h2.cleanup();
         releaseTeam({ teamId, memberUids: [] });
         await p2;
@@ -642,26 +659,32 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
 
         // Case 3: recheckSetRecordParticipation does not call close when handler.active is false
         setContestGet(async () => ({ domainId: 'system', docId: tid, setConfig: { mode: 'contest' } }));
+        let participationChecks = 0;
         setAssertSetParticipation(async () => {
+            participationChecks++;
             throw new StubPermissionError('revoked');
         });
         const h3 = new (RecordMainConnectionHandler as any)();
         h3.tdoc = { domainId: 'system', docId: tid, setConfig: { mode: 'contest' } };
         h3.tid = tid.toHexString();
         h3.throttleQueueClear = () => undefined;
-        h3.queueSend('r-inactive', async () => ({ ok: true }), { _id: new ObjectId(), uid: 1 } as any);
+        await h3.onRecordChange(row);
         h3.active = false;
         await h3.queueClear();
+        expect(participationChecks).to.equal(1);
         expect(closed).to.deep.equal([]);
+        expect(sent).to.deep.equal([]);
+        expect(getDbCounts()).to.deep.equal({ userGetCalls: 0, problemGetCalls: 0 });
     });
 
-    it('RecordDetailConnectionHandler clears overlapping disconnectTimeout across awaits, cancels on cleanup, and catches async throttleSend rejections from prepare()', async () => {
+    it('RecordDetailConnectionHandler clears overlapping disconnectTimeout across awaits, cancels on cleanup, and catches async throttleSend rejections from prepare()', async (t) => {
         const {
             RecordDetailConnectionHandler,
             STATUS,
             sent,
             closed,
             errors,
+            setContestGet,
             setApplyProjection,
             setRenderHtml,
             setRecordGet,
@@ -673,25 +696,30 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
         try {
             const handler = new (RecordDetailConnectionHandler as any)();
             const rid = new ObjectId();
+            const tid = new ObjectId();
+            handler.tdoc = { domainId: 'system', docId: tid, rule: 'homework' };
+            setContestGet(async () => ({ ...handler.tdoc }));
             handler.rid = rid.toString();
             handler.pdoc = { docId: 1, title: 'P1', config: {} };
-            handler.applyProjection = true;
             handler.noTemplate = true;
             handler.canViewCode = true;
 
-            const resolvers: Array<() => void> = [];
-            setApplyProjection(
-                (_t, r) =>
-                    new Promise((resolve) => {
-                        resolvers.push(() => resolve(r));
-                    }),
-            );
+            const clear = t.mock.method(globalThis, 'clearTimeout');
+            const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+            const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+            let count = 0;
+            setApplyProjection(async (_t, r) => {
+                const index = count++;
+                started[index].resolve();
+                await release[index].promise;
+                return r;
+            });
 
             let throttleCanceled = 0;
-            const throttledCalls: any[] = [];
+            const updates: Promise<void>[] = [];
             handler.throttleSend = Object.assign(
                 (r: any) => {
-                    throttledCalls.push(r);
+                    updates.push(handler.sendUpdate(r));
                 },
                 {
                     cancel() {
@@ -700,30 +728,31 @@ describe('MEM-015 RecordMainConnectionHandler & RecordDetailConnectionHandler cl
                 },
             );
 
-            const rdoc = { _id: rid, domainId: 'system', uid: 1, pid: 1, status: STATUS.STATUS_ACCEPTED, judging: false };
-            const first = handler.onRecordChange(rdoc);
-            const second = handler.onRecordChange(rdoc);
-            expect(resolvers).to.have.length(2);
-
-            // Second finishes before first: schedules timer #1
-            resolvers[1]();
-            await second;
+            // Timers are scheduled on receipt. Projection now runs inside the throttled update.
+            const rdoc = { _id: rid, domainId: 'system', uid: 1, pid: 1, contest: tid, status: STATUS.STATUS_ACCEPTED, judging: false };
+            await handler.onRecordChange(rdoc);
+            await started[0].promise;
             const firstTimer = handler.disconnectTimeout;
             expect(firstTimer).to.not.equal(null);
-
-            // First finishes after second: MUST clear timer #1 before scheduling timer #2
-            resolvers[0]();
-            await first;
+            await handler.onRecordChange({ ...rdoc, score: 100 });
+            await started[1].promise;
+            expect(updates).to.have.length(2);
             const secondTimer = handler.disconnectTimeout;
             expect(secondTimer).to.not.equal(null);
             expect(secondTimer).to.not.equal(firstTimer);
+            expect(clear.mock.calls.some((call) => call.arguments[0] === firstTimer)).to.equal(true);
 
-            // Cleanup cancels surviving timer and throttleSend, and blocks sendUpdate
+            // Both projections are in flight when the connection disappears.
             await handler.cleanup();
             expect(handler.disconnectTimeout).to.equal(null);
+            expect(clear.mock.calls.some((call) => call.arguments[0] === secondTimer)).to.equal(true);
             expect(throttleCanceled).to.equal(1);
             expect(handler.active).to.equal(false);
-
+            release[1].resolve();
+            await updates[1];
+            release[0].resolve();
+            await updates[0];
+            expect(handler.disconnectTimeout).to.equal(null);
             await handler.sendUpdate(rdoc);
             expect(sent).to.deep.equal([]);
             expect(closed).to.deep.equal([]);

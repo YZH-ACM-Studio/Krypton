@@ -304,6 +304,10 @@ const contestRules: Record<string, { hidden?: boolean }> = {
 
 const contestExports = {
     RULES: contestRules,
+    async getAcmGradeRows(doc: { domainId: string }, attendees: ReadonlyMap<number, string>) {
+        calls.push({ model: 'contest.getAcmGradeRows', domainId: doc.domainId });
+        return [[...attendees.keys()]];
+    },
     async get(nextDomainId: string, id: unknown) {
         calls.push({ model: 'contest.get', domainId: nextDomainId });
         if (!contestDoc || !sameId(contestDoc.docId, id)) throw new ContestNotFoundError(nextDomainId, id);
@@ -712,7 +716,7 @@ function readPayload(body: unknown): Payload {
 
 const { routeNamed } = teachRoutes<TeachHandler>(requireFromTest('../src/handler/teach-participants.ts'));
 
-async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomain = domainId, grades?: string): Promise<unknown> {
+async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomain = domainId, grades?: string, scores?: string): Promise<unknown> {
     const { HandlerClass } = routeNamed('teach_participants');
     calls.length = 0;
     logLines.length = 0;
@@ -728,7 +732,7 @@ async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomai
     handler.checkPriv = (...privs: number[]) => {
         if (!user.hasPriv(...privs)) throw new PermissionError(...privs);
     };
-    const methodArgs: [string, string, ObjectId, string?] = ['forged-domain', type, id, grades];
+    const methodArgs = ['forged-domain', type, id, grades, scores];
     return withStudentDirectory(directory, async () => {
         if (typeof handler.prepare === 'function') await handler.prepare(...methodArgs);
         await handler.get(...methodArgs);
@@ -822,6 +826,21 @@ describe('teach participants', () => {
             [uid, uname, studentId, realName, groupIds])).to.deep.equal([[10, 'user-10', '', '', []]]);
         customCollaboratorCapabilities = ['view_set'];
         expect(await rejectionOf(read)).to.be.instanceOf(PermissionError);
+    });
+
+    it('only attaches ACM grade rows after verifying grades and the requested roster scope', async () => {
+        const id = new ObjectId();
+        useContest(contestDocument(id, 'acm'));
+        attend(id, 10);
+        const read = (grades?: string) => invoke(actor(maintainerUid), 'acm', id, domainId, grades, 'acm');
+        customCollaboratorCapabilities = ['view_set', 'view_grades'];
+        expect(await read('accounts')).to.have.deep.property('rows', [[10]]);
+        expect(calls.some((call) => call.model.startsWith('student.'))).to.equal(false);
+        expect(await rejectionOf(() => read('roster'))).to.be.instanceOf(PermissionError);
+        expect(await rejectionOf(() => read())).to.be.instanceOf(ValidationError);
+        customCollaboratorCapabilities = ['view_set', 'view_roster'];
+        expect(await rejectionOf(() => read('roster'))).to.be.instanceOf(PermissionError);
+        expect(calls.some((call) => call.model === 'contest.getAcmGradeRows')).to.equal(false);
     });
 
     it('checks grades on each request, limits roster groups to the audience and keeps the default route roster-only', async () => {

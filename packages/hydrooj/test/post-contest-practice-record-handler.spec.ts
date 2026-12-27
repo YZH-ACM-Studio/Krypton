@@ -46,7 +46,8 @@ const tid = new ObjectId('687000000000000000000024');
 const rid = new ObjectId('687000010000000000000024');
 const beginAt = new Date('2026-07-23T00:00:00.000Z');
 const endAt = new Date('2026-07-23T02:00:00.000Z');
-const tdoc: Pick<Tdoc, 'domainId' | 'docId' | 'rule' | 'entryMode' | 'beginAt' | 'endAt' | 'pids' | '_code' | 'hintOverrides'> & { setConfig?: SetConfig } = {
+const tdoc: Pick<Tdoc, 'domainId' | 'docId' | 'rule' | 'entryMode' | 'beginAt' | 'endAt' | 'pids' | '_code' | 'hintOverrides' | 'homeworkShowObjectiveVerdict'>
+    & { setConfig?: SetConfig; duration?: number } = {
     domainId: 'd',
     docId: tid,
     rule: 'acm',
@@ -105,6 +106,8 @@ let inAudience = true;
 let validClient = false;
 let attended = true;
 let beforeProjection: (() => Promise<void>) | undefined;
+let beforeHintRead: (() => Promise<void>) | undefined;
+let personalStart: Date | undefined;
 
 function delayNextProjection() {
     const started = Promise.withResolvers<void>();
@@ -171,7 +174,7 @@ const contestStub: any = {
         return { ...tdoc };
     },
     async getStatus() {
-        return { attend: attended ? 1 : 0 };
+        return { attend: attended ? 1 : 0, startAt: personalStart };
     },
     getParticipationMode() {
         return 'individual';
@@ -202,8 +205,9 @@ const contestStub: any = {
         if (concealScore) return { ...(rdoc as object), score: null, testCases: [] };
         return rdoc;
     },
-    isDone() {
-        return true;
+    isDone(doc: Tdoc, status?: { startAt?: Date }) {
+        if (!doc.duration) return true;
+        return doc.endAt <= new Date() || !!status?.startAt && +status.startAt + doc.duration * 3_600_000 <= Date.now();
     },
     isClientRequired() {
         return clientRequired;
@@ -222,6 +226,7 @@ const problemStub: any = {
     default: {},
     async get(_domainId: string, pid: number, projection?: string[]) {
         calls.rawProblems.push(Number(pid));
+        if (projection?.includes('reference') && projection.includes('config')) await beforeHintRead?.();
         if (_domainId === 'source' && pid === 71) {
             return { config: { cases: [{ hint: 'reference hint', hintTeacher: true }] } };
         }
@@ -484,6 +489,10 @@ registerStudentDirectory(
 
 beforeEach(() => {
     beforeProjection = undefined;
+    beforeHintRead = undefined;
+    personalStart = undefined;
+    delete tdoc.duration;
+    delete tdoc.homeworkShowObjectiveVerdict;
     virtualAttempt = null;
     calls.recordQueries.length = 0;
     calls.rawProblems.length = 0;
@@ -640,6 +649,91 @@ describe('configured record socket permissions', () => {
             assert.equal(calls.sent.length, 4);
             await socket.cleanup();
         });
+    });
+
+    for (const change of ['disable text', 'hide verdict', 'hide problem'] as const) {
+        it(`rechecks the last detail push when teachers ${change} during a slow hint read`, async () => {
+            configureHints();
+            if (change !== 'hide problem') {
+                delete tdoc.setConfig;
+                tdoc.rule = 'homework';
+            }
+            tdoc.hintOverrides = { 7: 'on' };
+            const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+            socket.onRecordChange = async () => undefined;
+            await socket.prepare('d', rid, undefined, false, true);
+            const started = Promise.withResolvers<void>();
+            const resume = Promise.withResolvers<void>();
+            beforeHintRead = () => {
+                started.resolve();
+                return resume.promise;
+            };
+            try {
+                const pending = socket.sendUpdate(currentRecord);
+                await started.promise;
+                if (change === 'disable text') tdoc.hintOverrides = { 7: 'off' };
+                if (change === 'hide verdict') tdoc.homeworkShowObjectiveVerdict = false;
+                if (change === 'hide problem') {
+                    tdoc.setConfig = structuredClone(tdoc.setConfig!);
+                    tdoc.setConfig.settings.authorization!.defaults.problems = 'hidden';
+                }
+                resume.resolve();
+                await pending;
+                assert.equal(calls.sent.length, 1);
+                assert.deepEqual(calls.sent[0].testHints, change === 'disable text'
+                    ? { '9-3': { videoUrl: 'old video' }, '9-2': { videoUrl: 'open video' } } : {});
+                if (change === 'hide verdict') assert.equal(calls.sent[0].rdoc.testCases, undefined);
+            } finally {
+                resume.resolve();
+                await socket.cleanup();
+            }
+        });
+    }
+
+    it('applies the personal homework deadline to both HTTP and live compiled fill hints', async () => {
+        configureHints();
+        delete tdoc.setConfig;
+        tdoc.rule = 'homework';
+        tdoc.duration = 1;
+        tdoc.beginAt = new Date(Date.now() - 7_200_000);
+        personalStart = new Date(Date.now() - 60_000);
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.onRecordChange = async () => undefined;
+        await socket.prepare('d', rid, undefined, false, true);
+        try {
+            assert.deepEqual((await readHintPage()).testHints, {});
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(calls.sent.at(-1).testHints, {});
+            personalStart = new Date(Date.now() - 3_700_000);
+            const released = (await readHintPage()).testHints;
+            assert.equal(released['9-3'].hint, 'public text');
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(calls.sent.at(-1).testHints, released);
+        } finally {
+            await socket.cleanup();
+        }
+    });
+
+    it('closes without stale hints when the policy changes again during the last detail push', async () => {
+        configureHints();
+        delete tdoc.setConfig;
+        tdoc.rule = 'homework';
+        tdoc.hintOverrides = { 7: 'on' };
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.onRecordChange = async () => undefined;
+        const closed: number[] = [];
+        socket.close = (code: number) => closed.push(code);
+        await socket.prepare('d', rid, undefined, false, true);
+        beforeHintRead = async () => {
+            tdoc.hintOverrides = { 7: tdoc.hintOverrides?.[7] === 'on' ? 'off' : 'on' };
+        };
+        try {
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(calls.sent, []);
+            assert.deepEqual(closed, [1013]);
+        } finally {
+            await socket.cleanup();
+        }
     });
 
     it('drops a slow projection after a later legacy detail push has disabled hints', async () => {

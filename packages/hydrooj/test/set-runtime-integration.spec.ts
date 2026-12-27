@@ -9,6 +9,7 @@ import { normalizeParticipationConfig, usesAcmScoring } from '../src/model/conte
 import { buildVirtualContestSnapshot, evaluateVirtualContestEligibility, issueVirtualContestSnapshot } from '../src/lib/virtual-contest';
 import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../src/lib/set-problem-access';
+import { SET_EXPERIENCE_DEFAULTS } from '../../common/set-experience';
 
 const Module = require('module');
 const originalLoad = Module._load;
@@ -135,10 +136,6 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         if (request === './domain') return { __esModule: true, default: { get: async () => ({ isTrusted: true }) } };
         if (request === './task') return { __esModule: true, default: taskModel };
         if (['./message', './oplog', './system'].includes(request)) return { __esModule: true, default: {} };
-        if (request === './contest-team-status') {
-            return { coll: collection('contest.teamStatuses'),
-                getMulti: (domainId: string, contestId: ObjectId) => collection('contest.teamStatuses').find({ domainId, contestId }) };
-        }
     }
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -395,6 +392,90 @@ describe('configured sets runtime integrations', () => {
         expect(rows[1].find((cell) => cell.type === 'solved')?.value).to.equal('1');
         expect(rows[1].find((cell) => cell.type === 'time')?.raw).to.equal(1260);
         expect(rows[1].at(-1)?.scorePercentage).to.equal(undefined);
+    });
+
+    for (const mode of ['individual', 'team'] as const) {
+        it(`reads teacher ACM grades for ${mode} contestants before feedback, without private record or roster fields`, async () => {
+            storedContest.participationMode = mode;
+            const settings = storedContest.setConfig.settings;
+            settings.codePolicy = 'acm';
+            settings.feedback.code.when = 'after_deadline';
+            settings.experience = { ...SET_EXPERIENCE_DEFAULTS, hideTotalScore: true, showDisplayName: true };
+            const round = addRound(1);
+            storedContest.lockAt = new Date(+round.startedAt + 30000);
+            const rdoc = addRecord(round._id, 100, new Date(+round.startedAt + 60000));
+            const teamId = new ObjectId();
+            if (mode === 'team') {
+                data.set('contest.teams', [{ teamId, domainId: 'test', contestId: storedContest.docId,
+                    active: true, captainUid: 7, memberUids: [7, 8], name: 'Team' }]);
+                round.participantKey = `t:${teamId.toHexString()}`;
+                rdoc.contestTeamId = teamId;
+            }
+            data.get('document.status')!.push({ ...data.get('document.status')![0], uid: 9, attend: 0 });
+            const accounts = new Map([[7, 'student']]);
+            if (mode === 'team') accounts.set(8, 'mate');
+            const rows = await contest.getAcmGradeRows(storedContest, accounts, false);
+            expect(rows).to.have.length(2);
+            expect(rows[0].map((cell) => cell.type)).to.deep.equal(['rank', 'user', 'solved', 'time', 'problem']);
+            expect(rows[1][2].value).to.equal('1');
+            expect(rows[1][3].raw).to.equal(60);
+            expect(rows[1][4].value).to.match(/^\+/);
+            if (mode === 'team') expect(rows[1][1].team).to.deep.equal({ teamId: teamId.toHexString(), name: 'Team', captainUid: 7, memberUids: [7, 8] });
+            expect(JSON.stringify(rows)).not.to.include(rdoc._id.toHexString());
+            expect(data.get('document.status')![0].score).to.equal(9999);
+            expect(storedContest.unlocked).not.to.equal(true);
+        });
+    }
+
+    it('reads teacher ACM grades from the locked legacy journal without changing its frozen results', async () => {
+        storedContest.rule = 'acm';
+        delete storedContest.setConfig;
+        storedContest.beginAt = new Date(Math.floor(+storedContest.beginAt / 1000) * 1000);
+        storedContest.lockAt = new Date(+storedContest.beginAt + 30000);
+        const status = data.get('document.status')![0];
+        const rid = ObjectId.createFromTime(+storedContest.beginAt / 1000 + 60);
+        Object.assign(status, { accept: 0, time: 0, journal: [{ rid, pid: 1, status: STATUS.STATUS_ACCEPTED, score: 100 }] });
+        const rows = await contest.getAcmGradeRows(storedContest, new Map([[7, 'student']]), false);
+        expect(rows[1][2].value).to.equal('1');
+        expect(rows[1][3].raw).to.equal(60);
+        expect(rows[1][4].value).to.match(/^\+/);
+        expect(status.accept).to.equal(0);
+    });
+
+    it('reads teacher ACM grades from legacy team results, ignoring individual totals and unofficial places', async () => {
+        storedContest.rule = 'acm';
+        delete storedContest.setConfig;
+        storedContest.participationMode = 'team';
+        const teamId = new ObjectId();
+        data.set('contest.teams', [{ teamId, domainId: 'test', contestId: storedContest.docId,
+            active: true, captainUid: 7, memberUids: [7, 8], name: 'Team', unrank: true }]);
+        data.set('contest.teamStatuses', [{ domainId: 'test', contestId: storedContest.docId, teamId, accept: 1, time: 1260,
+            detail: { 1: { rid: new ObjectId(), status: STATUS.STATUS_ACCEPTED, score: 100, naccept: 1, real: 60, penalty: 1200 } } }]);
+        const rows = await contest.getAcmGradeRows(storedContest, new Map([[7, 'student']]), true);
+        expect(rows[1][0].value).to.equal('*');
+        expect(rows[1][1].value).to.equal('Team');
+        expect(rows[1][2].value).to.equal('1');
+        expect(rows[1][3].raw).to.equal(1260);
+        expect(rows[1][4].value).to.match(/^\+1/);
+        expect(rows[1][4]).not.to.have.property('raw');
+    });
+
+    it('omits inactive teams and protects unregistered team members on account-only teacher ACM grades', async () => {
+        storedContest.participationMode = 'team';
+        storedContest.setConfig.settings.codePolicy = 'acm';
+        const team = { teamId: new ObjectId(), domainId: 'test', contestId: storedContest.docId, revision: 3,
+            active: true, captainUid: 938, memberUids: [938, 7], name: 'Team', nameKey: 'team' };
+        const inactive = { ...team, teamId: new ObjectId(), active: false, name: 'Removed' };
+        data.set('contest.teams', [team, inactive, { ...team, teamId: new ObjectId(), name: 'Absent', memberUids: [938] }]);
+        data.set('contest.teamStatuses', [{ domainId: 'test', contestId: storedContest.docId, teamId: inactive.teamId, accept: 0, time: 0 }]);
+        const accounts = new Map([[7, 'student']]);
+        const rows = await contest.getAcmGradeRows(storedContest, accounts, false);
+        expect(rows).to.have.length(2);
+        expect(rows[1][1].raw).to.equal(7);
+        expect(rows[1][1].team).to.deep.equal({ teamId: team.teamId.toHexString(), name: 'Team', memberUids: [7], revision: 3 });
+        const roster = await contest.getAcmGradeRows(storedContest, accounts, true);
+        expect(roster).to.have.length(3);
+        expect(roster.find((row) => row[1].value === 'Team')?.[1].team?.memberUids).to.deep.equal([938, 7]);
     });
 
     it('limits drawn scoreboard columns and titles to the viewer paper while preserving total ranking', async () => {

@@ -34,6 +34,7 @@ export interface ContestVigilFields {
 
 export interface ContestFormState {
   rule: string;
+  legacyPaperVersion?: string;
   setCodePolicy?: SetCodePolicy;
   title: string;
   content: string;
@@ -73,6 +74,7 @@ export interface ContestFormState {
 }
 
 export interface HomeworkFormState {
+  legacyPaperVersion?: string;
   deadlineRevision?: number;
   deadlinePractice?: boolean;
   setCodePolicy?: SetCodePolicy;
@@ -813,6 +815,7 @@ function editContestState(record: Record<string, unknown>, tdoc: Record<string, 
   const config = hasOwn(tdoc, 'setConfig') ? readStoredSetConfig(tdoc) : null;
   return {
     rule,
+    legacyPaperVersion: readOptionalString(record, 'legacyPaperVersion'),
     ...(config ? { setCodePolicy: config.settings.codePolicy } : {}),
     title: readString(tdoc, 'title'),
     content: readString(tdoc, 'content'),
@@ -981,6 +984,7 @@ export function parseHomeworkSnapshot(raw: unknown): HomeworkSnapshot {
   return {
     tid: editing && tdoc ? readDocumentId(tdoc) : null,
     state: {
+      legacyPaperVersion: readOptionalString(record, 'legacyPaperVersion'),
       ...(config ? { setCodePolicy: config.settings.codePolicy } : {}),
       title: tdoc ? readString(tdoc, 'title') : '',
       content: tdoc ? readString(tdoc, 'content') : '',
@@ -1046,6 +1050,7 @@ export function contestFormBody(state: ContestFormState, audienceOnly = false): 
   const body = new URLSearchParams();
   const vigil = state.vigil;
   body.set('operation', 'update');
+  if (state.legacyPaperVersion !== undefined) body.set('legacyPaperVersion', state.legacyPaperVersion);
   body.set('audienceOnly', flag(audienceOnly));
   body.set('beginAtDate', state.beginDate);
   body.set('beginAtTime', state.beginTime);
@@ -1112,6 +1117,7 @@ export function contestFormBody(state: ContestFormState, audienceOnly = false): 
 export function homeworkFormBody(state: HomeworkFormState): URLSearchParams {
   const body = new URLSearchParams();
   body.set('operation', 'update');
+  if (state.legacyPaperVersion !== undefined) body.set('legacyPaperVersion', state.legacyPaperVersion);
   body.set('beginAtDate', state.beginDate);
   body.set('beginAtTime', state.beginTime);
   body.set('penaltySinceDate', state.deadlineDate);

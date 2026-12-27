@@ -69,7 +69,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
-import { planLegacyPaperEdit } from '../lib/legacy-paper-edit';
+import { assertLegacySettingsPaper, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
@@ -1976,6 +1976,7 @@ export class ContestEditHandler extends Handler {
         this.response.body = {
             rules,
             tdoc: this.tdoc,
+            ...(tid && this.tdoc.rule === 'exam' && !this.tdoc.setConfig ? { legacyPaperVersion: legacyPaperVersion(this.tdoc) } : {}),
             inviteCode: tid ? (this.tdoc._code ?? '') : '',
             pdict,
             duration: tid && this.tdoc.beginAt instanceof Date && this.tdoc.endAt instanceof Date
@@ -2119,6 +2120,7 @@ export class ContestEditHandler extends Handler {
     @param('examScores', Types.Content, true)
     @param('audienceOnly', Types.Boolean, true)
     @param('hintOverrides', Types.Content, true)
+    @param('legacyPaperVersion', Types.String, true)
     @serializedContestEdit
     async postUpdate(
         _domainId: string,
@@ -2179,6 +2181,7 @@ export class ContestEditHandler extends Handler {
         examScores = '',
         audienceOnly = false,
         rawHintOverrides?: string,
+        expectedPaperVersion?: string,
     ) {
         content = content ?? '';
         const creatingContest = !tid;
@@ -2337,6 +2340,9 @@ export class ContestEditHandler extends Handler {
                 throw new ValidationError('examPaperQuotas', null, localizedErrorText`抽题配额无效`);
             }
         }
+        if (tid) assertLegacySettingsPaper(this.tdoc, expectedPaperVersion, {
+            rule, pids, score: nextExamScores ?? this.tdoc.score, examPaperQuotas: nextExamPaperQuotas ?? undefined,
+        });
         const previousPids = new Set(this.tdoc?.pids || []);
         const pendingAutoHidePids = new Set(this.tdoc?.autoHidePendingPids || []);
         const trackedAutoHidePids = new Set(

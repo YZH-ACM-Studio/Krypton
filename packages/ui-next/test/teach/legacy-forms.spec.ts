@@ -8,6 +8,7 @@ import {
   homeworkFormBody,
   legacyEditPath,
   parseContestSnapshot,
+  parseHomeworkSnapshot,
   parsePracticeSnapshot,
   practiceFormBody,
   type ContestFormState,
@@ -117,6 +118,7 @@ function contestState(patch: Partial<ContestFormState> = {}): ContestFormState {
 function examBodyState(): ContestFormState {
   return contestState({
     rule: 'exam',
+    legacyPaperVersion: 'a'.repeat(64),
     rated: true,
     hidden: false,
     scores: { 8: 10, 9: 20 },
@@ -304,6 +306,27 @@ function createPayload(duration: number, canAutoHideProblems: boolean): Record<s
 }
 
 describe('contest form body', () => {
+  it('round trips a legacy paper version without rewriting question overrides', () => {
+    const legacyPaperVersion = 'a'.repeat(64);
+    const exam = parseContestSnapshot({ ...editPayload(0), legacyPaperVersion });
+    const homework = parseHomeworkSnapshot({
+      page_name: 'homework_edit', legacyPaperVersion, extensionDays: 0, scopeGroups: [], penaltyRules: null,
+      dateBeginText: '2026-10-16', timeBeginText: '08:00', datePenaltyText: '2026-10-18', timePenaltyText: '23:59',
+      tdoc: { docId: CONTEST_ID, pids: [8] },
+    });
+    for (const body of [contestFormBody(exam.state), homeworkFormBody(homework.state)]) {
+      expect(body.get('legacyPaperVersion')).toBe(legacyPaperVersion);
+      expect(body.has('hintOverrides')).toBe(false);
+    }
+  });
+
+  it('includes the edit version in both native forms', () => {
+    for (const name of ['contest', 'homework']) {
+      const html = sourceText(`packages/ui-default/templates/${name}_edit.html`);
+      expect(html).toContain('name="legacyPaperVersion" value="{{ legacyPaperVersion }}"');
+    }
+  });
+
   it('posts every contest update field for an exam snapshot', () => {
     const state = examBodyState();
     const body = contestFormBody(state);
@@ -475,7 +498,7 @@ describe('homework form body', () => {
   });
 
   it('posts the legacy homework update fields without configured end dates, course links, or null scores', () => {
-    const state = homeworkState({ deadlineRevision: 0, deadlinePractice: false });
+    const state = homeworkState({ deadlineRevision: 0, deadlinePractice: false, legacyPaperVersion: 'a'.repeat(64) });
     const body = homeworkFormBody(state);
     expect(body.get('deadlinePractice')).toBe('false');
     expect(body.get('deadlineRevision')).toBe('0');

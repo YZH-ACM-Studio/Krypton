@@ -1,4 +1,4 @@
-import { omit, pick, throttle } from 'lodash';
+import { isEqual, omit, pick, throttle } from 'lodash';
 import { effectiveProblemKind, homeworkKindRevealsVerdict, isRecord, normalizeSubtasks, readStoredSetConfig, type ProblemConfigFile } from '@hydrooj/common';
 import { readYamlCases } from '@hydrooj/common/cases';
 import { load as loadYaml } from 'js-yaml';
@@ -534,6 +534,14 @@ function formalHintSet(rdoc: RecordDoc, tdoc?: Tdoc) {
         && rdoc.contest.equals(tdoc.docId) && !rdoc.virtualAttemptId ? tdoc : null;
 }
 
+function hintsReleased(tdoc: Tdoc | undefined, immediateVerdict: boolean, status?: Awaited<ReturnType<typeof contest.getStatus>>) {
+    return !tdoc || !!tdoc.setConfig || immediateVerdict || contest.isDone(tdoc, status);
+}
+
+function hasJudgedCases(rdoc: RecordDoc) {
+    return rdoc.judging !== true && Number.isInteger(rdoc.status) && isJudgedSetStatus(rdoc.status) && !!rdoc.testCases?.length;
+}
+
 /** Only use cases left by the current round's feedback projection. */
 async function recordTestHints(
     rdoc: RecordDoc,
@@ -542,8 +550,7 @@ async function recordTestHints(
     context: ProblemViewContext,
 ): Promise<TestHints> {
     const formal = formalHintSet(rdoc, tdoc);
-    if ((formal || tdoc?.setConfig)
-        && (rdoc.judging === true || !Number.isInteger(rdoc.status) || !isJudgedSetStatus(rdoc.status) || !rdoc.testCases?.length)) return {};
+    if ((formal || tdoc?.setConfig) && !hasJudgedCases(rdoc)) return {};
     if (tdoc?.setConfig && !await canUseSetCapability(tdoc, actor, 'view')) return {};
     const visibleCases = formal ? new Set(rdoc.testCases.map((entry) => `${entry.subtaskId ?? 1}-${entry.id}`)) : null;
     const raw = await readRecordContextProblem(
@@ -1299,7 +1306,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             rdoc = projectLiveExamRecord(this.tdoc, rdoc, kind);
         }
         const testHints = formalCases && !this.contestPretestRecordAccess && !virtualAttemptOpen
-            && (!this.tdoc || this.tdoc.setConfig || immediateVerdict || contest.isDone(this.tdoc, this.tsdoc))
+            && hintsReleased(this.tdoc, immediateVerdict, this.tsdoc)
             ? await recordTestHints(rdoc, this.tdoc, this.user, problemViewContext)
             : {};
         const responseRdoc = formatRecordJudgeMessages(omit(rdoc, INTERNAL_RECORD_FIELDS), this.translate.bind(this));
@@ -2171,7 +2178,11 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             if (!this.disposed) this.send(payload);
             return;
         }
-        const revision = ++this.updateRevision;
+        await this.sendDetailUpdate(rdoc, ++this.updateRevision);
+    }
+
+    private async sendDetailUpdate(source: RecordDoc, revision: number, refreshed?: Tdoc): Promise<void> {
+        let rdoc = source;
         const superseded = () => this.disposed || revision !== this.updateRevision;
         let teamAccess = false;
         if (this.teamRecordAccess) {
@@ -2182,8 +2193,6 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
                 return;
             }
         }
-        // One fresh policy per throttled push, including legacy papers. A slow previous
-        // projection must never replace the hints sent by a later update.
         let tdoc = this.tdoc;
         let connContestAccess: ResolvedTeachAccess | null;
         let codeOnly = false;
@@ -2192,7 +2201,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             && (tdoc.setConfig || formalHintSet(rdoc, tdoc))) {
             let policy: Awaited<ReturnType<RecordDetailConnectionHandler['contestDetailAccess']>>;
             try {
-                tdoc = await contest.get(tdoc.domainId, tdoc.docId);
+                tdoc = refreshed ?? await contest.get(tdoc.domainId, tdoc.docId);
                 if (superseded()) return;
                 policy = await this.contestDetailAccess(tdoc, rdoc, teamAccess);
             } catch (error) {
@@ -2261,16 +2270,34 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         }
         if (this.noTemplate) {
             const formal = formalHintSet(rdoc, tdoc);
-            const testHints = formal && (formal.setConfig || homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc)) || contest.isDone(formal))
-                ? await recordTestHints(rdoc, formal, this.user, {
-                      kind: 'record-detail-connection',
-                      contextualProblemAccess: false,
-                      authorizedSetRecord: !!formal.setConfig,
-                      contest: rdoc.contest,
-                      teamRecordAccess: teamAccess,
-                      recordUid: rdoc.uid,
-                  })
-                : {};
+            let testHints: TestHints = {};
+            if (formal && hasJudgedCases(rdoc)) {
+                const immediate = homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc));
+                const status = !formal.setConfig && !immediate && formal.duration
+                    ? await contest.getStatus(formal.domainId, formal.docId, this.user._id) : undefined;
+                if (hintsReleased(formal, immediate, status)) {
+                    testHints = await recordTestHints(rdoc, formal, this.user, {
+                        kind: 'record-detail-connection',
+                        contextualProblemAccess: false,
+                        authorizedSetRecord: !!formal.setConfig,
+                        contest: rdoc.contest,
+                        teamRecordAccess: teamAccess,
+                        recordUid: rdoc.uid,
+                    });
+                }
+                if (superseded()) return;
+                // A settings edit need not trigger another judge event. Reproject the original
+                // record once if policy changed during the lookups. Joining only changes the count.
+                const latest = await contest.get(formal.domainId, formal.docId);
+                if (superseded()) return;
+                if (!isEqual(omit(formal, 'attend'), omit(latest, 'attend'))) {
+                    if (!refreshed) return this.sendDetailUpdate(source, revision, latest);
+                    logger.info('Record detail policy changed repeatedly domain=%s tid=%s rid=%s uid=%d',
+                        formal.domainId, formal.docId, rdoc._id, this.user._id);
+                    this.close(1013, 'Record policy changed, please reconnect');
+                    return;
+                }
+            }
             if (!superseded()) this.send({ rdoc, recordScoreAction, ...(formal && { testHints }) });
         } else {
             const pdoc = await projectRecordProblem(tdoc, this.user, this.pdoc);
@@ -2326,7 +2353,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
                 this.close(4001, 'Ended');
             }, 30000);
         }
-        // Perform contest.get / applyProjection / team-access recheck once per throttled sendUpdate tick.
+        // Check access and project feedback inside the throttled send, after queued updates settle.
         this.throttleSend?.(rdoc);
     }
 }

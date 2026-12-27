@@ -664,7 +664,9 @@ function saveArgs(input: SaveInput): unknown[] {
 async function trySave(input: SaveInput): Promise<ErrorView> {
     const handler = makeEditor();
     try {
-        await handler.postUpdate(...saveArgs(input));
+        const args = saveArgs(input);
+        if (input.tid && !currentHomework.setConfig) args[28] = legacyPaperVersion(currentHomework);
+        await handler.postUpdate(...args);
         return { name: '', field: '', text: '' };
     } catch (error) {
         return errorView(error);
@@ -705,6 +707,38 @@ function savePaperPoints(points: Record<number, number>) {
 }
 
 describe('homework personal limit', { concurrency: false }, () => {
+    it('rejects an old full homework form after another editor changes its paper and hints', async () => {
+        const handler = makeEditor();
+        const version = legacyPaperVersion(currentHomework);
+        const args = saveArgs({ tid: homeworkId, pids: '3', problemScores: '{"3":20}' });
+        currentHomework = { ...currentHomework, pids: [3, 4], score: { 3: 40, 4: 60 }, hintOverrides: { 4: 'off' } };
+        for (const expected of [version, undefined]) {
+            args[28] = expected;
+            const conflict = await handler.postUpdate(...args).then(() => null, errorView);
+            expect(conflict?.field).to.equal('legacyPaperVersion');
+        }
+        expect(edits).to.have.length(0);
+        expect(recalcIds).to.have.length(0);
+        expect(currentHomework.pids).to.deep.equal([3, 4]);
+        expect(currentHomework.hintOverrides).to.deep.equal({ 4: 'off' });
+    });
+
+    it('binds full homework settings to the paper returned by the edit page', async () => {
+        const handler = makeEditor();
+        await handler.get(DOMAIN, homeworkId);
+        const args = saveArgs({ tid: homeworkId, pids: '3', problemScores: '{"3":20}' });
+        args[28] = handler.response.body.legacyPaperVersion;
+        expect(args[28]).to.equal(legacyPaperVersion(currentHomework));
+        currentHomework.score = { 3: 40 };
+        const conflict = await handler.postUpdate(...args).then(() => null, errorView);
+        expect(conflict?.field).to.equal('legacyPaperVersion');
+        expect(edits).to.have.length(0);
+        await handler.get(DOMAIN, homeworkId);
+        args[28] = handler.response.body.legacyPaperVersion;
+        await handler.postUpdate(...args);
+        expect(currentHomework.score).to.deep.equal({ 3: 20 });
+    });
+
     it('keeps legacy deadlines exact and rejects a second teacher overwriting a newer hint choice', async () => {
         const editor = makeEditor();
         const { beginAt, endAt, penaltySince } = currentHomework;

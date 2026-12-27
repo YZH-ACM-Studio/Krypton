@@ -16,6 +16,15 @@ export function legacyPaperVersion(doc: LegacyPaper): string {
     return createHash('sha256').update(JSON.stringify([doc.rule, rows, quotas])).digest('hex');
 }
 
+/** Older settings forms may still save unrelated fields when they leave the current paper intact. */
+export function assertLegacySettingsPaper(doc: Tdoc, expected: string | undefined, next: Omit<LegacyPaper, 'hintOverrides'>) {
+    if (expected === undefined && (doc.setConfig || (doc.rule !== 'exam' && doc.rule !== 'homework'))) return;
+    const version = expected ?? legacyPaperVersion({ ...next, hintOverrides: doc.hintOverrides });
+    if (doc.setConfig || version !== legacyPaperVersion(doc)) {
+        throw new ValidationError('legacyPaperVersion', null, localizedErrorText`试卷已被修改，请刷新后再保存设置。`);
+    }
+}
+
 /** Called inside the same contest write boundary as the legacy settings form. */
 export async function planLegacyPaperEdit(model: HintProblemSource, doc: Tdoc, rule: 'exam' | 'homework', pids: number[],
     paperEdit?: string, hintOverrides?: string, problemScores?: string, hintRevision?: number) {

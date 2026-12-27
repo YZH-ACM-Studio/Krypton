@@ -32,7 +32,7 @@ import {
 import avatar from '../lib/avatar';
 import { getPostContestPracticeState } from '../lib/contest-correction';
 import { postContestPracticeCells } from '../lib/contest-problem-status';
-import { contestScoreboardRankValue } from '../lib/contest-unrank';
+import { contestScoreboardRankValue, isContestUnofficial } from '../lib/contest-unrank';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { parseProblemConfigObject } from '../lib/problem-config';
@@ -62,7 +62,7 @@ import {
     type ExamJournalEntry,
 } from '../lib/exam-paper';
 import { compareByStatusSort, markStudentDivergence, projectContestStatus, supportsLockedRealtime } from '../lib/contest-scoreboard-live';
-import { hideSetScoreboardTotals, setScoreboardWithCounts, type SetBoardParticipant } from '../lib/set-scoreboard';
+import { hideSetScoreboardTotals, setScoreboardRows, setScoreboardWithCounts, type SetBoardParticipant, type SetScoreboardInputRow } from '../lib/set-scoreboard';
 import { compareIoiRankKey, formatIoiBoardTime, ioiBoardRankKey, ioiBoardStanding, ioiProblemCellValue, ioiRankKeysTied } from '../lib/contest-ioi-standing';
 import { annotateScoreboardPercentages } from '../lib/scoreboard-score-percentage';
 import bus, { parallelAllSettled } from '../service/bus';
@@ -2215,6 +2215,73 @@ export async function getTeamScoreboardEntries(tdoc: Tdoc): Promise<TeamScoreboa
     return contestTeamStatus.mergeScoreboardEntries(tdoc, teams, statuses);
 }
 
+type AcmGradeStatus = Partial<Pick<contestTeamStatus.TeamContestStatusDoc, 'journal' | 'detail' | 'accept' | 'time'>>;
+type AcmGradeParticipant = Pick<SetScoreboardInputRow, 'uid' | 'uname' | 'team' | 'unrank'> & {
+    status: AcmGradeStatus;
+    teamId?: ObjectId;
+};
+
+/** The teaching route supplies the authorized accounts. Public board filters never determine a teacher's grades. */
+export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, string>, withRoster: boolean) {
+    if (!usesAcmScoring(tdoc)) throw new ValidationError('scores');
+    const configured = storedSetConfigOrNull(tdoc);
+    const partialTeams = new Map<string, { teamId: string; name: string; memberUids: number[]; revision: number }>();
+    let participants: AcmGradeParticipant[];
+    if (getParticipationMode(tdoc) === 'team') {
+        const entries = await getTeamScoreboardEntries(tdoc);
+        participants = [];
+        for (const { team, status, unrank } of entries) {
+            if (!team.active) continue;
+            const teamId = team.teamId.toHexString();
+            const memberUids = withRoster ? team.memberUids : team.memberUids.filter((uid) => accounts.has(uid));
+            if (!memberUids.length) continue;
+            if (memberUids.length !== team.memberUids.length) {
+                // A changed lineup must invalidate the preview even when the changed member has not attended.
+                if (!Number.isSafeInteger(team.revision)) throw new ValidationError('teamRevision');
+                partialTeams.set(teamId, { teamId, name: team.name, memberUids, revision: team.revision });
+            }
+            participants.push({
+                uid: team.captainUid, uname: team.name, teamId: team.teamId, unrank, status,
+                team: { teamId, name: team.name, captainUid: team.captainUid, memberUids },
+            });
+        }
+    } else {
+        const fields = configured ? { uid: 1, unrank: 1 } : { uid: 1, unrank: 1, journal: 1, detail: 1, accept: 1, time: 1 };
+        const statuses = await getMultiStatus(tdoc.domainId, { docId: tdoc.docId, uid: { $in: [...accounts.keys()] }, attend: 1 })
+            .project<AcmGradeStatus & { uid: number; unrank?: boolean }>(fields).toArray();
+        const byUid = new Map(statuses.map((status) => [status.uid, status]));
+        participants = [...accounts].map(([uid, uname]) => {
+            const status = byUid.get(uid);
+            if (!status) throw new ValidationError('participants', null, localizedErrorText`成绩名单已变化，请重新打开成绩页。`);
+            return { uid, uname, unrank: isContestUnofficial(status.unrank), status };
+        });
+    }
+    let scores: SetScoreboardInputRow[];
+    if (configured) {
+        const { participantKey, readSetScoreboardParticipants } = require('./set-round') as typeof import('./set-round');
+        const keys = participants.map(({ uid, teamId }) => participantKey(uid, teamId));
+        const results = await readSetScoreboardParticipants(tdoc, keys);
+        scores = participants.map(({ uid, uname, team, unrank }, index) => {
+            const score = results.get(keys[index]);
+            if (!score) throw new Error(`set_scoreboard_participant_missing:${keys[index]}`);
+            return { ...score, uid, uname, team, unrank };
+        });
+    } else {
+        scores = participants.map(({ uid, uname, team, unrank, status }) => {
+            const result = isLocked(tdoc) ? projectContestStatus(RULES.acm, tdoc, status, 'live') : status;
+            const detail = Object.fromEntries(Object.entries(result.detail ?? {}).map(([pid, item]) =>
+                [pid, { ...item, score: item.status === STATUS.STATUS_ACCEPTED ? 1 : 0 }]));
+            return { uid, uname, team, unrank, detail, score: result.accept ?? 0, accept: result.accept ?? 0, time: result.time ?? 0 };
+        });
+    }
+    const rows = setScoreboardRows(tdoc.pids, scores, { codePolicy: 'acm' });
+    return rows.map((row) => row.map((cell) => {
+        if (cell.type === 'record') delete cell.raw;
+        const team = cell.team && partialTeams.get(cell.team.teamId);
+        return team ? { ...cell, raw: team.memberUids[0], team } : cell;
+    }));
+}
+
 function teamScoreboardName(team: ContestTeamDoc, udict: BaseUserDict, showDisplayName: boolean): string {
     const display = (uid: number) => {
         const udoc = udict[uid];
@@ -2857,6 +2924,7 @@ global.Hydro.model.contest = {
     canShowSelfRecordForUser,
     canShowScoreboardForUser,
     canViewHiddenScoreboard,
+    getAcmGradeRows,
     getScoreboard,
     getScoreboardStudentNames,
     getTeamScoreboardEntries,

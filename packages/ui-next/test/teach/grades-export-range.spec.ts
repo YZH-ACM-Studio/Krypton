@@ -5,6 +5,7 @@ import {
   downloadTeachingFiles, loadExportPreview, selectPreview, type ExportOptions, type ExportPreview,
 } from '@/pages/teach/export-center-model';
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { loadGrades } from '@/pages/teach/grades-load';
 
 vi.mock('@/lib/download-zip', async (original) => ({
   ...await original<typeof import('@/lib/download-zip')>(),
@@ -68,11 +69,10 @@ function team(teamId: string, name: string, memberUids: number[]) {
   return { type: 'user', value: name, raw: memberUids[0], team: { teamId, name, memberUids } };
 }
 
-function mockContest(roster: boolean, readBoard: () => unknown, participants = [participant(10, roster)]) {
+function mockContest(roster: boolean, readBoard: () => ReturnType<typeof board>, participants = [participant(10, roster)]) {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-    if (url === scoreboard) return Response.json(readBoard());
-    expect(url).toBe(`/teach/acm/${id}/participants?grades=${roster ? 'roster' : 'accounts'}`);
-    return Response.json({ participants, groups: roster ? groups : [] });
+    expect(url).toBe(`/teach/acm/${id}/participants?grades=${roster ? 'roster' : 'accounts'}&scores=acm`);
+    return Response.json({ participants, groups: roster ? groups : [], ...readBoard() });
   }));
 }
 
@@ -87,6 +87,22 @@ afterEach(() => {
 });
 
 describe('table export scope', () => {
+  it('loads configured ACM grades and the exported workbook from the teacher projection alone', async () => {
+    const p = payload('acm', false);
+    Object.assign(p.container, { type: 'exam', rule: 'contest', setCodePolicy: 'acm' });
+    const fetch = vi.fn(async (url: string) => {
+      expect(url).toBe(`/teach/exam/${id}/participants?grades=accounts&scores=acm`);
+      return Response.json({ participants: [participant(10, false)], groups: [], ...board({ type: 'user', raw: 10, value: 'account-10' }) });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const grades = await loadGrades(p);
+    const preview = await loadExportPreview(p);
+    expect(grades.rows).toEqual(table(preview).rows);
+    await downloadTeachingFiles(p, options, preview, [], vi.fn());
+    expect(vi.mocked(buildXlsx).mock.calls[0][0][0].rows[1]).toEqual(['account-10', 1, '1 · 20']);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it('exports only attending accounts, even if the scoreboard includes a real name and extra rows', async () => {
     const p = payload('acm', false);
     mockContest(false, () => board({ type: 'user', raw: 10, value: '小王' }, { type: 'user', raw: 11, value: '小李' }));
@@ -126,6 +142,16 @@ describe('table export scope', () => {
     const rows = vi.mocked(buildXlsx).mock.calls[0][0][0].rows;
     expect(rows[1]).toContain('一班');
     expect(JSON.stringify(rows)).not.toContain('实验组');
+  });
+
+  it('rejects stale team mode and mismatched problem columns instead of showing an empty result', async () => {
+    const p = payload('acm', false, true);
+    mockContest(false, () => board({ type: 'user', raw: 10, value: 'account-10' }));
+    await expect(loadGrades(p)).rejects.toThrow('参赛方式');
+    const changed = board();
+    changed.rows[0].push({ type: 'problem', raw: 10, value: 'A' });
+    mockContest(false, () => changed);
+    await expect(loadGrades(p)).rejects.toThrow('题目');
   });
 
   it('uses the roster for team group filters without adding unassigned classmates as teams', async () => {
@@ -172,5 +198,15 @@ describe('table export scope', () => {
     scores = board(blue, team(alpha, '红队', [10, 13]));
     await expect(downloadTeachingFiles(p, options, selected, [], vi.fn())).rejects.toThrow('名单');
     expect(downloadBlob).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires a new selection when an unseen teammate changes on an account-only team', async () => {
+    const p = payload('acm', false, true);
+    const red = team(alpha, '红队', [10]);
+    let revision = 7;
+    mockContest(false, () => board({ ...red, team: { ...red.team, revision } }));
+    const preview = await loadExportPreview(p);
+    revision++;
+    await expect(downloadTeachingFiles(p, options, preview, [], vi.fn())).rejects.toThrow('名单');
   });
 });

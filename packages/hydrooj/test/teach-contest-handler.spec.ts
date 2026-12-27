@@ -519,7 +519,8 @@ function postUpdateArgs(rule: string, pids: string, examScores = ''): unknown[] 
 async function save(rule: string, pids: string, examScores = '', previous: number[] = [5]): Promise<ErrorView> {
     const handler = makeEditor(rule, previous);
     try {
-        await handler.postUpdate(...postUpdateArgs(rule, pids, examScores));
+        await handler.postUpdate(...postUpdateArgs(rule, pids, examScores), false, undefined,
+            rule === 'exam' ? legacyPaperVersion(handler.tdoc) : undefined);
         return { field: '', text: '' };
     } catch (error) {
         return errorView(error);
@@ -578,6 +579,36 @@ beforeEach(() => {
 });
 
 describe('contest handler scores and kind guard', { concurrency: false }, () => {
+    it('rejects an old full exam form after another editor adds a question and turns its hints off', async () => {
+        const handler = makeEditor('exam', [5]);
+        const version = legacyPaperVersion(handler.tdoc);
+        const args = postUpdateArgs('exam', '5');
+        currentEditorDoc = { ...handler.tdoc, pids: [5, 6], score: { 5: 40, 6: 60 }, hintOverrides: { 6: 'off' } };
+        for (const expected of [version, undefined]) {
+            const conflict = await handler.postUpdate(...args, false, undefined, expected).then(() => null, errorView);
+            expect(conflict?.field).to.equal('legacyPaperVersion');
+        }
+        expect(edits).to.have.length(0);
+        expect(recalcCalls).to.have.length(0);
+        expect(currentEditorDoc.pids).to.deep.equal([5, 6]);
+        expect(currentEditorDoc.hintOverrides).to.deep.equal({ 6: 'off' });
+    });
+
+    it('binds full exam settings to the paper returned by the edit page', async () => {
+        const handler = makeEditor('exam', [5]);
+        await handler.get('system', 'contest');
+        const version = handler.response.body.legacyPaperVersion;
+        expect(version).to.equal(legacyPaperVersion(handler.tdoc));
+        handler.tdoc.hintOverrides = { 5: 'off' };
+        const save = (expected: unknown) => handler.postUpdate(...postUpdateArgs('exam', '5', '{"5":30}'), false, undefined, expected);
+        expect((await save(version).then(() => null, errorView))?.field).to.equal('legacyPaperVersion');
+        expect(edits).to.have.length(0);
+        await handler.get('system', 'contest');
+        await save(handler.response.body.legacyPaperVersion);
+        expect(currentEditorDoc?.score).to.deep.equal({ 5: 30 });
+        expect(currentEditorDoc?.hintOverrides).to.deep.equal({ 5: 'off' });
+    });
+
     it('edits legacy exam hints without touching the schedule or replaying a stale paper', async () => {
         const handler = makeEditor('exam', [5]);
         problemRows.set(5, { docId: 5, pid: 'P5', title: 'Code', problemKind: 'programming' });
@@ -1021,7 +1052,7 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         edits.length = 0;
         const switchRule = makeEditor('exam', [5]);
         (switchRule.tdoc as any).legacyDeadline = { revision: 2, late: { enabled: false, practice: true } };
-        await switchRule.postUpdate(...postUpdateArgs('oi', '5'));
+        await switchRule.postUpdate(...postUpdateArgs('oi', '5'), false, undefined, legacyPaperVersion(switchRule.tdoc));
         const unsetCall = edits.map((call) => call[3] as { unset?: Record<string, unknown> } | undefined).find((opts) => opts?.unset);
         expect(unsetCall?.unset?.legacyDeadline).to.equal(1);
     });

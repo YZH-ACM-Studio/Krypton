@@ -5,6 +5,9 @@
     <div class="section">
       <div class="section__body">
         <form method="post">
+          {% if legacyPaperVersion %}
+            <input type="hidden" name="legacyPaperVersion" value="{{ legacyPaperVersion }}">
+          {% endif %}
           {% if deadlineRevision %}
             <input type="hidden" name="deadlineRevision" value="{{ deadlineRevision }}">
             <input type="hidden" name="deadlinePractice" value="{{ 'true' if deadlinePractice else 'false' }}">

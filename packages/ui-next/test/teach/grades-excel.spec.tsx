@@ -554,8 +554,9 @@ describe('teach grades excel export', () => {
 
   it('does not offer excel export for acm', async () => {
     installFetch((url) => {
-      if (url.pathname === `/teach/acm/${ACM_ID}/participants`) return jsonResponse(contestParticipants());
-      if (url.pathname === `/contest/${ACM_ID}/scoreboard`) return jsonResponse(acmBoard());
+      if (url.pathname === `/teach/acm/${ACM_ID}/participants` && url.search === '?grades=roster&scores=acm') {
+        return jsonResponse({ ...contestParticipants(), ...acmBoard() });
+      }
       return jsonResponse({ error: { message: `未知请求 ${url.pathname}` } }, 404);
     });
     renderGrades(contestPayload('acm', ACM_ID, '新生赛'));

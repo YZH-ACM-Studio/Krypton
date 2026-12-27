@@ -4,6 +4,12 @@
   <div class="medium-9 columns">
     <div class="section">
       <form method="post">
+        {% if legacyPaperVersion %}
+          <input type="hidden" name="legacyPaperVersion" value="{{ legacyPaperVersion }}">
+          {% if tdoc.examPaperQuotas %}
+            <input type="hidden" name="examPaperQuotas" value="{{ tdoc.examPaperQuotas|json }}">
+          {% endif %}
+        {% endif %}
         <div class="section__header">
           <h2 class="section__title">{{ _('Basic Info') }}</h2>
         </div>

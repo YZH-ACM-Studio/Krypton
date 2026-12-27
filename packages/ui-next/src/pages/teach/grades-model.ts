@@ -20,6 +20,7 @@ export interface ScoreboardRow {
   formalSubmitted: boolean;
   uname: string | null;
   teamId?: string;
+  teamRevision?: number;
   teamName: string | null;
   teamMemberUids: number[];
   rank: string;
@@ -196,6 +197,7 @@ function readTeam(cell: Record<string, unknown>) {
   return {
     name,
     teamId,
+    revision: cell.team.revision === undefined ? undefined : requireSafeInt(cell.team.revision, '排行榜队伍版本无效'),
     memberUids,
   };
 }
@@ -297,6 +299,7 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
     uid: team ? null : uid,
     uname: team ? null : uname,
     ...(team?.teamId && { teamId: team.teamId }),
+    ...(team?.revision !== undefined && { teamRevision: team.revision }),
     teamName: team?.name ?? null,
     teamMemberUids: team?.memberUids ?? [],
     ...(practiceOnly && { practiceOnly }),
@@ -879,7 +882,8 @@ function buildContest(input: {
   const teamKeys = new Set<string>();
   for (const row of teamRows) {
     const members = [...row.teamMemberUids].sort((a, b) => a - b).join(',');
-    const key = `team:${row.teamId ?? 'members'}:${members}`;
+    const revision = row.teamRevision === undefined ? '' : `:${row.teamRevision}`;
+    const key = `team:${row.teamId ?? 'members'}:${members}${revision}`;
     if (teamKeys.has(key)) invalid('排行榜中有无法区分的重复队伍，请刷新后重试。');
     teamKeys.add(key);
     const groupIds = [...new Set(row.teamMemberUids.flatMap((uid) => peopleByUid.get(uid)?.groupIds ?? []))].sort();

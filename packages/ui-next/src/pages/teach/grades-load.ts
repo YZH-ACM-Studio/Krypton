@@ -9,7 +9,7 @@ import {
   parseScoreboard,
 } from '@/pages/teach/grades-model';
 import type { GradeColumn, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
-import { effectiveTeachCapabilities, parseTeachParticipants } from '@/pages/teach/model';
+import { effectiveTeachCapabilities, parseTeachParticipants, usesAcmScoring } from '@/pages/teach/model';
 import type { TeachParticipant, TeachParticipantsPayload, TeachWorkbenchPayload } from '@/pages/teach/model';
 import { paperFromPayload } from '@/pages/teach/paper';
 
@@ -112,16 +112,27 @@ export async function loadGrades(payload: TeachWorkbenchPayload, options?: { for
       },
     };
   }
-  const scoreboard = payload.container.links.scoreboard;
-  if (scoreboard === null || scoreboard === '') throw new TypeError('成绩页缺少排行榜链接');
-  const [participantsRaw, boardRaw] = await Promise.all([
-    getJson(teachApi.participants(payload.container.type, payload.container.id) + query, LOAD_FAILED),
-    getJson(scoreboard, LOAD_FAILED),
-  ]);
+  const path = teachApi.participants(payload.container.type, payload.container.id);
+  const acm = usesAcmScoring(payload.container);
+  let participantsRaw: unknown;
+  let boardRaw: unknown;
+  if (acm) {
+    // Student standings can be frozen or hide both the totals and the problem columns.
+    participantsRaw = await getJson(`${path}?grades=${accountsOnly ? 'accounts' : 'roster'}&scores=acm`, LOAD_FAILED);
+    boardRaw = participantsRaw;
+  } else {
+    const scoreboard = payload.container.links.scoreboard;
+    if (!scoreboard) throw new TypeError('成绩页缺少排行榜链接');
+    [participantsRaw, boardRaw] = await Promise.all([getJson(path + query, LOAD_FAILED), getJson(scoreboard, LOAD_FAILED)]);
+  }
   const participants = attachProblemFacts(participantsRaw, parseTeachParticipants(participantsRaw));
   const groups = uniqueGroups(participants.groups);
   const board = parseScoreboard(boardRaw);
   const team = payload.container.participationMode === 'team';
+  if (acm && (board.columns.length !== paper.items.length || board.columns.some((column, i) => column.docId !== paper.items[i].docId))) {
+    throw new TypeError('题目已变化，请重新打开成绩页。');
+  }
+  if (acm && board.rows.some((row) => (row.teamName !== null) !== team)) throw new TypeError('参赛方式已变化，请重新打开成绩页。');
   if (accountsOnly && (groups.length || participants.participants.some((p) => !p.attended || p.studentId || p.realName || p.groupIds.length))) {
     throw new TypeError('成绩包含未授权的花名册信息。');
   }

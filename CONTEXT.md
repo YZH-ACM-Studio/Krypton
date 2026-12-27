@@ -179,7 +179,7 @@ _Avoid_: 复用 `ProblemDoc.schoolBank` 或 `problem.permits`、允许受赠者�
 _Avoid_: 同域全员可见的伪学校共享、请求路径静默回填历史二键文档、允许协作者开关学校共享
 
 **题目集协作者（`TeachCollaborator`）**:
-保存在 `teach.collaborators` 的题目集细粒度协作事实，统一覆盖作业、考试、比赛与练习，由 11 项原子能力与预设档位表达；删除题目集、开关学校共享与移交所有者始终锁死在所有者或域级管理员。
+保存在 `teach.collaborators` 的题目集细粒度协作事实，统一覆盖作业、考试、比赛与练习，由 12 项原子能力与预设档位表达；删除题目集、开关学校共享与移交所有者始终锁死在所有者或域级管理员。
 _Avoid_: 继续写入或散落依赖 `Tdoc.maintainer`/`verifiers`、把 `manager` 等同于可删题集或可管协作者
 
 **学生助教隔离（`StudentTaIsolation`）**:

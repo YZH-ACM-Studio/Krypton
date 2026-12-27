@@ -276,6 +276,16 @@ export function endSaveDue(ws: SetWorkspace, now: number): boolean {
   return now >= end - 30_000 && now < end;
 }
 
+type CodeReceiptListener = (scope: string, pid: number, rid: string) => void;
+const endCodeListeners = new Set<CodeReceiptListener>();
+
+// The timer belongs to the whole paper. Notify the open editor for each accepted submission,
+// even when saving a different problem in the same batch fails.
+export function onEndCodeSubmitted(listener: CodeReceiptListener): () => void {
+  endCodeListeners.add(listener);
+  return () => { endCodeListeners.delete(listener); };
+}
+
 export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, post: (url: string, body: Record<string, unknown>, message: string) => Promise<unknown>) {
   if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.urls.submitCode) return;
   const visible = new Map(ws.groups.flatMap((group) => group.items.map((item) => [item.pid, item] as const)));
@@ -302,6 +312,7 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
       );
       if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
       acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
+      for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid);
     } catch (cause) {
       failures.push(cause instanceof Error ? cause : new Error(String(cause || '结束前保存代码失败。'), { cause }));
     }

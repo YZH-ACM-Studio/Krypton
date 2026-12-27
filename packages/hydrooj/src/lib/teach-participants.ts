@@ -8,6 +8,8 @@ import { practicePurpose } from './set-publication';
 import { assertTeachCapability, assertTeachView, type TeachActor, type TeachDoc } from './teach-access';
 import { gradeRosterRequested, teachMissing, teachRouteType } from './teach-route';
 import { logger } from '../logger';
+import type { Tdoc } from '../interface';
+import { usesAcmScoring } from '../model/contest-participation';
 import * as document from '../model/document';
 import user, { collV } from '../model/user';
 import {
@@ -308,9 +310,20 @@ export async function loadTeachParticipants(domainId: string, actor: TeachActor,
 }
 
 /** A grade-only collaborator may see attending accounts but not names, groups or the assigned roster. */
-export async function loadTeachGradeParticipants(domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, mode = 'accounts') {
+export async function loadTeachGradeParticipants(
+    domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, mode = 'accounts', scores?: string,
+) {
     const { doc, access } = await assertTeachView(domainId, actor, type, id);
-    return participantsForContainer(domainId, actor, type, id, doc, gradeRosterRequested(mode, access) ? 'gradeRoster' : 'accounts');
+    const scope = gradeRosterRequested(mode, access) ? 'gradeRoster' : 'accounts';
+    if (scores !== undefined && (scores !== 'acm' || type === 'practice' || !usesAcmScoring(doc as Tdoc))) {
+        throw new ValidationError('scores', null, localizedErrorText`计分方式已变化，请重新打开成绩页。`);
+    }
+    const result = await participantsForContainer(domainId, actor, type, id, doc, scope);
+    if (scores === undefined) return result;
+    const { getAcmGradeRows } = require('../model/contest') as typeof import('../model/contest');
+    const accounts = new Map(result.participants.filter((person) => person.attended).map((person) => [person.uid, person.uname]));
+    const rows = await getAcmGradeRows(doc as Tdoc, accounts, scope === 'gradeRoster');
+    return { ...result, rows };
 }
 
 async function participantsForContainer(

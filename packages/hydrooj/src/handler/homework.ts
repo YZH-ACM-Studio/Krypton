@@ -42,7 +42,7 @@ import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
-import { planLegacyPaperEdit } from '../lib/legacy-paper-edit';
+import { assertLegacySettingsPaper, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
@@ -1126,6 +1126,7 @@ class HomeworkEditHandler extends Handler {
         this.response.template = 'homework_edit.html';
         this.response.body = {
             tdoc: formDoc,
+            ...(tdoc && !setConfig ? { legacyPaperVersion: legacyPaperVersion(tdoc) } : {}),
             dateBeginText: beginAt.format('YYYY-M-D'),
             timeBeginText: beginAt.format('H:mm'),
             datePenaltyText: penaltySince.format('YYYY-M-D'),
@@ -1229,6 +1230,7 @@ class HomeworkEditHandler extends Handler {
     @param('deadlinePractice', Types.Boolean, true)
     @param('deadlineRevision', Types.PositiveInt, true)
     @param('hintOverrides', Types.Content, true)
+    @param('legacyPaperVersion', Types.String, true)
     @serializedHomeworkEdit
     async postUpdate(
         _domainId: string,
@@ -1259,6 +1261,7 @@ class HomeworkEditHandler extends Handler {
         deadlinePractice?: boolean,
         deadlineRevision?: number,
         rawHintOverrides?: string,
+        expectedPaperVersion?: string,
     ) {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
@@ -1326,6 +1329,7 @@ class HomeworkEditHandler extends Handler {
         if (penaltySince.isAfter(endAt)) throw new ValidationError('extensionDays');
         const durationHours = setConfig ? setConfig.settings.personalLimit.hours : postedContestDuration(contestDuration, extensionDays, beginAt, endAt);
         const nextScores = postedProblemScores(problemScores, pids);
+        if (tdoc) assertLegacySettingsPaper(tdoc, expectedPaperVersion, { rule: 'homework', pids, score: nextScores ?? tdoc.score });
         if (setConfig) {
             await assertSetBasicEdit(tdoc, { beginAt: beginAt.toDate(), endAt: endAt.toDate(), pids, ...(nextScores ? { score: nextScores } : {}) });
         }

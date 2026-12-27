@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { assertSetPublishable, contestProblemScoreWeight, examScoresForPool, parseContestProblemScores, setConfigMessage } from '@hydrooj/common';
+import { assertSetCombination, assertSetPublishable, contestProblemScoreWeight, examScoresForPool, parseContestProblemScores, setConfigMessage } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { planFormHintOverrides, type HintProblemSource } from './set-hint-overrides';
@@ -18,16 +18,18 @@ export async function assertSetBasicEdit(current: Tdoc, patch: Partial<Tdoc>): P
         (patch.pids && patch.pids.join(',') !== current.pids.join(','))
         || (patch.score && current.pids.some((pid) => contestProblemScoreWeight(current, pid) !== contestProblemScoreWeight(patch, pid)))
     )) throw new ValidationError('problemScores', null, localizedErrorText`请在「题目 → 编辑题目」中调整试卷或分值。`);
-    if (config.publication === 'published') {
-        try {
-            assertSetPublishable(config, await loadSetPublishFacts({ ...current, ...patch }, config));
-        } catch (error) {
-            if (error instanceof TypeError) {
-                const message = setConfigMessage(error.message);
-                throw new ValidationError('setConfig', null, localizedErrorText`${message}`);
-            }
-            throw error;
+    try {
+        if (config.publication === 'published') {
+            assertSetPublishable(config, await loadSetPublishFacts({ ...current, ...patch }, config, { previous: current }));
+        } else {
+            assertSetCombination(config.settings);
         }
+    } catch (error) {
+        if (error instanceof TypeError) {
+            const message = setConfigMessage(error.message);
+            throw new ValidationError('setConfig', null, localizedErrorText`${message}`);
+        }
+        throw error;
     }
 }
 

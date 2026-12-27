@@ -111,6 +111,33 @@ it('allows a withdrawal and replacement or lower draw quota in the same edit', a
 
 const arrayPool = { id: 'arrays', name: '数组', kind: 'programming' as const, pids: [2, 3], count: 1 };
 
+it('requires explicit draw removal to repair an old ACM draft and rejects edits to hidden pools', async () => {
+    const config = createDraftConfig('exam');
+    const disabled = config.settings.draw;
+    config.settings.draw = { ...disabled, enabled: true, pools: [arrayPool] };
+    const acm = { ...config.settings, codePolicy: 'acm' as const };
+    assert.throws(() => planSetSettingsUpdate(config, acm, 0), /set_config_acm_draw/);
+    assert.throws(() => planSetSettingsUpdate(config, { ...acm, draw: disabled }, 0), ValidationError);
+    doc.setConfig = { ...config, settings: acm };
+    await assert.rejects(planForm(doc, [1, 2]), ValidationError);
+    assert.throws(() => planSetSettingsUpdate(doc.setConfig, config.settings, 0), ValidationError);
+    const repair = { ...acm, draw: disabled };
+    assert.throws(() => planSetSettingsUpdate(doc.setConfig, repair, 1), /set_structure_locked/);
+    const result = planSetSettingsUpdate(doc.setConfig, repair, 0, config.revision);
+    assert.deepEqual(result.setConfig.settings, repair);
+    assert.deepEqual(doc.setConfig.settings.draw.pools, [arrayPool]);
+});
+
+it('lets a published quota paper change hints while rechecking capacity on withdrawal', async () => {
+    doc.setConfig.settings.draw = { enabled: true, quotas: { programming: 2 }, redrawEachRound: true, allowRepeatAcrossRounds: false };
+    doc.setConfig.settings.retake.extra = 1;
+    edit.quotas = { programming: 2 };
+    const hints = await save({ hintOverrides: { 1: 'off' } });
+    assert.deepEqual(hints.patch?.hintOverrides, { 1: 'off' });
+    assert.equal(hints.needsRecalc, false);
+    await assert.rejects(save({ excluded: [1] }), (e: unknown) => e instanceof ValidationError && /还缺 2 道题/.test(e.params[2]));
+});
+
 it('accepts named pools only in the composer, protects revisions and preserves the other draw settings', async () => {
     const points = { 1: 2, 2: 5, 3: 5 };
     await assert.rejects(save({ points, pools: [arrayPool], revision: 0 }));

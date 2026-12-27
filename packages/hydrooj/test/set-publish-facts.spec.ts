@@ -2,7 +2,7 @@ import { beforeEach, describe, it } from 'node:test';
 import { rejects } from 'node:assert/strict';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { assertSetPublishable, createDraftConfig } from '@hydrooj/common';
+import { assertSetPublishable, createDraftConfig, drawSetPaperPids } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
 import { ValidationError } from '../src/error';
 
@@ -41,6 +41,33 @@ beforeEach(() => {
 });
 
 describe('publication uses the actual paper and weights', () => {
+    it('preserves only unchanged published quotas, with strict checks at publication, draw edits and later issues', async () => {
+        doc.pids = [1, 2, 3, 4];
+        for (const pid of doc.pids) problems.set(pid, { problemKind: 'single', config: { maxScore: 100, type: 'objective' } });
+        const config = doc.setConfig;
+        config.settings.draw = { enabled: true, quotas: { single: 2 }, redrawEachRound: true, allowRepeatAcrossRounds: false };
+        config.settings.retake.extra = 2;
+        const shortage = (e: unknown) => e instanceof ValidationError && /还缺 2 道题/.test(e.params[2]);
+        await rejects(loadFacts(doc), shortage);
+        config.publication = 'published';
+        await rejects(loadFacts(doc), shortage);
+        const facts = await loadFacts({ ...doc, title: '新标题' }, config, { previous: doc });
+        expect(() => assertSetPublishable(config, facts)).not.to.throw();
+        expect(() => assertSetPublishable({ ...config, publication: 'draft' }, facts)).to.throw('set_config_draw_pool');
+        expect(() => assertSetPublishable(config, { ...facts, poolPids: [1] })).to.throw('set_config_draw_pool');
+        expect(() => drawSetPaperPids(config.settings.draw, doc.pids, facts.poolKinds!, () => 0, [
+            { roundNo: 1, paperPids: [1, 2] }, { roundNo: 2, paperPids: [3, 4] },
+        ])).to.throw('set_config_draw_pool');
+        const { draw, retake } = config.settings;
+        const withThreeRetakes = { ...config, settings: { ...config.settings, retake: { ...retake, extra: 3 } } };
+        await rejects(loadFacts(doc, withThreeRetakes, { previous: doc }), ValidationError);
+        const allowRepeat = { ...config, settings: { ...config.settings, draw: { ...draw, allowRepeatAcrossRounds: true } } };
+        await rejects(loadFacts(doc, config, { previous: { ...doc, setConfig: allowRepeat } }), shortage);
+        const changedQuota = { ...config, settings: { ...config.settings, draw: { ...draw, quotas: { single: 3 } } } };
+        await rejects(loadFacts(doc, changedQuota, { previous: doc }), ValidationError);
+        await rejects(loadFacts({ ...doc, pids: [1, 2, 3] }, config, { previous: doc }), ValidationError);
+    });
+
     it('reports every shortage and uses the fixed plus per-pool total for the pass mark', async () => {
         doc.pids = [1, 2, 3, 4, 5, 6, 7, 8];
         for (const pid of doc.pids) problems.set(pid, { problemKind: 'single', config: { maxScore: 100, type: 'objective' } });

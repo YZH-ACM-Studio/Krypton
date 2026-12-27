@@ -6,6 +6,7 @@ import {
     readExamAttemptLimit,
     readExamPaperQuotas,
     readExamPassScore,
+    setDrawRounds,
     STATUS,
     storedSetConfigOrNull,
     summarizeSetSettings,
@@ -949,8 +950,7 @@ async function loadTeachBase(
             revision: config.revision,
             target: contestDoc.setTargetScore ?? null,
             ...(config.settings.draw.pools ? { drawPools: config.settings.draw.pools } : {}),
-            drawRounds: config.settings.draw.redrawEachRound && !config.settings.draw.allowRepeatAcrossRounds
-                ? 1 + config.settings.retake.extra : 1,
+            drawRounds: setDrawRounds(config.settings),
         } : {}),
         examPaperQuotas,
     };

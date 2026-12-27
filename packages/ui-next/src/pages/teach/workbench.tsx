@@ -1,5 +1,5 @@
 import { domainPath } from '@/lib/domain-path';
-import { parseTeachTab, teachPath, teachTabsFor, summarizeSetSettings, teachStatusOf } from '@hydrooj/common';
+import { parseTeachTab, setDrawRounds, teachPath, teachTabsFor, summarizeSetSettings, teachStatusOf } from '@hydrooj/common';
 import type { TeachStatus, TeachTab, TeachType } from '@hydrooj/common';
 import { Eye, MoreHorizontal } from 'lucide-react';
 import { useRef, useState } from 'react';
@@ -312,10 +312,17 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       return {
         ...current,
         legacyAssign: result.legacyAssign,
+        paper: {
+          ...current.paper,
+          drawRounds: setDrawRounds(result.settings),
+          ...(result.settings.draw.enabled ? {} : { drawPools: undefined, examPaperQuotas: null }),
+        },
         container: {
           ...current.container,
           ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
           durationMinutes: result.settings.personalLimit.hours === null ? null : Math.round(result.settings.personalLimit.hours * 60),
+          examAttemptLimit: 1 + result.settings.retake.extra,
+          examPassScore: result.settings.retake.passScore,
           setCodePolicy: nextCodePolicy,
           setSummary: summarizeSetSettings(result.settings),
           lockAt: result.lockAt,

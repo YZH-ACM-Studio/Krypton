@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   deadlineMode,
+  disabledDraw,
   isTeachType,
   readDeadlineTerms,
   type SetDeadlineTerms,
@@ -100,12 +101,14 @@ function Choice<T extends string>({
   value,
   values,
   labels,
+  disabledValue,
   onChange,
 }: {
   label: string;
   value: T;
   values: readonly T[];
   labels: Record<T, string>;
+  disabledValue?: T;
   onChange: (value: T) => void;
 }) {
   return (
@@ -113,7 +116,7 @@ function Choice<T extends string>({
       <SimpleSelect
         ariaLabel={label}
         value={value}
-        options={values.map((choice) => ({ value: choice, label: labels[choice] }))}
+        options={values.map((choice) => ({ value: choice, label: labels[choice], disabled: choice === disabledValue }))}
         onValueChange={(next) => {
           const choice = values.find((candidate) => candidate === next);
           if (choice === undefined) throw new TypeError('未知设置选项。');
@@ -593,7 +596,9 @@ export function SetAdvancedSettings({
     };
   }, [type, id, loadAttempt]);
 
-  async function save(releaseGrades = false, commitDeadline = false) {
+  async function save(action: 'autosave' | 'releaseGrades' | 'commitDeadline' | 'repairDraw' = 'autosave') {
+    const releaseGrades = action === 'releaseGrades';
+    const commitDeadline = action === 'commitDeadline';
     const initial = loadedRef.current;
     const snapshot = draftRef.current;
     const deadline = deadlineRef.current;
@@ -638,8 +643,14 @@ export function SetAdvancedSettings({
         },
         tiers: commitDeadline && deadline ? deadline.tiers : tiersOf(initial.settings),
       };
-      const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, settingsRequest(candidate, initial), '保存失败'));
+      const request = action === 'repairDraw'
+        ? { expectedRevision: initial.revision, settings: { ...initial.settings, draw: disabledDraw() } }
+        : settingsRequest(candidate, initial);
+      const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, request, '保存失败'));
       if (!mounted.current) return;
+      if (action === 'repairDraw' && (response.revision <= initial.revision || response.settings.codePolicy !== 'acm' || response.settings.draw.enabled)) {
+        throw new Error('服务器未确认关闭随机抽题，请重新读取设置。');
+      }
       const result = { ...response, languageOptions: initial.languageOptions, groups: initial.groups, schools: initial.schools };
       loadedRef.current = result;
       setLoaded(result);
@@ -714,6 +725,37 @@ export function SetAdvancedSettings({
       </div>
     );
 }
+  if (loaded.settings.codePolicy === 'acm' && loaded.settings.draw.enabled) {
+    return (
+      <div className="grid gap-3">
+        <Alert
+          tone="warning"
+          action={workbench?.container.setPublication === 'published' ? undefined : (
+            <Button
+              variant="secondary"
+              disabled={saving}
+              onClick={async () => {
+                const confirmed = await confirmDialog('将删除随机池和抽题配额，保留全部题目与 ACM 计分。', {
+                  title: '关闭草稿中的随机抽题？', confirmLabel: '关闭随机抽题', destructive: true,
+                });
+                if (confirmed && mounted.current && loadedRef.current === loaded) await save('repairDraw');
+              }}
+            >
+              关闭随机抽题
+            </Button>
+          )}
+        >
+          题目集同时启用了 ACM 计分和随机抽题。请先关闭随机抽题，再调整其他设置。
+        </Alert>
+        {error ? (
+          <Alert tone="danger" action={<Button variant="secondary" onClick={() => setLoadAttempt((value) => value + 1)}>重新读取</Button>}>
+            {error}
+          </Alert>
+        ) : null}
+        {guardDialog}
+      </div>
+    );
+  }
   const current = draft.settings;
   const basic = draft.basic;
   const feedback = current.feedback;
@@ -725,6 +767,16 @@ export function SetAdvancedSettings({
   }
   function patch(next: SetSettings) {
     update({ ...draft!, settings: next });
+  }
+  async function changeCodePolicy(codePolicy: SetSettings['codePolicy']) {
+    if (codePolicy === 'acm' && workbench && (workbench.paper.problems.length || workbench.paper.target != null)) {
+      const confirmed = await confirmDialog('切换后会清除卷面配分和目标总分。切回按分数计分时需要重新配分。', {
+        title: '切换到 ACM 计分？', confirmLabel: '切换到 ACM', destructive: true,
+      });
+      if (!confirmed || !mounted.current) return;
+    }
+    const latest = draftRef.current;
+    if (latest) update({ ...latest, settings: { ...latest.settings, codePolicy } });
   }
   function patchExperience(next: Partial<SetExperience>) {
     patch({ ...current, experience: { ...experience, ...next } });
@@ -945,7 +997,7 @@ export function SetAdvancedSettings({
                   <Button
                     variant="primary"
                     disabled={!deadlineDirty || saving}
-                    onClick={() => { void save(false, true); }}
+                    onClick={() => { void save('commitDeadline'); }}
                   >
                     保存截止后设置
                   </Button>
@@ -977,7 +1029,7 @@ export function SetAdvancedSettings({
                   variant="secondary"
                   disabled={dirty || saving}
                   onClick={() => {
-                    void save(true);
+                    void save('releaseGrades');
                   }}
                 >
                   发布成绩
@@ -994,7 +1046,8 @@ export function SetAdvancedSettings({
                 value={current.codePolicy}
                 values={SET_CODE_POLICIES}
                 labels={CODE_LABELS}
-                onChange={(codePolicy) => patch({ ...current, codePolicy })}
+                disabledValue={current.draw.enabled ? 'acm' : undefined}
+                onChange={(codePolicy) => { void changeCodePolicy(codePolicy); }}
               />
               <Choice
                 label="跨轮取分"
@@ -1005,6 +1058,16 @@ export function SetAdvancedSettings({
               />
               <NumberField label="及格线（分，留空不设）" value={retake.passScore} min={1} onChange={(passScore) => patchRetake({ passScore })} />
             </div>
+            {current.draw.enabled ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-fg-muted">
+                切换到 ACM 计分前，请在「编辑题目」中关闭随机抽题并保存。
+                {onNavigateTab ? (
+                  <Button type="button" variant="secondary" size="sm" onClick={() => onNavigateTab('problems')}>
+                    前往题目
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
           </Panel>
           <Panel title="反馈时机与内容">
             <div className="grid min-w-0 gap-5 md:grid-cols-2">

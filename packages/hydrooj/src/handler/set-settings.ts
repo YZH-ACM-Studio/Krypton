@@ -600,7 +600,7 @@ class SetSettingsHandler extends Handler {
                     ? await db.collection<RoundDoc>('contest.rounds').find({ domainId: loaded.domainId, tid: loaded.id },
                         { projection: { participantKey: 1, roundNo: 1, paperPids: 1 } }).toArray()
                     : [];
-                assertSetPublishable(result.setConfig, await loadSetPublishFacts(candidate, result.setConfig, undefined, issued));
+                assertSetPublishable(result.setConfig, await loadSetPublishFacts(candidate, result.setConfig, { previous: loaded.tdoc, issued }));
             }
         } catch (error) {
             rejectSetConfigError('setConfig', error);
@@ -714,7 +714,7 @@ class SetSettingsHandler extends Handler {
         };
         const activeTeamCount = await loadActiveTeamCount(loaded.domainId, loaded.id, getParticipationMode(savedDoc));
         logger.info(
-            'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s audience=%s deadline=%s',
+            'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s audience=%s deadline=%s draw=%s->%s policy=%s->%s',
             loaded.domainId,
             loaded.id.toHexString(),
             loaded.type,
@@ -723,6 +723,10 @@ class SetSettingsHandler extends Handler {
             Boolean(basic),
             hasAudience,
             deadlineMode(after.late),
+            before.draw.enabled,
+            after.draw.enabled,
+            before.codePolicy,
+            after.codePolicy,
         );
         this.response.template = null;
         this.response.body = {

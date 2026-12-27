@@ -4,6 +4,7 @@ import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { buildDraftFields, createDraftConfig, SET_EXPERIENCE_DEFAULTS, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
+import { ValidationError } from '../src/error';
 
 const Module = require('node:module') as {
     _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
@@ -34,6 +35,10 @@ interface SettingsHandler {
 let HandlerClass: new () => SettingsHandler;
 const originalLoad = Module._load;
 Module._load = function load(request, parent, isMain) {
+    if (parent?.filename.endsWith('/lib/set-publish-facts.ts') && request === '../model/problem') {
+        return { __esModule: true, default: { getList: async (_domain: string, pids: number[]) =>
+            Object.fromEntries(pids.map((pid) => [pid, { docId: pid, problemKind: 'programming', config: { type: 'default', maxScore: 100 } }])) } };
+    }
     if (parent?.filename !== target) return originalLoad.call(this, request, parent, isMain);
     if (request === './contest') return { scheduleContestUnhide: async (domain: string, tid: ObjectId, end: Date, pids: number[]) => { schedules.push({ domain, id: tid, end, pids }); } };
     if (request === '../service/server') {
@@ -63,11 +68,6 @@ Module._load = function load(request, parent, isMain) {
     }
     if (request === '../model/oplog') return { log: async () => undefined };
     if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
-    if (request === '../lib/set-publish-facts') {
- return { loadSetPublishFacts: async (doc: Tdoc) => ({
-        beginAt: doc.beginAt, endAt: doc.endAt, problemCount: doc.pids.length, audienceConfirmed: true,
-    }) };
-}
     if (request === '../model/contest') {
  return {
         edit: async (_domain: string, _id: ObjectId, patch: Partial<Tdoc>) => {
@@ -124,6 +124,37 @@ beforeEach(() => {
 });
 
 describe('set settings persistence', () => {
+    it('refuses to switch a draft with a draw to ACM before clearing marks or changing the revision', async () => {
+        current.pids = [1, 2];
+        current.setPoints = { 1: { rawMax: 100, points: 10 }, 2: { rawMax: 50, points: 10 } };
+        current.setTargetScore = 10;
+        const { settings, revision } = current.setConfig;
+        settings.draw = { enabled: true, quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: true,
+            pools: [{ id: 'a', name: '数组', kind: 'programming', pids: [1, 2], count: 1 }] };
+        const before = JSON.stringify(current);
+        await rejects(handler({ settings: { ...settings, codePolicy: 'acm' }, expectedRevision: revision })
+            .post('system', 'exam', String(id)), (e: unknown) => e instanceof ValidationError && /ACM/.test(e.params[2]));
+        expect(writes).to.have.length(0);
+        expect(JSON.stringify(current)).to.equal(before);
+    });
+
+    it('releases grades on a closed legacy quota paper without changing its retake or draw rules', async () => {
+        current.pids = [1, 2, 3, 4];
+        current.beginAt = new Date('2025-01-01');
+        current.endAt = new Date('2025-01-02');
+        current.setConfig = { ...createDraftConfig('exam'), publication: 'published' };
+        const { settings, revision } = current.setConfig;
+        settings.draw = { enabled: true, quotas: { programming: 2 }, redrawEachRound: true, allowRepeatAcrossRounds: false };
+        settings.retake.extra = 2;
+        settings.feedback.code.when = 'after_release';
+        rounds = 1;
+        const released = { ...settings, feedback: { ...settings.feedback, gradesReleased: true } };
+        await handler({ settings: released, expectedRevision: revision }).post('system', 'exam', String(id));
+        expect(current.setConfig.settings).to.deep.equal(released);
+        expect(recalcCalls).to.equal(0);
+        expect(writes).to.have.length(1);
+    });
+
     it('clears a future standing freeze when the teacher closes the grace period, then accepts a title edit', async () => {
         const day = 86400000;
         const now = Date.now();

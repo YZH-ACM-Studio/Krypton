@@ -1,5 +1,5 @@
 import {
-    activePaperPids, assertSetDrawPools, drawnPaperRange, formatSetDrawShortages, paperProblemMaximum,
+    activePaperPids, assertSetDrawPools, drawnPaperRange, examPaperQuotasEqual, formatSetDrawShortages, paperProblemMaximum,
     readStoredSetConfig, roundPaperPoints, setAudienceConfirmed, setDrawShortages,
     type ProblemKind, type SetConfig, type SetDrawShortage, type SetPublishFacts,
 } from '@hydrooj/common';
@@ -10,6 +10,24 @@ import ProblemModel from '../model/problem';
 import { loadPaperProblemFacts } from './set-paper-facts';
 
 type IssuedPaper = Pick<RoundDoc, 'participantKey' | 'roundNo' | 'paperPids'>;
+
+interface PublishedEdit {
+    previous: Tdoc;
+    known?: Awaited<ReturnType<typeof loadPaperProblemFacts>>;
+    issued?: readonly IssuedPaper[];
+}
+
+function preservesPublishedQuotas(previous: Tdoc, config: SetConfig, active: number[]) {
+    const { draw, retake } = config.settings;
+    if (config.publication !== 'published' || !draw.quotas) return false;
+    const before = readStoredSetConfig(previous);
+    const old = before.settings.draw;
+    if (before.publication !== 'published' || !examPaperQuotasEqual(old.quotas, draw.quotas)
+        || old.redrawEachRound !== draw.redrawEachRound || old.allowRepeatAcrossRounds !== draw.allowRepeatAcrossRounds
+        || before.settings.retake.extra !== retake.extra) return false;
+    const previousPids = activePaperPids(previous.pids, previous.setPoints);
+    return previousPids.length === active.length && previousPids.every((pid, index) => pid === active[index]);
+}
 
 /** A smaller new quota may still leave students who drew the old quota short. Report the worst deficit in each pool. */
 function checkDrawCapacity(config: SetConfig, active: number[], kinds: Map<number, ProblemKind>, issued: readonly IssuedPaper[]) {
@@ -37,13 +55,12 @@ function checkDrawCapacity(config: SetConfig, active: number[], kinds: Map<numbe
 }
 
 /** Publishing and editing a published set validate the paper that will actually be issued. */
-export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readStoredSetConfig(doc),
-    known?: Awaited<ReturnType<typeof loadPaperProblemFacts>>, issued: readonly IssuedPaper[] = []): Promise<SetPublishFacts> {
+export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readStoredSetConfig(doc), edit?: PublishedEdit): Promise<SetPublishFacts> {
     if (!Array.isArray(doc.pids) || new Set(doc.pids).size !== doc.pids.length
         || doc.pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) throw new ValidationError('pids');
     const pids = activePaperPids(doc.pids, doc.setPoints);
     const { draw } = config.settings;
-    const facts = known ?? await loadPaperProblemFacts(ProblemModel, doc.domainId, draw.pools ? doc.pids : pids);
+    const facts = edit?.known ?? await loadPaperProblemFacts(ProblemModel, doc.domainId, draw.pools ? doc.pids : pids);
     if (draw.pools) {
         const fullKinds = new Map(doc.pids.map((pid) => [pid, facts.get(pid)!.kind]));
         const fullScores = Object.fromEntries(doc.pids.map((pid) => [pid, paperProblemMaximum(doc, pid, facts.get(pid)!.rawMax)]));
@@ -56,7 +73,8 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
     });
     const poolKinds = new Map<number, ProblemKind>(pids.map((pid, i) => [pid, problems[i].kind]));
     const score = Object.fromEntries(pids.map((pid, i) => [pid, paperProblemMaximum(doc, pid, problems[i].rawMax)]));
-    checkDrawCapacity(config, pids, poolKinds, issued);
+    const unchangedPublishedQuotas = edit && preservesPublishedQuotas(edit.previous, config, pids);
+    if (!unchangedPublishedQuotas) checkDrawCapacity(config, pids, poolKinds, edit?.issued ?? []);
     const paperRange = drawnPaperRange(problems.map((problem, i) => ({
         pid: pids[i], kind: problem.kind, points: score[pids[i]],
     })), draw.quotas, draw.pools);
@@ -78,6 +96,7 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
         ...(participantScopeMode !== undefined ? { participantScopeMode } : {}),
         ...(participantGroupIds !== undefined ? { participantGroupIds } : {}),
         problems, poolPids: pids, poolKinds, score, paperRange: config.settings.codePolicy === 'acm' ? undefined : paperRange,
+        ...(unchangedPublishedQuotas ? { unchangedPublishedQuotas: true } : {}),
         ...(draw.pools ? { excludedPids: doc.pids.filter((pid) => doc.setPoints?.[pid]?.excluded) } : {}),
         paperMax: maximum === null ? null : roundPaperPoints(maximum),
     };

@@ -149,6 +149,8 @@ export interface SetPublishFacts {
     poolPids?: readonly number[];
     poolKinds?: ReadonlyMap<number, ProblemKind>;
     excludedPids?: readonly number[];
+    /** Computed from the stored paper and its proposed edit, never supplied by the editor. */
+    unchangedPublishedQuotas?: true;
     score?: unknown;
 }
 
@@ -393,7 +395,7 @@ function readQuotas(value: unknown): ExamPaperQuotas {
     }
 }
 
-function disabledDraw(): SetDraw {
+export function disabledDraw(): SetDraw {
     return {
         enabled: false,
         quotas: null,
@@ -715,7 +717,10 @@ export function assertSetPublishable(config: SetConfig, facts: SetPublishFacts):
             const active = draw.pools.map((pool) => ({ ...pool, pids: pool.pids.filter((pid) => !excluded.has(pid)) }));
             assertSetDrawPools(active, poolPids, poolKinds, score);
         }
-        const shortages = setDrawShortages(parsed.settings, poolPids, poolKinds);
+        // Existing quota papers were required to cover one draw. New papers and changed draw rules need all rounds.
+        const capacity = parsed.publication === 'published' && draw.quotas && facts.unchangedPublishedQuotas
+            ? { draw, retake: { extra: 0 } } : parsed.settings;
+        const shortages = setDrawShortages(capacity, poolPids, poolKinds);
         if (shortages.length) throw new SetDrawShortageError(shortages);
         if (draw.quotas && facts.paperRange === undefined
             && examDrawUnitContributions({ score, examPaperQuotas: draw.quotas }, poolPids, poolKinds) === null) {

@@ -1,5 +1,5 @@
 import {
-    changeDeadlinePolicy, currentDeadlineTerms, deadlineMode, examPaperQuotasEqual, legacyHomeworkLate, parseSetConfig, parseSetSettings,
+    assertSetCombination, changeDeadlinePolicy, currentDeadlineTerms, deadlineMode, examPaperQuotasEqual, legacyHomeworkLate, parseSetConfig, parseSetSettings,
     readDeadlineTerms, readLate,
     type SetDeadlineTerms, type SetLatePolicy,
 } from '@hydrooj/common';
@@ -61,10 +61,16 @@ export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, r
         throw new TypeError('set_structure_locked');
     }
     const draw = currentConfig.settings.draw;
-    if (parsed.draw.enabled !== draw.enabled || !examPaperQuotasEqual(parsed.draw.quotas, draw.quotas)
+    // An old ACM draft can have hidden, stale pool membership. Require explicit removal before editing it.
+    if (currentConfig.publication === 'draft' && currentConfig.settings.codePolicy === 'acm' && draw.enabled) {
+        if (parsed.codePolicy !== 'acm' || parsed.draw.enabled) {
+            throw new ValidationError('setConfig', null, localizedErrorText`这份 ACM 草稿保留了抽题配置，请先确认关闭抽题。`);
+        }
+    } else if (parsed.draw.enabled !== draw.enabled || !examPaperQuotasEqual(parsed.draw.quotas, draw.quotas)
         || JSON.stringify(parsed.draw.pools) !== JSON.stringify(draw.pools)) {
         throw new ValidationError('setConfig', null, localizedErrorText`请在「编辑题目」中修改抽题开关、题池及抽题数量。`);
     }
+    assertSetCombination(parsed);
     return { ...practiceSubmitOption(next), setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
 }
 

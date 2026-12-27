@@ -153,7 +153,7 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
     const impact = paperEditImpact(rounds, previous, next, changed, settings.retake.passScore);
     try {
         if (config.publication === 'published') {
-            assertSetPublishable(candidate.setConfig, await loadSetPublishFacts(candidate, candidate.setConfig, facts, rounds));
+            assertSetPublishable(candidate.setConfig, await loadSetPublishFacts(candidate, candidate.setConfig, { previous: doc, known: facts, issued: rounds }));
         } else if (nextDraw.pools) {
             assertSetDrawPools(nextDraw.pools, pids, new Map([...facts].map(([pid, f]) => [pid, f.kind])), posted);
         }

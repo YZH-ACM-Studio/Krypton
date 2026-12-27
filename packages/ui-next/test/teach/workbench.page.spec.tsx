@@ -16,6 +16,8 @@ import {
   type TeachWorkbenchPayload,
 } from '@/pages/teach/model';
 import { useWorkbenchDirty } from '@/pages/teach/settings-kit';
+import { paperFromPayload } from '@/pages/teach/paper';
+import { poolShortages } from '@/pages/teach/paper-pools';
 import { TeachWorkbenchPage } from '@/pages/teach/workbench';
 
 // Tab bodies stay out of this shell test. OverviewTab marks itself dirty
@@ -35,7 +37,12 @@ vi.mock('@/pages/teach/tabs/overview', () => {
 });
 
 vi.mock('@/pages/teach/tabs/problems', () => ({
-  ProblemsTab: () => <div>页签-题目</div>,
+  ProblemsTab: ({ payload }: { payload: TeachWorkbenchPayload }) => (
+    <div>
+      页签-题目
+      {poolShortages(paperFromPayload(payload.paper, payload.container)).map((message) => <p key={message}>{message}</p>)}
+    </div>
+  ),
 }));
 
 vi.mock('@/pages/teach/tabs/settings-contest', () => ({
@@ -595,6 +602,41 @@ describe('teach workbench page', () => {
     await user.click(tabNamed('管理'));
     await user.click(await screen.findByRole('tab', { name: '队伍' }));
     expect(await screen.findByText('本场还没有有效队伍')).toBeVisible();
+    expect(fixture.reload).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original paper points if the teacher cancels switching to ACM', async () => {
+    const fixture = unifiedFixture('contest', true);
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '成绩与反馈' }));
+    const trigger = screen.getByRole('combobox', { name: '代码题计分' });
+    await user.click(trigger);
+    await user.click(await screen.findByRole('option', { name: 'ACM' }));
+    const dialog = await screen.findByRole('dialog', { name: '切换到 ACM 计分？' });
+    await user.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(trigger).toHaveTextContent('最高分');
+    expect(fixture.writes).toHaveLength(0);
+  });
+
+  it('updates pool shortages in both directions after saving retake rules without reloading', async () => {
+    const fixture = unifiedFixture('exam', true);
+    const pool = { id: 'p1', kind: 'programming' as const, name: '数组', count: 1, pids: [101, 102] };
+    fixture.data.paper.drawPools = [pool];
+    fixture.data.paper.drawRounds = 1;
+    fixture.settings.draw = { enabled: true, pools: [pool], quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: false };
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '高级规则' }));
+    fireEvent.change(screen.getByLabelText('允许重新作答次数'), { target: { value: '2' } });
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    await user.click(screen.getByRole('button', { name: '前往题目' }));
+    expect(await screen.findByText(/「数组」还缺 1 道/)).toBeVisible();
+    await user.click(tabNamed('设置'));
+    await user.click(await screen.findByRole('tab', { name: '高级规则' }));
+    await user.click(screen.getByRole('switch', { name: '每轮重新抽题' }));
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    await user.click(screen.getByRole('button', { name: '前往题目' }));
+    expect(await screen.findByText('页签-题目')).toBeVisible();
+    expect(screen.queryByText(/还缺/)).toBeNull();
     expect(fixture.reload).not.toHaveBeenCalled();
   });
 

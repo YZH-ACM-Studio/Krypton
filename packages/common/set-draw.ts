@@ -128,19 +128,30 @@ function shortagesFor(pools: readonly SetDrawPool[], draws: number): SetDrawShor
     return shortages;
 }
 
+interface DrawSettings {
+    draw: SetDraw;
+    retake: Pick<SetRetake, 'extra'>;
+}
+
+/** 首次组卷和重做设置保存后均按相同的剩余轮次核对题量。 */
+export function setDrawRounds({ draw, retake }: DrawSettings, issued = 0): number {
+    const remaining = retake.extra + 1 - issued;
+    if (remaining <= 0) return 0;
+    return draw.redrawEachRound && !draw.allowRepeatAcrossRounds ? remaining : 1;
+}
+
 /** Omit rounds to validate a new participant. For existing participants, count only unissued rounds. */
 export function setDrawShortages(
-    settings: { draw: SetDraw; retake: Pick<SetRetake, 'extra'> },
+    settings: DrawSettings,
     activePids: readonly number[],
     kinds: ReadonlyMap<number, ProblemKind>,
     rounds: readonly DrawHistory[] = [],
 ): SetDrawShortage[] {
-    const { draw, retake } = settings;
+    const { draw } = settings;
     if (!draw.enabled) return [];
     const issued = rounds.reduce((max, round) => Math.max(max, round.roundNo), 0);
-    const remaining = retake.extra + 1 - issued;
-    if (remaining <= 0) return [];
-    const draws = draw.redrawEachRound && !draw.allowRepeatAcrossRounds ? remaining : 1;
+    const draws = setDrawRounds(settings, issued);
+    if (draws === 0) return [];
     return shortagesFor(availablePools(draw, activePids, kinds, rounds).pools, draws);
 }
 

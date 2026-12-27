@@ -341,6 +341,41 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson.mock.calls[0][1].settings.draw).toEqual({ ...draw, allowRepeatAcrossRounds: false });
   });
+  it.each(['pools', 'quotas'])('requires closing %s in composition before switching to ACM', async (mode) => {
+    const initial = response();
+    initial.settings.draw = mode === 'pools'
+      ? { ...initial.settings.draw, enabled: true, pools: [{ id: 's1', kind: 'single', name: '数组', count: 1, pids: [11] }] }
+      : { ...initial.settings.draw, enabled: true, quotas: { single: 1 } };
+    transport.getJson.mockResolvedValue(initial);
+    const user = await open('成绩与反馈');
+    expect(screen.getByText(/切换到 ACM 计分前/)).toBeVisible();
+    await user.click(screen.getByRole('combobox', { name: '代码题计分' }));
+    expect(await screen.findByRole('option', { name: 'ACM' })).toHaveAttribute('aria-disabled', 'true');
+    expect(transport.postJson).not.toHaveBeenCalled();
+  });
+  it('repairs a conflicting ACM draft only after confirmation and posts the original revision', async () => {
+    const initial = response();
+    const repaired = { ...initial.settings, codePolicy: 'acm' };
+    initial.settings = {
+      ...initial.settings, codePolicy: 'acm',
+      draw: { ...initial.settings.draw, enabled: true, pools: [{ id: 'p', name: '数组', kind: 'programming', count: 1, pids: [11] }] },
+    };
+    transport.getJson.mockResolvedValue(initial);
+    transport.postJson.mockResolvedValue({ ...initial, settings: repaired, revision: 4 });
+    vi.mocked(confirmDialog).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    render(<SetAdvancedSettings type="homework" id="abc" onSaved={onSaved} />);
+    const repair = await screen.findByRole('button', { name: '关闭随机抽题' });
+    await user.click(repair);
+    expect(transport.postJson).not.toHaveBeenCalled();
+    await user.click(repair);
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1]).toEqual({ expectedRevision: 3, settings: repaired });
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ revision: 4, settings: repaired }));
+    expect(screen.queryByRole('button', { name: '关闭随机抽题' })).toBeNull();
+  });
 });
 
 describe('legacy exam deadline panel', () => {

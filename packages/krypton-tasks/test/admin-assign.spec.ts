@@ -1,0 +1,1124 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import { MongoClient, ObjectId } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import { PERM, PRIV } from '@hydrooj/common';
+import type { TaskDoc, TaskGraph, TaskPointResult } from '../src/types';
+
+const framework = require('../../../framework/framework');
+const {
+    localizeError,
+    localizedErrorText,
+    ForbiddenError,
+    NotFoundError,
+    PermissionError,
+    ValidationError,
+} = require('../../hydrooj/src/error');
+const { InMemoryStudentDirectory } = require('../../hydrooj/src/lib/testing/in-memory-student-directory');
+const {
+    assertGroupsAttachable,
+    describeGroupRefs,
+    listAttachableGroups,
+    parseGroupIdList,
+} = require('../../hydrooj/src/lib/user-group-attach');
+const { resolveStaffSchoolScope } = require('../../hydrooj/src/lib/staff-school-scope');
+const { withStudentDirectory } = require('../../hydrooj/src/service/student-directory');
+
+const domainId = 'admin-assign-test';
+const schoolA = new ObjectId('67a100000000000000000001');
+const schoolB = new ObjectId('67a100000000000000000002');
+const groupA1 = new ObjectId('67a100000000000000000011');
+const groupA2 = new ObjectId('67a100000000000000000012');
+const groupB1 = new ObjectId('67a100000000000000000013');
+const groupArchived = new ObjectId('67a100000000000000000014');
+
+const simpleGraph: TaskGraph = {
+    nodes: [
+        { id: 'start', type: 'start', position: { x: 0, y: 0 } },
+        { id: 'p1', type: 'task', position: { x: 0, y: 100 }, presetId: 'test_preset', name: '测试节点' },
+        { id: 'end', type: 'end', position: { x: 0, y: 200 } },
+    ],
+    edges: [
+        { id: 'e1', from: 'start', to: 'p1' },
+        { id: 'e2', from: 'p1', to: 'end' },
+    ],
+};
+
+interface FakeUser {
+    _id: number;
+    uname: string;
+    priv: number;
+    role: string;
+    parentSchoolId?: ObjectId[];
+}
+
+interface FakeStudent {
+    _id: ObjectId;
+    domainId: string;
+    schoolId: ObjectId;
+    studentId: string;
+    realName: string;
+    groupIds: ObjectId[];
+    boundUserId: number | null;
+    boundAt: Date | null;
+    enrollmentYear?: number | null;
+}
+
+let server: MongoMemoryServer;
+let client: MongoClient;
+let db: ReturnType<MongoClient['db']>;
+let taskModel: typeof import('../src/model').taskModel;
+let collections: typeof import('../src/db');
+const routes: Record<string, new () => any> = {};
+
+let usersById = new Map<number, FakeUser>();
+let studentsList: FakeStudent[] = [];
+let directory: InstanceType<typeof InMemoryStudentDirectory>;
+let oplogs: Array<{ event: string; payload: unknown }> = [];
+let checkResult: TaskPointResult = { completed: true, current: 1, target: 1 };
+let createGroupCalls = 0;
+
+function makeStudent(
+    uid: number | null,
+    schoolId: ObjectId,
+    studentId: string,
+    realName: string,
+    groupIds: ObjectId[],
+): FakeStudent {
+    return {
+        _id: new ObjectId(),
+        domainId,
+        schoolId,
+        studentId,
+        realName,
+        groupIds,
+        boundUserId: uid,
+        boundAt: uid ? new Date('2026-01-01T00:00:00Z') : null,
+        enrollmentYear: 2024,
+    };
+}
+
+function rebuildDirectory() {
+    directory = new InMemoryStudentDirectory({
+        schools: [
+            { _id: schoolA, domainId, name: '一中', staffUids: [20] },
+            { _id: schoolB, domainId, name: '二中', staffUids: [21] },
+        ],
+        groups: [
+            { _id: groupA1, domainId, schoolId: schoolA, name: '一中集训一班', ownerUid: 20 },
+            { _id: groupA2, domainId, schoolId: schoolA, name: '一中开放组', teacherAttachable: true },
+            { _id: groupB1, domainId, schoolId: schoolB, name: '二中集训班', ownerUid: 21 },
+            {
+                _id: groupArchived,
+                domainId,
+                schoolId: schoolA,
+                name: '一中归档组',
+                teacherAttachable: true,
+                archivedAt: new Date('2026-01-02T00:00:00Z'),
+            },
+        ],
+        students: studentsList,
+    });
+}
+
+function makeActor(uid: number, opts: { systemAdmin?: boolean; manageTasks?: boolean; createTask?: boolean; parentSchoolId?: ObjectId[] } = {}) {
+    return {
+        _id: uid,
+        uname: usersById.get(uid)?.uname || `user${uid}`,
+        parentSchoolId: opts.parentSchoolId ?? [],
+        hasPriv(priv: number) {
+            if (priv === PRIV.PRIV_USER_PROFILE) return true;
+            if (priv === PRIV.PRIV_EDIT_SYSTEM) return !!opts.systemAdmin;
+            return false;
+        },
+        hasPerm(perm: bigint) {
+            if (opts.systemAdmin) return true;
+            if (perm === PERM.PERM_MANAGE_TASKS) return !!opts.manageTasks;
+            if (perm === PERM.PERM_CREATE_TASK) return !!opts.createTask;
+            return false;
+        },
+    };
+}
+
+function makeHandler(routeName: string, actor: ReturnType<typeof makeActor>, acceptJson = true) {
+    const Cls = routes[routeName];
+    assert.ok(Cls, `expected route "${routeName}" to be registered`);
+    const instance = new Cls();
+    instance.user = actor;
+    instance.domain = { _id: domainId };
+    instance.request = {
+        headers: acceptJson ? { accept: 'application/json' } : {},
+    };
+    instance.response = {
+        status: 200,
+        body: undefined,
+        redirect: undefined,
+        type: '',
+    };
+    instance.checkPriv = (priv: number) => {
+        if (!actor.hasPriv(priv)) throw new ForbiddenError();
+    };
+    instance.url = (name: string) => `/${name}`;
+    return instance;
+}
+
+function withDir<T>(fn: () => Promise<T>): Promise<T> {
+    return withStudentDirectory(directory, fn);
+}
+
+before(async () => {
+    server = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
+    client = await new MongoClient(server.getUri()).connect();
+    db = client.db('krypton_tasks_admin_assign');
+
+    const Module = require('node:module');
+    const original = Module._load;
+
+    const userBindModel = {
+        async listSchools(d: string) {
+            return directory.listSchools(d);
+        },
+        async listUserGroups(d: string) {
+            return directory.listUserGroups(d);
+        },
+        async findStudentByUserId(d: string, uid: number) {
+            return directory.findStudentByUserId(d, uid);
+        },
+        async findStudentsByUserIds(d: string, uids: number[]) {
+            return directory.findStudentsByUserIds(d, uids);
+        },
+        async searchBoundStudents(d: string, query: string, limit = 20) {
+            return directory.searchBoundStudents(d, query, limit);
+        },
+        async listStudents(d: string, filter: any = {}) {
+            let docs = studentsList.filter((s) => s.domainId === d);
+            if (filter.schoolId) docs = docs.filter((s) => s.schoolId.equals(filter.schoolId));
+            if (filter.groupId) docs = docs.filter((s) => s.groupIds.some((g) => g.equals(filter.groupId)));
+            if (filter.boundOnly) docs = docs.filter((s) => typeof s.boundUserId === 'number' && s.boundUserId > 0);
+            if (filter.query) {
+                const q = String(filter.query).trim().toLowerCase();
+                docs = docs.filter((s) => s.studentId.toLowerCase().includes(q) || s.realName.toLowerCase().includes(q));
+            }
+            const total = docs.length;
+            const skip = filter.skip || 0;
+            const limit = filter.limit || 100;
+            return { docs: docs.slice(skip, skip + limit), total };
+        },
+        async createGroupFromBoundUsers() {
+            createGroupCalls++;
+            throw new Error('TASK.1 must not create user groups');
+        },
+    };
+
+    const UserModel = {
+        async getById(_d: string, uid: number) {
+            return usersById.get(uid) ?? null;
+        },
+        async getByUname(_d: string, uname: string) {
+            const lower = uname.trim().toLowerCase();
+            for (const u of usersById.values()) {
+                if (u.uname.toLowerCase() === lower) return u;
+            }
+            return null;
+        },
+        async getPrefixList(_d: string, prefix: string, limit = 50) {
+            const lower = prefix.trim().toLowerCase();
+            return Array.from(usersById.values())
+                .filter((u) => u.uname.toLowerCase().startsWith(lower))
+                .slice(0, limit);
+        },
+        async getList(_d: string, uids: number[]) {
+            const out: Record<number, any> = {};
+            for (const uid of uids) {
+                const found = usersById.get(uid);
+                out[uid] = found ?? { _id: 0, uname: 'Unknown User', priv: 0, role: 'guest' };
+            }
+            return out;
+        },
+    };
+
+    const hydro = {
+        ...framework,
+        PERM,
+        PRIV,
+        db,
+        ObjectId,
+        localizeError,
+        localizedErrorText,
+        ForbiddenError,
+        NotFoundError,
+        PermissionError,
+        ValidationError,
+        DocumentModel: {
+            TYPE_CONTEST: 30,
+            TYPE_TRAINING: 40,
+            coll: {
+                find: () => {
+                    const chain: any = {
+                        project: () => chain,
+                        sort: () => chain,
+                        limit: () => chain,
+                        toArray: async () => [],
+                    };
+                    return chain;
+                },
+            },
+        },
+        ProblemModel: {
+            assertProblemAclDomain: () => undefined,
+            assertProblemBankSelection: async () => undefined,
+            getMulti: () => ({ toArray: async () => [] }),
+        },
+        UserModel,
+        OplogModel: {
+            async log(_handler: unknown, event: string, payload: unknown) {
+                oplogs.push({ event, payload });
+            },
+        },
+        Handler: class {
+            response: Record<string, any> = {};
+            request: Record<string, any> = { headers: {} };
+            checkPriv() {}
+            url(name: string) {
+                return `/${name}`;
+            }
+        },
+        param: () => () => undefined,
+        assertGroupsAttachable,
+        describeGroupRefs,
+        listAttachableGroups,
+        parseGroupIdList,
+        resolveStaffSchoolScope,
+        listCanonicalProblemTagOptions: async () => [],
+        requireAuthToken: async () => ({}),
+    };
+
+    const srcPaths = [
+        require.resolve('../src/db.ts'),
+        require.resolve('../src/presets.ts'),
+        require.resolve('../src/model.ts'),
+        require.resolve('../src/handler.ts'),
+    ];
+    try {
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename.includes('/krypton-tasks/src/')) {
+                if (request === 'hydrooj') return hydro;
+                if (request === '@hydrooj/krypton-userbind') return { userBindModel };
+                if (request === './presets') {
+                    return {
+                        createTaskBatchCache: () => ({ studentsByUserId: new Map() }),
+                        isLivePreset: () => false,
+                        listTagAcCountOptions: async () => [],
+                        presetSummaries: () => [],
+                        runChecker: async () => checkResult,
+                        taskPointPresets: {},
+                        validateTagAcCountGraph: async () => undefined,
+                    };
+                }
+            }
+            return original.call(this, request, parent, isMain);
+        };
+        for (const p of srcPaths) delete require.cache[p];
+        collections = require('../src/db');
+        taskModel = require('../src/model').taskModel;
+        require('../src/handler').applyHandlers({
+            Route(name: string, _path: string, ctor: new () => unknown) {
+                routes[name] = ctor;
+            },
+        });
+    } finally {
+        Module._load = original;
+    }
+    await collections.ensureIndexes();
+});
+
+after(async () => {
+    await client?.close();
+    await server?.stop();
+});
+
+beforeEach(async () => {
+    for (const coll of await db.collections()) await coll.deleteMany({});
+    oplogs = [];
+    createGroupCalls = 0;
+    checkResult = { completed: true, current: 1, target: 1 };
+    usersById = new Map<number, FakeUser>([
+        [2, { _id: 2, uname: 'root', priv: PRIV.PRIV_USER_PROFILE | PRIV.PRIV_EDIT_SYSTEM, role: 'root' }],
+        [20, { _id: 20, uname: 'teacherA', priv: PRIV.PRIV_USER_PROFILE, role: 'default', parentSchoolId: [schoolA] }],
+        [21, { _id: 21, uname: 'teacherB', priv: PRIV.PRIV_USER_PROFILE, role: 'default', parentSchoolId: [schoolB] }],
+        [101, { _id: 101, uname: 'alice_101', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+        [102, { _id: 102, uname: 'bob_102', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+        [103, { _id: 103, uname: 'carol_103', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+        [104, { _id: 104, uname: 'dave_104', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+        [105, { _id: 105, uname: 'erin_105', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+        [106, { _id: 106, uname: 'frank_unbound', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+        [107, { _id: 107, uname: 'banned_user', priv: 0, role: 'guest' }],
+        [201, { _id: 201, uname: 'schoolB_stu', priv: PRIV.PRIV_USER_PROFILE, role: 'default' }],
+    ]);
+    studentsList = [
+        makeStudent(101, schoolA, '20240001', '甲同学', [groupA1]),
+        makeStudent(102, schoolA, '20240002', '乙同学', [groupA1, groupA2]), // overlaps groupA1 and groupA2!
+        makeStudent(103, schoolA, '20240003', '丙同学', [groupA2]),
+        makeStudent(104, schoolA, '20240004', '丁同学', [groupA1]),
+        makeStudent(105, schoolA, '20240005', '戊同学', [groupA2]),
+        makeStudent(null, schoolA, '20240099', '未绑定学生', [groupA1, groupA2]), // unbound overlapping!
+        makeStudent(201, schoolB, '20240201', '外校同学', [groupB1]),
+    ];
+    rebuildDirectory();
+});
+
+async function createTaskDoc(extra: Partial<TaskDoc> = {}) {
+    return taskModel.createTask(domainId, 20, {
+        title: '指定参与测试任务',
+        graph: simpleGraph,
+        access: { type: 'public' },
+        isActive: true,
+        countsAsStay: true,
+        admissionMode: 'auto',
+        ...extra,
+    });
+}
+
+describe('Q38 / §3.1 #4: assignMode admin_only vs legacy missing field', () => {
+    it('forbids student self-claim on admin_only tasks at both handler and model layers while preserving admin assignment and visibility', async () => {
+        const tid = await createTaskDoc({ assignMode: 'admin_only' });
+        const studentActor = makeActor(101);
+
+        // Student can still view the task detail (visibility preserved)
+        const detail = makeHandler('tasks_detail', studentActor, false);
+        await withDir(() => detail.get({ domainId }, tid));
+        assert.equal(detail.response.body.task.assignMode, 'admin_only');
+
+        // Student self-claim via handler must fail closed with clear Chinese error
+        await assert.rejects(
+            withDir(() => detail.postClaim({ domainId }, tid)),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('仅允许管理员指定'),
+        );
+
+        // Direct model self-claim (assignedBy = 0) must also fail closed
+        await assert.rejects(
+            taskModel.assignTask(domainId, tid, 101, 0),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('仅允许管理员指定'),
+        );
+        assert.equal((await taskModel.getTask(domainId, tid))?.currentAssignments, 0);
+
+        // Admin assignment takes effect immediately without requiring student re-claim, and student cannot cancel
+        const aid = await taskModel.assignTask(domainId, tid, 101, 2, '指定参与');
+        const saved = await taskModel.getAssignment(domainId, aid);
+        assert.equal(saved?.canCancel, false);
+        assert.equal(saved?.assignedBy, 2);
+        await assert.rejects(
+            taskModel.cancelAssignment(domainId, aid, 101),
+            (err: any) => err?.name === 'ForbiddenError',
+        );
+    });
+
+    it('treats legacy tasks missing assignMode as self_or_admin without backfilling on read', async () => {
+        const tid = await createTaskDoc();
+        // Simulate legacy stored document with no assignMode key at all
+        await collections.tasksColl.updateOne({ domainId, _id: tid }, { $unset: { assignMode: '' } as any });
+
+        const studentActor = makeActor(101);
+        const detail = makeHandler('tasks_detail', studentActor, false);
+        await withDir(() => detail.get({ domainId }, tid));
+
+        // Read must NOT backfill assignMode in DB
+        const rawDoc = await collections.tasksColl.findOne({ domainId, _id: tid });
+        assert.equal(Object.hasOwn(rawDoc || {}, 'assignMode'), false);
+
+        // Student self-claim works as before
+        await withDir(() => detail.postClaim({ domainId }, tid));
+        const [assignment] = await taskModel.getTaskAssignments(domainId, tid);
+        assert.equal(assignment.userId, 101);
+        assert.equal(assignment.canCancel, true);
+    });
+
+    it('persists assignMode via AdminTasksEditHandler and rejects invalid assignMode values', async () => {
+        const admin = makeActor(2, { systemAdmin: true });
+        const edit = makeHandler('admin_tasks_edit', admin, false);
+        await withDir(() =>
+            edit.post(
+                { domainId },
+                undefined,
+                '仅指定任务',
+                '',
+                '',
+                JSON.stringify(simpleGraph),
+                JSON.stringify({ type: 'public' }),
+                true,
+                '',
+                '',
+                '',
+                '',
+                0,
+                false,
+                'auto',
+                0,
+                'admin_only',
+            ),
+        );
+        const docs = await collections.tasksColl.find({ domainId, title: '仅指定任务' }).toArray();
+        assert.equal(docs.length, 1);
+        assert.equal(docs[0].assignMode, 'admin_only');
+
+        await assert.rejects(
+            withDir(() =>
+                edit.post(
+                    { domainId },
+                    undefined,
+                    '非法模式任务',
+                    '',
+                    '',
+                    JSON.stringify(simpleGraph),
+                    JSON.stringify({ type: 'public' }),
+                    true,
+                    '',
+                    '',
+                    '',
+                    '',
+                    0,
+                    false,
+                    'auto',
+                    0,
+                    'invalid_mode',
+                ),
+            ),
+            (err: any) => err?.name === 'ValidationError',
+        );
+    });
+});
+
+describe('TASK.1 / X07 / A74 / A76: multi-source expansion, deduplication, preview, and atomic commit', () => {
+    it('searches students by UID/username/studentId/realName within actor authorized scope', async () => {
+        const tid = await createTaskDoc();
+        await taskModel.assignTask(domainId, tid, 102, 0); // self-claimed
+
+        // Restricted teacherA (schoolA only) searches across all students
+        const teacherA = makeActor(20, { createTask: true, parentSchoolId: [schoolA] });
+        const searchA = makeHandler('admin_tasks_assign_students', teacherA, true);
+        await withDir(() => searchA.get({ domainId }, tid, '2024', 30));
+        const uidsForTeacherA = searchA.response.body.results.map((r: any) => r.uid);
+        assert.ok(uidsForTeacherA.includes(101));
+        assert.ok(uidsForTeacherA.includes(102));
+        assert.ok(!uidsForTeacherA.includes(201), 'restricted teacher must not see schoolB student');
+        const bobRow = searchA.response.body.results.find((r: any) => r.uid === 102);
+        assert.equal(bobRow.existingStatus, 'pending');
+        assert.equal(bobRow.existingCanCancel, true);
+
+        // Restricted teacherA searching schoolB student by exact UID gets empty results
+        await withDir(() => searchA.get({ domainId }, tid, '201', 30));
+        assert.deepEqual(searchA.response.body.results, []);
+
+        // System admin can search by username, realName, UID, and sees both schools + unbound domain user
+        const root = makeActor(2, { systemAdmin: true });
+        const searchRoot = makeHandler('admin_tasks_assign_students', root, true);
+        await withDir(() => searchRoot.get({ domainId }, tid, '外校同学', 30));
+        assert.deepEqual(searchRoot.response.body.results.map((r: any) => r.uid), [201]);
+
+        await withDir(() => searchRoot.get({ domainId }, tid, 'frank_unbound', 30));
+        assert.deepEqual(searchRoot.response.body.results.map((r: any) => r.uid), [106]);
+    });
+
+    it('deduplicates overlapping groups, checked students, and manual UIDs, reports skipped reasons, and preserves A74/A76 semantics', async () => {
+        // A74: task originally has 甲(101) admin-assigned and 乙(102) self-claimed with progress & completed status!
+        const tid = await createTaskDoc({ maxAssignments: 10, countsAsStay: true });
+        await taskModel.assignTask(domainId, tid, 101, 2, '原有甲');
+        const bobAid = await taskModel.assignTask(domainId, tid, 102, 0, '乙自领');
+        const bobChecked = await taskModel.checkTaskCompletion(domainId, bobAid);
+        assert.equal(bobChecked.assignment.status, 'completed');
+        const originalCompletedAt = bobChecked.assignment.completedAt!;
+        assert.equal(await taskModel.countStayEvents(domainId, 102), 1);
+
+        const root = makeActor(2, { systemAdmin: true });
+        const previewHandler = makeHandler('admin_tasks_assign_preview', root, true);
+        // Overlapping selection: groupA1 (101, 102, 104, unbound) + groupA2 (102, 103, 105, unbound) + uids [102, 103, 99999, 107]
+        const selection = {
+            groupIds: [groupA1.toHexString(), groupA2.toHexString()],
+            uids: [102, 103, 99999, 107],
+        };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(selection)));
+        const preview = previewHandler.response.body;
+
+        assert.deepEqual(preview.selectedUids, [101, 102, 103, 104, 105]);
+        assert.equal(preview.selectedCount, 5);
+        assert.ok(preview.duplicateInputCount >= 3, 'overlapping 102, 103 across groups and uids must count duplicates');
+        assert.equal(preview.alreadyAdminCount, 1); // 101
+        assert.equal(preview.upgradeFromSelfClaimCount, 1); // 102
+        assert.equal(preview.newClaimCount, 3); // 103, 104, 105
+        assert.equal(preview.completedInSelectionCount, 1); // 102
+        assert.equal(preview.currentAssignments, 2); // 101 + 102
+        assert.equal(preview.maxAssignments, 10);
+        assert.equal(preview.remainingCapacity, 8);
+        assert.equal(preview.projectedAssignments, 5);
+        assert.equal(preview.exceedsMaxAssignments, false);
+        assert.equal(preview.canCommit, true);
+        assert.equal(preview.skippedTotal, 3); // 1 deduplicated unbound student + 99999 not found + 107 inactive/guest
+        assert.equal(typeof preview.previewFingerprint, 'string');
+        assert.ok(preview.previewFingerprint.length >= 16);
+
+        // Now test strict A74 selection: select ONLY 乙(102) and 丙(103), leaving 甲(101) out of selection!
+        const a74Selection = { uids: [102, 103] };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(a74Selection)));
+        const a74Preview = previewHandler.response.body;
+        assert.deepEqual(a74Preview.selectedUids, [102, 103]);
+        assert.equal(a74Preview.upgradeFromSelfClaimCount, 1);
+        assert.equal(a74Preview.newClaimCount, 1);
+        assert.equal(a74Preview.alreadyAdminCount, 0);
+
+        const assignHandler = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            assignHandler.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '指定复核',
+                JSON.stringify(a74Selection),
+                a74Preview.previewFingerprint,
+                a74Preview.expectedCurrentAssignments,
+                String(a74Preview.expectedMaxAssignments ?? ''),
+                a74Preview.selectedCount,
+                a74Preview.newClaimCount,
+                a74Preview.upgradeFromSelfClaimCount,
+                a74Preview.alreadyAdminCount,
+            ),
+        );
+
+        const commitRes = assignHandler.response.body;
+        assert.equal(commitRes.success, true);
+        assert.deepEqual(commitRes.selectedUids, [102, 103], 'commit must keep exact selected UIDs, never substituting all task participants');
+        assert.equal(commitRes.created, 1);
+        assert.equal(commitRes.upgraded, 1);
+        assert.equal(commitRes.unchanged, 0);
+        assert.equal(commitRes.currentAssignments, 3); // 甲 + 乙 + 丙, NOT 4!
+        assert.equal(createGroupCalls, 0, 'A76: must not create user group when not requested');
+
+        // Verify 乙(102) kept completed status, original completedAt, progress, and EXACTLY 1 stay event!
+        const bobAfter = await taskModel.getAssignment(domainId, bobAid);
+        assert.equal(bobAfter?.status, 'completed');
+        assert.equal(bobAfter?.completedAt?.getTime(), originalCompletedAt.getTime());
+        assert.deepEqual(bobAfter?.progress, bobChecked.assignment.progress);
+        assert.equal(bobAfter?.canCancel, false);
+        assert.equal(bobAfter?.assignedBy, 2);
+        assert.equal(await taskModel.countStayEvents(domainId, 102), 1);
+
+        // Verify 甲(101) is untouched in the task
+        const allActive = await taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } });
+        assert.deepEqual(allActive.map((a) => a.userId).sort((a, b) => a - b), [101, 102, 103]);
+
+        // Verify oplog never leaks realName, studentId, or raw UID list
+        const serializedLogs = JSON.stringify(oplogs);
+        assert.ok(!serializedLogs.includes('乙同学'));
+        assert.ok(!serializedLogs.includes('20240002'));
+        assert.ok(!serializedLogs.includes('102'));
+    });
+
+    it('rejects overflow atomically without truncating, distinguishes admission quota from maxAssignments, and allows 0-new-claim upgrades when full', async () => {
+        // quota=1 (soft admission cap), maxAssignments=2 (hard claim cap)
+        const tid = await createTaskDoc({ admissionMode: 'quota', quota: 1, maxAssignments: 2 });
+        await taskModel.assignTask(domainId, tid, 101, 0); // self-claim 1 of 2
+        await taskModel.assignTask(domainId, tid, 102, 0); // self-claim 2 of 2 (task full!)
+
+        const root = makeActor(2, { systemAdmin: true });
+        const previewHandler = makeHandler('admin_tasks_assign_preview', root, true);
+
+        // Selecting [102, 103] requires 1 new claim -> 2 + 1 = 3 > 2 -> blocked, NOT truncated!
+        const overSelection = { uids: [102, 103] };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(overSelection)));
+        const overPreview = previewHandler.response.body;
+        assert.equal(overPreview.exceedsMaxAssignments, true);
+        assert.equal(overPreview.overCapacityBy, 1);
+        assert.equal(overPreview.admissionQuota, 1);
+        assert.equal(overPreview.maxAssignments, 2);
+        assert.equal(overPreview.canCommit, false);
+        assert.ok(overPreview.blockingReasons.some((r: string) => r.includes('不会自动截断') || r.includes('截断')));
+
+        const assignHandler = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            assignHandler.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '',
+                JSON.stringify(overSelection),
+                overPreview.previewFingerprint,
+                overPreview.expectedCurrentAssignments,
+                String(overPreview.expectedMaxAssignments),
+                overPreview.selectedCount,
+                overPreview.newClaimCount,
+                overPreview.upgradeFromSelfClaimCount,
+                overPreview.alreadyAdminCount,
+            ),
+        );
+        assert.equal(assignHandler.response.status, 409);
+        assert.equal(assignHandler.response.body.success, false);
+        assert.equal(assignHandler.response.body.conflict.code, 'capacity_exceeded');
+        // Zero partial writes: 103 NOT inserted AND 102 NOT upgraded!
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 2);
+        const bobRow = await collections.assignmentsColl.findOne({ domainId, taskId: tid, userId: 102 });
+        assert.equal(bobRow?.canCancel, true);
+
+        // Selecting [101, 102] has newClaimCount = 0 -> allowed even when full!
+        const upgradeOnly = { uids: [101, 102] };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(upgradeOnly)));
+        const upgradePreview = previewHandler.response.body;
+        assert.equal(upgradePreview.newClaimCount, 0);
+        assert.equal(upgradePreview.upgradeFromSelfClaimCount, 2);
+        assert.equal(upgradePreview.exceedsMaxAssignments, false);
+        assert.equal(upgradePreview.canCommit, true);
+
+        const assignOk = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            assignOk.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '满额转指定',
+                JSON.stringify(upgradeOnly),
+                upgradePreview.previewFingerprint,
+                upgradePreview.expectedCurrentAssignments,
+                String(upgradePreview.expectedMaxAssignments),
+                upgradePreview.selectedCount,
+                upgradePreview.newClaimCount,
+                upgradePreview.upgradeFromSelfClaimCount,
+                upgradePreview.alreadyAdminCount,
+            ),
+        );
+        assert.equal(assignOk.response.status, 200);
+        assert.equal(assignOk.response.body.upgraded, 2);
+        assert.equal(assignOk.response.body.currentAssignments, 2);
+    });
+
+    it('rejects inactive tasks both at preview and when deactivated between preview and commit', async () => {
+        const tid = await createTaskDoc({ isActive: true });
+        const root = makeActor(2, { systemAdmin: true });
+        const previewHandler = makeHandler('admin_tasks_assign_preview', root, true);
+        const selection = { uids: [101, 102] };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(selection)));
+        const preview = previewHandler.response.body;
+        assert.equal(preview.canCommit, true);
+
+        // Deactivate task before admin clicks confirm!
+        await taskModel.updateTask(domainId, tid, { isActive: false });
+
+        const assignHandler = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            assignHandler.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '',
+                JSON.stringify(selection),
+                preview.previewFingerprint,
+                preview.expectedCurrentAssignments,
+                '',
+                preview.selectedCount,
+                preview.newClaimCount,
+                preview.upgradeFromSelfClaimCount,
+                preview.alreadyAdminCount,
+            ),
+        );
+        assert.equal(assignHandler.response.status, 409);
+        assert.equal(assignHandler.response.body.conflict.code, 'task_inactive');
+        assert.equal(assignHandler.response.body.preview.taskIsActive, false);
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+
+        // Direct assignTasksBatch also rejects inactive task
+        await assert.rejects(
+            taskModel.assignTasksBatch(domainId, tid, [101], 2),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('已停用'),
+        );
+    });
+
+    it('detects capacity or roster changes before confirm and handles two admins racing concurrently', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 3 });
+        const root = makeActor(2, { systemAdmin: true });
+        const previewHandler = makeHandler('admin_tasks_assign_preview', root, true);
+
+        // Case 1: maxAssignments lowered between preview and confirm
+        const sel = { uids: [101, 102, 103] };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(sel)));
+        const snap = previewHandler.response.body;
+        assert.equal(snap.canCommit, true);
+
+        await taskModel.updateTask(domainId, tid, { maxAssignments: 2 });
+        const commitDrift = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            commitDrift.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '',
+                JSON.stringify(sel),
+                snap.previewFingerprint,
+                snap.expectedCurrentAssignments,
+                String(snap.expectedMaxAssignments),
+                snap.selectedCount,
+                snap.newClaimCount,
+                snap.upgradeFromSelfClaimCount,
+                snap.alreadyAdminCount,
+            ),
+        );
+        assert.equal(commitDrift.response.status, 409);
+        assert.equal(commitDrift.response.body.conflict.code, 'capacity_exceeded');
+        assert.equal(commitDrift.response.body.preview.maxAssignments, 2);
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+
+        // Case 2: group roster changed between preview and confirm
+        await taskModel.updateTask(domainId, tid, { maxAssignments: 10 });
+        const groupSel = { groupIds: [groupA2.toHexString()] };
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(groupSel)));
+        const groupSnap = previewHandler.response.body;
+        assert.deepEqual(groupSnap.selectedUids, [102, 103, 105]);
+
+        // Add 104 into groupA2 before confirm!
+        studentsList.find((s) => s.boundUserId === 104)!.groupIds.push(groupA2);
+        rebuildDirectory();
+
+        const commitRosterDrift = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            commitRosterDrift.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '',
+                JSON.stringify(groupSel),
+                groupSnap.previewFingerprint,
+                groupSnap.expectedCurrentAssignments,
+                String(groupSnap.expectedMaxAssignments),
+                groupSnap.selectedCount,
+                groupSnap.newClaimCount,
+                groupSnap.upgradeFromSelfClaimCount,
+                groupSnap.alreadyAdminCount,
+            ),
+        );
+        assert.equal(commitRosterDrift.response.status, 409);
+        assert.equal(commitRosterDrift.response.body.conflict.code, 'preview_stale');
+        assert.deepEqual(commitRosterDrift.response.body.preview.selectedUids, [102, 103, 104, 105]);
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+
+        // Case 3: two admins concurrently confirm when capacity fits only one
+        const raceTid = await createTaskDoc({ maxAssignments: 2 });
+        const admin1 = makeActor(2, { systemAdmin: true });
+        const admin2 = makeActor(20, { createTask: true, manageTasks: true, systemAdmin: true });
+        const p1 = makeHandler('admin_tasks_assign_preview', admin1, true);
+        const p2 = makeHandler('admin_tasks_assign_preview', admin2, true);
+        await withDir(() => p1.post({ domainId }, raceTid, JSON.stringify({ uids: [101, 102] })));
+        await withDir(() => p2.post({ domainId }, raceTid, JSON.stringify({ uids: [103, 104] })));
+        const snap1 = p1.response.body;
+        const snap2 = p2.response.body;
+
+        const c1 = makeHandler('admin_tasks_assign', admin1, true);
+        const c2 = makeHandler('admin_tasks_assign', admin2, true);
+        await withDir(() =>
+            Promise.all([
+                c1.postBatch(
+                    { domainId },
+                    raceTid,
+                    'selection',
+                    '',
+                    0,
+                    '',
+                    JSON.stringify({ uids: [101, 102] }),
+                    snap1.previewFingerprint,
+                    snap1.expectedCurrentAssignments,
+                    String(snap1.expectedMaxAssignments),
+                    snap1.selectedCount,
+                    snap1.newClaimCount,
+                    snap1.upgradeFromSelfClaimCount,
+                    snap1.alreadyAdminCount,
+                ),
+                c2.postBatch(
+                    { domainId },
+                    raceTid,
+                    'selection',
+                    '',
+                    0,
+                    '',
+                    JSON.stringify({ uids: [103, 104] }),
+                    snap2.previewFingerprint,
+                    snap2.expectedCurrentAssignments,
+                    String(snap2.expectedMaxAssignments),
+                    snap2.selectedCount,
+                    snap2.newClaimCount,
+                    snap2.upgradeFromSelfClaimCount,
+                    snap2.alreadyAdminCount,
+                ),
+            ]),
+        );
+        const statuses = [c1.response.status, c2.response.status].sort((a, b) => a - b);
+        assert.deepEqual(statuses, [200, 409]);
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: raceTid }), 2);
+    });
+
+    it('enforces restricted teacher authorization on groups, schools, and manual UIDs during preview and commit', async () => {
+        const tid = await createTaskDoc();
+        const teacherA = makeActor(20, { createTask: true, parentSchoolId: [schoolA] });
+        const previewHandler = makeHandler('admin_tasks_assign_preview', teacherA, true);
+
+        // Other teacher's group in schoolB is rejected
+        await assert.rejects(
+            withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ groupIds: [groupB1.toHexString()] }))),
+            (err: any) => err?.name === 'ValidationError',
+        );
+
+        // Archived group is rejected for restricted teacher
+        await assert.rejects(
+            withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ groupIds: [groupArchived.toHexString()] }))),
+            (err: any) => err?.name === 'ValidationError',
+        );
+
+        // Out-of-scope school is rejected
+        await assert.rejects(
+            withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ schoolIds: [schoolB.toHexString()] }))),
+            (err: any) => err?.name === 'ValidationError',
+        );
+
+        // Manual UIDs outside teacherA's school scope (201 in schoolB, 106 unbound) are excluded as out_of_scope
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ uids: [101, 201, 106] })));
+        assert.deepEqual(previewHandler.response.body.selectedUids, [101]);
+        assert.equal(previewHandler.response.body.skippedTotal, 2);
+        assert.ok(previewHandler.response.body.skippedSummary.some((s: any) => s.code === 'out_of_scope' && s.count === 2));
+
+        // Another teacher without modify permission cannot search, preview, or commit on teacherA's task
+        const teacherB = makeActor(21, { createTask: true, parentSchoolId: [schoolB] });
+        const searchB = makeHandler('admin_tasks_assign_students', teacherB, true);
+        await assert.rejects(
+            withDir(() => searchB.get({ domainId }, tid, '2024', 20)),
+            (err: any) => err?.name === 'NotFoundError',
+        );
+        const previewB = makeHandler('admin_tasks_assign_preview', teacherB, true);
+        await assert.rejects(
+            withDir(() => previewB.post({ domainId }, tid, JSON.stringify({ uids: [201] }))),
+            (err: any) => err?.name === 'NotFoundError',
+        );
+
+        // Legacy postBatch(scope='school' | 'uid') must NOT bypass school scope, ObjectId check, or user availability!
+        const legacyAssignA = makeHandler('admin_tasks_assign', teacherA, false);
+        await assert.rejects(
+            withDir(() => legacyAssignA.postBatch({ domainId }, tid, 'school', schoolB.toHexString(), 0, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('无权按学校'),
+        );
+        await assert.rejects(
+            withDir(() => legacyAssignA.postBatch({ domainId }, tid, 'school', 'not-a-valid-objectid', 0, '')),
+            (err: any) => err?.name === 'ValidationError' && err.name !== 'BSONError',
+        );
+        await assert.rejects(
+            withDir(() => legacyAssignA.postBatch({ domainId }, tid, 'uid', '', 201, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('学校范围'),
+        );
+        await assert.rejects(
+            withDir(() => legacyAssignA.postBatch({ domainId }, tid, 'uid', '', 106, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('学校范围'),
+        );
+        await assert.rejects(
+            withDir(() => legacyAssignA.postBatch({ domainId }, tid, 'uid', '', 107, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('已停用'),
+        );
+        await assert.rejects(
+            withDir(() => legacyAssignA.postBatch({ domainId }, tid, 'uid', '', 99999, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('不存在'),
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+
+        // System admin legacy postBatch(scope='uid') still rejects non-existent / inactive accounts
+        const legacyAssignRoot = makeHandler('admin_tasks_assign', makeActor(2, { systemAdmin: true }), false);
+        await assert.rejects(
+            withDir(() => legacyAssignRoot.postBatch({ domainId }, tid, 'uid', '', 107, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('已停用'),
+        );
+        await assert.rejects(
+            withDir(() => legacyAssignRoot.postBatch({ domainId }, tid, 'uid', '', 99999, '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('不存在'),
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+    });
+
+    it('reports exact unlimited-to-finite maxAssignments drift when client sends non-empty null sentinel', async () => {
+        const tid = await createTaskDoc({ maxAssignments: null });
+        const root = makeActor(2, { systemAdmin: true });
+        const previewHandler = makeHandler('admin_tasks_assign_preview', root, true);
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ uids: [101, 102] })));
+        const snap = previewHandler.response.body;
+        assert.equal(snap.expectedMaxAssignments, null);
+
+        // Confirm Types.String validator accepts the non-empty 'null' sentinel (unlike empty string '')
+        const [convertStr, validateStr] = framework.Types.String;
+        assert.equal(validateStr('null'), true);
+        const passedExpectedMax = convertStr('null');
+
+        // Another admin changes maxAssignments from unlimited (null) to 5 before confirm
+        await taskModel.updateTask(domainId, tid, { maxAssignments: 5 });
+
+        const assignHandler = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            assignHandler.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '',
+                JSON.stringify({ uids: [101, 102] }),
+                snap.previewFingerprint,
+                snap.expectedCurrentAssignments,
+                passedExpectedMax,
+                snap.selectedCount,
+                snap.newClaimCount,
+                snap.upgradeFromSelfClaimCount,
+                snap.alreadyAdminCount,
+            ),
+        );
+        assert.equal(assignHandler.response.status, 409);
+        assert.equal(assignHandler.response.body.conflict.code, 'preview_stale');
+        assert.ok(
+            assignHandler.response.body.conflict.reasons.some((r: string) => r.includes('不限变为 5 人')),
+            `expected unlimited->5 diagnostic, got ${JSON.stringify(assignHandler.response.body.conflict.reasons)}`,
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+    });
+
+    it('preserves quota-mode qualified/admitted state on upgrade, keeps repeat admin assign idempotent, handles concurrent overlapping batches, and requires previewFingerprint', async () => {
+        const tid = await createTaskDoc({ admissionMode: 'quota', quota: 2, maxAssignments: 5, countsAsStay: true });
+        const qAid = await taskModel.assignTask(domainId, tid, 101, 0, '自领候选');
+        await taskModel.checkTaskCompletion(domainId, qAid); // -> qualified
+        const aAid = await taskModel.assignTask(domainId, tid, 102, 0, '自领录取');
+        await taskModel.checkTaskCompletion(domainId, aAid); // -> qualified
+        await taskModel.admitAssignment(domainId, tid, aAid, 2, '现场核验通过'); // -> admitted
+
+        const qBefore = await taskModel.getAssignment(domainId, qAid);
+        const aBefore = await taskModel.getAssignment(domainId, aAid);
+        assert.equal(qBefore?.status, 'qualified');
+        assert.equal(aBefore?.status, 'admitted');
+
+        // Missing previewFingerprint fails closed with 0 writes
+        const root = makeActor(2, { systemAdmin: true });
+        const assignHandler = makeHandler('admin_tasks_assign', root, true);
+        await assert.rejects(
+            withDir(() => assignHandler.postBatch({ domainId }, tid, 'selection', '', 0, '', JSON.stringify({ uids: [101, 102, 103] }), '')),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('预检'),
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 2);
+
+        // Upgrade both qualified + admitted and add 103
+        const previewHandler = makeHandler('admin_tasks_assign_preview', root, true);
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ uids: [101, 102, 103] })));
+        const snap = previewHandler.response.body;
+        assert.equal(snap.upgradeFromSelfClaimCount, 2);
+        assert.equal(snap.newClaimCount, 1);
+
+        await withDir(() =>
+            assignHandler.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '',
+                JSON.stringify({ uids: [101, 102, 103] }),
+                snap.previewFingerprint,
+                snap.expectedCurrentAssignments,
+                String(snap.expectedMaxAssignments),
+                snap.selectedCount,
+                snap.newClaimCount,
+                snap.upgradeFromSelfClaimCount,
+                snap.alreadyAdminCount,
+            ),
+        );
+        assert.equal(assignHandler.response.status, 200);
+        assert.equal(assignHandler.response.body.created, 1);
+        assert.equal(assignHandler.response.body.upgraded, 2);
+        assert.equal(assignHandler.response.body.currentAssignments, 3);
+
+        const qAfter = await taskModel.getAssignment(domainId, qAid);
+        const aAfter = await taskModel.getAssignment(domainId, aAid);
+        assert.equal(qAfter?.status, 'qualified');
+        assert.equal(qAfter?.qualifiedAt?.getTime(), qBefore?.qualifiedAt?.getTime());
+        assert.equal(qAfter?.canCancel, false);
+        assert.equal(aAfter?.status, 'admitted');
+        assert.equal(aAfter?.admittedAt?.getTime(), aBefore?.admittedAt?.getTime());
+        assert.equal(aAfter?.admissionNote, '现场核验通过');
+        assert.equal(aAfter?.canCancel, false);
+        assert.equal(await taskModel.countStayEvents(domainId, 101), 0);
+        assert.equal(await taskModel.countStayEvents(domainId, 102), 0);
+
+        // Repeating admin assign on [101, 102, 103] is strictly idempotent
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify({ uids: [101, 102, 103] })));
+        const repeatSnap = previewHandler.response.body;
+        assert.equal(repeatSnap.alreadyAdminCount, 3);
+        assert.equal(repeatSnap.upgradeFromSelfClaimCount, 0);
+        assert.equal(repeatSnap.newClaimCount, 0);
+        assert.equal(repeatSnap.canCommit, true);
+
+        const repeatAssign = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() =>
+            repeatAssign.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                '重复分配不应覆写',
+                JSON.stringify({ uids: [101, 102, 103] }),
+                repeatSnap.previewFingerprint,
+                repeatSnap.expectedCurrentAssignments,
+                String(repeatSnap.expectedMaxAssignments),
+                repeatSnap.selectedCount,
+                repeatSnap.newClaimCount,
+                repeatSnap.upgradeFromSelfClaimCount,
+                repeatSnap.alreadyAdminCount,
+            ),
+        );
+        assert.equal(repeatAssign.response.status, 200);
+        assert.equal(repeatAssign.response.body.created, 0);
+        assert.equal(repeatAssign.response.body.upgraded, 0);
+        assert.equal(repeatAssign.response.body.unchanged, 3);
+        assert.equal(repeatAssign.response.body.currentAssignments, 3);
+
+        // Concurrent direct assignTasksBatch calls with overlapping UIDs stay race-free
+        const overlapTid = await createTaskDoc({ maxAssignments: 5 });
+        const [r1, r2] = await Promise.all([
+            taskModel.assignTasksBatch(domainId, overlapTid, [101, 102], 2),
+            taskModel.assignTasksBatch(domainId, overlapTid, [102, 103], 20),
+        ]);
+        assert.equal(r1.created + r2.created, 3);
+        assert.equal(r1.unchanged + r2.unchanged, 1);
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: overlapTid }), 3);
+
+        // Non-JSON HTML conflict throws ValidationError cleanly without redirecting
+        const htmlAssign = makeHandler('admin_tasks_assign', root, false);
+        await assert.rejects(
+            withDir(() =>
+                htmlAssign.postBatch(
+                    { domainId },
+                    tid,
+                    'selection',
+                    '',
+                    0,
+                    '',
+                    JSON.stringify({ uids: [104] }),
+                    'stale-fingerprint-xyz',
+                    0,
+                    '5',
+                    1,
+                    1,
+                    0,
+                    0,
+                ),
+            ),
+            (err: any) => err?.name === 'ValidationError',
+        );
+        assert.equal(htmlAssign.response.redirect, undefined);
+    });
+});

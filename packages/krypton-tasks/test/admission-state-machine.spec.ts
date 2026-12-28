@@ -4,6 +4,7 @@ import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
 
 const framework = require('../../../framework/framework');
+const { STATUS } = require('@hydrooj/common');
 const Module = require('module');
 const requireFromFramework = createRequire(require.resolve('../../../framework/framework/package.json'));
 const { ObjectId } = requireFromFramework('mongodb');
@@ -163,7 +164,7 @@ const presetsPath = require.resolve('../src/presets.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === modelPath || parent?.filename === presetsPath) {
-        if (request === 'hydrooj') return { ...framework, ObjectId, ContestNotFoundError, ContestModel: contest, DocumentModel: { collStatus } };
+        if (request === 'hydrooj') return { ...framework, STATUS, ObjectId, ContestNotFoundError, ContestModel: contest, DocumentModel: { collStatus } };
         if (request === '@hydrooj/krypton-userbind') return { userBindModel: {} };
         if (request === './db') {
             return {

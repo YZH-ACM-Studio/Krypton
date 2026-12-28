@@ -29,6 +29,10 @@ export const i18n_zh = {
     Cancelled: '已取消',
     'Self-Claimed': '自主认领',
     'Admin-Assigned': '管理员分配',
+    'Assign Mode': '参与方式',
+    'Admin Only': '仅管理员指定',
+    'Self or Admin': '允许自行认领 / 管理员分配',
+    'Assign Preview': '分配预检',
 
     'Add Task Point': '添加任务点',
     'Remove Task Point': '移除任务点',

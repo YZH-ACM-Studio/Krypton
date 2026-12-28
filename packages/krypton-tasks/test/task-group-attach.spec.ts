@@ -197,6 +197,13 @@ const userBindModel = {
     async listUserGroups(targetDomainId: string) {
         return directory.listUserGroups(targetDomainId);
     },
+    async findStudentsByUserIds(_targetDomainId: string, uids: number[]) {
+        const out: Record<string, { schoolId: ObjectId; boundUserId: number }> = {};
+        for (const uid of uids) {
+            if (uid === 8 || uid === 9) out[String(uid)] = { schoolId, boundUserId: uid };
+        }
+        return out;
+    },
     async listStudents(targetDomainId: string, filter: unknown) {
         listStudentCalls += 1;
         lastStudentDomain = targetDomainId;
@@ -273,7 +280,10 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 },
                 requireAuthToken: async () => ({}),
                 Types,
-                UserModel: { getList: async () => ({}) },
+                UserModel: {
+                    getList: async (_d: string, uids: number[]) =>
+                        Object.fromEntries(uids.map((uid) => [uid, { _id: uid, uname: `u${uid}` }])),
+                },
                 ValidationError,
                 assertGroupsAttachable,
                 describeGroupRefs,
@@ -705,15 +715,28 @@ describe('task user-group attach', { concurrency: false }, () => {
         expect(writes.assign).to.equal(0);
     });
 
-    it('postBatch 的 school 和 uid 不走用户组可挂检查', async () => {
+    it('postBatch 的 school 和 uid 不走用户组可挂检查，但受限于本校学校范围与合法 ObjectId', async () => {
         const schoolInstance = assignHandler(false);
         schoolInstance.domain = { _id: 'not-the-catalog-domain' };
-        await using(() => batch(schoolInstance, 'school', otherId.toHexString()));
+        await using(() => batch(schoolInstance, 'school', schoolId.toHexString()));
         expect(listStudentCalls).to.equal(1);
         expect(lastStudentDomain).to.equal(domainId);
-        expect(lastStudentFilter.schoolId.toHexString()).to.equal(otherId.toHexString());
+        expect(lastStudentFilter.schoolId.toHexString()).to.equal(schoolId.toHexString());
         expect(lastStudentFilter.groupId).to.equal(undefined);
         expect(writes.assign).to.equal(1);
+
+        listStudentCalls = 0;
+        writes.assign = 0;
+        const badSchoolErr = await rejection(() => using(() => batch(assignHandler(false), 'school', 'not-a-school')));
+        expect(badSchoolErr.name).to.equal('ValidationError');
+        expect(badSchoolErr.name).to.not.equal('BSONError');
+        expect(listStudentCalls).to.equal(0);
+        expect(writes.assign).to.equal(0);
+
+        const missingSchoolErr = await rejection(() => using(() => batch(assignHandler(false), 'school', otherId.toHexString())));
+        expect(missingSchoolErr.name).to.equal('ValidationError');
+        expect(listStudentCalls).to.equal(0);
+        expect(writes.assign).to.equal(0);
 
         listStudentCalls = 0;
         writes.assign = 0;

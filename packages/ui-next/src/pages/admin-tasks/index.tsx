@@ -66,6 +66,7 @@ import {
 } from '@/components/task-graph';
 import { TaskListFilters, TaskListPagination, type TaskListData } from '@/components/task-list-filters';
 import { TaskYearSetInput } from '@/components/task-year-set-input';
+import { AdminTaskAssignWorkspace, type TaskAssignMode } from './assign-dialog';
 
 // ─── Shared task-management workspace ─────────────────────────────────────
 
@@ -116,6 +117,7 @@ interface TaskDoc {
   tags: string[];
   graph: TaskGraph;
   access: TaskAccess;
+  assignMode?: TaskAssignMode;
   isActive: boolean;
   startDate: string | null;
   endDate: string | null;
@@ -341,16 +343,23 @@ export function AdminTasksListPage() {
                         <WindowLine start={task.claimStartAt} end={task.claimEndAt} emptyText="认领不限时间" />
                       </TableCell>
                       <TableCell>
-                        {task.admissionMode === 'quota' ? (
-                          <Badge variant="outline" size="sm" className="gap-1">
-                            <Users className="size-3" />
-                            配额 {task.quota ?? '?'}
-                          </Badge>
-                        ) : (
-                          <Badge variant="outline" size="sm">
-                            自动
-                          </Badge>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {task.admissionMode === 'quota' ? (
+                            <Badge variant="outline" size="sm" className="gap-1">
+                              <Users className="size-3" />
+                              配额 {task.quota ?? '?'}
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" size="sm">
+                              自动
+                            </Badge>
+                          )}
+                          {task.assignMode === 'admin_only' && (
+                            <Badge variant="outline" tone="info" size="sm">
+                              仅指定
+                            </Badge>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell>
                         {task.isActive ? <Badge tone="success">启用</Badge> : <Badge tone="warning">停用</Badge>}
@@ -419,6 +428,9 @@ export function AdminTasksEditPage() {
   const [accessYears, setAccessYears] = useState<number[]>(initial?.access.type === 'grade' ? initial.access.years : []);
   const [admissionMode, setAdmissionMode] = useState<AdmissionMode>(initial?.admissionMode || 'auto');
   const [quota, setQuota] = useState<string>(initial?.quota?.toString() || '');
+  const [assignMode, setAssignMode] = useState<TaskAssignMode>(
+    initial?.assignMode === 'admin_only' ? 'admin_only' : 'self_or_admin',
+  );
 
   // ── Graph state
   const [graph, setGraph] = useState<TaskGraph>(
@@ -504,6 +516,7 @@ export function AdminTasksEditPage() {
         <input type="hidden" name="isActive" value={isActive ? 'true' : 'false'} />
         <input type="hidden" name="countsAsStay" value={countsAsStay ? 'true' : 'false'} />
         <input type="hidden" name="admissionMode" value={admissionMode} />
+        <input type="hidden" name="assignMode" value={assignMode} />
 
         {/* Top: basic info + access + admission */}
         <Panel title="基本信息">
@@ -551,10 +564,26 @@ export function AdminTasksEditPage() {
                 <FormField label="启用状态">
                   <label className="flex items-center gap-2 text-sm">
                     <Switch checked={isActive} onChange={(e) => setIsActive(e.target.checked)} />
-                    用户可见可认领
+                    任务已启用
                   </label>
                 </FormField>
               </FormRow>
+              <FormField
+                label="参与方式"
+                hint="保留原可见范围；选「仅管理员指定」时禁止学生自行认领，管理员分配后直接生效且学生不可自行取消。"
+              >
+                <div className="max-w-full overflow-x-auto">
+                  <MiniTabs
+                    size="md"
+                    value={assignMode}
+                    onValueChange={(value) => setAssignMode(value as TaskAssignMode)}
+                    items={[
+                      { value: 'self_or_admin', label: '允许自行认领 / 管理员分配' },
+                      { value: 'admin_only', label: '仅管理员指定' },
+                    ]}
+                  />
+                </div>
+              </FormField>
               <FormField
                 label="完成后计入留校次数"
                 hint="勾选后：任务进入 completed 状态时，自动 +1 留校（idempotent）。配额模式下只有 admin 点「确认录取」后才触发。"
@@ -1006,116 +1035,85 @@ export function AdminTasksAssignPage() {
     task: TaskDoc;
     assignments: AssignmentEntry[];
     udict: UserDict;
+    studentByUid?: Record<string, StudentLite>;
     schools: SchoolRef[];
     userGroups: GroupRef[];
+    assignableGroupIds?: string[];
+    assignableSchoolIds?: string[];
+    canAssignAnyUser?: boolean;
   };
-
-  const [scope, setScope] = useState<'uid' | 'user_group' | 'school'>('uid');
-  const [uid, setUid] = useState('');
-  const [targetId, setTargetId] = useState('');
-  const [note, setNote] = useState('');
+  const studentByUid = data.studentByUid || {};
 
   return (
     <ModuleWorkspace
       {...TASK_WORKSPACE_PROPS}
       title={`分配 — ${data.task.title}`}
       actions={
-        <Button asChild variant="secondary">
-          <a href="/admin/tasks">
-            <ArrowLeft />
-            返回列表
-          </a>
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button asChild variant="secondary">
+            <a href={`/admin/tasks/${data.task._id}/edit`}>编辑任务</a>
+          </Button>
+          <Button asChild variant="secondary">
+            <a href="/admin/tasks">
+              <ArrowLeft />
+              返回列表
+            </a>
+          </Button>
+        </div>
       }
     >
-      <Panel title="分配任务">
-          <form method="post" className="space-y-3">
-            <input type="hidden" name="operation" value="batch" />
-            <input type="hidden" name="scope" value={scope} />
-            <div className="max-w-full overflow-x-auto">
-              <MiniTabs
-                size="md"
-                value={scope}
-                onValueChange={setScope}
-                items={[
-                  { value: 'uid', label: '单个用户' },
-                  { value: 'user_group', label: '整个用户组' },
-                  { value: 'school', label: '整个学校' },
-                ]}
-              />
-            </div>
-            {scope === 'uid' && (
-              <FormField label="用户 UID" required>
-                <Input name="uid" type="number" min={1} value={uid} onChange={(e) => setUid(e.target.value)} required />
-              </FormField>
-            )}
-            {scope === 'user_group' && (
-              <FormField label="用户组" required>
-                <SimpleSelect
-                  name="targetId"
-                  value={targetId}
-                  onValueChange={setTargetId}
-                  placeholder="— 选择 —"
-                  options={[{ value: '', label: '— 选择 —' }, ...groupSelectOptions(data.userGroups, data.schools, targetId)]}
-                />
-              </FormField>
-            )}
-            {scope === 'school' && (
-              <FormField label="学校" required>
-                <SimpleSelect
-                  name="targetId"
-                  value={targetId}
-                  onValueChange={setTargetId}
-                  placeholder="— 选择 —"
-                  options={[{ value: '', label: '— 选择 —' }, ...data.schools.map((s) => ({ value: s._id, label: s.name }))]}
-                />
-              </FormField>
-            )}
-            <FormField label="备注">
-              <Input name="note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：你们班今年的必做任务" />
-            </FormField>
-            <Button type="submit" variant="primary">
-              <Users />
-              分配
-            </Button>
-          </form>
-              </Panel>
+      {/* Keep canonical batch operation marker for workspace contracts and non-JS reference */}
+      <input type="hidden" name="operation" value="batch" />
+      <AdminTaskAssignWorkspace
+        task={data.task}
+        schools={data.schools}
+        userGroups={data.userGroups}
+        assignableGroupIds={data.assignableGroupIds}
+        assignableSchoolIds={data.assignableSchoolIds}
+        canAssignAnyUser={data.canAssignAnyUser}
+      />
 
       <Panel flush title={`已分配 (${data.assignments.length})`}>
-          {data.assignments.length === 0 ? (
-            <EmptyState compact title="还没有分配记录" />
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>用户</TableHead>
-                  <TableHead>来源</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>分配时间</TableHead>
-                  <TableHead>备注</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {data.assignments.map((a) => {
-                  const u = data.udict[a.userId];
-                  return (
-                    <TableRow key={a._id}>
-                      <TableCell>{u?.uname || `uid:${a.userId}`}</TableCell>
-                      <TableCell>{a.canCancel ? '自主认领' : '管理员分配'}</TableCell>
-                      <TableCell>
-                        {assignmentStatusBadge(a.status)}
-                      </TableCell>
-                      <TableCell className="text-xs text-fg-subtle">
-                        <DateTime value={a.assignedAt} />
-                      </TableCell>
-                      <TableCell className="text-xs">{a.note || '—'}</TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-              </Panel>
+        {data.assignments.length === 0 ? (
+          <EmptyState compact title="还没有分配记录" />
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>用户</TableHead>
+                <TableHead>来源</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>分配时间</TableHead>
+                <TableHead>备注</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {data.assignments.map((a) => {
+                const u = data.udict[a.userId];
+                const st = studentByUid[String(a.userId)];
+                return (
+                  <TableRow key={a._id}>
+                    <TableCell>
+                      <div className="font-medium">{u?.uname || `uid:${a.userId}`}</div>
+                      {st ? (
+                        <div className="text-xs text-fg-subtle">
+                          {st.studentId} · {st.realName}
+                        </div>
+                      ) : null}
+                    </TableCell>
+                    <TableCell>{a.canCancel ? '自主认领' : '管理员分配'}</TableCell>
+                    <TableCell>{assignmentStatusBadge(a.status)}</TableCell>
+                    <TableCell className="text-xs text-fg-subtle">
+                      <DateTime value={a.assignedAt} />
+                    </TableCell>
+                    <TableCell className="text-xs">{a.note || '—'}</TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </Panel>
     </ModuleWorkspace>
   );
 }

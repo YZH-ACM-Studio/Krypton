@@ -21,6 +21,7 @@
  *   - Cancellation only CASes active, transition-free assignments; it cannot
  *      overwrite a concurrent admission or terminal confirmation.
  */
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { localizeError, localizedErrorText, ForbiddenError, NotFoundError, ObjectId, PermissionError, ValidationError } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
@@ -28,6 +29,7 @@ import { userBindModel } from '@hydrooj/krypton-userbind';
 import { assignmentsColl, auditColl, gpltScoreColl, settingsColl, stayEventsColl, tasksColl } from './db';
 import { createTaskBatchCache, isLivePreset, runChecker, taskPointPresets, type TaskBatchCache } from './presets';
 import type {
+    AssignmentStatus,
     AuditEventType,
     AuditLogDoc,
     DomainSettingsDoc,
@@ -35,6 +37,9 @@ import type {
     GpltScoreDoc,
     StayEventDoc,
     StoredTask,
+    TaskAssignCommitExpectation,
+    TaskAssignMode,
+    TaskAssignParticipantAction,
     TaskAssignmentTransition,
     TaskAssignmentTransitionOperation,
     TaskAssignmentDoc,
@@ -74,6 +79,92 @@ function assignmentTransitionError(reason: TaskAssignmentTransitionFailureReason
     return new TaskAssignmentTransitionError(reason, message);
 }
 
+export function assertValidTaskAssignMode(value: unknown, field = 'assignMode'): TaskAssignMode {
+    if (value === 'self_or_admin' || value === 'admin_only') return value;
+    throw new ValidationError(field, null, localizedErrorText`任务参与方式无效，请选择允许自行认领或仅管理员指定`);
+}
+
+export function resolveTaskAssignMode(task: Pick<StoredTask, 'assignMode'> | null | undefined): TaskAssignMode {
+    if (task?.assignMode === undefined) return 'self_or_admin';
+    return assertValidTaskAssignMode(task.assignMode, 'assignMode');
+}
+
+export type TaskAssignConflictCode = 'task_inactive' | 'capacity_exceeded' | 'preview_stale';
+
+export interface TaskAssignLiveSnapshot {
+    taskIsActive: boolean;
+    currentAssignments: number;
+    maxAssignments: number | null;
+    selectedCount: number;
+    newClaimCount: number;
+    upgradeFromSelfClaimCount: number;
+    alreadyAdminCount: number;
+    previewFingerprint: string;
+}
+
+export class TaskAssignConflictError extends Error {
+    readonly name = 'TaskAssignConflictError';
+
+    constructor(
+        readonly code: TaskAssignConflictCode,
+        readonly reasons: string[],
+        readonly snapshot: TaskAssignLiveSnapshot,
+        message?: string,
+    ) {
+        super(message || reasons[0] || '确认前任务状态或名单已变化，请重新预检并核对后再确认分配。');
+    }
+}
+
+export interface TaskAssignFingerprintInput {
+    domainId: string;
+    taskId: string;
+    taskIsActive: boolean;
+    maxAssignments: number | null;
+    currentAssignments: number;
+    selectedUids: readonly number[];
+    newClaimCount: number;
+    upgradeFromSelfClaimCount: number;
+    alreadyAdminCount: number;
+    skippedSignature?: readonly string[];
+}
+
+export function computeTaskAssignPreviewFingerprint(input: TaskAssignFingerprintInput): string {
+    const canonical = {
+        v: 1,
+        domainId: input.domainId,
+        taskId: input.taskId,
+        taskIsActive: input.taskIsActive,
+        maxAssignments: input.maxAssignments,
+        currentAssignments: input.currentAssignments,
+        selectedUids: [...input.selectedUids].sort((a, b) => a - b),
+        newClaimCount: input.newClaimCount,
+        upgradeFromSelfClaimCount: input.upgradeFromSelfClaimCount,
+        alreadyAdminCount: input.alreadyAdminCount,
+        skippedSignature: [...(input.skippedSignature || [])].sort(),
+    };
+    return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+export interface AssignTasksBatchOptions {
+    requireActive?: boolean;
+    expectation?: TaskAssignCommitExpectation;
+    skippedSignature?: readonly string[];
+}
+
+export interface TaskAssignModelPreview {
+    task: StoredTask;
+    selectedUids: number[];
+    currentAssignments: number;
+    maxAssignments: number | null;
+    alreadyAdminCount: number;
+    upgradeFromSelfClaimCount: number;
+    newClaimCount: number;
+    completedInSelectionCount: number;
+    actionByUid: Map<number, TaskAssignParticipantAction>;
+    statusByUid: Map<number, AssignmentStatus>;
+    previewFingerprint: string;
+}
+
 // ============ Tasks CRUD ============
 
 // The single Hydro process orders claims, rule edits and progress writes per task.
@@ -97,6 +188,7 @@ async function withTaskWrite<T>(domainId: string, taskId: ObjectId, write: () =>
 
 async function createTask(domainId: string, createdBy: number, task: Partial<TaskDoc>): Promise<ObjectId> {
     const now = new Date();
+    const assignMode = task.assignMode === undefined ? 'self_or_admin' : assertValidTaskAssignMode(task.assignMode);
     const doc: StoredTask = {
         _id: new ObjectId(),
         domainId,
@@ -105,6 +197,7 @@ async function createTask(domainId: string, createdBy: number, task: Partial<Tas
         tags: task.tags || [],
         graph: task.graph || emptyTaskGraph(),
         access: task.access || { type: 'public' },
+        assignMode,
         isActive: task.isActive ?? true,
         startDate: task.startDate || null,
         endDate: task.endDate || null,
@@ -195,6 +288,7 @@ async function cloneTask(domainId: string, sourceId: ObjectId, actorUid: number,
         tags: src.tags,
         graph,
         access: src.access,
+        assignMode: resolveTaskAssignMode(src),
         isActive: false,
         startDate: null,
         endDate: null,
@@ -248,6 +342,127 @@ async function assignTask(
     });
 }
 
+function formatCapacityLabel(value: number | null): string {
+    return value === null ? '不限' : `${value} 人`;
+}
+
+function describeAssignPreviewDrift(
+    expectation: TaskAssignCommitExpectation,
+    live: TaskAssignLiveSnapshot,
+): string[] {
+    const reasons: string[] = [];
+    if (expectation.expectedCurrentAssignments !== undefined && expectation.expectedCurrentAssignments !== live.currentAssignments) {
+        reasons.push(`当前任务有效认领数已由 ${expectation.expectedCurrentAssignments} 人变为 ${live.currentAssignments} 人。`);
+    }
+    if (expectation.expectedMaxAssignments !== undefined && expectation.expectedMaxAssignments !== live.maxAssignments) {
+        reasons.push(`任务认领上限已由 ${formatCapacityLabel(expectation.expectedMaxAssignments)}变为 ${formatCapacityLabel(live.maxAssignments)}。`);
+    }
+    if (expectation.expectedSelectedCount !== undefined && expectation.expectedSelectedCount !== live.selectedCount) {
+        reasons.push(`本次选中去重名单已由 ${expectation.expectedSelectedCount} 人变为 ${live.selectedCount} 人。`);
+    }
+    if (expectation.expectedNewClaimCount !== undefined && expectation.expectedNewClaimCount !== live.newClaimCount) {
+        reasons.push(`实际新增认领人数已由 ${expectation.expectedNewClaimCount} 人变为 ${live.newClaimCount} 人。`);
+    }
+    if (expectation.expectedUpgradeCount !== undefined && expectation.expectedUpgradeCount !== live.upgradeFromSelfClaimCount) {
+        reasons.push(`自领转管理员分配人数已由 ${expectation.expectedUpgradeCount} 人变为 ${live.upgradeFromSelfClaimCount} 人。`);
+    }
+    if (expectation.expectedAlreadyAdminCount !== undefined && expectation.expectedAlreadyAdminCount !== live.alreadyAdminCount) {
+        reasons.push(`已是管理员分配人数已由 ${expectation.expectedAlreadyAdminCount} 人变为 ${live.alreadyAdminCount} 人。`);
+    }
+    if (!reasons.length) {
+        reasons.push('确认前目标名单成员或任务参与状态已发生变化，请重新预检并核对名单后再确认分配。');
+    }
+    return reasons;
+}
+
+async function previewTaskAssignments(
+    domainId: string,
+    taskId: ObjectId,
+    userIds: readonly number[],
+    skippedSignature: readonly string[] = [],
+): Promise<TaskAssignModelPreview> {
+    const task = await readTask(domainId, taskId);
+    if (!task) throw taskNotFound();
+    const seen = new Set<number>();
+    const selectedUids: number[] = [];
+    for (const uid of userIds) {
+        if (!Number.isSafeInteger(uid) || uid <= 0 || seen.has(uid)) continue;
+        seen.add(uid);
+        selectedUids.push(uid);
+    }
+    selectedUids.sort((a, b) => a - b);
+
+    const [currentAssignments, existingByUid] = await Promise.all([
+        countAssignments(domainId, taskId),
+        (async () => {
+            const map = new Map<number, Pick<TaskAssignmentDoc, '_id' | 'userId' | 'canCancel' | 'status'>>();
+            for (let offset = 0; offset < selectedUids.length; offset += BATCH_IN_CHUNK_SIZE) {
+                const slice = selectedUids.slice(offset, offset + BATCH_IN_CHUNK_SIZE);
+                const found = await assignmentsColl
+                    .find(
+                        { domainId, taskId, userId: { $in: slice }, status: { $ne: 'cancelled' } },
+                        { projection: { _id: 1, userId: 1, canCancel: 1, status: 1 } },
+                    )
+                    .toArray();
+                for (const doc of found) map.set(doc.userId, doc);
+            }
+            return map;
+        })(),
+    ]);
+
+    let alreadyAdminCount = 0;
+    let upgradeFromSelfClaimCount = 0;
+    let newClaimCount = 0;
+    let completedInSelectionCount = 0;
+    const actionByUid = new Map<number, TaskAssignParticipantAction>();
+    const statusByUid = new Map<number, AssignmentStatus>();
+
+    for (const uid of selectedUids) {
+        const existing = existingByUid.get(uid);
+        if (!existing) {
+            newClaimCount += 1;
+            actionByUid.set(uid, 'new');
+            continue;
+        }
+        statusByUid.set(uid, existing.status);
+        if (existing.status === 'completed') completedInSelectionCount += 1;
+        if (existing.canCancel) {
+            upgradeFromSelfClaimCount += 1;
+            actionByUid.set(uid, 'upgrade_self_claim');
+        } else {
+            alreadyAdminCount += 1;
+            actionByUid.set(uid, 'already_admin');
+        }
+    }
+
+    const previewFingerprint = computeTaskAssignPreviewFingerprint({
+        domainId,
+        taskId: taskId.toHexString(),
+        taskIsActive: task.isActive !== false,
+        maxAssignments: task.maxAssignments ?? null,
+        currentAssignments,
+        selectedUids,
+        newClaimCount,
+        upgradeFromSelfClaimCount,
+        alreadyAdminCount,
+        skippedSignature,
+    });
+
+    return {
+        task,
+        selectedUids,
+        currentAssignments,
+        maxAssignments: task.maxAssignments ?? null,
+        alreadyAdminCount,
+        upgradeFromSelfClaimCount,
+        newClaimCount,
+        completedInSelectionCount,
+        actionByUid,
+        statusByUid,
+        previewFingerprint,
+    };
+}
+
 async function assignTasksBatch(
     domainId: string,
     taskId: ObjectId,
@@ -255,23 +470,32 @@ async function assignTasksBatch(
     assignedBy: number,
     note = '',
     authorize?: (task: StoredTask) => void | Promise<void>,
-): Promise<{ total: number; created: number; upgraded: number; unchanged: number; assignmentIds: ObjectId[] }> {
+    options?: AssignTasksBatchOptions,
+): Promise<{
+    total: number;
+    created: number;
+    upgraded: number;
+    unchanged: number;
+    assignmentIds: ObjectId[];
+    currentAssignments?: number;
+}> {
     const uniqueUids: number[] = [];
     const seen = new Set<number>();
     for (const uid of userIds) {
-        if (!uid || seen.has(uid)) continue;
+        if (!Number.isSafeInteger(uid) || uid <= 0 || seen.has(uid)) continue;
         seen.add(uid);
         uniqueUids.push(uid);
     }
-    if (!uniqueUids.length && !authorize) {
+    const expectation = options?.expectation;
+    if (!uniqueUids.length && !authorize && !expectation && !options?.requireActive) {
         return { total: 0, created: 0, upgraded: 0, unchanged: 0, assignmentIds: [] };
     }
     return withTaskWrite(domainId, taskId, async () => {
         const task = await readTask(domainId, taskId);
         if (!task) throw taskNotFound();
         await authorize?.(task);
-        if (!uniqueUids.length) {
-            return { total: 0, created: 0, upgraded: 0, unchanged: 0, assignmentIds: [] };
+        if (assignedBy === 0 && resolveTaskAssignMode(task) === 'admin_only') {
+            throw new ValidationError('tid', null, localizedErrorText`该任务仅允许管理员指定参与，不支持自行认领`);
         }
 
         const existingByUid = new Map<number, Pick<TaskAssignmentDoc, '_id' | 'userId' | 'canCancel' | 'note'>>();
@@ -296,12 +520,79 @@ async function assignTasksBatch(
                 toInsertUids.push(uid);
             }
         }
+        const alreadyAdminCount = existingByUid.size - toUpgrade.length;
 
-        if (task.maxAssignments && toInsertUids.length > 0) {
-            const currentCount = await countAssignments(domainId, taskId);
-            if (currentCount + toInsertUids.length > task.maxAssignments) {
+        const mustCheckActive = assignedBy !== 0 || !!options?.requireActive || !!expectation;
+        const isTaskInactive = task.isActive === false;
+        const needCurrentCount = !!expectation || (!!task.maxAssignments && toInsertUids.length > 0);
+        const currentCount = needCurrentCount ? await countAssignments(domainId, taskId) : null;
+
+        if (expectation) {
+            const liveCurrentAssignments = currentCount!;
+            const liveFingerprint = computeTaskAssignPreviewFingerprint({
+                domainId,
+                taskId: taskId.toHexString(),
+                taskIsActive: !isTaskInactive,
+                maxAssignments: task.maxAssignments ?? null,
+                currentAssignments: liveCurrentAssignments,
+                selectedUids: uniqueUids,
+                newClaimCount: toInsertUids.length,
+                upgradeFromSelfClaimCount: toUpgrade.length,
+                alreadyAdminCount,
+                skippedSignature: options?.skippedSignature ?? expectation.skippedSignature ?? [],
+            });
+            const liveSnapshot: TaskAssignLiveSnapshot = {
+                taskIsActive: !isTaskInactive,
+                currentAssignments: liveCurrentAssignments,
+                maxAssignments: task.maxAssignments ?? null,
+                selectedCount: uniqueUids.length,
+                newClaimCount: toInsertUids.length,
+                upgradeFromSelfClaimCount: toUpgrade.length,
+                alreadyAdminCount,
+                previewFingerprint: liveFingerprint,
+            };
+            if (isTaskInactive) {
+                const message = '该任务已停用，无法继续分配参与人，请先启用任务后再操作。';
+                throw new TaskAssignConflictError('task_inactive', [message], liveSnapshot, message);
+            }
+            if (task.maxAssignments && toInsertUids.length > 0 && liveCurrentAssignments + toInsertUids.length > task.maxAssignments) {
+                const remaining = Math.max(0, task.maxAssignments - liveCurrentAssignments);
+                const driftReasons = liveFingerprint !== expectation.previewFingerprint ? describeAssignPreviewDrift(expectation, liveSnapshot) : [];
+                const capMessage = `本次实际新增 ${toInsertUids.length} 人，分配后有效认领数将达到 ${liveCurrentAssignments + toInsertUids.length} 人，超过任务认领上限 ${task.maxAssignments} 人（当前剩余 ${remaining} 个名额）。系统未执行截断分配，请重新预检并核对名单。`;
+                const reasons = [...driftReasons, capMessage];
+                const summary =
+                    driftReasons.length > 0
+                        ? `确认前任务人数或上限已变化，且本次新增超出认领上限（剩余 ${remaining} 个名额）。系统未执行截断分配，请重新核对名单。`
+                        : capMessage;
+                throw new TaskAssignConflictError('capacity_exceeded', reasons, liveSnapshot, summary);
+            }
+            if (liveFingerprint !== expectation.previewFingerprint) {
+                const reasons = describeAssignPreviewDrift(expectation, liveSnapshot);
+                throw new TaskAssignConflictError(
+                    'preview_stale',
+                    reasons,
+                    liveSnapshot,
+                    `确认前任务状态或名单已变化，请核对最新预检结果后再确认分配：${reasons.join(' ')}`,
+                );
+            }
+        } else {
+            if (mustCheckActive && isTaskInactive) {
+                throw new ValidationError('tid', null, localizedErrorText`该任务已停用，无法继续分配参与人，请先启用任务后再操作。`);
+            }
+            if (task.maxAssignments && toInsertUids.length > 0 && currentCount! + toInsertUids.length > task.maxAssignments) {
                 throw new ValidationError('tid', null, localizedErrorText`该任务认领数已满`);
             }
+        }
+
+        if (!uniqueUids.length) {
+            return {
+                total: 0,
+                created: 0,
+                upgraded: 0,
+                unchanged: 0,
+                assignmentIds: [],
+                ...(currentCount !== null ? { currentAssignments: currentCount } : {}),
+            };
         }
 
         for (let offset = 0; offset < toUpgrade.length; offset += BATCH_WRITE_CHUNK_SIZE) {
@@ -353,14 +644,18 @@ async function assignTasksBatch(
             total: uniqueUids.length,
             created: newDocs.length,
             upgraded: toUpgrade.length,
-            unchanged: existingByUid.size - toUpgrade.length,
+            unchanged: alreadyAdminCount,
             assignmentIds,
+            ...(currentCount !== null ? { currentAssignments: currentCount + newDocs.length } : {}),
         };
     });
 }
 
 async function assignInsideTask(task: StoredTask, userId: number, assignedBy: number, note: string): Promise<ObjectId> {
     const { domainId, _id: taskId } = task;
+    if (assignedBy === 0 && resolveTaskAssignMode(task) === 'admin_only') {
+        throw new ValidationError('tid', null, localizedErrorText`该任务仅允许管理员指定参与，不支持自行认领`);
+    }
     const existing = await assignmentsColl.findOne({
         domainId,
         taskId,
@@ -1165,6 +1460,7 @@ export const taskModel = {
     // assignment
     assignTask,
     assignTasksBatch,
+    previewTaskAssignments,
     cancelAssignment,
     getUserAssignments,
     getTaskAssignments,

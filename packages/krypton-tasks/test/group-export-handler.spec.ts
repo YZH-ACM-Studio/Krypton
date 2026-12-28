@@ -45,6 +45,9 @@ const taskModel = {
 };
 
 const userBindModel = {
+    async listSchools() {
+        return [{ _id: schoolId, name: '本校' }];
+    },
     async listStudents() {
         return { docs: [42, 7, 55].map((boundUserId) => ({ boundUserId })) };
     },
@@ -101,10 +104,13 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 ProblemModel: {},
                 requireAuthToken: async () => ({}),
                 Types,
+                localizedErrorText: (strings: TemplateStringsArray, ...values: unknown[]) =>
+                    strings.reduce((acc, part, idx) => acc + part + (idx < values.length ? String(values[idx]) : ''), ''),
                 UserModel: {
                     getList: async () => ({
                         7: { _id: 7, uname: 'seven' },
                         42: { _id: 42, uname: 'forty-two' },
+                        55: { _id: 55, uname: 'fifty-five' },
                     }),
                 },
                 ValidationError: class extends Error {},
@@ -217,7 +223,7 @@ describe('task batch writes', () => {
             return new ObjectId();
         });
         const instance = new AdminTasksAssignHandler();
-        instance.user = { _id: 2 };
+        instance.user = { _id: 2, hasPriv: (priv: number) => priv === 1 };
         const job = instance.postBatch({ domainId: 'school' }, taskId, 'school', schoolId.toHexString());
         expect(await captureFailure(job)).to.equal(error);
         expect(assign.mock.calls.map((call) => call.arguments[2])).to.deep.equal([42, 7]);

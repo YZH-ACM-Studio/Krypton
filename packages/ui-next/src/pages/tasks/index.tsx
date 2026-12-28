@@ -54,6 +54,7 @@ interface TaskAccess {
 }
 
 type AdmissionMode = 'auto' | 'quota';
+type TaskAssignMode = 'self_or_admin' | 'admin_only';
 
 interface TaskDoc {
   _id: string;
@@ -63,6 +64,7 @@ interface TaskDoc {
   tags: string[];
   graph: TaskGraph;
   access: TaskAccess;
+  assignMode?: TaskAssignMode;
   isActive: boolean;
   startDate: string | null;
   endDate: string | null;
@@ -145,7 +147,7 @@ function countdownNoticeFor(
   const day = 24 * 60 * 60 * 1000;
 
   if (!claimed) {
-    if (!task.isActive) return null;
+    if (!task.isActive || task.assignMode === 'admin_only') return null;
     if (claimStart !== null && now < claimStart) {
       if (claimStart - now <= 7 * day) return { label: '距认领开始', target: claimStart, tone: 'info' };
       return null;
@@ -167,7 +169,7 @@ function countdownNoticeFor(
   return null;
 }
 
-type ClaimStateKind = 'claimed' | 'open' | 'upcoming' | 'closed' | 'inactive';
+type ClaimStateKind = 'claimed' | 'open' | 'upcoming' | 'closed' | 'inactive' | 'admin_only';
 
 function claimStateFor(
   task: TaskDoc,
@@ -185,6 +187,20 @@ function claimStateFor(
   }
   if (!task.isActive) {
     return { kind: 'inactive', canClaim: false, buttonText: '任务已停用', detail: '任务已停用' };
+  }
+  if (task.assignMode === 'admin_only') {
+    return {
+      kind: 'admin_only',
+      canClaim: false,
+      badge: (
+        <Badge variant="outline" tone="neutral" size="sm">
+          <Lock className="size-3" />
+          仅管理员指定
+        </Badge>
+      ),
+      buttonText: '仅管理员指定',
+      detail: '该任务由管理员指定参与，不支持自行认领；由管理员分配后将直接生效。',
+    };
   }
   const start = timeMs(task.claimStartAt);
   const end = timeMs(task.claimEndAt);
@@ -261,11 +277,15 @@ function TaskTimeBlock({
         icon={Clock}
         label="认领"
         value={
-          <>
-            {task.claimStartAt ? <DateTime value={task.claimStartAt} mode="datetime" /> : '不限开始'}
-            {' - '}
-            {task.claimEndAt ? <DateTime value={task.claimEndAt} mode="datetime" /> : '不限截止'}
-          </>
+          task.assignMode === 'admin_only' ? (
+            '仅管理员指定参与（不支持自行认领）'
+          ) : (
+            <>
+              {task.claimStartAt ? <DateTime value={task.claimStartAt} mode="datetime" /> : '不限开始'}
+              {' - '}
+              {task.claimEndAt ? <DateTime value={task.claimEndAt} mode="datetime" /> : '不限截止'}
+            </>
+          )
         }
       />
       {assignedAt && <TimeRow icon={UserCheck} label="已认领" value={<DateTime value={assignedAt} mode="datetime" />} />}
@@ -615,7 +635,7 @@ export function TaskCenterPage() {
       if (earliest === null || at < earliest) earliest = at;
     };
     for (const task of tasks) {
-      if (assignmentMap[task._id] || !task.isActive) continue;
+      if (assignmentMap[task._id] || !task.isActive || task.assignMode === 'admin_only') continue;
       const start = timeMs(task.claimStartAt);
       if (start !== null && claimBoundaryNow < start) {
         consider(start);
@@ -965,7 +985,7 @@ export function TaskDetailPage() {
               {' - '}
               {task.endDate ? <DateTime value={task.endDate} mode="datetime" /> : '不限截止'}
             </span>
-            {!assignment && <span>· {claimState.detail}</span>}
+            {!assignment && claimState.kind !== 'admin_only' && <span>· {claimState.detail}</span>}
             {task.maxAssignments && (
               <span>
                 · 名额 {task.currentAssignments}/{task.maxAssignments}
@@ -995,7 +1015,7 @@ export function TaskDetailPage() {
                 </Button>
               </form>
             )}
-            {!assignment && !claimState.canClaim && (
+            {!assignment && !claimState.canClaim && claimState.kind !== 'admin_only' && (
               <Button type="button" size="sm" variant="secondary" disabled>
                 {claimState.buttonText}
               </Button>
@@ -1013,7 +1033,9 @@ export function TaskDetailPage() {
         }
       />
 
-      {!assignment && !claimState.canClaim && <Alert tone="warning">{claimState.detail}</Alert>}
+      {!assignment && !claimState.canClaim && (
+        <Alert tone={claimState.kind === 'admin_only' ? 'info' : 'warning'}>{claimState.detail}</Alert>
+      )}
 
       {assignment && (
         <Panel>
@@ -1099,7 +1121,11 @@ export function TaskDetailPage() {
                       <p className="text-xs text-fg-subtle">{selectedResult.details || `${selectedResult.current} / ${selectedResult.target}`}</p>
                     </>
                   ) : (
-                    <p className="text-xs text-fg-subtle">尚未评估，认领后会自动检查</p>
+                    <p className="text-xs text-fg-subtle">
+                      {!assignment && task.assignMode === 'admin_only'
+                        ? '尚未参与，由管理员指定分配后会自动检查'
+                        : '尚未评估，认领后会自动检查'}
+                    </p>
                   )}
                 </>
               ) : (
@@ -1112,8 +1138,17 @@ export function TaskDetailPage() {
             <div className="flex flex-col gap-2 text-sm">
               <Row icon={Calendar} label="统计开始" value={task.startDate ? <DateTime value={task.startDate} mode="datetime" /> : '不限'} />
               <Row icon={Calendar} label="统计截止" value={task.endDate ? <DateTime value={task.endDate} mode="datetime" /> : '不限'} />
-              <Row icon={Clock} label="认领开始" value={task.claimStartAt ? <DateTime value={task.claimStartAt} mode="datetime" /> : '不限'} />
-              <Row icon={Clock} label="认领截止" value={task.claimEndAt ? <DateTime value={task.claimEndAt} mode="datetime" /> : '不限'} />
+              <Row
+                icon={UserCheck}
+                label="参与方式"
+                value={task.assignMode === 'admin_only' ? '仅管理员指定' : '允许自行认领 / 管理员分配'}
+              />
+              {task.assignMode !== 'admin_only' && (
+                <>
+                  <Row icon={Clock} label="认领开始" value={task.claimStartAt ? <DateTime value={task.claimStartAt} mode="datetime" /> : '不限'} />
+                  <Row icon={Clock} label="认领截止" value={task.claimEndAt ? <DateTime value={task.claimEndAt} mode="datetime" /> : '不限'} />
+                </>
+              )}
               <Row icon={Trophy} label="完成模式" value={task.admissionMode === 'quota' ? '配额制（候选池）' : '自动'} />
               <Row
                 icon={Lock}

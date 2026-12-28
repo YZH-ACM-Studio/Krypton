@@ -43,6 +43,7 @@ import {
     PRIV,
     ProblemModel,
     requireAuthToken,
+    resolveStaffSchoolScope,
     Types,
     UserModel,
     ValidationError,
@@ -65,10 +66,32 @@ import {
     parseCaccYear,
 } from './cacc';
 import { assignmentsColl, caccScoreColl, cspScoreColl, gpltScoreColl, patScoreColl, tasksColl } from './db';
-import { taskModel, TaskAssignmentTransitionError } from './model';
+import { taskModel, TaskAssignConflictError, TaskAssignmentTransitionError } from './model';
 import { createTaskBatchCache, isLivePreset, listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
 import { buildTaskStatsCsv, defaultTaskGroupName } from './stats-export';
-import type { AdmissionMode, GpltLevel, PatLevel, PatSeason, StoredTask, TaskAccess, TaskAssignmentDoc, TaskDoc, TaskGraph, TaskGraphEdge, TaskGraphNode } from './types';
+import type {
+    AdmissionMode,
+    GpltLevel,
+    PatLevel,
+    PatSeason,
+    StoredTask,
+    TaskAccess,
+    TaskAssignCommitExpectation,
+    TaskAssignCommitResult,
+    TaskAssignGroupEligibility,
+    TaskAssignMode,
+    TaskAssignPreviewParticipant,
+    TaskAssignPreviewResult,
+    TaskAssignSkippedItem,
+    TaskAssignSkippedSummary,
+    TaskAssignSkipReasonCode,
+    TaskAssignStudentSearchItem,
+    TaskAssignmentDoc,
+    TaskDoc,
+    TaskGraph,
+    TaskGraphEdge,
+    TaskGraphNode,
+} from './types';
 import { emptyTaskGraph } from './types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -193,6 +216,22 @@ function parseTaskGraphJson(json: string): TaskGraph {
 
 function parseAdmissionMode(s: string | undefined): AdmissionMode {
     return s === 'quota' ? 'quota' : 'auto';
+}
+
+function readTaskAssignMode(task: Pick<StoredTask, 'assignMode'> | null | undefined): TaskAssignMode {
+    if (task?.assignMode === undefined) return 'self_or_admin';
+    if (task.assignMode === 'self_or_admin' || task.assignMode === 'admin_only') return task.assignMode;
+    throw new ValidationError('assignMode', null, localizedErrorText`任务参与方式配置无效`);
+}
+
+function parseAssignModeInput(value: string | undefined): TaskAssignMode | undefined {
+    if (value === undefined || value === '') return undefined;
+    if (value === 'self_or_admin' || value === 'admin_only') return value;
+    throw new ValidationError('assignMode', null, localizedErrorText`任务参与方式无效，请选择允许自行认领或仅管理员指定`);
+}
+
+function isTaskAssignConflictError(error: unknown): error is TaskAssignConflictError {
+    return typeof TaskAssignConflictError === 'function' && error instanceof TaskAssignConflictError;
 }
 
 interface TaskGroupActor {
@@ -548,7 +587,7 @@ async function resolveTaskParamRefs(domainId: string, graph: TaskGraph) {
 
 type TaskStudent = Awaited<ReturnType<typeof userBindModel.findStudentByUserId>>;
 type AssignmentSummary = Pick<TaskAssignmentDoc, 'status' | 'assignedAt'>;
-type TaskOrder = Pick<TaskDoc, '_id' | 'title' | 'claimStartAt' | 'claimEndAt' | 'isActive'>;
+type TaskOrder = Pick<TaskDoc, '_id' | 'title' | 'claimStartAt' | 'claimEndAt' | 'isActive' | 'assignMode'>;
 
 function taskAudience(student: TaskStudent): Filter<StoredTask> {
     const rules: Filter<StoredTask>[] = [{ 'access.type': 'public' }];
@@ -568,6 +607,7 @@ async function matchesAudience(task: StoredTask, student: TaskStudent) {
 function taskCenterRank(task: TaskOrder, assignment: AssignmentSummary | undefined, now: Date) {
     if (assignment) return assignment.status === 'completed' ? 4 : 1;
     if (!task.isActive) return 5;
+    if (task.assignMode === 'admin_only') return 3;
     if (task.claimStartAt && task.claimStartAt > now) return 2;
     if (task.claimEndAt && task.claimEndAt < now) return 3;
     return 0;
@@ -590,7 +630,7 @@ async function taskCenterPage(domainId: string, uid: number, scope: Filter<Store
     const filter = { $and: [scope, taskSearch(q, tag, true)] };
     const [headers, assignments, tags] = await Promise.all([
         tasksColl.find({ domainId, ...filter })
-            .project<TaskOrder>({ title: 1, claimStartAt: 1, claimEndAt: 1, isActive: 1 }).sort({ _id: -1 }).toArray(),
+            .project<TaskOrder>({ title: 1, claimStartAt: 1, claimEndAt: 1, isActive: 1, assignMode: 1 }).sort({ _id: -1 }).toArray(),
         assignmentsColl.find({ domainId, userId: uid, status: { $ne: 'cancelled' } })
             .project<AssignmentSummary & { taskId: ObjectId }>({ _id: 0, taskId: 1, status: 1, assignedAt: 1 }).toArray(),
         tasksColl.distinct('tags', { domainId, ...scope }),
@@ -745,6 +785,9 @@ class TaskDetailHandler extends Handler {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         await taskModel.assignTask(domainId, tid, this.user._id, 0, '', async (task) => {
             if (!task.isActive) throw new ValidationError('tid', null, localizedErrorText`任务已停用`);
+            if (readTaskAssignMode(task) === 'admin_only') {
+                throw new ValidationError('tid', null, localizedErrorText`该任务仅允许管理员指定参与，不支持自行认领`);
+            }
             if (!canManageAllTasks(this.user) && task.access.type !== 'public') {
                 const student = await userBindModel.findStudentByUserId(domainId, this.user._id);
                 if (!(await matchesAudience(task, student))) throw new ValidationError('tid', null, localizedErrorText`无权认领此任务`);
@@ -935,6 +978,7 @@ export class AdminTasksEditHandler extends Handler {
     @param('countsAsStay', Types.Boolean, true)
     @param('admissionMode', Types.String, true)
     @param('quota', Types.Int, true)
+    @param('assignMode', Types.String, true)
     async post(
         { domainId: _domainId }: { domainId: string },
         tid: ObjectId | undefined,
@@ -952,10 +996,12 @@ export class AdminTasksEditHandler extends Handler {
         countsAsStay: boolean,
         admissionMode: string,
         quota: number,
+        assignMode?: string,
     ) {
         const authoritativeDomainId = String(this.domain?._id);
         ProblemModel.assertProblemAclDomain(this.user as any, authoritativeDomainId);
         const mode = parseAdmissionMode(admissionMode);
+        const parsedAssignMode = parseAssignModeInput(assignMode);
         const data: Partial<TaskDoc> = {
             title,
             description: description || '',
@@ -971,6 +1017,7 @@ export class AdminTasksEditHandler extends Handler {
             countsAsStay: !!countsAsStay,
             admissionMode: mode,
             quota: mode === 'quota' && quota && quota > 0 ? quota : null,
+            ...(parsedAssignMode !== undefined ? { assignMode: parsedAssignMode } : tid ? {} : { assignMode: 'self_or_admin' as const }),
         };
         const problemIds = Array.from(collectTaskParamRefs(data.graph as TaskGraph).problemIds);
         if (tid) {
@@ -995,8 +1042,14 @@ export class AdminTasksEditHandler extends Handler {
                     graph: existing.graph,
                     admissionMode: existing.admissionMode,
                     quota: existing.quota,
+                    assignMode: readTaskAssignMode(existing),
                 },
-                after: { graph: data.graph, admissionMode: data.admissionMode, quota: data.quota },
+                after: {
+                    graph: data.graph,
+                    admissionMode: data.admissionMode,
+                    quota: data.quota,
+                    assignMode: parsedAssignMode ?? readTaskAssignMode(existing),
+                },
                 reason: '',
             });
             await taskModel.updateTask(authoritativeDomainId, tid, data);
@@ -1034,6 +1087,27 @@ async function runTaskBatch<T extends number | ObjectId>(
 }
 
 const STUDENT_BATCH_PAGE_SIZE = 1000;
+const ASSIGN_PREVIEW_PARTICIPANT_LIMIT = 200;
+const ASSIGN_PREVIEW_SKIPPED_ITEM_LIMIT = 50;
+const ASSIGN_LOOKUP_CHUNK_SIZE = 1000;
+
+const ASSIGN_SKIP_REASON_LABELS: Record<TaskAssignSkipReasonCode, string> = {
+    invalid_uid: 'UID 格式无效',
+    user_not_found: 'OJ 账号不存在',
+    user_inactive: '账号已停用或无访问权限',
+    user_not_in_domain: '账号未加入当前域',
+    out_of_scope: '不在你当前可管理的学校范围内',
+    unbound_student: '学生尚未绑定 OJ 账号',
+};
+
+const ASSIGN_SKIP_REASON_ORDER: readonly TaskAssignSkipReasonCode[] = [
+    'unbound_student',
+    'out_of_scope',
+    'user_not_found',
+    'user_inactive',
+    'user_not_in_domain',
+    'invalid_uid',
+];
 
 async function listAllBoundStudentUids(
     domainId: string,
@@ -1073,6 +1147,676 @@ async function listAllBoundStudentUids(
     return uids;
 }
 
+async function listAllStudentsInScope(
+    domainId: string,
+    scopeFilter: { groupId: ObjectId } | { schoolId: ObjectId },
+): Promise<Array<{ _id?: ObjectId; schoolId?: ObjectId; studentId?: string; realName?: string; boundUserId?: number | null }>> {
+    const rows: Array<{ _id?: ObjectId; schoolId?: ObjectId; studentId?: string; realName?: string; boundUserId?: number | null }> = [];
+    let skip = 0;
+    for (;;) {
+        const page = await userBindModel.listStudents(domainId, {
+            ...scopeFilter,
+            skip,
+            limit: STUDENT_BATCH_PAGE_SIZE,
+        });
+        const docs = page.docs || [];
+        const total = typeof page.total === 'number' ? page.total : null;
+        if (!docs.length) {
+            if (total !== null && skip < total) {
+                throw new ValidationError('selection', null, localizedErrorText`目标学生列表未完整返回，请重试预检或分配`);
+            }
+            break;
+        }
+        rows.push(...docs);
+        skip += docs.length;
+        if (total !== null) {
+            if (skip >= total) break;
+        } else if (docs.length < STUDENT_BATCH_PAGE_SIZE) {
+            break;
+        }
+    }
+    return rows;
+}
+
+interface ParsedTaskAssignSelection {
+    rawUids: number[];
+    invalidUids: string[];
+    groupIds: ObjectId[];
+    schoolIds: ObjectId[];
+}
+
+function parseSchoolIdList(field: string, raw: unknown): ObjectId[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) {
+        throw new ValidationError(field, null, localizedErrorText`学校参数格式无效`);
+    }
+    const seen = new Set<string>();
+    const out: ObjectId[] = [];
+    for (const item of raw) {
+        if (typeof item !== 'string') {
+            throw new ValidationError(field, null, localizedErrorText`学校参数格式无效`);
+        }
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (!ObjectId.isValid(trimmed) || new ObjectId(trimmed).toHexString() !== trimmed.toLowerCase()) {
+            throw new ValidationError(field, null, localizedErrorText`学校参数格式无效`);
+        }
+        const id = new ObjectId(trimmed);
+        const hex = id.toHexString();
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        out.push(id);
+    }
+    return out;
+}
+
+function parseTaskAssignSelection(raw: unknown): ParsedTaskAssignSelection {
+    let parsed: unknown = raw;
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return { rawUids: [], invalidUids: [], groupIds: [], schoolIds: [] };
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch {
+            throw new ValidationError('selection', null, localizedErrorText`参与人选择参数不是有效的 JSON 格式`);
+        }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new ValidationError('selection', null, localizedErrorText`参与人选择参数无效`);
+    }
+    const input = parsed as Record<string, unknown>;
+    const rawUids: number[] = [];
+    const invalidUids: string[] = [];
+
+    const rawUidsField: unknown = input.uids;
+    if (rawUidsField !== undefined) {
+        const tokens: unknown[] = Array.isArray(rawUidsField)
+            ? rawUidsField
+            : typeof rawUidsField === 'string'
+              ? rawUidsField.split(/[\s,，;；]+/).filter(Boolean)
+              : (() => {
+                    throw new ValidationError('selection', null, localizedErrorText`用户 UID 列表格式无效`);
+                })();
+        for (const token of tokens) {
+            if (typeof token === 'number') {
+                if (Number.isSafeInteger(token) && token > 0) rawUids.push(token);
+                else invalidUids.push(String(token));
+            } else if (typeof token === 'string') {
+                const trimmed = token.trim();
+                if (!trimmed) continue;
+                if (/^[1-9]\d*$/.test(trimmed)) {
+                    const num = Number(trimmed);
+                    if (Number.isSafeInteger(num) && num > 0) {
+                        rawUids.push(num);
+                        continue;
+                    }
+                }
+                invalidUids.push(trimmed);
+            } else if (token !== null && token !== undefined) {
+                invalidUids.push(String(token));
+            }
+        }
+    }
+
+    const groupIds = input.groupIds === undefined ? [] : parseGroupIdList('groupIds', input.groupIds as string[]);
+    const schoolIds = parseSchoolIdList('schoolIds', input.schoolIds);
+    return { rawUids, invalidUids, groupIds, schoolIds };
+}
+
+async function resolveAssignSchoolScope(
+    domainId: string,
+    actor: TaskGroupActor,
+    schools: ReadonlyArray<{ _id: ObjectId; name: string; staffUids?: number[] }>,
+): Promise<{ unrestricted: boolean; allowedSchoolIds: Set<string> | null }> {
+    const unrestricted = typeof actor.hasPriv === 'function' && actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+    if (unrestricted) return { unrestricted: true, allowedSchoolIds: null };
+    if (typeof resolveStaffSchoolScope === 'function') {
+        const scope = await resolveStaffSchoolScope(domainId, actor, { schools: schools as any });
+        return { unrestricted: false, allowedSchoolIds: new Set(scope.map((id) => id.toHexString())) };
+    }
+    const existing = new Set(schools.map((s) => objectIdHex(s._id)));
+    const allowed = new Set<string>();
+    for (const id of actor.parentSchoolId || []) {
+        const hex = objectIdHex(id);
+        if (hex && existing.has(hex)) allowed.add(hex);
+    }
+    for (const school of schools) {
+        if (school.staffUids?.includes(actor._id)) allowed.add(objectIdHex(school._id));
+    }
+    return { unrestricted: false, allowedSchoolIds: allowed };
+}
+
+async function batchGetUsers(domainId: string, uids: readonly number[]): Promise<Record<number, any>> {
+    const out: Record<number, any> = {};
+    for (let offset = 0; offset < uids.length; offset += ASSIGN_LOOKUP_CHUNK_SIZE) {
+        const slice = uids.slice(offset, offset + ASSIGN_LOOKUP_CHUNK_SIZE);
+        const chunk = await UserModel.getList(domainId, slice);
+        Object.assign(out, chunk);
+    }
+    return out;
+}
+
+async function batchGetStudentsByUids(domainId: string, uids: readonly number[]): Promise<Map<number, any>> {
+    const out = new Map<number, any>();
+    if (!uids.length || typeof userBindModel.findStudentsByUserIds !== 'function') return out;
+    for (let offset = 0; offset < uids.length; offset += ASSIGN_LOOKUP_CHUNK_SIZE) {
+        const slice = uids.slice(offset, offset + ASSIGN_LOOKUP_CHUNK_SIZE);
+        const chunk = await userBindModel.findStudentsByUserIds(domainId, slice);
+        for (const uid of slice) {
+            const st = chunk[String(uid)];
+            if (st) out.set(uid, st);
+        }
+    }
+    return out;
+}
+
+function classifyUserAvailability(udoc: any, uid: number): TaskAssignSkipReasonCode | null {
+    if (!udoc || udoc._id !== uid) return 'user_not_found';
+    if (typeof udoc.priv === 'number' && (udoc.priv & PRIV.PRIV_USER_PROFILE) === 0) return 'user_inactive';
+    if (udoc.role === 'guest') return 'user_not_in_domain';
+    return null;
+}
+
+interface ExpandedTaskAssignTargets {
+    selectedUids: number[];
+    duplicateInputCount: number;
+    sourceCountByUid: Map<number, number>;
+    userByUid: Record<number, any>;
+    studentByUid: Map<number, any>;
+    schoolNameById: Map<string, string>;
+    skippedTotal: number;
+    skippedSummary: TaskAssignSkippedSummary[];
+    skippedItems: TaskAssignSkippedItem[];
+    skippedItemsTruncated: boolean;
+    skippedSignature: string[];
+    groupEligibility: TaskAssignGroupEligibility;
+}
+
+async function expandTaskAssignTargets(
+    domainId: string,
+    actor: TaskGroupActor,
+    parsed: ParsedTaskAssignSelection,
+): Promise<ExpandedTaskAssignTargets> {
+    const schools = (await userBindModel.listSchools(domainId)) as Array<{ _id: ObjectId; name: string; staffUids?: number[] }>;
+    const schoolById = new Map<string, { _id: ObjectId; name: string; staffUids?: number[] }>();
+    const schoolNameById = new Map<string, string>();
+    for (const s of schools) {
+        const hex = objectIdHex(s._id);
+        schoolById.set(hex, s);
+        schoolNameById.set(hex, s.name);
+    }
+
+    const { unrestricted, allowedSchoolIds } = await resolveAssignSchoolScope(domainId, actor, schools);
+
+    if (parsed.groupIds.length > 0) {
+        await assertGroupsAttachable(domainId, actor, {
+            field: 'groupIds',
+            previous: [],
+            next: parsed.groupIds,
+            unrestricted,
+        });
+    }
+
+    for (const schoolId of parsed.schoolIds) {
+        const hex = schoolId.toHexString();
+        const school = schoolById.get(hex);
+        if (!school) {
+            throw new ValidationError('schoolIds', null, localizedErrorText`所选学校不存在或不属于当前域`);
+        }
+        if (!unrestricted && (!allowedSchoolIds || !allowedSchoolIds.has(hex))) {
+            throw new ValidationError(
+                'schoolIds',
+                null,
+                localizedErrorText`你无权按学校「${school.name}」批量分配任务，只能选择所属学校`,
+            );
+        }
+    }
+
+    const sourceCountByUid = new Map<number, number>();
+    const studentFromRosterByUid = new Map<number, any>();
+    const unboundByKey = new Map<string, { studentId: string }>();
+    let rawUidEntries = 0;
+
+    const recordCandidateUid = (uid: number) => {
+        rawUidEntries += 1;
+        sourceCountByUid.set(uid, (sourceCountByUid.get(uid) || 0) + 1);
+    };
+
+    for (const uid of parsed.rawUids) {
+        recordCandidateUid(uid);
+    }
+
+    for (const groupId of parsed.groupIds) {
+        const rows = await listAllStudentsInScope(domainId, { groupId });
+        const seenInGroup = new Set<number>();
+        for (const student of rows) {
+            if (typeof student.boundUserId === 'number' && Number.isSafeInteger(student.boundUserId) && student.boundUserId > 0) {
+                if (!seenInGroup.has(student.boundUserId)) {
+                    seenInGroup.add(student.boundUserId);
+                    recordCandidateUid(student.boundUserId);
+                }
+                if (!studentFromRosterByUid.has(student.boundUserId)) {
+                    studentFromRosterByUid.set(student.boundUserId, student);
+                }
+            } else {
+                const key = student._id ? objectIdHex(student._id) : `${objectIdHex(student.schoolId)}:${student.studentId || ''}`;
+                if (!unboundByKey.has(key)) {
+                    unboundByKey.set(key, { studentId: String(student.studentId || '') });
+                }
+            }
+        }
+    }
+
+    for (const schoolId of parsed.schoolIds) {
+        const rows = await listAllStudentsInScope(domainId, { schoolId });
+        const seenInSchool = new Set<number>();
+        for (const student of rows) {
+            if (typeof student.boundUserId === 'number' && Number.isSafeInteger(student.boundUserId) && student.boundUserId > 0) {
+                if (!seenInSchool.has(student.boundUserId)) {
+                    seenInSchool.add(student.boundUserId);
+                    recordCandidateUid(student.boundUserId);
+                }
+                if (!studentFromRosterByUid.has(student.boundUserId)) {
+                    studentFromRosterByUid.set(student.boundUserId, student);
+                }
+            } else {
+                const key = student._id ? objectIdHex(student._id) : `${objectIdHex(student.schoolId)}:${student.studentId || ''}`;
+                if (!unboundByKey.has(key)) {
+                    unboundByKey.set(key, { studentId: String(student.studentId || '') });
+                }
+            }
+        }
+    }
+
+    const candidateUids = Array.from(sourceCountByUid.keys()).sort((a, b) => a - b);
+    const duplicateInputCount = Math.max(0, rawUidEntries - candidateUids.length);
+    const missingStudentLookupUids = candidateUids.filter((uid) => !studentFromRosterByUid.has(uid));
+
+    const [userByUid, lookedUpStudents] = await Promise.all([
+        batchGetUsers(domainId, candidateUids),
+        batchGetStudentsByUids(domainId, missingStudentLookupUids),
+    ]);
+    const studentByUid = new Map<number, any>(studentFromRosterByUid);
+    for (const [uid, student] of lookedUpStudents.entries()) {
+        studentByUid.set(uid, student);
+    }
+
+    const skippedCounts = new Map<TaskAssignSkipReasonCode, number>();
+    const skippedItems: TaskAssignSkippedItem[] = [];
+    let skippedItemsTruncated = false;
+
+    const addSkipped = (code: TaskAssignSkipReasonCode, displayLabel: string, uid?: number) => {
+        skippedCounts.set(code, (skippedCounts.get(code) || 0) + 1);
+        if (skippedItems.length < ASSIGN_PREVIEW_SKIPPED_ITEM_LIMIT) {
+            skippedItems.push({
+                code,
+                label: ASSIGN_SKIP_REASON_LABELS[code],
+                ...(uid !== undefined ? { uid } : {}),
+                displayLabel,
+            });
+        } else {
+            skippedItemsTruncated = true;
+        }
+    };
+
+    for (const rawInvalid of parsed.invalidUids) {
+        addSkipped('invalid_uid', `输入项「${rawInvalid.slice(0, 32)}」`);
+    }
+    for (const unbound of unboundByKey.values()) {
+        addSkipped('unbound_student', unbound.studentId ? `未绑定学生（学号 ${unbound.studentId}）` : '未绑定学生档案');
+    }
+
+    const selectedUids: number[] = [];
+    for (const uid of candidateUids) {
+        const udoc = userByUid[uid];
+        const unavailableReason = classifyUserAvailability(udoc, uid);
+        if (unavailableReason) {
+            const label = udoc && udoc._id === uid && udoc.uname ? `${udoc.uname}（UID ${uid}）` : `UID ${uid}`;
+            addSkipped(unavailableReason, label, uid);
+            continue;
+        }
+        if (!unrestricted) {
+            const student = studentByUid.get(uid);
+            const studentSchoolHex = student?.schoolId ? objectIdHex(student.schoolId) : '';
+            if (!student || !studentSchoolHex || !allowedSchoolIds || !allowedSchoolIds.has(studentSchoolHex)) {
+                addSkipped('out_of_scope', `UID ${uid}`, uid);
+                continue;
+            }
+        }
+        selectedUids.push(uid);
+    }
+
+    const skippedSummary: TaskAssignSkippedSummary[] = [];
+    let skippedTotal = 0;
+    for (const code of ASSIGN_SKIP_REASON_ORDER) {
+        const count = skippedCounts.get(code) || 0;
+        if (count > 0) {
+            skippedSummary.push({ code, label: ASSIGN_SKIP_REASON_LABELS[code], count });
+            skippedTotal += count;
+        }
+    }
+    const skippedSignature = skippedSummary.map((item) => `${item.code}:${item.count}`).sort();
+
+    // Read-only group creation eligibility summary (consumed by TASK.2 without creating groups in TASK.1).
+    let unboundInSelection = 0;
+    const selectionSchools = new Set<string>();
+    for (const uid of selectedUids) {
+        const student = studentByUid.get(uid);
+        const sid = student?.schoolId ? objectIdHex(student.schoolId) : '';
+        if (!student || !sid) {
+            unboundInSelection += 1;
+        } else {
+            selectionSchools.add(sid);
+        }
+    }
+    const allBound = selectedUids.length > 0 && unboundInSelection === 0;
+    const singleSchool = allBound && selectionSchools.size === 1;
+    const singleSchoolId = singleSchool ? Array.from(selectionSchools)[0] : null;
+    const groupEligibility: TaskAssignGroupEligibility = {
+        canCreateGroupPrivilege: unrestricted,
+        allBound,
+        unboundCount: unboundInSelection,
+        singleSchool,
+        schoolId: singleSchoolId,
+        schoolName: singleSchoolId ? schoolNameById.get(singleSchoolId) ?? null : null,
+        schoolCount: selectionSchools.size,
+        eligible: unrestricted && allBound && singleSchool,
+    };
+
+    return {
+        selectedUids,
+        duplicateInputCount,
+        sourceCountByUid,
+        userByUid,
+        studentByUid,
+        schoolNameById,
+        skippedTotal,
+        skippedSummary,
+        skippedItems,
+        skippedItemsTruncated,
+        skippedSignature,
+        groupEligibility,
+    };
+}
+
+async function buildTaskAssignPreview(
+    domainId: string,
+    tid: ObjectId,
+    actor: TaskGroupActor & { hasPerm(p: bigint): boolean },
+    rawSelection: unknown,
+): Promise<TaskAssignPreviewResult> {
+    const task = await taskModel.getTask(domainId, tid);
+    if (!task) throw taskNotFound();
+    if (!canModifyTask(actor, task)) throw taskNotFound();
+
+    const parsed = parseTaskAssignSelection(rawSelection);
+    const expanded = await expandTaskAssignTargets(domainId, actor, parsed);
+    const modelPreview = await taskModel.previewTaskAssignments(domainId, tid, expanded.selectedUids, expanded.skippedSignature);
+
+    const taskIsActive = modelPreview.task.isActive !== false;
+    const maxAssignments = modelPreview.maxAssignments;
+    const currentAssignments = modelPreview.currentAssignments;
+    const newClaimCount = modelPreview.newClaimCount;
+    const remainingCapacity = maxAssignments !== null ? Math.max(0, maxAssignments - currentAssignments) : null;
+    const projectedAssignments = currentAssignments + newClaimCount;
+    const remainingAfterAssign = maxAssignments !== null ? maxAssignments - projectedAssignments : null;
+    const exceedsMaxAssignments = maxAssignments !== null && newClaimCount > 0 && projectedAssignments > maxAssignments;
+    const overCapacityBy = exceedsMaxAssignments ? projectedAssignments - maxAssignments! : 0;
+
+    const blockingReasons: string[] = [];
+    if (!taskIsActive) {
+        blockingReasons.push('当前任务已停用，无法分配参与人，请先启用任务后再操作。');
+    }
+    if (modelPreview.selectedUids.length === 0) {
+        blockingReasons.push('本次选择没有可分配的有效学生，请调整参与人名单后再试。');
+    }
+    if (exceedsMaxAssignments) {
+        blockingReasons.push(
+            `本次实际新增 ${newClaimCount} 人，分配后有效认领数将达到 ${projectedAssignments} 人，超过任务认领上限 ${maxAssignments} 人（当前剩余 ${remainingCapacity} 个名额）。系统不会自动截断名单，请调整参与人或提高认领上限后再确认。`,
+        );
+    }
+
+    const previewSlice = modelPreview.selectedUids.slice(0, ASSIGN_PREVIEW_PARTICIPANT_LIMIT);
+    const participants: TaskAssignPreviewParticipant[] = previewSlice.map((uid) => {
+        const udoc = expanded.userByUid[uid];
+        const student = expanded.studentByUid.get(uid);
+        const sid = student?.schoolId ? objectIdHex(student.schoolId) : null;
+        return {
+            uid,
+            uname: udoc?.uname || `uid:${uid}`,
+            studentId: student?.studentId || '',
+            realName: student?.realName || '',
+            schoolId: sid,
+            schoolName: sid ? expanded.schoolNameById.get(sid) ?? null : null,
+            bound: !!student,
+            action: modelPreview.actionByUid.get(uid) || 'new',
+            currentStatus: modelPreview.statusByUid.get(uid) ?? null,
+            sourceCount: expanded.sourceCountByUid.get(uid) || 1,
+        };
+    });
+
+    return {
+        taskId: tid.toHexString(),
+        taskTitle: modelPreview.task.title,
+        taskIsActive,
+        assignMode: readTaskAssignMode(modelPreview.task),
+        admissionMode: modelPreview.task.admissionMode,
+        admissionQuota: modelPreview.task.admissionMode === 'quota' ? (modelPreview.task.quota ?? null) : null,
+        selectedUids: modelPreview.selectedUids,
+        selectedCount: modelPreview.selectedUids.length,
+        duplicateInputCount: expanded.duplicateInputCount,
+        alreadyAdminCount: modelPreview.alreadyAdminCount,
+        upgradeFromSelfClaimCount: modelPreview.upgradeFromSelfClaimCount,
+        alreadyParticipatingCount: modelPreview.alreadyAdminCount + modelPreview.upgradeFromSelfClaimCount,
+        newClaimCount,
+        completedInSelectionCount: modelPreview.completedInSelectionCount,
+        currentAssignments,
+        maxAssignments,
+        remainingCapacity,
+        projectedAssignments,
+        remainingAfterAssign,
+        exceedsMaxAssignments,
+        overCapacityBy,
+        participants,
+        participantsTruncated: modelPreview.selectedUids.length > ASSIGN_PREVIEW_PARTICIPANT_LIMIT,
+        skippedTotal: expanded.skippedTotal,
+        skippedSummary: expanded.skippedSummary,
+        skippedItems: expanded.skippedItems,
+        skippedItemsTruncated: expanded.skippedItemsTruncated,
+        canCommit: blockingReasons.length === 0,
+        blockingReasons,
+        previewFingerprint: modelPreview.previewFingerprint,
+        expectedCurrentAssignments: currentAssignments,
+        expectedMaxAssignments: maxAssignments,
+        groupEligibility: expanded.groupEligibility,
+    };
+}
+
+function parseExpectedMaxAssignments(raw: string | undefined): number | null | undefined {
+    if (raw === undefined) return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === 'null') return null;
+    if (/^[1-9]\d*$/.test(trimmed)) return Number(trimmed);
+    return undefined;
+}
+
+export class AdminTasksAssignStudentSearchHandler extends Handler {
+    async prepare() {
+        assertCanCreateTasks(this.user);
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('q', Types.String, true)
+    @param('limit', Types.Int, true)
+    async get({ domainId }: { domainId: string }, tid: ObjectId, q = '', limit = 20) {
+        const task = await taskModel.getTask(domainId, tid);
+        if (!task) throw taskNotFound();
+        if (!canModifyTask(this.user as any, task)) throw taskNotFound();
+
+        const cap = Math.min(50, Math.max(1, limit || 20));
+        const trimmed = (q || '').trim();
+        const schools = (await userBindModel.listSchools(domainId)) as Array<{ _id: ObjectId; name: string; staffUids?: number[] }>;
+        const schoolNameById = new Map<string, string>(schools.map((s) => [objectIdHex(s._id), s.name]));
+        const { unrestricted, allowedSchoolIds } = await resolveAssignSchoolScope(domainId, this.user, schools);
+
+        if (!unrestricted && (!allowedSchoolIds || allowedSchoolIds.size === 0)) {
+            this.response.type = 'application/json';
+            this.response.body = { results: [], scopeRestricted: true, noSchoolScope: true };
+            return;
+        }
+
+        const orderedUids: number[] = [];
+        const seenUids = new Set<number>();
+        const studentCache = new Map<number, any>();
+        const addUid = (uid: unknown) => {
+            if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0 || seenUids.has(uid)) return;
+            seenUids.add(uid);
+            orderedUids.push(uid);
+        };
+
+        if (!trimmed) {
+            if (unrestricted) {
+                const page = await userBindModel.listStudents(domainId, { boundOnly: true, limit: cap });
+                for (const st of page.docs || []) {
+                    if (st.boundUserId) {
+                        addUid(st.boundUserId);
+                        studentCache.set(st.boundUserId, st);
+                    }
+                }
+            } else {
+                const pages = await Promise.all(
+                    Array.from(allowedSchoolIds!).map((sid) =>
+                        userBindModel.listStudents(domainId, { schoolId: new ObjectId(sid), boundOnly: true, limit: cap }),
+                    ),
+                );
+                for (const page of pages) {
+                    for (const st of page.docs || []) {
+                        if (st.boundUserId) {
+                            addUid(st.boundUserId);
+                            studentCache.set(st.boundUserId, st);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (/^[1-9]\d*$/.test(trimmed)) {
+                const numericUid = Number(trimmed);
+                if (Number.isSafeInteger(numericUid) && typeof UserModel.getById === 'function') {
+                    const exactUser = await UserModel.getById(domainId, numericUid);
+                    if (exactUser && exactUser._id === numericUid) addUid(numericUid);
+                }
+            }
+            if (typeof UserModel.getByUname === 'function') {
+                const exactByUname = await UserModel.getByUname(domainId, trimmed);
+                if (exactByUname?._id) addUid(exactByUname._id);
+            }
+            if (typeof UserModel.getPrefixList === 'function') {
+                const prefixMatches = await UserModel.getPrefixList(domainId, trimmed, cap);
+                for (const u of prefixMatches || []) {
+                    if (u?._id) addUid(u._id);
+                }
+            }
+            if ((UserModel as any).coll && typeof (UserModel as any).coll.find === 'function') {
+                const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const subMatches = await (UserModel as any).coll
+                    .find({ unameLower: { $regex: escaped, $options: 'i' } }, { projection: { _id: 1 } })
+                    .limit(cap)
+                    .toArray();
+                for (const u of subMatches || []) {
+                    if (u?._id) addUid(u._id);
+                }
+            }
+            if (unrestricted) {
+                const studentPage = await userBindModel.listStudents(domainId, { boundOnly: true, query: trimmed, limit: cap });
+                for (const st of studentPage.docs || []) {
+                    if (st.boundUserId) {
+                        addUid(st.boundUserId);
+                        studentCache.set(st.boundUserId, st);
+                    }
+                }
+            } else {
+                const pages = await Promise.all(
+                    Array.from(allowedSchoolIds!).map((sid) =>
+                        userBindModel.listStudents(domainId, { schoolId: new ObjectId(sid), boundOnly: true, query: trimmed, limit: cap }),
+                    ),
+                );
+                for (const page of pages) {
+                    for (const st of page.docs || []) {
+                        if (st.boundUserId) {
+                            addUid(st.boundUserId);
+                            studentCache.set(st.boundUserId, st);
+                        }
+                    }
+                }
+            }
+        }
+
+        const missingStudentUids = orderedUids.filter((uid) => !studentCache.has(uid));
+        const [userByUid, extraStudents] = await Promise.all([
+            batchGetUsers(domainId, orderedUids),
+            batchGetStudentsByUids(domainId, missingStudentUids),
+        ]);
+        for (const [uid, st] of extraStudents.entries()) studentCache.set(uid, st);
+
+        const validUids: number[] = [];
+        for (const uid of orderedUids) {
+            if (validUids.length >= cap) break;
+            const udoc = userByUid[uid];
+            if (classifyUserAvailability(udoc, uid) !== null) continue;
+            if (!unrestricted) {
+                const st = studentCache.get(uid);
+                const sid = st?.schoolId ? objectIdHex(st.schoolId) : '';
+                if (!st || !sid || !allowedSchoolIds || !allowedSchoolIds.has(sid)) continue;
+            }
+            validUids.push(uid);
+        }
+
+        const existingAssignments = validUids.length
+            ? await taskModel.getTaskAssignments(domainId, tid, { userId: { $in: validUids }, status: { $ne: 'cancelled' } })
+            : [];
+        const existingByUid = new Map(existingAssignments.map((a) => [a.userId, a]));
+
+        const results: TaskAssignStudentSearchItem[] = validUids.map((uid) => {
+            const udoc = userByUid[uid];
+            const st = studentCache.get(uid);
+            const sid = st?.schoolId ? objectIdHex(st.schoolId) : null;
+            const existing = existingByUid.get(uid);
+            return {
+                uid,
+                uname: udoc?.uname || `uid:${uid}`,
+                studentId: st?.studentId || '',
+                realName: st?.realName || '',
+                schoolId: sid,
+                schoolName: sid ? schoolNameById.get(sid) ?? null : null,
+                bound: !!st,
+                existingStatus: existing?.status ?? null,
+                existingCanCancel: existing ? existing.canCancel : null,
+            };
+        });
+
+        this.response.type = 'application/json';
+        this.response.body = {
+            results,
+            scopeRestricted: !unrestricted,
+            noSchoolScope: false,
+        };
+    }
+}
+
+export class AdminTasksAssignPreviewHandler extends Handler {
+    async prepare() {
+        assertCanCreateTasks(this.user);
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('selection', Types.Any, true)
+    async post({ domainId }: { domainId: string }, tid: ObjectId, selection?: unknown) {
+        const preview = await buildTaskAssignPreview(domainId, tid, this.user as any, selection ?? {});
+        this.response.type = 'application/json';
+        this.response.body = preview;
+    }
+}
+
 export class AdminTasksAssignHandler extends Handler {
     async prepare() {
         assertCanCreateTasks(this.user);
@@ -1087,16 +1831,47 @@ export class AdminTasksAssignHandler extends Handler {
         }
         const assignments = await taskModel.getTaskAssignments(domainId, tid);
         const uids = Array.from(new Set(assignments.map((a) => a.userId)));
-        const udict = await UserModel.getList(domainId, uids);
-        const { schools, userGroups } = await loadTaskDirectoryCatalog(domainId);
+        const [udict, { schools, userGroups }, studentByUidMap] = await Promise.all([
+            UserModel.getList(domainId, uids),
+            loadTaskDirectoryCatalog(domainId),
+            uids.length && typeof userBindModel.findStudentsByUserIds === 'function'
+                ? userBindModel.findStudentsByUserIds(domainId, uids)
+                : Promise.resolve({} as Record<string, any>),
+        ]);
+        const unrestricted = typeof this.user.hasPriv === 'function' && this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        let assignableGroupIds: string[] | undefined;
+        if (typeof listAttachableGroups === 'function') {
+            const attachable = await listAttachableGroups(domainId, this.user, { unrestricted });
+            assignableGroupIds = attachable.map((view) => view._id);
+        }
+        let assignableSchoolIds: string[] | undefined;
+        if (unrestricted) {
+            assignableSchoolIds = (schools as Array<{ _id: ObjectId }>).map((s) => objectIdHex(s._id));
+        } else if (typeof resolveStaffSchoolScope === 'function') {
+            const scope = await resolveStaffSchoolScope(domainId, this.user, { schools: schools as any });
+            assignableSchoolIds = scope.map((id) => id.toHexString());
+        }
         this.response.template = 'admin_tasks_assign.html';
         this.response.body = {
             task,
             assignments,
             udict,
+            studentByUid: studentByUidMap,
             schools,
             userGroups,
+            assignableGroupIds,
+            assignableSchoolIds,
+            canAssignAnyUser: unrestricted,
+            canCreateUserGroup: unrestricted,
         };
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('selection', Types.Any, true)
+    async postPreview({ domainId }: { domainId: string }, tid: ObjectId, selection?: unknown) {
+        const preview = await buildTaskAssignPreview(domainId, tid, this.user as any, selection ?? {});
+        this.response.type = 'application/json';
+        this.response.body = preview;
     }
 
     @param('tid', Types.ObjectId)
@@ -1104,29 +1879,222 @@ export class AdminTasksAssignHandler extends Handler {
     @param('targetId', Types.String, true)
     @param('uid', Types.Int, true)
     @param('note', Types.String, true)
-    async postBatch({ domainId }: { domainId: string }, tid: ObjectId, scope: string, targetId: string, uid: number, note: string) {
+    @param('selection', Types.Any, true)
+    @param('previewFingerprint', Types.String, true)
+    @param('expectedCurrentAssignments', Types.Int, true)
+    @param('expectedMaxAssignments', Types.String, true)
+    @param('expectedSelectedCount', Types.Int, true)
+    @param('expectedNewClaimCount', Types.Int, true)
+    @param('expectedUpgradeCount', Types.Int, true)
+    @param('expectedAlreadyAdminCount', Types.Int, true)
+    async postBatch(
+        { domainId }: { domainId: string },
+        tid: ObjectId,
+        scope: string,
+        targetId: string,
+        uid: number,
+        note: string,
+        selection?: unknown,
+        previewFingerprint?: string,
+        expectedCurrentAssignments?: number,
+        expectedMaxAssignments?: string,
+        expectedSelectedCount?: number,
+        expectedNewClaimCount?: number,
+        expectedUpgradeCount?: number,
+        expectedAlreadyAdminCount?: number,
+    ) {
         const task = await taskModel.getTask(domainId, tid);
         if (!task) throw taskNotFound();
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
-        let uids: number[] = [];
-        if (scope === 'uid' && uid) uids = [uid];
-        else if ((scope === 'user_group' || scope === 'school') && targetId) {
-            const groupId = scope === 'user_group' ? requireGroupId('targetId', targetId) : null;
-            if (groupId) {
-                await assertGroupsAttachable(domainId, this.user, {
-                    field: 'targetId',
-                    previous: [],
-                    next: [groupId],
-                    unrestricted: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
-                });
+        if (scope === 'selection' || selection !== undefined || previewFingerprint !== undefined) {
+            const fingerprint = (previewFingerprint || '').trim();
+            if (!fingerprint) {
+                throw new ValidationError('previewFingerprint', null, localizedErrorText`请先完成名单预检后再确认分配`);
             }
-            uids = await listAllBoundStudentUids(domainId, groupId ? { groupId } : { schoolId: new ObjectId(targetId) });
+            const parsedSelection = parseTaskAssignSelection(selection ?? {});
+            const expanded = await expandTaskAssignTargets(domainId, this.user, parsedSelection);
+            const expectation: TaskAssignCommitExpectation = {
+                previewFingerprint: fingerprint,
+                ...(typeof expectedCurrentAssignments === 'number' && Number.isFinite(expectedCurrentAssignments)
+                    ? { expectedCurrentAssignments }
+                    : {}),
+                ...(expectedMaxAssignments !== undefined ? { expectedMaxAssignments: parseExpectedMaxAssignments(expectedMaxAssignments) } : {}),
+                ...(typeof expectedSelectedCount === 'number' && Number.isFinite(expectedSelectedCount) ? { expectedSelectedCount } : {}),
+                ...(typeof expectedNewClaimCount === 'number' && Number.isFinite(expectedNewClaimCount) ? { expectedNewClaimCount } : {}),
+                ...(typeof expectedUpgradeCount === 'number' && Number.isFinite(expectedUpgradeCount) ? { expectedUpgradeCount } : {}),
+                ...(typeof expectedAlreadyAdminCount === 'number' && Number.isFinite(expectedAlreadyAdminCount)
+                    ? { expectedAlreadyAdminCount }
+                    : {}),
+                skippedSignature: expanded.skippedSignature,
+            };
+            const wantsJson = !!this.request?.headers?.accept?.includes('application/json');
+            try {
+                const result = await taskModel.assignTasksBatch(
+                    domainId,
+                    tid,
+                    expanded.selectedUids,
+                    this.user._id,
+                    note || '',
+                    async (freshTask) => {
+                        if (!canModifyTask(this.user as any, freshTask)) throw taskNotFound();
+                    },
+                    {
+                        requireActive: true,
+                        expectation,
+                        skippedSignature: expanded.skippedSignature,
+                    },
+                );
+                await OplogModel.log(this, 'tasks.assign_batch', {
+                    taskId: tid,
+                    scope: 'selection',
+                    selectedCount: result.total,
+                    created: result.created,
+                    upgraded: result.upgraded,
+                    unchanged: result.unchanged,
+                    skippedTotal: expanded.skippedTotal,
+                    groupCount: parsedSelection.groupIds.length,
+                    schoolCount: parsedSelection.schoolIds.length,
+                });
+                const currentAssignments = result.currentAssignments ?? (await taskModel.getTask(domainId, tid))?.currentAssignments ?? 0;
+                const maxAssignments = task.maxAssignments ?? null;
+                if (wantsJson) {
+                    const payload: TaskAssignCommitResult = {
+                        success: true,
+                        taskId: tid.toHexString(),
+                        selectedUids: expanded.selectedUids,
+                        total: result.total,
+                        created: result.created,
+                        upgraded: result.upgraded,
+                        unchanged: result.unchanged,
+                        currentAssignments,
+                        maxAssignments,
+                        remainingCapacity: maxAssignments !== null ? Math.max(0, maxAssignments - currentAssignments) : null,
+                    };
+                    this.response.type = 'application/json';
+                    this.response.body = payload;
+                    return;
+                }
+                this.response.redirect = this.url('admin_tasks_assign', { tid });
+                return;
+            } catch (error) {
+                if (isTaskAssignConflictError(error)) {
+                    await OplogModel.log(this, 'tasks.assign_batch_conflict', {
+                        taskId: tid,
+                        scope: 'selection',
+                        conflictCode: error.code,
+                        selectedCount: error.snapshot.selectedCount,
+                        currentAssignments: error.snapshot.currentAssignments,
+                        maxAssignments: error.snapshot.maxAssignments,
+                    });
+                    if (wantsJson) {
+                        const freshPreview = await buildTaskAssignPreview(domainId, tid, this.user as any, selection ?? {});
+                        this.response.status = 409;
+                        this.response.type = 'application/json';
+                        this.response.body = {
+                            success: false,
+                            conflict: {
+                                code: error.code,
+                                message: error.message,
+                                reasons: error.reasons,
+                                snapshot: error.snapshot,
+                            },
+                            preview: freshPreview,
+                        };
+                        return;
+                    }
+                    const reason = scalarBatchFailureReason(error.message);
+                    throw new ValidationError('tid', null, localizedErrorText`${reason}`);
+                }
+                const failure = {
+                    taskId: tid,
+                    scope: 'selection',
+                    selectedCount: expanded.selectedUids.length,
+                    groupCount: parsedSelection.groupIds.length,
+                    schoolCount: parsedSelection.schoolIds.length,
+                };
+                console.error('[krypton-tasks] tasks.assign_batch failed', failure, error);
+                await OplogModel.log(this, 'tasks.assign_batch_failed', failure);
+                throw error;
+            }
+        }
+
+        let uids: number[] = [];
+        if (scope === 'uid') {
+            if (uid !== undefined && uid !== null && uid !== 0) {
+                if (!Number.isSafeInteger(uid) || uid <= 0) {
+                    throw new ValidationError('uid', null, localizedErrorText`用户 UID 参数无效`);
+                }
+                const [schools, userByUid] = await Promise.all([
+                    userBindModel.listSchools(domainId) as Promise<Array<{ _id: ObjectId; name: string; staffUids?: number[] }>>,
+                    batchGetUsers(domainId, [uid]),
+                ]);
+                const unavailableReason = classifyUserAvailability(userByUid[uid], uid);
+                if (unavailableReason === 'user_not_found') {
+                    throw new ValidationError('uid', null, localizedErrorText`目标 OJ 账号不存在`);
+                }
+                if (unavailableReason === 'user_inactive') {
+                    throw new ValidationError('uid', null, localizedErrorText`目标账号已停用或无访问权限`);
+                }
+                if (unavailableReason === 'user_not_in_domain') {
+                    throw new ValidationError('uid', null, localizedErrorText`目标账号未加入当前域`);
+                }
+                const { unrestricted, allowedSchoolIds } = await resolveAssignSchoolScope(domainId, this.user, schools);
+                if (!unrestricted) {
+                    const students = await batchGetStudentsByUids(domainId, [uid]);
+                    const student = students.get(uid);
+                    const studentSchoolHex = student?.schoolId ? objectIdHex(student.schoolId) : '';
+                    if (!student || !studentSchoolHex || !allowedSchoolIds || !allowedSchoolIds.has(studentSchoolHex)) {
+                        throw new ValidationError('uid', null, localizedErrorText`该用户不在你当前可管理的学校范围内，无法分配任务`);
+                    }
+                }
+                uids = [uid];
+            }
+        } else if (scope === 'user_group' && targetId) {
+            const groupId = requireGroupId('targetId', targetId);
+            const unrestricted = typeof this.user.hasPriv === 'function' && this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+            await assertGroupsAttachable(domainId, this.user, {
+                field: 'targetId',
+                previous: [],
+                next: [groupId],
+                unrestricted,
+            });
+            const expandedUids = await listAllBoundStudentUids(domainId, { groupId });
+            if (expandedUids.length) {
+                const userByUid = await batchGetUsers(domainId, expandedUids);
+                uids = expandedUids.filter((candidateUid) => classifyUserAvailability(userByUid[candidateUid], candidateUid) === null);
+            }
+        } else if (scope === 'school' && targetId) {
+            if (!targetId.trim()) {
+                throw new ValidationError('targetId', null, localizedErrorText`学校参数格式无效`);
+            }
+            const [schoolId] = parseSchoolIdList('targetId', [targetId]);
+            const schools = (await userBindModel.listSchools(domainId)) as Array<{ _id: ObjectId; name: string; staffUids?: number[] }>;
+            const schoolHex = schoolId.toHexString();
+            const school = schools.find((item) => objectIdHex(item._id) === schoolHex);
+            if (!school) {
+                throw new ValidationError('targetId', null, localizedErrorText`所选学校不存在或不属于当前域`);
+            }
+            const { unrestricted, allowedSchoolIds } = await resolveAssignSchoolScope(domainId, this.user, schools);
+            if (!unrestricted && (!allowedSchoolIds || !allowedSchoolIds.has(schoolHex))) {
+                throw new ValidationError(
+                    'targetId',
+                    null,
+                    localizedErrorText`你无权按学校「${school.name}」批量分配任务，只能选择所属学校`,
+                );
+            }
+            const expandedUids = await listAllBoundStudentUids(domainId, { schoolId });
+            if (expandedUids.length) {
+                const userByUid = await batchGetUsers(domainId, expandedUids);
+                uids = expandedUids.filter((candidateUid) => classifyUserAvailability(userByUid[candidateUid], candidateUid) === null);
+            }
         }
         if (typeof taskModel.assignTasksBatch === 'function') {
             try {
-                await taskModel.assignTasksBatch(domainId, tid, uids, this.user._id, note || '');
+                await taskModel.assignTasksBatch(domainId, tid, uids, this.user._id, note || '', async (freshTask) => {
+                    if (!canModifyTask(this.user as any, freshTask)) throw taskNotFound();
+                });
             } catch (error) {
                 const failure = { taskId: tid, scope, count: 0, total: uids.length };
                 console.error('[krypton-tasks] tasks.assign_batch failed', failure, error);
@@ -2232,6 +3200,8 @@ export function applyHandlers(ctx: Context) {
     // ObjectId param regex — but defensive ordering avoids future confusion.
     ctx.Route('admin_tasks_api_problems', '/admin/tasks/api/problems/search', AdminTasksProblemSearchHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('admin_tasks_edit', '/admin/tasks/:tid/edit', AdminTasksEditHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('admin_tasks_assign_students', '/admin/tasks/:tid/assign/students', AdminTasksAssignStudentSearchHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('admin_tasks_assign_preview', '/admin/tasks/:tid/assign-preview', AdminTasksAssignPreviewHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('admin_tasks_assign', '/admin/tasks/:tid/assign', AdminTasksAssignHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('admin_tasks_override', '/admin/tasks/:tid/override', AdminTasksOverrideHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('admin_tasks_candidates', '/admin/tasks/:tid/candidates', AdminTasksCandidatesHandler, PRIV.PRIV_USER_PROFILE);

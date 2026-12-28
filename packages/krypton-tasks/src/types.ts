@@ -108,6 +108,15 @@ export type TaskAccess =
 /** Per-task admission flow. See top-of-file doc. */
 export type AdmissionMode = 'auto' | 'quota';
 
+/**
+ * Who may create new assignments on a task.
+ * - `self_or_admin` (default, and assumed when absent on legacy docs): students
+ *   within `access` may self-claim and admins may assign.
+ * - `admin_only`: keeps `access` visibility, forbids student self-claim;
+ *   admin assignments take effect directly and remain non-cancellable.
+ */
+export type TaskAssignMode = 'self_or_admin' | 'admin_only';
+
 export interface StoredTask {
     _id: ObjectId;
     domainId: string;
@@ -117,6 +126,8 @@ export interface StoredTask {
     /** Graph replaces the legacy `points` + `condition` pair. See evaluateGraph. */
     graph: TaskGraph;
     access: TaskAccess;
+    /** Optional on legacy docs; missing means `self_or_admin` (never backfilled on read). */
+    assignMode?: TaskAssignMode;
     isActive: boolean;
     /** Default statistics window inherited by task-point checkers. */
     startDate: Date | null;
@@ -228,6 +239,142 @@ export interface TaskAssignmentDoc {
     confirmedBy: number;
     /** Latest durable admission transition; absent on documents written before this protocol. */
     admissionTransition?: TaskAssignmentTransition | null;
+}
+
+// ============ Admin multi-source assign & preview (TASK.1 / Q38) ============
+
+export interface TaskAssignSelectionInput {
+    /** Manually entered UIDs and checked student UIDs. */
+    uids?: Array<number | string>;
+    /** User group ObjectId hex strings to expand. */
+    groupIds?: string[];
+    /** School ObjectId hex strings to expand. */
+    schoolIds?: string[];
+}
+
+export type TaskAssignParticipantAction = 'new' | 'upgrade_self_claim' | 'already_admin';
+
+export type TaskAssignSkipReasonCode =
+    | 'invalid_uid'
+    | 'user_not_found'
+    | 'user_inactive'
+    | 'user_not_in_domain'
+    | 'out_of_scope'
+    | 'unbound_student';
+
+export interface TaskAssignStudentSearchItem {
+    uid: number;
+    uname: string;
+    studentId: string;
+    realName: string;
+    schoolId: string | null;
+    schoolName: string | null;
+    bound: boolean;
+    existingStatus: AssignmentStatus | null;
+    existingCanCancel: boolean | null;
+}
+
+export interface TaskAssignPreviewParticipant {
+    uid: number;
+    uname: string;
+    studentId: string;
+    realName: string;
+    schoolId: string | null;
+    schoolName: string | null;
+    bound: boolean;
+    action: TaskAssignParticipantAction;
+    currentStatus: AssignmentStatus | null;
+    sourceCount: number;
+}
+
+export interface TaskAssignSkippedSummary {
+    code: TaskAssignSkipReasonCode;
+    label: string;
+    count: number;
+}
+
+export interface TaskAssignSkippedItem {
+    code: TaskAssignSkipReasonCode;
+    label: string;
+    uid?: number;
+    displayLabel: string;
+}
+
+/**
+ * Read-only summary of whether the deduplicated selection satisfies userbind's
+ * same-school bound-student group creation rules (handoff metadata for TASK.2).
+ */
+export interface TaskAssignGroupEligibility {
+    canCreateGroupPrivilege: boolean;
+    allBound: boolean;
+    unboundCount: number;
+    singleSchool: boolean;
+    schoolId: string | null;
+    schoolName: string | null;
+    schoolCount: number;
+    eligible: boolean;
+}
+
+export interface TaskAssignPreviewResult {
+    taskId: string;
+    taskTitle: string;
+    taskIsActive: boolean;
+    assignMode: TaskAssignMode;
+    admissionMode: AdmissionMode;
+    /** Soft cap for quota-mode candidate pool; distinct from hard claim cap `maxAssignments`. */
+    admissionQuota: number | null;
+    /** Deduplicated valid target UIDs in ascending order (never replaced by all historical task participants). */
+    selectedUids: number[];
+    selectedCount: number;
+    duplicateInputCount: number;
+    alreadyAdminCount: number;
+    upgradeFromSelfClaimCount: number;
+    alreadyParticipatingCount: number;
+    newClaimCount: number;
+    completedInSelectionCount: number;
+    currentAssignments: number;
+    maxAssignments: number | null;
+    remainingCapacity: number | null;
+    projectedAssignments: number;
+    remainingAfterAssign: number | null;
+    exceedsMaxAssignments: boolean;
+    overCapacityBy: number;
+    participants: TaskAssignPreviewParticipant[];
+    participantsTruncated: boolean;
+    skippedTotal: number;
+    skippedSummary: TaskAssignSkippedSummary[];
+    skippedItems: TaskAssignSkippedItem[];
+    skippedItemsTruncated: boolean;
+    canCommit: boolean;
+    blockingReasons: string[];
+    previewFingerprint: string;
+    expectedCurrentAssignments: number;
+    expectedMaxAssignments: number | null;
+    groupEligibility: TaskAssignGroupEligibility;
+}
+
+export interface TaskAssignCommitExpectation {
+    previewFingerprint: string;
+    expectedCurrentAssignments?: number;
+    expectedMaxAssignments?: number | null;
+    expectedSelectedCount?: number;
+    expectedNewClaimCount?: number;
+    expectedUpgradeCount?: number;
+    expectedAlreadyAdminCount?: number;
+    skippedSignature?: string[];
+}
+
+export interface TaskAssignCommitResult {
+    success: true;
+    taskId: string;
+    selectedUids: number[];
+    total: number;
+    created: number;
+    upgraded: number;
+    unchanged: number;
+    currentAssignments: number;
+    maxAssignments: number | null;
+    remainingCapacity: number | null;
 }
 
 // ============ Audit ============

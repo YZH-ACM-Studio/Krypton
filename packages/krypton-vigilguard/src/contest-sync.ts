@@ -1,6 +1,6 @@
 import type { ObjectId, Tdoc } from 'hydrooj';
 import system from 'hydrooj/src/model/system';
-import { buildContestNetworkSyncPayload, deleteExamFromVigilStrict, pushExamToVigilStrict } from '../../hydrooj/src/service/vigil-bridge';
+import { buildContestNetworkSyncPayload, deleteExamFromVigilStrict, pushExamToVigilStrict } from 'hydrooj/src/service/vigil-bridge';
 
 function parseList(value: unknown): string[] {
     return String(value || '')

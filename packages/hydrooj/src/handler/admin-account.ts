@@ -468,7 +468,7 @@ function buildAccountMongoSort(sort: string, order: string): Record<string, 1 | 
 async function listBoundStudentUids(): Promise<number[]> {
     const raw = await db
         .collection('userbind.students')
-        .distinct('boundUserId', { domainId: 'system', boundUserId: { $type: 'number', $gt: 0 } });
+        .distinct('boundUserId', { domainId: 'system', boundUserId: { $gt: 0 } });
     return raw.filter((uid): uid is number => typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0);
 }
 

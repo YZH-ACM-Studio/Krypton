@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import os from 'os';
 import path from 'path';
-import { Duplex, PassThrough, Writable } from 'stream';
+import { Duplex, PassThrough, type Readable } from 'stream';
 import { inspect } from 'util';
 import type { Entry, ZipReader } from '@zip.js/zip.js';
 import fs from 'fs-extra';
@@ -593,21 +593,24 @@ export async function extractZip<T>(zipOrEntries: ZipReader<T> | Entry[], dest: 
 
 export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, timeout?: number, name?: string) {
     const effectiveTimeout = typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? timeout : 60000;
-    let activeResp: (NodeJS.ReadableStream & { destroy?: (err?: Error) => void; unpipe?: (dest?: Writable) => void }) | null = null;
+    // SuperAgent passes the Node response to its parser but only declares the base stream methods.
+    type DownloadResponse = superagent.Response & Partial<Pick<Readable, 'resume' | 'unpipe' | 'destroy'>>;
+    let activeResp: DownloadResponse | null = null;
     let settled = false;
 
-    const cleanupStreams = (err?: Error) => {
+    const cleanupStreams = () => {
         if (activeResp) {
             try {
                 activeResp.unpipe?.(w);
             } catch {}
             try {
-                activeResp.destroy?.(err);
+                // fail() already rejects with the cause. Passing it to destroy would emit a second error.
+                activeResp.destroy?.();
             } catch {}
             activeResp = null;
         }
         try {
-            (req as any).abort?.();
+            req.abort?.();
         } catch {}
         try {
             if (!w.destroyed) w.destroy();
@@ -627,7 +630,7 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
             const fail = (err: unknown) => {
                 if (settled) return;
                 settled = true;
-                cleanupStreams(err instanceof Error ? err : undefined);
+                cleanupStreams();
                 reject(err);
             };
             const succeed = () => {
@@ -645,10 +648,10 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
                     deadline: effectiveTimeout,
                 })
                 .parse((resp, cb) => {
-                    activeResp = resp as any;
+                    activeResp = resp;
                     if (resp.statusCode !== 200) {
                         const statusErr = new Error(`${resp.statusCode}`);
-                        resp.resume?.();
+                        activeResp.resume?.();
                         cb(statusErr, undefined);
                         fail(statusErr);
                         return;

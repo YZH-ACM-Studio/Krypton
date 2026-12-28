@@ -191,6 +191,7 @@ describe('Vigil contest mirror failure boundary', () => {
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === pluginPath || parent?.filename.endsWith('/krypton-vigilguard/src/contest-sync.ts')) {
                 if (request === 'hydrooj') return {};
+                if (request === 'hydrooj/src/model/domain') return {};
                 if (request === 'hydrooj/src/model/contest') {
                     return {
                         async get() {
@@ -207,13 +208,13 @@ describe('Vigil contest mirror failure boundary', () => {
                     };
                 }
                 if (request === 'hydrooj/src/model/system') return { get: () => '' };
+                if (request === 'hydrooj/src/service/vigil-bridge') return bridge;
                 if (request === './src/db') return { ensureIndexes: async () => undefined };
                 if (request === './src/handler') return { applyHandlers: () => undefined };
                 if (request === './src/helpers') return helperProxy;
                 if (request === './src/lockout') return helperProxy;
                 if (request === './src/migration') return { migrationScripts: [] };
             }
-            if (request.endsWith('/hydrooj/src/service/vigil-bridge')) return bridge;
             return originalLoad.call(this, request, parent, isMain);
         };
         console.error = (...args: any[]) => {

@@ -20,7 +20,7 @@ import { isUnscheduledDraft } from 'hydrooj/src/lib/set-publication';
 import * as contestModel from 'hydrooj/src/model/contest';
 import * as documentModel from 'hydrooj/src/model/document';
 import domainModel from 'hydrooj/src/model/domain';
-import { deleteExamFromVigilStrict } from '../hydrooj/src/service/vigil-bridge';
+import { deleteExamFromVigilStrict } from 'hydrooj/src/service/vigil-bridge';
 import { syncContestMirror } from './src/contest-sync';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';

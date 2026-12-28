@@ -154,13 +154,4 @@ declare module 'hydrooj' {
          */
         lockHidden?: boolean;
     }
-
-    interface Tdoc {
-        /**
-         * Contest verifier uids — purely for UI display + sync trigger. The
-         * active ACL is derived from persistent source rows into the canonical
-         * `problem.permits` row.
-         */
-        verifiers?: number[];
-    }
 }

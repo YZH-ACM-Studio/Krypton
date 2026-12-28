@@ -401,6 +401,14 @@ function createMockCursorDb(initial: MigrationSnapshot, databaseName = 'set_migr
     return { db, data, stats };
 }
 
+const resolveImportKnowledgeMap: typeof ProblemModel.resolveProgrammingKnowledgeMap = async () => ({
+    mapId: new ObjectId(),
+    mapTitle: 'Import test',
+    nodeIds: [],
+    nodePaths: [],
+    tags: [],
+});
+
 describe('wave5 import-hoj & import-qduoj extractZip cleanup', () => {
     for (const [label, applyPlugin, subdir] of [
         ['import-hoj', applyImportHoj, 'import-hoj'],
@@ -421,7 +429,7 @@ describe('wave5 import-hoj & import-qduoj extractZip cleanup', () => {
                 closeCalls += 1;
                 return origClose.apply(this, args as []);
             };
-            ProblemModel.resolveProgrammingKnowledgeMap = (async () => ({ mapId: 'default' })) as typeof ProblemModel.resolveProgrammingKnowledgeMap;
+            ProblemModel.resolveProgrammingKnowledgeMap = resolveImportKnowledgeMap;
             try {
                 const handler = Object.create(HandlerCtor.prototype) as ImportHandlerInstance;
                 await assert.rejects(() => handler.fromFile('system', corruptZip));
@@ -451,7 +459,7 @@ describe('wave5 import-hoj & import-qduoj extractZip cleanup', () => {
                 closeCalls += 1;
                 return origClose.apply(this, args as []);
             };
-            ProblemModel.resolveProgrammingKnowledgeMap = (async () => ({ mapId: 'default' })) as typeof ProblemModel.resolveProgrammingKnowledgeMap;
+            ProblemModel.resolveProgrammingKnowledgeMap = resolveImportKnowledgeMap;
             try {
                 const handler = Object.create(HandlerCtor.prototype) as ImportHandlerInstance;
                 await assert.rejects(() => handler.fromFile('system', bombZip), /Zip entry too large/);

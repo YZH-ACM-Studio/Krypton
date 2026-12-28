@@ -90,10 +90,7 @@ const modules = Array.from(
 const UIConfig = {
     exclude: [
         'packages/ui-default/public',
-        'packages/ui-default/index.ts',
         'packages/ui-default/backendlib/builder.ts',
-        'packages/ui-default/backendlib/misc.ts',
-        'packages/ui-default/backendlib/template.ts',
         'packages/ui-default/backendlib/markdown.js',
         'packages/ui-default/service-worker.ts',
         'packages/ui-default/components/message/worker.ts',
@@ -196,11 +193,13 @@ const CheckConfig = {
         'test/**/*.ts',
         'framework/**/*.ts',
         'framework/**/package.json',
+        'packages/*/bin/**/*.ts',
         'packages/*/src/**/*.ts',
         'packages/*/test/**/*.ts',
         'packages/*/test/**/*.tsx',
         'packages/*/package.json',
-        'packages/elastic/document.ts',
+        // Flat packages keep helpers alongside index.ts. UI packages have separate browser projects.
+        ...modules.filter((pkg) => pkg.startsWith('packages/')).map((pkg) => `${pkg}/*.ts`),
         'packages/ui-default/index.ts',
         'packages/ui-default/backendlib/**/*.ts',
         'packages/ui-default/utils/error-presenter.ts',
@@ -275,15 +274,24 @@ for (const pkg of modules) {
     if (!files.includes('src') && !files.includes('lib') && !files.filter((i) => i.endsWith('.ts')).length) continue;
     config.references.push({ path: pkg });
     const origConfig = (files.includes('src') ? configSrc : configFlat)(pkg);
-    // domain-ranking imports sibling krypton-external-rating sources. A project
-    // reference cannot be typechecked with `tsc -b --noEmit` (TS6310). Keep the
-    // files in this project instead; rootDir stays packages/, not the repo root.
+    // Domain ranking and integration tests import sibling sources directly.
+    // Include them in the same composite project for `tsc -b --noEmit` (TS6310).
     if (pkg === 'packages/hydrooj') {
         origConfig.compilerOptions = { ...origConfig.compilerOptions, rootDir: '..' };
         origConfig.include = [
             ...origConfig.include,
+            '../elastic/*.ts',
+            '../hydrojudge/package.json',
+            '../hydrojudge/src/**/*.ts',
+            '../import-hoj/index.ts',
+            '../import-qduoj/index.ts',
+            '../krypton-admin-dropbox/src/**/*.ts',
+            '../krypton-campus-net/src/**/*.ts',
+            '../krypton-collect/src/**/*.ts',
             '../krypton-external-rating/src/serialize.ts',
             '../krypton-external-rating/src/types.ts',
+            '../krypton-permits/src/**/*.ts',
+            '../krypton-vigilguard/src/migration.ts',
         ];
     }
     const expectedConfig = JSON.stringify(pkg.startsWith('modules/') ? withoutTypes(origConfig) : origConfig);

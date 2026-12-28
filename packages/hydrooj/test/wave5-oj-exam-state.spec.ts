@@ -150,7 +150,7 @@ describe('Wave 5 Task 1 (P0-54): releaseFailedInitialClaim prevents stranded bin
     }
 
     it('reverts stranded bind/claimed entries on pre-commit conflicts so codes stay reusable and windows can close, while preserving committed racedSeat replays', async () => {
-        const mod = loadEndpointSeatBindingModule();
+        const mod: typeof import('../src/model/endpoint-seat-binding') = loadEndpointSeatBindingModule();
         const mongo = await MongoMemoryServer.create();
         const client = await MongoClient.connect(mongo.getUri());
         try {

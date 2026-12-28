@@ -41,7 +41,7 @@ function loadVigilguardModule(mongoDb: Db): LoadedVigilguardModule {
         if (request === 'hydrooj/src/model/domain') return { __esModule: true, default: stubDomainModel };
         if (request === 'hydrooj/src/model/contest') return { get: async () => null };
         if (request === 'hydrooj/src/model/system') return { __esModule: true, default: { get: () => '' } };
-        if (request === '../hydrooj/src/service/vigil-bridge' || request === '../../hydrooj/src/service/vigil-bridge') {
+        if (request === 'hydrooj/src/service/vigil-bridge') {
             return {
                 buildContestNetworkSyncPayload: () => ({}),
                 pushExamToVigilStrict: async (payload: any) => {

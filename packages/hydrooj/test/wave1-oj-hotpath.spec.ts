@@ -632,6 +632,9 @@ describe('Wave 1 OJ core hotpath optimizations', () => {
             await oauthColl.insertMany([{ uid: 25, platform: 'github' }]);
             await studentsColl.insertMany([
                 { _id: new ObjectId(), domainId: 'system', schoolId: new ObjectId(), studentId: '20260025', realName: '王小明', groupIds: [], boundUserId: 25, boundAt: new Date() },
+                { domainId: 'system', boundUserId: '26' },
+                { domainId: 'system', boundUserId: null },
+                { domainId: 'other', boundUserId: 27 },
             ]);
 
             const hydratedBatches: number[][] = [];
@@ -722,7 +725,9 @@ describe('Wave 1 OJ core hotpath optimizations', () => {
                         await h.get({ admin: 'yes', page: 1, pageSize: 20 });
                         assert.deepEqual(h.response.body.accounts.map((a: any) => a.uid), [2]);
 
-                        // Bound student + q search by realName
+                        // Only numeric student bindings from the system domain count.
+                        await h.get({ binding: 'bound', page: 1, pageSize: 20 });
+                        assert.deepEqual(h.response.body.accounts.map((a: { uid: number }) => a.uid), [25]);
                         await h.get({ binding: 'bound', q: '王小明', page: 1, pageSize: 20 });
                         assert.deepEqual(h.response.body.accounts.map((a: any) => a.uid), [25]);
                         assert.equal(h.response.body.accounts[0].binding?.studentId, '20260025');

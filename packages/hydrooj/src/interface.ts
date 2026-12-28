@@ -557,6 +557,8 @@ export interface Tdoc extends Document {
     /** True only after the teacher confirms who the set is for. Missing is unconfirmed. */
     setAudienceConfirmed?: boolean;
     pids: number[];
+    /** Verifier roster for display and sync. Effective access comes from problem.permits. */
+    verifiers?: number[];
     rated?: boolean;
     _code?: string;
     assign?: string[];

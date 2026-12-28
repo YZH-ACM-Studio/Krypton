@@ -451,11 +451,7 @@ describe('Wave 0 OJ infra fixes', () => {
             const mod = loadWithStubs<typeof import('../src/handler/judgeops')>('../src/handler/judgeops.ts', {
                 hydrooj: {
                     Context: class {},
-                    Handler: class {
-                        response: any = {};
-                        user: any = { _id: 2, uname: 'ops' };
-                        checkPerm() {}
-                    },
+                    Handler: class {},
                     OplogModel: { log: async () => {} },
                     param: () => () => undefined,
                     Types: { Any: 1, Int: 2, Boolean: 3 },
@@ -492,14 +488,13 @@ describe('Wave 0 OJ infra fixes', () => {
                 '../model/system': { __esModule: true, default: { get: () => 'system' } },
             });
 
-            const qh = new mod.JudgeQueueHandler();
-            await qh.get();
+            const handler = { response: {}, checkPerm() {} };
+            await mod.JudgeQueueHandler.prototype.get.call(handler);
             const matchStage = aggregatePipelines[0][0].$match;
             assert.deepEqual(matchStage.manualPending, { $ne: true });
             assert.deepEqual(matchStage.$or[1].manualPending, { $ne: true });
 
-            const sh = new mod.JudgeStuckHandler();
-            await sh.get();
+            await mod.JudgeStuckHandler.prototype.get.call(handler);
             assert.deepEqual(getMultiQueries[0].manualPending, { $ne: true });
             assert.deepEqual(getMultiQueries[0].$or[1].manualPending, { $ne: true });
         });
@@ -945,7 +940,7 @@ describe('Wave 0 OJ infra fixes', () => {
         it('pipeRequest avoids NaN timeout when omitted, handles w error, destroys streams, and cleans partial file', async () => {
             const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave0-pipe-'));
             try {
-                // 1. Omitted timeout must not pass NaN
+                // Omitted timeout must not pass NaN.
                 let seenTimeout: any = null;
                 const okPath = path.join(tmpDir, 'ok.bin');
                 const okReq: any = {
@@ -969,7 +964,20 @@ describe('Wave 0 OJ infra fixes', () => {
                 assert.equal(Number.isNaN(seenTimeout.deadline), false);
                 assert.equal(await fs.readFile(okPath, 'utf8'), 'hello');
 
-                // 2. Mid-stream error destroys resp & w and removes partial file
+                // Non-200 responses must release the stream and remove the target file.
+                const deniedPath = path.join(tmpDir, 'denied.bin');
+                const denied = Object.assign(new PassThrough(), { statusCode: 403 });
+                let resumed = false;
+                denied.once('resume', () => { resumed = true; });
+                okReq.parse = (parse: (resp: typeof denied, cb: (err: Error) => void) => void) => {
+                    parse(denied, (err) => assert.equal(err.message, '403'));
+                    return Promise.resolve();
+                };
+                await assert.rejects(() => pipeRequest(okReq, fs.createWriteStream(deniedPath), 5000, 'denied.bin'), /DownloadError\(denied\.bin, 403\)/);
+                assert.equal(resumed, true);
+                assert.equal(await fs.pathExists(deniedPath), false);
+
+                // Mid-stream error destroys both streams and removes the partial file.
                 const failPath = path.join(tmpDir, 'partial.bin');
                 let respDestroyed = false;
                 let aborted = false;
@@ -1004,7 +1012,7 @@ describe('Wave 0 OJ infra fixes', () => {
                 assert.equal(w.destroyed, true);
                 assert.equal(await fs.pathExists(failPath), false, 'partial file must be removed on failure');
 
-                // 3. WriteStream error rejects cleanly (no unhandled error event)
+                // A write error rejects without an unhandled error event.
                 const badPath = path.join(tmpDir, 'nonexistent-dir', 'file.bin');
                 const errReq: any = {
                     buffer() {

@@ -57,6 +57,7 @@ export interface TeachExamRosterItem {
   startedAt: string | null;
   baseDeadlineAt: string | null;
   effectiveDeadlineAt: string | null;
+  supplementCount?: number;
   problemOutcome?: 'accepted' | 'attempted';
 }
 
@@ -361,6 +362,10 @@ function parseRosterItem(value: unknown, index: number): TeachExamRosterItem {
   }
   const outcomeRaw = value.problemOutcome;
   const problemOutcome = outcomeRaw === undefined ? undefined : parseProblemOutcome(outcomeRaw, `items[${index}].problemOutcome`);
+  const supplementCountRaw = value.supplementCount;
+  const supplementCount = supplementCountRaw === undefined || supplementCountRaw === null
+    ? undefined
+    : readNonNegativeInt(supplementCountRaw, `items[${index}].supplementCount`);
   return {
     uid: readNonNegativeInt(value.uid, `items[${index}].uid`),
     uname: readString(value.uname, `items[${index}].uname`),
@@ -383,6 +388,7 @@ function parseRosterItem(value: unknown, index: number): TeachExamRosterItem {
     startedAt: readNullableString(value.startedAt, `items[${index}].startedAt`),
     baseDeadlineAt: readNullableString(value.baseDeadlineAt, `items[${index}].baseDeadlineAt`),
     effectiveDeadlineAt: readNullableString(value.effectiveDeadlineAt, `items[${index}].effectiveDeadlineAt`),
+    ...(supplementCount !== undefined && supplementCount > 0 ? { supplementCount } : {}),
     ...(problemOutcome !== undefined ? { problemOutcome } : {}),
   };
 }
@@ -628,6 +634,9 @@ export function StudentsRosterView({
         cell: (row) => (
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge variant="soft" tone={STAGE_TONE[row.stage]}>{STAGE_LABEL[row.stage]}</Badge>
+            {row.stage === 'supplement_answering' && row.supplementCount && row.supplementCount > 0 ? (
+              <Badge variant="outline" size="sm">{`待补答 ${row.supplementCount} 题`}</Badge>
+            ) : null}
             {row.problemOutcome ? (
               <Badge variant="soft" tone={row.problemOutcome === 'accepted' ? 'success' : 'neutral'}>
                 {row.problemOutcome === 'accepted' ? '本题已通过' : '本题已尝试'}

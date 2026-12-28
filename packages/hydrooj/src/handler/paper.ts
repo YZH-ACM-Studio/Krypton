@@ -18,6 +18,7 @@ import {
     formalSetEnd,
     gradeObjectiveAnswer,
     readStoredSetConfig,
+    resolveRoundCloseReason,
     STATUS,
     teachTypeOfContestRule,
     type ProblemKind,
@@ -68,7 +69,7 @@ import {
 } from '../lib/set-student-state';
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { setProblemFact } from '../lib/set-problem-fact';
-import { readParticipantRound } from '../model/set-round';
+import { isActiveSupplementRound, readParticipantRound } from '../model/set-round';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import {
     allowsPostContestView,
@@ -1688,8 +1689,23 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
                     }
                 }
                 const round = await readParticipantRound(domainId, this.tid, this.user._id, team?.teamId);
-                if (!round || !round._id.equals(roundId) || round.state !== 'open' || !round.paperPids.includes(pid)) {
+                if (!round || !round._id.equals(roundId) || !round.paperPids.includes(pid)) {
                     throw new ValidationError('roundId', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+                }
+                if (round.state !== 'open') {
+                    const liveConfig = readStoredSetConfig(live);
+                    const now = new Date();
+                    if (resolveRoundCloseReason(round.closeReason) === 'admin_force_hand_in') {
+                        const { ExamControlActionError } = require('../model/exam-control') as typeof import('../model/exam-control');
+                        throw new ExamControlActionError('exam_control_force_hand_in_irreversible');
+                    }
+                    if (!isActiveSupplementRound(round, liveConfig.settings, live.endAt, now)) {
+                        throw new ValidationError('roundId', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+                    }
+                    if (!round.supplementPids!.includes(pid)) {
+                        const { ExamControlActionError } = require('../model/exam-control') as typeof import('../model/exam-control');
+                        throw new ExamControlActionError('exam_control_original_problem_locked');
+                    }
                 }
                 const pdoc = await ProblemModel.get(domainId, pid, undefined, true);
                 if (!pdoc) throw new ValidationError('pid');

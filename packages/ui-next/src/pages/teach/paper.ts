@@ -374,6 +374,7 @@ export function paperFromPayload(paper: TeachPaper, container: Pick<TeachContain
     kind: problem.kind,
     ...(problem.hintOverride ? { hintOverride: problem.hintOverride } : {}),
     ...(problem.compiledFill ? { compiledFill: true } : {}),
+    ...(problem.appendedBatchOrder === undefined ? {} : { appendedBatchOrder: problem.appendedBatchOrder }),
     score: problem.score,
     ...(problem.rawMax === undefined ? {} : { rawMax: problem.rawMax }),
     ...(problem.currentRawMax === undefined ? {} : { currentRawMax: problem.currentRawMax }),

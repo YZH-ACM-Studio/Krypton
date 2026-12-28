@@ -896,7 +896,9 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
                 && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true && input.team?.role !== 'member'
                 && (!config?.settings.personalLimit.requireFullWindow || input.now.getTime() + (config.settings.personalLimit.hours ?? 0) * EXAM_PAPER_HOUR_MS <= input.tdoc.endAt.getTime()),
             canFinalize: (!input.permissions || input.permissions.problems === 'answer')
-                && (config ? config.settings.earlyHandIn && !!input.urls.finalize && !input.officialRound?.closedAt : kind === 'paper')
+                && (config
+                    ? !!input.urls.finalize && ((!input.officialRound?.closedAt && config.settings.earlyHandIn) || input.officialRound?.hasPendingSupplement === true)
+                    : kind === 'paper')
                 && phase === 'answering' && locked?.reason !== 'retry_retake' && mode !== 'preview' && input.team?.role !== 'member',
             canAttend: input.invitationRequired === true ? mode !== 'preview' : input.canAttend,
             canUnrank: input.canUnrank,

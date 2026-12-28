@@ -1,5 +1,5 @@
 import { createRequestId } from '@/lib/request-id';
-import { isContestPostPractice, type SetWorkspace } from './model';
+import { isContestPostPractice, isPidLockedInSupplement, type SetWorkspace } from './model';
 
 interface DraftOwner {
   domain: { id: string };
@@ -203,7 +203,7 @@ export function scheduleRememberEndCode(
   lang: string,
   onError?: CacheWarning,
 ): void {
-  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit) return;
+  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit || isPidLockedInSupplement(ws, pid)) return;
   ensureUnloadListeners();
   const scope = key(ws, owner);
   let batch = pendingScopes.get(scope);
@@ -251,7 +251,7 @@ function writeDrafts(scope: string, rows: EndCodeDraft[], warn?: CacheWarning) {
 }
 
 export function rememberEndCode(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string): string | undefined {
-  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit) return;
+  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit || isPidLockedInSupplement(ws, pid)) return;
   return storeCodeDraft(ws, owner, pid, code, lang);
 }
 
@@ -321,7 +321,7 @@ export function hasPendingEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner): bo
   const rows = readEndCodeDrafts(ws, owner);
   for (const row of rows) {
     const item = visible.get(row.pid);
-    if (!item || item.excluded) continue;
+    if (!item || item.excluded || isPidLockedInSupplement(ws, row.pid)) continue;
     let filled = row.code.trim().length > 0;
     if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
       try {
@@ -359,7 +359,7 @@ export async function saveEndCodeDrafts(
       try {
         const item = visible.get(row.pid);
         if (!item) throw new Error('代码草稿不属于当前试卷，请刷新核对。');
-        if (item.excluded) continue;
+        if (item.excluded || isPidLockedInSupplement(ws, row.pid)) continue;
         let filled = row.code.trim().length > 0;
         if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
           const regions: unknown = JSON.parse(row.code);

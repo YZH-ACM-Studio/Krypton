@@ -332,7 +332,11 @@ function poolNote(kind: ProblemKind, items: readonly PreparedProblem[], count: n
     return `${note}，卷面共 ${points} 分`;
 }
 
-function fullPoolSections(items: readonly PreparedProblem[], draw: SetDraw): TeachPaperExportSection[] {
+function fullPoolSections(
+    items: readonly PreparedProblem[],
+    draw: SetDraw,
+    appendedFixedPids: ReadonlySet<number> = new Set(),
+): TeachPaperExportSection[] {
     const sections: TeachPaperExportSection[] = [];
     const assigned = new Set(draw.pools?.flatMap((pool) => pool.pids));
     const byPid = new Map(items.map((item) => [item.docId, item]));
@@ -345,11 +349,31 @@ function fullPoolSections(items: readonly PreparedProblem[], draw: SetDraw): Tea
         const label = (item: PreparedProblem) => toItem(item, ptaLabel(kind, offset++));
         const heading = `${SECTION_ORDINALS[index]}、${ptaKindName(kind)}`;
         if (!draw.pools) {
-            sections.push({
-                kind, heading,
-                drawNote: poolNote(kind, candidates, draw.quotas?.[kind] ?? 0),
-                items: candidates.map(label),
-            });
+            const fixedAppended = appendedFixedPids.size > 0
+                ? candidates.filter((item) => appendedFixedPids.has(item.docId))
+                : [];
+            const quotaCandidates = appendedFixedPids.size > 0
+                ? candidates.filter((item) => !appendedFixedPids.has(item.docId))
+                : candidates;
+            const quota = draw.quotas?.[kind] ?? 0;
+            if (quota > 0 || quotaCandidates.length > 0 || fixedAppended.length === 0) {
+                sections.push({
+                    kind,
+                    heading: fixedAppended.length > 0 ? `${heading} · 随机抽题` : heading,
+                    drawNote: poolNote(kind, quotaCandidates, quota),
+                    items: quotaCandidates.map(label),
+                });
+            }
+            if (fixedAppended.length > 0) {
+                const total = fixedAppended.reduce((sum, item) => sum + (item.score ?? 0), 0);
+                const score = fixedAppended.every((item) => item.score !== null) ? `，卷面共 ${formatPoints(total)} 分` : '';
+                sections.push({
+                    kind,
+                    heading: `${heading} · 固定题`,
+                    drawNote: `每人必答 ${fixedAppended.length} 道${score}`,
+                    items: fixedAppended.map(label),
+                });
+            }
             continue;
         }
         const fixed = candidates.filter((item) => !assigned.has(item.docId));
@@ -389,12 +413,24 @@ function sampleRandom(seed: number | string): (maximum: number) => number {
     };
 }
 
-function sampleItems(items: readonly PreparedProblem[], draw: SetDraw, seed: number | string): PreparedProblem[] {
+function sampleItems(
+    items: readonly PreparedProblem[],
+    draw: SetDraw,
+    seed: number | string,
+    appendedFixedPids: ReadonlySet<number> = new Set(),
+): PreparedProblem[] {
     const byPid = new Map(items.map((item) => [item.docId, item]));
     const kinds = new Map(items.map((item) => [item.docId, item.kind]));
+    const stripAppended = !draw.pools && appendedFixedPids.size > 0;
+    const drawPoolPids = stripAppended
+        ? items.filter((item) => !appendedFixedPids.has(item.docId)).map((item) => item.docId)
+        : items.map((item) => item.docId);
     try {
-        const pids = drawSetPaperPids(draw, items.map((item) => item.docId), kinds, sampleRandom(seed));
-        return pids.map((pid) => {
+        const drawnPids = drawSetPaperPids(draw, drawPoolPids, kinds, sampleRandom(seed));
+        const finalPids = stripAppended
+            ? [...drawnPids, ...items.filter((item) => appendedFixedPids.has(item.docId) && !drawnPids.includes(item.docId)).map((item) => item.docId)]
+            : drawnPids;
+        return finalPids.map((pid) => {
             const item = byPid.get(pid);
             if (!item) invalid('draw', localizedErrorText`样卷取到的题目不在题池中。`);
             return item;
@@ -482,10 +518,19 @@ export async function buildTeachPaperExport(
         scored && (doc.setPoints || facts?.has(docId)) ? paperProblemMaximum(doc, docId, facts?.get(docId)?.rawMax ?? 0) : null,
         answers,
     ));
+    let appendedFixedPids = new Set<number>();
+    const appendCount = isRecord(doc) && typeof doc.midExamAppendCount === 'number' && Number.isSafeInteger(doc.midExamAppendCount)
+        ? doc.midExamAppendCount : 0;
+    if (draw.enabled && !draw.pools && appendCount > 0 && doc.docId instanceof ObjectId) {
+        const setRound = require('../model/set-round') as typeof import('../model/set-round');
+        const batches = (await setRound.listMidExamAppendBatches(domainId, doc.docId, { midExamAppendCount: appendCount }))
+            .filter((batch) => setRound.isMidExamBatchCommittedToContest(batch, { pids }));
+        appendedFixedPids = new Set(setRound.appendedFixedPidsFromBatches(batches, pids));
+    }
     const sample = draw.enabled && !full;
     // Legacy print links have no seed. Both of those links select the same preview for this set.
-    const items = sample ? sampleItems(prepared, draw, options.sampleSeed ?? containerId) : prepared;
-    const sections = full ? fullPoolSections(prepared, draw) : grouped ? groupedSections(items) : [ungroupedSection(type, items)];
+    const items = sample ? sampleItems(prepared, draw, options.sampleSeed ?? containerId, appendedFixedPids) : prepared;
+    const sections = full ? fullPoolSections(prepared, draw, appendedFixedPids) : grouped ? groupedSections(items) : [ungroupedSection(type, items)];
     // Keep the fingerprint independent of the requested answers and of any private code.
     const sampleId = sample ? createHash('sha256').update(JSON.stringify([
         title, draw, prepared.map((item) => [item.docId, item.kind, item.title, item.score, item.statement, item.options]),

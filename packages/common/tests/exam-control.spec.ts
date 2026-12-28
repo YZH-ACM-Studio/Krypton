@@ -449,18 +449,31 @@ describe('exam-control contest after-deadline open (Q4, Q5, Q12, Q14, Q16, Q34, 
             closeReason: 'admin_force_hand_in',
             hasPendingSupplement: true,
         };
+        const timedOutSuppStu: ParticipantAfterDeadlineFact = {
+            roundState: 'closed',
+            effectiveDeadline: extended,
+            closeReason: 'timeout',
+            hasPendingSupplement: true,
+        };
+        const legacyUnknownSuppStu: ParticipantAfterDeadlineFact = {
+            roundState: 'closed',
+            effectiveDeadline: extended,
+            hasPendingSupplement: true,
+        };
 
         expect(isParticipantBlockingAfterDeadline(pausedStu, now)).to.equal(true);
         expect(isParticipantBlockingAfterDeadline(disconnectedStu, now)).to.equal(true);
         expect(isParticipantBlockingAfterDeadline(lockWaitStu, now)).to.equal(true);
         expect(isParticipantBlockingAfterDeadline(supplementStu, now)).to.equal(true);
         expect(isParticipantBlockingAfterDeadline(forceHandInStu, now)).to.equal(false);
+        expect(isParticipantBlockingAfterDeadline(timedOutSuppStu, now)).to.equal(false);
+        expect(isParticipantBlockingAfterDeadline(legacyUnknownSuppStu, now)).to.equal(false);
 
         const evalBlocked = evaluateContestAfterDeadline({
             contestEndAt: T,
             bufferConfig: webZero,
             now,
-            participants: [pausedStu, disconnectedStu, lockWaitStu, supplementStu, forceHandInStu],
+            participants: [pausedStu, disconnectedStu, lockWaitStu, supplementStu, forceHandInStu, timedOutSuppStu, legacyUnknownSuppStu],
         });
         expect(evalBlocked.open).to.equal(false);
         expect(evalBlocked.blockingCount).to.equal(4);
@@ -1006,6 +1019,23 @@ describe('exam-control pause, disconnect, auto-save, network-wait, write accepta
         });
         expect(activeSuppPaused.accept).to.equal(false);
         if ('code' in activeSuppPaused) expect(activeSuppPaused.code).to.equal('exam_control_paused');
+
+        // A67: timeout and legacy_unknown closed rounds MUST reject supplement writes with round_closed (even if paused/waiting)
+        const timeoutSupp = canAcceptStudentWrite({
+            roundState: 'closed', closeReason: 'timeout', now, effectiveDeadline: T,
+            paused: false, networkWait: NO_NETWORK_WAIT, currentControlVersion: 2, expectedControlVersion: 2,
+            supplementPids: [901], targetPid: 901,
+        });
+        expect(timeoutSupp.accept).to.equal(false);
+        if ('code' in timeoutSupp) expect(timeoutSupp.code).to.equal('exam_control_round_closed');
+
+        const legacyUnknownSuppPaused = canAcceptStudentWrite({
+            roundState: 'closed', now, effectiveDeadline: T,
+            paused: true, networkWait: waitState, currentControlVersion: 2, expectedControlVersion: 2,
+            supplementPids: [901], targetPid: 901,
+        });
+        expect(legacyUnknownSuppPaused.accept).to.equal(false);
+        if ('code' in legacyUnknownSuppPaused) expect(legacyUnknownSuppPaused.code).to.equal('exam_control_round_closed');
     });
 
     it('builds deterministic RoundTimeSnapshot and classifies round intents', () => {

@@ -193,6 +193,20 @@ export interface MidExamBatchSyncStats {
     skippedLocked: number;
 }
 
+/** Active supplement-only answering gate (Q34 / A65 / A67): strictly voluntary student hand-in before deadline with pending supplementPids. */
+export function isActiveSupplementRound(
+    round: Pick<RoundDoc, 'state' | 'closeReason' | 'supplementPids' | 'startedAt' | 'effectiveDeadlineAt' | 'legacy'>,
+    settings: SetSettings,
+    finalEnd: Date,
+    now: Date,
+): boolean {
+    if (round.state !== 'closed' || round.legacy?.scoreLocked) return false;
+    if (resolveRoundCloseReason(round.closeReason) !== 'student_hand_in') return false;
+    if (!Array.isArray(round.supplementPids) || round.supplementPids.length === 0) return false;
+    const deadline = roundEffectiveEnd(settings, finalEnd, round);
+    return now.getTime() < deadline.getTime();
+}
+
 /**
  * Idempotently synchronize all committed mid-exam fixed-problem batches onto this
  * participant's latest opened round (never earlier rounds, never forced-hand-in rounds).
@@ -269,7 +283,13 @@ export async function syncMidExamBatchesForParticipantInside(
                 Object.assign(nextIssuedStatements, captured);
             }
         }
-        const asSupplement = latest.state === 'closed';
+        const config = storedSetConfigOrNull(tdoc);
+        const effectiveDeadline = config && tdoc.endAt instanceof Date
+            ? roundEffectiveEnd(config.settings, tdoc.endAt, latest)
+            : null;
+        const asSupplement = latest.state === 'closed'
+            && resolveRoundCloseReason(latest.closeReason) === 'student_hand_in'
+            && (effectiveDeadline === null || now.getTime() < effectiveDeadline.getTime());
         const nextSupplementPids = asSupplement
             ? [...new Set([...(latest.supplementPids ?? []), ...addPids])]
             : latest.supplementPids;
@@ -658,6 +678,12 @@ export async function openOrResumeRound(input: {
             doc.issuedStatements = await captureIssuedStatements(tdoc, doc.paperPids);
         }
         await rounds.insertOne(doc);
+        if (existing.some((prior) => Array.isArray(prior.supplementPids) && prior.supplementPids.length > 0)) {
+            await rounds.updateMany(
+                { domainId: input.domainId, tid: input.tid, participantKey: key, _id: { $ne: doc._id }, supplementPids: { $exists: true } },
+                { $unset: { supplementPids: '' } },
+            );
+        }
         logger.info('problem set round opened domain=%s tid=%s key=%s round=%d problems=%d', input.domainId, input.tid.toHexString(), key, doc.roundNo, doc.paperPids.length);
         return doc;
     });
@@ -681,15 +707,37 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
                 || stored.kind !== input.kind || stored.fingerprint !== fingerprint) deny('set_round_conflict');
             return finishOperation(stored);
         }
-        const round = await rounds.findOne({ _id: input.roundId, domainId: input.domainId, tid: input.tid, participantKey: key });
-        if (!round || round.state !== 'open') deny('set_round_closed');
+        let round = await rounds.findOne({ _id: input.roundId, domainId: input.domainId, tid: input.tid, participantKey: key });
+        if (!round) deny('set_round_closed');
         if (round.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
-        await finishPending(round);
         const tdoc = await contest.get(input.domainId, input.tid);
         const config = readStoredSetConfig(tdoc);
         if (config.publication !== 'published') deny('set_round_closed');
+        const rawAppendCount = (tdoc as { midExamAppendCount?: unknown }).midExamAppendCount;
+        if (typeof rawAppendCount === 'number' && rawAppendCount > 0) {
+            const existing = await listRounds(input.domainId, input.tid, key);
+            const synced = await syncMidExamBatchesForParticipantInside(input.domainId, input.tid, key, tdoc, existing, input.now);
+            if (synced.changed) {
+                round = await rounds.findOne({ _id: input.roundId, domainId: input.domainId, tid: input.tid, participantKey: key });
+                if (!round) deny('set_round_closed');
+            }
+        }
         const finalEnd = tdoc.endAt;
         const deadline = roundEffectiveEnd(config.settings, finalEnd, round);
+        let supplementPids: readonly number[] | undefined;
+        if (round.state !== 'open') {
+            if (round.state === 'closed' && Array.isArray(round.supplementPids) && round.supplementPids.length > 0) {
+                const reason = resolveRoundCloseReason(round.closeReason);
+                if (reason === 'admin_force_hand_in') {
+                    const { ExamControlActionError } = require('./exam-control') as typeof import('./exam-control');
+                    throw new ExamControlActionError('exam_control_force_hand_in_irreversible');
+                }
+                if (reason !== 'student_hand_in') deny('set_round_closed');
+            }
+            if (!isActiveSupplementRound(round, config.settings, finalEnd, input.now)) deny('set_round_closed');
+            supplementPids = round.supplementPids!;
+        }
+        await finishPending(round);
         if (!input.contestTeamId) {
             const examControl = require('./exam-control') as typeof import('./exam-control');
             await examControl.assertParticipantCanWrite(input.domainId, input.tid, input.uid, {
@@ -698,6 +746,7 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
                 now: input.now,
                 effectiveDeadline: deadline,
                 expectedControlVersion: input.expectedControlVersion,
+                ...(supplementPids ? { supplementPids } : {}),
             });
         } else if (input.now >= deadline) {
             deny('set_round_closed');
@@ -706,6 +755,16 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
         for (const item of input.items) {
             if (tdoc.setPoints?.[item.pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
             if (!round.paperPids.includes(item.pid) || !Number.isSafeInteger(item.baseVersion) || item.baseVersion < 0) deny('set_round_problem');
+        }
+        if (supplementPids) {
+            // A66: Mixed batch containing any original locked PID MUST reject atomically before any lock or write.
+            const allowedSet = new Set(supplementPids);
+            for (const item of input.items) {
+                if (!allowedSet.has(item.pid)) {
+                    const { ExamControlActionError } = require('./exam-control') as typeof import('./exam-control');
+                    throw new ExamControlActionError('exam_control_original_problem_locked');
+                }
+            }
         }
         let pdict: ProblemDict;
         try {
@@ -806,9 +865,58 @@ export async function handInRound(
     return withSetParticipantBoundary(round.domainId, round.tid, round.participantKey, async () => {
         const current = await rounds.findOne({ domainId: round.domainId, tid: round.tid, _id: round._id, participantKey: round.participantKey });
         if (!current) deny('set_round_closed');
-        if (current.state === 'closed') return;
         const deadline = roundEffectiveEnd(settings, finalEnd, current);
         const requestedReason = options.closeReason ?? 'student_hand_in';
+        if (current.state === 'closed') {
+            if (!Array.isArray(current.supplementPids) || current.supplementPids.length === 0) return;
+            const currentReason = resolveRoundCloseReason(current.closeReason);
+            if (requestedReason === 'admin_force_hand_in') {
+                await finishPending(current);
+                const updated = await rounds.updateOne(
+                    { _id: current._id, state: 'closed' },
+                    { $unset: { supplementPids: '' }, $set: { closeReason: 'admin_force_hand_in', statusDirty: true, scoreDirty: true } },
+                );
+                if (updated.matchedCount !== 1) deny('set_round_conflict');
+                logger.info('problem set supplement force-closed domain=%s tid=%s round=%s',
+                    round.domainId, round.tid.toHexString(), round._id.toHexString());
+                return;
+            }
+            if (currentReason === 'admin_force_hand_in') {
+                if (!options.bypassControlChecks) {
+                    const { ExamControlActionError } = require('./exam-control') as typeof import('./exam-control');
+                    throw new ExamControlActionError('exam_control_force_hand_in_irreversible');
+                }
+                return;
+            }
+            if (currentReason !== 'student_hand_in') return;
+            if (
+                requestedReason === 'student_hand_in'
+                && !options.bypassControlChecks
+                && current.participantKey.startsWith('u:')
+            ) {
+                const uid = Number(current.participantKey.slice(2));
+                if (Number.isSafeInteger(uid) && uid > 0) {
+                    const examControl = require('./exam-control') as typeof import('./exam-control');
+                    await examControl.assertParticipantCanWrite(round.domainId, round.tid, uid, {
+                        roundState: 'closed',
+                        closeReason: current.closeReason,
+                        now,
+                        effectiveDeadline: deadline,
+                        expectedControlVersion: options.expectedControlVersion,
+                        supplementPids: current.supplementPids,
+                    });
+                }
+            }
+            await finishPending(current);
+            const updated = await rounds.updateOne(
+                { _id: current._id, state: 'closed' },
+                { $unset: { supplementPids: '' }, $set: { statusDirty: true, scoreDirty: true } },
+            );
+            if (updated.matchedCount !== 1) deny('set_round_conflict');
+            logger.info('problem set supplement closed domain=%s tid=%s round=%s',
+                round.domainId, round.tid.toHexString(), round._id.toHexString());
+            return;
+        }
         if (
             requestedReason === 'student_hand_in'
             && !options.bypassControlChecks
@@ -898,28 +1006,50 @@ export async function bindCodeSubmitToRound(
         if (config.publication !== 'published') deny('set_round_closed');
         if (isTeamBatchFinalizationPending(tdoc)) throw new ValidationError('round', null, localizedErrorText`队伍还没有定版，不能开始。`);
         const { existing } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
+        await syncMidExamBatchesForParticipantInside(domainId, tid, key, tdoc, existing, now);
         const open = existing.find((round) => round.state === 'open');
-        if (!open) deny('set_round_not_open');
+        const latest = open ?? findLatestOpenedRound(existing);
+        let targetRound: RoundDoc | null = open ?? null;
+        let supplementPids: readonly number[] | undefined;
+        if (!targetRound && latest && latest.state === 'closed') {
+            if (Array.isArray(latest.supplementPids) && latest.supplementPids.length > 0) {
+                const reason = resolveRoundCloseReason(latest.closeReason);
+                if (reason === 'admin_force_hand_in') {
+                    const { ExamControlActionError } = require('./exam-control') as typeof import('./exam-control');
+                    throw new ExamControlActionError('exam_control_force_hand_in_irreversible');
+                }
+                if (isActiveSupplementRound(latest, config.settings, tdoc.endAt, now)) {
+                    targetRound = latest;
+                    supplementPids = latest.supplementPids;
+                }
+            }
+        }
+        if (!targetRound) deny('set_round_not_open');
         if (tdoc.setPoints?.[pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
-        if (!open.paperPids.includes(pid)) deny('set_round_problem');
-        const deadline = roundEffectiveEnd(config.settings, tdoc.endAt, open);
+        if (!targetRound.paperPids.includes(pid)) deny('set_round_problem');
+        const deadline = roundEffectiveEnd(config.settings, tdoc.endAt, targetRound);
         if (!contestTeamId && !options.bypassPauseForAdminForce) {
             const examControl = require('./exam-control') as typeof import('./exam-control');
             await examControl.assertParticipantCanWrite(domainId, tid, uid, {
-                roundState: open.state,
-                closeReason: open.closeReason,
+                roundState: targetRound.state,
+                closeReason: targetRound.closeReason,
                 now,
                 effectiveDeadline: deadline,
                 expectedControlVersion: options.expectedControlVersion,
+                ...(supplementPids ? { supplementPids, targetPid: pid } : {}),
             });
+        } else if (supplementPids && !supplementPids.includes(pid)) {
+            const { ExamControlActionError } = require('./exam-control') as typeof import('./exam-control');
+            throw new ExamControlActionError('exam_control_original_problem_locked');
         }
-        if (now < open.startedAt || now >= deadline) deny('set_round_closed');
-        if (open.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
-        await markRoundScoreDirty(domainId, tid, open._id);
+        if (now < targetRound.startedAt || now >= deadline) deny('set_round_closed');
+        if (targetRound.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
+        await markRoundScoreDirty(domainId, tid, targetRound._id);
         const acceptedAt = new Date(Math.max(Date.now(), now.getTime()));
         if (acceptedAt >= deadline) deny('set_round_closed');
-        logger.info('problem set code submit bound domain=%s tid=%s uid=%d pid=%d round=%s', domainId, tid.toHexString(), uid, pid, open._id.toHexString());
-        return { roundId: open._id, acceptedAt };
+        logger.info('problem set code submit bound domain=%s tid=%s uid=%d pid=%d round=%s supplement=%s',
+            domainId, tid.toHexString(), uid, pid, targetRound._id.toHexString(), String(Boolean(supplementPids)));
+        return { roundId: targetRound._id, acceptedAt };
     });
 }
 

@@ -302,6 +302,24 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (request === '../service/bus' || request === './bus') {
         return { __esModule: true, default: { on: () => {}, broadcast: () => {}, parallel: async () => {} } };
     }
+    if (parentFile.endsWith('/problem.ts') && request === '../model/set-round') {
+        return {
+            participantKey: (uid: number) => `u:${uid}`,
+            settleParticipantRounds: async () => currentRounds,
+            isActiveSupplementRound: (
+                round: { state?: string; closeReason?: string; supplementPids?: number[]; effectiveDeadlineAt?: Date | null },
+                _settings: unknown,
+                finalEnd: Date,
+                now: Date,
+            ) => (
+                round.state === 'closed'
+                && round.closeReason === 'student_hand_in'
+                && Array.isArray(round.supplementPids)
+                && round.supplementPids.length > 0
+                && now.getTime() < (round.effectiveDeadlineAt ?? finalEnd).getTime()
+            ),
+        };
+    }
     if (parentFile.endsWith('/set-answer.ts') || parentFile.endsWith('/set-student-state.ts') || parentFile.endsWith('/set-participation-access.ts')) {
         if (request === '../model/contest') return contestStub;
         if (request === '../model/set-round') {
@@ -527,6 +545,7 @@ async function invokeControlStatusRoute(prefix: 'paper' | 'homework' | 'contest'
 
 async function invokeProblemSubmit(opts: {
     tdoc: Tdoc;
+    pid?: number;
     pretest?: boolean;
     body?: Record<string, unknown>;
     query?: Record<string, unknown>;
@@ -540,7 +559,7 @@ async function invokeProblemSubmit(opts: {
     handler.tsdoc = currentTsdoc;
     handler.pdoc = {
         domainId: DOMAIN,
-        docId: 101,
+        docId: opts.pid ?? 101,
         problemKind: 'programming',
         config: { type: 'default', langs: ['cpp'] },
     };
@@ -904,5 +923,68 @@ describe('TIME.3 backend student control-status, obscurePaper and submit gating'
         }
         expect(staleErr).to.be.instanceOf(StubExamControlActionError);
         expect((staleErr as StubExamControlActionError).controlCode).to.equal('exam_control_stale_version');
+    });
+
+    it('A66 / A67: ProblemSubmitHandler.post pretest blocks locked original PIDs during supplement, allows supplement PIDs, and blocks forced hand-in', async () => {
+        // Closed via voluntary hand-in with supplementPids=[102]
+        currentRounds = [
+            {
+                _id: new ObjectId('66c000000000000000000101'),
+                domainId: DOMAIN,
+                tid: TID,
+                participantKey: `u:${UID}`,
+                roundNo: 1,
+                state: 'closed',
+                startedAt: new Date('2026-10-18T09:05:00.000Z'),
+                closedAt: new Date('2026-10-18T09:10:00.000Z'),
+                closeReason: 'student_hand_in',
+                paperPids: [101, 102],
+                supplementPids: [102],
+                total: 0,
+                passed: false,
+                accept: 0,
+                penaltySeconds: 0,
+            },
+        ];
+
+        // Locked original pid 101 pretest -> rejected with exam_control_original_problem_locked
+        let lockedErr: unknown = null;
+        try {
+            await invokeProblemSubmit({
+                tdoc: makeConfiguredTdoc(),
+                pid: 101,
+                pretest: true,
+            });
+        } catch (err) {
+            lockedErr = err;
+        }
+        expect(lockedErr).to.be.instanceOf(StubExamControlActionError);
+        expect((lockedErr as StubExamControlActionError).controlCode).to.equal('exam_control_original_problem_locked');
+        expect(recordAddCalls).to.have.length(0);
+
+        // Supplement pid 102 pretest -> allowed
+        await invokeProblemSubmit({
+            tdoc: makeConfiguredTdoc(),
+            pid: 102,
+            pretest: true,
+        });
+        expect(recordAddCalls).to.have.length(1);
+        expect(recordAddCalls[0].pid).to.equal(102);
+
+        // Forced hand-in pretest -> rejected with exam_control_force_hand_in_irreversible
+        currentRounds[0].closeReason = 'admin_force_hand_in';
+        let forcedErr: unknown = null;
+        try {
+            await invokeProblemSubmit({
+                tdoc: makeConfiguredTdoc(),
+                pid: 102,
+                pretest: true,
+            });
+        } catch (err) {
+            forcedErr = err;
+        }
+        expect(forcedErr).to.be.instanceOf(StubExamControlActionError);
+        expect((forcedErr as StubExamControlActionError).controlCode).to.equal('exam_control_force_hand_in_irreversible');
+        expect(recordAddCalls).to.have.length(1);
     });
 });

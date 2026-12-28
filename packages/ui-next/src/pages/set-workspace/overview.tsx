@@ -23,7 +23,22 @@ import {
 import { durationText, formatMoment } from '@/pages/problem-sets/model';
 import { postForm } from '@/pages/teach/api';
 import { postWorkspaceStart } from './start';
-import { isAcmWorkspace, firstOpenTarget, postDeadlinePracticeHref, sectionHref, objectiveVerdictPending, type CellState, type SetWorkspace, type WsGroup, type WsInfoRow, type WsItem, type WsPaper } from '@/pages/set-workspace/model';
+import {
+  activeSupplementPids,
+  firstOpenTarget,
+  firstSupplementTarget,
+  isAcmWorkspace,
+  isSupplementMode,
+  objectiveVerdictPending,
+  postDeadlinePracticeHref,
+  sectionHref,
+  type CellState,
+  type SetWorkspace,
+  type WsGroup,
+  type WsInfoRow,
+  type WsItem,
+  type WsPaper,
+} from '@/pages/set-workspace/model';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -202,6 +217,13 @@ function continueHref(ws: SetWorkspace): string {
   return sectionHref(ws, 'problems', { kind: target.kind });
 }
 
+function supplementHref(ws: SetWorkspace): string {
+  const target = firstSupplementTarget(ws);
+  if (!target) return problemsHome(ws);
+  if (target.q !== null) return sectionHref(ws, 'problems', { q: target.q });
+  return sectionHref(ws, 'problems', { kind: target.kind });
+}
+
 function ratio(done: number, total: number): number {
   if (total <= 0) return 0;
   return (done / total) * 100;
@@ -365,6 +387,21 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
   if (ws.phase === 'answering') {
     const stop = ws.window.personalEndAt ?? ws.window.endAt;
     const stopLabel = formatMoment(stop, now);
+    if (isSupplementMode(ws)) {
+      const supplementPids = activeSupplementPids(ws);
+      return {
+        tone: 'info',
+        status: '补答中',
+        headline: '',
+        countdown: countdownSpec('补答剩余 ', stop),
+        mono: true,
+        sentence: `教师考中追加了 ${supplementPids.length} 道固定题，原题已锁定，仅需补答新增题；补答计入原轮次，不消耗补考次数。`,
+        buttons: [
+          { label: '补答新增题', variant: 'primary', href: supplementHref(ws) },
+          { label: '查看原卷', variant: 'secondary', href: problemsHome(ws) },
+        ],
+      };
+    }
     const sentence = personallyTimed(ws)
       ? `个人截止 ${stopLabel} · 已答 ${answered} · 需手动保存`
       : `最晚 ${formatMoment(ws.window.endAt, now)} 必须交卷 · 已答 ${answered} · 需手动保存`;

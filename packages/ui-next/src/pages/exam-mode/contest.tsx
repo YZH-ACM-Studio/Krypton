@@ -114,7 +114,12 @@ function LiveExamControlCountdown({
   const now = useClockNow(clock);
   const deadlineIso = snapshot.status.effectiveDeadlineAt ?? snapshot.status.contestEndAt;
   const deadlineMs = Date.parse(deadlineIso);
-  if (!Number.isFinite(deadlineMs) || snapshot.status.roundState === 'closed') return null;
+  const supplementActive = snapshot.status.roundState === 'closed'
+    && snapshot.status.closeReason === 'student_hand_in'
+    && snapshot.status.supplementPids.length > 0
+    && Number.isFinite(deadlineMs)
+    && now < deadlineMs;
+  if (!Number.isFinite(deadlineMs) || (snapshot.status.roundState === 'closed' && !supplementActive)) return null;
   const remaining = deadlineMs - now;
   const extended = snapshot.status.baseDeadlineAt !== null
     && snapshot.status.effectiveDeadlineAt !== null
@@ -123,7 +128,7 @@ function LiveExamControlCountdown({
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface px-3 py-2 text-xs text-fg-muted">
       <span className="inline-flex items-center gap-1.5">
         <Clock className="size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
-        <span>{extended ? '有效截止已调整' : '本场作答剩余'}</span>
+        <span>{supplementActive ? '新增题补答剩余' : extended ? '有效截止已调整' : '本场作答剩余'}</span>
       </span>
       <span className="font-mono text-sm font-semibold text-fg tabular">{formatRemainingClock(remaining)}</span>
     </div>

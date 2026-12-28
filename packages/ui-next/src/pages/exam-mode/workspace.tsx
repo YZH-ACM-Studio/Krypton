@@ -176,6 +176,13 @@ export function ContestWorkspaceContent() {
 
   const ruleLabel = RULE_LABEL[tdoc.rule] || tdoc.rule;
   const phase = useWorkspacePhase(clock, tdoc.beginAt, effectiveEndAt);
+  const supplementActive = activeSnapshot?.status.entryStage === 'supplement_answering'
+    && activeSnapshot.status.closeReason === 'student_hand_in'
+    && activeSnapshot.status.supplementPids.length > 0;
+  const supplementPidSet = useMemo(
+    () => (supplementActive ? new Set(activeSnapshot?.status.supplementPids ?? []) : null),
+    [supplementActive, activeSnapshot?.status.supplementPids],
+  );
   const inWindow = activeSnapshot
     ? activeSnapshot.status.roundState === 'open'
     : phase === 'in_window';
@@ -183,7 +190,7 @@ export function ContestWorkspaceContent() {
     ? activeSnapshot.status.roundState === null && phase === 'not_started'
     : phase === 'not_started';
   const ended = activeSnapshot
-    ? activeSnapshot.status.roundState === 'closed'
+    ? activeSnapshot.status.roundState === 'closed' && !supplementActive
     : phase === 'ended';
 
   return (
@@ -215,6 +222,12 @@ export function ContestWorkspaceContent() {
             <span className="inline-flex items-center gap-1.5 text-sm text-fg">
               <StatusDot tone="success" pulse />
               进行中
+            </span>
+          ) : null}
+          {supplementActive ? (
+            <span className="inline-flex items-center gap-1.5 text-sm text-fg">
+              <StatusDot tone="info" pulse />
+              补答中
             </span>
           ) : null}
           {ended ? (
@@ -318,6 +331,11 @@ export function ContestWorkspaceContent() {
                     >
                       <span className="shrink-0 font-mono text-sm font-semibold text-fg-subtle">{label}</span>
                       <span className="min-w-0 flex-1 truncate text-sm text-fg">{pdoc?.title || `P${pid}`}</span>
+                      {supplementPidSet ? (
+                        <Badge variant="soft" tone={supplementPidSet.has(pid) ? 'info' : 'neutral'} size="sm" className="shrink-0">
+                          {supplementPidSet.has(pid) ? '新增补答题' : '原题已锁定'}
+                        </Badge>
+                      ) : null}
                       {problemStatusByPid ? (
                         <Badge
                           variant="outline"

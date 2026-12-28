@@ -26,6 +26,7 @@ import {
 } from '@/lib/exam-server-clock';
 import { makeInitials } from '@/lib/format';
 import {
+  isSupplementMode,
   postDeadlinePracticeHref,
   railItems,
   sectionHref,
@@ -366,6 +367,7 @@ export function SetWorkspaceShell({
   const clock = providedClock ?? fallbackClock;
   const initialTimer = timerView(ws, clock.now());
   const items = railItems(ws);
+  const supplementMode = isSupplementMode(ws);
   const practiceHref = postDeadlinePracticeHref(ws, practicePid);
   const latestNoticeAt = latestAnnouncementAt(ws.announcements);
   const [noticeSeenAt, setNoticeSeenAt] = useState<number | null>(() => readNoticeSeen(ws.tid));
@@ -392,8 +394,8 @@ export function SetWorkspaceShell({
       )}
       actions={(
         <>
-          <Badge tone={phaseTone(ws.phase)} size="sm" dot className="hidden sm:inline-flex">
-            {ws.practice ? '不计入正式成绩' : phaseLabel(ws.phase)}
+          <Badge tone={supplementMode ? 'info' : phaseTone(ws.phase)} size="sm" dot className="hidden sm:inline-flex">
+            {ws.practice ? '不计入正式成绩' : supplementMode ? '补答中' : phaseLabel(ws.phase)}
           </Badge>
           {initialTimer ? (
             initialTimer.endAt !== null
@@ -402,7 +404,7 @@ export function SetWorkspaceShell({
           ) : null}
           {ws.action.canFinalize ? (
             <Button type="button" variant="primary" size="sm" disabled={!onFinalize} onClick={onFinalize}>
-              交卷
+              {supplementMode ? '交回新增题' : '交卷'}
             </Button>
           ) : null}
           {practiceHref ? (

@@ -10,7 +10,12 @@ import {
   scheduleRememberEndCode,
 } from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
-import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
+import {
+  isAcmWorkspace,
+  isContestPostPractice,
+  isPidLockedInSupplement,
+  isSupplementMode,
+} from '@/pages/set-workspace/model';
 import { parseDraftList, saveRejection, saveRejectionControlCode, validateSaveItems } from './answers';
 import type { DraftMap, WsDraft } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
@@ -958,7 +963,10 @@ function ProgramProblemPageImpl({
   const practiceLanguageAvailable = textFill || (structured
     ? options.some(({ value }) => value === structuredLanguage(item.kind, config, options))
     : options.length > 0);
-  const canEdit = !item.excluded && !controlReadOnly && (!ws.practice || (ws.practice.submitPids.includes(item.pid) && practiceLanguageAvailable)) &&
+  const supplementMode = isSupplementMode(ws);
+  const lockedBySupplement = isPidLockedInSupplement(ws, item.pid);
+  const isSupplementItem = supplementMode && !lockedBySupplement;
+  const canEdit = !item.excluded && !lockedBySupplement && !controlReadOnly && (!ws.practice || (ws.practice.submitPids.includes(item.pid) && practiceLanguageAvailable)) &&
     (memoryGrade || verifyUrl !== null || (ws.action.canSubmit && ws.locked === null && !kindLocked && ws.mode !== 'preview'));
   const limits = useMemo(() => resolvedLimits(config, problem?.raw.programmingStatementView), [config, problem?.raw.programmingStatementView]);
   const optionsRef = useRef(options);
@@ -1317,7 +1325,7 @@ function ProgramProblemPageImpl({
   }
 
   useEffect(() => {
-    if (!formalText) return undefined;
+    if (!formalText || lockedBySupplement) return undefined;
     return registerObjectiveAnswers?.({
       hasUnsaved: () => submittingRef.current || textUnsavedRef.current,
       save: saveTextAnswers,
@@ -1486,7 +1494,7 @@ function ProgramProblemPageImpl({
   const rawPretestUrl = ws.urls.pretest ? fillToken(ws.urls.pretest, '__PID__', String(item.pid)) : null;
   const pretestUrl = rawPretestUrl ? withControlVersionQuery(rawPretestUrl, expectedControlVersion) : null;
   const canPretest = canEdit && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
-  const showStructuredPretest = (canEdit || controlReadOnly) && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
+  const showStructuredPretest = !lockedBySupplement && (canEdit || controlReadOnly) && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
   const structuredPretest = useMemo(
     () => (showStructuredPretest && pretestUrl
       ? { url: pretestUrl, resolveRecordUrl: (recordId: string) => fillToken(recordDetailTemplate, '__RID__', recordId), samples }
@@ -1579,6 +1587,8 @@ function ProgramProblemPageImpl({
         toggleColumn={toggleColumn}
         meta={(
           <>
+            {lockedBySupplement ? <Badge variant="soft" tone="neutral" size="sm">原题已锁定</Badge> : null}
+            {isSupplementItem ? <Badge variant="soft" tone="info" size="sm">新增补答题</Badge> : null}
             {ws.rules?.showDifficulty && typeof problem?.raw.difficulty === 'number' ? <Difficulty level={problem.raw.difficulty} /> : null}
             {acm ? (
               <span className="text-sm text-fg-muted">我的结果 {resultWord(item.state)}</span>
@@ -1614,6 +1624,14 @@ function ProgramProblemPageImpl({
         )}
         editor={(
           <section className="flex h-full min-h-0 min-w-0 flex-col bg-surface">
+            {lockedBySupplement ? (
+              <div
+                role="status"
+                className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface-sunken px-3 py-2 text-xs text-fg-muted"
+              >
+                <span className="min-w-0">原题已锁定：本场补答期间不能修改、自测或重新提交原题代码。</span>
+              </div>
+            ) : null}
             {practiceHref ? (
               <div
                 role="status"

@@ -19,7 +19,19 @@ import { useExamNow } from '@/lib/exam-server-clock';
 import { createRequestId } from '@/lib/request-id';
 import { formatMoment } from '@/pages/problem-sets/model';
 import { parseDraftList, SAVE_HAS_NEW_EDITS, saveRejection, saveRejectionControlCode, validateSaveItems } from '@/pages/set-workspace/answers';
-import { draftPending, isContestPostPractice, pendingCount, type DraftMap, type SetWorkspace, type WorkspaceProblem, type WsDraft, type WsGroup, type WsItem } from '@/pages/set-workspace/model';
+import {
+  activeSupplementPids,
+  draftPending,
+  isContestPostPractice,
+  isPidLockedInSupplement,
+  pendingCount,
+  type DraftMap,
+  type SetWorkspace,
+  type WorkspaceProblem,
+  type WsDraft,
+  type WsGroup,
+  type WsItem,
+} from '@/pages/set-workspace/model';
 import { postForm, postJson } from '@/pages/teach/api';
 import { WorkspaceAttachments } from './problem-layout';
 import { WorkspaceSubjectiveEditor } from './subjective-editor';
@@ -455,6 +467,7 @@ function ProblemBlockImpl({
   author,
   savedAnswers,
   savedVersion,
+  supplementStatus,
   onChange,
   onToggleFlag,
 }: {
@@ -472,6 +485,7 @@ function ProblemBlockImpl({
   author: string | null;
   savedAnswers: AnswerMap;
   savedVersion?: number;
+  supplementStatus?: 'locked' | 'supplement' | null;
   onChange: (pid: number, key: string, value: string | string[]) => void;
   onToggleFlag: (pid: number) => void;
 }) {
@@ -493,6 +507,8 @@ function ProblemBlockImpl({
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-mono text-sm font-semibold text-fg">{item.label}</span>
         <Badge variant="outline" size="sm">{item.excluded ? '已剔除' : `分数 ${item.score}`}</Badge>
+        {supplementStatus === 'locked' ? <Badge variant="soft" tone="neutral" size="sm">原题已锁定</Badge> : null}
+        {supplementStatus === 'supplement' ? <Badge variant="soft" tone="info" size="sm">新增补答题</Badge> : null}
         {ws.rules?.showDifficulty && typeof problem.raw.difficulty === 'number' ? <Difficulty level={problem.raw.difficulty} /> : null}
         {concealed && (answered || item.state !== 'empty') ? <Badge variant="soft" size="sm">待评测</Badge> : null}
         {concealed || hideVerdict || verifyMode ? null : verdictBadge(item, ws.verdictVisible)}
@@ -568,8 +584,18 @@ function ObjectiveKindPageImpl({
   const readOnly = pageReadOnly(ws);
   const lockedKind = kindLocked(ws, group.kind);
   const inputsDisabled = verifyUrl === null && (readOnly || lockedKind || controlReadOnly);
-  const groupKey = `${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${group.kind}:${group.items.map((item) => item.pid).join(',')}`;
-  const restoredPreserved = preservedStateRef?.current?.groupKey === groupKey ? preservedStateRef.current : null;
+  const supplementPids = activeSupplementPids(ws);
+  const supplementSet = useMemo(
+    () => (supplementPids.length > 0 ? new Set(supplementPids) : null),
+    [supplementPids],
+  );
+  const isItemSupplementLocked = useCallback(
+    (pid: number) => supplementSet !== null && !supplementSet.has(pid),
+    [supplementSet],
+  );
+  const groupHasEditableSupplement = supplementSet === null || group.items.some((item) => !item.excluded && supplementSet.has(item.pid));
+  const scopeKey = `${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${group.kind}`;
+  const restoredPreserved = preservedStateRef?.current?.groupKey === scopeKey ? preservedStateRef.current : null;
   const [answers, setAnswers] = useState(() => {
     if (restoredPreserved) {
       const copied = new Map<number, AnswerMap>();
@@ -633,10 +659,11 @@ function ObjectiveKindPageImpl({
     savedAnswersRef.current.get(pid) ?? currentDrafts.get(pid)?.answers ?? EMPTY_ANSWERS;
   const isItemDirty = (pid: number, currentAnswers: ReadonlyMap<number, AnswerMap>, currentDrafts: DraftMap): boolean =>
     unconfirmedDrafts.current.has(pid) || !sameAnswers(currentAnswers.get(pid) ?? EMPTY_ANSWERS, readSavedAnswer(pid, currentDrafts));
-  const unsavedItems = () => group.items.filter(({ pid, excluded }) => !excluded && isItemDirty(pid, answersRef.current, draftsRef.current));
-  const seededKey = useRef(groupKey);
-  if (seededKey.current !== groupKey) {
-    seededKey.current = groupKey;
+  const unsavedItems = () => group.items.filter(({ pid, excluded }) =>
+    !excluded && !isPidLockedInSupplement(wsRef.current, pid) && isItemDirty(pid, answersRef.current, draftsRef.current));
+  const seededKey = useRef(scopeKey);
+  if (seededKey.current !== scopeKey) {
+    seededKey.current = scopeKey;
     touchedKeysRef.current.clear();
     const seeded = new Map(group.items.map((item) => [item.pid, copyAnswers(readSavedAnswer(item.pid))]));
     answersRef.current = seeded;
@@ -653,6 +680,20 @@ function ObjectiveKindPageImpl({
       }
       return flagged;
     });
+  } else {
+    // Mid-exam in-place append: seed ONLY newly appended items while keeping unsaved answers on existing items intact.
+    let addedMissing = false;
+    const expanded = new Map(answersRef.current);
+    for (const item of group.items) {
+      if (!expanded.has(item.pid)) {
+        expanded.set(item.pid, copyAnswers(readSavedAnswer(item.pid)));
+        addedMissing = true;
+      }
+    }
+    if (addedMissing) {
+      answersRef.current = expanded;
+      setAnswers(expanded);
+    }
   }
 
   useEffect(() => {
@@ -863,7 +904,7 @@ function ObjectiveKindPageImpl({
   const submittingStateRef = useRef(submitting);
   submittingStateRef.current = submitting;
   const updateAnswer = useCallback((pid: number, key: string, value: string | string[]) => {
-    if (inputsDisabledRef.current || (submittingStateRef.current && !savingRef.current)) return;
+    if (inputsDisabledRef.current || isPidLockedInSupplement(wsRef.current, pid) || (submittingStateRef.current && !savingRef.current)) return;
     const current = copyAnswers(answersRef.current.get(pid) ?? {});
     current[key] = value;
     const next = new Map(answersRef.current);
@@ -962,9 +1003,10 @@ function ObjectiveKindPageImpl({
   for (const item of group.items) {
     const itemAnswers = currentAnswers.get(item.pid);
     if (problemAnswered(itemAnswers)) answered += 1;
-    const dirty = isItemDirty(item.pid, currentAnswers, drafts);
+    const locked = item.excluded === true || isItemSupplementLocked(item.pid);
+    const dirty = !locked && isItemDirty(item.pid, currentAnswers, drafts);
     dirtyByPid.set(item.pid, dirty);
-    if (!item.excluded && dirty) unsavedCount += 1;
+    if (!locked && dirty) unsavedCount += 1;
   }
   const pending = Math.max(unsavedCount, pendingSaveRef.current?.items.length ?? 0);
   const homeworkSubmit = legacyHomework ? ws.urls.submitKind : null;
@@ -1016,6 +1058,12 @@ function ObjectiveKindPageImpl({
           const problem = requireProblem(problems, item.pid);
           const itemAnswers = currentAnswers.get(item.pid) ?? EMPTY_ANSWERS;
           const savedItemAnswers = readSavedAnswer(item.pid, drafts);
+          const itemLockedBySupplement = isItemSupplementLocked(item.pid);
+          const supplementStatus: 'locked' | 'supplement' | null = supplementSet === null
+            ? null
+            : itemLockedBySupplement
+              ? 'locked'
+              : 'supplement';
           return (
             <ProblemBlock
               key={item.pid}
@@ -1023,7 +1071,7 @@ function ObjectiveKindPageImpl({
               item={officialItems.get(item.pid) ?? item}
               problem={problem}
               answers={itemAnswers}
-              disabled={item.excluded === true || inputsDisabled || (submitting && !savingRef.current)}
+              disabled={item.excluded === true || itemLockedBySupplement || inputsDisabled || (submitting && !savingRef.current)}
               saving={savingPids.has(item.pid)}
               error={errors.get(item.pid) ?? null}
               flagged={flaggedPids.has(item.pid)}
@@ -1033,6 +1081,7 @@ function ObjectiveKindPageImpl({
               author={ownerName(problem.raw, bootstrap.udict)}
               savedAnswers={savedItemAnswers}
               savedVersion={versions.get(item.pid)}
+              supplementStatus={supplementStatus}
               onChange={updateAnswer}
               onToggleFlag={toggleFlag}
             />
@@ -1055,6 +1104,10 @@ function ObjectiveKindPageImpl({
       ) : readOnly && (!controlReadOnly || ws.phase !== 'answering') ? (
         <div className="flex shrink-0 items-center justify-center border-t border-line bg-surface px-4 py-2 text-sm text-fg-subtle">
           <ObjectiveReadOnlyNote ws={ws} generatedAt={bootstrap.generatedAt} />
+        </div>
+      ) : supplementSet !== null && !groupHasEditableSupplement ? (
+        <div className="flex shrink-0 items-center justify-center border-t border-line bg-surface px-4 py-2 text-sm text-fg-subtle">
+          本组均为已锁定的原题，仅新增题目可补答。
         </div>
       ) : (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2 text-sm">

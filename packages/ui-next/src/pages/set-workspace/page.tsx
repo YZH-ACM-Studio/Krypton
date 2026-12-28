@@ -32,7 +32,15 @@ import { AnswerChips, AnswerColumn } from './answer-column';
 import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
 import { endSaveDue, hasPendingEndCodeDrafts, saveEndCodeDrafts } from './end-save';
 import {
-  firstOpenTarget, isContestPostPractice, parseSetWorkspace, parseWorkspaceProblems, readSection, sectionHref,
+  activeSupplementPids,
+  firstOpenTarget,
+  firstSupplementTarget,
+  isContestPostPractice,
+  isSupplementMode,
+  parseSetWorkspace,
+  parseWorkspaceProblems,
+  readSection,
+  sectionHref,
 } from './model';
 import type {
   DraftMap, OpenTarget, SectionQuery, SetWorkspace, WorkspaceProblem, WsDraft, WsGroup, WsItem, WsPhase,
@@ -242,7 +250,12 @@ function derivePhaseFromControl(ws: SetWorkspace, status: StudentExamControlStat
   const effectiveEndMs = status.effectiveDeadlineAt ? Date.parse(status.effectiveDeadlineAt) : Number.NaN;
   if (status.roundState === 'open') return 'answering';
   if (status.roundState === 'closed') {
-    if (status.supplementPids.length > 0 && Number.isFinite(effectiveEndMs) && nowMs < effectiveEndMs) {
+    if (
+      status.closeReason === 'student_hand_in'
+      && status.supplementPids.length > 0
+      && Number.isFinite(effectiveEndMs)
+      && nowMs < effectiveEndMs
+    ) {
       return 'answering';
     }
     if (status.closeReason === 'student_hand_in' || status.closeReason === 'admin_force_hand_in') {
@@ -268,6 +281,10 @@ function deriveEffectiveWorkspace(
   const st = snapshot.status;
   const disconnected = snapshot.disconnectedReadOnly;
   const phase = derivePhaseFromControl(base, st, nowMs);
+  const supplementActive = st.roundState === 'closed'
+    && st.closeReason === 'student_hand_in'
+    && st.supplementPids.length > 0
+    && phase === 'answering';
   const structuralEligible = base.mode !== 'preview'
     && !base.practice
     && base.team?.role !== 'member'
@@ -286,13 +303,19 @@ function deriveEffectiveWorkspace(
   const canFinalize = structuralEligible
     && !disconnected
     && st.canWrite
-    && st.roundState === 'open'
-    && st.earlyHandInAllowed
-    && Boolean(base.urls.finalize);
+    && Boolean(base.urls.finalize)
+    && ((st.roundState === 'open' && st.earlyHandInAllowed) || supplementActive);
   const canRetake = base.action.canRetake && !disconnected && !st.paused && !st.networkWait.waiting;
+  const nextOfficialRound = base.officialRound
+    ? {
+        ...base.officialRound,
+        ...(supplementActive ? { supplementPids: [...st.supplementPids] } : { supplementPids: undefined }),
+      }
+    : base.officialRound;
   return {
     ...base,
     phase,
+    ...(base.officialRound !== undefined ? { officialRound: nextOfficialRound } : {}),
     window: {
       ...base.window,
       endAt: st.contestEndAt,
@@ -847,31 +870,61 @@ function WorkspaceMounted() {
   return null;
 }
 
+function paperSyncKey(status: StudentExamControlStatus | null | undefined): string {
+  if (!status) return '';
+  return `${status.roundId ?? ''}:${status.paperVersion ?? 'null'}:${status.supplementPids.join(',')}`;
+}
+
+function collectWorkspacePids(ws: SetWorkspace): Set<number> {
+  const pids = new Set<number>();
+  for (const group of ws.groups) {
+    for (const item of group.items) pids.add(item.pid);
+  }
+  return pids;
+}
+
+function parseBootstrapWorkspace(raw: unknown): {
+  ws: SetWorkspace;
+  problems: Map<number, WorkspaceProblem>;
+  langRange: Record<string, string>;
+} {
+  const data = pageRecord(raw);
+  return {
+    ws: parseSetWorkspace(field(data, 'workspace')),
+    problems: parseWorkspaceProblems(field(data, 'workspaceProblems')),
+    langRange: parseLangRange(field(data, 'langRange')),
+  };
+}
+
 export function SetWorkspacePage(): ReactElement {
   const bootstrap = useBootstrap();
-  const { ws: baseWs, problems, langRange } = useMemo(() => {
-    const data = pageRecord(bootstrap.page.data);
-    return {
-      ws: parseSetWorkspace(field(data, 'workspace')),
-      problems: parseWorkspaceProblems(field(data, 'workspaceProblems')),
-      langRange: parseLangRange(field(data, 'langRange')),
-    };
-  }, [bootstrap.page.data]);
+  const initialBootstrap = useMemo(() => parseBootstrapWorkspace(bootstrap.page.data), [bootstrap.page.data]);
+  const [liveData, setLiveData] = useState(initialBootstrap);
+  const prevBootstrapRef = useRef(initialBootstrap);
+  if (prevBootstrapRef.current !== initialBootstrap) {
+    prevBootstrapRef.current = initialBootstrap;
+    setLiveData(initialBootstrap);
+  }
+  const { ws: baseWs, problems, langRange } = liveData;
+  const [appendNotice, setAppendNotice] = useState<{ count: number; supplement: boolean; jumpHref: string | null } | null>(null);
+  const [paperSyncError, setPaperSyncError] = useState<string | null>(null);
+  const [paperSyncRetrySeq, setPaperSyncRetrySeq] = useState(0);
 
+  const initialControl = initialBootstrap.ws.examControl ?? null;
   const pollerEnabled = Boolean(
-    baseWs.examControl
-    && baseWs.mode !== 'preview'
-    && !baseWs.practice
-    && baseWs.locked?.reason !== 'client_only',
+    initialControl
+    && initialBootstrap.ws.mode !== 'preview'
+    && !initialBootstrap.ws.practice
+    && initialBootstrap.ws.locked?.reason !== 'client_only',
   );
   const legacyClock = useExamClock(bootstrap.generatedAt);
-  const anchoredClock = useAnchoredExamClock(baseWs.examControl?.serverNow ?? bootstrap.generatedAt);
+  const anchoredClock = useAnchoredExamClock(initialControl?.serverNow ?? bootstrap.generatedAt);
   const clock: ExamServerClock = pollerEnabled ? anchoredClock : legacyClock;
 
   const { snapshot: controlSnapshot, pollNow } = useExamControlPoller(
-    pollerEnabled ? (baseWs.examControl ?? null) : null,
+    pollerEnabled ? initialControl : null,
     pollerEnabled ? anchoredClock : null,
-    { enabled: pollerEnabled, hasInitialProblems: problems.size > 0 },
+    { enabled: pollerEnabled, hasInitialProblems: initialBootstrap.problems.size > 0 },
   );
 
   useEffect(() => {
@@ -879,6 +932,75 @@ export function SetWorkspacePage(): ReactElement {
       window.location.reload();
     }
   }, [controlSnapshot?.reloadRequired]);
+
+  const syncedPaperKeyRef = useRef<string>(paperSyncKey(initialControl));
+  const liveDataRef = useRef(liveData);
+  liveDataRef.current = liveData;
+  const activePaperKey = paperSyncKey(controlSnapshot?.status);
+
+  useEffect(() => {
+    if (!pollerEnabled || !controlSnapshot) return undefined;
+    const st = controlSnapshot.status;
+    if (st.obscurePaper || st.roundId === null) return undefined;
+    if (activePaperKey === syncedPaperKeyRef.current) return undefined;
+    const currentWs = liveDataRef.current.ws;
+    const currentPids = collectWorkspacePids(currentWs);
+    const hasMissingSupplementPid = st.supplementPids.some((pid) => !currentPids.has(pid));
+    const versionChanged = st.paperVersion !== null && st.paperVersion !== (currentWs.examControl?.paperVersion ?? null);
+    if (!versionChanged && !hasMissingSupplementPid) {
+      syncedPaperKeyRef.current = activePaperKey;
+      return undefined;
+    }
+    const controller = new AbortController();
+    let active = true;
+    void getJson(domainPath(currentWs.urls.overview), '获取最新试卷失败。', { signal: controller.signal })
+      .then((raw) => {
+        if (!active || controller.signal.aborted) return;
+        const parsed = parseBootstrapWorkspace(raw);
+        const beforePids = collectWorkspacePids(liveDataRef.current.ws);
+        const addedPids: number[] = [];
+        for (const group of parsed.ws.groups) {
+          for (const item of group.items) {
+            if (!beforePids.has(item.pid)) addedPids.push(item.pid);
+          }
+        }
+        const mergedProblems = new Map(liveDataRef.current.problems);
+        for (const [pid, prob] of parsed.problems.entries()) mergedProblems.set(pid, prob);
+        syncedPaperKeyRef.current = activePaperKey;
+        setPaperSyncError(null);
+        setLiveData({
+          ws: parsed.ws,
+          problems: mergedProblems,
+          langRange: Object.keys(parsed.langRange).length > 0 ? parsed.langRange : liveDataRef.current.langRange,
+        });
+        const isSupp = st.roundState === 'closed' && st.closeReason === 'student_hand_in' && st.supplementPids.length > 0;
+        const jumpCount = isSupp ? st.supplementPids.length : addedPids.length;
+        if (jumpCount > 0) {
+          const target = isSupp
+            ? firstSupplementTarget(parsed.ws)
+            : (() => {
+                const firstAdded = addedPids[0];
+                const found = firstAdded !== undefined ? locate(parsed.ws, firstAdded) : null;
+                if (!found) return null;
+                return { kind: found.group.kind, q: isOnePerPageKind(found.group.kind) ? found.item.pid : null };
+              })();
+          const jumpHref = target
+            ? (target.q !== null
+                ? sectionHref(parsed.ws, 'problems', { q: target.q })
+                : sectionHref(parsed.ws, 'problems', { kind: target.kind }))
+            : null;
+          setAppendNotice({ count: jumpCount, supplement: isSupp, jumpHref });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        setPaperSyncError(errorText(error));
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [pollerEnabled, controlSnapshot, activePaperKey, paperSyncRetrySeq]);
 
   const ws = useMemo(
     () => deriveEffectiveWorkspace(baseWs, controlSnapshot, clock.now()),
@@ -1120,6 +1242,8 @@ export function SetWorkspacePage(): ReactElement {
     [ws, currentKind, currentPid, drafts, navigateProblem, collapsed, controlObscured],
   );
   const answered = `${ws.totals.answered} / ${ws.totals.problemCount}`;
+  const supplementMode = isSupplementMode(ws);
+  const supplementPids = activeSupplementPids(ws);
   const showEndSaveBanner = !ws.practice
     && ws.rules?.autoSaveBeforeEnd === true
     && (ws.action.canSubmit || (pollerEnabled && ws.officialRound !== null && ws.officialRound !== undefined && ws.phase === 'answering'));
@@ -1213,6 +1337,57 @@ export function SetWorkspacePage(): ReactElement {
             {draftError}
           </Alert>
         ) : null}
+        {paperSyncError ? (
+          <div className="shrink-0 border-b border-line px-3 py-2" role="status">
+            <Alert
+              tone="warning"
+              action={(
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    syncedPaperKeyRef.current = '';
+                    setPaperSyncRetrySeq((seq) => seq + 1);
+                    triggerControlSync();
+                  }}
+                >
+                  重试同步
+                </Button>
+              )}
+            >
+              {`同步考中新增题目失败：${paperSyncError}`}
+            </Alert>
+          </div>
+        ) : null}
+        {appendNotice ? (
+          <div className="shrink-0 border-b border-line px-3 py-2" role="status">
+            <Alert
+              tone="info"
+              action={(
+                <>
+                  {appendNotice.jumpHref ? (
+                    <Button type="button" variant="primary" size="sm" onClick={() => navigateProblem(domainPath(appendNotice.jumpHref!))}>
+                      {appendNotice.supplement ? '去补答新增题' : '查看新增题'}
+                    </Button>
+                  ) : null}
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setAppendNotice(null)}>
+                    知道了
+                  </Button>
+                </>
+              )}
+            >
+              {appendNotice.supplement
+                ? `教师新增了 ${appendNotice.count} 道固定题，原题已锁定，当前仅可补答新增题目。`
+                : `教师新增了 ${appendNotice.count} 道固定题，已追加到试卷末尾，原有作答与草稿已保留。`}
+            </Alert>
+          </div>
+        ) : null}
+        {supplementMode && query.section === 'problems' && !appendNotice ? (
+          <div className="shrink-0 border-b border-info-line bg-info-soft px-3 py-1.5 text-xs text-fg" role="status">
+            {`补答模式：原题已锁定只读，当前仅可补答 ${supplementPids.length} 道新增题，完成后请点右上角「交回新增题」。`}
+          </div>
+        ) : null}
         {showEndSaveBanner ? (
           <EndSaveBanner
             ws={ws}
@@ -1255,15 +1430,17 @@ export function SetWorkspacePage(): ReactElement {
       ) : null}
       {finalizeOpen ? (
         <ConfirmDialog
-          title="交卷？"
-          description={`交卷后不能再修改答案。已作答 ${answered}。`}
-          confirmLabel="交卷"
+          title={supplementMode ? '交回新增题？' : '交卷？'}
+          description={supplementMode
+            ? `仅结束本次新增题补答（共 ${supplementPids.length} 题），原卷交卷记录与已锁定的原题作答保持不变，不开启新轮次。`
+            : `交卷后不能再修改答案。已作答 ${answered}。`}
+          confirmLabel={supplementMode ? '交回新增题' : '交卷'}
           confirmDisabled={controlReadOnly}
           pending={finalizePending}
           error={finalizeError}
           onClose={() => { if (!finalizePending) setFinalizeOpen(false); }}
           onConfirm={() => confirmFinalize()}
-          discardLabel="放弃并交卷"
+          discardLabel={supplementMode ? '放弃未保存修改并交回' : '放弃并交卷'}
           onDiscard={finalizeUnsaved ? () => confirmFinalize(true) : undefined}
         />
       ) : null}

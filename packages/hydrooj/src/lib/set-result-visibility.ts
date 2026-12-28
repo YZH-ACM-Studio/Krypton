@@ -24,6 +24,7 @@ export function isRoundActiveAt(
         effectiveDeadlineAt?: Date;
         supplementPids?: readonly number[];
         closeReason?: RoundCloseReason | null;
+        legacy?: { scoreLocked?: boolean };
     } | null | undefined,
     now = new Date(),
 ): boolean {
@@ -32,8 +33,9 @@ export function isRoundActiveAt(
     const deadline = roundEffectiveEnd(settings, formalEnd, round);
     if (now.getTime() >= deadline.getTime()) return false;
     if (round.state === 'open') return true;
+    if (round.legacy?.scoreLocked) return false;
     const hasPendingSupplement = Array.isArray(round.supplementPids) && round.supplementPids.length > 0;
-    return hasPendingSupplement && resolveRoundCloseReason(round.closeReason) !== 'admin_force_hand_in';
+    return hasPendingSupplement && resolveRoundCloseReason(round.closeReason) === 'student_hand_in';
 }
 
 /** Each result is gated by its own round, never by another completed attempt. */

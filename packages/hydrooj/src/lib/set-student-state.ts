@@ -179,6 +179,20 @@ function readPaperVersion(tdoc: Tdoc, round?: RoundDoc | null): number | null {
     if (typeof fromTdoc === 'number' && Number.isSafeInteger(fromTdoc) && fromTdoc >= 0) return fromTdoc;
     const fromRound = (round as { paperVersion?: unknown } | null | undefined)?.paperVersion;
     if (typeof fromRound === 'number' && Number.isSafeInteger(fromRound) && fromRound >= 0) return fromRound;
+    if (round) {
+        const history = Array.isArray(round.appendHistory) ? round.appendHistory : [];
+        const historyOrder = history.length > 0 ? history[history.length - 1]!.order : 0;
+        const appliedCount = Array.isArray(round.appliedBatchIds) ? round.appliedBatchIds.length : 0;
+        const roundVersion = Math.max(
+            Number.isSafeInteger(historyOrder) && historyOrder >= 0 ? historyOrder : 0,
+            appliedCount,
+        );
+        return roundVersion > 0 ? roundVersion : null;
+    }
+    const appendCount = (tdoc as { midExamAppendCount?: unknown }).midExamAppendCount;
+    if (typeof appendCount === 'number' && Number.isSafeInteger(appendCount) && appendCount > 0) {
+        return appendCount;
+    }
     return null;
 }
 
@@ -321,9 +335,12 @@ export function buildStudentExamControlStatus(input: BuildStudentExamControlInpu
         const resolvedCloseReason = round ? resolveRoundCloseReason(round.closeReason) : null;
         const supplementPids = round
             && round.state === 'closed'
+            && !round.legacy?.scoreLocked
             && Array.isArray(round.supplementPids)
             && round.supplementPids.length > 0
-            && resolvedCloseReason !== 'admin_force_hand_in'
+            && resolvedCloseReason === 'student_hand_in'
+            && effectiveDeadline !== null
+            && now.getTime() < effectiveDeadline.getTime()
             ? [...round.supplementPids]
             : [];
         const roundOpenNow = Boolean(round && round.state === 'open' && effectiveDeadline !== null && now.getTime() < effectiveDeadline.getTime());
@@ -778,18 +795,24 @@ export async function loadSetStudentState(
                 for (const [pid, fact] of paperFacts) rawMaxByPid.set(pid, fact.rawMax);
             }
         }
-        const hasPendingSupplement = Boolean(
-            round
+        const roundDeadline = round ? roundEffectiveEnd(config.settings, formalEnd, round) : null;
+        const activeSupplementPids = round
             && round.state === 'closed'
+            && !round.legacy?.scoreLocked
             && Array.isArray(round.supplementPids)
             && round.supplementPids.length > 0
-            && resolveRoundCloseReason(round.closeReason) !== 'admin_force_hand_in',
-        );
+            && resolveRoundCloseReason(round.closeReason) === 'student_hand_in'
+            && roundDeadline !== null
+            && now.getTime() < roundDeadline.getTime()
+            ? [...round.supplementPids]
+            : [];
+        const hasPendingSupplement = activeSupplementPids.length > 0;
         const effectiveDeadlineAt = round?.effectiveDeadlineAt ? roundEffectiveEnd(config.settings, formalEnd, round) : undefined;
         const officialRound: SetWorkspaceInput['officialRound'] = round ? {
             id: round._id.toHexString(), roundNo: round.roundNo, startedAt: round.startedAt, closedAt: round.closedAt,
             ...(effectiveDeadlineAt ? { effectiveDeadlineAt } : {}),
-            ...(hasPendingSupplement ? { hasPendingSupplement: true as const } : {}),
+            ...(hasPendingSupplement ? { hasPendingSupplement: true as const, supplementPids: activeSupplementPids } : {}),
+            ...(typeof round.paperVersion === 'string' && round.paperVersion.length > 0 ? { paperVersion: round.paperVersion } : {}),
             ...(round.legacy?.scoreLocked ? { scoreLocked: true } : {}),
         } : null;
         return {
@@ -822,6 +845,7 @@ export function setWorkspaceState(state: Awaited<ReturnType<typeof loadSetStuden
         drafts: state?.drafts ?? new Map<number, DraftFacts>(),
         journal: state?.journal ?? new Map<number, JournalFacts>(),
         officialRound: state?.officialRound ?? null,
+        ...(state?.officialRound?.paperVersion ? { paperVersion: state.officialRound.paperVersion } : {}),
         canRetakeRound: state?.canRetakeRound ?? false,
         officialResult: state?.officialResult ?? { score: null, accepted: null, showScore: false },
         ...(state ? { afterDeadlineOpen: state.afterDeadlineOpen, afterDeadlineAt: state.afterDeadlineAt } : {}),

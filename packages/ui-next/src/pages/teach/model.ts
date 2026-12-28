@@ -203,6 +203,7 @@ export interface TeachPaperProblem {
   excluded?: boolean;
   hintOverride?: 'on' | 'off';
   compiledFill?: boolean;
+  appendedBatchOrder?: number;
   docId: number;
   pid: string;
   title: string;
@@ -1002,6 +1003,12 @@ function readPaperProblem(value: unknown, path: string): TeachPaperProblem {
   const record = asRecord(value, path);
   const rawMax = readOptionalFinite(record, 'rawMax', path);
   const currentRawMax = readOptionalFinite(record, 'currentRawMax', path);
+  const appendedBatchOrder = Object.hasOwn(record, 'appendedBatchOrder') && record.appendedBatchOrder !== undefined
+    ? readInteger(record, 'appendedBatchOrder', path)
+    : undefined;
+  if (appendedBatchOrder !== undefined && appendedBatchOrder < 1) {
+    invalid(join(path, 'appendedBatchOrder'));
+  }
   return {
     docId: readInteger(record, 'docId', path),
     pid: readString(record, 'pid', path),
@@ -1013,6 +1020,7 @@ function readPaperProblem(value: unknown, path: string): TeachPaperProblem {
     ...(Object.hasOwn(record, 'excluded') ? { excluded: readBoolean(record, 'excluded', path) } : {}),
     ...(Object.hasOwn(record, 'hintOverride') ? { hintOverride: readUnion(record, 'hintOverride', path, ['on', 'off'] as const) } : {}),
     ...(Object.hasOwn(record, 'compiledFill') ? { compiledFill: readBoolean(record, 'compiledFill', path) } : {}),
+    ...(appendedBatchOrder === undefined ? {} : { appendedBatchOrder }),
     hidden: readBoolean(record, 'hidden', path),
     mine: readBoolean(record, 'mine', path),
     difficulty: readFiniteOrNull(record, 'difficulty', path),

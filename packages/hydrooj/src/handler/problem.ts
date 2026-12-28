@@ -1,4 +1,4 @@
-import { hasTeachPaperScores, computeBaseRoundDeadline, effectiveRoundDeadline, readStoredSetConfig } from '@hydrooj/common';
+import { hasTeachPaperScores, computeBaseRoundDeadline, effectiveRoundDeadline, readStoredSetConfig, resolveRoundCloseReason } from '@hydrooj/common';
 import { legacyFormalEndAt, parseOptionalExpectedControlVersion } from '../lib/set-student-state';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
@@ -111,6 +111,7 @@ import {
 } from '../lib/exam-paper';
 import { hasIndividualPaper, openLegacyPaperOnEntry } from '../lib/legacy-paper-start';
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { isActiveSupplementRound, settleParticipantRounds } from '../model/set-round';
 import { getProblemConfigErrorText, isProblemConfigFilename, parseProblemConfigObject, parseStructuredRegionSubmission } from '../lib/problem-config';
 import { assertDistinctFileTargets, assertProblemFileRename, testdataConfigName } from '../lib/problem-testdata-files';
 import { problemSetIdFromSubmission } from '../lib/problem-set-submit-enroll';
@@ -3486,6 +3487,37 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         }
         const guardedContest = pretest && this.request?.query?.examAttempt === undefined ? undefined : submissionScope.recordContestId;
         const rid = await this.withSubmissionAttempt(guardedContest, async () => {
+            if (
+                pretest
+                && !this.virtualAttempt
+                && !submissionScope.postContestPractice
+                && submissionScope.recordContestId
+                && this.tdoc?.setConfig
+            ) {
+                const liveConfig = readStoredSetConfig(this.tdoc);
+                let teamId: ObjectId | null = null;
+                if (contest.getParticipationMode(this.tdoc) === 'team') {
+                    const contestTeamModel = require('../model/contest-team') as typeof import('../model/contest-team');
+                    const team = await contestTeamModel.getTeamByMember(domainId, submissionScope.recordContestId, this.user._id);
+                    teamId = team?.teamId ?? null;
+                }
+                const rounds = await settleParticipantRounds(
+                    domainId, submissionScope.recordContestId, this.user._id, teamId, postNow,
+                );
+                const latestRound = rounds.find((entry) => entry.state === 'open') ?? rounds[rounds.length - 1] ?? null;
+                if (latestRound && latestRound.state === 'closed') {
+                    const { ExamControlActionError } = examControlModel();
+                    if (resolveRoundCloseReason(latestRound.closeReason) === 'admin_force_hand_in') {
+                        throw new ExamControlActionError('exam_control_force_hand_in_irreversible');
+                    }
+                    if (!isActiveSupplementRound(latestRound, liveConfig.settings, this.tdoc.endAt, postNow)) {
+                        throw new ExamControlActionError('exam_control_round_closed');
+                    }
+                    if (!latestRound.supplementPids!.includes(this.pdoc.docId)) {
+                        throw new ExamControlActionError('exam_control_original_problem_locked');
+                    }
+                }
+            }
             if (
                 !pretest
                 && !this.virtualAttempt

@@ -182,7 +182,16 @@ export interface SetWorkspace {
   student: WsStudent;
   action: WsAction;
   urls: WsUrls;
-  officialRound?: { id: string; roundNo: number; startedAt: string; closedAt: string | null } | null;
+  paperVersion?: string;
+  officialRound?: {
+    id: string;
+    roundNo: number;
+    scoreLocked?: true;
+    startedAt: string;
+    closedAt: string | null;
+    paperVersion?: string;
+    supplementPids?: number[];
+  } | null;
   examJournalAfter?: string;
   examControl?: StudentExamControlStatus;
 }
@@ -709,11 +718,21 @@ function deadlineView(iso: string, now: number): TimerView {
 function parseOfficialRound(value: unknown): SetWorkspace['officialRound'] {
   if (value === undefined || value === null) return value;
   const record = requireRecord(value, 'officialRound');
+  const supplementPids = record.supplementPids === undefined
+    ? undefined
+    : requireArray(record.supplementPids, 'officialRound.supplementPids').map((pid, idx) => {
+      const parsed = requireInteger(pid, `officialRound.supplementPids.${idx}`);
+      if (parsed <= 0) invalid(`officialRound.supplementPids.${idx} must be positive`);
+      return parsed;
+    });
   return {
     id: requireString(record.id, 'officialRound.id'),
     roundNo: requireInteger(record.roundNo, 'officialRound.roundNo'),
+    ...(record.scoreLocked === true ? { scoreLocked: true as const } : {}),
     startedAt: requireIso(record.startedAt, 'officialRound.startedAt'),
     closedAt: requireNullableIso(record.closedAt, 'officialRound.closedAt'),
+    ...(typeof record.paperVersion === 'string' && record.paperVersion.length > 0 ? { paperVersion: record.paperVersion } : {}),
+    ...(supplementPids && supplementPids.length > 0 ? { supplementPids } : {}),
   };
 }
 
@@ -733,6 +752,7 @@ export function parseSetWorkspace(raw: unknown): SetWorkspace {
       }),
     } }),
     ...(record.rules === undefined ? {} : { rules: parseWorkspaceRules(record.rules) }),
+    ...(typeof record.paperVersion === 'string' && record.paperVersion.length > 0 ? { paperVersion: record.paperVersion } : {}),
     ...(record.examJournalAfter === undefined ? {} : { examJournalAfter: requireString(record.examJournalAfter, 'examJournalAfter') }),
     ...(record.examControl === undefined || record.examControl === null ? {} : { examControl: parseStudentExamControl(record.examControl) }),
     ...(record.officialRound === undefined ? {} : {
@@ -884,4 +904,48 @@ export function firstOpenTarget(ws: SetWorkspace): OpenTarget | null {
     return { kind: group.kind, q: ONE_PER_PAGE.has(group.kind) ? open.pid : null };
   }
   return null;
+}
+
+/** Active newly appended supplement PIDs (Q34 / A65-A67): strictly voluntary hand-in while still answering. */
+export function activeSupplementPids(ws: SetWorkspace): number[] {
+  if (ws.practice || ws.mode === 'preview' || ws.phase !== 'answering') return [];
+  if (ws.examControl) {
+    if (
+      ws.examControl.roundState === 'closed'
+      && ws.examControl.closeReason === 'student_hand_in'
+      && ws.examControl.supplementPids.length > 0
+    ) {
+      return ws.examControl.supplementPids;
+    }
+    return [];
+  }
+  if (ws.officialRound?.closedAt && ws.officialRound.supplementPids && ws.officialRound.supplementPids.length > 0) {
+    return ws.officialRound.supplementPids;
+  }
+  return [];
+}
+
+export function isSupplementMode(ws: SetWorkspace): boolean {
+  return activeSupplementPids(ws).length > 0;
+}
+
+export function isPidLockedInSupplement(ws: SetWorkspace, pid: number): boolean {
+  const supplement = activeSupplementPids(ws);
+  return supplement.length > 0 && !supplement.includes(pid);
+}
+
+export function firstSupplementTarget(ws: SetWorkspace): OpenTarget | null {
+  const supplement = activeSupplementPids(ws);
+  if (supplement.length === 0) return null;
+  const set = new Set(supplement);
+  let fallback: OpenTarget | null = null;
+  for (const group of ws.groups) {
+    for (const item of group.items) {
+      if (!set.has(item.pid)) continue;
+      const target: OpenTarget = { kind: group.kind, q: ONE_PER_PAGE.has(group.kind) ? item.pid : null };
+      if (item.state === 'empty' || item.state === 'draft') return target;
+      if (fallback === null) fallback = target;
+    }
+  }
+  return fallback;
 }

@@ -494,7 +494,7 @@ export function isParticipantBlockingAfterDeadline(participant: ParticipantAfter
     }
     if (participant.hasPendingSupplement) {
         const reason = resolveRoundCloseReason(participant.closeReason);
-        return reason !== 'admin_force_hand_in';
+        return reason === 'student_hand_in';
     }
     return false;
 }
@@ -943,6 +943,13 @@ export function canAcceptStudentWrite(input: StudentWriteAcceptanceInput): Stude
                 accept: false,
                 code: 'exam_control_force_hand_in_irreversible',
                 message: examControlMessage('exam_control_force_hand_in_irreversible'),
+            };
+        }
+        if (reason !== 'student_hand_in') {
+            return {
+                accept: false,
+                code: 'exam_control_round_closed',
+                message: examControlMessage('exam_control_round_closed'),
             };
         }
     }

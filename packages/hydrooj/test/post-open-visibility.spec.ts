@@ -1117,11 +1117,36 @@ describe('POST.2 unified after-deadline open condition (Q4-Q6, Q13-Q20, A04-A07,
             effectiveDeadlineAt: atEndOffset(20),
             supplementPids: [2],
         });
+        // Student 13 timed out, Student 14 has legacy_unknown closeReason, Student 15 is scoreLocked -> NONE active
+        await seedStudentRound(13, {
+            state: 'closed',
+            closedAt: atEndOffset(-10),
+            closeReason: 'timeout',
+            effectiveDeadlineAt: atEndOffset(20),
+            supplementPids: [2],
+        });
+        await seedStudentRound(14, {
+            state: 'closed',
+            closedAt: atEndOffset(-10),
+            effectiveDeadlineAt: atEndOffset(20),
+            supplementPids: [2],
+        });
+        await seedStudentRound(15, {
+            state: 'closed',
+            closedAt: atEndOffset(-10),
+            closeReason: 'student_hand_in',
+            effectiveDeadlineAt: atEndOffset(20),
+            supplementPids: [2],
+            legacy: { scoreLocked: true } as any,
+        });
 
         const directory = new InMemoryStudentDirectory({
             students: [
                 studentRecord({ domainId, boundUserId: 11, studentId: 'S11', realName: 'SuppA', groupIds: [groupId] }),
                 studentRecord({ domainId, boundUserId: 12, studentId: 'S12', realName: 'ForceB', groupIds: [groupId] }),
+                studentRecord({ domainId, boundUserId: 13, studentId: 'S13', realName: 'TimeoutC', groupIds: [groupId] }),
+                studentRecord({ domainId, boundUserId: 14, studentId: 'S14', realName: 'LegacyD', groupIds: [groupId] }),
+                studentRecord({ domainId, boundUserId: 15, studentId: 'S15', realName: 'LockedE', groupIds: [groupId] }),
             ],
         });
 
@@ -1164,17 +1189,26 @@ describe('POST.2 unified after-deadline open condition (Q4-Q6, Q13-Q20, A04-A07,
             assert.equal(ws11.phase, 'answering');
             assert.equal(ws11.locked, null);
             assert.equal(ws11.action.canSubmit, true);
-            assert.equal(ws11.action.canFinalize, false);
+            // Q34 / A65 (ADD.2): active voluntary supplement allows handing in newly added problems (「交回新增题」)
+            assert.equal(ws11.action.canFinalize, true);
             // Internal supplement/deadline metadata must never leak into serialized workspace.officialRound
             assert.equal('hasPendingSupplement' in (ws11.officialRound ?? {}), false);
             assert.equal('effectiveDeadlineAt' in (ws11.officialRound ?? {}), false);
 
-            // Force-closed student 12 is locked out at T+5 under afterEnd=false
-            const state12 = await loadSetStudentState(storedContest, 12, null, at5);
-            assert.deepEqual(state12.pids, []);
-            const ws12 = makeWs(state12, at5);
-            assert.equal(ws12.phase, 'ended');
-            assert.notEqual(ws12.locked, null);
+            // Force-closed (12), timeout (13), legacy_unknown (14), and scoreLocked (15) are all locked out with canFinalize=false
+            for (const uid of [12, 13, 14, 15]) {
+                const blockedState = await loadSetStudentState(storedContest, uid, null, at5);
+                assert.deepEqual(blockedState.pids, [], `uid ${uid} must not see problems under afterEnd=false`);
+                const blockedWs = makeWs(blockedState, at5);
+                assert.equal(blockedWs.phase, 'ended', `uid ${uid} must stay ended`);
+                assert.notEqual(blockedWs.locked, null, `uid ${uid} must stay locked`);
+                assert.equal(blockedWs.action.canSubmit, false, `uid ${uid} must not be able to submit`);
+                assert.equal(blockedWs.action.canFinalize, false, `uid ${uid} must keep canFinalize=false`);
+            }
+            const { isParticipantBlockingAfterDeadline } = require('@hydrooj/common') as typeof import('@hydrooj/common');
+            assert.equal(isParticipantBlockingAfterDeadline({ roundState: 'closed', effectiveDeadline: atEndOffset(20), closeReason: 'timeout', hasPendingSupplement: true }, at5), false);
+            assert.equal(isParticipantBlockingAfterDeadline({ roundState: 'closed', effectiveDeadline: atEndOffset(20), hasPendingSupplement: true }, at5), false);
+            assert.equal(isParticipantBlockingAfterDeadline({ roundState: 'closed', effectiveDeadline: atEndOffset(20), closeReason: 'student_hand_in', hasPendingSupplement: true }, at5), true);
 
             // Once student 11's extended deadline passes (T+20), workspace ends and locks
             const at20 = atEndOffset(20);

@@ -99,6 +99,7 @@ export interface TeachPaperProblem {
     excluded?: boolean;
     hintOverride?: 'on' | 'off';
     compiledFill?: boolean;
+    appendedBatchOrder?: number;
     docId: number;
     pid: string;
     title: string;
@@ -1042,6 +1043,23 @@ async function loadTeachBase(
         paperProblems(domainId, type, config ? config.settings.codePolicy === 'acm' ? 'acm' : 'exam' : rule, idText, pids, contestDoc.score,
             actor._id, config && config.settings.codePolicy !== 'acm' ? contestDoc : undefined, hintDoc),
     ]);
+    const rawAppendCount = (contestDoc as { midExamAppendCount?: unknown }).midExamAppendCount;
+    const appendCount = typeof rawAppendCount === 'number' ? rawAppendCount : 0;
+    if (config && appendCount > 0) {
+        const setRound = require('../model/set-round') as typeof import('../model/set-round');
+        const batches = (await setRound.listMidExamAppendBatches(domainId, id, { midExamAppendCount: appendCount }))
+            .filter((batch) => setRound.isMidExamBatchCommittedToContest(batch, contestDoc));
+        const orderByPid = new Map<number, number>();
+        for (const batch of batches) {
+            for (const pid of batch.pids) {
+                if (!orderByPid.has(pid)) orderByPid.set(pid, batch.order);
+            }
+        }
+        for (const row of problems) {
+            const order = orderByPid.get(row.docId);
+            if (order !== undefined) row.appendedBatchOrder = order;
+        }
+    }
     const links = linksFor(type, rule, idText, actor, access, participationMode, config ? { settings: config.settings, allowPrint: contestDoc.allowPrint === true } : null);
     const container: TeachContainerSummary = {
         type,

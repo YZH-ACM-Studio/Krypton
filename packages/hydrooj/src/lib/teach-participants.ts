@@ -524,6 +524,8 @@ export interface TeachExamRosterItem {
     startedAt: string | null;
     baseDeadlineAt: string | null;
     effectiveDeadlineAt: string | null;
+    /** Present when the student is actively supplementing newly appended fixed problems. */
+    supplementCount?: number;
     /** Present ONLY on problem-filtered roster queries (requires canViewGrades && canViewRoster). */
     problemOutcome?: 'accepted' | 'attempted';
 }
@@ -1237,6 +1239,7 @@ export async function loadTeachExamRoster(
         let startedAt: Date | null = null;
         let baseDeadline: Date | null = null;
         let effectiveDeadline: Date | null = null;
+        let supplementCount = 0;
         let entryStage: StudentEntryStage;
         let entered: boolean;
 
@@ -1259,12 +1262,16 @@ export async function loadTeachExamRoster(
                     ? (latest.state === 'open' ? 'timeout' : resolveRoundCloseReason(latest.closeReason))
                     : null;
                 const hasSupplement = roundState === 'closed'
+                    && !latest.legacy?.scoreLocked
                     && Boolean(latest.supplementPids?.length)
-                    && closeReason !== 'admin_force_hand_in';
+                    && closeReason === 'student_hand_in'
+                    && effectiveDeadline !== null
+                    && now.getTime() < effectiveDeadline.getTime();
                 if (roundState === 'open' && (!effectiveDeadline || now.getTime() < effectiveDeadline.getTime())) {
                     entryStage = 'answering';
-                } else if (roundState === 'closed' && hasSupplement && effectiveDeadline && now.getTime() < effectiveDeadline.getTime()) {
+                } else if (hasSupplement) {
                     entryStage = 'supplement_answering';
+                    supplementCount = latest.supplementPids!.length;
                 } else {
                     entryStage = 'finished';
                 }
@@ -1366,6 +1373,7 @@ export async function loadTeachExamRoster(
             startedAt: startedAt ? startedAt.toISOString() : null,
             baseDeadlineAt: baseDeadline ? baseDeadline.toISOString() : null,
             effectiveDeadlineAt: effectiveDeadline ? effectiveDeadline.toISOString() : null,
+            ...(supplementCount > 0 ? { supplementCount } : {}),
             ...(problemFilter && matchedAttemptedUids.has(uid)
                 ? { problemOutcome: matchedAcceptedUids.has(uid) ? 'accepted' as const : 'attempted' as const }
                 : {}),

@@ -1,6 +1,15 @@
 import { randomInt } from 'crypto';
 import { ObjectId } from 'mongodb';
-import { isRecord, activePaperPids, effectiveProblemKind, formalSetEnd, readStoredSetConfig, type ProblemKind } from '@hydrooj/common';
+import {
+    isRecord,
+    activePaperPids,
+    effectiveProblemKind,
+    formalSetEnd,
+    readStoredSetConfig,
+    resolveRoundCloseReason,
+    roundEffectiveEnd,
+    type ProblemKind,
+} from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import {
     ContestAlreadyAttendedError,
@@ -315,15 +324,27 @@ class SetRoundHandInHandler extends SetRoundHandler {
         const roundId = requestedRound(rawBody);
         const expectedControlVersion = parseOptionalExpectedControlVersion(rawBody, this.request.query);
         return this.run(true, async (loaded) => {
+            const now = new Date();
             const round = await readParticipantRound(loaded.domainId, loaded.tid, loaded.uid, loaded.contestTeamId, roundId);
             if (!round) throw new ValidationError('roundId');
-            await handInRound(round, loaded.config.settings, new Date(), loaded.tdoc.endAt, {
+            const wasSupplement = round.state === 'closed'
+                && !round.legacy?.scoreLocked
+                && resolveRoundCloseReason(round.closeReason) === 'student_hand_in'
+                && Array.isArray(round.supplementPids)
+                && round.supplementPids.length > 0
+                && now.getTime() < roundEffectiveEnd(loaded.config.settings, loaded.tdoc.endAt, round).getTime();
+            await handInRound(round, loaded.config.settings, now, loaded.tdoc.endAt, {
                 closeReason: 'student_hand_in',
                 ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
             });
             await persistProjection(loaded, round._id);
-            logger.info('problem set hand-in domain=%s tid=%s uid=%d round=%s', loaded.domainId, loaded.tid.toHexString(), loaded.uid, round._id.toHexString());
-            this.response.body = { closed: true, roundId: round._id.toHexString() };
+            logger.info('problem set hand-in domain=%s tid=%s uid=%d round=%s supplement=%s',
+                loaded.domainId, loaded.tid.toHexString(), loaded.uid, round._id.toHexString(), String(wasSupplement));
+            this.response.body = {
+                closed: true,
+                ...(wasSupplement ? { supplementClosed: true } : {}),
+                roundId: round._id.toHexString(),
+            };
         });
     }
 }

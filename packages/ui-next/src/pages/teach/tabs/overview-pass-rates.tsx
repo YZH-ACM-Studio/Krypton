@@ -244,35 +244,85 @@ export function buildPassRateModel(payload: TeachWorkbenchPayload): PassRateMode
   }
 
   if (paper.draw && paper.pools === undefined) {
+    const isAppendedFixed = (item: PaperItem): boolean => item.appendedBatchOrder !== undefined;
+
     const sections: PassRateSection[] = [];
+    let fixedCount = 0;
     let candidateCount = 0;
     let drawnTotal = 0;
     let excludedTotal = 0;
 
     for (const kind of TEACH_KIND_ORDER) {
       const quota = paper.quotas[kind] ?? 0;
-      if (quota < 1) continue;
       const items = paper.items.filter((item) => item.kind === kind);
       if (items.length === 0) continue;
-      const rows = items.map((item) => toRow(item, true));
-      const totals = summarizeRows(rows);
-      candidateCount += totals.activeCount;
-      if (totals.activeCount > 0) drawnTotal += quota;
-      excludedTotal += totals.excludedCount;
-      sections.push({
-        id: `quota:${kind}`,
-        kind,
-        kindLabel: TEACH_KIND_LABEL[kind],
-        label: TEACH_KIND_LABEL[kind],
-        ruleText: `${totals.activeCount} 抽 ${quota}`,
-        isDraw: true,
-        activeCount: totals.activeCount,
-        drawCount: quota,
-        accepted: totals.accepted,
-        attempted: totals.attempted,
-        rate: totals.rate,
-        rows,
-      });
+      const appendedItems = items.filter(isAppendedFixed);
+      if (quota < 1) {
+        if (appendedItems.length === 0) continue;
+        const rows = appendedItems.map((item) => toRow(item, true));
+        const totals = summarizeRows(rows);
+        fixedCount += totals.activeCount;
+        excludedTotal += totals.excludedCount;
+        sections.push({
+          id: `fixed:${kind}`,
+          kind,
+          kindLabel: TEACH_KIND_LABEL[kind],
+          label: `${TEACH_KIND_LABEL[kind]} · 固定题`,
+          ruleText: `${totals.activeCount} 道`,
+          isDraw: false,
+          activeCount: totals.activeCount,
+          drawCount: totals.activeCount,
+          accepted: totals.accepted,
+          attempted: totals.attempted,
+          rate: totals.rate,
+          rows,
+        });
+        continue;
+      }
+      const quotaItems = appendedItems.length > 0
+        ? items.filter((item) => !isAppendedFixed(item))
+        : items;
+      if (quotaItems.length > 0) {
+        const rows = quotaItems.map((item) => toRow(item, true));
+        const totals = summarizeRows(rows);
+        candidateCount += totals.activeCount;
+        if (totals.activeCount > 0) drawnTotal += quota;
+        excludedTotal += totals.excludedCount;
+        sections.push({
+          id: `quota:${kind}`,
+          kind,
+          kindLabel: TEACH_KIND_LABEL[kind],
+          label: TEACH_KIND_LABEL[kind],
+          ruleText: `${totals.activeCount} 抽 ${quota}`,
+          isDraw: true,
+          activeCount: totals.activeCount,
+          drawCount: quota,
+          accepted: totals.accepted,
+          attempted: totals.attempted,
+          rate: totals.rate,
+          rows,
+        });
+      }
+      if (appendedItems.length > 0) {
+        const rows = appendedItems.map((item) => toRow(item, true));
+        const totals = summarizeRows(rows);
+        fixedCount += totals.activeCount;
+        excludedTotal += totals.excludedCount;
+        sections.push({
+          id: `fixed:${kind}`,
+          kind,
+          kindLabel: TEACH_KIND_LABEL[kind],
+          label: `${TEACH_KIND_LABEL[kind]} · 固定题`,
+          ruleText: `${totals.activeCount} 道`,
+          isDraw: false,
+          activeCount: totals.activeCount,
+          drawCount: totals.activeCount,
+          accepted: totals.accepted,
+          attempted: totals.attempted,
+          rate: totals.rate,
+          rows,
+        });
+      }
     }
 
     if (sections.length === 0) {
@@ -282,7 +332,9 @@ export function buildPassRateModel(payload: TeachWorkbenchPayload): PassRateMode
       };
     }
 
-    const scopeParts = [`${candidateCount} 道候选题`];
+    const scopeParts: string[] = [];
+    if (fixedCount > 0) scopeParts.push(`${fixedCount} 道固定题`);
+    scopeParts.push(`${candidateCount} 道候选题`);
     if (excludedTotal > 0) scopeParts.push(`已剔除 ${excludedTotal} 道`);
     return {
       status: 'ready',
@@ -292,7 +344,7 @@ export function buildPassRateModel(payload: TeachWorkbenchPayload): PassRateMode
       usesAcm,
       unitNoun,
       scopeText: formatScope(scopeParts),
-      perUnitCount: drawnTotal,
+      perUnitCount: fixedCount + drawnTotal,
       paperSummaryText,
       sections,
       directRows: [],

@@ -1,6 +1,6 @@
 import {
     activePaperPids, codeScoreBreakdown, paperAward, paperPointEntry, paperProblemMaximum, pointsForIssuedRound,
-    roundPersonalEnd, roundTotal, scaleByContestProblemScore, scoreboardRoundMaximum, selectRound, STATUS,
+    roundEffectiveEnd, roundTotal, scaleByContestProblemScore, scoreboardRoundMaximum, selectRound, STATUS,
     type CodeAttempt, type SetConfig, type TeachExportProblem, type TeachExportStudent,
     type TeachExportSubmission, type TeachStudentExportRequest,
 } from '@hydrooj/common';
@@ -82,7 +82,7 @@ function exportRounds(tdoc: Tdoc, { settings }: SetConfig, available: RoundDoc[]
     const current = available.map((round): RoundDoc => {
         if (round.state === 'closed') return round;
         if (round.state !== 'open') throw new TypeError('teach_export_round_state');
-        const deadline = roundPersonalEnd(settings, tdoc.endAt, round.startedAt);
+        const deadline = roundEffectiveEnd(settings, tdoc.endAt, round);
         return now >= deadline ? { ...round, state: 'closed', closedAt: deadline } : round;
     });
     if (request.round === 'latest') return [...new Map(current.map((round) => [round.participantKey, round])).values()];

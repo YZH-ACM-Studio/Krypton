@@ -24,6 +24,7 @@ import type { ExamSeatAssignmentPublicationDoc, ExamSeatAssignmentRevisionDoc } 
 import type { ExamRosterRevisionDoc } from '../src/model/exam-seat-plan';
 import type { ExamClassroomDoc } from '../src/lib/classsignin-classroom-migration';
 import type { RoundDoc } from '../src/model/set-round';
+import type { ParticipantControlView } from '../src/model/exam-control';
 
 const __filename = fileURLToPath(import.meta.url);
 const requireFromTest = createRequire(__filename);

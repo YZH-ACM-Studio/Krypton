@@ -689,7 +689,7 @@ export async function resolvePublishedExamSeatRosterForContest(
                 uid: row.boundUserId,
                 studentRecordId: participant?.studentRecordId instanceof ObjectId ? participant.studentRecordId.toHexString() : null,
                 studentId: typeof participant?.studentId === 'string' ? participant.studentId : '',
-                realName: typeof participant?.realName === 'string' ? participant.realName : '',
+                realName: '',
                 classroomId: classroomHex,
                 classroomName: typeof classroom?.name === 'string' ? classroom.name : '',
                 sourceSeatId: row.seat.sourceSeatId,

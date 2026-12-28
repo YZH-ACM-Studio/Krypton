@@ -6,7 +6,6 @@ import {
     NO_NETWORK_WAIT,
     PERM,
     PRIV,
-    type ParticipantControlView,
     type SetConfig,
     type TeachCollaboratorCapability,
 } from '@hydrooj/common';
@@ -642,7 +641,8 @@ describe('ROOM.2 published seat-plan resolver (Q26 / A42-A43 / X08)', () => {
             readClassroomSeatLabel: () => 'B09',
         });
         expect(result.status).to.equal('published');
-        const entries = result.entries as Array<Record<string, unknown>>;
+        if (result.status !== 'published') throw new Error('expected published roster');
+        const entries = result.entries as unknown as Array<Record<string, unknown>>;
         expect(entries).to.have.lengthOf(1);
         expect(entries[0]).to.deep.include({ uid: 201, classroomName: '实验楼 202', seatLabel: 'B09' });
     });
@@ -1102,7 +1102,7 @@ describe('ROOM.2 loadTeachExamRoster: 3-tier priority, dedup, entry facts, Q24 t
         expect(payload.filteredCount).to.equal(1);
         expect(payload.canManageExamAnswers).to.equal(true);
         expect(payload.canEditContent).to.equal(false);
-        const row = (payload.items as Array<Record<string, unknown>>)[0];
+        const row = (payload.items as unknown as Array<Record<string, unknown>>)[0];
         expect(row).to.deep.include({
             uid: 401,
             realName: '张三',

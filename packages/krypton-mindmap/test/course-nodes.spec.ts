@@ -861,7 +861,7 @@ describe('merged knowledge graph course nodes', () => {
                 },
                 virtualAttribution: {
                     requireAssignableVirtualAttribution: async (raw: unknown) => {
-                        const hex = raw instanceof ObjectId ? raw.toHexString() : String(raw || '');
+                        const hex = raw instanceof ObjectId ? (raw as ObjectId).toHexString() : String(raw || '');
                         const item = catalog.get(hex);
                         if (!item) throw new framework.ValidationError('virtualAttributionId');
                         if (!item.active) throw new framework.ValidationError('virtualAttributionId');

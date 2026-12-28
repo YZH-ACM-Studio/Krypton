@@ -1,3 +1,4 @@
+import type { ObjectId } from 'mongodb';
 import { contestBufferEndAt } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
 import { effectiveLockoutWindow } from './contest-lockout';

@@ -895,7 +895,7 @@ describe('mindmap public page mine courses', () => {
                     getVirtualAttributionsByIds: async (ids: unknown[]) => {
                         const out = new Map<string, { id: string; name: string; active: boolean }>();
                         for (const raw of ids) {
-                            const hex = raw instanceof ObjectId ? raw.toHexString() : String(raw || '');
+                            const hex = raw instanceof ObjectId ? (raw as ObjectId).toHexString() : String(raw || '');
                             if (hex === sharedAttrId.toHexString()) {
                                 out.set(hex, { id: hex, name: '计算机学院教研室', active: true });
                             }

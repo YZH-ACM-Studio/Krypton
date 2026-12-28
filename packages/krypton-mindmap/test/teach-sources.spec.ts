@@ -684,9 +684,9 @@ describe('teach knowledge sources', { concurrency: 1 }, () => {
         seed();
         const attrId = new ObjectId('64f0a10000000000000000ff');
         (requireNode(id.coursePublic) as any).virtualAttributionId = attrId;
-        const sources = await teachList()();
-        const pub = sources.find((s) => s.courseId === id.coursePublic) as any;
-        const hidden = sources.find((s) => s.courseId === id.courseHidden) as any;
+        const sources = (await teachList()()) as Array<{ courseId: unknown; virtualAttributionId?: string }>;
+        const pub = sources.find((s) => s.courseId === id.coursePublic);
+        const hidden = sources.find((s) => s.courseId === id.courseHidden);
         expect(pub?.virtualAttributionId).to.equal(attrId.toHexString());
         expect(hidden?.virtualAttributionId).to.equal(undefined);
     });

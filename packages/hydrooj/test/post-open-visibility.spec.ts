@@ -365,7 +365,7 @@ beforeEach(() => {
         config: { type: 'default', maxScore: 100 },
     });
 
-    (global.Hydro.model as Record<string, unknown>).vigilguard = {
+    (global.Hydro.model as unknown as Record<string, unknown>).vigilguard = {
         clientSessionKeyFromSession: () => 'normal-browser',
         currentClientSession: async () => null,
     };
@@ -1055,7 +1055,7 @@ describe('POST.2 unified after-deadline open condition (Q4-Q6, Q13-Q20, A04-A07,
         const at5 = atEndOffset(5);
         const at10 = atEndOffset(10);
         // During web postExamBufferMinutes (T+5): outsider has no post-contest mode, correction submit is disabled
-        assert.equal(resolvePostContestProblemMode(legacyWeb, null, { canManageContest: false, canViewDirectly: false }, at5, {
+        assert.equal(resolvePostContestProblemMode(legacyWeb, null, { canManageContest: false, canViewDirectly: false, subjective: false }, at5, {
             afterDeadlineOpen: false,
             afterDeadlineAt: at10,
             studentHasActiveRound: false,
@@ -1071,7 +1071,7 @@ describe('POST.2 unified after-deadline open condition (Q4-Q6, Q13-Q20, A04-A07,
             studentHasActiveRound: true,
         }), true);
         // After buffer (T+10) with no blocking participants: post-contest correction mode & practice submission open
-        assert.equal(resolvePostContestProblemMode(legacyWeb, { attend: 1 }, { canManageContest: false, canViewDirectly: false }, at10, {
+        assert.equal(resolvePostContestProblemMode(legacyWeb, { attend: 1 }, { canManageContest: false, canViewDirectly: false, subjective: false }, at10, {
             afterDeadlineOpen: true,
             afterDeadlineAt: at10,
             studentHasActiveRound: false,

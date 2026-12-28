@@ -725,7 +725,7 @@ function hasIncompleteLegacyRounds(rounds: readonly import('../model/set-round')
     return rounds.some((round) => Boolean(round.legacy && (round.legacy.incompleteHistory || round.legacy.missingRounds > 0)));
 }
 
-function formatStatusValidationReason(error: ValidationError): string {
+function formatStatusValidationReason(error: { params: unknown[] }): string {
     const [field, , reason]: unknown[] = error.params;
     if (typeof field !== 'string' || typeof reason !== 'string') return '参与记录或提交明细无效，无法按题还原名单。';
     if (field === 'startAt') return '学生的开卷时间无效。';

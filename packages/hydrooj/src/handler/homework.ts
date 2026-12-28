@@ -43,7 +43,15 @@ import { parseProblemConfigObject } from '../lib/problem-config';
 import { openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
 import { workspaceEdition } from '../lib/issued-workspace';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
-import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
+import {
+    attachExamControlToWorkspace,
+    loadSetStudentState,
+    loadStudentExamControlProjection,
+    parseOptionalExpectedControlVersion,
+    setWorkspaceState,
+    type SetWorkspaceWithControl,
+    type StudentExamControlProjection,
+} from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { setProblemFact } from '../lib/set-problem-fact';
@@ -91,6 +99,43 @@ import {
 import { ContestCodeHandler, ContestFileDownloadHandler, ContestScoreboardHandler } from './contest';
 
 const logger = new Logger('homework');
+
+async function loadControlProjection(
+    input: Parameters<typeof loadStudentExamControlProjection>[0],
+): Promise<StudentExamControlProjection | null> {
+    return typeof loadStudentExamControlProjection === 'function' ? loadStudentExamControlProjection(input) : null;
+}
+
+function withExamControl(
+    workspace: SetWorkspace,
+    examControl: StudentExamControlProjection | null,
+): SetWorkspaceWithControl {
+    return typeof attachExamControlToWorkspace === 'function'
+        ? attachExamControlToWorkspace(workspace, examControl)
+        : (examControl ? { ...workspace, examControl } : workspace);
+}
+
+function parseControlVersion(body: unknown, query?: unknown): number | undefined {
+    if (typeof parseOptionalExpectedControlVersion === 'function') {
+        return parseOptionalExpectedControlVersion(body, query);
+    }
+    const read = (source: unknown): unknown => (
+        source && typeof source === 'object' && !Array.isArray(source)
+            ? (source as Record<string, unknown>).expectedControlVersion
+            : undefined
+    );
+    const raw = read(body) ?? read(query);
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const parsed = typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
+    }
+    return parsed;
+}
 
 const HOMEWORK_KIND_LABEL: Readonly<Record<ProblemKind, string>> = Object.freeze({
     true_false: '判断题',
@@ -755,11 +800,25 @@ async function readHomeworkStatements(
     return raw;
 }
 
+function homeworkControlStatusUrl(
+    handler: Pick<Handler, 'url'>,
+    tid: ObjectId,
+): string {
+    try {
+        const resolved = handler.url('set_round_control_status_homework', { tid });
+        if (typeof resolved === 'string' && resolved.includes('/round/control-status')) return resolved;
+    } catch {
+        // Test stubs may only map legacy route names.
+    }
+    return `/homework/${tid.toHexString()}/round/control-status`;
+}
+
 async function attachHomeworkWorkspace(
     handler: HomeworkWorkspaceHost & Pick<Handler, 'domain' | 'session' | 'user'>,
     authoritativeDomainId: string,
     tsdoc: { attend?: number; startAt?: Date | null; journal?: unknown } | null | undefined,
     raw: Record<string, Record<string, unknown>>,
+    preloadedExamControl?: StudentExamControlProjection | null,
 ) {
     const now = new Date();
     const tid = homeworkDocId(handler.tdoc);
@@ -776,9 +835,26 @@ async function attachHomeworkWorkspace(
         ? await hasActiveExtendedRound(handler.tdoc, handler.user._id, now)
         : false;
     const postContestViewClosed = contest.isDone(handler.tdoc) && !allowsPostContestView(handler.tdoc) && !preview && !studentHasActiveRound;
+    const statusUrl = homeworkControlStatusUrl(handler, tid);
+    const invitationRequired = !!handler.tdoc._code && !tsdoc?.attend;
     const official = configured && !preview && !postContestViewClosed
-        ? await loadSetStudentState(handler.tdoc, handler.user._id, undefined, now, { afterDeadline })
+        ? await loadSetStudentState(handler.tdoc, handler.user._id, undefined, now, {
+            afterDeadline,
+            statusUrl,
+            invitationRequired,
+        })
         : null;
+    const examControl = preview || activeCollaborator
+        ? null
+        : preloadedExamControl ?? official?.examControl ?? await loadControlProjection({
+            tdoc: handler.tdoc,
+            uid: handler.user._id,
+            now,
+            tsdoc: tsdoc ?? null,
+            invitationRequired,
+            statusUrl,
+        });
+    const obscuredByControl = examControl?.obscurePaper === true;
     const formalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
         ? (setConfig
             ? formalSetEnd(setConfig.settings.late, handler.tdoc.endAt)
@@ -786,7 +862,6 @@ async function attachHomeworkWorkspace(
                 ? formalSetEnd((handler.tdoc as { legacyDeadline: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline.late, handler.tdoc.endAt)
                 : handler.tdoc.endAt))
         : null;
-    const invitationRequired = !!handler.tdoc._code && !tsdoc?.attend;
     const eligibleLegacyStudent = configured || (
         handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK)
         && !handler.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD)
@@ -804,32 +879,36 @@ async function attachHomeworkWorkspace(
         && !postContestViewClosed
         && (alreadyStartedOrHasRound || (formalEndAt !== null && now.getTime() < formalEndAt.getTime()))
     ) {
-        const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
-        await examControl.recordExamParticipantEntry(authoritativeDomainId, tid, handler.user._id, now);
+        const examControlModel = require('../model/exam-control') as typeof import('../model/exam-control');
+        await examControlModel.recordExamParticipantEntry(authoritativeDomainId, tid, handler.user._id, now);
     }
-    if (configured && !preview) {
+    if (obscuredByControl) {
+        raw = {};
+    } else if (configured && !preview) {
         raw = Object.fromEntries(Object.entries(raw).filter(([pid]) => official?.pids.includes(Number(pid))));
     }
-    const visible = (official?.pids ?? handler.tdoc.pids).filter((pid) => raw[pid]);
+    const visible = obscuredByControl ? [] : (official?.pids ?? handler.tdoc.pids).filter((pid) => raw[pid]);
     const edition = preview ? undefined : await workspaceEdition(handler.tdoc, handler.user._id, tsdoc, official?.round, visible);
-    const workspaceProblems = await projectAndAbsolutizeStudentPdict(handler, raw, tid, false, edition);
+    const workspaceProblems = obscuredByControl ? {} : await projectAndAbsolutizeStudentPdict(handler, raw, tid, false, edition);
     const timed = positiveDurationHours(handler.tdoc.duration) != null;
     const canAttend = (configured ? !!handler.tdoc._code : !timed)
         && !preview && tsdoc?.attend !== 1 && !contest.isDone(handler.tdoc) && handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK);
     const status = (tsdoc ?? null) as Record<string, unknown> | null;
     const kindMeta = Object.keys(workspaceProblems).length === 0 ? await readHomeworkProblemMeta(handler, authoritativeDomainId) : null;
     const listed = edition?.pids.length ? { ...handler.tdoc, pids: edition.pids } : handler.tdoc;
-    const rows = homeworkProblemInputs(listed, workspaceProblems, handler.response.body.pdict, kindMeta)
-        .filter((item) => !configured || preview || official?.pids.includes(item.pid));
-    handler.response.body.workspace = buildSetWorkspace({
+    const rows = obscuredByControl
+        ? []
+        : homeworkProblemInputs(listed, workspaceProblems, handler.response.body.pdict, kindMeta)
+            .filter((item) => !configured || preview || official?.pids.includes(item.pid));
+    const builtWorkspace = buildSetWorkspace({
         kind: 'homework',
         tdoc: handler.tdoc,
         tsdoc: status,
         now,
         mode: preview ? 'preview' : 'browser',
         problems: await scoreWorkspaceProblems(problem, authoritativeDomainId, handler.tdoc, rows),
-        drafts: configured ? new Map() : await readHomeworkDraftFacts(authoritativeDomainId, tid, handler.user._id),
-        journal: homeworkJournal(handler.tdoc, tsdoc),
+        drafts: configured || obscuredByControl ? new Map() : await readHomeworkDraftFacts(authoritativeDomainId, tid, handler.user._id),
+        journal: obscuredByControl ? new Map() : homeworkJournal(handler.tdoc, tsdoc),
         paperFacts: null,
         ...(configured ? setWorkspaceState(official) : { afterDeadlineOpen: afterDeadline.open, afterDeadlineAt }),
         canAttend,
@@ -850,6 +929,7 @@ async function attachHomeworkWorkspace(
         urls: { ...homeworkWorkspaceUrls(handler, handler.user._id, preview, canAttend, timed),
             practice: await setPracticeLink(handler, handler.tdoc, !preview) },
     });
+    handler.response.body.workspace = withExamControl(builtWorkspace, examControl);
     handler.response.body.workspaceProblems = workspaceProblems;
     handler.response.body.langRange = homeworkLangRange();
     if (configured) {
@@ -956,6 +1036,24 @@ class HomeworkDetailHandler extends Handler {
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;
         }
+        const canManage = homeworkCanManage(this.user, this.tdoc);
+        const isActiveCollaborator = !canManage
+            && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc);
+        const hwExamControl = !canManage && !isActiveCollaborator
+            ? await loadControlProjection({
+                tdoc: this.tdoc,
+                uid: this.user._id,
+                now: hwNow,
+                tsdoc: tsdoc ?? null,
+                invitationRequired: !!this.tdoc._code && !tsdoc?.attend,
+                statusUrl: homeworkControlStatusUrl(this, tid),
+            })
+            : null;
+        if (hwExamControl?.obscurePaper) {
+            Object.assign(this.response.body, { pdict: {}, psdict: {}, rdict: {} });
+            await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {}, hwExamControl);
+            return;
+        }
         const pdict = problemDictFromDocs(
             await readContextViewableProblems(
                 authoritativeDomainId,
@@ -976,8 +1074,8 @@ class HomeworkDetailHandler extends Handler {
         const psdict = {};
         let rdict = {};
         if (tsdoc) {
-            if (tsdoc.attend === 1 && !homeworkCanManage(this.user, this.tdoc)
-                && !await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc)
+            if (tsdoc.attend === 1 && !canManage && !isActiveCollaborator
+                && !hwExamControl?.paused && !hwExamControl?.networkWait.waiting
                 && await openLegacyPaperOnEntry(authoritativeDomainId, this.tdoc, tsdoc, this.user._id, contest)) {
                 homeworkStart = homeworkStartView(this.tdoc, tsdoc);
                 this.response.body.homeworkStart = homeworkStart;
@@ -1000,6 +1098,7 @@ class HomeworkDetailHandler extends Handler {
             authoritativeDomainId,
             tsdoc,
             await readHomeworkStatements(this, authoritativeDomainId),
+            hwExamControl,
         );
     }
 
@@ -1025,6 +1124,11 @@ class HomeworkDetailHandler extends Handler {
             throw new ValidationError('operation', null, localizedErrorText`这份作业没有个人限时，不需要开始作答`);
         }
         const tsdoc = await contest.getStatus(authoritativeDomainId, this.tdoc.docId, this.user._id);
+        const examControlModel = require('../model/exam-control') as typeof import('../model/exam-control');
+        await examControlModel.assertParticipantCanOpenRound(authoritativeDomainId, this.tdoc.docId, this.user._id, {
+            expectedControlVersion: parseControlVersion(this.request.body, this.request.query),
+            resumingExistingOpenRound: tsdoc?.startAt instanceof Date,
+        });
         if (!tsdoc?.attend) await contest.attend(authoritativeDomainId, this.tdoc.docId, this.user._id);
         const wroteStart = !(tsdoc?.startAt instanceof Date)
             && (await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus)).wroteStart;

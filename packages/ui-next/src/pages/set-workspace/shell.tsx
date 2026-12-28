@@ -43,6 +43,8 @@ import {
 
 export interface SetWorkspaceShellProps {
   ws: SetWorkspace;
+  clock?: ExamServerClock;
+  controlBanner?: ReactNode;
   section: SectionName;
   practicePid?: number;
   column: ReactNode;
@@ -348,9 +350,20 @@ function WorkspaceNavLink({
   );
 }
 
-export function SetWorkspaceShell({ ws, section, practicePid, column, onFinalize, onNavigate, children }: SetWorkspaceShellProps) {
+export function SetWorkspaceShell({
+  ws,
+  clock: providedClock,
+  controlBanner,
+  section,
+  practicePid,
+  column,
+  onFinalize,
+  onNavigate,
+  children,
+}: SetWorkspaceShellProps) {
   const { generatedAt } = useBootstrap();
-  const clock = useExamClock(generatedAt);
+  const fallbackClock = useExamClock(generatedAt);
+  const clock = providedClock ?? fallbackClock;
   const initialTimer = timerView(ws, clock.now());
   const items = railItems(ws);
   const practiceHref = postDeadlinePracticeHref(ws, practicePid);
@@ -371,7 +384,12 @@ export function SetWorkspaceShell({ ws, section, practicePid, column, onFinalize
       backHref={ws.urls.back}
       locked={ws.mode === 'client'}
       modeMark={<ModeMark ws={ws} />}
-      banner={ws.mode === 'preview' ? <PreviewBanner href={exitPreviewHref(ws)} /> : null}
+      banner={(
+        <>
+          {ws.mode === 'preview' ? <PreviewBanner href={exitPreviewHref(ws)} /> : null}
+          {controlBanner ?? null}
+        </>
+      )}
       actions={(
         <>
           <Badge tone={phaseTone(ws.phase)} size="sm" dot className="hidden sm:inline-flex">

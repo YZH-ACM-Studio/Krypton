@@ -1,6 +1,7 @@
 import { isRecord, homeworkKindRevealsVerdict, PROBLEM_KINDS, SET_CODE_POLICIES } from '@hydrooj/common';
 import type { ProblemKind, SetCodePolicy } from '@hydrooj/common';
 import type { ObjectiveClientQuestion } from '@/components/objective-answer-panel';
+import { parseStudentExamControl, type StudentExamControlStatus } from '@/lib/exam-control-poller';
 import { formatMoment } from '@/pages/problem-sets/model';
 
 export type WsKind = 'homework' | 'paper' | 'contest';
@@ -183,6 +184,7 @@ export interface SetWorkspace {
   urls: WsUrls;
   officialRound?: { id: string; roundNo: number; startedAt: string; closedAt: string | null } | null;
   examJournalAfter?: string;
+  examControl?: StudentExamControlStatus;
 }
 
 export interface WorkspaceProblem {
@@ -732,6 +734,7 @@ export function parseSetWorkspace(raw: unknown): SetWorkspace {
     } }),
     ...(record.rules === undefined ? {} : { rules: parseWorkspaceRules(record.rules) }),
     ...(record.examJournalAfter === undefined ? {} : { examJournalAfter: requireString(record.examJournalAfter, 'examJournalAfter') }),
+    ...(record.examControl === undefined || record.examControl === null ? {} : { examControl: parseStudentExamControl(record.examControl) }),
     ...(record.officialRound === undefined ? {} : {
       officialRound: parseOfficialRound(record.officialRound),
       codePolicy: requireEnum(record.codePolicy, SET_CODE_POLICIES, 'codePolicy'),

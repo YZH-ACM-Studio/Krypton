@@ -1,7 +1,8 @@
-import { letterLabel } from '@hydrooj/common';
-import { lazy, Suspense } from 'react';
-import { Bell, HelpCircle, MessageSquare, Send } from 'lucide-react';
+import { isRecord, letterLabel } from '@hydrooj/common';
+import { Bell, Clock, HelpCircle, Lock, MessageSquare, Send } from 'lucide-react';
+import { lazy, Suspense, useEffect, useMemo } from 'react';
 import { ExamContestShell } from '@/components/layout/exam-shell';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -9,6 +10,17 @@ import { FormField } from '@/components/ui/form';
 import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { useBootstrap } from '@/lib/bootstrap';
+import {
+  controlBannerInfo,
+  ExamControlContext,
+  isControlReadOnly,
+  parseStudentExamControl,
+  useExamControlContext,
+  useExamControlPoller,
+  type ExamControlSnapshot,
+  type StudentExamControlStatus,
+} from '@/lib/exam-control-poller';
+import { useAnchoredExamClock, useClockNow, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatRelativeTime } from '@/lib/format';
 
 const loadMarkdownRenderer = () => import('@/components/markdown-renderer');
@@ -29,6 +41,13 @@ const LazyProblemDetailPage = lazy(() => import('@/pages/problem-detail').then((
 const LazyProblemSubmitPage = lazy(() => import('@/pages/problem-submit').then((m) => ({ default: m.ProblemSubmitPage })));
 const LazyRecordDetailPage = lazy(() => loadRecords().then((m) => ({ default: m.RecordDetailPage })));
 const LazyRecordsPage = lazy(() => loadRecords().then((m) => ({ default: m.RecordsPage })));
+
+const PROBLEM_BEARING_TEMPLATES = new Set([
+  'contest_problemlist.html',
+  'problem_detail.html',
+  'problem_submit.html',
+  'contest_print.html',
+]);
 
 interface ExamContestDocument {
   beginAt?: string | number | Date;
@@ -56,11 +75,74 @@ interface ClarificationDocument {
 
 interface ExamContestPageData {
   canSubmitClarification?: boolean;
-  examMode?: { contentTemplate?: string };
+  examMode?: {
+    contentTemplate?: string;
+    examControl?: unknown;
+  };
   tdoc?: ExamContestDocument;
   pdict?: Record<string, ExamContestProblem>;
   tcdocs?: ClarificationDocument[];
   previewMode?: boolean;
+}
+
+function readPageData(raw: unknown): ExamContestPageData {
+  if (!isRecord(raw)) return {};
+  return raw as ExamContestPageData;
+}
+
+function parseInitialExamControl(raw: unknown): StudentExamControlStatus | null {
+  if (raw === undefined || raw === null) return null;
+  return parseStudentExamControl(raw);
+}
+
+function formatRemainingClock(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '00:00:00';
+  const total = Math.floor(ms / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function LiveExamControlCountdown({
+  snapshot,
+  clock,
+}: {
+  snapshot: ExamControlSnapshot;
+  clock: ExamServerClock;
+}) {
+  const now = useClockNow(clock);
+  const deadlineIso = snapshot.status.effectiveDeadlineAt ?? snapshot.status.contestEndAt;
+  const deadlineMs = Date.parse(deadlineIso);
+  if (!Number.isFinite(deadlineMs) || snapshot.status.roundState === 'closed') return null;
+  const remaining = deadlineMs - now;
+  const extended = snapshot.status.baseDeadlineAt !== null
+    && snapshot.status.effectiveDeadlineAt !== null
+    && Date.parse(snapshot.status.effectiveDeadlineAt) > Date.parse(snapshot.status.baseDeadlineAt);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface px-3 py-2 text-xs text-fg-muted">
+      <span className="inline-flex items-center gap-1.5">
+        <Clock className="size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
+        <span>{extended ? '有效截止已调整' : '本场作答剩余'}</span>
+      </span>
+      <span className="font-mono text-sm font-semibold text-fg tabular">{formatRemainingClock(remaining)}</span>
+    </div>
+  );
+}
+
+function ExamControlObscuredPanel({ snapshot }: { snapshot: ExamControlSnapshot }) {
+  const preStartPaused = snapshot.status.paused && snapshot.status.roundState === null;
+  return (
+    <Panel>
+      <EmptyState
+        icon={<Lock aria-hidden="true" />}
+        title={preStartPaused ? '候考等待中' : '试题已暂时遮蔽'}
+        description={preStartPaused
+          ? '教师恢复后即可查看试题并作答。'
+          : '终端网络锁确认期间暂不显示试题，确认后将自动恢复。'}
+      />
+    </Panel>
+  );
 }
 
 function clarificationSubjectLabel(tdoc: ExamContestDocument, pdict: Record<string, ExamContestProblem>, subject: unknown) {
@@ -121,7 +203,9 @@ function ClarificationCard({
 
 function ExamAnnouncementsPage() {
   const bs = useBootstrap();
-  const data = bs.page.data as ExamContestPageData;
+  const controlCtx = useExamControlContext();
+  const controlReadOnly = controlCtx?.controlReadOnly === true;
+  const data = readPageData(bs.page.data);
   const tdoc = data.tdoc || {};
   const pdict = data.pdict || {};
   const tcdocs = data.tcdocs || [];
@@ -145,13 +229,20 @@ function ExamAnnouncementsPage() {
             </span>
           )}
         >
-          <form method="post" className="space-y-5">
+          <form
+            method="post"
+            className="space-y-5"
+            onSubmit={(event) => {
+              if (controlReadOnly) event.preventDefault();
+            }}
+          >
             <input type="hidden" name="operation" value="clarification" />
             <FormField label="主题" htmlFor="exam-clarification-subject">
               <SimpleSelect
                 id="exam-clarification-subject"
                 name="subject"
                 defaultValue="0"
+                disabled={controlReadOnly}
                 options={[
                   { value: '0', label: '比赛整体' },
                   { value: '-1', label: '技术问题' },
@@ -165,7 +256,7 @@ function ExamAnnouncementsPage() {
             <Suspense fallback={<div className="min-h-36 rounded-md border border-line bg-surface-sunken" aria-busy="true" />}>
               <LazyMarkdownEditor name="content" value="" minHeight={150} preferredLang={bs.locale} />
             </Suspense>
-            <Button type="submit" size="sm" variant="primary">
+            <Button type="submit" size="sm" variant="primary" disabled={controlReadOnly}>
               <Send />
               发送
             </Button>
@@ -200,7 +291,7 @@ function ExamAnnouncementsPage() {
   );
 }
 
-function renderExamContestContent(template: string, _data: ExamContestPageData) {
+function renderExamContestContent(template: string) {
   switch (template) {
     case 'contest_workspace.html':
       return <LazyContestWorkspaceContent />;
@@ -233,13 +324,75 @@ function renderExamContestContent(template: string, _data: ExamContestPageData) 
 
 export function ExamContestPage() {
   const bs = useBootstrap();
-  const data = bs.page.data as ExamContestPageData;
+  const data = readPageData(bs.page.data);
   const template = String(data.examMode?.contentTemplate || 'contest_workspace.html');
+  const initialControl = useMemo(
+    () => (data.previewMode === true ? null : parseInitialExamControl(data.examMode?.examControl)),
+    [data.examMode?.examControl, data.previewMode],
+  );
+  const anchoredClock = useAnchoredExamClock(initialControl?.serverNow ?? bs.generatedAt);
+  const { snapshot, pollNow } = useExamControlPoller(
+    initialControl,
+    initialControl ? anchoredClock : null,
+    { enabled: initialControl !== null, hasInitialProblems: Object.keys(data.pdict || {}).length > 0 },
+  );
+
+  useEffect(() => {
+    if (snapshot?.reloadRequired) {
+      window.location.reload();
+    }
+  }, [snapshot?.reloadRequired]);
+
+  const controlReadOnly = isControlReadOnly(snapshot);
+  const banner = controlBannerInfo(snapshot);
+  const obscureSubpage = snapshot !== null && snapshot.status.obscurePaper && PROBLEM_BEARING_TEMPLATES.has(template);
+
+  const contextValue = useMemo(
+    () => (snapshot ? { snapshot, clock: anchoredClock, controlReadOnly, pollNow } : null),
+    [snapshot, anchoredClock, controlReadOnly, pollNow],
+  );
+
+  const inner = (
+    <div
+      className="space-y-4"
+      onSubmitCapture={(event) => {
+        if (controlReadOnly) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+      onKeyDownCapture={(event) => {
+        if (controlReadOnly && (event.key === 'F9' || event.key === 'F10')) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
+      {banner ? (
+        <Alert tone={banner.tone} title={banner.title}>
+          {banner.detail}
+        </Alert>
+      ) : null}
+      {snapshot && !snapshot.status.obscurePaper ? (
+        <LiveExamControlCountdown snapshot={snapshot} clock={anchoredClock} />
+      ) : null}
+      {obscureSubpage ? (
+        <ExamControlObscuredPanel snapshot={snapshot} />
+      ) : (
+        <Suspense key={template} fallback={<div className="min-h-48" aria-busy="true" />}>
+          {renderExamContestContent(template)}
+        </Suspense>
+      )}
+    </div>
+  );
+
   return (
     <ExamContestShell>
-      <Suspense key={template} fallback={<div className="min-h-48" aria-busy="true" />}>
-        {renderExamContestContent(template, data)}
-      </Suspense>
+      {contextValue ? (
+        <ExamControlContext.Provider value={contextValue}>
+          {inner}
+        </ExamControlContext.Provider>
+      ) : inner}
     </ExamContestShell>
   );
 }

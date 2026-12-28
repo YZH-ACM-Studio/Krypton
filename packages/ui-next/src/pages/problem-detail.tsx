@@ -56,6 +56,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { canSubmitProblemMode, getContestProblemStatus } from '@/lib/contest-exam-display';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { useExamControlContext } from '@/lib/exam-control-poller';
 import { replaceRouteTokens } from '@/lib/format';
 import { isTerminalJudgeStatus } from '@/lib/pretest-results';
 import { standaloneExamAttempt } from '@/lib/problem-submission';
@@ -1328,11 +1329,17 @@ export function ProblemDetailPage() {
   };
   // Keep tid on the submit endpoint for correction authorization; the server
   // deliberately stores correction records without a contest id.
+  const examControlCtx = useExamControlContext();
+  const controlReadOnly = examControlCtx?.controlReadOnly === true;
+  const expectedControlVersion = examControlCtx?.snapshot.status.controlVersion;
   const contestQS = tid ? (virtualContestActive ? `?tid=${tid}&virtual=1` : `?tid=${tid}`) : '';
-  const submitUrl = practiceIntegrity
+  const baseSubmitUrl = practiceIntegrity
     ? practiceProblemEntryUrl(`${problemUrl}/submit`, practiceIntegrity.entry, practiceIntegrity.mode === 'preview')
     : examAttempt.url(`${problemUrl}/submit${contestQS}`);
-  const independentSubmitUrl = submitUrl;
+  const submitUrl = expectedControlVersion === undefined
+    ? baseSubmitUrl
+    : buildUrlWithQuery(baseSubmitUrl, { expectedControlVersion: String(expectedControlVersion) });
+  const independentSubmitUrl = baseSubmitUrl;
   const problemCanPretest = setExperience?.allowSelfTest !== false && (config.type === 'default' || config.type === undefined || config.type == null);
   // 客观题结构化作答（PLAN P3.2 Rev.11）：服务端 parseConfig 对
   // type=objective 下发无答案的 questions 描述符，走面板作答提交。
@@ -1694,6 +1701,7 @@ export function ProblemDetailPage() {
             ) : (
               <Suspense fallback={<div className="flex h-full items-center justify-center text-sm text-fg-muted">正在加载代码编辑器…</div>}>
                 <KryptonIDE
+                  mode={controlReadOnly ? 'readonly' : 'full'}
                   langs={allowedLangs}
                   defaultLang={allowedLangs[0]}
                   submitUrl={submitUrl}
@@ -1702,7 +1710,7 @@ export function ProblemDetailPage() {
                   practiceContextId={practiceContextId}
                   prohibitExternalCodeInjection={blockExternalCode}
                   isolateDraftByLanguage={practiceControlled || blockExternalCode}
-                  canPretest={problemCanPretest}
+                  canPretest={!controlReadOnly && problemCanPretest}
                   cacheKey={ideCacheKey}
                   samples={samples}
                   onRecordsChange={handleRecordsChange}
@@ -1835,12 +1843,19 @@ export function ProblemDetailPage() {
               </Button>
             ) : null}
             {canSubmit && (examSubmitHref || isStructuredAnswer || !ideOnlySubmit) ? (
-              <Button asChild size="sm" variant="secondary">
-                <a href={examSubmitHref || independentSubmitUrl}>
+              controlReadOnly ? (
+                <Button type="button" size="sm" variant="secondary" disabled>
                   <Send />
                   {ideOnlySubmit && isStructuredAnswer ? '作答' : '提交'}
-                </a>
-              </Button>
+                </Button>
+              ) : (
+                <Button asChild size="sm" variant="secondary">
+                  <a href={examSubmitHref || independentSubmitUrl}>
+                    <Send />
+                    {ideOnlySubmit && isStructuredAnswer ? '作答' : '提交'}
+                  </a>
+                </Button>
+              )
             ) : null}
             {canRejudgeProblem && !inContest ? (
               <Button type="button" size="sm" variant="ghost" onClick={() => setRejudgeOpen(true)}>
@@ -1955,7 +1970,7 @@ export function ProblemDetailPage() {
               storageKey={objectiveDraftKey}
               signedIn={!!bs.user?.signedIn}
               previewOnly={isSubjective && !inContest}
-              readOnly={!objectiveInteractive}
+              readOnly={!objectiveInteractive || controlReadOnly}
               reloadOnConflict={!!teamExamMode}
               practiceContextId={practiceContextId}
             />

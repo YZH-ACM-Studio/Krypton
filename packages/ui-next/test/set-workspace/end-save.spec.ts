@@ -4,6 +4,7 @@ import {
   codeDraftScope,
   endSaveDue,
   flushEndCodeDrafts,
+  hasPendingEndCodeDrafts,
   readEndCodeDrafts,
   rememberCodeSubmission,
   rememberEndCode,
@@ -312,5 +313,22 @@ describe('optional end-of-round code saving', () => {
 
     expect(onError).toHaveBeenCalledWith(expect.any(SyntaxError));
     expect(sessionStorage.getItem(scopeKey)).toBe('corrupt');
+  });
+
+  it('forwards expectedControlVersion on saveEndCodeDrafts and detects pending non-empty drafts', async () => {
+    const ws = workspace();
+    expect(hasPendingEndCodeDrafts(ws, owner)).toBe(false);
+    rememberEndCode(ws, owner, 1, '   ', 'cc');
+    expect(hasPendingEndCodeDrafts(ws, owner)).toBe(false);
+    const autoSaveId = rememberEndCode(ws, owner, 1, 'int main(){}', 'cc');
+    expect(hasPendingEndCodeDrafts(ws, owner)).toBe(true);
+    const post = vi.fn().mockResolvedValue({ rid: 'rid-cv-1' });
+    await saveEndCodeDrafts(ws, owner, post, { expectedControlVersion: 7 });
+    expect(post).toHaveBeenCalledWith(
+      '/paper/set-1/submit/1',
+      { code: 'int main(){}', lang: 'cc', autoSaveId, roundId: 'round-1', expectedControlVersion: 7 },
+      '结束前保存代码失败。',
+    );
+    expect(hasPendingEndCodeDrafts(ws, owner)).toBe(false);
   });
 });

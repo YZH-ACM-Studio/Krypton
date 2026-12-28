@@ -68,7 +68,14 @@ import { storedSetConfigOrNull } from '../lib/set-publication';
 import { canUseSetCapability } from '../lib/set-permissions';
 import { assertSetPreviewWindow } from '../lib/set-participation-access';
 import { currentSetProblemPids, legacyProblemTitles, projectCurrentSetTdoc, projectIssuedTitles } from '../lib/set-problem-access';
-import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
+import {
+    attachExamControlToWorkspace,
+    loadSetStudentState,
+    loadStudentExamControlProjection,
+    setWorkspaceState,
+    type SetWorkspaceWithControl,
+    type StudentExamControlProjection,
+} from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
@@ -170,6 +177,31 @@ const logger = new Logger('contest-handler');
 
 function examControlModel() {
     return require('../model/exam-control') as typeof import('../model/exam-control');
+}
+
+async function loadControlProjection(
+    input: Parameters<typeof loadStudentExamControlProjection>[0],
+): Promise<StudentExamControlProjection | null> {
+    return typeof loadStudentExamControlProjection === 'function' ? loadStudentExamControlProjection(input) : null;
+}
+
+function withExamControl(
+    workspace: SetWorkspace,
+    examControl: StudentExamControlProjection | null,
+): SetWorkspaceWithControl {
+    return typeof attachExamControlToWorkspace === 'function'
+        ? attachExamControlToWorkspace(workspace, examControl)
+        : (examControl ? { ...workspace, examControl } : workspace);
+}
+
+function contestControlStatusUrl(handler: Pick<Handler, 'url'>, tid: ObjectId): string {
+    try {
+        const resolved = handler.url('set_round_control_status_contest', { tid });
+        if (typeof resolved === 'string' && resolved.includes('/round/control-status')) return resolved;
+    } catch {
+        // Test stubs may only map legacy route names.
+    }
+    return `/contest/${tid.toHexString()}/round/control-status`;
 }
 
 function storedRuleAllows(tdoc: Tdoc, feature?: 'download' | 'scoreboard'): boolean {
@@ -537,8 +569,17 @@ async function contestWorkspaceFields(
     const canManageContest = !!(handler.user.own(handler.tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST));
     const config = storedSetConfigOrNull(handler.tdoc);
     const configured = config !== null;
+    const invitationRequired = !!handler.tdoc._code && !handler.tsdoc?.attend;
+    const isTeamMember = Boolean(facts.team && facts.team.captainUid !== handler.user._id);
+    const statusUrl = contestControlStatusUrl(handler, tid);
     const official = configured && mode !== 'preview' && !facts.postContestViewClosed && !handler.clientOnlyView
-        ? await loadSetStudentState(handler.tdoc, handler.user._id, facts.team?.teamId, now, { afterDeadline: facts.afterDeadline }) : null;
+        ? await loadSetStudentState(handler.tdoc, handler.user._id, facts.team?.teamId, now, {
+            afterDeadline: facts.afterDeadline,
+            statusUrl,
+            invitationRequired,
+            isTeamMember,
+        })
+        : null;
     const isStaffViewer = mode === 'preview'
         || canManage
         || canManageContest
@@ -547,6 +588,19 @@ async function contestWorkspaceFields(
         || handler.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
     const activeCollaborator = !isStaffViewer
         && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc);
+    const examControl = isStaffViewer || activeCollaborator || handler.clientOnlyView
+        ? null
+        : official?.examControl ?? await loadControlProjection({
+            tdoc: handler.tdoc,
+            uid: handler.user._id,
+            now,
+            teamId: facts.team?.teamId,
+            tsdoc: handler.tsdoc ?? null,
+            invitationRequired,
+            isTeamMember,
+            statusUrl,
+        });
+    const obscuredByControl = examControl?.obscurePaper === true;
     const contestFormalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
         ? (config
             ? formalSetEnd(config.settings.late, handler.tdoc.endAt)
@@ -577,11 +631,13 @@ async function contestWorkspaceFields(
         && !handler.clientOnlyView
         && official?.permissions?.problems !== 'hidden'
         && official?.permissions?.afterEnd !== false;
-    const visiblePids = configured && mode !== 'preview'
-        ? (configuredEndedFallback
-            ? studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest)
-            : official?.pids ?? [])
-        : studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest);
+    const visiblePids = obscuredByControl
+        ? []
+        : configured && mode !== 'preview'
+            ? (configuredEndedFallback
+                ? studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest)
+                : official?.pids ?? [])
+            : studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest);
     const postContestPracticeOpen = facts.postContestPracticeOpen && (!configured || (
         config.purpose === 'contest'
         && mode === 'browser'
@@ -648,12 +704,23 @@ async function contestWorkspaceFields(
         kind: 'programming',
     }));
     let workspaceProblems: Record<string, Record<string, unknown>> = {};
-    if (buildSetWorkspace({ ...input, problems: [] }).locked === null) {
+    if (obscuredByControl) {
+        if (!configured) {
+            handler.response.body.pdict = {};
+            if (handler.response.body.tdoc) {
+                handler.response.body.tdoc = { ...handler.response.body.tdoc, pids: [] };
+            }
+            if (Array.isArray(handler.response.body.pids)) {
+                handler.response.body.pids = [];
+            }
+        }
+    } else if (buildSetWorkspace({ ...input, problems: [] }).locked === null) {
         // The problem table already dropped hidden problems on the public face.
         // problem.get does not, so statements follow that table and nothing else.
         const listed = facts.pdict as Record<string, unknown>;
         const statementPids = visiblePids.filter((pid) => listed[String(pid)] != null);
         if (statementPids.length && mode === 'browser' && !clientOnly && !canManageContest && !handler.teachAccess?.canView
+            && !examControl?.paused && !examControl?.networkWait.waiting
             && await openLegacyPaperOnEntry(authoritativeDomainId, handler.tdoc, handler.tsdoc, handler.user._id, contest)) {
             handler.response.body.tsdoc = handler.tsdocAsPublic();
         }
@@ -678,7 +745,8 @@ async function contestWorkspaceFields(
         announcements: messages.announcements,
         clarifications: messages.clarifications,
     });
-    return { workspace, workspaceProblems, langRange: registeredCodeLangRange() };
+    const workspaceWithControl = withExamControl(workspace, examControl);
+    return { workspace: workspaceWithControl, workspaceProblems, langRange: registeredCodeLangRange() };
 }
 
 async function listContestScopeGroups(domainId: string, required: boolean): Promise<any[]> {

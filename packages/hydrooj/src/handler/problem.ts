@@ -1,4 +1,5 @@
-import { hasTeachPaperScores, readStoredSetConfig } from '@hydrooj/common';
+import { hasTeachPaperScores, computeBaseRoundDeadline, effectiveRoundDeadline, readStoredSetConfig } from '@hydrooj/common';
+import { legacyFormalEndAt, parseOptionalExpectedControlVersion } from '../lib/set-student-state';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
@@ -228,6 +229,34 @@ const logger = new Logger('problem-handler');
 
 function examControlModel() {
     return require('../model/exam-control') as typeof import('../model/exam-control');
+}
+
+function parseControlVersion(body: unknown, queryParams?: unknown): number | undefined {
+    if (typeof parseOptionalExpectedControlVersion === 'function') {
+        return parseOptionalExpectedControlVersion(body, queryParams);
+    }
+    const read = (source: unknown): unknown => (
+        source && typeof source === 'object' && !Array.isArray(source)
+            ? (source as Record<string, unknown>).expectedControlVersion
+            : undefined
+    );
+    const raw = read(body) ?? read(queryParams);
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const parsed = typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
+    }
+    return parsed;
+}
+
+function formalEndOf(doc: Tdoc): Date {
+    return typeof legacyFormalEndAt === 'function'
+        ? legacyFormalEndAt(doc)
+        : (doc.endAt instanceof Date ? doc.endAt : new Date(0));
 }
 
 function localizedConfigValidation(field: string, detail: LocalizedErrorText) {
@@ -3340,6 +3369,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             await virtualContestService.assertActiveForUser(domainId, this.virtualAttempt._id, this.user._id, this.pdoc.docId);
         }
         const postNow = new Date();
+        const expectedControlVersion = parseControlVersion(this.request.body, this.request.query);
         const postAfterDeadline = !this.virtualAttempt && tid && this.tdoc
             ? await examControlModel().resolveContestAfterDeadlineState(domainId, this.tdoc.docId, postNow, this.tdoc)
             : null;
@@ -3456,6 +3486,39 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         }
         const guardedContest = pretest && this.request?.query?.examAttempt === undefined ? undefined : submissionScope.recordContestId;
         const rid = await this.withSubmissionAttempt(guardedContest, async () => {
+            if (
+                !pretest
+                && !this.virtualAttempt
+                && !submissionScope.postContestPractice
+                && submissionScope.recordContestId
+                && this.tdoc
+                && !this.tdoc.setConfig
+                && this.tdoc.rule !== 'exam'
+                && contest.getParticipationMode(this.tdoc) !== 'team'
+                && !homeworkManagerBeforePersonalStart(this.user, this.tdoc, this.tsdoc)
+            ) {
+                const formalEnd = formalEndOf(this.tdoc);
+                const durationHours = typeof this.tdoc.duration === 'number' && Number.isFinite(this.tdoc.duration) && this.tdoc.duration > 0
+                    ? this.tdoc.duration
+                    : null;
+                const startedAt = this.tsdoc?.startAt instanceof Date && !Number.isNaN(this.tsdoc.startAt.getTime())
+                    ? this.tsdoc.startAt
+                    : null;
+                const baseDeadline = startedAt && durationHours
+                    ? computeBaseRoundDeadline({ contestEndAt: formalEnd, startedAt, personalLimitMs: Math.round(durationHours * 3_600_000) })
+                    : formalEnd;
+                const overrideDeadline = (this.tsdoc as { effectiveDeadlineAt?: unknown } | null)?.effectiveDeadlineAt;
+                const effectiveDeadline = effectiveRoundDeadline(
+                    baseDeadline,
+                    overrideDeadline instanceof Date && !Number.isNaN(overrideDeadline.getTime()) ? overrideDeadline : null,
+                );
+                await examControlModel().assertParticipantCanWrite(domainId, submissionScope.recordContestId, this.user._id, {
+                    roundState: 'open',
+                    now: postNow,
+                    effectiveDeadline,
+                    ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+                });
+            }
             const recordId = await record.add(
                 domainId,
                 this.pdoc.docId,
@@ -3469,6 +3532,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                           type: 'pretest',
                           contestContext: submissionScope.recordContestId,
                           vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
+                          ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
                       }
                     : {
                           contest: submissionScope.recordContestId,
@@ -3478,6 +3542,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                           virtualAttemptId: this.virtualAttempt?._id,
                           sourceContestId: this.virtualAttempt?.sourceContestId,
                           vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
+                          ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
                       },
             );
             if (submissionScope.postContestPractice) {

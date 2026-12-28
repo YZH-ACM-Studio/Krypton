@@ -38,4 +38,36 @@ describe('problem set answer request', () => {
         expect(() => parseSaveBody({ ...valid, roundId: undefined })).to.throw();
         expect(() => parseSaveBody({ ...valid, kind: 'invented' })).to.throw();
     });
+
+    it('validates expectedControlVersion consistently across body and query', () => {
+        const host = globalThis as unknown as { Hydro?: Record<string, unknown>; app?: Record<string, unknown> };
+        const hadHydro = Object.hasOwn(host, 'Hydro');
+        const hadApp = Object.hasOwn(host, 'app');
+        const prevHydro = host.Hydro;
+        const prevApp = host.app;
+        host.Hydro = host.Hydro ?? { model: {}, ui: { nodes: {} }, error: {}, lib: {}, service: {}, module: { hash: {} }, script: {}, handler: {} };
+        host.app = host.app ?? {
+            on: () => {},
+            broadcast: () => {},
+            inject: () => {},
+            get: (key: string) => (key === 'db' ? { collection: () => ({}) } : undefined),
+        };
+        try {
+            const { parseOptionalExpectedControlVersion } = require('../src/lib/set-student-state') as {
+                parseOptionalExpectedControlVersion: (body: unknown, query?: unknown) => number | undefined;
+            };
+            expect(parseOptionalExpectedControlVersion({ expectedControlVersion: 0 })).to.equal(0);
+            expect(parseOptionalExpectedControlVersion({ expectedControlVersion: '12' })).to.equal(12);
+            expect(parseOptionalExpectedControlVersion({}, { expectedControlVersion: '9' })).to.equal(9);
+            expect(parseOptionalExpectedControlVersion({ expectedControlVersion: 3 }, { expectedControlVersion: '3' })).to.equal(3);
+            expect(() => parseOptionalExpectedControlVersion({ expectedControlVersion: 3 }, { expectedControlVersion: '4' })).to.throw();
+            expect(() => parseOptionalExpectedControlVersion({ expectedControlVersion: 1.5 })).to.throw();
+            expect(() => parseOptionalExpectedControlVersion({ expectedControlVersion: -1 })).to.throw();
+        } finally {
+            if (hadHydro) host.Hydro = prevHydro;
+            else delete host.Hydro;
+            if (hadApp) host.app = prevApp;
+            else delete host.app;
+        }
+    });
 });

@@ -10,6 +10,12 @@ export function saveRejection(raw: Record<string, unknown>): string | null {
   return raw.error.message;
 }
 
+export function saveRejectionControlCode(raw: Record<string, unknown>): string | null {
+  if (raw.accepted !== false) return null;
+  if (typeof raw.controlCode === 'string' && raw.controlCode.startsWith('exam_control_')) return raw.controlCode;
+  return null;
+}
+
 export function validateSaveItems(items: readonly { body: Record<string, string | string[]> }[]): void {
   if (items.length < 1 || items.length > 200) throw new Error('一次只能保存 1 至 200 道题。');
   if (items.some((item) => JSON.stringify(item.body).length > 128 * 1024)) throw new Error('答案内容过长，请缩短后再保存。');

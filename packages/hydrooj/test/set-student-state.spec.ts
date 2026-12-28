@@ -177,4 +177,46 @@ describe('formal workspace and reload projection', () => {
         expect(safe.tdoc.pids).to.deep.equal([2]);
         expect(JSON.stringify(safe)).not.to.contain('secret');
     });
+
+    it('withholds pids, answers and drafts when examControl obscurePaper is active (Q10/Q12/Q28)', async () => {
+        let paused = true;
+        let networkWait = { waiting: false, reason: 'none', obscurePaper: false };
+        (require.cache[examControlId]!.exports as Record<string, unknown>).getParticipantControl = async () => ({
+            firstEnteredAt: new Date(Date.now() - 30_000),
+            paused,
+            pausedAt: paused ? new Date() : null,
+            pausedBy: paused ? 1 : null,
+            controlVersion: 3,
+            networkWait,
+            vigilSync: null,
+            roundFeedbackFacts: {},
+        });
+        // Q28: unstarted + paused -> obscurePaper = true
+        rows = [];
+        const preStartPaused = await loadState(tdoc, 7);
+        expect(preStartPaused.pids).to.deep.equal([]);
+        expect(preStartPaused.answers).to.deep.equal([]);
+        expect(preStartPaused.examControl.obscurePaper).to.equal(true);
+        expect(preStartPaused.examControl.canStart).to.equal(false);
+
+        // Q1: started + ordinary pause -> obscurePaper = false, statements stay readable
+        rows = [{ _id: new ObjectId(), domainId: 'test', tid: tdoc.docId, participantKey: 'u:7', roundNo: 1,
+            state: 'open', startedAt: tdoc.beginAt, closedAt: null, paperPids: [1, 2], total: 150, passed: false,
+            detail: { 1: { pid: 1, score: 100, status: 1 }, 2: { pid: 2, score: 50, status: 2 } } }];
+        const answeringPaused = await loadState(tdoc, 7);
+        expect(answeringPaused.pids).to.deep.equal([1, 2]);
+        expect(answeringPaused.answers).to.have.length(1);
+        expect(answeringPaused.examControl.obscurePaper).to.equal(false);
+        expect(answeringPaused.examControl.canWrite).to.equal(false);
+
+        // Q10: started + networkWait obscurePaper -> withhold statements & answers
+        paused = false;
+        networkWait = { waiting: true, reason: 'switch_machine_lock_pending', obscurePaper: true };
+        const obscured = await loadState(tdoc, 7);
+        expect(obscured.pids).to.deep.equal([]);
+        expect(obscured.answers).to.deep.equal([]);
+        expect(obscured.drafts.size).to.equal(0);
+        expect(obscured.examControl.obscurePaper).to.equal(true);
+        delete (require.cache[examControlId]!.exports as Record<string, unknown>).getParticipantControl;
+    });
 });

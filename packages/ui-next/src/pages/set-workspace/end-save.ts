@@ -315,7 +315,39 @@ export function onEndCodeSubmitted(listener: CodeReceiptListener): () => void {
   return () => { endCodeListeners.delete(listener); };
 }
 
-export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, post: (url: string, body: Record<string, unknown>, message: string) => Promise<unknown>) {
+export function hasPendingEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner): boolean {
+  if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound) return false;
+  const visible = new Map(ws.groups.flatMap((group) => group.items.map((item) => [item.pid, item] as const)));
+  const rows = readEndCodeDrafts(ws, owner);
+  for (const row of rows) {
+    const item = visible.get(row.pid);
+    if (!item || item.excluded) continue;
+    let filled = row.code.trim().length > 0;
+    if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
+      try {
+        const regions: unknown = JSON.parse(row.code);
+        if (!regions || typeof regions !== 'object' || Array.isArray(regions)) return true;
+        filled = Object.values(regions).some((value) => typeof value === 'string' && value.trim().length > 0);
+      } catch {
+        return true;
+      }
+    }
+    if (filled) return true;
+  }
+  return false;
+}
+
+export interface SaveEndCodeDraftsOptions {
+  expectedControlVersion?: number;
+  onControlRejected?: () => void;
+}
+
+export async function saveEndCodeDrafts(
+  ws: SetWorkspace,
+  owner: DraftOwner,
+  post: (url: string, body: Record<string, unknown>, message: string) => Promise<unknown>,
+  options: SaveEndCodeDraftsOptions = {},
+) {
   if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.urls.submitCode) return;
   const visible = new Map(ws.groups.flatMap((group) => group.items.map((item) => [item.pid, item] as const)));
   const failures: Error[] = [];
@@ -339,15 +371,23 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
           continue;
         }
         const sequence = nextCodeSubmissionSequence();
+        const body: Record<string, unknown> = {
+          code: row.code,
+          lang: row.lang,
+          autoSaveId: row.autoSaveId,
+          roundId: ws.officialRound.id,
+          ...(options.expectedControlVersion === undefined ? {} : { expectedControlVersion: options.expectedControlVersion }),
+        };
         const result = await post(
           ws.urls.submitCode.replace('__PID__', encodeURIComponent(String(row.pid))),
-          { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
+          body,
           '结束前保存代码失败。',
         );
         if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
         acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
         for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid, sequence);
       } catch (cause) {
+        options.onControlRejected?.();
         failures.push(cause instanceof Error ? cause : new Error(String(cause || '结束前保存代码失败。'), { cause }));
       }
     }

@@ -12,8 +12,9 @@
  * true, we show a banner explaining "this is preview, no Vigil session
  * created" and disable any action button that would write data.
  */
+import { isRecord } from '@hydrooj/common';
+import { BookOpen, ChevronRight, Clock, Code, ListChecks, Lock, MessageCircle, Printer, Trophy, Users } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { BookOpen, ChevronRight, Clock, Code, ListChecks, MessageCircle, Printer, Trophy, Users } from 'lucide-react';
 import { ExamHomeShell } from '@/components/layout/exam-shell';
 import { MarkdownView } from '@/components/markdown-renderer';
 import { readTeamExamModeContext, TeamExamModeSummary } from '@/components/team-exam-mode';
@@ -22,10 +23,24 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { DateTime } from '@/components/ui/datetime';
 import { StatusDot } from '@/components/ui/display';
+import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 import { getContestProblemStatus } from '@/lib/contest-exam-display';
-import { scheduleClockTarget, useExamClock } from '@/lib/exam-server-clock';
+import { domainPath } from '@/lib/domain-path';
+import {
+  controlBannerInfo,
+  parseStudentExamControl,
+  useExamControlContext,
+  useExamControlPoller,
+  type StudentExamControlStatus,
+} from '@/lib/exam-control-poller';
+import {
+  scheduleClockTarget,
+  useAnchoredExamClock,
+  useExamClock,
+  type ExamServerClock,
+} from '@/lib/exam-server-clock';
 
 function getAlphabeticId(index: number) {
   if (index < 0) return '?';
@@ -86,8 +101,7 @@ function workspacePhaseAt(now: number, begin: number, end: number): WorkspacePha
   return 'unknown';
 }
 
-function useWorkspacePhase(generatedAt: string, beginAt: string, endAt: string): WorkspacePhase {
-  const clock = useExamClock(generatedAt);
+function useWorkspacePhase(clock: ExamServerClock, beginAt: string, endAt: string): WorkspacePhase {
   const begin = useMemo(() => new Date(beginAt).getTime(), [beginAt]);
   const end = useMemo(() => new Date(endAt).getTime(), [endAt]);
   const [phase, setPhase] = useState<WorkspacePhase>(() => workspacePhaseAt(clock.now(), begin, end));
@@ -111,6 +125,11 @@ function useWorkspacePhase(generatedAt: string, beginAt: string, endAt: string):
   return phase;
 }
 
+function parseOptionalControl(examMode: unknown): StudentExamControlStatus | null {
+  if (!isRecord(examMode) || examMode.examControl === undefined || examMode.examControl === null) return null;
+  return parseStudentExamControl(examMode.examControl);
+}
+
 export function ContestWorkspaceContent() {
   const bs = useBootstrap();
   const data = bs.page.data as WorkspaceData;
@@ -123,21 +142,58 @@ export function ContestWorkspaceContent() {
   const tid = String(tdoc._id || tdoc.docId);
   const examMode = data.examMode || {};
   const examModeRecord =
-    examMode && typeof examMode === 'object' && !Array.isArray(examMode)
-      ? (examMode as { enabled?: unknown; urls?: Record<string, string> })
+    isRecord(examMode)
+      ? (examMode as { enabled?: unknown; urls?: Record<string, string>; examControl?: unknown })
       : {};
   const urls = examModeRecord.urls || {};
   const teamContext = readTeamExamModeContext(examMode);
   const adminPreview = previewMode || teamContext?.teamRole === 'admin_preview';
 
+  const parentControl = useExamControlContext();
+  const standaloneInitial = useMemo(
+    () => (parentControl || adminPreview ? null : parseOptionalControl(examMode)),
+    [parentControl, adminPreview, examMode],
+  );
+  const fallbackClock = useExamClock(bs.generatedAt);
+  const standaloneClock = useAnchoredExamClock(standaloneInitial?.serverNow ?? bs.generatedAt);
+  const { snapshot: standaloneSnapshot } = useExamControlPoller(
+    standaloneInitial,
+    standaloneInitial ? standaloneClock : null,
+    { enabled: standaloneInitial !== null, hasInitialProblems: Object.keys(pdict).length > 0 },
+  );
+
+  useEffect(() => {
+    if (standaloneSnapshot?.reloadRequired) {
+      window.location.reload();
+    }
+  }, [standaloneSnapshot?.reloadRequired]);
+
+  const activeSnapshot = parentControl?.snapshot ?? standaloneSnapshot;
+  const clock: ExamServerClock = parentControl?.clock ?? (standaloneInitial ? standaloneClock : fallbackClock);
+  const standaloneBanner = !parentControl ? controlBannerInfo(standaloneSnapshot) : null;
+  const effectiveEndAt = activeSnapshot?.status.effectiveDeadlineAt ?? tdoc.endAt;
+  const obscured = activeSnapshot?.status.obscurePaper === true;
+
   const ruleLabel = RULE_LABEL[tdoc.rule] || tdoc.rule;
-  const phase = useWorkspacePhase(bs.generatedAt, tdoc.beginAt, tdoc.endAt);
-  const inWindow = phase === 'in_window';
-  const notStarted = phase === 'not_started';
-  const ended = phase === 'ended';
+  const phase = useWorkspacePhase(clock, tdoc.beginAt, effectiveEndAt);
+  const inWindow = activeSnapshot
+    ? activeSnapshot.status.roundState === 'open'
+    : phase === 'in_window';
+  const notStarted = activeSnapshot
+    ? activeSnapshot.status.roundState === null && phase === 'not_started'
+    : phase === 'not_started';
+  const ended = activeSnapshot
+    ? activeSnapshot.status.roundState === 'closed'
+    : phase === 'ended';
 
   return (
     <div className="space-y-6">
+      {standaloneBanner ? (
+        <Alert tone={standaloneBanner.tone} title={standaloneBanner.title}>
+          {standaloneBanner.detail}
+        </Alert>
+      ) : null}
+
       {adminPreview ? (
         <Alert tone="warning" title="管理员预览模式">
           未通过 Qt Client 接入。不会创建 Vigil 会话；提交按钮已禁用。
@@ -177,7 +233,7 @@ export function ContestWorkspaceContent() {
             <Clock className="size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
             <DateTime value={tdoc.beginAt} />
             <span>～</span>
-            <DateTime value={tdoc.endAt} />
+            <DateTime value={effectiveEndAt} />
           </span>
         </div>
       </Panel>
@@ -220,68 +276,84 @@ export function ContestWorkspaceContent() {
         </Panel>
       ) : null}
 
-      <Panel
-        title={(
-          <span className="inline-flex items-center gap-2">
-            <ListChecks className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
-            题目列表
-          </span>
-        )}
-      >
-        {!tdoc.pids || tdoc.pids.length === 0 ? (
-          <p className="text-sm text-fg-muted">
-            {problemsHiddenBeforeStart ? '考试还没开始，所以现在没有题目。' : '该比赛没有题目'}
-          </p>
-        ) : (
-          <ul className="divide-y divide-line">
-            {tdoc.pids.map((pid, index) => {
-              const pdoc = pdict[String(pid)];
-              const label = getAlphabeticId(index);
-              const href = urls.problem ? String(urls.problem).replace('__PID__', String(pid)) : `/p/${pid}?tid=${tid}`;
-              const status = problemStatusByPid ? getContestProblemStatus(problemStatusByPid[String(pid)]?.status) : null;
-              return (
-                <li key={pid} className="min-w-0">
-                  <a
-                    href={href}
-                    className="flex min-w-0 items-center gap-3 rounded-sm py-3 outline-none hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                  >
-                    <span className="shrink-0 font-mono text-sm font-semibold text-fg-subtle">{label}</span>
-                    <span className="min-w-0 flex-1 truncate text-sm text-fg">{pdoc?.title || `P${pid}`}</span>
-                    {problemStatusByPid ? (
-                      <Badge
-                        variant="outline"
-                        tone={status?.code === 'pass' ? 'success' : status?.code === 'fail' ? 'danger' : 'neutral'}
-                        title={status?.title || '尚未提交'}
-                        className="shrink-0"
-                      >
-                        {status?.label || '未提交'}
-                      </Badge>
-                    ) : null}
-                    <ChevronRight className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </Panel>
+      {obscured ? (
+        <Panel>
+          <EmptyState
+            compact
+            icon={<Lock aria-hidden="true" />}
+            title={activeSnapshot?.status.paused && activeSnapshot.status.roundState === null
+              ? '候考等待中'
+              : '试题已暂时遮蔽'}
+            description={activeSnapshot?.status.paused && activeSnapshot.status.roundState === null
+              ? '教师恢复后即可查看试题并作答。'
+              : '终端网络锁确认后将自动恢复题目列表。'}
+          />
+        </Panel>
+      ) : (
+        <Panel
+          title={(
+            <span className="inline-flex items-center gap-2">
+              <ListChecks className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+              题目列表
+            </span>
+          )}
+        >
+          {!tdoc.pids || tdoc.pids.length === 0 ? (
+            <p className="text-sm text-fg-muted">
+              {problemsHiddenBeforeStart ? '考试还没开始，所以现在没有题目。' : '该比赛没有题目'}
+            </p>
+          ) : (
+            <ul className="divide-y divide-line">
+              {tdoc.pids.map((pid, index) => {
+                const pdoc = pdict[String(pid)];
+                const label = getAlphabeticId(index);
+                const rawHref = urls.problem ? String(urls.problem).replace('__PID__', String(pid)) : `/p/${pid}?tid=${tid}`;
+                const href = domainPath(rawHref);
+                const status = problemStatusByPid ? getContestProblemStatus(problemStatusByPid[String(pid)]?.status) : null;
+                return (
+                  <li key={pid} className="min-w-0">
+                    <a
+                      href={href}
+                      className="flex min-w-0 items-center gap-3 rounded-sm py-3 outline-none hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      <span className="shrink-0 font-mono text-sm font-semibold text-fg-subtle">{label}</span>
+                      <span className="min-w-0 flex-1 truncate text-sm text-fg">{pdoc?.title || `P${pid}`}</span>
+                      {problemStatusByPid ? (
+                        <Badge
+                          variant="outline"
+                          tone={status?.code === 'pass' ? 'success' : status?.code === 'fail' ? 'danger' : 'neutral'}
+                          title={status?.title || '尚未提交'}
+                          className="shrink-0"
+                        >
+                          {status?.label || '未提交'}
+                        </Badge>
+                      ) : null}
+                      <ChevronRight className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Panel>
+      )}
 
       <div className="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-4">
         <Button asChild variant="secondary" className="w-full justify-start">
-          <a href={urls.ranking || `/contest/${tid}/scoreboard`}>
+          <a href={domainPath(urls.ranking || `/contest/${tid}/scoreboard`)}>
             <Trophy />
             榜单
           </a>
         </Button>
         <Button asChild variant="secondary" className="w-full justify-start">
-          <a href={urls.announcements || `/contest/${tid}/clarification`}>
+          <a href={domainPath(urls.announcements || `/contest/${tid}/clarification`)}>
             <MessageCircle />
             澄清
           </a>
         </Button>
-        {tdoc.allowPrint ? (
+        {tdoc.allowPrint && !obscured ? (
           <Button asChild variant="secondary" className="w-full justify-start">
-            <a href={urls.print || `/contest/${tid}/print`}>
+            <a href={domainPath(urls.print || `/contest/${tid}/print`)}>
               <Printer />
               打印
             </a>
@@ -290,7 +362,7 @@ export function ContestWorkspaceContent() {
         {/* Legacy standalone workspace only. Client shell keeps personal submissions inside the IDE/history panel. */}
         {!examModeRecord.enabled ? (
           <Button asChild variant="secondary" className="w-full justify-start">
-            <a href={`/record?tid=${tid}&uidOrName=${currentUserId}`}>
+            <a href={domainPath(`/record?tid=${tid}&uidOrName=${currentUserId}`)}>
               <Code />
               我的提交
             </a>

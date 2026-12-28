@@ -2,7 +2,7 @@ import { Difficulty } from '@/components/ui/verdict';
 import { isRecord, homeworkKindRevealsVerdict, type ProblemKind } from '@hydrooj/common';
 import { Flag, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactElement } from 'react';
+import type { ReactElement, RefObject } from 'react';
 import type { ObjectiveClientQuestion } from '@/components/objective-answer-panel';
 import { MarkdownView } from '@/components/markdown-renderer';
 import { BlankRenderer, FillProgramRenderer, MultiChoiceRenderer, SingleChoiceRenderer } from '@/components/objective-inputs';
@@ -18,7 +18,7 @@ import type { GenericUserDoc } from '@/lib/bootstrap';
 import { useExamNow } from '@/lib/exam-server-clock';
 import { createRequestId } from '@/lib/request-id';
 import { formatMoment } from '@/pages/problem-sets/model';
-import { parseDraftList, SAVE_HAS_NEW_EDITS, saveRejection, validateSaveItems } from '@/pages/set-workspace/answers';
+import { parseDraftList, SAVE_HAS_NEW_EDITS, saveRejection, saveRejectionControlCode, validateSaveItems } from '@/pages/set-workspace/answers';
 import { draftPending, isContestPostPractice, pendingCount, type DraftMap, type SetWorkspace, type WorkspaceProblem, type WsDraft, type WsGroup, type WsItem } from '@/pages/set-workspace/model';
 import { postForm, postJson } from '@/pages/teach/api';
 import { WorkspaceAttachments } from './problem-layout';
@@ -33,6 +33,13 @@ export interface ObjectiveAnswerActions {
   hasUnsaved: () => boolean;
   save: () => Promise<boolean>;
   discard: () => void;
+}
+
+export interface ObjectivePreservedState {
+  groupKey: string;
+  answers: Map<number, Record<string, string | string[]>>;
+  touchedKeys: Map<number, Set<string>>;
+  unconfirmedDrafts: Set<number>;
 }
 
 /** 收起为 `1`，展开则删除键。答题卡标记同样：有值即已标记。 */
@@ -107,11 +114,13 @@ function sameAnswers(left: AnswerMap, right: AnswerMap): boolean {
   return true;
 }
 
-async function saveLegacyDraft(ws: SetWorkspace, pid: number, answers: AnswerMap) {
+async function saveLegacyDraft(ws: SetWorkspace, pid: number, answers: AnswerMap, expectedControlVersion?: number) {
   const template = ws.urls.draftUpsert;
   if (!template?.includes('__PID__')) throw new Error('缺少草稿保存地址，请刷新页面。');
   const url = template.replace('__PID__', String(pid));
-  const response = await postForm(url, new URLSearchParams({ answers: JSON.stringify(answers) }), SAVE_FALLBACK);
+  const body = new URLSearchParams({ answers: JSON.stringify(answers) });
+  if (expectedControlVersion !== undefined) body.set('expectedControlVersion', String(expectedControlVersion));
+  const response = await postForm(url, body, SAVE_FALLBACK);
   if (ws.kind === 'homework') {
     if (response.ok !== true) throw new TypeError(SAVE_SHAPE);
   } else {
@@ -535,6 +544,11 @@ function ObjectiveKindPageImpl({
   onDraftsChange,
   registerFlush,
   registerObjectiveAnswers,
+  expectedControlVersion,
+  controlReadOnly = false,
+  controlReadOnlyNote = null,
+  onControlRejected,
+  preservedStateRef,
 }: {
   ws: SetWorkspace;
   group: WsGroup;
@@ -543,13 +557,29 @@ function ObjectiveKindPageImpl({
   onDraftsChange: (drafts: DraftMap) => void;
   registerFlush?: (flush: () => Promise<boolean>) => () => void;
   registerObjectiveAnswers?: (actions: ObjectiveAnswerActions) => () => void;
+  expectedControlVersion?: number;
+  controlReadOnly?: boolean;
+  controlReadOnlyNote?: string | null;
+  onControlRejected?: () => void;
+  preservedStateRef?: RefObject<ObjectivePreservedState | null>;
 }): ReactElement {
   const bootstrap = useBootstrap();
   const verifyUrl = verifyObjectiveUrl(ws);
   const readOnly = pageReadOnly(ws);
   const lockedKind = kindLocked(ws, group.kind);
-  const inputsDisabled = verifyUrl === null && (readOnly || lockedKind);
-  const [answers, setAnswers] = useState(() => seedAnswers(group, drafts));
+  const inputsDisabled = verifyUrl === null && (readOnly || lockedKind || controlReadOnly);
+  const groupKey = `${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${group.kind}:${group.items.map((item) => item.pid).join(',')}`;
+  const restoredPreserved = preservedStateRef?.current?.groupKey === groupKey ? preservedStateRef.current : null;
+  const [answers, setAnswers] = useState(() => {
+    if (restoredPreserved) {
+      const copied = new Map<number, AnswerMap>();
+      for (const item of group.items) {
+        copied.set(item.pid, copyAnswers(restoredPreserved.answers.get(item.pid) ?? storedAnswers(drafts, item.pid)));
+      }
+      return copied;
+    }
+    return seedAnswers(group, drafts);
+  });
   const [errors, setErrors] = useState<ReadonlyMap<number, string>>(() => new Map());
   const [questionGrades, setQuestionGrades] = useState<ReadonlyMap<number, ReadonlyMap<string, QuestionGrade>>>(() => new Map());
   const [grading, setGrading] = useState(false);
@@ -572,7 +602,15 @@ function ObjectiveKindPageImpl({
   onDraftsChangeRef.current = onDraftsChange;
   const wsRef = useRef(ws);
   wsRef.current = ws;
-  const touchedKeysRef = useRef(new Map<number, Set<string>>());
+  const expectedControlVersionRef = useRef(expectedControlVersion);
+  expectedControlVersionRef.current = expectedControlVersion;
+  const onControlRejectedRef = useRef(onControlRejected);
+  onControlRejectedRef.current = onControlRejected;
+  const touchedKeysRef = useRef(
+    restoredPreserved
+      ? new Map(Array.from(restoredPreserved.touchedKeys.entries()).map(([pid, keys]) => [pid, new Set(keys)]))
+      : new Map<number, Set<string>>(),
+  );
   const versionsRef = useRef<Map<number, number> | null>(null);
   const getVersions = (): Map<number, number> => {
     if (versionsRef.current === null) {
@@ -585,7 +623,7 @@ function ObjectiveKindPageImpl({
     return versionsRef.current;
   };
   const pendingSaveRef = useRef<{ operationId: string; roundId: string; kind: ProblemKind; items: Array<{ pid: number; body: AnswerMap; baseVersion: number }> } | null>(null);
-  const unconfirmedDrafts = useRef(new Set<number>());
+  const unconfirmedDrafts = useRef(restoredPreserved ? new Set(restoredPreserved.unconfirmedDrafts) : new Set<number>());
   const savedAnswersRef = useRef(new Map<number, AnswerMap>());
   const savingRef = useRef(false);
   const aliveRef = useRef(true);
@@ -596,7 +634,6 @@ function ObjectiveKindPageImpl({
   const isItemDirty = (pid: number, currentAnswers: ReadonlyMap<number, AnswerMap>, currentDrafts: DraftMap): boolean =>
     unconfirmedDrafts.current.has(pid) || !sameAnswers(currentAnswers.get(pid) ?? EMPTY_ANSWERS, readSavedAnswer(pid, currentDrafts));
   const unsavedItems = () => group.items.filter(({ pid, excluded }) => !excluded && isItemDirty(pid, answersRef.current, draftsRef.current));
-  const groupKey = `${ws.tid}:${ws.officialRound?.id ?? 'legacy'}:${group.kind}:${group.items.map((item) => item.pid).join(',')}`;
   const seededKey = useRef(groupKey);
   if (seededKey.current !== groupKey) {
     seededKey.current = groupKey;
@@ -622,8 +659,24 @@ function ObjectiveKindPageImpl({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      if (preservedStateRef) {
+        const snapshotAnswers = new Map<number, AnswerMap>();
+        for (const [pid, map] of answersRef.current.entries()) {
+          snapshotAnswers.set(pid, copyAnswers(map));
+        }
+        const snapshotTouched = new Map<number, Set<string>>();
+        for (const [pid, keys] of touchedKeysRef.current.entries()) {
+          snapshotTouched.set(pid, new Set(keys));
+        }
+        preservedStateRef.current = {
+          groupKey: seededKey.current,
+          answers: snapshotAnswers,
+          touchedKeys: snapshotTouched,
+          unconfirmedDrafts: new Set(unconfirmedDrafts.current),
+        };
+      }
     };
-  }, []);
+  }, [preservedStateRef]);
 
   useEffect(() => {
     const versions = getVersions();
@@ -663,7 +716,9 @@ function ObjectiveKindPageImpl({
     for (let i = 0; i < items.length; i += LEGACY_DRAFT_CONCURRENCY) {
       const batch = items.slice(i, i + LEGACY_DRAFT_CONCURRENCY);
       setSavingPids(new Set(batch.map(({ pid }) => pid)));
-      const results = await Promise.allSettled(batch.map(({ pid, body }) => saveLegacyDraft(ws, pid, body)));
+      const results = await Promise.allSettled(
+        batch.map(({ pid, body }) => saveLegacyDraft(ws, pid, body, expectedControlVersionRef.current)),
+      );
       if (!aliveRef.current) return false;
       for (const [index, result] of results.entries()) {
         const { pid, body } = batch[index];
@@ -712,10 +767,15 @@ function ObjectiveKindPageImpl({
         pendingSaveRef.current = { operationId: createRequestId(), roundId, kind: group.kind, items };
       }
       const request = pendingSaveRef.current;
+      const controlVersion = expectedControlVersionRef.current;
+      const payload: Record<string, unknown> = controlVersion === undefined
+        ? request
+        : { ...request, expectedControlVersion: controlVersion };
       setSavingPids(new Set(request.items.map((item) => item.pid)));
-      const response = await postJson(url, request, SAVE_FALLBACK);
+      const response = await postJson(url, payload, SAVE_FALLBACK);
       const rejected = saveRejection(response);
       if (rejected !== null) {
+        if (saveRejectionControlCode(response) !== null) onControlRejectedRef.current?.();
         pendingSaveRef.current = null;
         for (const item of request.items) setError(item.pid, rejected);
         throw new Error(rejected);
@@ -747,6 +807,7 @@ function ObjectiveKindPageImpl({
       onDraftsChangeRef.current(nextDrafts);
       return unsavedItems().length === 0;
     } catch (error) {
+      onControlRejectedRef.current?.();
       for (const item of pendingSaveRef.current?.items ?? []) setError(item.pid, errorText(error));
       throw error;
     } finally {
@@ -923,11 +984,15 @@ function ObjectiveKindPageImpl({
       }
       setSubmitting(true);
       if (homeworkSubmit) {
-        const result = await postForm(homeworkSubmit, new URLSearchParams({ kind: group.kind }), '提交本题型失败。');
+        const body = new URLSearchParams({ kind: group.kind });
+        if (expectedControlVersionRef.current !== undefined) body.set('expectedControlVersion', String(expectedControlVersionRef.current));
+        const result = await postForm(homeworkSubmit, body, '提交本题型失败。');
         if (!Array.isArray(result.rids) || result.count !== result.rids.length) throw new TypeError('提交返回的数据格式不对。');
       } else {
         if (!lockKind || !ws.urls.lockKind) throw new TypeError('缺少题型锁定信息，请刷新页面。');
-        await postForm(ws.urls.lockKind, new URLSearchParams({ kind: lockKind }), '提交本题型失败。');
+        const body = new URLSearchParams({ kind: lockKind });
+        if (expectedControlVersionRef.current !== undefined) body.set('expectedControlVersion', String(expectedControlVersionRef.current));
+        await postForm(ws.urls.lockKind, body, '提交本题型失败。');
       }
       window.location.reload();
     } catch (error) {
@@ -987,7 +1052,7 @@ function ObjectiveKindPageImpl({
             {`判分（${answered} 道）`}
           </Button>
         </div>
-      ) : readOnly ? (
+      ) : readOnly && (!controlReadOnly || ws.phase !== 'answering') ? (
         <div className="flex shrink-0 items-center justify-center border-t border-line bg-surface px-4 py-2 text-sm text-fg-subtle">
           <ObjectiveReadOnlyNote ws={ws} generatedAt={bootstrap.generatedAt} />
         </div>
@@ -997,6 +1062,7 @@ function ObjectiveKindPageImpl({
             {ws.kind === 'homework' ? `已作答 ${answered} / ${group.items.length}` : `已作答 ${ws.totals.answered} / ${ws.totals.problemCount}`}
             {pending > 0 ? ` · 还有 ${pending} 道题的修改未保存` : null}
             {unsubmitted > 0 ? ` · ${unsubmitted} 道题已保存未提交` : null}
+            {controlReadOnly && controlReadOnlyNote ? ` · ${controlReadOnlyNote}` : null}
           </p>
           <Button
             type="button"
@@ -1008,11 +1074,11 @@ function ObjectiveKindPageImpl({
             {pending > 0 ? `保存本题型答案（${pending} 道）` : '保存本题型答案'}
           </Button>
           {homeworkSubmit ? (
-            <Button type="button" variant="primary" size="sm" disabled={submitting || (pending === 0 && unsubmitted === 0)} onClick={() => void runConfirmed()}>
+            <Button type="button" variant="primary" size="sm" disabled={inputsDisabled || submitting || (pending === 0 && unsubmitted === 0)} onClick={() => void runConfirmed()}>
               {`提交${group.name}`}
             </Button>
           ) : canLock ? (
-            <Button type="button" variant="secondary" size="sm" disabled={submitting} onClick={() => setLockOpen(true)}>
+            <Button type="button" variant="secondary" size="sm" disabled={inputsDisabled || submitting} onClick={() => setLockOpen(true)}>
               {`提交${group.name}`}
             </Button>
           ) : (

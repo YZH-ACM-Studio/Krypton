@@ -9,8 +9,8 @@
  * When no exam is live, we show a friendly waiting state plus the time of
  * the next scheduled exam (if any) so the student knows when to come back.
  */
+import { formatDuration, isRecord } from '@hydrooj/common';
 import { Calendar, ChevronRight, Clock, Hourglass, Lock, Swords } from 'lucide-react';
-import { formatDuration } from '@hydrooj/common';
 import { ExamHomeShell } from '@/components/layout/exam-shell';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -18,6 +18,8 @@ import { DateTime } from '@/components/ui/datetime';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
+import { useExamClock } from '@/lib/exam-server-clock';
 
 interface ExamCardData {
   _id: string;
@@ -32,19 +34,55 @@ interface ExamCardData {
   inWindow: boolean;
 }
 
-// formatRange replaced by inline `<DateTime>` + formatDuration where used.
+interface ExamHomePageData {
+  exams: ExamCardData[];
+  user: { name: string; studentId?: string; realName?: string };
+}
+
+function parseExamHomeData(raw: unknown): ExamHomePageData {
+  if (!isRecord(raw)) return { exams: [], user: { name: '' } };
+  const rawExams = Array.isArray(raw.exams) ? raw.exams : [];
+  const exams: ExamCardData[] = [];
+  for (const item of rawExams) {
+    if (!isRecord(item)) continue;
+    const id = typeof item._id === 'string' ? item._id : String(item._id ?? '');
+    const docId = typeof item.docId === 'string' ? item.docId : id;
+    const title = typeof item.title === 'string' ? item.title : '';
+    const beginAt = typeof item.beginAt === 'string' ? item.beginAt : '';
+    const endAt = typeof item.endAt === 'string' ? item.endAt : '';
+    const pids = Array.isArray(item.pids) ? item.pids.filter((p): p is number => typeof p === 'number') : [];
+    const approvalMode = item.approvalMode === 'strict' || item.approvalMode === 'auto' ? item.approvalMode : undefined;
+    exams.push({
+      _id: id,
+      docId,
+      title,
+      beginAt,
+      endAt,
+      approvalMode,
+      lockdownMode: item.lockdownMode === true,
+      pids,
+      attended: item.attended === true,
+      inWindow: item.inWindow === true,
+    });
+  }
+  const rawUser = isRecord(raw.user) ? raw.user : {};
+  return {
+    exams,
+    user: {
+      name: typeof rawUser.name === 'string' ? rawUser.name : '',
+      ...(typeof rawUser.studentId === 'string' ? { studentId: rawUser.studentId } : {}),
+      ...(typeof rawUser.realName === 'string' ? { realName: rawUser.realName } : {}),
+    },
+  };
+}
 
 export function ExamModeHomePage() {
-  const data = useBootstrap().page.data as {
-    exams: ExamCardData[];
-    user: { name: string; studentId?: string; realName?: string };
-  };
-  const exams = data.exams || [];
+  const bs = useBootstrap();
+  const clock = useExamClock(bs.generatedAt);
+  const data = parseExamHomeData(bs.page.data);
+  const exams = data.exams;
   const live = exams.filter((e) => e.inWindow);
-  // We don't render upcoming exams as cards (only live ones are actionable),
-  // but we use the nearest one to populate the empty-state hint so students
-  // know when to come back.
-  const now = Date.now();
+  const now = clock.now();
   const nextUpcoming = exams
     .filter((e) => new Date(e.beginAt).getTime() > now)
     .sort((a, b) => new Date(a.beginAt).getTime() - new Date(b.beginAt).getTime())[0];
@@ -146,7 +184,7 @@ function ExamCard({ exam, disabled, emphasize }: { exam: ExamCardData; disabled?
           <DateTime value={exam.beginAt} /> · {formatDuration({ from: exam.beginAt, to: exam.endAt })}
         </p>
         <Button asChild disabled={disabled} className="w-full" variant={disabled ? 'secondary' : examEntryVariant(exam, emphasize === true)}>
-          <a href={`/exam-mode/${exam.docId}`}>
+          <a href={domainPath(`/exam-mode/${exam.docId}`)}>
             {exam.inWindow ? '进入考试' : exam.attended ? '查看答卷' : '查看详情'}
             <ChevronRight />
           </a>

@@ -850,6 +850,7 @@ const paperPassthrough = new Set([
 ]);
 
 const examEntryCalls: Array<{ domainId: string; tid: ObjectId; uid: number }> = [];
+let participantControlOverride: Record<string, unknown> | null = null;
 const examControlStub = {
     async assertParticipantCanOpenRound() { return undefined; },
     async assertParticipantCanWrite() { return undefined; },
@@ -860,8 +861,9 @@ const examControlStub = {
             pausedAt: null,
             pausedBy: null,
             controlVersion: 0,
-            networkWait: { waiting: false, reason: null, since: null, expectedDeadline: null },
+            networkWait: { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null },
             roundFeedbackFacts: {},
+            ...participantControlOverride,
         };
     },
     async recordExamParticipantEntry(domainId: string, tid: ObjectId, uid: number) {
@@ -1362,6 +1364,7 @@ beforeEach(() => {
     savedCode = null;
     codeInserts = 0;
     examEntryCalls.length = 0;
+    participantControlOverride = null;
     bindVigil();
 });
 
@@ -3366,5 +3369,75 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         await endedDetail.__prepare(DOMAIN, tid);
         await endedDetail.get(DOMAIN, tid);
         expect(examEntryCalls).to.have.length(0);
+    });
+
+    it('attaches examControl on ordinary web /contest/:tid and withholds problems + blocks auto-start on obscurePaper (TIME.3)', async () => {
+        const student = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+
+        // 1. Ordinary web configured contest: workspace.examControl is embedded with contest statusUrl
+        const cfgTid = new ObjectId();
+        const cfg = createDraftConfig('contest');
+        const cfgDoc = makeContest({
+            docId: cfgTid,
+            rule: 'acm',
+            entryMode: 'open',
+            beginAt: at(-HOUR),
+            endAt: at(HOUR),
+            pids: [PROBLEM_PID],
+            setConfig: { ...cfg, publication: 'published' },
+        });
+        storedRounds = [{
+            _id: new ObjectId(),
+            domainId: DOMAIN,
+            tid: cfgTid,
+            participantKey: `u:${CLIENT_UID}`,
+            roundNo: 1,
+            state: 'open',
+            startedAt: at(-30 * 60 * 1000),
+            closedAt: null,
+            paperPids: [PROBLEM_PID],
+            total: 0,
+            passed: false,
+            detail: {},
+        }];
+        participantControlOverride = { paused: true, controlVersion: 4 };
+        const cfgDetail = bindDetail(student, cfgDoc, { attend: 1 });
+        await cfgDetail.__prepare(DOMAIN, cfgTid);
+        await cfgDetail.get(DOMAIN, cfgTid);
+        const cfgWs = readWorkspace(cfgDetail.response.body) as (ReturnType<typeof readWorkspace> & {
+            examControl?: { controlVersion: number; paused: boolean; obscurePaper: boolean; statusUrl: string; canWrite: boolean };
+        }) | undefined;
+        expect(cfgWs?.examControl, 'configured contest examControl').to.be.an('object');
+        expect(cfgWs?.examControl?.controlVersion).to.equal(4);
+        expect(cfgWs?.examControl?.paused).to.equal(true);
+        expect(cfgWs?.examControl?.canWrite).to.equal(false);
+        expect(cfgWs?.examControl?.statusUrl).to.include(`/contest/${cfgTid.toHexString()}/round/control-status`);
+        expect(cfgWs?.action?.canSubmit, 'paused contest disables initial submit').to.equal(false);
+
+        // 2. Legacy ACM contest under pre-start pause (obscurePaper=true): withholds workspaceProblems/pdict and does NOT auto-issue startAt
+        storedRounds = [];
+        const acmTid = new ObjectId();
+        const acmDoc = makeContest({
+            docId: acmTid,
+            rule: 'acm',
+            entryMode: 'open',
+            beginAt: at(-HOUR),
+            endAt: at(HOUR),
+            pids: [PROBLEM_PID],
+        });
+        participantControlOverride = { paused: true, controlVersion: 7 };
+        const acmStatus: StatusDoc = { attend: 1 };
+        const acmDetail = bindDetail(student, acmDoc, acmStatus);
+        await acmDetail.__prepare(DOMAIN, acmTid);
+        await acmDetail.get(DOMAIN, acmTid);
+        const acmWs = readWorkspace(acmDetail.response.body) as (ReturnType<typeof readWorkspace> & {
+            examControl?: { controlVersion: number; paused: boolean; obscurePaper: boolean; statusUrl: string };
+        }) | undefined;
+        expect(acmWs?.examControl?.controlVersion).to.equal(7);
+        expect(acmWs?.examControl?.obscurePaper).to.equal(true);
+        expect(acmWs?.examControl?.statusUrl).to.include(`/contest/${acmTid.toHexString()}/round/control-status`);
+        expect(acmDetail.response.body.workspaceProblems).to.deep.equal({});
+        expect(acmDetail.response.body.pdict).to.deep.equal({});
+        expect(acmStatus.startAt, 'pre-start pause must not open legacy paper clock').to.equal(undefined);
     });
 });

@@ -751,7 +751,19 @@ function StartConfirmDialog({
   );
 }
 
-function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServerClock; now: number }) {
+function ActionCardBody({
+  ws,
+  clock,
+  now,
+  expectedControlVersion,
+  onControlRejected,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  now: number;
+  expectedControlVersion?: number;
+  onControlRejected?: () => void;
+}) {
   const [dialog, setDialog] = useState<DialogKind | null>(null);
   const [pending, setPending] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -774,7 +786,8 @@ function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServe
     onStart: () => { setDialogError(null); setDialog('start'); },
     onStartNow: () => {
       setActionError(null);
-      void postWorkspaceStart(ws, 'start').catch((error: unknown) => {
+      void postWorkspaceStart(ws, 'start', { expectedControlVersion }).catch((error: unknown) => {
+        onControlRejected?.();
         setActionError(errorText(error));
       });
     },
@@ -788,8 +801,9 @@ function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServe
     setPending(true);
     setDialogError(null);
     try {
-      await postWorkspaceStart(ws, dialog);
+      await postWorkspaceStart(ws, dialog, { expectedControlVersion });
     } catch (error) {
+      onControlRejected?.();
       setPending(false);
       setDialogError(errorText(error));
     }
@@ -856,20 +870,50 @@ function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServe
   );
 }
 
-function MinuteActionCard({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+function MinuteActionCard({
+  ws,
+  clock,
+  expectedControlVersion,
+  onControlRejected,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  expectedControlVersion?: number;
+  onControlRejected?: () => void;
+}) {
   const now = useClockMinuteNow(clock);
-  return <ActionCardBody ws={ws} clock={clock} now={now} />;
+  return <ActionCardBody ws={ws} clock={clock} now={now} expectedControlVersion={expectedControlVersion} onControlRejected={onControlRejected} />;
 }
 
-function DayActionCard({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+function DayActionCard({
+  ws,
+  clock,
+  expectedControlVersion,
+  onControlRejected,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  expectedControlVersion?: number;
+  onControlRejected?: () => void;
+}) {
   const now = useClockDayNow(clock);
-  return <ActionCardBody ws={ws} clock={clock} now={now} />;
+  return <ActionCardBody ws={ws} clock={clock} now={now} expectedControlVersion={expectedControlVersion} onControlRejected={onControlRejected} />;
 }
 
-function ActionCard({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+function ActionCard({
+  ws,
+  clock,
+  expectedControlVersion,
+  onControlRejected,
+}: {
+  ws: SetWorkspace;
+  clock: ExamServerClock;
+  expectedControlVersion?: number;
+  onControlRejected?: () => void;
+}) {
   return needsMinuteClock(ws)
-    ? <MinuteActionCard ws={ws} clock={clock} />
-    : <DayActionCard ws={ws} clock={clock} />;
+    ? <MinuteActionCard ws={ws} clock={clock} expectedControlVersion={expectedControlVersion} onControlRejected={onControlRejected} />
+    : <DayActionCard ws={ws} clock={clock} expectedControlVersion={expectedControlVersion} onControlRejected={onControlRejected} />;
 }
 
 function formatInfoText(text: string, now: number): string {
@@ -1085,7 +1129,7 @@ function InfoPanel({ info, clock }: { info: readonly WsInfoRow[]; clock: ExamSer
   );
 }
 
-function OverviewBody({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock }) {
+function OverviewBody({ ws, clock, controlObscured }: { ws: SetWorkspace; clock: ExamServerClock; controlObscured?: boolean }) {
   return (
     // ds-allow DS004: 概览右栏固定 20rem，间距档写不出这条轨道
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
@@ -1095,7 +1139,7 @@ function OverviewBody({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock 
             <MarkdownView content={ws.description} />
           </Panel>
         ) : null}
-        <ProblemTable ws={ws} />
+        {controlObscured ? null : <ProblemTable ws={ws} />}
         {ws.announcements.length > 0 ? <LatestAnnouncement ws={ws} clock={clock} /> : null}
       </div>
       <InfoPanel info={ws.info} clock={clock} />
@@ -1103,14 +1147,27 @@ function OverviewBody({ ws, clock }: { ws: SetWorkspace; clock: ExamServerClock 
   );
 }
 
-export function WorkspaceOverview({ ws }: { ws: SetWorkspace }) {
-  const clock = useExamClock(useBootstrap().generatedAt);
+export function WorkspaceOverview({
+  ws,
+  clock: providedClock,
+  expectedControlVersion,
+  onControlRejected,
+  controlObscured,
+}: {
+  ws: SetWorkspace;
+  clock?: ExamServerClock;
+  expectedControlVersion?: number;
+  onControlRejected?: () => void;
+  controlObscured?: boolean;
+}) {
+  const fallbackClock = useExamClock(useBootstrap().generatedAt);
+  const clock = providedClock ?? fallbackClock;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-surface-sunken">
       <div className="mx-auto grid w-full max-w-5xl gap-4 p-4">
-        <ActionCard ws={ws} clock={clock} />
+        <ActionCard ws={ws} clock={clock} expectedControlVersion={expectedControlVersion} onControlRejected={onControlRejected} />
         {ws.urls.discussion ? <div><Button asChild variant="secondary"><a href={ws.urls.discussion}>进入讨论区</a></Button></div> : null}
-        <OverviewBody ws={ws} clock={clock} />
+        <OverviewBody ws={ws} clock={clock} controlObscured={controlObscured} />
       </div>
     </div>
   );

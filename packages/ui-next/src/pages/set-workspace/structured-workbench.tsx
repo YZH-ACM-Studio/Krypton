@@ -121,7 +121,9 @@ function FunctionRegionEditor({
             return !blocked;
           }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged && !syncing.current) options.current.onChange(update.state.doc.toString());
+            if (update.docChanged && !syncing.current && !options.current.readOnly) {
+              options.current.onChange(update.state.doc.toString());
+            }
           }),
           EditorView.theme({
             '&': { height: '100%', minHeight: '12rem', fontSize: 'inherit' },
@@ -270,7 +272,10 @@ export function WorkspaceStructuredBench({
       autoComplete="off"
       spellCheck={false}
       onFocus={() => setSelectedId(region.id)}
-      onChange={(event) => onChange(region.id, event.target.value.replace(/[\r\n]/g, ''))}
+      onChange={(event) => {
+        if (readOnly) return;
+        onChange(region.id, event.target.value.replace(/[\r\n]/g, ''));
+      }}
       onPaste={(event) => {
         if (prohibitExternalCodeInjection) {
           event.preventDefault();

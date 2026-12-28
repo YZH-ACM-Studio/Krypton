@@ -25,6 +25,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { useExamControlContext } from '@/lib/exam-control-poller';
 import { readProblemSubmission, standaloneExamAttempt, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
@@ -76,6 +77,9 @@ interface SubmitPageData {
 
 export function ProblemSubmitPage() {
   const bs = useBootstrap();
+  const examControlCtx = useExamControlContext();
+  const controlReadOnly = examControlCtx?.controlReadOnly === true;
+  const expectedControlVersion = examControlCtx?.snapshot.status.controlVersion;
   const data = bs.page.data as SubmitPageData;
   const pdoc = data.pdoc || {};
   const tdoc = data.tdoc || null;
@@ -160,6 +164,7 @@ export function ProblemSubmitPage() {
     return parseStructuredRegionDraft(code, regionIds, singleLineRegion) || createEmptyStructuredRegionDraft(regionIds);
   }, [code, isStructuredAnswer, regionIds, singleLineRegion]);
   const updateRegion = (id: string, value: string) => {
+    if (controlReadOnly) return;
     if (!regionIds.includes(id)) throw new Error(`structured region ${id} is not part of the current problem`);
     setCode(JSON.stringify(Object.fromEntries(regionIds.map((currentId) => [currentId, currentId === id ? value : regionValues[currentId] || '']))));
   };
@@ -277,7 +282,7 @@ export function ProblemSubmitPage() {
   }, [selfTestRunning]);
 
   const handleSelfTest = useCallback(async () => {
-    if (!compiledStructuredAnswer || selfTestRunning) return;
+    if (!compiledStructuredAnswer || selfTestRunning || controlReadOnly) return;
     selfTestAbort.current?.abort();
     const abort = new AbortController();
     selfTestAbort.current = abort;
@@ -295,6 +300,7 @@ export function ProblemSubmitPage() {
           pretest: true,
           input: [normalizePretestInput(selfTestInput)],
           ...(practiceContextId ? { practiceContextId } : {}),
+          ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
         }),
         credentials: 'same-origin',
         signal: abort.signal,
@@ -329,6 +335,7 @@ export function ProblemSubmitPage() {
       const message = (error as { message?: unknown } | null)?.message;
       const detail = typeof message === 'string' && message ? message : '自测失败';
       setSelfTestError(detail);
+      if (examControlCtx) void examControlCtx.pollNow();
       console.error('Structured problem self-test failed', { pid, tid, error });
     } finally {
       if (selfTestAbort.current === abort) {
@@ -336,10 +343,10 @@ export function ProblemSubmitPage() {
         setSelfTestRunning(false);
       }
     }
-  }, [bs.urls.recordDetail, code, compiledStructuredAnswer, contestQS, lang, pid, practiceContextId, selfTestInput, selfTestRunning, submitUrl, tid]);
+  }, [bs.urls.recordDetail, code, compiledStructuredAnswer, contestQS, controlReadOnly, examControlCtx, expectedControlVersion, lang, pid, practiceContextId, selfTestInput, selfTestRunning, submitUrl, tid]);
 
   const handleSubmit = useCallback(async () => {
-    if (submitting) return;
+    if (submitting || controlReadOnly) return;
     if (!code.trim()) {
       setSubmitError('作答内容不能为空');
       return;
@@ -353,6 +360,7 @@ export function ProblemSubmitPage() {
       if (tid) form.append('tid', tid);
       if (practiceContextId) form.append('practiceContextId', practiceContextId);
       if (submitFromExamShell) form.append('examShell', '1');
+      if (expectedControlVersion !== undefined) form.append('expectedControlVersion', String(expectedControlVersion));
       const res = await fetchHydroResponse(submitUrl, {
         method: 'POST',
         body: form,
@@ -364,10 +372,11 @@ export function ProblemSubmitPage() {
       window.location.href = examRecord || url || replaceRouteTokens(bs.urls.recordDetail, { RID: rid });
     } catch (error) {
       console.error('Problem submission failed', { pid, tid, error });
+      if (examControlCtx) void examControlCtx.pollNow();
       setSubmitError(error instanceof Error ? error.message : UNCONFIRMED_SUBMISSION);
       setSubmitting(false);
     }
-  }, [code, lang, pid, tid, practiceContextId, submitUrl, submitting, submitFromExamShell, examRecordTemplate, bs.urls.recordDetail]);
+  }, [code, lang, pid, tid, practiceContextId, submitUrl, submitting, submitFromExamShell, examRecordTemplate, bs.urls.recordDetail, controlReadOnly, expectedControlVersion, examControlCtx]);
 
   const breadcrumb = submitFromExamShell
     ? [
@@ -433,7 +442,7 @@ export function ProblemSubmitPage() {
                 </span>
               )}
             </div>
-            <Button type="button" onClick={handleSubmit} disabled={submitting} loading={showSubmitLoading} variant="primary" size="lg" className="shrink-0">
+            <Button type="button" onClick={handleSubmit} disabled={submitting || controlReadOnly} loading={showSubmitLoading} variant="primary" size="lg" className="shrink-0">
               <Send />
               提交
             </Button>
@@ -452,6 +461,7 @@ export function ProblemSubmitPage() {
                 id="submit-lang"
                 value={lang}
                 onValueChange={setLang}
+                disabled={controlReadOnly}
                 size="sm"
                 className="w-full sm:w-72"
                 options={
@@ -470,12 +480,13 @@ export function ProblemSubmitPage() {
                 onChange={updateRegion}
                 lang={config.template?.lang || lang}
                 singleLine={singleLineRegion}
+                readOnly={controlReadOnly}
                 prohibitExternalCodeInjection={blockExternalCode}
               />
             </div>
           ) : (
             <KryptonIDE
-              mode="simple"
+              mode={controlReadOnly ? 'readonly' : 'simple'}
               langs={availableLangs}
               lang={lang}
               defaultLang={lang}
@@ -496,7 +507,7 @@ export function ProblemSubmitPage() {
                   </h2>
                   <p className="mt-1 text-xs text-fg-subtle text-pretty">运行当前作答拼接出的完整程序；期望输出可留空，留空时只展示实际输出。</p>
                 </div>
-                <Button type="button" variant="secondary" disabled={selfTestRunning} loading={showSelfTestLoading} onClick={handleSelfTest}>
+                <Button type="button" variant="secondary" disabled={selfTestRunning || controlReadOnly} loading={showSelfTestLoading} onClick={handleSelfTest}>
                   <Play />
                   运行自测
                 </Button>
@@ -506,7 +517,10 @@ export function ProblemSubmitPage() {
                   <Textarea
                     id="self-test-input"
                     value={selfTestInput}
-                    onChange={(event) => setSelfTestInput(event.target.value)}
+                    readOnly={controlReadOnly}
+                    onChange={(event) => {
+                      if (!controlReadOnly) setSelfTestInput(event.target.value);
+                    }}
                     className="min-h-32 font-mono"
                     spellCheck={false}
                   />
@@ -515,7 +529,10 @@ export function ProblemSubmitPage() {
                   <Textarea
                     id="self-test-expected"
                     value={selfTestExpected}
-                    onChange={(event) => setSelfTestExpected(event.target.value)}
+                    readOnly={controlReadOnly}
+                    onChange={(event) => {
+                      if (!controlReadOnly) setSelfTestExpected(event.target.value);
+                    }}
                     className="min-h-32 font-mono"
                     spellCheck={false}
                   />

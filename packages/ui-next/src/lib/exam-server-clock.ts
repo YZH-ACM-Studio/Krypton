@@ -10,6 +10,17 @@ export interface ExamServerClock {
   now(): number;
 }
 
+export interface AnchoredExamClock extends ExamServerClock {
+  /** Re-anchor the clock to an authoritative OJ server timestamp and notify subscribers. */
+  sync(serverNowIso: string): number;
+  /** Monotonic millisecond reading used for elapsed disconnect measurement. */
+  monotonicNow(): number;
+}
+
+export interface AnchoredExamClockOptions {
+  monotonicNow?: () => number;
+}
+
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 const SHANGHAI_OFFSET_MS = 8 * 3_600_000;
@@ -28,11 +39,28 @@ interface BoundaryBucket {
 }
 
 const clockOffsets = new WeakMap<ExamServerClock, number>();
+const clockSyncListeners = new WeakMap<ExamServerClock, Set<TickListener>>();
 const intervalBuckets = new Map<number, IntervalBucket>();
 const boundaryBuckets = new Map<string, BoundaryBucket>();
 
 function positiveMod(value: number, period: number): number {
   return ((value % period) + period) % period;
+}
+
+function defaultMonotonicNow(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+export function subscribeClockSync(clock: ExamServerClock, listener: TickListener): () => void {
+  const listeners = clockSyncListeners.get(clock);
+  if (!listeners) return () => {};
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }
 
 function subscribeInterval(intervalMs: number, listener: TickListener): () => void {
@@ -123,8 +151,51 @@ export function examServerClock(generatedAt: string, clientNow = Date.now()): Ex
 }
 
 /**
+ * Monotonic OJ-anchored clock immune to local OS wall-clock jumps.
+ * Re-anchors whenever authoritative `control-status` returns a newer `serverNow`.
+ */
+export function createAnchoredExamClock(
+  initialServerIso: string,
+  options: AnchoredExamClockOptions = {},
+): AnchoredExamClock {
+  const initialMs = Date.parse(initialServerIso);
+  if (!Number.isFinite(initialMs)) {
+    throw new TypeError(`exam countdown requires a server timestamp, received ${JSON.stringify(initialServerIso)}`);
+  }
+  const readMono = options.monotonicNow ?? defaultMonotonicNow;
+  let anchorServerMs = initialMs;
+  let anchorMonoMs = readMono();
+  const listeners = new Set<TickListener>();
+
+  const clock: AnchoredExamClock = {
+    now() {
+      const elapsed = readMono() - anchorMonoMs;
+      return anchorServerMs + (Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0);
+    },
+    monotonicNow() {
+      return readMono();
+    },
+    sync(serverNowIso: string) {
+      const parsed = Date.parse(serverNowIso);
+      if (!Number.isFinite(parsed)) {
+        throw new TypeError(`exam countdown sync requires a server timestamp, received ${JSON.stringify(serverNowIso)}`);
+      }
+      anchorServerMs = parsed;
+      anchorMonoMs = readMono();
+      clockOffsets.set(clock, anchorServerMs - Date.now());
+      for (const notify of Array.from(listeners)) notify();
+      return anchorServerMs;
+    },
+  };
+  clockOffsets.set(clock, anchorServerMs - Date.now());
+  clockSyncListeners.set(clock, listeners);
+  return clock;
+}
+
+/**
  * Schedule a one-shot callback when `clock.now()` reaches `targetMs`.
- * Chunks delays beyond the 32-bit timer limit and re-checks `clock.now()` on wake.
+ * Chunks delays beyond the 32-bit timer limit, re-checks `clock.now()` on wake,
+ * and re-arms immediately whenever an anchored clock syncs with the server.
  */
 export function scheduleClockTarget(
   clock: ExamServerClock,
@@ -135,11 +206,20 @@ export function scheduleClockTarget(
     throw new RangeError(`clock target must be finite, received ${targetMs}`);
   }
   let cancelled = false;
+  let fired = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
   const arm = () => {
-    if (cancelled) return;
+    if (cancelled || fired) return;
+    clear();
     const remaining = targetMs - clock.now();
     if (remaining <= 0) {
+      fired = true;
       onReach();
       return;
     }
@@ -148,19 +228,31 @@ export function scheduleClockTarget(
       arm();
     }, Math.min(remaining, MAX_TIMEOUT_MS));
   };
+  const unsubscribeSync = subscribeClockSync(clock, arm);
   arm();
   return () => {
     cancelled = true;
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    clear();
+    unsubscribeSync();
   };
 }
 
 /** One server anchor per page load with zero subscriptions and zero re-renders. */
 export function useExamClock(generatedAt: string): ExamServerClock {
   return useMemo(() => examServerClock(generatedAt), [generatedAt]);
+}
+
+/** Stable monotonic OJ-anchored clock for pages with live control-status polling. */
+export function useAnchoredExamClock(
+  initialServerIso: string,
+  options?: AnchoredExamClockOptions,
+): AnchoredExamClock {
+  const monoRef = useRef(options?.monotonicNow);
+  monoRef.current = options?.monotonicNow;
+  return useMemo(
+    () => createAnchoredExamClock(initialServerIso, monoRef.current ? { monotonicNow: () => monoRef.current!() } : {}),
+    [initialServerIso],
+  );
 }
 
 /** One server anchor per page load, subscribed to the shared interval ticker. */
@@ -177,7 +269,13 @@ export function useClockNow(clock: ExamServerClock, intervalMs = 1000): number {
       prevClockRef.current = clock;
       setNow(clock.now());
     }
-    return subscribeInterval(intervalMs, () => setNow(clock.now()));
+    const update = () => setNow(clock.now());
+    const stopInterval = subscribeInterval(intervalMs, update);
+    const stopSync = subscribeClockSync(clock, update);
+    return () => {
+      stopInterval();
+      stopSync();
+    };
   }, [clock, intervalMs]);
   return now;
 }
@@ -190,7 +288,13 @@ function useClockBoundaryNow(clock: ExamServerClock, periodMs: number, phaseShif
       prevClockRef.current = clock;
       setNow(clock.now());
     }
-    return subscribeBoundary(clock, periodMs, phaseShiftMs, () => setNow(clock.now()));
+    const update = () => setNow(clock.now());
+    const stopBoundary = subscribeBoundary(clock, periodMs, phaseShiftMs, update);
+    const stopSync = subscribeClockSync(clock, update);
+    return () => {
+      stopBoundary();
+      stopSync();
+    };
   }, [clock, periodMs, phaseShiftMs]);
   return now;
 }

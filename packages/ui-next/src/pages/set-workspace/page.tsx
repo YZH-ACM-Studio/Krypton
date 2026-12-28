@@ -1,6 +1,4 @@
-import { endSaveDue, saveEndCodeDrafts } from './end-save';
-import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
-import { isRecord, isOnePerPageKind } from '@hydrooj/common';
+import { isOnePerPageKind, isRecord, resolveAutoSaveAction } from '@hydrooj/common';
 import { Lock, Monitor, PenLine, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode, RefObject } from 'react';
@@ -12,8 +10,17 @@ import {
 import { EmptyState } from '@/components/ui/empty-state';
 import { useMediaQuery } from '@/components/ui/media';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
+import {
+  controlBannerInfo,
+  isControlReadOnly,
+  useExamControlPoller,
+  type ExamControlSnapshot,
+  type StudentExamControlStatus,
+} from '@/lib/exam-control-poller';
 import {
   scheduleClockTarget,
+  useAnchoredExamClock,
   useClockDayNow,
   useClockMinuteNow,
   useExamClock,
@@ -22,13 +29,15 @@ import {
 import { durationText, formatMoment } from '@/pages/problem-sets/model';
 import { getJson, postForm, postJson } from '@/pages/teach/api';
 import { AnswerChips, AnswerColumn } from './answer-column';
+import { parseDraftList, SAVE_HAS_NEW_EDITS } from './answers';
+import { endSaveDue, hasPendingEndCodeDrafts, saveEndCodeDrafts } from './end-save';
 import {
-  firstOpenTarget, parseSetWorkspace, parseWorkspaceProblems, readSection, sectionHref,
+  firstOpenTarget, isContestPostPractice, parseSetWorkspace, parseWorkspaceProblems, readSection, sectionHref,
 } from './model';
 import type {
-  DraftMap, OpenTarget, SectionQuery, SetWorkspace, WorkspaceProblem, WsDraft, WsGroup, WsItem,
+  DraftMap, OpenTarget, SectionQuery, SetWorkspace, WorkspaceProblem, WsDraft, WsGroup, WsItem, WsPhase,
 } from './model';
-import type { ObjectiveAnswerActions } from './objective-page';
+import type { ObjectiveAnswerActions, ObjectivePreservedState } from './objective-page';
 import { SetWorkspaceShell } from './shell';
 import { postWorkspaceStart } from './start';
 
@@ -98,6 +107,7 @@ function parseLangRange(raw: unknown): Record<string, string> {
 
 function shouldLoadDrafts(ws: SetWorkspace): boolean {
   if (!ws.urls.draftList || ws.locked !== null || ws.officialRound === null) return false;
+  if (ws.examControl?.obscurePaper) return false;
   if (ws.kind === 'paper' && ws.mode !== 'preview' && ws.window.startAt === null) return false;
   return true;
 }
@@ -227,6 +237,79 @@ function resolveFocus(ws: SetWorkspace, query: SectionQuery): ProblemFocus | nul
   return focusForGroup(first, null);
 }
 
+function derivePhaseFromControl(ws: SetWorkspace, status: StudentExamControlStatus, nowMs: number): WsPhase {
+  const contestEndMs = Date.parse(status.contestEndAt);
+  const effectiveEndMs = status.effectiveDeadlineAt ? Date.parse(status.effectiveDeadlineAt) : Number.NaN;
+  if (status.roundState === 'open') return 'answering';
+  if (status.roundState === 'closed') {
+    if (status.supplementPids.length > 0 && Number.isFinite(effectiveEndMs) && nowMs < effectiveEndMs) {
+      return 'answering';
+    }
+    if (status.closeReason === 'student_hand_in' || status.closeReason === 'admin_force_hand_in') {
+      return 'submitted';
+    }
+    if (ws.kind === 'paper' && Number.isFinite(contestEndMs) && nowMs < contestEndMs) {
+      return 'submitted';
+    }
+    return 'ended';
+  }
+  const beginMs = Date.parse(ws.window.beginAt);
+  if (Number.isFinite(beginMs) && nowMs < beginMs) return 'upcoming';
+  if (Number.isFinite(contestEndMs) && nowMs >= contestEndMs) return 'ended';
+  return 'ready';
+}
+
+function deriveEffectiveWorkspace(
+  base: SetWorkspace,
+  snapshot: ExamControlSnapshot | null,
+  nowMs: number,
+): SetWorkspace {
+  if (!snapshot) return base;
+  const st = snapshot.status;
+  const disconnected = snapshot.disconnectedReadOnly;
+  const phase = derivePhaseFromControl(base, st, nowMs);
+  const structuralEligible = base.mode !== 'preview'
+    && !base.practice
+    && base.team?.role !== 'member'
+    && base.locked === null;
+  const postPracticeAllowed = isContestPostPractice({ ...base, phase })
+    && !disconnected
+    && !st.paused
+    && !st.networkWait.waiting;
+  const canStart = !disconnected
+    && st.canStart
+    && Boolean(base.urls.start)
+    && base.mode !== 'preview'
+    && !base.action.invitationRequired
+    && base.team?.role !== 'member';
+  const canSubmit = (structuralEligible && !disconnected && st.canWrite) || postPracticeAllowed;
+  const canFinalize = structuralEligible
+    && !disconnected
+    && st.canWrite
+    && st.roundState === 'open'
+    && st.earlyHandInAllowed
+    && Boolean(base.urls.finalize);
+  const canRetake = base.action.canRetake && !disconnected && !st.paused && !st.networkWait.waiting;
+  return {
+    ...base,
+    phase,
+    window: {
+      ...base.window,
+      endAt: st.contestEndAt,
+      startAt: st.startedAt ?? base.window.startAt,
+      personalEndAt: st.effectiveDeadlineAt ?? base.window.personalEndAt,
+    },
+    action: {
+      ...base.action,
+      canStart,
+      canSubmit,
+      canFinalize,
+      canRetake,
+    },
+    examControl: st,
+  };
+}
+
 function LockScreen({
   icon: Icon,
   title,
@@ -278,6 +361,16 @@ function LockedProblems({
   if (reason !== 'client_only' && ws.officialRound !== undefined && ws.team?.role === 'member') {
     return <LockScreen icon={Lock} title="等待队长开始作答" description="队员跟随队长的作答轮次，可以查看团队答卷。" />;
   }
+  const control = ws.examControl;
+  if (reason !== 'client_only' && control?.networkWait.waiting && control.networkWait.obscurePaper) {
+    return (
+      <LockScreen
+        icon={Lock}
+        title="正在等待终端确认网络锁生效"
+        description="确认完成前不能查看试题或开始作答，确认后会自动恢复。"
+      />
+    );
+  }
   const opened = formatMoment(ws.window.beginAt, now);
   switch (reason) {
     case 'not_started':
@@ -285,12 +378,17 @@ function LockedProblems({
     case 'not_open':
       return <LockScreen icon={Lock} title="开放后才能看到题目" description={opened} />;
     case 'need_start':
-    case 'retry_retake':
+    case 'retry_retake': {
+      const preStartPaused = control?.paused === true && control.roundState === null;
       return (
         <LockScreen
           icon={Lock}
-          title={reason === 'retry_retake' ? '补考准备未完成' : NEED_START}
-          description={reason === 'retry_retake' ? '本轮已开始计时，重试会保留原试卷和截止时间。' : undefined}
+          title={preStartPaused ? '候考等待中' : reason === 'retry_retake' ? '补考准备未完成' : NEED_START}
+          description={preStartPaused
+            ? '教师恢复后即可点「开始作答」。'
+            : reason === 'retry_retake'
+              ? '本轮已开始计时，重试会保留原试卷和截止时间。'
+              : undefined}
           error={startError}
           action={(
             <Button type="button" variant="primary" disabled={!ws.action.canStart} loading={startPending} onClick={onStart}>
@@ -299,6 +397,7 @@ function LockedProblems({
           )}
         />
       );
+    }
     case 'need_attend':
       if (ws.kind === 'homework') {
         return (
@@ -343,6 +442,7 @@ function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  confirmDisabled = false,
   pending,
   error,
   onClose,
@@ -353,6 +453,7 @@ function ConfirmDialog({
   title: string;
   description: string;
   confirmLabel: string;
+  confirmDisabled?: boolean;
   pending: boolean;
   error: string | null;
   onClose: () => void;
@@ -370,18 +471,33 @@ function ConfirmDialog({
         {error ? <DialogBody><Alert tone="danger">{error}</Alert></DialogBody> : null}
         <DialogFooter>
           <Button type="button" variant="secondary" disabled={pending} onClick={onClose}>取消</Button>
-          {onDiscard ? <Button type="button" variant="secondary" disabled={pending} onClick={onDiscard}>{discardLabel}</Button> : null}
-          <Button type="button" variant="primary" loading={pending} onClick={onConfirm}>{confirmLabel}</Button>
+          {onDiscard ? <Button type="button" variant="secondary" disabled={pending || confirmDisabled} onClick={onDiscard}>{discardLabel}</Button> : null}
+          <Button type="button" variant="primary" disabled={confirmDisabled} loading={pending} onClick={onConfirm}>{confirmLabel}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 }
 
-function sectionBody(ws: SetWorkspace, section: SectionQuery['section']): ReactElement | null {
+function sectionBody(
+  ws: SetWorkspace,
+  section: SectionQuery['section'],
+  clock: ExamServerClock,
+  expectedControlVersion: number | undefined,
+  onControlRejected: (() => void) | undefined,
+  controlObscured: boolean,
+): ReactElement | null {
   switch (section) {
     case 'overview':
-      return <LazyWorkspaceOverview ws={ws} />;
+      return (
+        <LazyWorkspaceOverview
+          ws={ws}
+          clock={clock}
+          expectedControlVersion={expectedControlVersion}
+          onControlRejected={onControlRejected}
+          controlObscured={controlObscured}
+        />
+      );
     case 'records':
       return <LazyRecordsSection ws={ws} />;
     case 'ranking':
@@ -410,6 +526,11 @@ function ProblemBodyImpl({
   drafts,
   onDraftsChange,
   registerObjectiveAnswers,
+  expectedControlVersion,
+  controlReadOnly,
+  controlReadOnlyNote,
+  onControlRejected,
+  preservedObjectiveRef,
 }: {
   ws: SetWorkspace;
   clock: ExamServerClock;
@@ -419,6 +540,11 @@ function ProblemBodyImpl({
   drafts: DraftMap;
   onDraftsChange: (drafts: DraftMap) => void;
   registerObjectiveAnswers: (actions: ObjectiveAnswerActions) => () => void;
+  expectedControlVersion?: number;
+  controlReadOnly: boolean;
+  controlReadOnlyNote: string | null;
+  onControlRejected?: () => void;
+  preservedObjectiveRef: RefObject<ObjectivePreservedState | null>;
 }): ReactElement {
   if (focus.mode === 'objective') {
     return (
@@ -430,6 +556,11 @@ function ProblemBodyImpl({
         drafts={drafts}
         onDraftsChange={onDraftsChange}
         registerObjectiveAnswers={registerObjectiveAnswers}
+        expectedControlVersion={expectedControlVersion}
+        controlReadOnly={controlReadOnly}
+        controlReadOnlyNote={controlReadOnlyNote}
+        onControlRejected={onControlRejected}
+        preservedStateRef={preservedObjectiveRef}
       />
     );
   }
@@ -443,6 +574,9 @@ function ProblemBodyImpl({
       drafts={drafts}
       onDraftsChange={onDraftsChange}
       registerObjectiveAnswers={registerObjectiveAnswers}
+      expectedControlVersion={expectedControlVersion}
+      controlReadOnly={controlReadOnly}
+      onControlRejected={onControlRejected}
     />
   );
 }
@@ -450,6 +584,7 @@ function ProblemBodyImpl({
 function StartConfirmDialog({
   ws,
   clock,
+  confirmDisabled,
   pending,
   error,
   onClose,
@@ -457,6 +592,7 @@ function StartConfirmDialog({
 }: {
   ws: SetWorkspace;
   clock: ExamServerClock;
+  confirmDisabled?: boolean;
   pending: boolean;
   error: string | null;
   onClose: () => void;
@@ -468,6 +604,7 @@ function StartConfirmDialog({
       title="开始作答？"
       description={startDialogText(ws, now)}
       confirmLabel="开始作答"
+      confirmDisabled={confirmDisabled}
       pending={pending}
       error={error}
       onClose={onClose}
@@ -476,7 +613,14 @@ function StartConfirmDialog({
   );
 }
 
-const END_SAVE_LEAD_MS = 30_000;
+function hasPreservedObjectiveUnsaved(preserved: ObjectivePreservedState | null): boolean {
+  if (!preserved) return false;
+  if (preserved.unconfirmedDrafts.size > 0) return true;
+  for (const keys of preserved.touchedKeys.values()) {
+    if (keys.size > 0) return true;
+  }
+  return false;
+}
 
 function EndSaveBanner({
   ws,
@@ -484,23 +628,64 @@ function EndSaveBanner({
   owner,
   draftsLoaded,
   objectiveAnswers,
+  preservedObjectiveRef,
+  objectiveRegSeq,
+  controlSnapshot,
+  onControlRejected,
 }: {
   ws: SetWorkspace;
   clock: ExamServerClock;
   owner: { domain: { id: string }; user: { id: number } };
   draftsLoaded: boolean;
   objectiveAnswers: RefObject<ObjectiveAnswerActions | null>;
+  preservedObjectiveRef: RefObject<ObjectivePreservedState | null>;
+  objectiveRegSeq: number;
+  controlSnapshot: ExamControlSnapshot | null;
+  onControlRejected?: () => void;
 }): ReactElement {
-  const endSaved = useRef(false);
+  const completedDeadlineRef = useRef<string | null>(null);
+  const attemptedWindowKeyRef = useRef<string | null>(null);
   const endSaving = useRef(false);
   const [endSaveState, setEndSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
   const [endSaveError, setEndSaveError] = useState('');
   const [retryClosed, setRetryClosed] = useState(false);
 
+  const deadlineIso = ws.window.personalEndAt ?? ws.window.endAt;
+  const endMs = Date.parse(deadlineIso);
+  const controlActive = controlSnapshot !== null;
+  const pausedOrBlocked = Boolean(
+    controlSnapshot
+    && (
+      controlSnapshot.disconnectedReadOnly
+      || controlSnapshot.status.paused
+      || controlSnapshot.status.networkWait.waiting
+      || controlSnapshot.status.obscurePaper
+      || !controlSnapshot.status.canWrite
+    ),
+  );
+  const expectedControlVersion = controlSnapshot?.status.controlVersion;
+
+  const prevDeadlineRef = useRef(deadlineIso);
+  useEffect(() => {
+    if (prevDeadlineRef.current === deadlineIso) return;
+    prevDeadlineRef.current = deadlineIso;
+    attemptedWindowKeyRef.current = null;
+    if (completedDeadlineRef.current !== deadlineIso) {
+      setEndSaveState('idle');
+      setEndSaveError('');
+      setRetryClosed(false);
+    }
+  }, [deadlineIso]);
+
+  const hasPendingChanges = useCallback((): boolean => {
+    if (objectiveAnswers.current?.hasUnsaved()) return true;
+    if (hasPreservedObjectiveUnsaved(preservedObjectiveRef.current)) return true;
+    return hasPendingEndCodeDrafts(ws, owner);
+  }, [ws, owner, objectiveAnswers, preservedObjectiveRef]);
+
   const saveBeforeEnd = useCallback(async () => {
-    if (endSaving.current || !endSaveDue(ws, clock.now())) return;
+    if (endSaving.current || pausedOrBlocked || !endSaveDue(ws, clock.now())) return;
     endSaving.current = true;
-    endSaved.current = true;
     setEndSaveState('saving');
     setEndSaveError('');
     setRetryClosed(false);
@@ -512,7 +697,13 @@ function EndSaveBanner({
         if (actions?.hasUnsaved() && !await actions.save()) throw new Error(SAVE_HAS_NEW_EDITS);
       };
       // Both snapshots belong to the trigger instant, even if one request takes time.
-      const results = await Promise.allSettled([saveObjective(), saveEndCodeDrafts(ws, owner, postJson)]);
+      const results = await Promise.allSettled([
+        saveObjective(),
+        saveEndCodeDrafts(ws, owner, postJson, {
+          ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+          onControlRejected,
+        }),
+      ]);
       for (const [index, result] of results.entries()) {
         if (result.status === 'fulfilled') continue;
         const cause: unknown = result.reason;
@@ -526,46 +717,91 @@ function EndSaveBanner({
           ? causes[0]
           : new Error(joined, { cause: causes });
       }
+      completedDeadlineRef.current = deadlineIso;
       setEndSaveState('saved');
     } catch (cause) {
+      completedDeadlineRef.current = null;
       console.error('End of round save failed', { tid: ws.tid, round: ws.officialRound?.id, cause });
       setEndSaveState('failed');
       setEndSaveError(errorText(cause));
+      onControlRejected?.();
       if (!endSaveDue(ws, clock.now())) setRetryClosed(true);
     } finally {
       endSaving.current = false;
     }
-  }, [ws, clock, owner, objectiveAnswers]);
+  }, [ws, clock, owner, objectiveAnswers, pausedOrBlocked, expectedControlVersion, deadlineIso, onControlRejected]);
 
   const endSaveRef = useRef(saveBeforeEnd);
   endSaveRef.current = saveBeforeEnd;
+  const hasPendingRef = useRef(hasPendingChanges);
+  hasPendingRef.current = hasPendingChanges;
 
-  const endMs = Date.parse(ws.window.personalEndAt ?? ws.window.endAt);
-  const autoSaveEligible = Boolean(
+  const autoSaveEnabled = Boolean(
     ws.rules?.autoSaveBeforeEnd
     && ws.officialRound
-    && ws.action.canSubmit
     && ws.phase === 'answering'
     && Number.isFinite(endMs),
   );
   const draftsReady = draftsLoaded || !ws.urls.draftList;
 
   useEffect(() => {
-    if (!autoSaveEligible || !draftsReady || endSaved.current) return undefined;
-    const now = clock.now();
-    if (now >= endMs) return undefined;
-    const triggerAt = endMs - END_SAVE_LEAD_MS;
-    if (now >= triggerAt) {
+    if (!autoSaveEnabled || !draftsReady || completedDeadlineRef.current === deadlineIso) return undefined;
+    const nowMs = clock.now();
+    const pendingNow = controlActive ? hasPendingRef.current() : true;
+    const decision = resolveAutoSaveAction({
+      autoSaveEnabled: true,
+      paused: pausedOrBlocked || !ws.action.canSubmit,
+      now: new Date(nowMs),
+      effectiveDeadline: new Date(endMs),
+      hasPendingChanges: pendingNow,
+    });
+    if (decision.action === 'none' || decision.action === 'suppress') return undefined;
+    const attemptKey = `${deadlineIso}:${expectedControlVersion ?? 'legacy'}:${pausedOrBlocked ? 'blocked' : 'open'}`;
+    if (decision.action === 'trigger_now') {
+      // Wait for remounting LazyObjectiveKindPage to register its save action when
+      // preserved unsaved objective edits were held across an obscurePaper unmount.
+      if (hasPreservedObjectiveUnsaved(preservedObjectiveRef.current) && objectiveAnswers.current === null) {
+        return undefined;
+      }
+      if (attemptedWindowKeyRef.current === attemptKey) return undefined;
+      attemptedWindowKeyRef.current = attemptKey;
       void endSaveRef.current();
       return undefined;
     }
-    return scheduleClockTarget(clock, triggerAt, () => {
-      if (!endSaved.current) void endSaveRef.current();
+    return scheduleClockTarget(clock, decision.triggerAt.getTime(), () => {
+      if (completedDeadlineRef.current === deadlineIso) return;
+      if (hasPreservedObjectiveUnsaved(preservedObjectiveRef.current) && objectiveAnswers.current === null) {
+        return;
+      }
+      const fireDecision = resolveAutoSaveAction({
+        autoSaveEnabled: true,
+        paused: pausedOrBlocked || !ws.action.canSubmit,
+        now: new Date(clock.now()),
+        effectiveDeadline: new Date(endMs),
+        hasPendingChanges: controlActive ? hasPendingRef.current() : true,
+      });
+      if (fireDecision.action === 'trigger_now') {
+        attemptedWindowKeyRef.current = attemptKey;
+        void endSaveRef.current();
+      }
     });
-  }, [autoSaveEligible, draftsReady, clock, endMs]);
+  }, [
+    autoSaveEnabled,
+    draftsReady,
+    clock,
+    deadlineIso,
+    endMs,
+    pausedOrBlocked,
+    ws.action.canSubmit,
+    expectedControlVersion,
+    controlActive,
+    objectiveRegSeq,
+    objectiveAnswers,
+    preservedObjectiveRef,
+  ]);
 
   useEffect(() => {
-    if (endSaveState !== 'failed' || !autoSaveEligible || retryClosed) return undefined;
+    if (endSaveState !== 'failed' || !autoSaveEnabled || retryClosed) return undefined;
     if (!endSaveDue(ws, clock.now())) {
       setRetryClosed(true);
       return undefined;
@@ -573,9 +809,9 @@ function EndSaveBanner({
     return scheduleClockTarget(clock, endMs, () => {
       setRetryClosed(true);
     });
-  }, [endSaveState, autoSaveEligible, retryClosed, ws, clock, endMs]);
+  }, [endSaveState, autoSaveEnabled, retryClosed, ws, clock, endMs]);
 
-  const canRetry = !retryClosed && endSaveDue(ws, clock.now());
+  const canRetry = !retryClosed && !pausedOrBlocked && endSaveDue(ws, clock.now());
 
   return (
     <div className="shrink-0 px-3 py-2 text-xs text-fg-muted" role="status">
@@ -613,8 +849,7 @@ function WorkspaceMounted() {
 
 export function SetWorkspacePage(): ReactElement {
   const bootstrap = useBootstrap();
-  const clock = useExamClock(bootstrap.generatedAt);
-  const { ws, problems, langRange } = useMemo(() => {
+  const { ws: baseWs, problems, langRange } = useMemo(() => {
     const data = pageRecord(bootstrap.page.data);
     return {
       ws: parseSetWorkspace(field(data, 'workspace')),
@@ -622,6 +857,41 @@ export function SetWorkspacePage(): ReactElement {
       langRange: parseLangRange(field(data, 'langRange')),
     };
   }, [bootstrap.page.data]);
+
+  const pollerEnabled = Boolean(
+    baseWs.examControl
+    && baseWs.mode !== 'preview'
+    && !baseWs.practice
+    && baseWs.locked?.reason !== 'client_only',
+  );
+  const legacyClock = useExamClock(bootstrap.generatedAt);
+  const anchoredClock = useAnchoredExamClock(baseWs.examControl?.serverNow ?? bootstrap.generatedAt);
+  const clock: ExamServerClock = pollerEnabled ? anchoredClock : legacyClock;
+
+  const { snapshot: controlSnapshot, pollNow } = useExamControlPoller(
+    pollerEnabled ? (baseWs.examControl ?? null) : null,
+    pollerEnabled ? anchoredClock : null,
+    { enabled: pollerEnabled, hasInitialProblems: problems.size > 0 },
+  );
+
+  useEffect(() => {
+    if (controlSnapshot?.reloadRequired) {
+      window.location.reload();
+    }
+  }, [controlSnapshot?.reloadRequired]);
+
+  const ws = useMemo(
+    () => deriveEffectiveWorkspace(baseWs, controlSnapshot, clock.now()),
+    [baseWs, controlSnapshot, clock],
+  );
+  const controlReadOnly = isControlReadOnly(controlSnapshot);
+  const bannerInfo = controlBannerInfo(controlSnapshot);
+  const controlObscured = controlSnapshot?.status.obscurePaper === true;
+  const expectedControlVersion = controlSnapshot?.status.controlVersion;
+  const triggerControlSync = useCallback(() => {
+    if (pollerEnabled) void pollNow();
+  }, [pollerEnabled, pollNow]);
+
   const locationSearch = window.location.search;
   const query = useMemo(() => {
     const searchParams = new URLSearchParams(locationSearch);
@@ -650,9 +920,25 @@ export function SetWorkspacePage(): ReactElement {
   const attendLock = useRef(false);
   const switchLock = useRef(false);
   const objectiveAnswers = useRef<ObjectiveAnswerActions | null>(null);
+  const preservedObjectiveRef = useRef<ObjectivePreservedState | null>(null);
+  const [objectiveRegSeq, setObjectiveRegSeq] = useState(0);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const prevControlReadOnlyRef = useRef(controlReadOnly);
+
+  useEffect(() => {
+    const wasReadOnly = prevControlReadOnlyRef.current;
+    prevControlReadOnlyRef.current = controlReadOnly;
+    if (wasReadOnly && !controlReadOnly && !controlObscured) {
+      const target = lastFocusedRef.current;
+      if (target && target.isConnected && !target.hasAttribute('disabled')) {
+        target.focus();
+      }
+    }
+  }, [controlReadOnly, controlObscured]);
 
   const registerObjectiveAnswers = useCallback((actions: ObjectiveAnswerActions) => {
     objectiveAnswers.current = actions;
+    setObjectiveRegSeq((seq) => seq + 1);
     return () => {
       if (objectiveAnswers.current === actions) objectiveAnswers.current = null;
     };
@@ -696,11 +982,12 @@ export function SetWorkspacePage(): ReactElement {
   }, []);
 
   const confirmStart = () => {
-    if (startLock.current) return;
+    if (startLock.current || !ws.action.canStart) return;
     startLock.current = true;
     setStartPending(true);
     setStartError(null);
-    void postWorkspaceStart(ws, 'start').catch((error: unknown) => {
+    void postWorkspaceStart(ws, 'start', { expectedControlVersion }).catch((error: unknown) => {
+      triggerControlSync();
       startLock.current = false;
       setStartPending(false);
       setStartError(errorText(error));
@@ -708,7 +995,7 @@ export function SetWorkspacePage(): ReactElement {
   };
 
   const confirmFinalize = (discard = false) => {
-    if (waitingForDrafts || finalizeLock.current) return;
+    if (waitingForDrafts || finalizeLock.current || controlReadOnly) return;
     finalizeLock.current = true;
     setFinalizePending(true);
     setFinalizeError(null);
@@ -727,10 +1014,18 @@ export function SetWorkspacePage(): ReactElement {
         setFinalizeUnsaved(false);
         if (ws.officialRound !== undefined) {
           if (!ws.officialRound) throw new Error('当前作答轮次已变化，请刷新页面。');
-          await postJson(url, { roundId: ws.officialRound.id }, FINALIZE_FALLBACK);
-        } else await postForm(url, new URLSearchParams(), FINALIZE_FALLBACK);
-        window.location.assign(sectionHref(ws, 'overview'));
+          const body: Record<string, unknown> = expectedControlVersion === undefined
+            ? { roundId: ws.officialRound.id }
+            : { roundId: ws.officialRound.id, expectedControlVersion };
+          await postJson(url, body, FINALIZE_FALLBACK);
+        } else {
+          const body = new URLSearchParams();
+          if (expectedControlVersion !== undefined) body.set('expectedControlVersion', String(expectedControlVersion));
+          await postForm(url, body, FINALIZE_FALLBACK);
+        }
+        window.location.assign(domainPath(sectionHref(ws, 'overview')));
       } catch (error) {
+        triggerControlSync();
         finalizeLock.current = false;
         setFinalizePending(false);
         setFinalizeError(errorText(error));
@@ -749,6 +1044,10 @@ export function SetWorkspacePage(): ReactElement {
 
   const confirmSwitch = (save: boolean) => {
     if (switchLock.current || !switchHref) return;
+    if (save && controlReadOnly) {
+      setSwitchError('当前处于只读状态，不能保存答案。');
+      return;
+    }
     switchLock.current = true;
     setSwitchPending(true);
     setSwitchError(null);
@@ -765,6 +1064,7 @@ export function SetWorkspacePage(): ReactElement {
         } else actions.discard();
         window.location.assign(href);
       } catch (error) {
+        triggerControlSync();
         setSwitchError(errorText(error));
       } finally {
         switchLock.current = false;
@@ -783,7 +1083,7 @@ export function SetWorkspacePage(): ReactElement {
       try {
         if (!url) throw new TypeError('attend url is missing');
         await postForm(url, new URLSearchParams({ operation: 'attend' }), ATTEND_FALLBACK);
-        window.location.assign(sectionHref(ws, 'problems'));
+        window.location.assign(domainPath(sectionHref(ws, 'problems')));
       } catch (error) {
         attendLock.current = false;
         setAttendPending(false);
@@ -799,13 +1099,16 @@ export function SetWorkspacePage(): ReactElement {
     setFinalizeOpen(true);
   }, []);
 
-  const other = useMemo(() => sectionBody(ws, query.section), [ws, query.section]);
-  const focus = useMemo(() => (other === null && ws.locked === null ? resolveFocus(ws, query) : null), [other, ws, query]);
+  const other = useMemo(
+    () => sectionBody(ws, query.section, clock, expectedControlVersion, pollerEnabled ? triggerControlSync : undefined, controlObscured),
+    [ws, query.section, clock, expectedControlVersion, pollerEnabled, triggerControlSync, controlObscured],
+  );
+  const focus = useMemo(() => (other === null && ws.locked === null && !controlObscured ? resolveFocus(ws, query) : null), [other, ws, query, controlObscured]);
   const practicePid = focus?.mode === 'program' && !focus.item.excluded ? focus.item.pid : undefined;
   const currentKind = focus?.group.kind ?? null;
   const currentPid = focus ? (focus.mode === 'program' ? focus.item.pid : focus.currentPid) : null;
   const column = useMemo(
-    () => (currentKind !== null && !collapsed ? (
+    () => (currentKind !== null && !collapsed && !controlObscured ? (
       <AnswerColumn
         ws={ws}
         currentKind={currentKind}
@@ -814,9 +1117,12 @@ export function SetWorkspacePage(): ReactElement {
         onNavigate={navigateProblem}
       />
     ) : null),
-    [ws, currentKind, currentPid, drafts, navigateProblem, collapsed],
+    [ws, currentKind, currentPid, drafts, navigateProblem, collapsed, controlObscured],
   );
   const answered = `${ws.totals.answered} / ${ws.totals.problemCount}`;
+  const showEndSaveBanner = !ws.practice
+    && ws.rules?.autoSaveBeforeEnd === true
+    && (ws.action.canSubmit || (pollerEnabled && ws.officialRound !== null && ws.officialRound !== undefined && ws.phase === 'answering'));
 
   let body: ReactElement;
   if (other) body = other;
@@ -840,6 +1146,17 @@ export function SetWorkspacePage(): ReactElement {
         onAttend={startHomework}
       />
     );
+  } else if (controlObscured) {
+    const preStartPaused = controlSnapshot?.status.paused === true && controlSnapshot.status.roundState === null;
+    body = (
+      <LockScreen
+        icon={Lock}
+        title={preStartPaused ? '候考等待中' : '试题已暂时遮蔽'}
+        description={preStartPaused
+          ? '教师恢复后即可开始作答并查看试题。'
+          : '终端网络锁确认期间暂不显示试题，本地修改已保留。'}
+      />
+    );
   } else if (waitingForDrafts) {
     body = <LockScreen icon={PenLine} title={draftError ? '无法读取已保存答案' : '正在读取已保存答案'} />;
   } else if (!focus) {
@@ -855,35 +1172,61 @@ export function SetWorkspacePage(): ReactElement {
         drafts={drafts}
         onDraftsChange={onDraftsChange}
         registerObjectiveAnswers={registerObjectiveAnswers}
+        expectedControlVersion={expectedControlVersion}
+        controlReadOnly={controlReadOnly}
+        controlReadOnlyNote={controlReadOnly ? '当前只读，修改已保留' : null}
+        onControlRejected={pollerEnabled ? triggerControlSync : undefined}
+        preservedObjectiveRef={preservedObjectiveRef}
       />
     );
   }
 
+  const controlBannerNode = bannerInfo ? (
+    <div className="shrink-0 border-b border-line px-3 py-2" role="status">
+      <Alert tone={bannerInfo.tone} title={bannerInfo.title}>
+        {bannerInfo.detail}
+      </Alert>
+    </div>
+  ) : null;
+
   return (
     <SetWorkspaceShell
       ws={ws}
+      clock={clock}
+      controlBanner={controlBannerNode}
       section={query.section}
       practicePid={practicePid}
       onNavigate={navigateProblem}
       column={column}
-      onFinalize={waitingForDrafts ? undefined : openFinalize}
+      onFinalize={waitingForDrafts || controlReadOnly ? undefined : openFinalize}
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        className="flex min-h-0 min-w-0 flex-1 flex-col"
+        onFocusCapture={(event) => {
+          if (event.target instanceof HTMLElement) {
+            lastFocusedRef.current = event.target;
+          }
+        }}
+      >
         {draftError ? (
           <Alert tone="danger" action={<Button type="button" variant="secondary" size="sm" onClick={() => window.location.reload()}>刷新重试</Button>}>
             {draftError}
           </Alert>
         ) : null}
-        {!ws.practice && ws.rules?.autoSaveBeforeEnd && ws.action.canSubmit ? (
+        {showEndSaveBanner ? (
           <EndSaveBanner
             ws={ws}
             clock={clock}
             owner={bootstrap}
             draftsLoaded={draftsLoaded}
             objectiveAnswers={objectiveAnswers}
+            preservedObjectiveRef={preservedObjectiveRef}
+            objectiveRegSeq={objectiveRegSeq}
+            controlSnapshot={controlSnapshot}
+            onControlRejected={pollerEnabled ? triggerControlSync : undefined}
           />
         ) : null}
-        {currentKind !== null && narrow ? (
+        {currentKind !== null && narrow && !controlObscured ? (
           <div className="shrink-0 border-b border-line bg-surface px-3 py-2">
             <AnswerChips
               ws={ws}
@@ -903,6 +1246,7 @@ export function SetWorkspacePage(): ReactElement {
         <StartConfirmDialog
           ws={ws}
           clock={clock}
+          confirmDisabled={!ws.action.canStart}
           pending={startPending}
           error={startError}
           onClose={() => { if (!startPending) setStartOpen(false); }}
@@ -914,6 +1258,7 @@ export function SetWorkspacePage(): ReactElement {
           title="交卷？"
           description={`交卷后不能再修改答案。已作答 ${answered}。`}
           confirmLabel="交卷"
+          confirmDisabled={controlReadOnly}
           pending={finalizePending}
           error={finalizeError}
           onClose={() => { if (!finalizePending) setFinalizeOpen(false); }}
@@ -931,7 +1276,7 @@ export function SetWorkspacePage(): ReactElement {
             </DialogHeader>
             {switchError ? <DialogBody><Alert tone="danger">{switchError}</Alert></DialogBody> : null}
             <DialogFooter>
-              <Button type="button" variant="primary" loading={switchPending} onClick={() => confirmSwitch(true)}>保存并切换</Button>
+              <Button type="button" variant="primary" disabled={controlReadOnly} loading={switchPending} onClick={() => confirmSwitch(true)}>保存并切换</Button>
               <Button type="button" variant="secondary" disabled={switchPending} onClick={() => confirmSwitch(false)}>放弃修改并切换</Button>
               <Button type="button" variant="secondary" disabled={switchPending} onClick={() => setSwitchHref(null)}>继续作答</Button>
             </DialogFooter>

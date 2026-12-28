@@ -11,7 +11,7 @@ import {
 } from './end-save';
 import { Difficulty, Verdict } from '@/components/ui/verdict';
 import { isAcmWorkspace, isContestPostPractice } from '@/pages/set-workspace/model';
-import { parseDraftList, saveRejection, validateSaveItems } from './answers';
+import { parseDraftList, saveRejection, saveRejectionControlCode, validateSaveItems } from './answers';
 import type { DraftMap, WsDraft } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
 import { homeworkKindRevealsVerdict, type ClientStructuredCodeSegment, type ProblemKind } from '@hydrooj/common';
@@ -36,6 +36,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Kbd } from '@/components/ui/display';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { createRequestId } from '@/lib/request-id';
 import { extractSamples, type SampleCase } from '@/lib/samples';
 import { createEmptyStructuredRegionDraft, parseStructuredRegionDraft } from '@/lib/structured-region-draft';
@@ -574,6 +575,15 @@ function withPracticeQuery(template: string): string {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+function withControlVersionQuery(template: string, expectedControlVersion?: number): string {
+  const resolved = domainPath(template);
+  if (expectedControlVersion === undefined) return resolved;
+  const origin = typeof window === 'undefined' ? 'http://localhost' : window.location.origin;
+  const url = new URL(resolved, origin);
+  url.searchParams.set('expectedControlVersion', String(expectedControlVersion));
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 function locateItem(ws: SetWorkspace, pid: number): { group: WsGroup; index: number } {
   for (const group of ws.groups) {
     const index = group.items.findIndex((entry) => entry.pid === pid);
@@ -889,6 +899,9 @@ interface ProgramProblemPageProps {
   drafts?: DraftMap;
   onDraftsChange?: (drafts: DraftMap) => void;
   registerObjectiveAnswers?: (actions: ObjectiveAnswerActions) => () => void;
+  expectedControlVersion?: number;
+  controlReadOnly?: boolean;
+  onControlRejected?: () => void;
 }
 
 function ProgramProblemPageImpl({
@@ -901,6 +914,9 @@ function ProgramProblemPageImpl({
   drafts,
   onDraftsChange,
   registerObjectiveAnswers,
+  expectedControlVersion,
+  controlReadOnly = false,
+  onControlRejected,
 }: ProgramProblemPageProps & { draftKey: string }) {
   const bs = useBootstrap();
   const feedback = useProgramFeedback(ws, initialItem, clock);
@@ -942,7 +958,7 @@ function ProgramProblemPageImpl({
   const practiceLanguageAvailable = textFill || (structured
     ? options.some(({ value }) => value === structuredLanguage(item.kind, config, options))
     : options.length > 0);
-  const canEdit = !item.excluded && (!ws.practice || (ws.practice.submitPids.includes(item.pid) && practiceLanguageAvailable)) &&
+  const canEdit = !item.excluded && !controlReadOnly && (!ws.practice || (ws.practice.submitPids.includes(item.pid) && practiceLanguageAvailable)) &&
     (memoryGrade || verifyUrl !== null || (ws.action.canSubmit && ws.locked === null && !kindLocked && ws.mode !== 'preview'));
   const limits = useMemo(() => resolvedLimits(config, problem?.raw.programmingStatementView), [config, problem?.raw.programmingStatementView]);
   const optionsRef = useRef(options);
@@ -1138,6 +1154,13 @@ function ProgramProblemPageImpl({
   }, [draftKey, flushLocalCodeDraft]);
 
   useEffect(() => {
+    if (!controlReadOnly) return;
+    flushLocalCodeDraft();
+    const current = interactionRef.current;
+    if (current.ws.officialRound) flushEndCodeDrafts(codeDraftScope(current.ws, current.owner));
+  }, [controlReadOnly, flushLocalCodeDraft]);
+
+  useEffect(() => {
     if (!rid || settledRid.current === rid || (!showVerdict(ws, item) && item.feedback?.score !== true)) return undefined;
     const recordUrl = fillToken(recordDetailTemplate, '__RID__', rid);
     const controller = new AbortController();
@@ -1254,9 +1277,13 @@ function ProgramProblemPageImpl({
         textRequest.current = { operationId: createRequestId(), roundId: ws.officialRound.id, kind: 'program_fill', items: [{ pid: item.pid, body, baseVersion: official?.version ?? 0 }] };
       }
       const request = textRequest.current;
-      const response = await postJson(ws.urls.saveAnswers, request, '保存答案失败。');
+      const savePayload: Record<string, unknown> = expectedControlVersion === undefined
+        ? request
+        : { ...request, expectedControlVersion };
+      const response = await postJson(ws.urls.saveAnswers, savePayload, '保存答案失败。');
       const rejected = saveRejection(response);
       if (rejected !== null) {
+        if (saveRejectionControlCode(response) !== null) onControlRejected?.();
         textRequest.current = null;
         throw new Error(rejected);
       }
@@ -1283,6 +1310,7 @@ function ProgramProblemPageImpl({
       textUnsavedRef.current = textAnswerCode(regionIds, parseStructuredRegionDraft(codeRef.current, regionIds, true)) !== savedCode;
       return !textUnsavedRef.current;
     } catch (cause) {
+      onControlRejected?.();
       setError(failureText(cause, '保存答案失败。'));
       throw cause;
     } finally { submittingRef.current = false; setSubmitting(false); }
@@ -1377,7 +1405,11 @@ function ProgramProblemPageImpl({
           setCacheWarning('本机无法保存提交编号，如需重试请保持当前页面打开。');
         });
         posted = await postJson(fillToken(ws.urls.submitCode, '__PID__', String(item.pid)), {
-          code: source, lang: nextLang, roundId: ws.officialRound.id, operationId,
+          code: source,
+          lang: nextLang,
+          roundId: ws.officialRound.id,
+          operationId,
+          ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
         }, SUBMIT_FAILURE);
         if (typeof posted.rid !== 'string' || !posted.rid.trim()) throw new TypeError('提交响应缺少记录编号');
         acknowledgeCodeSubmission(ws, bs, item.pid, operationId, (cause) => {
@@ -1386,15 +1418,19 @@ function ProgramProblemPageImpl({
         });
       } else if (ws.kind === 'paper') {
         if (!ws.urls.draftUpsert || !ws.urls.submitCode) throw new TypeError('试卷提交地址缺失。');
+        const draftBody = new URLSearchParams({ code: source, lang: nextLang });
+        if (expectedControlVersion !== undefined) draftBody.set('expectedControlVersion', String(expectedControlVersion));
         await postForm(
           fillToken(ws.urls.draftUpsert, '__PID__', String(item.pid)),
-          new URLSearchParams({ code: source, lang: nextLang }),
+          draftBody,
           DRAFT_FAILURE,
         );
         if (!mounted.current) return;
+        const submitBody = new URLSearchParams();
+        if (expectedControlVersion !== undefined) submitBody.set('expectedControlVersion', String(expectedControlVersion));
         posted = await postForm(
           fillToken(ws.urls.submitCode, '__PID__', String(item.pid)),
-          new URLSearchParams(),
+          submitBody,
           SUBMIT_FAILURE,
         );
       } else {
@@ -1412,6 +1448,7 @@ function ProgramProblemPageImpl({
       }
       showSubmission(outcome.rid, immediateResult, sequence);
     } catch (cause) {
+      onControlRejected?.();
       console.error('Program problem submit failed', { tid: ws.tid, pid: item.pid, cause });
       if (mounted.current) {
         const fallback = memoryGrade ? GRADE_FALLBACK : verifyUrl ? VERIFY_SUBMIT_FAILURE : SUBMIT_FAILURE;
@@ -1427,7 +1464,13 @@ function ProgramProblemPageImpl({
     if (!ws.urls.submit) throw new TypeError('提交地址缺失。');
     return postJson(
       fillToken(ws.urls.submit, '__PID__', String(item.pid)),
-      { lang: nextLang, code: source, tid: ws.tid, examShell: ws.mode === 'client' },
+      {
+        lang: nextLang,
+        code: source,
+        tid: ws.tid,
+        examShell: ws.mode === 'client',
+        ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+      },
       SUBMIT_FAILURE,
     );
   }
@@ -1440,13 +1483,15 @@ function ProgramProblemPageImpl({
   const judging = result?.judging ?? false;
   const useFullIde = !structured;
   const samples = useMemo(() => problemSamples(face), [face]);
-  const pretestUrl = ws.urls.pretest ? fillToken(ws.urls.pretest, '__PID__', String(item.pid)) : null;
+  const rawPretestUrl = ws.urls.pretest ? fillToken(ws.urls.pretest, '__PID__', String(item.pid)) : null;
+  const pretestUrl = rawPretestUrl ? withControlVersionQuery(rawPretestUrl, expectedControlVersion) : null;
   const canPretest = canEdit && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
+  const showStructuredPretest = (canEdit || controlReadOnly) && verifyUrl === null && pretestUrl !== null && allowsPretest(config);
   const structuredPretest = useMemo(
-    () => (canPretest && pretestUrl
+    () => (showStructuredPretest && pretestUrl
       ? { url: pretestUrl, resolveRecordUrl: (recordId: string) => fillToken(recordDetailTemplate, '__RID__', recordId), samples }
       : undefined),
-    [canPretest, pretestUrl, recordDetailTemplate, samples],
+    [showStructuredPretest, pretestUrl, recordDetailTemplate, samples],
   );
   const acm = !ws.practice && isAcmWorkspace(ws);
   const scoreText = result && !deferred && !judging && result.score !== null && (!acm || !reveal) && (ws.practice || contestPostPractice || (item.feedback ? item.feedback.score : reveal))

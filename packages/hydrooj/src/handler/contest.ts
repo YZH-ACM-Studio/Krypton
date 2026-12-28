@@ -9,6 +9,7 @@ import {
     assertSetCreateAllowed,
     deadlineMode,
     effectiveProblemKind,
+    formalSetEnd,
     groupByPta,
     homeworkKindRevealsVerdict,
     legacyRuleCreateKind,
@@ -19,6 +20,7 @@ import {
     TEACH_SCORED_CONTEST_RULES,
     teachPath,
     teachTypeOfContestRule,
+    type ContestAfterDeadlineEvaluation,
     type ProblemKind,
     type TeachType,
 } from '@hydrooj/common';
@@ -77,9 +79,12 @@ import {
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
-    canUsePostContestPractice,
     contestMembershipUsesContainerFace,
     getPostContestPracticeState,
+    hasActiveExtendedRound,
+    resolveCanUsePostContestPractice,
+    resolveContestAfterDeadline,
+    type PostContestOpenOptions,
 } from '../lib/contest-correction';
 import { decideContainerVisibility } from '../lib/container-visibility';
 import { boundUserIdsForStats, parseStatsGroupIds, statsGroupOption } from '../lib/stats-group-scope';
@@ -162,6 +167,10 @@ import { Handler, param, post, Type, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
 
 const logger = new Logger('contest-handler');
+
+function examControlModel() {
+    return require('../model/exam-control') as typeof import('../model/exam-control');
+}
 
 function storedRuleAllows(tdoc: Tdoc, feature?: 'download' | 'scoreboard'): boolean {
     if (storedSetConfigOrNull(tdoc)) return true;
@@ -476,6 +485,35 @@ async function loadContestStatements(
     return { problems, workspaceProblems };
 }
 
+export function shouldRecordGenuineContestEntry(input: {
+    uid: number;
+    isStaffOrCollaborator: boolean;
+    clientOnlyView: boolean;
+    invitationRequired: boolean;
+    postContestViewClosed: boolean;
+    published?: boolean;
+    eligibleStudent: boolean;
+    alreadyStartedOrHasRound: boolean;
+    formalEndAt: Date | null;
+    now: Date;
+}): boolean {
+    if (!Number.isSafeInteger(input.uid) || input.uid <= 1) return false;
+    if (
+        input.isStaffOrCollaborator
+        || input.clientOnlyView
+        || input.invitationRequired
+        || input.postContestViewClosed
+        || !input.eligibleStudent
+    ) {
+        return false;
+    }
+    if (input.published === false) return false;
+    if (input.alreadyStartedOrHasRound) return true;
+    return input.formalEndAt instanceof Date
+        && !Number.isNaN(input.formalEndAt.getTime())
+        && input.now.getTime() < input.formalEndAt.getTime();
+}
+
 async function contestWorkspaceFields(
     handler: ContestDetailHandler,
     authoritativeDomainId: string,
@@ -483,6 +521,7 @@ async function contestWorkspaceFields(
     facts: {
         postContestViewClosed: boolean;
         postContestPracticeOpen: boolean;
+        afterDeadline?: ContestAfterDeadlineEvaluation;
         team: { teamId?: ObjectId; name?: unknown; captainUid?: unknown; memberUids?: unknown; active?: unknown } | null;
         teamStatus: { journal?: unknown } | null;
         pdict: object;
@@ -499,10 +538,41 @@ async function contestWorkspaceFields(
     const config = storedSetConfigOrNull(handler.tdoc);
     const configured = config !== null;
     const official = configured && mode !== 'preview' && !facts.postContestViewClosed && !handler.clientOnlyView
-        ? await loadSetStudentState(handler.tdoc, handler.user._id, facts.team?.teamId, now) : null;
+        ? await loadSetStudentState(handler.tdoc, handler.user._id, facts.team?.teamId, now, { afterDeadline: facts.afterDeadline }) : null;
+    const isStaffViewer = mode === 'preview'
+        || canManage
+        || canManageContest
+        || handler.staffSchoolContestView
+        || handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+        || handler.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
+    const activeCollaborator = !isStaffViewer
+        && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc);
+    const contestFormalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
+        ? (config
+            ? formalSetEnd(config.settings.late, handler.tdoc.endAt)
+            : ((handler.tdoc as { legacyDeadline?: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline
+                ? formalSetEnd((handler.tdoc as { legacyDeadline: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline.late, handler.tdoc.endAt)
+                : handler.tdoc.endAt))
+        : null;
+    if (shouldRecordGenuineContestEntry({
+        uid: handler.user._id,
+        isStaffOrCollaborator: isStaffViewer || activeCollaborator,
+        clientOnlyView: handler.clientOnlyView || contest.isClientRequired(handler.tdoc),
+        invitationRequired: !!handler.tdoc._code && !handler.tsdoc?.attend,
+        postContestViewClosed: facts.postContestViewClosed,
+        published: config ? config.publication === 'published' : true,
+        eligibleStudent: configured
+            ? official?.permissions?.problems !== 'hidden'
+            : handler.user.hasPerm(PERM.PERM_ATTEND_CONTEST),
+        alreadyStartedOrHasRound: configured ? official?.round != null : handler.tsdoc?.startAt instanceof Date,
+        formalEndAt: contestFormalEndAt,
+        now,
+    })) {
+        await examControlModel().recordExamParticipantEntry(authoritativeDomainId, tid, handler.user._id, now);
+    }
     const configuredEndedFallback = config?.purpose === 'contest' && mode !== 'preview'
         && !official?.round
-        && contest.isDone(handler.tdoc)
+        && (facts.afterDeadline ? facts.afterDeadline.open : contest.isDone(handler.tdoc))
         && !facts.postContestViewClosed
         && !handler.clientOnlyView
         && official?.permissions?.problems !== 'hidden'
@@ -1214,7 +1284,7 @@ export class ContestDetailBaseHandler extends Handler {
         contest.requirePublishedForStudent(this.tdoc, contestManager);
         if (this instanceof ContestDetailHandler && this.request.method === 'get') assertSetPreviewWindow(this.tdoc, contestManager);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
-        const postContestPracticeEligible = canUsePostContestPractice(this.tdoc, this.tsdoc);
+        const postContestPracticeEligible = await resolveCanUsePostContestPractice(this.tdoc, this.tsdoc, new Date(), { latch: false });
         if (this.tdoc.rule === 'homework') {
             await assertHomeworkAccessOrHide(authoritativeDomainId, this.tdoc, this.user);
         } else {
@@ -1387,8 +1457,10 @@ function contestProblemTableUsesContainerFace(
     tdoc: Tdoc,
     tsdoc: { attend?: number } | null | undefined,
     canManageContest: boolean,
+    now = new Date(),
+    options?: PostContestOpenOptions,
 ): boolean {
-    return contestMembershipUsesContainerFace(tdoc, tsdoc, canManageContest);
+    return contestMembershipUsesContainerFace(tdoc, tsdoc, canManageContest, now, options);
 }
 
 function readContestProblemTable(
@@ -1427,7 +1499,15 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         this.response.template = 'contest_detail.html';
         const canManageContest = this.canManageLoadedContest();
-        const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc);
+        const now = new Date();
+        const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, this.tdoc.docId, now, this.tdoc, {
+            latch: !canManageContest,
+        });
+        const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
+        const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc, now, {
+            afterDeadlineOpen: afterDeadline.open,
+            afterDeadlineAt,
+        });
         // Load contest problem dict so the new UI can render the problem table
         // inline. Older Hydro split this across /contest/:tid (description) and
         // /contest/:tid/problems (table), but Krypton merges them.
@@ -1437,15 +1517,23 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         // against below at line ~185, and that `ContestProblemListHandler`
         // already guards at line ~305).
         const contestEnded = contest.isDone(this.tdoc);
-        const postContestViewClosed = contestEnded && !allowsPostContestView(this.tdoc) && !canManageContest;
+        const studentHasActiveRound = contestEnded && !canManageContest
+            ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
+            : false;
+        const postContestViewClosed = contestEnded && !allowsPostContestView(this.tdoc) && !canManageContest && !studentHasActiveRound;
+        const afterEndReadable = contestEnded && (
+            afterDeadline.open
+            || !(this.tdoc.endAt instanceof Date)
+            || now < this.tdoc.endAt
+        );
         const canPeekProblems = !this.clientOnlyView && !postContestViewClosed && (
             ((this.tsdoc?.attend || this.staffSchoolContestView) && !contest.isNotStarted(this.tdoc)) ||
-            contestEnded ||
+            afterEndReadable ||
             canManageContest
         );
         const visiblePids = await this.studentVisibleProblemPids();
         const endedPublicFallback = storedSetConfigOrNull(this.tdoc)?.purpose === 'contest'
-            && contestEnded
+            && afterDeadline.open
             && !postContestViewClosed
             && !this.clientOnlyView
             && !canManageContest
@@ -1466,7 +1554,11 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
                       // include them so the detail page can show real pass/submit
                       // counts in its problem table.
                       [...problem.PROJECTION_CONTEST_LIST, 'nSubmit', 'nAccept', 'difficulty', 'tag'],
-                      contestProblemTableUsesContainerFace(this.tdoc, this.tsdoc, canManageContest),
+                      contestProblemTableUsesContainerFace(this.tdoc, this.tsdoc, canManageContest, now, {
+                          afterDeadlineOpen: afterDeadline.open,
+                          afterDeadlineAt,
+                          studentHasActiveRound,
+                      }),
                   )
                 : Promise.resolve({}),
             currentTeamContext(authoritativeDomainId, this.tdoc, this.user._id),
@@ -1503,7 +1595,7 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
                 : sortFiles(this.tdoc.privateFiles || []),
             urlForFile: (filename: string) => this.url('contest_file_download', { tid, filename, type: 'private' }),
         };
-        if (this.user.hasPriv(PRIV.PRIV_USER_PROFILE) && isContestGloballyEnded(this.tdoc)) {
+        if (this.user.hasPriv(PRIV.PRIV_USER_PROFILE) && isContestGloballyEnded(this.tdoc) && afterDeadline.open) {
             const inspected = await virtualContestService.inspectEligibility(authoritativeDomainId, tid, undefined, this.tsdoc?.attend === 1);
             const attempt = await virtualContestService.getOfficialAttempt(authoritativeDomainId, tid, this.user._id);
             this.response.body.virtualContest = {
@@ -1523,6 +1615,7 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
             const fields = await contestWorkspaceFields(this, authoritativeDomainId, tid, {
                 postContestViewClosed,
                 postContestPracticeOpen: postContestPractice.eligible,
+                afterDeadline,
                 team: teamContext.team,
                 teamStatus: teamContext.status,
                 pdict,
@@ -1762,14 +1855,35 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
         }
         const authoritativeDomainId = this.authoritativeDomainId();
         const canManageContest = this.canManageLoadedContest();
+        const now = new Date();
+        const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, this.tdoc.docId, now, this.tdoc, {
+            latch: !canManageContest,
+        });
+        const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
         if (contest.isNotStarted(this.tdoc) && !canManageContest) throw new ContestNotLiveError(authoritativeDomainId, tid);
         if (!this.tsdoc?.attend && !this.staffSchoolContestView && !contest.isDone(this.tdoc) && !canManageContest) {
             throw new ContestNotAttendedError(authoritativeDomainId, tid);
         }
-        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canManageContest) {
+        if (
+            !this.tsdoc?.attend
+            && !this.staffSchoolContestView
+            && !afterDeadline.open
+            && !canManageContest
+            && this.tdoc.endAt instanceof Date
+            && now >= this.tdoc.endAt
+        ) {
+            throw new ContestNotAttendedError(authoritativeDomainId, tid);
+        }
+        const studentHasActiveRound = contest.isDone(this.tdoc) && !canManageContest
+            ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
+            : false;
+        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canManageContest && !studentHasActiveRound) {
             throw new ValidationError('contest', null, localizedErrorText`比赛结束后不能查看题目。`);
         }
-        const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc);
+        const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc, now, {
+            afterDeadlineOpen: afterDeadline.open,
+            afterDeadlineAt,
+        });
         const visiblePids = await this.studentVisibleProblemPids();
         const studentTdoc = await this.projectLoadedContestForStudent();
         const contestMembership = { kind: 'contest-membership' as const, tdoc: this.tdoc, tsdoc: this.tsdoc };
@@ -1845,7 +1959,7 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
             this.response.body.personalPracticeStatusByPid = personalPracticeStatusByPid;
             // ui-default still renders this field as its correction column.
             this.response.body.correction = personalPracticeStatusByPid;
-        } else if (!postContestPractice.supported && !teamMode && contest.isDone(this.tdoc) && canViewContestRecord) {
+        } else if (!postContestPractice.supported && !teamMode && afterDeadline.open && canViewContestRecord) {
             // Preserve Hydro's existing post-contest correction display for
             // unsupported rules such as exam/homework. P1.24 must not reinterpret
             // or remove that legacy behavior.
@@ -1896,9 +2010,10 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
                 ...psdictKeys.map((key) => this.response.body.psdict[key]),
             ];
             if (combined.length) {
+                const projectionPreload = { now, afterDeadlineOpen: afterDeadline.open };
                 const projected = typeof contest.applyProjectionBatch === 'function'
-                    ? await contest.applyProjectionBatch(this.tdoc, combined, this.user)
-                    : await Promise.all(combined.map((item) => contest.applyProjection(this.tdoc, item, this.user)));
+                    ? await contest.applyProjectionBatch(this.tdoc, combined, this.user, projectionPreload)
+                    : await Promise.all(combined.map((item) => contest.applyProjection(this.tdoc, item, this.user, projectionPreload)));
                 let offset = 0;
                 this.response.body.rdocs = projected.slice(offset, offset + rdocs.length);
                 offset += rdocs.length;
@@ -2544,6 +2659,10 @@ export class ContestEditHandler extends Handler {
         else if (!vigilEnabled) entryMode = 'open';
         if (setConfig) rated = false;
 
+        const editNow = new Date();
+        if (!creatingContest && this.tdoc) {
+            await examControlModel().latchContestFeedbackBeforeSettingsChange(authoritativeDomainId, this.tdoc.docId, this.tdoc, editNow);
+        }
         const unsetExamPaperQuotas = !setConfig && !creatingContest && nextExamPaperQuotas === null && this.tdoc.examPaperQuotas != null;
         tid = await saveContestVisibility(this, creatingContest ? undefined : this.tdoc, pids, async (visibility) => {
             if (tid) {
@@ -2717,6 +2836,9 @@ export class ContestEditHandler extends Handler {
                 }
                 : {}),
         });
+        if (!creatingContest && savedContest) {
+            await examControlModel().latchContestFeedbackAfterSettingsChange(authoritativeDomainId, tid, savedContest, editNow);
+        }
         await saveTeamBatch();
         if (statusRecalcReasons.length) {
             try {
@@ -2938,7 +3060,9 @@ export class ContestCodeHandler extends Handler {
             if (!this.user.hasPriv(PRIV.PRIV_READ_RECORD_CODE)) {
                 this.checkPerm(PERM.PERM_READ_RECORD_CODE);
             }
-            if (!contest.isDone(tdoc)) throw new ContestNotEndedError(authoritativeDomainId, tid);
+            if (!(await resolveContestAfterDeadline(authoritativeDomainId, tid, new Date(), tdoc, { latch: false })).open) {
+                throw new ContestNotEndedError(authoritativeDomainId, tid);
+            }
         }
         if (!hasScopedCodeAccess && !(await contest.canShowRecordForUser.call(this, tdoc as any, true))) {
             throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);

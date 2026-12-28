@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { beforeEach, describe, it } from 'node:test';
+import { after, beforeEach, describe, it } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
@@ -8,6 +8,19 @@ import type { TeachActor } from '../src/lib/teach-permissions';
 const groupId = new ObjectId('64b000000000000000000001');
 let groupIds: ObjectId[] = [];
 let lookups = 0;
+let activeExtendedRound = false;
+const examControlId = require.resolve('../src/model/exam-control.ts');
+const prevExamControl = require.cache[examControlId];
+require.cache[examControlId] = {
+    id: examControlId,
+    filename: examControlId,
+    loaded: true,
+    exports: { hasActiveExtendedRoundForUser: async () => activeExtendedRound },
+} as NodeModule;
+after(() => {
+    if (prevExamControl) require.cache[examControlId] = prevExamControl;
+    else delete require.cache[examControlId];
+});
 const Module = require('node:module');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, main: boolean) {
@@ -59,6 +72,7 @@ beforeEach(() => {
     };
     groupIds = [groupId];
     lookups = 0;
+    activeExtendedRound = false;
 });
 
 describe('canonical set group authorization', () => {
@@ -91,10 +105,15 @@ describe('canonical set group authorization', () => {
         doc.setConfig.settings.authorization!.groups[0].records = 'details';
         assert.equal(await policy.canUseSetCapability(doc, student, 'recordDetails'), true);
     });
-    it('closes every capability at the deadline when post-end access is disabled', async () => {
+    it('closes every capability at the deadline when post-end access is disabled, unless the student has an active extended round', async () => {
         for (const capability of ['view', 'answer', 'selfRecords', 'recordsList', 'recordDetails', 'scoreboard'] as const) {
             assert.equal(await policy.canUseSetCapability(doc, student, capability, doc.endAt), false);
         }
+        activeExtendedRound = true;
+        assert.equal(await policy.canUseSetCapability(doc, student, 'view', doc.endAt), true);
+        assert.equal(await policy.canUseSetCapability(doc, student, 'answer', doc.endAt), false);
+        assert.equal(await policy.canUseSetCapability(doc, student, 'recordsList', doc.endAt), true);
+        assert.equal(await policy.canUseSetCapability(doc, student, 'scoreboard', doc.endAt), false);
     });
     it('uses default permissions after canonical group removal and preserves manager access', async () => {
         groupIds = [];

@@ -48,7 +48,10 @@ async function studentCanUse(tdoc: Tdoc, uid: number, config: SetConfig, capabil
     const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
     const permissions = await permissionsFor(config);
     if (!permissions) return true;
-    if (tdoc.endAt && now >= tdoc.endAt && !permissions.afterEnd) return false;
+    if (tdoc.endAt && now >= tdoc.endAt && !permissions.afterEnd) {
+        const { hasActiveExtendedRoundForUser } = require('../model/exam-control') as typeof import('../model/exam-control');
+        if (!await hasActiveExtendedRoundForUser(tdoc, uid, now)) return false;
+    }
     if (capability === 'view') return permissions.problems !== 'hidden';
     if (capability === 'answer') return permissions.problems === 'answer';
     if (capability === 'scoreboard') return permissions.scoreboard;

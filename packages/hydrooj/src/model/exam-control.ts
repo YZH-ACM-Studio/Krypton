@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { ObjectId } from 'mongodb';
+import { type Collection, type Document, ObjectId } from 'mongodb';
 import {
     asExamPaperDate,
     buildRoundTimeSnapshot,
     canAcceptStudentWrite,
     canReopenOrUndoRound,
     computeExtendedDeadline,
+    contestBufferEndAt,
     deriveFeedbackOpenedFacts,
     effectiveRoundDeadline,
     emptyFeedbackOpenedFacts,
@@ -59,10 +60,63 @@ import {
 import type { Tdoc } from '../interface';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { isRoundActiveAt } from '../lib/set-result-visibility';
 import type { TeachActor } from '../lib/teach-permissions';
-import db from '../service/db';
+
+export { isRoundActiveAt };
 
 const logger = new Logger('exam-control');
+
+interface ExamControlDbLike {
+    collection<T extends Document = Document>(name: string): Collection<T>;
+}
+
+let overrideDb: ExamControlDbLike | null = null;
+let boundDb: ExamControlDbLike | null = null;
+
+export function setExamControlDbForTest(dbLike: ExamControlDbLike | null): void {
+    overrideDb = dbLike;
+}
+
+function getRuntimeDb(): ExamControlDbLike | null {
+    if (overrideDb) return overrideDb;
+    if (boundDb) return boundDb;
+    const globalApp = (globalThis as { app?: { get?: (name: string) => unknown } }).app;
+    const appDb = globalApp?.get?.('db') as ExamControlDbLike | undefined;
+    if (appDb && typeof appDb.collection === 'function') return appDb;
+    try {
+        const dbId = require.resolve('../service/db');
+        const cached = require.cache[dbId]?.exports as { default?: ExamControlDbLike } | undefined;
+        if (cached?.default) {
+            const fn = cached.default.collection;
+            if (typeof fn === 'function') return cached.default;
+        }
+    } catch (error) {
+        if (!(error instanceof ReferenceError)) throw error;
+    }
+    return null;
+}
+
+function getOptionalColl<T extends Document = Document>(name: string): Collection<T> | null {
+    const dbService = getRuntimeDb();
+    if (!dbService) return null;
+    try {
+        const c = dbService.collection<T>(name);
+        if (!c || typeof c.find !== 'function' || typeof c.findOne !== 'function') return null;
+        return c;
+    } catch (error) {
+        if (error instanceof ReferenceError) return null;
+        throw error;
+    }
+}
+
+function requireColl<T extends Document = Document>(name: string): Collection<T> {
+    const dbService = getRuntimeDb();
+    if (!dbService) {
+        throw new Error(`exam-control collection ${name} is unavailable because db service is not booted`);
+    }
+    return dbService.collection<T>(name);
+}
 
 export class ExamControlActionError extends ValidationError {
     readonly controlCode: ExamControlErrorCode;
@@ -185,9 +239,9 @@ export interface ApplyExamControlInput {
     oplogHandler?: unknown;
 }
 
-const controlsColl = () => db.collection<ExamParticipantControlDoc>('contest.examControls');
-const controlOpsColl = () => db.collection<ExamControlOperationDoc>('contest.examControlOps');
-const contestFeedbackColl = () => db.collection<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts');
+const controlsColl = () => requireColl<ExamParticipantControlDoc>('contest.examControls');
+const controlOpsColl = () => requireColl<ExamControlOperationDoc>('contest.examControlOps');
+const contestFeedbackColl = () => requireColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts');
 
 function defaultControlView(): ParticipantControlView {
     return {
@@ -271,7 +325,9 @@ export async function getParticipantControl(
     tid: ObjectId,
     uid: number,
 ): Promise<ParticipantControlView> {
-    const doc = await controlsColl().findOne({ domainId, tid, uid });
+    const coll = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
+    if (!coll) return defaultControlView();
+    const doc = await coll.findOne({ domainId, tid, uid });
     return toControlView(doc);
 }
 
@@ -281,12 +337,14 @@ export async function listParticipantControls(
     tid: ObjectId,
     uids?: readonly number[],
 ): Promise<Map<number, ParticipantControlView>> {
+    const coll = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
+    if (!coll) return new Map();
     const filter: Record<string, unknown> = { domainId, tid };
     if (uids) {
         if (!uids.length) return new Map();
         filter.uid = { $in: [...new Set(uids)] };
     }
-    const rows = await controlsColl().find(filter).toArray();
+    const rows = await coll.find(filter).toArray();
     const map = new Map<number, ParticipantControlView>();
     for (const row of rows) {
         map.set(row.uid, toControlView(row));
@@ -549,6 +607,20 @@ export async function assertParticipantCanPretestInContest(
     }
 }
 
+async function reloadLiveContestDoc(domainId: string, tid: ObjectId, fallback: Tdoc): Promise<Tdoc> {
+    const contestId = require.resolve('./contest');
+    const cachedContest = require.cache[contestId]?.exports as typeof import('./contest') | undefined;
+    if (typeof cachedContest?.get === 'function') {
+        return (await cachedContest.get(domainId, tid)) ?? fallback;
+    }
+    const docColl = getOptionalColl<Tdoc>('document');
+    if (docColl) {
+        const live = await docColl.findOne({ domainId, docType: 30, docId: tid });
+        if (live) return live;
+    }
+    return fallback;
+}
+
 /** Compute live contest after-deadline open state across all formal participants (Q4, Q5, Q14, Q16, Q34). */
 export async function computeContestAfterDeadlineState(
     domainId: string,
@@ -557,56 +629,59 @@ export async function computeContestAfterDeadlineState(
     preloadedTdoc?: Tdoc,
 ): Promise<ContestAfterDeadlineEvaluation> {
     const at = assertValidNow(now);
-    const contest = require('./contest') as typeof import('./contest');
-    const tdoc = preloadedTdoc ?? await contest.get(domainId, tid);
+    const tdoc = preloadedTdoc ?? await (require('./contest') as typeof import('./contest')).get(domainId, tid);
     const contestEndAt = contestFormalEnd(tdoc);
     const bufferConfig = bufferConfigOf(tdoc);
     const config = storedSetConfigOrNull(tdoc);
     const participants: ParticipantAfterDeadlineFact[] = [];
 
     if (config) {
-        const roundsColl = db.collection<import('./set-round').RoundDoc>('contest.rounds');
-        const roundDocs = await roundsColl.find({ domainId, tid }).toArray();
-        const controlDocs = await listParticipantControls(domainId, tid);
-        for (const round of roundDocs) {
-            const uid = round.participantKey.startsWith('u:') ? Number(round.participantKey.slice(2)) : null;
-            const ctrl = uid !== null && Number.isSafeInteger(uid) ? controlDocs.get(uid) : undefined;
-            const deadline = roundEffectiveEnd(config.settings, contestEndAt, round);
-            const hasPendingSupplement = round.state === 'closed'
-                && Array.isArray(round.supplementPids)
-                && round.supplementPids.length > 0;
-            if (round.state === 'open' || hasPendingSupplement) {
+        const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
+        if (roundsColl) {
+            const roundDocs = await roundsColl.find({ domainId, tid }).toArray();
+            const controlDocs = await listParticipantControls(domainId, tid);
+            for (const round of roundDocs) {
+                const uid = round.participantKey.startsWith('u:') ? Number(round.participantKey.slice(2)) : null;
+                const ctrl = uid !== null && Number.isSafeInteger(uid) ? controlDocs.get(uid) : undefined;
+                const deadline = roundEffectiveEnd(config.settings, contestEndAt, round);
+                const hasPendingSupplement = round.state === 'closed'
+                    && Array.isArray(round.supplementPids)
+                    && round.supplementPids.length > 0;
+                if (round.state === 'open' || hasPendingSupplement) {
+                    participants.push({
+                        roundState: round.state,
+                        effectiveDeadline: deadline,
+                        hasPendingSupplement,
+                        closeReason: round.closeReason ?? null,
+                        paused: ctrl?.paused === true,
+                        networkWait: ctrl?.networkWait,
+                    });
+                }
+            }
+        }
+    } else if (tdoc.rule === 'exam') {
+        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
+        if (statusColl) {
+            const formalDoc = { ...tdoc, endAt: contestEndAt };
+            const statusDocs = await statusColl.find({
+                domainId,
+                docType: 30,
+                docId: tid,
+                startAt: { $exists: true },
+                paperFinalizedAt: { $exists: false },
+            }).toArray();
+            const controlDocs = await listParticipantControls(domainId, tid);
+            for (const status of statusDocs) {
+                if (!isExamPaperStarted(status) || isExamPaperFinalized(status)) continue;
+                const uid = typeof status.uid === 'number' ? status.uid : null;
+                const ctrl = uid !== null ? controlDocs.get(uid) : undefined;
                 participants.push({
-                    roundState: round.state,
-                    effectiveDeadline: deadline,
-                    hasPendingSupplement,
-                    closeReason: round.closeReason ?? null,
+                    roundState: 'open',
+                    effectiveDeadline: examPaperPersonalEnd(formalDoc, status),
                     paused: ctrl?.paused === true,
                     networkWait: ctrl?.networkWait,
                 });
             }
-        }
-    } else if (tdoc.rule === 'exam') {
-        const document = require('./document') as typeof import('./document');
-        const formalDoc = { ...tdoc, endAt: contestEndAt };
-        const statusDocs = await document.collStatus.find({
-            domainId,
-            docType: document.TYPE_CONTEST,
-            docId: tid,
-            startAt: { $exists: true },
-            paperFinalizedAt: { $exists: false },
-        }).toArray();
-        const controlDocs = await listParticipantControls(domainId, tid);
-        for (const status of statusDocs) {
-            if (!isExamPaperStarted(status) || isExamPaperFinalized(status)) continue;
-            const uid = typeof status.uid === 'number' ? status.uid : null;
-            const ctrl = uid !== null ? controlDocs.get(uid) : undefined;
-            participants.push({
-                roundState: 'open',
-                effectiveDeadline: examPaperPersonalEnd(formalDoc, status),
-                paused: ctrl?.paused === true,
-                networkWait: ctrl?.networkWait,
-            });
         }
     }
 
@@ -616,6 +691,288 @@ export async function computeContestAfterDeadlineState(
         now: at,
         participants,
     });
+}
+
+/** Check whether a single user still holds an active personal extension past `tdoc.endAt` (for `authorization.afterEnd = false`). */
+export async function hasActiveExtendedRoundForUser(
+    tdoc: Tdoc,
+    uid: number,
+    now = new Date(),
+): Promise<boolean> {
+    const at = assertValidNow(now);
+    const participation = require('./contest-participation') as typeof import('./contest-participation');
+    if (participation.getParticipationMode(tdoc) === 'team') return false;
+    const config = storedSetConfigOrNull(tdoc);
+    if (config) {
+        if (config.publication !== 'published' || !(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) {
+            return false;
+        }
+        const formalEnd = contestFormalEnd(tdoc);
+        const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
+        if (!roundsColl) return false;
+        const rounds = await roundsColl.find({
+            domainId: tdoc.domainId,
+            tid: tdoc.docId,
+            participantKey: participantKey(uid),
+        }).toArray();
+        return rounds.some((round) => isRoundActiveAt(config.settings, formalEnd, round, at));
+    }
+    if (tdoc.rule === 'exam' && tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())) {
+        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
+        if (!statusColl) return false;
+        const status = await statusColl.findOne({
+            domainId: tdoc.domainId,
+            docType: 30,
+            docId: tdoc.docId,
+            uid,
+        }) as Record<string, unknown> | null;
+        if (!status || !isExamPaperStarted(status) || isExamPaperFinalized(status)) return false;
+        const formalDoc = { ...tdoc, endAt: contestFormalEnd(tdoc) };
+        return at.getTime() < examPaperPersonalEnd(formalDoc, status).getTime();
+    }
+    return false;
+}
+
+const BLOCKING_FEEDBACK_KEYS = [
+    'afterDeadlineFeedbackOpened',
+    'freePracticeOpened',
+    'answersOpened',
+    'objectiveNewFeedbackOpened',
+    'codeNewFeedbackOpened',
+] as const;
+
+function pickBlockingFeedbackPatch(facts: FeedbackOpenedFacts): Partial<FeedbackOpenedFacts> {
+    const patch: Partial<FeedbackOpenedFacts> = {};
+    for (const key of BLOCKING_FEEDBACK_KEYS) {
+        if (facts[key]) patch[key] = true;
+    }
+    return patch;
+}
+
+function hasBlockingFeedbackPatch(patch: Partial<FeedbackOpenedFacts>): boolean {
+    return BLOCKING_FEEDBACK_KEYS.some((key) => patch[key] === true);
+}
+
+function hasUnlatchedFacts(existing: Partial<FeedbackOpenedFacts> | null | undefined, patch: Partial<FeedbackOpenedFacts>): boolean {
+    return BLOCKING_FEEDBACK_KEYS.some((key) => patch[key] === true && existing?.[key] !== true);
+}
+
+function deriveContestLevelFeedbackPatch(
+    tdoc: Tdoc,
+    afterDeadlineOpen: boolean,
+    now: Date,
+): Partial<FeedbackOpenedFacts> {
+    const config = storedSetConfigOrNull(tdoc);
+    const freePracticeEnabled = isFreePracticeConfigured(tdoc);
+    if (config) {
+        if (config.publication !== 'published') return {};
+        const derived = deriveFeedbackOpenedFacts({
+            feedback: config.settings.feedback,
+            roundClosedAt: null,
+            now,
+            contestAfterDeadlineOpen: afterDeadlineOpen,
+            freePracticeEnabled,
+            answersPublished: false,
+            answersAfterDeadlineEnabled: Boolean((tdoc as { answersAfterDeadline?: boolean }).answersAfterDeadline),
+        });
+        return pickBlockingFeedbackPatch(derived);
+    }
+    if (!afterDeadlineOpen) return {};
+    const patch: Partial<FeedbackOpenedFacts> = {};
+    if (tdoc.rule === 'exam' || tdoc.rule === 'oi' || tdoc.rule === 'ledo' || tdoc.rule === 'strictioi') {
+        patch.afterDeadlineFeedbackOpened = true;
+    }
+    if (freePracticeEnabled) patch.freePracticeOpened = true;
+    return patch;
+}
+
+/**
+ * Q4 / Q5 / Q13 / Q14 / Q16 / Q18 / X13:
+ * Unified runtime check for global after-deadline open state.
+ * When `open === true` and post-deadline feedback/practice has not yet been latched,
+ * re-evaluates and monotonically latches `contest.examFeedbackFacts` under `withContestEditBoundary`
+ * so concurrent `reopen_timeout_round`/`undo_hand_in` calls serialize strictly (never both open and reopen).
+ */
+export async function resolveContestAfterDeadlineState(
+    domainId: string,
+    tid: ObjectId,
+    now = new Date(),
+    preloadedTdoc?: Tdoc,
+    options: { latch?: boolean; insideEditBoundary?: boolean } = {},
+): Promise<ContestAfterDeadlineEvaluation> {
+    const at = assertValidNow(now);
+    const tdoc = preloadedTdoc ?? await (require('./contest') as typeof import('./contest')).get(domainId, tid);
+    if (tdoc.endAt === undefined || tdoc.endAt === null) {
+        return { open: false, bufferEndAt: at, blockingCount: 0, latestBlockingDeadline: null };
+    }
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) {
+        if (storedSetConfigOrNull(tdoc)?.publication === 'draft') {
+            return { open: false, bufferEndAt: at, blockingCount: 0, latestBlockingDeadline: null };
+        }
+    }
+    const contestEndAt = contestFormalEnd(tdoc);
+    const bufferEndAt = contestBufferEndAt(contestEndAt, bufferConfigOf(tdoc));
+    if (at.getTime() < bufferEndAt.getTime()) {
+        return { open: false, bufferEndAt, blockingCount: 0, latestBlockingDeadline: null };
+    }
+    const initial = await computeContestAfterDeadlineState(domainId, tid, at, tdoc);
+    if (!initial.open || options.latch === false) return initial;
+
+    const candidatePatch = deriveContestLevelFeedbackPatch(tdoc, true, at);
+    if (!hasBlockingFeedbackPatch(candidatePatch)) return initial;
+
+    const feedbackColl = getOptionalColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts');
+    if (!feedbackColl) return initial;
+    const existingDoc = await feedbackColl.findOne({ domainId, tid });
+    if (!hasUnlatchedFacts(existingDoc?.facts, candidatePatch)) return initial;
+
+    const confirmAndLatch = async (): Promise<ContestAfterDeadlineEvaluation> => {
+        const liveTdoc = await reloadLiveContestDoc(domainId, tid, tdoc);
+        const fresh = await computeContestAfterDeadlineState(domainId, tid, at, liveTdoc);
+        if (!fresh.open) return fresh;
+        const freshPatch = deriveContestLevelFeedbackPatch(liveTdoc, true, at);
+        if (hasBlockingFeedbackPatch(freshPatch)) {
+            await markContestFeedbackOpened(domainId, tid, freshPatch, at);
+            logger.info(
+                'exam_control after_deadline feedback latched domain=%s tid=%s facts=%j',
+                domainId,
+                tid.toHexString(),
+                Object.keys(freshPatch),
+            );
+        }
+        return fresh;
+    };
+
+    if (options.insideEditBoundary) return confirmAndLatch();
+    return withContestEditBoundary(domainId, tid, confirmAndLatch, 'write');
+}
+
+/**
+ * X13 / A22 / A23:
+ * Call INSIDE `withContestEditBoundary` BEFORE persisting settings changes.
+ * Latches any contest-level or per-round feedback/practice facts that were already open under `beforeTdoc`
+ * at `now` (even if zero students visited or timed-out rounds have not yet been settled), so hiding
+ * feedback or pushing deadlines forward cannot retroactively enable reopen/undo.
+ */
+export async function latchContestFeedbackBeforeSettingsChange(
+    domainId: string,
+    tid: ObjectId,
+    beforeTdoc: Tdoc,
+    now = new Date(),
+): Promise<void> {
+    const at = assertValidNow(now);
+    if (!(beforeTdoc.endAt instanceof Date) || Number.isNaN(beforeTdoc.endAt.getTime())) return;
+    const beforeConfig = storedSetConfigOrNull(beforeTdoc);
+    if (beforeConfig && beforeConfig.publication !== 'published') return;
+    if (!getOptionalColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts')) return;
+
+    const beforeFormalEnd = contestFormalEnd(beforeTdoc);
+    const beforeBufferEnd = contestBufferEndAt(beforeFormalEnd, bufferConfigOf(beforeTdoc));
+    const beforeAfterDeadlineOpen = at.getTime() >= beforeBufferEnd.getTime()
+        ? (await computeContestAfterDeadlineState(domainId, tid, at, beforeTdoc)).open
+        : false;
+    const beforeContestPatch = deriveContestLevelFeedbackPatch(beforeTdoc, beforeAfterDeadlineOpen, at);
+    if (hasBlockingFeedbackPatch(beforeContestPatch)) {
+        await markContestFeedbackOpened(domainId, tid, beforeContestPatch, at);
+        logger.info(
+            'exam_control feedback latched before settings change domain=%s tid=%s facts=%j',
+            domainId,
+            tid.toHexString(),
+            Object.keys(beforeContestPatch),
+        );
+    }
+
+    if (beforeConfig) {
+        const { objective, code } = beforeConfig.settings.feedback;
+        const objAfterRound = objective.reveal !== 'none' && objective.when === 'after_round';
+        const codeAfterRound = code.reveal !== 'none' && code.when === 'after_round';
+        if (objAfterRound || codeAfterRound) {
+            const formalEnd = contestFormalEnd(beforeTdoc);
+            const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
+            const roundDocs = roundsColl ? await roundsColl.find({ domainId, tid }).toArray() : [];
+            const ops: Array<{ updateOne: { filter: Record<string, unknown>; update: Record<string, unknown> } }> = [];
+            for (const round of roundDocs) {
+                const isClosedAtNow = round.state === 'closed'
+                    ? (!round.closedAt || round.closedAt.getTime() <= at.getTime())
+                    : at.getTime() >= roundEffectiveEnd(beforeConfig.settings, formalEnd, round).getTime();
+                if (!isClosedAtNow) continue;
+                const existingLatch = (round as { feedbackOpenedFacts?: Partial<FeedbackOpenedFacts> }).feedbackOpenedFacts;
+                const nextLatch: Partial<FeedbackOpenedFacts> = {
+                    ...(existingLatch ?? {}),
+                    ...(objAfterRound ? { objectiveNewFeedbackOpened: true } : {}),
+                    ...(codeAfterRound ? { codeNewFeedbackOpened: true } : {}),
+                };
+                const changed = (objAfterRound && existingLatch?.objectiveNewFeedbackOpened !== true)
+                    || (codeAfterRound && existingLatch?.codeNewFeedbackOpened !== true);
+                if (!changed) continue;
+                ops.push({
+                    updateOne: {
+                        filter: { _id: round._id, domainId, tid },
+                        update: { $set: { feedbackOpenedFacts: nextLatch } },
+                    },
+                });
+            }
+            if (roundsColl && ops.length) {
+                await roundsColl.bulkWrite(ops);
+                logger.info(
+                    'exam_control round feedback latched before settings change domain=%s tid=%s rounds=%d',
+                    domainId,
+                    tid.toHexString(),
+                    ops.length,
+                );
+            }
+        }
+    } else if (beforeTdoc.rule === 'exam' && examShowsVerdict(beforeTdoc)) {
+        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
+        if (!statusColl) return;
+        const statuses = await statusColl.find({
+            domainId,
+            docType: 30,
+            docId: tid,
+            paperFinalizedAt: { $exists: true },
+        }).toArray();
+        for (const status of statuses) {
+            const uid = typeof status.uid === 'number' ? status.uid : null;
+            if (uid === null) continue;
+            const roundNo = Math.max(1, examAttemptsUsed(status));
+            await markRoundFeedbackOpened(domainId, tid, uid, roundNo, { objectiveNewFeedbackOpened: true }, at);
+        }
+    }
+}
+
+/**
+ * X13 / A22 / A23:
+ * Call INSIDE `withContestEditBoundary` AFTER persisting settings changes.
+ * Immediately latches newly opened facts (e.g. `gradesReleased: true` or newly open `after_deadline`/`practice`)
+ * before releasing the edit boundary so queued reopen/undo actions observe the release monotonically.
+ */
+export async function latchContestFeedbackAfterSettingsChange(
+    domainId: string,
+    tid: ObjectId,
+    afterTdoc: Tdoc,
+    now = new Date(),
+): Promise<void> {
+    const at = assertValidNow(now);
+    if (!(afterTdoc.endAt instanceof Date) || Number.isNaN(afterTdoc.endAt.getTime())) return;
+    const afterConfig = storedSetConfigOrNull(afterTdoc);
+    if (afterConfig && afterConfig.publication !== 'published') return;
+    if (!getOptionalColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts')) return;
+
+    const afterFormalEnd = contestFormalEnd(afterTdoc);
+    const afterBufferEnd = contestBufferEndAt(afterFormalEnd, bufferConfigOf(afterTdoc));
+    const afterDeadlineOpen = at.getTime() >= afterBufferEnd.getTime()
+        ? (await computeContestAfterDeadlineState(domainId, tid, at, afterTdoc)).open
+        : false;
+    const afterContestPatch = deriveContestLevelFeedbackPatch(afterTdoc, afterDeadlineOpen, at);
+    if (hasBlockingFeedbackPatch(afterContestPatch)) {
+        await markContestFeedbackOpened(domainId, tid, afterContestPatch, at);
+        logger.info(
+            'exam_control feedback latched after settings change domain=%s tid=%s facts=%j',
+            domainId,
+            tid.toHexString(),
+            Object.keys(afterContestPatch),
+        );
+    }
 }
 
 function isFreePracticeConfigured(tdoc: Tdoc): boolean {
@@ -1244,7 +1601,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     && Boolean(latest.supplementPids?.length)
                     && afterCloseReason !== 'admin_force_hand_in';
 
-                const roundsColl = db.collection<import('./set-round').RoundDoc>('contest.rounds');
+                const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
 
                 if (input.action === 'pause') {
                     afterPaused = true;
@@ -1323,6 +1680,12 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         throw new ExamControlActionError('exam_control_no_round_to_reopen');
                     }
                     const afterDeadlineState = await computeContestAfterDeadlineState(input.domainId, input.tid, now, liveTdoc);
+                    if (afterDeadlineState.open) {
+                        const openPatch = deriveContestLevelFeedbackPatch(liveTdoc, true, now);
+                        if (hasBlockingFeedbackPatch(openPatch)) {
+                            await markContestFeedbackOpened(input.domainId, input.tid, openPatch, now);
+                        }
+                    }
                     const feedbackFacts = await resolveFeedbackFactsForRound({
                         domainId: input.domainId,
                         tid: input.tid,
@@ -1522,6 +1885,12 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         throw new ExamControlActionError('exam_control_no_round_to_reopen');
                     }
                     const afterDeadlineState = await computeContestAfterDeadlineState(input.domainId, input.tid, now, liveTdoc);
+                    if (afterDeadlineState.open) {
+                        const openPatch = deriveContestLevelFeedbackPatch(liveTdoc, true, now);
+                        if (hasBlockingFeedbackPatch(openPatch)) {
+                            await markContestFeedbackOpened(input.domainId, input.tid, openPatch, now);
+                        }
+                    }
                     const feedbackFacts = await resolveFeedbackFactsForRound({
                         domainId: input.domainId,
                         tid: input.tid,
@@ -1747,6 +2116,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
 }
 
 export async function apply(ctx: Context) {
+    boundDb = ctx.db as unknown as ExamControlDbLike;
     await ctx.db.ensureIndexes(
         controlsColl(),
         { key: { domainId: 1, tid: 1, uid: 1 }, unique: true, name: 'examControlIdentity' },

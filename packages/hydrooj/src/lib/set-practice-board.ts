@@ -1,11 +1,10 @@
-import { effectiveProblemKind, STATUS } from '@hydrooj/common';
+import { effectiveProblemKind, STATUS, type ContestAfterDeadlineEvaluation } from '@hydrooj/common';
 import type { Collection, ObjectId } from 'mongodb';
 import type { BaseUserDict, ProblemDict, RecordDoc, ScoreboardNode, ScoreboardRow, Tdoc } from '../interface';
 import * as contest from '../model/contest';
 import record from '../model/record';
 import { participantKey, scoringRoundPapers } from '../model/set-round';
 import user from '../model/user';
-import { effectiveLockoutWindow } from './contest-lockout';
 import { parsePracticeConfigObject } from './problem-config';
 import { canSubmitSetPractice, setPracticeAward } from './set-problem-fact';
 import { practicePaperFromRound } from './set-practice';
@@ -43,9 +42,15 @@ function displayedFormal(cell: ScoreboardNode, acm: boolean): Cell['formal'] {
 export async function attachPracticeScores(
     tdoc: Tdoc, rows: ScoreboardRow[], users: BaseUserDict | { accounts: ReadonlyMap<number, string> }, pdict: ProblemDict,
     scoringRounds: ReadonlyMap<number, ObjectId | null>,
+    options: { afterDeadline?: ContestAfterDeadlineEvaluation } = {},
 ) {
     const header = rows[0];
-    if (!header || !practicePurpose(tdoc) || new Date() < (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt)) return;
+    if (!header || !practicePurpose(tdoc)) return;
+    const afterDeadline = options.afterDeadline
+        ?? await (require('../model/exam-control') as typeof import('../model/exam-control')).resolveContestAfterDeadlineState(
+            tdoc.domainId, tdoc.docId, new Date(), tdoc, { latch: false },
+        );
+    if (!afterDeadline.open) return;
     const problems = new Map<number, number>();
     for (const [i, cell] of header.entries()) {
         if (cell.type !== 'problem') continue;

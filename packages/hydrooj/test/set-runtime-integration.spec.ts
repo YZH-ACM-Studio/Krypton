@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { rejects } from 'node:assert/strict';
-import { beforeEach, describe, it, type TestContext } from 'node:test';
+import { after as afterAll, beforeEach, describe, it, type TestContext } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, parseSetConfig, SET_EXPERIENCE_DEFAULTS, STATUS, type SetSettings } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
@@ -22,6 +22,7 @@ const originalLoad = Module._load;
 const contestPath = require.resolve('../src/model/contest.ts');
 const roundPath = require.resolve('../src/model/set-round.ts');
 const recordPath = require.resolve('../src/model/record.ts');
+const examControlPath = require.resolve('../src/model/exam-control.ts');
 const data = new Map<string, any[]>();
 const problems = new Map<number, any>();
 let storedContest: Tdoc;
@@ -132,7 +133,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (request === '../service/db' || request === './db') return { __esModule: true, default: { collection } };
     if (request === '../service/bus' || request === './bus') return { __esModule: true, default: { parallel: async () => {} } };
-    if ([contestPath, roundPath, recordPath].includes(parent?.filename)) {
+    if ([contestPath, roundPath, recordPath, examControlPath].includes(parent?.filename)) {
         if (request === '../service/db') return { __esModule: true, default: { collection } };
         if (request === '../service/bus') return { __esModule: true, default: { parallel: async () => {} } };
         if (request === './document') return docModel;
@@ -156,6 +157,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let contest: typeof import('../src/model/contest');
+let examControl: typeof import('../src/model/exam-control');
 let record: typeof import('../src/model/record').default;
 let drafts: typeof import('../src/model/paper-draft');
 let legacyStudentExports: typeof import('../src/lib/teach-student-export-legacy').legacyStudentExports;
@@ -163,12 +165,17 @@ try {
     global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
     contest = require(contestPath);
     require(roundPath);
+    examControl = require(examControlPath) as typeof import('../src/model/exam-control');
+    examControl.setExamControlDbForTest({ collection } as any);
     record = require(recordPath).default;
     drafts = require('../src/model/paper-draft');
     ({ legacyStudentExports } = require('../src/lib/teach-student-export-legacy'));
 } finally {
     Module._load = originalLoad;
 }
+afterAll(() => {
+    examControl.setExamControlDbForTest(null);
+});
 
 const student = { _id: 7, own: () => false, hasPerm: () => false, hasPriv: () => false };
 function setup(settings: Partial<SetSettings> = {}) {

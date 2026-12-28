@@ -69,9 +69,12 @@ export async function acceptPracticePretest(handler: Handler, tid: ObjectId, pid
     if (code.length > (SystemModel.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
     const domainId = handler.domain._id;
     const uid = handler.user._id;
+    const preTdoc = await contest.get(domainId, tid);
+    const { resolveContestAfterDeadlineState } = require('../model/exam-control') as typeof import('../model/exam-control');
+    await resolveContestAfterDeadlineState(domainId, tid, new Date(), preTdoc);
     return withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, `u:${uid}`, async () => {
         const tdoc = await contest.get(domainId, tid);
-        const paper = await requirePracticePaper(handler, tdoc, pid);
+        const paper = await requirePracticePaper(handler, tdoc, pid, { latch: false });
         if (paperKey !== paper.key) throw new ValidationError('paperKey');
         if (storedSetConfigOrNull(tdoc)?.settings.experience?.allowSelfTest === false) throw new ProblemNotAllowPretestError('pretest');
         const { doc } = await readProblem(domainId, pid);
@@ -99,7 +102,7 @@ export function practiceResult(tdoc: Tdoc, rdoc: RecordDoc) {
     const binding = rdoc.setPractice;
     if (!binding || !binding.tid.equals(tdoc.docId) || rdoc.domainId !== tdoc.domainId) throw new Error('set_practice_record_binding');
     const cfg = storedSetConfigOrNull(tdoc);
-    const visible = cfg ? getSetResultVisibility(cfg.settings, binding, { now: new Date(), endAt: tdoc.endAt, roundClosedAt: tdoc.endAt }).details
+    const visible = cfg ? getSetResultVisibility(cfg.settings, binding, { now: new Date(), endAt: tdoc.endAt, roundClosedAt: tdoc.endAt, afterDeadlineOpen: true }).details
         : examShowsVerdict(tdoc) && (binding.judged || homeworkShowsObjectiveVerdict(tdoc));
     return { rid: rdoc._id.toHexString(), pid: rdoc.pid, status: rdoc.status,
         score: rdoc.judgeAt ? rdoc.score : null, done: !!rdoc.judgeAt,
@@ -130,6 +133,9 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
     const submittedLang = raw.lang;
     const submittedPaperKey = raw.paperKey;
     const participant = `u:${uid}`;
+    const preTdoc = await contest.get(domainId, tid);
+    const { resolveContestAfterDeadlineState } = require('../model/exam-control') as typeof import('../model/exam-control');
+    await resolveContestAfterDeadlineState(domainId, tid, new Date(), preTdoc);
     let freshlyInserted = false;
     const rid = await withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
         const existing = await record.coll.findOne({ domainId, uid, 'setPractice.tid': tid, 'setPractice.operationId': operationId });
@@ -142,7 +148,7 @@ export async function acceptPractice(handler: Handler, tid: ObjectId, pid: numbe
         }
         if (code.length > (SystemModel.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
         const tdoc = await contest.get(domainId, tid);
-        const paper = await requirePracticePaper(handler, tdoc, pid);
+        const paper = await requirePracticePaper(handler, tdoc, pid, { latch: false });
         if (submittedPaperKey !== paper.key) throw new ValidationError('paperKey', null, localizedErrorText`正式计分卷已变更，请重新打开补题。`);
         const { doc } = await readProblem(domainId, pid);
         const fact = practiceCode(doc, code, submittedLang, tdoc, handler.domain);

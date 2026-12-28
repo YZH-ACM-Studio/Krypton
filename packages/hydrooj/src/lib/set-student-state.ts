@@ -1,5 +1,6 @@
 import {
-    planRoundEntry, readStoredSetConfig, scoreboardRoundMaximum, selectRound, type SetProblemFact,
+    formalSetEnd, planRoundEntry, readStoredSetConfig, resolveRoundCloseReason, roundEffectiveEnd, scoreboardRoundMaximum, selectRound,
+    type ContestAfterDeadlineEvaluation, type SetProblemFact,
 } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
 import type { Tdoc } from '../interface';
@@ -8,9 +9,10 @@ import RecordModel from '../model/record';
 import { getOfficialAnswers, participantKey, settleParticipantRounds, type RoundDoc } from '../model/set-round';
 import { withSetParticipantBoundary } from './set-participant-boundary';
 import { loadPaperProblemFacts, loadSetProblemFacts } from './set-paper-facts';
-import { getSetResultVisibility } from './set-result-visibility';
+import { getSetResultVisibility, isRoundActiveAt } from './set-result-visibility';
 import type { DraftFacts, JournalFacts, SetWorkspaceInput } from './set-workspace';
 import { createSetPermissionReader } from './set-permissions';
+import { resolveContestAfterDeadline } from './contest-correction';
 
 export interface SavedAnswerView {
     pid: number;
@@ -34,6 +36,8 @@ function answerBody(value: unknown): Record<string, string | string[]> {
 
 export interface LoadSetStudentStateOptions {
     includeJournalAndResult?: boolean;
+    afterDeadline?: ContestAfterDeadlineEvaluation;
+    latchAfterDeadline?: boolean;
 }
 
 /** Load formal answers once for both the workspace and the save/reload response. */
@@ -45,8 +49,14 @@ export async function loadSetStudentState(
     options: LoadSetStudentStateOptions = {},
 ) {
     const includeJournalAndResult = options.includeJournalAndResult ?? true;
+    // Resolve and latch global after-deadline open state BEFORE acquiring participant boundary
+    // so contest-edit-boundary -> participant-boundary lock order is never inverted.
+    const afterDeadline = options.afterDeadline ?? await resolveContestAfterDeadline(tdoc.domainId, tdoc.docId, now, tdoc, {
+        latch: options.latchAfterDeadline ?? true,
+    });
     return withSetParticipantBoundary(tdoc.domainId, tdoc.docId, participantKey(uid, teamId), async () => {
         const config = readStoredSetConfig(tdoc);
+        const formalEnd = formalSetEnd(config.settings.late, tdoc.endAt);
         const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
         const permissions = await permissionsFor(config);
         const rounds = await settleParticipantRounds(tdoc.domainId, tdoc.docId, uid, teamId, now);
@@ -67,7 +77,12 @@ export async function loadSetStudentState(
         const visibility = (source: RoundDoc, pid: number) => {
             const fact = problemFacts.get(pid);
             if (!fact) throw new TypeError('set_round_problem_missing');
-            return getSetResultVisibility(config.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: source.closedAt });
+            return getSetResultVisibility(config.settings, fact, {
+                now,
+                endAt: tdoc.endAt,
+                roundClosedAt: source.closedAt,
+                afterDeadlineOpen: afterDeadline.open,
+            });
         };
         const answers: SavedAnswerView[] = [];
         const drafts = new Map<number, DraftFacts>();
@@ -102,7 +117,9 @@ export async function loadSetStudentState(
             }
         }
         const canStart = planRoundEntry(config.settings, { beginAt: tdoc.beginAt, endAt: tdoc.endAt, now }, rounds);
-        const inaccessible = permissions?.problems === 'hidden' || (permissions?.afterEnd === false && now >= tdoc.endAt);
+        const studentHasActiveRound = round ? isRoundActiveAt(config.settings, formalEnd, round, now) : false;
+        const inaccessible = permissions?.problems === 'hidden'
+            || (permissions?.afterEnd === false && now >= tdoc.endAt && !studentHasActiveRound);
         const showScore = includeJournalAndResult
             && !inaccessible
             && !config.settings.experience?.hideTotalScore
@@ -124,8 +141,18 @@ export async function loadSetStudentState(
                 for (const [pid, fact] of paperFacts) rawMaxByPid.set(pid, fact.rawMax);
             }
         }
+        const hasPendingSupplement = Boolean(
+            round
+            && round.state === 'closed'
+            && Array.isArray(round.supplementPids)
+            && round.supplementPids.length > 0
+            && resolveRoundCloseReason(round.closeReason) !== 'admin_force_hand_in',
+        );
+        const effectiveDeadlineAt = round?.effectiveDeadlineAt ? roundEffectiveEnd(config.settings, formalEnd, round) : undefined;
         const officialRound: SetWorkspaceInput['officialRound'] = round ? {
             id: round._id.toHexString(), roundNo: round.roundNo, startedAt: round.startedAt, closedAt: round.closedAt,
+            ...(effectiveDeadlineAt ? { effectiveDeadlineAt } : {}),
+            ...(hasPendingSupplement ? { hasPendingSupplement: true as const } : {}),
             ...(round.legacy?.scoreLocked ? { scoreLocked: true } : {}),
         } : null;
         return {
@@ -137,6 +164,8 @@ export async function loadSetStudentState(
             drafts,
             journal,
             officialRound,
+            afterDeadlineOpen: afterDeadline.open,
+            afterDeadlineAt: afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt,
             canRetakeRound: !!round && round.state === 'closed' && canStart.action === 'open',
             officialResult: includeJournalAndResult ? {
                 score: showScore ? selected.total : null,
@@ -157,6 +186,7 @@ export function setWorkspaceState(state: Awaited<ReturnType<typeof loadSetStuden
         officialRound: state?.officialRound ?? null,
         canRetakeRound: state?.canRetakeRound ?? false,
         officialResult: state?.officialResult ?? { score: null, accepted: null, showScore: false },
+        ...(state ? { afterDeadlineOpen: state.afterDeadlineOpen, afterDeadlineAt: state.afterDeadlineAt } : {}),
     };
 }
 

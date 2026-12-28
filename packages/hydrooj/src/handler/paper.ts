@@ -64,9 +64,12 @@ import { readParticipantRound } from '../model/set-round';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import {
     allowsPostContestView,
-    canUsePostContestPractice,
     getPostContestPracticeState,
+    hasActiveExtendedRound,
     isPostContestPracticeRule,
+    resolveCanUsePostContestPractice,
+    resolveContestAfterDeadline,
+    resolvePostContestPracticeState,
 } from '../lib/contest-correction';
 import { decideContainerVisibility } from '../lib/container-visibility';
 import { assertCourseExamWatchGate } from '../lib/course-exam-gate';
@@ -502,7 +505,7 @@ function validatePaperRegionSubmission(
 async function hideAssignUnlessPostContest(domainId: string, tdoc: any, user: any) {
     const tsdoc = await contest.getStatus(domainId, tdoc.docId, user._id);
     await decideContainerVisibility(domainId, tdoc, user);
-    if (!canUsePostContestPractice(tdoc, tsdoc)) await hideAssignRestrictedContest(domainId, tdoc, user);
+    if (!await resolveCanUsePostContestPractice(tdoc, tsdoc, new Date(), { latch: false })) await hideAssignRestrictedContest(domainId, tdoc, user);
     return tsdoc;
 }
 
@@ -634,7 +637,7 @@ class PaperBaseHandler extends Handler {
         contest.requirePublishedForStudent(this.tdoc, isAdminBypass);
         this.tsdoc = await contest.getStatus(authoritativeDomainId, tid, this.user._id);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
-        if (!canUsePostContestPractice(this.tdoc, this.tsdoc)) {
+        if (!await resolveCanUsePostContestPractice(this.tdoc, this.tsdoc, new Date(), { latch: false })) {
             await hideAssignRestrictedContest(authoritativeDomainId, this.tdoc, this.user);
         }
         // ── Krypton: client-required gate ────────────────────────────
@@ -941,11 +944,12 @@ async function ensureExamModeAccess(handler: Handler | ConnectionHandler, domain
     }
     let tsdoc = await contest.getStatus(domainId, tid, handler.user._id);
     await decideContainerVisibility(domainId, tdoc, handler.user);
-    if (!canUsePostContestPractice(tdoc, tsdoc)) await hideAssignRestrictedContest(domainId, tdoc, handler.user);
+    const postContestPracticeEligible = await resolveCanUsePostContestPractice(tdoc, tsdoc, new Date(), { latch: false });
+    if (!postContestPracticeEligible) await hideAssignRestrictedContest(domainId, tdoc, handler.user);
     if (!isAdminBypass && vg?.effectiveContestAccess) {
         const result = await vg.effectiveContestAccess(domainId, tdoc, handler.user._id, sessionKey);
         if (!result.ok) {
-            if (result.reason === 'scope_miss' && !canUsePostContestPractice(tdoc, tsdoc)) {
+            if (result.reason === 'scope_miss' && !postContestPracticeEligible) {
                 throw new ContestNotFoundError(domainId, tid);
             }
             if (result.reason !== 'scope_miss') throw new PermissionError(PERM.PERM_ATTEND_CONTEST);
@@ -1164,10 +1168,21 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const submitByKind = this.tdoc.allowSubmitByKind === true;
         const showRanking = (await contest.canShowScoreboardForUser.call(this, this.tdoc, true));
         const canClarify = this.tsdoc?.attend === 1 && contest.isOngoing(this.tdoc);
-        const practice = getPostContestPracticeState(this.tdoc, this.tsdoc, now);
+        const afterDeadline = await resolveContestAfterDeadline(domainId, this.tid, now, this.tdoc, {
+            latch: !this.examPaperAdminPreview,
+        });
+        const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
+        const practice = getPostContestPracticeState(this.tdoc, this.tsdoc, now, {
+            afterDeadlineOpen: afterDeadline.open,
+            afterDeadlineAt,
+        });
+        const studentHasActiveRound = contest.isDone(this.tdoc, this.tsdoc) && !this.examPaperAdminPreview
+            ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
+            : false;
         const postContestViewClosed = contest.isDone(this.tdoc, this.tsdoc)
             && !allowsPostContestView(this.tdoc)
-            && !this.examPaperAdminPreview;
+            && !this.examPaperAdminPreview
+            && !studentHasActiveRound;
         const draftFacts = paperDraftFacts(canViewPaper ? await this.readLegacyExamDrafts() : []);
         const messages = workspaceMessages(await contest.getMultiClarification(domainId, this.tid, this.user._id),
             this.user._id, this.tdoc.rule, workspaceProblemRows);
@@ -1212,6 +1227,8 @@ class PaperLayoutHandler extends PaperBaseHandler {
             canAttend: false,
             canUnrank: false,
             canShowScoreboard: showRanking,
+            afterDeadlineOpen: afterDeadline.open,
+            afterDeadlineAt,
             postContestPracticeOpen: practice.open,
             postContestViewClosed,
             virtualAvailable: false,
@@ -1250,9 +1267,17 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const now = new Date();
         const mode: SetWorkspace['mode'] = this.examPaperAdminPreview ? 'preview'
             : await boundPaperClientSession(this) ? 'client' : 'browser';
-        const postContestViewClosed = mode !== 'preview' && (this.clientOnlyView || (now >= this.tdoc.endAt && !allowsPostContestView(this.tdoc)));
+        const afterDeadline = await resolveContestAfterDeadline(domainId, this.tid, now, this.tdoc, {
+            latch: mode !== 'preview',
+        });
+        const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
+        const studentHasActiveRound = mode !== 'preview' && !this.clientOnlyView && now >= this.tdoc.endAt
+            ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
+            : false;
+        const postContestViewClosed = mode !== 'preview'
+            && (this.clientOnlyView || (now >= this.tdoc.endAt && !allowsPostContestView(this.tdoc) && !studentHasActiveRound));
         const official = mode === 'preview' || postContestViewClosed ? null
-            : await loadSetStudentState(this.tdoc, this.user._id, this.officialTeam?.teamId, now);
+            : await loadSetStudentState(this.tdoc, this.user._id, this.officialTeam?.teamId, now, { afterDeadline });
         const pids: number[] = mode === 'preview' ? this.tdoc.pids : official?.pids ?? [];
         const edition = await workspaceEdition(this.tdoc, this.user._id, this.tsdoc, official?.round, pids);
         const pdict = await this.getProblemDict(pids);
@@ -1287,7 +1312,10 @@ class PaperLayoutHandler extends PaperBaseHandler {
             && mode === 'browser'
             && official?.round != null
             && (!official.permissions || (official.permissions.afterEnd && official.permissions.problems === 'answer'))
-            && getPostContestPracticeState(this.tdoc, this.tsdoc, now).eligible;
+            && getPostContestPracticeState(this.tdoc, this.tsdoc, now, {
+                afterDeadlineOpen: afterDeadline.open,
+                afterDeadlineAt,
+            }).eligible;
         const workspace = buildSetWorkspace({
             kind, tdoc: this.tdoc, tsdoc: this.tsdoc, now, mode, problems,
             ...setWorkspaceState(official), paperFacts: null,
@@ -2000,10 +2028,15 @@ function rewriteContestDescriptionFiles(content: string, prefix: string): string
     return content.replace(/\(file:\/\//g, `(${prefix}`).replace(/="file:\/\//g, `="${prefix}`);
 }
 
-function homeworkStatementsOpen(tdoc: any, tsdoc: { attend?: number; startAt?: Date | null } | null, manager: boolean): boolean {
+function homeworkStatementsOpen(
+    tdoc: any,
+    tsdoc: { attend?: number; startAt?: Date | null } | null,
+    manager: boolean,
+    studentHasActiveRound = false,
+): boolean {
     if (contest.isNotStarted(tdoc)) return manager;
     if (!tsdoc?.attend && !contest.isDone(tdoc)) return manager;
-    if (contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !manager) return false;
+    if (contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !manager && !studentHasActiveRound) return false;
     const hours = tdoc.duration;
     const timed = typeof hours === 'number' && Number.isFinite(hours) && hours > 0;
     if (timed && !contest.isDone(tdoc, tsdoc) && !(tsdoc?.startAt instanceof Date)) return false;
@@ -2011,6 +2044,7 @@ function homeworkStatementsOpen(tdoc: any, tsdoc: { attend?: number; startAt?: D
 }
 
 async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, tid: ObjectId, tdoc: any) {
+    const now = new Date();
     const tsdoc = await contest.getStatus(domainId, tid, handler.user._id);
     const isAdminBypass = handler.user.own(tdoc)
         || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST)
@@ -2019,7 +2053,10 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
         throw new ContestClientFinishedError();
     }
     const manager = canManageWorkspaceContainer(handler.user, tdoc);
-    const open = homeworkStatementsOpen(tdoc, tsdoc, manager);
+    const studentHasActiveRound = contest.isDone(tdoc, tsdoc) && !manager && !isAdminBypass
+        ? await hasActiveExtendedRound(tdoc, handler.user._id, now)
+        : false;
+    const open = homeworkStatementsOpen(tdoc, tsdoc, manager, studentHasActiveRound);
     const pids = (Array.isArray(tdoc.pids) ? tdoc.pids : []).filter((pid: unknown): pid is number => (
         typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0
     ));
@@ -2041,9 +2078,8 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
     const projected = open ? await projectAndAbsolutizeStudentPdict(handler, pdict, tdoc.docId, false, edition) : {};
     const rows = edition.pids.filter((pid) => pdict[pid]).map((pid) => workspaceProblemInput(pid, pdict[pid], edition.views));
     const problems = await scoreWorkspaceProblems(ProblemModel, domainId, tdoc, rows);
-    const now = new Date();
     const showRanking = (await contest.canShowScoreboardForUser.call(handler, tdoc, true));
-    const postContestViewClosed = contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !manager;
+    const postContestViewClosed = contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !manager && !studentHasActiveRound;
     const activeCollaborator = !isAdminBypass && !manager
         && await isActiveTeachCollaboratorForContestDoc(domainId, handler.user._id, tdoc);
     const homeworkFormalEnd = formalPaperDoc(tdoc).endAt instanceof Date && !Number.isNaN(formalPaperDoc(tdoc).endAt.getTime())
@@ -2183,7 +2219,7 @@ class ExamModeEntryHandler extends Handler {
             this.response.redirect = this.url('paper_layout', { tid });
             return;
         }
-        if (!boundClient && redirectEndedProgrammingWorkspace(this, tdoc, tsdoc, tid, isAdminBypass)) return;
+        if (!boundClient && await redirectEndedProgrammingWorkspace(this, tdoc, tsdoc, tid, isAdminBypass)) return;
 
         // Before the start time, the client workspace may be open for check-in,
         // but students must not receive problem ids/titles in the bootstrap JSON.
@@ -2211,9 +2247,21 @@ class ExamModeEntryHandler extends Handler {
         const canManage = canManageWorkspaceContainer(this.user, tdoc);
         const showRanking = (await contest.canShowScoreboardForUser.call(this, tdoc, true));
         const canClarify = tsdoc?.attend === 1 && contest.isOngoing(tdoc);
+        const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, tid, now, tdoc, {
+            latch: !isAdminBypass && !previewMode,
+        });
+        const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
         const ended = tdoc.endAt instanceof Date && now >= tdoc.endAt;
-        const practiceOpen = ended ? getPostContestPracticeState(tdoc, tsdoc, now).open : false;
-        const postContestViewClosed = contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !isAdminBypass;
+        const practiceOpen = ended
+            ? getPostContestPracticeState(tdoc, tsdoc, now, {
+                afterDeadlineOpen: afterDeadline.open,
+                afterDeadlineAt,
+            }).open
+            : false;
+        const studentHasActiveRound = contest.isDone(tdoc, tsdoc) && !isAdminBypass
+            ? await hasActiveExtendedRound(tdoc, this.user._id, now)
+            : false;
+        const postContestViewClosed = contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !isAdminBypass && !studentHasActiveRound;
         const examModeFormalEnd = formalPaperDoc(tdoc).endAt instanceof Date && !Number.isNaN(formalPaperDoc(tdoc).endAt.getTime())
             ? formalPaperDoc(tdoc).endAt
             : null;
@@ -2347,12 +2395,16 @@ function bounceExamOverview(handler: any, tid: ObjectId): true {
     return true;
 }
 
-function redirectEndedProgrammingWorkspace(handler: Handler, tdoc: any, tsdoc: any, tid: ObjectId, isAdminBypass: boolean): boolean {
-    if (isAdminBypass || !isPostContestPracticeRule(tdoc?.rule) || !(tdoc?.endAt instanceof Date) || new Date() < tdoc.endAt) {
+async function redirectEndedProgrammingWorkspace(handler: Handler, tdoc: any, tsdoc: any, tid: ObjectId, isAdminBypass: boolean): Promise<boolean> {
+    const now = new Date();
+    if (isAdminBypass || !isPostContestPracticeRule(tdoc?.rule) || !(tdoc?.endAt instanceof Date) || now < tdoc.endAt) {
         return false;
     }
-    const practice = getPostContestPracticeState(tdoc, tsdoc);
-    const lockoutPending = practice.availableAt instanceof Date && new Date() < practice.availableAt;
+    if (await hasActiveExtendedRound(tdoc, handler.user._id, now)) {
+        return false;
+    }
+    const practice = await resolvePostContestPracticeState(tdoc, tsdoc, now, { latch: false });
+    const lockoutPending = practice.availableAt instanceof Date && now < practice.availableAt;
     if (!practice.open) {
         if (!practice.closedBySetting || lockoutPending) throw new ContestNotLiveError(tid);
         if (!allowsPostContestView(tdoc)) {
@@ -2384,7 +2436,7 @@ class ExamModeProblemListHandler extends ContestProblemListHandler {
             bounceExamOverview(this, tid);
             return;
         }
-        if (redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, tid, isAdminBypass)) return;
+        if (await redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, tid, isAdminBypass)) return;
         await super.get(authoritativeDomainId, tid);
         await decorateExamMode(this, this.tdoc, 'problems', 'contest_problemlist.html', previewMode, teamContext);
     }
@@ -2443,7 +2495,7 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
             this.response.redirect = `/exam-mode/${tid.toHexString()}`;
             return;
         }
-        if (redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, tid, isAdminBypass)) return;
+        if (await redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, tid, isAdminBypass)) return;
         await super._prepare(authoritativeDomainId, pid, tid);
     }
 
@@ -2529,7 +2581,7 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
             this.response.redirect = `/exam-mode/${tid.toHexString()}`;
             return;
         }
-        if (redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, tid, isAdminBypass)) return;
+        if (await redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, tid, isAdminBypass)) return;
         await super._prepare(authoritativeDomainId, pid, tid);
     }
 
@@ -2589,7 +2641,7 @@ class ExamModeRecordListHandler extends RecordListHandler {
             bounceExamOverview(this, contestId);
             return;
         }
-        if (!boundClient && redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;
+        if (!boundClient && await redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;
         // The exam list is this contest and this user. Ignore the public list's
         // all / allDomain / stat switches so a student cannot widen the query.
         await super.get(

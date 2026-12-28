@@ -724,7 +724,7 @@ describe('detail gates and old list redirects', { concurrency: false }, () => {
 
     it('places decideContainerVisibility before each post-contest practice check in paper.ts', () => {
         const source = readFileSync(join(__dirname, '../src/handler/paper.ts'), 'utf8');
-        const marker = 'canUsePostContestPractice(';
+        const marker = 'resolveCanUsePostContestPractice(';
         const missing: string[] = [];
         let from = 0;
         let count = 0;

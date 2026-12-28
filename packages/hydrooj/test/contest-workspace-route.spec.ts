@@ -849,12 +849,22 @@ const paperPassthrough = new Set([
     '@hydrooj/utils',
 ]);
 
+const examEntryCalls: Array<{ domainId: string; tid: ObjectId; uid: number }> = [];
+const examControlStub = {
+    async assertParticipantCanOpenRound() { return undefined; },
+    async assertParticipantCanWrite() { return undefined; },
+    async recordExamParticipantEntry(domainId: string, tid: ObjectId, uid: number) {
+        examEntryCalls.push({ domainId, tid, uid });
+    },
+};
+
 function contestLoadStub(request: string): unknown {
     if (request === '../model/builtin') return undefined;
     if (request === '../lib/set-basic-edit') return {};
     if (request === '../context') return { Context: class ContextStub {}, Service: class ServiceStub {} };
     if (request === '../lib/course-exam-gate' || request === './course-exam-gate') return { async assertCourseExamWatchGate() { return undefined; } };
     if (request === '../model/contest') return contestStub;
+    if (request === '../model/exam-control') return examControlStub;
     if (request === '../model/set-round') return roundStub;
     if (request === '../model/record') return recordStub;
     if (request === '../model/system') return { get: () => 128 * 1024 };
@@ -872,6 +882,7 @@ function contestLoadStub(request: string): unknown {
 function paperLoadStub(request: string): unknown {
     if (paperPassthrough.has(request)) return undefined;
     if (request === '../model/contest') return contestStub;
+    if (request === '../model/exam-control') return examControlStub;
     if (request === '../model/set-round') return roundStub;
     if (request === '../model/system') return { get: () => 128 * 1024 };
     if (request === '../model/contest-team') return contestTeamStub;
@@ -1338,6 +1349,7 @@ beforeEach(() => {
     storedRecords = [];
     savedCode = null;
     codeInserts = 0;
+    examEntryCalls.length = 0;
     bindVigil();
 });
 
@@ -3291,5 +3303,56 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(nonAttendeeWs?.urls?.practice, 'non-attendee practice url').to.equal(null);
         const visiblePids = (nonAttendeeWs?.groups ?? []).flatMap((group) => (group.items ?? []).map((item) => item.pid));
         expect(visiblePids, 'non-attendee visible pids').to.deep.equal([PROBLEM_PID]);
+    });
+
+    it('records genuine browser exam entry on ContestDetailHandler.get only for eligible students on open contests', async () => {
+        const tid = new ObjectId();
+        const student = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+        const teacher = makeUser(1, [PERM.PERM_EDIT_CONTEST]);
+
+        // 1. Open running ACM contest entered by ordinary student -> records entry once
+        const openDoc = makeContest({
+            docId: tid,
+            rule: 'acm',
+            entryMode: 'open',
+            beginAt: at(-HOUR),
+            endAt: at(HOUR),
+        });
+        const openDetail = bindDetail(student, openDoc, { attend: 1 });
+        await openDetail.__prepare(DOMAIN, tid);
+        await openDetail.get(DOMAIN, tid);
+        expect(examEntryCalls).to.have.length(1);
+        expect(examEntryCalls[0].uid).to.equal(CLIENT_UID);
+
+        // 2. Teacher preview on open contest -> does NOT record entry
+        examEntryCalls.length = 0;
+        const previewDetail = bindDetail(teacher, openDoc, null);
+        await previewDetail.__prepare(DOMAIN, tid);
+        await previewDetail.get(DOMAIN, tid);
+        expect(examEntryCalls).to.have.length(0);
+
+        // 3. Client-required contest opened in ordinary browser -> does NOT record entry
+        examEntryCalls.length = 0;
+        const clientReqDoc = makeContest({ ...openDoc, entryMode: 'client_required' });
+        const clientOnlyDetail = bindDetail(student, clientReqDoc, { attend: 1 });
+        await clientOnlyDetail.__prepare(DOMAIN, tid);
+        await clientOnlyDetail.get(DOMAIN, tid);
+        expect(examEntryCalls).to.have.length(0);
+
+        // 4. Open contest requiring invitation code without attend -> does NOT record entry
+        examEntryCalls.length = 0;
+        const inviteDoc = makeContest({ ...openDoc, _code: 'SECRET' });
+        const inviteDetail = bindDetail(student, inviteDoc, null);
+        await inviteDetail.__prepare(DOMAIN, tid);
+        await inviteDetail.get(DOMAIN, tid);
+        expect(examEntryCalls).to.have.length(0);
+
+        // 5. Ended contest browsed by non-started student -> does NOT record entry
+        examEntryCalls.length = 0;
+        const endedDoc = makeContest({ ...openDoc, beginAt: at(-3 * HOUR), endAt: at(-HOUR) });
+        const endedDetail = bindDetail(student, endedDoc, null);
+        await endedDetail.__prepare(DOMAIN, tid);
+        await endedDetail.get(DOMAIN, tid);
+        expect(examEntryCalls).to.have.length(0);
     });
 });

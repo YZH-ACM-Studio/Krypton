@@ -1,7 +1,7 @@
-import { beforeEach, describe, it } from 'node:test';
+import { after, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig } from '@hydrooj/common';
+import { createDraftConfig, evaluateContestAfterDeadline, type ParticipantAfterDeadlineFact } from '@hydrooj/common';
 
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
 const { PERM, PRIV } = require('../src/model/builtin');
@@ -9,8 +9,33 @@ const { NotAssignedError } = require('../src/error');
 const Module = require('module');
 const original = Module._load;
 let doc: any, actor: any, status: any, selected: ObjectId | null, accepted: boolean, member: boolean;
+let blockingParticipants: ParticipantAfterDeadlineFact[] = [];
 const first = new ObjectId(); const last = new ObjectId();
 let reads: string[];
+const examControlId = require.resolve('../src/model/exam-control.ts');
+const prevExamControl = require.cache[examControlId];
+require.cache[examControlId] = {
+    id: examControlId,
+    filename: examControlId,
+    loaded: true,
+    exports: {
+        resolveContestAfterDeadlineState: async (_d: string, _tid: ObjectId, now: Date, tdoc: any) =>
+            evaluateContestAfterDeadline({
+                contestEndAt: tdoc.endAt,
+                bufferConfig: {
+                    entryMode: tdoc.entryMode,
+                    clientLoginBlockAfterMinutes: tdoc.clientLoginBlockAfterMinutes,
+                    postExamBufferMinutes: tdoc.postExamBufferMinutes,
+                },
+                now,
+                participants: blockingParticipants,
+            }),
+    },
+} as NodeModule;
+after(() => {
+    if (prevExamControl) require.cache[examControlId] = prevExamControl;
+    else delete require.cache[examControlId];
+});
 Module._load = function (name, parent, ...args) {
     if (parent?.filename.endsWith('/lib/set-practice.ts')) {
         if (name === '../model/contest') return { getStatus: async () => status };
@@ -49,6 +74,7 @@ beforeEach(() => {
     accepted = true;
     member = true;
     reads = [];
+    blockingParticipants = [];
     (global.Hydro.model as any).vigilguard = { clientSessionKeyFromSession: (s) => s.key || 'normal', currentClientSession: async (key) => key === 'bound' ? { active: true } : null };
 });
 describe('post-deadline practice access', () => {
@@ -96,6 +122,19 @@ describe('post-deadline practice access', () => {
         assert.equal((await practicePaperFor(actor, doc, end))?.key, 'fixed');
         doc.rule = 'exam'; assert.equal(await practicePaperFor(actor, doc, end), null);
         status = { startAt: doc.beginAt.toISOString() }; assert.deepEqual((await practicePaperFor(actor, doc, end))?.pids, [1, 2]);
+    });
+    it('waits for web postExamBufferMinutes and active extended participants before opening practice', async () => {
+        doc.entryMode = 'open';
+        doc.postExamBufferMinutes = 10;
+        assert.equal(await practicePaperFor(actor, doc, end), null);
+        assert.equal(await practicePaperFor(actor, doc, new Date(+end + 10 * 60_000 - 1)), null);
+        assert.deepEqual(await practicePaperFor(actor, doc, new Date(+end + 10 * 60_000)), { key: 'fixed', pids: [1, 2] });
+
+        // Active extended student blocks everyone until their deadline passes (A04/A06)
+        blockingParticipants = [{ roundState: 'open', effectiveDeadline: new Date(+end + 20 * 60_000) }];
+        assert.equal(await practicePaperFor(actor, doc, new Date(+end + 10 * 60_000)), null);
+        assert.equal(await practicePaperFor(actor, doc, new Date(+end + 20 * 60_000 - 1)), null);
+        assert.deepEqual(await practicePaperFor(actor, doc, new Date(+end + 20 * 60_000)), { key: 'fixed', pids: [1, 2] });
     });
     it('fails closed when participationMode is team even if practice flags are present', async () => {
         doc.participationMode = 'team';

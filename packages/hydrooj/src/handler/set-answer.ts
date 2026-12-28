@@ -24,6 +24,10 @@ import { Handler } from '../service/server';
 
 const logger = new Logger('set-answer');
 
+function examControlModel() {
+    return require('../model/exam-control') as typeof import('../model/exam-control');
+}
+
 function requestBody(handler: Handler): Record<string, unknown> {
     if (!isRecord(handler.request.body)) throw new ValidationError('body');
     return handler.request.body;
@@ -182,7 +186,10 @@ class SetRoundSaveHandler extends SetRoundHandler {
         const { loaded, round, saved } = result;
         await withSetParticipantBoundary(loaded.domainId, tid, participantKey(loaded.uid, loaded.contestTeamId), async () => {
             await persistProjection(loaded, round._id);
-            const state = await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, undefined, { includeJournalAndResult: false });
+            const state = await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, undefined, {
+                includeJournalAndResult: false,
+                latchAfterDeadline: false,
+            });
             // A retry acknowledges its own round, never a newer round's answers.
             const matchingDrafts = state.round?._id.equals(round._id)
                 && Object.entries(saved.versions).every(([pid, version]) => state.answers.find((answer) => answer.pid === Number(pid))?.version === version);
@@ -193,6 +200,9 @@ class SetRoundSaveHandler extends SetRoundHandler {
 
 class SetRoundAnswersHandler extends SetRoundHandler {
     async get() {
+        const now = new Date();
+        const preTdoc = await contest.get(this.domain._id, this.routeId());
+        const afterDeadline = await examControlModel().resolveContestAfterDeadlineState(this.domain._id, preTdoc.docId, now, preTdoc);
         return this.run(false, async (loaded) => {
             const requested = this.args?.feedbackPid;
             if (requested !== undefined) {
@@ -206,13 +216,16 @@ class SetRoundAnswersHandler extends SetRoundHandler {
                 const fact = (await loadSetProblemFacts(ProblemModel, loaded.domainId, [pid])).get(pid);
                 if (!fact?.judged) throw new ValidationError('feedbackPid');
                 const feedback = getSetResultVisibility(loaded.config.settings, fact, {
-                    now: new Date(), endAt: loaded.tdoc.endAt, roundClosedAt: round.closedAt,
+                    now, endAt: loaded.tdoc.endAt, roundClosedAt: round.closedAt, afterDeadlineOpen: afterDeadline.open,
                 });
                 this.response.body = { pid, roundId: round._id.toHexString(), feedback };
                 return;
             }
             this.response.body = setAnswerResponse(
-                await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, undefined, { includeJournalAndResult: false }),
+                await loadSetStudentState(loaded.tdoc, loaded.uid, loaded.contestTeamId, now, {
+                    includeJournalAndResult: false,
+                    afterDeadline,
+                }),
             );
         });
     }

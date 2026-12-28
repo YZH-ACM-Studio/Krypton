@@ -461,6 +461,13 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         };
     }
     if (request === '../model/contest') return contestStub;
+    if (request === '../model/exam-control') {
+        return {
+            async recordExamParticipantEntry() {
+                return undefined;
+            },
+        };
+    }
     if (parent?.filename.endsWith('/lib/issued-workspace.ts') && request === './issued-paper') {
         return { loadIssuedViews: async (_doc: unknown, versions: Record<number, string>, pids: number[]) => {
             expect(pids).to.deep.equal([FILL_PID]);

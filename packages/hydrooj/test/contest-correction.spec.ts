@@ -249,6 +249,41 @@ describe('post-contest practice eligibility', () => {
         expect(contestMembershipUsesContainerFace(contestDoc({ allowPostContestView: false }), { attend: 0 }, false, endAt)).to.equal(false);
     });
 
+    it('keeps open web contests closed through configured postExamBufferMinutes and respects afterDeadlineOpen override', () => {
+        const tdoc = contestDoc({ entryMode: 'open', postExamBufferMinutes: 15 });
+        const beforeBufferEnd = new Date(endAt.getTime() + 15 * 60_000 - 1);
+        const atBufferEnd = new Date(endAt.getTime() + 15 * 60_000);
+        expect(getPostContestPracticeState(tdoc, { attend: 1 }, endAt)).to.deep.include({ open: false, eligible: false });
+        expect(getPostContestPracticeState(tdoc, { attend: 1 }, beforeBufferEnd)).to.deep.include({ open: false, eligible: false });
+        expect(getPostContestPracticeState(tdoc, { attend: 1 }, atBufferEnd)).to.deep.include({ open: true, eligible: true });
+        expect(getPostContestPracticeState(tdoc, { attend: 1 }, atBufferEnd).availableAt).to.deep.equal(atBufferEnd);
+
+        // Extended student blocking afterDeadlineOpen keeps practice & hidden statements closed past buffer
+        const extendedAt = new Date(endAt.getTime() + 30 * 60_000);
+        const blocked = getPostContestPracticeState(tdoc, { attend: 1 }, atBufferEnd, { afterDeadlineOpen: false, afterDeadlineAt: extendedAt });
+        expect(blocked).to.deep.include({ open: false, eligible: false });
+        expect(blocked.availableAt).to.deep.equal(extendedAt);
+        const hidden = { canManageContest: false, canViewDirectly: false, subjective: false };
+        expect(
+            resolvePostContestProblemMode(
+                contestDoc({ allowPostContestPractice: false }),
+                { attend: 1 },
+                hidden,
+                atBufferEnd,
+                { afterDeadlineOpen: false, afterDeadlineAt: extendedAt },
+            ),
+        ).to.equal('none');
+        expect(
+            contestMembershipUsesContainerFace(
+                contestDoc({ allowPostContestPractice: false }),
+                { attend: 1 },
+                false,
+                atBufferEnd,
+                { afterDeadlineOpen: false, afterDeadlineAt: extendedAt },
+            ),
+        ).to.equal(false);
+    });
+
     it('allows post-contest public viewing but excludes subjective correction', () => {
         expect(
             resolvePostContestProblemMode(

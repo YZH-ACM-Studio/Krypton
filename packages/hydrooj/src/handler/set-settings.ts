@@ -55,6 +55,10 @@ import { saveContestVisibility } from './contest';
 
 const logger = new Logger('set-settings');
 
+function examControlModel() {
+    return require('../model/exam-control') as typeof import('../model/exam-control');
+}
+
 const AUDIENCE_KEYS = [
     'participantScopeMode',
     'participantGroupIds',
@@ -578,10 +582,12 @@ class SetSettingsHandler extends Handler {
                 ...bufferOptions,
                 ...(token ? { statusRecalcToken: token } : {}),
             };
-            if (changes.legacyDeadline.revision !== before.revision || Object.keys(bufferOptions).length > 0 || Object.keys(contestOptions).length > 0) {
-                await this.writeSettings(loaded, legacyPatch);
-            }
             const savedLegacyDoc: Tdoc = { ...loaded.tdoc, ...legacyPatch };
+            if (changes.legacyDeadline.revision !== before.revision || Object.keys(bufferOptions).length > 0 || Object.keys(contestOptions).length > 0) {
+                await examControlModel().latchContestFeedbackBeforeSettingsChange(loaded.domainId, loaded.id, loaded.tdoc, now);
+                await this.writeSettings(loaded, legacyPatch);
+                await examControlModel().latchContestFeedbackAfterSettingsChange(loaded.domainId, loaded.id, savedLegacyDoc, now);
+            }
             logger.info(
                 'legacy deadline updated domain=%s tid=%s mode=%s revision=%d buffer=%j options=%j',
                 loaded.domainId,
@@ -800,7 +806,20 @@ class SetSettingsHandler extends Handler {
                   }
                 : {}),
         };
+        const shouldLatchBefore = beforeConfig.publication === 'published';
+        const shouldLatchAfter = result.setConfig.publication === 'published';
+        if (shouldLatchBefore) {
+            await examControlModel().latchContestFeedbackBeforeSettingsChange(loaded.domainId, loaded.id, loaded.tdoc, now);
+        }
         await this.writeSettings(loaded, patch, editOptions);
+        const savedDoc: Tdoc = {
+            ...candidate,
+            ...patch,
+            ...(participationChanged ? { participationRevision: (loaded.tdoc.participationRevision ?? 0) + 1 } : {}),
+        };
+        if (shouldLatchAfter) {
+            await examControlModel().latchContestFeedbackAfterSettingsChange(loaded.domainId, loaded.id, savedDoc, now);
+        }
         if (participationChanged && parsedAudience?.participationMode === 'individual') {
             if (existingTeamBatchId) {
                 const contestTeamBatch = require('../model/contest-team-batch') as typeof import('../model/contest-team-batch');
@@ -812,11 +831,6 @@ class SetSettingsHandler extends Handler {
                 });
             }
         }
-        const savedDoc: Tdoc = {
-            ...candidate,
-            ...patch,
-            ...(participationChanged ? { participationRevision: (loaded.tdoc.participationRevision ?? 0) + 1 } : {}),
-        };
         if (needsRecalc) await contest.recalcConfiguredSet(savedDoc);
         const activeTeamCount = await loadActiveTeamCount(loaded.domainId, loaded.id, getParticipationMode(savedDoc));
         logger.info(

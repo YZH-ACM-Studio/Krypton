@@ -19,7 +19,7 @@ import {
     ValidationError,
 } from '../error';
 import { RecordDoc, Tdoc } from '../interface';
-import { canAccessPostContestPracticeRecord, canUsePostContestPractice } from '../lib/contest-correction';
+import { canAccessPostContestPracticeRecord, resolveCanUsePostContestPractice } from '../lib/contest-correction';
 import {
     concealHomeworkObjectiveFromStudent,
     concealObjectiveRecord,
@@ -38,7 +38,7 @@ import { assertSetParticipation } from '../lib/set-participation-access';
 import { hintOverrideFor } from '../lib/set-hint-overrides';
 import { isJudgedSetStatus } from '../lib/set-judged-attempts';
 import { canUseSetCapability, isSetManager } from '../lib/set-permissions';
-import { projectLiveExamRecord } from '../lib/exam-live-record';
+import { isLegacyHintsReleased, projectLiveExamRecord } from '../lib/exam-live-record';
 import { canViewVirtualContestRecord, isVirtualAttemptOpen } from '../lib/virtual-contest';
 import { buildPersonalPracticeRecordQuery } from '../lib/contest-problem-status';
 import { buildExamModeRecordCodePayload, shouldUseLiveClientRecordCodeOnly } from '../lib/exam-mode-record';
@@ -91,6 +91,17 @@ import {
 import { assertHomeworkAccessOrHide, ContestDetailBaseHandler, hideAssignRestrictedContest } from './contest';
 
 const logger = new Logger('record-handler');
+
+function resolveAfterDeadlineState(
+    domainId: string,
+    tid: ObjectId,
+    now: Date,
+    tdoc: Tdoc,
+    options?: { latch?: boolean },
+) {
+    const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+    return examControl.resolveContestAfterDeadlineState(domainId, tid, now, tdoc, options);
+}
 const INTERNAL_RECORD_FIELDS = ['scoreCancellation', 'setCodeOperation', 'setAutoSaveId', 'setAutoSaveHash'] as const;
 const NON_CONTEST_RECORD_SENTINELS = [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY];
 const SCORE_ACTION_PROBLEM_PROJECTION = [
@@ -407,9 +418,10 @@ function sameRecordPolicy(previous: Tdoc, latest: Tdoc) {
     return isEqual(omit(previous, 'attend'), omit(latest, 'attend'));
 }
 
-function recordFeedbackWindow(tdoc?: Tdoc) {
+function recordFeedbackWindow(tdoc?: Tdoc, afterDeadlineOpen?: boolean) {
     const now = Date.now();
     if (tdoc?.beginAt && now < tdoc.beginAt.getTime()) return 'upcoming';
+    if (afterDeadlineOpen !== undefined) return afterDeadlineOpen ? 'ended' : 'open';
     return tdoc?.endAt && now >= tdoc.endAt.getTime() ? 'ended' : 'open';
 }
 
@@ -567,8 +579,14 @@ function formalHintSet(rdoc: RecordDoc, tdoc?: Tdoc) {
         && rdoc.contest.equals(tdoc.docId) && !rdoc.virtualAttemptId ? tdoc : null;
 }
 
-function hintsReleased(tdoc: Tdoc | undefined, immediateVerdict: boolean, status?: Awaited<ReturnType<typeof contest.getStatus>>) {
-    return !tdoc || !!tdoc.setConfig || immediateVerdict || contest.isDone(tdoc, status);
+function hintsReleased(
+    tdoc: Tdoc | undefined,
+    immediateVerdict: boolean,
+    status?: Awaited<ReturnType<typeof contest.getStatus>>,
+    afterDeadlineOpen?: boolean,
+) {
+    if (!tdoc || tdoc.setConfig || immediateVerdict) return true;
+    return isLegacyHintsReleased(tdoc, immediateVerdict, contest.isDone(tdoc, status), status, { afterDeadlineOpen });
 }
 
 function hasJudgedCases(rdoc: RecordDoc) {
@@ -614,6 +632,7 @@ async function canViewRecordCode(params: {
     teamRecordAccess: boolean;
     canShowRecordForUser?: boolean;
     hasRealContestRecord?: boolean;
+    afterDeadlineOpen?: boolean;
 }): Promise<boolean> {
     const { handler, rdoc, tdoc, tsdoc, selfStatus, contextualProblemAccess, teamRecordAccess } = params;
     const actor = handler.user;
@@ -633,7 +652,14 @@ async function canViewRecordCode(params: {
             const showRecord = params.canShowRecordForUser ?? (await contest.canShowRecordForUser.call(handler, tdoc));
             canView ||= showRecord;
         }
-        if (contest.getParticipationMode(tdoc) !== 'team' && tdoc.allowViewCode && contest.isDone(tdoc)) {
+        const contestEndedForCode = contest.isDone(tdoc)
+            && (
+                params.afterDeadlineOpen === undefined
+                || !(tdoc.endAt instanceof Date)
+                || Date.now() < tdoc.endAt.getTime()
+                || params.afterDeadlineOpen
+            );
+        if (contest.getParticipationMode(tdoc) !== 'team' && tdoc.allowViewCode && contestEndedForCode) {
             const status = tsdoc !== undefined ? tsdoc : await contest.getStatus(rdoc.domainId, tdoc.docId, actor._id);
             canView ||= !!status?.attend;
         }
@@ -765,7 +791,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                 virtualAttemptPids = attempt.snapshot.pids;
                 q = { virtualAttemptId: attempt._id, uid: canManage && uidOrName ? q.uid : attempt.uid };
             } else {
-                postContestPracticeActive = practice && canUsePostContestPractice(tdoc, this.tsdoc);
+                postContestPracticeActive = practice && await resolveCanUsePostContestPractice(tdoc, this.tsdoc);
                 if (practice && !postContestPracticeActive) throw new PermissionError(PERM.PERM_VIEW_RECORD);
                 if (postContestPracticeActive) {
                     if (!pid || all || allDomain || (q.uid !== undefined && q.uid !== this.user._id)) {
@@ -828,7 +854,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                         pid: pdoc.docId,
                         actorUid: this.user._id,
                         recordUid: this.user._id,
-                    })
+                    }, new Date(), { afterDeadlineOpen: true })
                 ) {
                     throw new PermissionError(PERM.PERM_VIEW_RECORD);
                 }
@@ -928,14 +954,20 @@ export class RecordListHandler extends ContestDetailBaseHandler {
             !virtual &&
             shouldProjectRecord(this.user, this.tdoc, mainContestAccess, 'list')
         ) {
+            const listNow = new Date();
+            const listAfterDeadline = await resolveAfterDeadlineState(this.tdoc.domainId, this.tdoc.docId, listNow, this.tdoc);
             if (rdocs.length) {
+                const preload = { now: listNow, afterDeadlineOpen: listAfterDeadline.open };
                 rdocs = typeof contest.applyProjectionBatch === 'function'
-                    ? await contest.applyProjectionBatch(this.tdoc, rdocs, this.user)
-                    : await Promise.all(rdocs.map((i) => contest.applyProjection(this.tdoc, i, this.user)));
+                    ? await contest.applyProjectionBatch(this.tdoc, rdocs, this.user, preload)
+                    : await Promise.all(rdocs.map((i) => contest.applyProjection(this.tdoc, i, this.user, preload)));
             }
             if (this.tdoc.rule === 'exam') {
                 const kinds = await loadHomeworkProblemKinds(this.tdoc.domainId, rdocs.map((item) => item.pid));
-                rdocs = rdocs.map((item) => projectLiveExamRecord(this.tdoc, item, kinds.get(item.pid) ?? null));
+                rdocs = rdocs.map((item) => projectLiveExamRecord(this.tdoc, item, kinds.get(item.pid) ?? null, {
+                    now: listNow,
+                    afterDeadlineOpen: listAfterDeadline.open,
+                }));
             }
         }
         // Score-only projections withhold status. Keep a canceled or ignored
@@ -1113,6 +1145,8 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             if (!this.args.tid || !this.tdoc || realContestRecord) throw new PermissionError(PERM.PERM_VIEW_RECORD);
             const ordinaryRecord = this.rdoc.contest === undefined;
             const pretestRecord = this.rdoc.contest instanceof ObjectId && record.RECORD_PRETEST.equals(this.rdoc.contest);
+            const practiceNow = new Date();
+            const practiceAfterDeadline = await resolveAfterDeadlineState(this.tdoc.domainId, this.tdoc.docId, practiceNow, this.tdoc);
             if (
                 (!ordinaryRecord && !pretestRecord) ||
                 this.rdoc.hackTarget !== undefined ||
@@ -1122,7 +1156,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
                     pid: this.rdoc.pid,
                     actorUid: this.user._id,
                     recordUid: this.rdoc.uid,
-                })
+                }, practiceNow, { afterDeadlineOpen: practiceAfterDeadline.open })
             ) {
                 throw new PermissionError(PERM.PERM_VIEW_RECORD);
             }
@@ -1224,6 +1258,8 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             rdoc = { ...rdoc, ...omit(await record.collHistory.findOne({ _id: rev }), ['_id']), progress: null };
         }
         let detailContestAccess: ResolvedTeachAccess | null = null;
+        const detailNow = new Date();
+        let detailAfterDeadlineOpen: boolean | undefined;
         if (isVerifyRecord(rdoc.contest)) {
             assertVerifyRecordVisible(rdoc, this.user, false);
         } else if (rdoc.contest?.toString().startsWith('0'.repeat(23))) {
@@ -1242,8 +1278,13 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
                 (await contest.canShowSelfRecordForUser.call(this, this.tdoc, true)) && (teamContestRecord ? this.teamRecordAccess : rdoc.uid === this.user._id);
             if (!canView) throw new PermissionError(rid);
             this.args.tid = this.tdoc.docId;
-            if (shouldProjectRecord(this.user, this.tdoc, detailContestAccess, 'details')) {
-                rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user);
+            const shouldProject = shouldProjectRecord(this.user, this.tdoc, detailContestAccess, 'details');
+            detailAfterDeadlineOpen = (await resolveAfterDeadlineState(this.tdoc.domainId, this.tdoc.docId, detailNow, this.tdoc, { latch: shouldProject })).open;
+            if (shouldProject) {
+                rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user, {
+                    now: detailNow,
+                    afterDeadlineOpen: detailAfterDeadlineOpen,
+                });
                 this.rdoc = rdoc;
             }
         }
@@ -1280,6 +1321,9 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             user.getById(domainId, rdoc.uid),
         ]);
 
+        if (this.tdoc && detailAfterDeadlineOpen === undefined && !this.virtualAttempt && !this.postContestPracticeRecordAccess) {
+            detailAfterDeadlineOpen = (await resolveAfterDeadlineState(this.tdoc.domainId, this.tdoc.docId, detailNow, this.tdoc, { latch: false })).open;
+        }
         const canViewCode = await canViewRecordCode({
             handler: this,
             rdoc,
@@ -1288,6 +1332,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             selfStatus: self?.status,
             contextualProblemAccess,
             teamRecordAccess: this.teamRecordAccess,
+            afterDeadlineOpen: detailAfterDeadlineOpen,
         });
         if (
             download &&
@@ -1338,10 +1383,10 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             rdoc = concealObjectiveRecord(rdoc);
         }
         if (this.tdoc && !canSeeConcealedHomework && !this.user.own(this.tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
-            rdoc = projectLiveExamRecord(this.tdoc, rdoc, kind);
+            rdoc = projectLiveExamRecord(this.tdoc, rdoc, kind, { now: detailNow, afterDeadlineOpen: detailAfterDeadlineOpen });
         }
         const testHints = formalCases && !this.contestPretestRecordAccess && !virtualAttemptOpen
-            && hintsReleased(this.tdoc, immediateVerdict, this.tsdoc)
+            && hintsReleased(this.tdoc, immediateVerdict, this.tsdoc, detailAfterDeadlineOpen)
             ? await recordTestHints(rdoc, this.tdoc, this.user, problemViewContext)
             : {};
         const responseRdoc = formatRecordJudgeMessages(omit(rdoc, INTERNAL_RECORD_FIELDS), this.translate.bind(this));
@@ -1566,7 +1611,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             if (this.tdoc.setConfig && !practice && !pretest) await assertSetRecordAccess(this, this.tdoc);
             await hideLoadedContest(domainId, this.tdoc, this.user);
             this.practiceTsdoc = practice ? await contest.getStatus(domainId, tid, this.user._id) : undefined;
-            this.practice = practice && canUsePostContestPractice(this.tdoc, this.practiceTsdoc);
+            this.practice = practice && await resolveCanUsePostContestPractice(this.tdoc, this.practiceTsdoc);
             if (practice && !this.practice) throw new PermissionError(PERM.PERM_VIEW_RECORD);
             if (this.practice) this.practiceTid = tid.toHexString();
             else if (pretest || (await contest.canShowScoreboardForUser.call(this, this.tdoc, true)) || this.tdoc.setConfig || this.tdoc.rule === 'exam') this.tid = tid.toHexString();
@@ -1856,17 +1901,25 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         const canViewSet = !this.noTemplate && !this.pretest && problemTdoc?.setConfig && !isSetManager(problemTdoc, this.user)
             ? await canUseSetCapability(problemTdoc, this.user, 'view') : undefined;
         if (this.disposed) return;
+        const policyNow = new Date();
+        const afterDeadlineOpen = activeTdoc
+            ? (await resolveAfterDeadlineState(activeTdoc.domainId, activeTdoc.docId, policyNow, activeTdoc, { latch: project })).open
+            : undefined;
+        if (this.disposed) return;
         return {
-            activeTdoc, eligible, canViewSet, isSetConfigLive, project, window: recordFeedbackWindow(activeTdoc),
+            activeTdoc, eligible, canViewSet, isSetConfigLive, project,
+            afterDeadlineOpen,
+            window: recordFeedbackWindow(activeTdoc, afterDeadlineOpen),
             canSeeActiveRecords: !!(access?.canViewGrades || access?.canViewCode || access?.canGrade),
             canRejudge: !!access?.canRejudgeRecords,
         };
     }
 
-    private projectSetRecords(tdoc: Tdoc, records: RecordDoc[]) {
+    private projectSetRecords(tdoc: Tdoc, records: RecordDoc[], afterDeadlineOpen?: boolean) {
+        const preload = afterDeadlineOpen !== undefined ? { afterDeadlineOpen } : undefined;
         return typeof contest.applyProjectionBatch === 'function'
-            ? contest.applyProjectionBatch(tdoc, records, this.user)
-            : Promise.all(records.map((rdoc) => contest.applyProjection(tdoc, rdoc, this.user)));
+            ? contest.applyProjectionBatch(tdoc, records, this.user, preload)
+            : Promise.all(records.map((rdoc) => contest.applyProjection(tdoc, rdoc, this.user, preload)));
     }
 
     private async sendListBatch(batch: RecordDoc[]) {
@@ -1939,13 +1992,14 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             const sourceRecords = eligible.map((rdoc) => pick(rdoc, visibleFields) as RecordDoc);
             let projectedRecords = sourceRecords;
             if (project && isSetConfigLive) {
-                projectedRecords = await this.projectSetRecords(activeTdoc, sourceRecords);
+                projectedRecords = await this.projectSetRecords(activeTdoc, sourceRecords, current.afterDeadlineOpen);
                 if (this.disposed) return;
             } else if (project && activeTdoc) {
+                const preload = current.afterDeadlineOpen !== undefined ? { afterDeadlineOpen: current.afterDeadlineOpen } : undefined;
                 projectedRecords = await Promise.all(
                     projectedRecords.map((rdoc) =>
                         rdoc.contest?.toString() !== '0'.repeat(24)
-                            ? contest.applyProjection(activeTdoc, rdoc, this.user)
+                            ? contest.applyProjection(activeTdoc, rdoc, this.user, preload)
                             : rdoc,
                     ),
                 );
@@ -1972,6 +2026,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                 }
             }
 
+            const afterDeadlineOpen = current.afterDeadlineOpen;
             const payloads = await Promise.all(
                 projectedRecords.map(async (rdoc) => {
                     if (this.disposed) return;
@@ -1984,7 +2039,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                     }
                     if (activeTdoc && needsLiveExam) {
                         const kind = problemKinds.get(visibleRecord.pid);
-                        if (kind) visibleRecord = projectLiveExamRecord(activeTdoc, visibleRecord, kind);
+                        if (kind) visibleRecord = projectLiveExamRecord(activeTdoc, visibleRecord, kind, { afterDeadlineOpen });
                     }
                     const ridHex = visibleRecord._id.toHexString();
                     if (this.pretest) {
@@ -2010,7 +2065,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             if (live) {
                 // Hold the entire batch while templates render. Membership is not part of the contest document.
                 const checkRound = project && sourceRecords.some((rdoc) => rdoc.setRoundId) && hasRoundFeedback(activeTdoc);
-                const roundChanged = checkRound && !isEqual(projectedRecords, await this.projectSetRecords(activeTdoc, sourceRecords));
+                const roundChanged = checkRound && !isEqual(projectedRecords, await this.projectSetRecords(activeTdoc, sourceRecords, current.afterDeadlineOpen));
                 if (this.disposed) return;
                 const latest = await this.readListPolicy(batch, live);
                 if (!latest || this.disposed) return;
@@ -2108,6 +2163,10 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             const tsdoc = await contest.getStatus(domainId, tid, this.user._id);
             const ordinaryRecord = rdoc.contest === undefined;
             const pretestRecord = rdoc.contest instanceof ObjectId && record.RECORD_PRETEST.equals(rdoc.contest);
+            const connPracticeNow = new Date();
+            const connPracticeAfterDeadline = this.tdoc
+                ? await resolveAfterDeadlineState(this.tdoc.domainId, this.tdoc.docId, connPracticeNow, this.tdoc)
+                : null;
             if (
                 !this.tdoc ||
                 (!ordinaryRecord && !pretestRecord) ||
@@ -2118,7 +2177,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
                     pid: rdoc.pid,
                     actorUid: this.user._id,
                     recordUid: rdoc.uid,
-                })
+                }, connPracticeNow, { afterDeadlineOpen: connPracticeAfterDeadline?.open ?? false })
             ) {
                 throw new PermissionError(PERM.PERM_VIEW_RECORD);
             }
@@ -2176,6 +2235,9 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             ),
             problem.getStatus(domainId, rdoc.pid, this.user._id),
         ]);
+        const prepAfterDeadlineOpen = this.tdoc && realContestRecord
+            ? (await resolveAfterDeadlineState(this.tdoc.domainId, this.tdoc.docId, new Date(), this.tdoc, { latch: false })).open
+            : undefined;
         this.canViewCode = await canViewRecordCode({
             handler: this,
             rdoc,
@@ -2184,6 +2246,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             contextualProblemAccess,
             teamRecordAccess: this.teamRecordAccess,
             hasRealContestRecord: realContestRecord,
+            afterDeadlineOpen: prepAfterDeadlineOpen,
         });
 
         if (!pdoc) throw new PermissionError(PERM.PERM_VIEW_PROBLEM_HIDDEN);
@@ -2268,6 +2331,10 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         const codeOnly = !!policy?.codeOnly;
         const selfStatus = policy && this.user.hasPerm(PERM.PERM_READ_RECORD_CODE_ACCEPT)
             ? (await problem.getStatus(source.domainId, source.pid, this.user._id))?.status : undefined;
+        const policyNow = new Date();
+        const afterDeadlineOpen = tdoc
+            ? (await resolveAfterDeadlineState(tdoc.domainId, tdoc.docId, policyNow, tdoc, { latch: !!policy?.project })).open
+            : undefined;
         const canViewCode = policy ? await canViewRecordCode({
             handler: this,
             rdoc: source,
@@ -2277,6 +2344,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             teamRecordAccess: teamAccess,
             canShowRecordForUser: policy.details,
             hasRealContestRecord: true,
+            afterDeadlineOpen,
         }) : this.canViewCode;
         const canSeeHomework = Boolean(access?.canViewGrades || access?.canViewCode || access?.canGrade || access?.canRejudgeRecords
             || (tdoc && canManageTeachContainer(this.user, 'homework', tdoc)));
@@ -2285,12 +2353,14 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         let showHints = false;
         if (formal && this.noTemplate && !codeOnly && canViewProblem && hasJudgedCases(source)) {
             const immediate = homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc));
-            const status = !formal.setConfig && !immediate && formal.duration
+            const status = !formal.setConfig && !immediate && (formal.duration || formal.rule === 'exam')
                 ? await contest.getStatus(formal.domainId, formal.docId, this.user._id) : undefined;
-            showHints = hintsReleased(formal, immediate, status);
+            showHints = hintsReleased(formal, immediate, status, afterDeadlineOpen);
         }
         return {
-            teamAccess, codeOnly, canViewCode, canSeeHomework, canViewProblem, showHints, window: recordFeedbackWindow(tdoc),
+            teamAccess, codeOnly, canViewCode, canSeeHomework, canViewProblem, showHints,
+            afterDeadlineOpen,
+            window: recordFeedbackWindow(tdoc, afterDeadlineOpen),
             project: !!policy?.project,
             canRejudge: !!access?.canRejudgeRecords,
         };
@@ -2323,7 +2393,9 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     ) {
         let rdoc = projected;
         if (policy.project && !tdoc.setConfig && tdoc.rule === 'exam') {
-            rdoc = projectLiveExamRecord(tdoc, rdoc, this.pdoc ? effectiveProblemKind(this.pdoc) : null);
+            rdoc = projectLiveExamRecord(tdoc, rdoc, this.pdoc ? effectiveProblemKind(this.pdoc) : null, {
+                afterDeadlineOpen: policy.afterDeadlineOpen,
+            });
         }
         const canRejudge = !policy.codeOnly
             && await canRejudgeOrCancelRecord(String(this.domain?._id || this.args.domainId || rdoc.domainId), this.user, rdoc, tdoc);
@@ -2374,8 +2446,9 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         let current = await this.readDetailPolicy(source, live, superseded);
         for (let attempt = 0; current; attempt++) {
             const { tdoc, policy } = current;
+            const projectionPreload = policy.afterDeadlineOpen !== undefined ? { afterDeadlineOpen: policy.afterDeadlineOpen } : undefined;
             // Legacy ACM and OI remove fields in place. Keep the event intact for deadline retries.
-            const projected = policy.project ? await contest.applyProjection(tdoc, { ...source }, this.user) : source;
+            const projected = policy.project ? await contest.applyProjection(tdoc, { ...source }, this.user, projectionPreload) : source;
             if (superseded()) return;
             const payload = await this.detailPayload(projected, tdoc, policy, superseded);
             if (!payload || superseded()) return;
@@ -2387,7 +2460,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             // Group membership, client state and personal deadlines change independently of the set.
             // A retry may have no test cases left, but its verdict still needs the same final check.
             const checkRound = policy.project && source.setRoundId && hasRoundFeedback(tdoc);
-            const roundChanged = checkRound && !isEqual(projected, await contest.applyProjection(tdoc, { ...source }, this.user));
+            const roundChanged = checkRound && !isEqual(projected, await contest.applyProjection(tdoc, { ...source }, this.user, projectionPreload));
             if (superseded()) return;
             const latest = await this.readDetailPolicy(source, live, superseded);
             if (!latest) return;

@@ -1,7 +1,7 @@
-import { beforeEach, describe, it } from 'node:test';
+import { after, beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, type OfficialAnswer } from '@hydrooj/common';
+import { createDraftConfig, roundEffectiveEnd, SET_DEFAULT_PERMISSIONS, type OfficialAnswer, type SetSettings } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
 import type { RoundDoc } from '../src/model/set-round';
 import type { SetWorkspace } from '../src/lib/set-workspace';
@@ -12,9 +12,35 @@ const originalLoad = Module._load;
 let rows: RoundDoc[];
 let answers: OfficialAnswer[];
 let tdoc: Tdoc;
+let afterDeadlineOpen = false;
+let studentGroupIds: ObjectId[] = [];
 const problems = new Map<number, object>();
 const records = [{ pid: 2, status: 1 }];
+const examControlId = require.resolve('../src/model/exam-control.ts');
+const prevExamControl = require.cache[examControlId];
+require.cache[examControlId] = {
+    id: examControlId,
+    filename: examControlId,
+    loaded: true,
+    exports: {
+        resolveContestAfterDeadlineState: async (_d: string, _tid: ObjectId, _now: Date, doc: Tdoc) => ({
+            open: afterDeadlineOpen,
+            bufferEndAt: doc.endAt,
+            blockingCount: afterDeadlineOpen ? 0 : 1,
+            latestBlockingDeadline: null,
+        }),
+        isRoundActiveAt: (settings: SetSettings, formalEnd: Date, round: RoundDoc | null, now: Date) =>
+            Boolean(round && round.state === 'open' && now < roundEffectiveEnd(settings, formalEnd, round)),
+    },
+} as NodeModule;
+after(() => {
+    if (prevExamControl) require.cache[examControlId] = prevExamControl;
+    else delete require.cache[examControlId];
+});
 Module._load = function load(request: string, parent: NodeModule, main: boolean) {
+    if (parent.filename.endsWith('/set-permissions.ts') && request === '../service/student-directory') {
+        return { studentDirectory: () => ({ findStudentByUserId: async () => ({ groupIds: studentGroupIds }) }) };
+    }
     if (parent.filename.endsWith('/set-student-state.ts')) {
         if (request === '../model/set-round') {
             return { participantKey: (uid: number) => `u:${uid}`, settleParticipantRounds: async () => rows, getOfficialAnswers: async () => answers };
@@ -52,6 +78,8 @@ beforeEach(() => {
         status: 1, judgeResult: { q1: 'correct' } }];
     problems.set(1, { problemKind: 'single', config: { maxScore: 100, type: 'objective', answers: { q1: ['PRIVATE-ANSWER', 100] } } });
     problems.set(2, { problemKind: 'programming', config: { maxScore: 100, type: 'default' } });
+    afterDeadlineOpen = false;
+    studentGroupIds = [];
 });
 
 describe('formal workspace and reload projection', () => {
@@ -105,6 +133,40 @@ describe('formal workspace and reload projection', () => {
             error = caught;
         }
         expect(error).to.be.instanceOf(Error);
+    });
+    it('keeps after_deadline feedback concealed past endAt until afterDeadlineOpen turns true and preserves extended active round under afterEnd=false', async () => {
+        const pastEnd = new Date(Date.now() - 60_000);
+        tdoc.endAt = pastEnd;
+        tdoc.setConfig.settings.feedback.objective = { when: 'after_deadline', reveal: 'full' };
+        tdoc.setConfig.settings.feedback.code = { when: 'immediate', reveal: 'verdict', afterDeadline: 'full' };
+        rows[0].state = 'closed';
+        rows[0].closedAt = pastEnd;
+        afterDeadlineOpen = false;
+
+        const concealed = await loadState(tdoc, 7);
+        expect(concealed.afterDeadlineOpen).to.equal(false);
+        expect(concealed.officialResult).to.deep.equal({ score: null, accepted: null, showScore: false });
+        expect(concealed.answers[0]).not.to.have.property('judgeResult');
+
+        afterDeadlineOpen = true;
+        const revealed = await loadState(tdoc, 7);
+        expect(revealed.afterDeadlineOpen).to.equal(true);
+        expect(revealed.officialResult.showScore).to.equal(true);
+        expect(revealed.answers[0].judgeResult).to.deep.equal({ q1: 'correct' });
+
+        // Extended active round stays accessible even when authorization.afterEnd === false
+        const extDeadline = new Date(Date.now() + 600_000);
+        rows[0].state = 'open';
+        rows[0].closedAt = null;
+        rows[0].effectiveDeadlineAt = extDeadline;
+        tdoc.setConfig.settings.authorization = {
+            defaults: { ...SET_DEFAULT_PERMISSIONS, afterEnd: false },
+            groups: [],
+        };
+        afterDeadlineOpen = false;
+        const extended = await loadState(tdoc, 7);
+        expect(extended.pids).to.deep.equal([1, 2]);
+        expect(extended.officialRound?.effectiveDeadlineAt).to.deep.equal(extDeadline);
     });
     it('replaces legacy bootstrap objects with the explicit workspace projection', () => {
         const workspace = { groups: [{ items: [{ pid: 2 }] }], totals: { score: null } } as unknown as SetWorkspace;

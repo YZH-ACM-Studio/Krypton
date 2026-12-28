@@ -26,7 +26,12 @@ import {
     ValidationError,
 } from '../error';
 import { PenaltyRules, ProblemDict, Tdoc, TrainingDoc, TrainingNode } from '../interface';
-import { allowsPostContestView, getPostContestPracticeState } from '../lib/contest-correction';
+import {
+    allowsPostContestView,
+    getPostContestPracticeState,
+    hasActiveExtendedRound,
+    resolveContestAfterDeadline,
+} from '../lib/contest-correction';
 import {
     buildSetWorkspace,
     scoreWorkspaceProblems,
@@ -763,8 +768,17 @@ async function attachHomeworkWorkspace(
         && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc);
     const setConfig = storedSetConfigOrNull(handler.tdoc);
     const configured = setConfig !== null;
-    const postContestViewClosed = contest.isDone(handler.tdoc) && !allowsPostContestView(handler.tdoc) && !preview;
-    const official = configured && !preview && !postContestViewClosed ? await loadSetStudentState(handler.tdoc, handler.user._id, undefined, now) : null;
+    const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, tid, now, handler.tdoc, {
+        latch: !preview,
+    });
+    const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
+    const studentHasActiveRound = contest.isDone(handler.tdoc) && !preview
+        ? await hasActiveExtendedRound(handler.tdoc, handler.user._id, now)
+        : false;
+    const postContestViewClosed = contest.isDone(handler.tdoc) && !allowsPostContestView(handler.tdoc) && !preview && !studentHasActiveRound;
+    const official = configured && !preview && !postContestViewClosed
+        ? await loadSetStudentState(handler.tdoc, handler.user._id, undefined, now, { afterDeadline })
+        : null;
     const formalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
         ? (setConfig
             ? formalSetEnd(setConfig.settings.late, handler.tdoc.endAt)
@@ -817,12 +831,15 @@ async function attachHomeworkWorkspace(
         drafts: configured ? new Map() : await readHomeworkDraftFacts(authoritativeDomainId, tid, handler.user._id),
         journal: homeworkJournal(handler.tdoc, tsdoc),
         paperFacts: null,
-        ...(configured ? setWorkspaceState(official) : {}),
+        ...(configured ? setWorkspaceState(official) : { afterDeadlineOpen: afterDeadline.open, afterDeadlineAt }),
         canAttend,
         invitationRequired: configured && !!handler.tdoc._code && !tsdoc?.attend,
         canUnrank: false,
         canShowScoreboard: (await contest.canShowScoreboardForUser.call(handler, handler.tdoc, true)),
-        postContestPracticeOpen: getPostContestPracticeState(handler.tdoc, tsdoc, now).open,
+        postContestPracticeOpen: getPostContestPracticeState(handler.tdoc, tsdoc, now, {
+            afterDeadlineOpen: afterDeadline.open,
+            afterDeadlineAt,
+        }).open,
         postContestViewClosed,
         virtualAvailable: false,
         canClarify: false,
@@ -913,8 +930,12 @@ class HomeworkDetailHandler extends Handler {
         this.response.body.tdoc.content = this.response.body.tdoc.content
             .replace(/\(file:\/\//g, `(./${this.tdoc.docId}/file/public/`)
             .replace(/="file:\/\//g, `="./${this.tdoc.docId}/file/public/`);
+        const hwNow = new Date();
+        const hwAfterDeadline = contest.isDone(this.tdoc)
+            ? await resolveContestAfterDeadline(authoritativeDomainId, tid, hwNow, this.tdoc, { latch: false })
+            : null;
         if (
-            (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc))) &&
+            (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !(hwAfterDeadline?.open ?? false))) &&
             !this.user.own(this.tdoc) &&
             !this.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD)
         ) {
@@ -922,7 +943,10 @@ class HomeworkDetailHandler extends Handler {
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;
         }
-        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canEditHomework(this.user, this.tdoc)) {
+        const hwStudentHasActiveRound = contest.isDone(this.tdoc) && !canEditHomework(this.user, this.tdoc)
+            ? await hasActiveExtendedRound(this.tdoc, this.user._id, hwNow)
+            : false;
+        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwStudentHasActiveRound) {
             if (homeworkStart.required) Object.assign(this.response.body, { pdict: {}, psdict: {}, rdict: {} });
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;

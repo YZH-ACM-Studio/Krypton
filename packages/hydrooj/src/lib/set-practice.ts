@@ -1,4 +1,4 @@
-import { activePaperPids, asExamPaperDate, pointsForIssuedRound, resolveExamPaperPids, type SetPaperPoints } from '@hydrooj/common';
+import { activePaperPids, asExamPaperDate, pointsForIssuedRound, resolveExamPaperPids, type ContestAfterDeadlineEvaluation, type SetPaperPoints } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { ContestNotFoundError, ForbiddenError, NotAssignedError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
@@ -7,7 +7,6 @@ import * as contest from '../model/contest';
 import { createParticipantScoreReader, listRounds, participantKey, type RoundDoc } from '../model/set-round';
 import type { Handler } from '../service/server';
 import { allowsPostContestSubmit, allowsPostContestView } from './contest-correction';
-import { effectiveLockoutWindow } from './contest-lockout';
 import { decideContainerVisibility } from './container-visibility';
 import { assertCourseExamWatchGate } from './course-exam-gate';
 import { assertSetAudience } from './set-participation-access';
@@ -46,7 +45,18 @@ export async function scoringPracticePaper(tdoc: Tdoc, uid: number, status: Prac
     return practicePaperFromRound(tdoc, status, round);
 }
 
-export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Date(), denied?: (reason: string) => void): Promise<PracticePaper | null> {
+export interface PracticeAccessOptions {
+    latch?: boolean;
+    afterDeadline?: ContestAfterDeadlineEvaluation;
+}
+
+export async function practicePaperFor(
+    handler: Actor,
+    tdoc: Tdoc,
+    now = new Date(),
+    denied?: (reason: string) => void,
+    options: PracticeAccessOptions = {},
+): Promise<PracticePaper | null> {
     const reject = (reason: string): null => {
         denied?.(reason);
         return null;
@@ -54,9 +64,12 @@ export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Dat
     const purpose = practicePurpose(tdoc);
     if (!purpose || !allowsPostContestView(tdoc) || !allowsPostContestSubmit(tdoc)) return reject('practice_closed');
     if (handler.domain._id !== tdoc.domainId) return reject('wrong_domain');
-    const unlock = effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt;
-    if (!(unlock instanceof Date) || !Number.isFinite(+unlock)) throw new TypeError('set_practice_invalid_end');
-    if (now < unlock) return reject('before_unlock');
+    if (!(tdoc.endAt instanceof Date) || !Number.isFinite(+tdoc.endAt)) throw new TypeError('set_practice_invalid_end');
+    const afterDeadline = options.afterDeadline
+        ?? await (require('../model/exam-control') as typeof import('../model/exam-control')).resolveContestAfterDeadlineState(
+            tdoc.domainId, tdoc.docId, now, tdoc, { latch: options.latch ?? true },
+        );
+    if (!afterDeadline.open) return reject('before_unlock');
     const { user } = handler;
     const homework = purpose === 'homework';
     if (canManageTeachContainer(user, homework ? 'homework' : 'exam', tdoc)) return reject('manager');
@@ -81,9 +94,14 @@ export async function practicePaperFor(handler: Actor, tdoc: Tdoc, now = new Dat
     return (await scoringPracticePaper(tdoc, user._id, status)) ?? reject('no_scoring_paper');
 }
 
-export async function requirePracticePaper(handler: Actor, tdoc: Tdoc, pid?: number) {
+export async function requirePracticePaper(
+    handler: Actor,
+    tdoc: Tdoc,
+    pid?: number,
+    options: PracticeAccessOptions = {},
+) {
     let reason = 'outside_scoring_paper';
-    const paper = await practicePaperFor(handler, tdoc, new Date(), (value) => { reason = value; });
+    const paper = await practicePaperFor(handler, tdoc, new Date(), (value) => { reason = value; }, options);
     if (paper && (pid === undefined || paper.pids.includes(pid))) return paper;
     logger.info('access denied domain=%s tid=%s uid=%d pid=%s reason=%s', tdoc.domainId, tdoc.docId, handler.user._id, String(pid ?? ''), reason);
     throw new ContestNotFoundError(tdoc.domainId, tdoc.docId);

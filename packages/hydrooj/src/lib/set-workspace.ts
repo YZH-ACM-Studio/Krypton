@@ -202,7 +202,17 @@ export interface SetWorkspaceInput {
     drafts: Map<number, DraftFacts>;
     journal: Map<number, JournalFacts>;
     paperFacts: SetWorkspace['paper'];
-    officialRound?: { id: string; roundNo: number; scoreLocked?: true; startedAt: Date; closedAt: Date | null } | null;
+    officialRound?: {
+        id: string;
+        roundNo: number;
+        scoreLocked?: true;
+        startedAt: Date;
+        closedAt: Date | null;
+        effectiveDeadlineAt?: Date | null;
+        hasPendingSupplement?: true;
+    } | null;
+    afterDeadlineOpen?: boolean;
+    afterDeadlineAt?: Date | null;
     canRetakeRound?: boolean;
     invitationRequired?: boolean;
     officialResult?: { maxPoints?: number | null; score: number | null; accepted: number | null; showScore: boolean };
@@ -351,9 +361,11 @@ function clockOf({ tdoc, tsdoc, now, officialRound }: PhaseInput): ClockFacts {
     const { config, duration, endAt } = schedule;
     const nowAt = requireDate(now, 'now');
     const startAt = optionalDate(config ? officialRound?.startedAt : tsdoc?.startAt, 'startAt');
-    const personalEndAt = duration.ms > 0 && startAt
+    const basePersonalEndAt = duration.ms > 0 && startAt
         ? new Date(Math.min(startAt.getTime() + duration.ms, endAt.getTime()))
         : null;
+    const explicitEffectiveEnd = optionalDate(officialRound?.effectiveDeadlineAt, 'effectiveDeadlineAt');
+    const personalEndAt = explicitEffectiveEnd ?? basePersonalEndAt;
     return { ...schedule, nowAt, startAt, personalEndAt };
 }
 
@@ -630,12 +642,27 @@ export function workspacePhase(input: PhaseInput): WsPhase {
     return phaseOf(input, clockOf(input));
 }
 
+function hasActiveExtendedRound(input: PhaseInput, clock: ClockFacts): boolean {
+    if (clock.config) {
+        const round = input.officialRound;
+        if (!round || !clock.personalEndAt || clock.nowAt >= clock.personalEndAt) return false;
+        return !round.closedAt || round.hasPendingSupplement === true;
+    }
+    if (input.kind === 'paper') {
+        return isExamPaperStarted(input.tsdoc)
+            && !isExamPaperFinalized(input.tsdoc)
+            && !isExamPaperWindowClosed(input.tdoc, input.tsdoc, clock.nowAt);
+    }
+    return false;
+}
+
 function phaseOf(input: PhaseInput, clock: ClockFacts): WsPhase {
     if (clock.nowAt < clock.beginAt) return 'upcoming';
-    if (clock.nowAt >= clock.endAt) return 'ended';
+    if (clock.nowAt >= clock.endAt && !hasActiveExtendedRound(input, clock)) return 'ended';
     const timedOut = clock.personalEndAt && clock.nowAt >= clock.personalEndAt;
     if (clock.config) {
         if (!input.officialRound) return 'ready';
+        if (input.officialRound.hasPendingSupplement && !timedOut) return 'answering';
         return input.officialRound.closedAt || timedOut ? 'submitted' : 'answering';
     }
     if (input.kind === 'paper') {
@@ -717,10 +744,13 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     if (typeof input.tdoc.title !== 'string') throw new TypeError('title must be a string');
     if (typeof input.tdoc.content !== 'string') throw new TypeError('content must be a string');
     const phase = phaseOf(input, clock);
-    const accessEnded = input.permissions?.afterEnd === false && input.now >= input.tdoc.endAt;
+    const activeExtended = hasActiveExtendedRound(input, clock);
+    const accessEnded = input.permissions?.afterEnd === false && input.now >= input.tdoc.endAt && !activeExtended;
     const locked = workspaceLock(input, phase, clock, input.postContestViewClosed || accessEnded);
     const objectiveFeedback = config?.settings.feedback.objective;
-    const objectiveOpen = config && objectiveFeedback ? feedbackOpen(objectiveFeedback.when, config.settings.feedback.gradesReleased, input.now, input.officialRound?.closedAt ?? null, input.tdoc.endAt) : true;
+    const objectiveOpen = config && objectiveFeedback
+        ? feedbackOpen(objectiveFeedback.when, config.settings.feedback.gradesReleased, input.now, input.officialRound?.closedAt ?? null, input.tdoc.endAt, input.afterDeadlineOpen)
+        : true;
     const verdictVisible = !!input.practice || !!config || flavor !== 'paper' || mode === 'preview' || examShowsVerdict(input.tdoc);
     const concealObjective = !input.practice && (config
         ? mode !== 'preview' && (!objectiveOpen || objectiveFeedback?.reveal !== 'full')
@@ -731,7 +761,12 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         score: paperProblemMaximum({ score: input.tdoc.score }, problem.pid, paperPointEntry(input.tdoc.setPoints, problem.pid).rawMax),
     })) : input.problems;
     const contestLike = !config && kind === 'contest';
-    const feedbackClock = { now: clock.nowAt, endAt: clock.endAt, roundClosedAt: input.officialRound?.closedAt ?? null };
+    const feedbackClock = {
+        now: clock.nowAt,
+        endAt: clock.endAt,
+        roundClosedAt: input.officialRound?.closedAt ?? null,
+        ...(input.afterDeadlineOpen !== undefined ? { afterDeadlineOpen: input.afterDeadlineOpen } : {}),
+    };
     const groups = buildGroups(problems, contestLike, locked !== null, (problem) => {
         const facts = input.journal.get(problem.pid);
         const submits = facts?.submits ?? 0;
@@ -754,7 +789,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
                 if (rule.reveal === 'full' && rule.when === 'after_round' && !input.officialRound.closedAt) {
                     refresh.feedbackRefreshAt = (clock.personalEndAt ?? clock.endAt).toISOString();
                 } else if (deadline || (rule.reveal === 'full' && rule.when === 'after_deadline')) {
-                    refresh.feedbackRefreshAt = clock.endAt.toISOString();
+                    refresh.feedbackRefreshAt = (input.afterDeadlineAt ?? clock.endAt).toISOString();
                 }
             }
             let state: CellState = hasAnswerKeys(draft?.answers) || submits > 0 ? 'submitted' : 'empty';
@@ -810,7 +845,15 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         window: workspaceWindow(input.tdoc, clock),
         ...(!config && kind === 'paper' && !locked && mode !== 'preview' && input.tsdoc?.examJournalAfter instanceof ObjectId
             ? { examJournalAfter: input.tsdoc.examJournalAfter.toHexString() } : {}),
-        ...(input.practice ? { practice: input.practice } : config ? { officialRound: input.officialRound ? { ...input.officialRound, startedAt: input.officialRound.startedAt.toISOString(), closedAt: input.officialRound.closedAt?.toISOString() ?? null } : null } : {}),
+        ...(input.practice ? { practice: input.practice } : config ? {
+            officialRound: input.officialRound ? {
+                id: input.officialRound.id,
+                roundNo: input.officialRound.roundNo,
+                ...(input.officialRound.scoreLocked ? { scoreLocked: true as const } : {}),
+                startedAt: input.officialRound.startedAt.toISOString(),
+                closedAt: input.officialRound.closedAt?.toISOString() ?? null,
+            } : null,
+        } : {}),
         groups,
         totals: {
             problemCount: input.problems.length,
@@ -836,7 +879,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             canStart: input.permissions?.problems !== 'hidden' && (phase === 'ready' || locked?.reason === 'retry_retake')
                 && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true && input.team?.role !== 'member'
                 && (!config?.settings.personalLimit.requireFullWindow || input.now.getTime() + (config.settings.personalLimit.hours ?? 0) * EXAM_PAPER_HOUR_MS <= input.tdoc.endAt.getTime()),
-            canFinalize: (!input.permissions || input.permissions.problems === 'answer') && (config ? config.settings.earlyHandIn && !!input.urls.finalize : kind === 'paper')
+            canFinalize: (!input.permissions || input.permissions.problems === 'answer')
+                && (config ? config.settings.earlyHandIn && !!input.urls.finalize && !input.officialRound?.closedAt : kind === 'paper')
                 && phase === 'answering' && locked?.reason !== 'retry_retake' && mode !== 'preview' && input.team?.role !== 'member',
             canAttend: input.invitationRequired === true ? mode !== 'preview' : input.canAttend,
             canUnrank: input.canUnrank,

@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { activePaperPids, buildDraftFields, lateCoefficient, readStoredSetConfig, roundPersonalEnd, type SetProblemFact, type SetPurpose, type SetSettings } from '@hydrooj/common';
+import { activePaperPids, buildDraftFields, formalSetEnd, lateCoefficient, readStoredSetConfig, roundEffectiveEnd, type SetProblemFact, type SetPurpose, type SetSettings } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Counter, formatSeconds, getAlphabeticId, sleep, Time } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
@@ -702,7 +702,7 @@ const oi = buildContestRule({
         }
 
         if (!config.setPracticeColumns && !config.isExport && !config.lockAt && uids.length && tdoc.pids.length
-            && getPostContestPracticeState(tdoc, null).open) {
+            && getPostContestPracticeState(tdoc, null, new Date(), { afterDeadlineOpen: (config as ScoreboardConfig & { afterDeadlineOpen?: boolean }).afterDeadlineOpen }).open) {
             const cells = await postContestPracticeCells(RecordModel.coll, tdoc.domainId, uids, tdoc.pids, tdoc.endAt);
             for (const { _id: { uid, pid }, rid, score } of cells) {
                 practiceByUid[uid] ||= {};
@@ -2212,6 +2212,28 @@ export function canShowSelfRecord(this: ScoreboardViewer, tdoc: Tdoc, allowPermO
     return false;
 }
 
+function feedbackUsesAfterDeadline(settings: SetSettings): boolean {
+    const { objective, code } = settings.feedback;
+    return objective.when === 'after_deadline' || code.when === 'after_deadline' || code.afterDeadline === 'full';
+}
+
+function resolveAfterDeadlineOpen(tdoc: Tdoc, now = new Date(), latch = true) {
+    const { resolveContestAfterDeadlineState } = require('./exam-control') as typeof import('./exam-control');
+    return resolveContestAfterDeadlineState(tdoc.domainId, tdoc.docId, now, tdoc, { latch });
+}
+
+function legacyRuleRequiresAfterDeadline(
+    tdoc: Tdoc,
+    check: (doc: Tdoc, at: Date) => boolean,
+    now: Date,
+): boolean {
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime()) || now.getTime() < tdoc.endAt.getTime()) {
+        return false;
+    }
+    const beforeEnd = new Date(tdoc.endAt.getTime() - 1);
+    return !check(tdoc, beforeEnd);
+}
+
 /** Request handlers use these checks; legacy synchronous helpers remain available to templates. */
 export async function canShowRecordForUser(this: { user: TeachActor }, tdoc: Tdoc, allowPermOverride = true, scope: 'list' | 'details' = 'details') {
     const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
@@ -2228,13 +2250,37 @@ export async function canShowRecordForUser(this: { user: TeachActor }, tdoc: Tdo
     if (config?.settings.authorization && !isSetManager(tdoc, this.user)) {
         return config.publication === 'published' && canUseSetCapability(tdoc, this.user, scope === 'list' ? 'recordsList' : 'recordDetails');
     }
-    return canShowRecord.call(this, tdoc, allowPermOverride);
+    if (allowPermOverride && canViewHiddenScoreboard.call(this, tdoc)) return true;
+    const now = new Date();
+    if (config) {
+        if (config.publication === 'published' && config.settings.scoreboard !== 'off' && isDone(tdoc) && !isLocked(tdoc)) {
+            return (await resolveAfterDeadlineOpen(tdoc, now)).open;
+        }
+        return false;
+    }
+    if (!RULES[tdoc.rule]) throw new ValidationError('rule');
+    if (!RULES[tdoc.rule].showRecord(tdoc, now)) return false;
+    if (legacyRuleRequiresAfterDeadline(tdoc, RULES[tdoc.rule].showRecord, now)) {
+        return (await resolveAfterDeadlineOpen(tdoc, now)).open;
+    }
+    return true;
 }
 
 export async function canShowSelfRecordForUser(this: { user: TeachActor }, tdoc: Tdoc, allowPermOverride = true) {
     const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
     const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc);
     if (access.canView) return true;
+    if (allowPermOverride && canViewHiddenScoreboard.call(this, tdoc)) return canUseSetCapability(tdoc, this.user, 'selfRecords');
+    const config = storedSetConfigOrNull(tdoc);
+    if (!config) {
+        if (!RULES[tdoc.rule]) throw new ValidationError('rule');
+        const now = new Date();
+        if (!RULES[tdoc.rule].showSelfRecord(tdoc, now)) return false;
+        if (legacyRuleRequiresAfterDeadline(tdoc, RULES[tdoc.rule].showSelfRecord, now)) {
+            if (!(await resolveAfterDeadlineOpen(tdoc, now)).open) return false;
+        }
+        return canUseSetCapability(tdoc, this.user, 'selfRecords');
+    }
     return canShowSelfRecord.call(this, tdoc, allowPermOverride) && canUseSetCapability(tdoc, this.user, 'selfRecords');
 }
 
@@ -2242,7 +2288,24 @@ export async function canShowScoreboardForUser(this: { user: TeachActor }, tdoc:
     const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
     const access = await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc);
     if (access.canViewGrades) return true;
-    return canShowScoreboard.call(this, tdoc, allowPermOverride) && canUseSetCapability(tdoc, this.user, 'scoreboard');
+    if (allowPermOverride && canViewHiddenScoreboard.call(this, tdoc)) return canUseSetCapability(tdoc, this.user, 'scoreboard');
+    const stored = storedSetConfigOrNull(tdoc);
+    const now = new Date();
+    if (stored) {
+        const { scoreboard } = stored.settings;
+        let open = false;
+        if (scoreboard === 'live') open = now >= tdoc.beginAt;
+        else if (scoreboard === 'after_end') open = now >= tdoc.endAt && (await resolveAfterDeadlineOpen(tdoc, now)).open;
+        else if (scoreboard === 'during_only') open = now >= tdoc.beginAt && now < tdoc.endAt;
+        if (!stored.publication || stored.publication !== 'published' || !open) return false;
+        return canUseSetCapability(tdoc, this.user, 'scoreboard');
+    }
+    if (!RULES[tdoc.rule]) throw new ValidationError('rule');
+    if (!RULES[tdoc.rule].showScoreboard(tdoc, now)) return false;
+    if (legacyRuleRequiresAfterDeadline(tdoc, RULES[tdoc.rule].showScoreboard, now)) {
+        if (!(await resolveAfterDeadlineOpen(tdoc, now)).open) return false;
+    }
+    return canUseSetCapability(tdoc, this.user, 'scoreboard');
 }
 
 export function canShowScoreboard(this: ScoreboardViewer, tdoc: Tdoc, allowPermOverride = true) {
@@ -2439,13 +2502,22 @@ async function setScoreboardReadOptions(tdoc: Tdoc, settings: SetSettings, confi
     const now = new Date();
     const cutoff = isLocked(tdoc, now) && !config.revealLocked ? tdoc.lockAt : undefined;
     if (privileged) return { cutoff };
-    const facts = await loadSetProblemFacts(problem, tdoc.domainId, tdoc.pids);
+    const [facts, afterDeadline] = await Promise.all([
+        loadSetProblemFacts(problem, tdoc.domainId, tdoc.pids),
+        feedbackUsesAfterDeadline(settings) ? resolveAfterDeadlineOpen(tdoc, now) : Promise.resolve(null),
+    ]);
+    const formalEnd = formalSetEnd(settings.late, tdoc.endAt);
     return { cutoff, visibility: (round, pid) => {
         const fact = facts.get(pid);
         if (!fact) throw new ValidationError('pid');
-        const deadline = roundPersonalEnd(settings, tdoc.endAt, round.startedAt);
+        const deadline = roundEffectiveEnd(settings, formalEnd, round);
         const closedAt = round.closedAt ?? (deadline <= now ? deadline : null);
-        return getSetResultVisibility(settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: closedAt });
+        return getSetResultVisibility(settings, fact, {
+            now,
+            endAt: tdoc.endAt,
+            roundClosedAt: closedAt,
+            ...(afterDeadline ? { afterDeadlineOpen: afterDeadline.open } : {}),
+        });
     } };
 }
 
@@ -2638,10 +2710,15 @@ export async function getScoreboard(
     const manager = setConfig
         ? isSetManager(tdoc, this.user)
         : this.user.own(tdoc) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(tdoc.rule === 'homework' ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST);
+    const now = new Date();
+    const needsAfterDeadline = (practicePurpose(tdoc) && getParticipationMode(tdoc) !== 'team')
+        || (!setConfig && getPostContestPracticeState(tdoc, null, now).supported);
+    const afterDeadline = needsAfterDeadline ? await resolveAfterDeadlineOpen(tdoc, now, !manager) : null;
     const practiceBoard = practicePurpose(tdoc) && getParticipationMode(tdoc) !== 'team'
-        && new Date() >= (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt) && (!isLocked(tdoc) || config.revealLocked);
+        && Boolean(afterDeadline?.open) && (!isLocked(tdoc) || config.revealLocked);
+    if (afterDeadline) config = { ...config, afterDeadlineOpen: afterDeadline.open } as ScoreboardConfig;
     const practiceAccess = practiceBoard && !manager ? require('../lib/set-practice') as typeof import('../lib/set-practice') : null;
-    const practicePaper = practiceAccess ? await practiceAccess.practicePaperFor(this, tdoc) : null;
+    const practicePaper = practiceAccess ? await practiceAccess.practicePaperFor(this, tdoc, now, undefined, { afterDeadline: afterDeadline ?? undefined }) : null;
     let visiblePracticePids = practicePaper?.pids;
     if (setConfig?.settings.draw.enabled && practicePaper && !manager && !canViewHiddenScoreboard.call(this, tdoc)) {
         const { createParticipantScoreReader, scoringRoundPapers } = require('./set-round') as typeof import('./set-round');
@@ -2673,7 +2750,7 @@ export async function getScoreboard(
     }
     if (practiceRounds) {
         const { attachPracticeScores } = require('../lib/set-practice-board') as typeof import('../lib/set-practice-board');
-        await attachPracticeScores(tdoc, rows, udict, pdict, practiceRounds);
+        await attachPracticeScores(tdoc, rows, udict, pdict, practiceRounds, { afterDeadline: afterDeadline ?? undefined });
     }
     if (setConfig && !manager) {
         for (const entry of Object.values(udict)) entry.displayName = entry.uname;
@@ -2725,6 +2802,7 @@ export interface ApplyProjectionPreloaded {
     problemFacts?: ReadonlyMap<number, SetProblemFact>;
     rounds?: ReadonlyMap<string, import('./set-round').RoundDoc | null>;
     now?: Date;
+    afterDeadlineOpen?: boolean;
 }
 
 export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
@@ -2736,7 +2814,18 @@ export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
     const config = storedSetConfigOrNull(tdoc);
     if (!config) {
         if (!RULES[tdoc.rule]) throw new ValidationError('rule');
-        return items.map((item) => RULES[tdoc.rule].applyProjection(tdoc, item, udoc) as T);
+        const privileged = udoc.own(tdoc) || udoc.hasPerm(PERM.PERM_EDIT_CONTEST);
+        let projectionTdoc = tdoc;
+        if (!privileged && isDone(tdoc) && ['acm', 'oi', 'ledo', 'strictioi'].includes(tdoc.rule)) {
+            const now = preloaded?.now ?? new Date();
+            const afterDeadlineOpen = preloaded?.afterDeadlineOpen !== undefined
+                ? preloaded.afterDeadlineOpen
+                : (await resolveAfterDeadlineOpen(tdoc, now)).open;
+            if (!afterDeadlineOpen) {
+                projectionTdoc = { ...tdoc, endAt: new Date(Math.max(Date.now(), now.getTime()) + 60_000) };
+            }
+        }
+        return items.map((item) => RULES[tdoc.rule].applyProjection(projectionTdoc, item, udoc) as T);
     }
     if (udoc.own(tdoc) || udoc.hasPerm(PERM.PERM_EDIT_CONTEST)) return [...items];
     if (!items.length) return [];
@@ -2825,6 +2914,12 @@ export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
     }
 
     const now = preloaded?.now ?? new Date();
+    const afterDeadlineOpen = preloaded?.afterDeadlineOpen !== undefined
+        ? preloaded.afterDeadlineOpen
+        : feedbackUsesAfterDeadline(config.settings)
+            ? (await resolveAfterDeadlineOpen(tdoc, now)).open
+            : undefined;
+    const formalEnd = formalSetEnd(config.settings.late, tdoc.endAt);
     return items.map((rdoc, index) => {
         const output = { ...rdoc };
         delete output.scoreCancellation;
@@ -2852,9 +2947,14 @@ export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
                 }
                 round = candidate;
             }
-            const deadline = round ? roundPersonalEnd(config.settings, tdoc.endAt, round.startedAt) : null;
+            const deadline = round ? roundEffectiveEnd(config.settings, formalEnd, round) : null;
             const closedAt = round?.closedAt ?? (deadline && deadline <= now ? deadline : null);
-            visible = getSetResultVisibility(config.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: closedAt });
+            visible = getSetResultVisibility(config.settings, fact, {
+                now,
+                endAt: tdoc.endAt,
+                roundClosedAt: closedAt,
+                ...(afterDeadlineOpen !== undefined ? { afterDeadlineOpen } : {}),
+            });
         }
         if (!visible.score) delete output.score;
         if (!visible.verdict) {
@@ -2919,12 +3019,13 @@ export async function canFilterRecordStatus(tdoc: Tdoc, privileged: boolean, pid
         if (error instanceof ProblemNotFoundError) throw new ValidationError('pid');
         throw error;
     }
+    const afterDeadlineOpen = now >= tdoc.endAt ? (await resolveAfterDeadlineOpen(tdoc, now)).open : false;
     for (const problemId of uniquePids) {
         const pdoc = pdict[problemId];
         if (!pdoc) throw new ValidationError('pid');
         const visibility = getSetResultVisibility(config.settings,
             setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }),
-            { now, endAt: tdoc.endAt, roundClosedAt: now >= tdoc.endAt ? tdoc.endAt : null });
+            { now, endAt: tdoc.endAt, roundClosedAt: afterDeadlineOpen ? tdoc.endAt : null, afterDeadlineOpen });
         if (!visibility.verdict) return false;
     }
     return true;

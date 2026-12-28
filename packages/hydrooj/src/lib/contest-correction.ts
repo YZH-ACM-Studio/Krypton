@@ -1,3 +1,4 @@
+import { contestBufferEndAt } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
 import { effectiveLockoutWindow } from './contest-lockout';
 
@@ -10,6 +11,12 @@ export interface PostContestPracticeState {
     availableAt: Date | null;
     /** The rule supports practice, but a contest setting keeps it closed. */
     closedBySetting: boolean;
+}
+
+export interface PostContestOpenOptions {
+    afterDeadlineOpen?: boolean;
+    afterDeadlineAt?: Date | null;
+    studentHasActiveRound?: boolean;
 }
 
 interface PostContestSettingDoc {
@@ -46,7 +53,12 @@ export function getPostContestPracticeAvailableAt(tdoc: Tdoc): Date | null {
         throw new TypeError('Contest endAt must be a valid Date.');
     }
     if (tdoc.beginAt >= tdoc.endAt) throw new TypeError('Contest beginAt must be before endAt.');
-    if (tdoc.entryMode === undefined || tdoc.entryMode === 'open') return new Date(tdoc.endAt);
+    if (tdoc.entryMode === undefined || tdoc.entryMode === 'open') {
+        return contestBufferEndAt(tdoc.endAt, {
+            entryMode: 'open',
+            postExamBufferMinutes: tdoc.postExamBufferMinutes,
+        });
+    }
     if (tdoc.entryMode !== 'client_required') {
         throw new TypeError('Contest entryMode must be open or client_required.');
     }
@@ -55,14 +67,24 @@ export function getPostContestPracticeAvailableAt(tdoc: Tdoc): Date | null {
     return new Date(lockoutWindow.blockEnd);
 }
 
-export function getPostContestPracticeState(tdoc: Tdoc, tsdoc: { attend?: number } | null | undefined, now = new Date()): PostContestPracticeState {
+export function getPostContestPracticeState(
+    tdoc: Tdoc,
+    tsdoc: { attend?: number } | null | undefined,
+    now = new Date(),
+    options?: PostContestOpenOptions,
+): PostContestPracticeState {
     if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new TypeError('Post-contest practice time must be a valid Date.');
-    const availableAt = getPostContestPracticeAvailableAt(tdoc);
-    const supported = availableAt !== null;
+    const baseAvailableAt = getPostContestPracticeAvailableAt(tdoc);
+    const supported = baseAvailableAt !== null;
+    const availableAt = supported && options?.afterDeadlineAt instanceof Date && !Number.isNaN(options.afterDeadlineAt.getTime())
+        && options.afterDeadlineAt.getTime() > baseAvailableAt.getTime()
+        ? new Date(options.afterDeadlineAt)
+        : baseAvailableAt;
     const closedBySetting = supported && (
         !allowsPostContestPractice(tdoc) || !allowsPostContestView(tdoc) || !allowsPostContestSubmit(tdoc)
     );
-    const open = supported && !closedBySetting && now >= availableAt;
+    const afterDeadlineGate = options?.afterDeadlineOpen ?? (baseAvailableAt !== null && now >= baseAvailableAt);
+    const open = supported && !closedBySetting && afterDeadlineGate && now >= baseAvailableAt;
     return {
         supported,
         open,
@@ -72,8 +94,60 @@ export function getPostContestPracticeState(tdoc: Tdoc, tsdoc: { attend?: number
     };
 }
 
-export function canUsePostContestPractice(tdoc: Tdoc, tsdoc: { attend?: number } | null | undefined, now = new Date()): boolean {
-    return getPostContestPracticeState(tdoc, tsdoc, now).eligible;
+export function canUsePostContestPractice(
+    tdoc: Tdoc,
+    tsdoc: { attend?: number } | null | undefined,
+    now = new Date(),
+    options?: PostContestOpenOptions,
+): boolean {
+    return getPostContestPracticeState(tdoc, tsdoc, now, options).eligible;
+}
+
+export async function resolveContestAfterDeadline(
+    domainId: string,
+    tid: ObjectId,
+    now = new Date(),
+    tdoc?: Tdoc,
+    options: { latch?: boolean; insideEditBoundary?: boolean } = {},
+) {
+    const { resolveContestAfterDeadlineState } = require('../model/exam-control') as typeof import('../model/exam-control');
+    return resolveContestAfterDeadlineState(domainId, tid, now, tdoc, options);
+}
+
+export async function hasActiveExtendedRound(
+    tdoc: Tdoc,
+    uid: number,
+    now = new Date(),
+): Promise<boolean> {
+    const { hasActiveExtendedRoundForUser } = require('../model/exam-control') as typeof import('../model/exam-control');
+    return hasActiveExtendedRoundForUser(tdoc, uid, now);
+}
+
+export async function resolvePostContestPracticeState(
+    tdoc: Tdoc,
+    tsdoc: { attend?: number } | null | undefined,
+    now = new Date(),
+    options: { latch?: boolean } = {},
+): Promise<PostContestPracticeState> {
+    if (!isPostContestPracticeRule(tdoc.rule)) {
+        return getPostContestPracticeState(tdoc, tsdoc, now);
+    }
+    const afterDeadline = await resolveContestAfterDeadline(tdoc.domainId, tdoc.docId, now, tdoc, {
+        latch: options.latch ?? true,
+    });
+    return getPostContestPracticeState(tdoc, tsdoc, now, {
+        afterDeadlineOpen: afterDeadline.open,
+        afterDeadlineAt: afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt,
+    });
+}
+
+export async function resolveCanUsePostContestPractice(
+    tdoc: Tdoc,
+    tsdoc: { attend?: number } | null | undefined,
+    now = new Date(),
+    options: { latch?: boolean } = {},
+): Promise<boolean> {
+    return (await resolvePostContestPracticeState(tdoc, tsdoc, now, options)).eligible;
 }
 
 /**
@@ -87,10 +161,15 @@ export function contestMembershipUsesContainerFace(
     tsdoc: { attend?: number } | null | undefined,
     canManageContest: boolean,
     now = new Date(),
+    options?: PostContestOpenOptions,
 ): boolean {
-    const practice = getPostContestPracticeState(tdoc, tsdoc, now);
-    const ended = tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime()) && now >= tdoc.endAt;
-    const lockoutOver = practice.availableAt instanceof Date
+    const practice = getPostContestPracticeState(tdoc, tsdoc, now, options);
+    const ended = !options?.studentHasActiveRound
+        && tdoc.endAt instanceof Date
+        && !Number.isNaN(tdoc.endAt.getTime())
+        && now >= tdoc.endAt;
+    const lockoutOver = (options?.afterDeadlineOpen ?? true)
+        && practice.availableAt instanceof Date
         && !Number.isNaN(practice.availableAt.getTime())
         && now >= practice.availableAt;
     return (
@@ -107,6 +186,7 @@ export function canAccessPostContestPracticeRecord(
     tsdoc: { attend?: number } | null | undefined,
     context: { pid: number; actorUid: number; recordUid: number },
     now = new Date(),
+    options?: PostContestOpenOptions,
 ): boolean {
     if (!Array.isArray(tdoc.pids) || tdoc.pids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) {
         throw new TypeError('Contest problem ids must be positive integers.');
@@ -117,7 +197,7 @@ export function canAccessPostContestPracticeRecord(
     if (!Number.isSafeInteger(context.actorUid) || context.actorUid <= 0 || !Number.isSafeInteger(context.recordUid) || context.recordUid <= 0) {
         throw new TypeError('Practice record user ids must be positive integers.');
     }
-    return context.actorUid === context.recordUid && tdoc.pids.includes(context.pid) && canUsePostContestPractice(tdoc, tsdoc, now);
+    return context.actorUid === context.recordUid && tdoc.pids.includes(context.pid) && canUsePostContestPractice(tdoc, tsdoc, now, options);
 }
 
 export function getContestSubmissionScope<T>(
@@ -125,8 +205,9 @@ export function getContestSubmissionScope<T>(
     tsdoc: { attend?: number } | null | undefined,
     contestId: T,
     now = new Date(),
+    options?: PostContestOpenOptions,
 ): { postContestPractice: boolean; recordContestId: T | undefined } {
-    const postContestPractice = canUsePostContestPractice(tdoc, tsdoc, now);
+    const postContestPractice = canUsePostContestPractice(tdoc, tsdoc, now, options);
     return {
         postContestPractice,
         recordContestId: postContestPractice ? undefined : contestId,
@@ -142,19 +223,21 @@ export function resolvePostContestProblemMode(
         subjective: boolean;
     },
     now = new Date(),
+    options?: PostContestOpenOptions,
 ): PostContestProblemMode | null {
-    const practice = getPostContestPracticeState(tdoc, tsdoc, now);
+    const practice = getPostContestPracticeState(tdoc, tsdoc, now, options);
     if (!practice.supported) return null;
 
     const participantEndAt = tsdoc?.endAt instanceof Date && tsdoc.endAt < tdoc.endAt ? tsdoc.endAt : tdoc.endAt;
-    const ongoing = tdoc.beginAt <= now && now < participantEndAt;
+    const ongoing = options?.studentHasActiveRound || (tdoc.beginAt <= now && now < participantEndAt);
     if (tsdoc?.attend === 1 && ongoing) return 'contest';
     if (now >= tdoc.endAt && !allowsPostContestView(tdoc) && !access.canManageContest) return 'none';
     if (practice.eligible && !access.subjective) return 'correction';
     if (access.canManageContest || access.canViewDirectly) return 'view';
     // Practice or submit is closed, but the attendee can still read the statement
     // once the client lockout has ended. During the lockout the statement stays hidden.
-    const lockoutOver = practice.availableAt instanceof Date
+    const lockoutOver = (options?.afterDeadlineOpen ?? true)
+        && practice.availableAt instanceof Date
         && !Number.isNaN(practice.availableAt.getTime())
         && now >= practice.availableAt;
     if (lockoutOver && practice.closedBySetting && allowsPostContestView(tdoc) && tsdoc?.attend === 1) return 'view';

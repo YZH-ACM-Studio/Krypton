@@ -226,6 +226,10 @@ export const parseCategory = (value: string) =>
         .map((e) => e.trim());
 const logger = new Logger('problem-handler');
 
+function examControlModel() {
+    return require('../model/exam-control') as typeof import('../model/exam-control');
+}
+
 function localizedConfigValidation(field: string, detail: LocalizedErrorText) {
     return new ValidationError(field, null, detail);
 }
@@ -2351,12 +2355,26 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         if (!this.pdoc) throw new ProblemNotFoundError(domainId, pid);
         this.canSubmitLoadedProblem = tid ? this.user.hasPerm(PERM.PERM_SUBMIT_PROBLEM) : problem.canSubmitProblem(this.user, this.pdoc);
         const canViewDirectly = !!tid && problem.canViewBy(this.pdoc, this.user);
+        const detailNow = new Date();
+        const detailAfterDeadline = tid && this.tdoc && !virtual
+            ? await examControlModel().resolveContestAfterDeadlineState(domainId, this.tdoc.docId, detailNow, this.tdoc, { latch: !canManageContest })
+            : null;
+        const detailStudentHasActiveRound = tid && this.tdoc && !virtual && contest.isDone(this.tdoc) && !canManageContest
+            ? await examControlModel().hasActiveExtendedRoundForUser(this.tdoc, this.user._id, detailNow)
+            : false;
+        const detailOpenOptions = detailAfterDeadline
+            ? {
+                  afterDeadlineOpen: detailAfterDeadline.open,
+                  afterDeadlineAt: detailAfterDeadline.latestBlockingDeadline ?? detailAfterDeadline.bufferEndAt,
+                  studentHasActiveRound: detailStudentHasActiveRound,
+              }
+            : undefined;
         const postContestProblemMode = tid
             ? resolvePostContestProblemMode(this.tdoc, this.tsdoc, {
                   canManageContest,
                   canViewDirectly,
                   subjective: effectiveProblemKind(this.pdoc) === SUBJECTIVE_KIND,
-              })
+              }, detailNow, detailOpenOptions)
             : null;
         if (!tid) {
             this.canEditLoadedProblem = problem.canEditProblemContent(this.user, this.pdoc);
@@ -2382,14 +2400,15 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 // the live contest. Don't block them — let them view it (contest
                 // "view" mode, no submit, since !attend). Ordinary contestants still
                 // must attend before the contest ends.
-                if (!canManageContest && !this.staffSchoolContestView && !contest.isDone(this.tdoc) && !this.tsdoc?.attend) {
+                if (!canManageContest && !this.staffSchoolContestView && !(detailAfterDeadline?.open ?? contest.isDone(this.tdoc)) && !this.tsdoc?.attend) {
                     throw new ContestNotAttendedError(tid);
                 }
                 if (
                     contest.isDone(this.tdoc) &&
                     !allowsPostContestView(this.tdoc) &&
                     !canManageContest &&
-                    !canEditHomeworkDocument(this.user, this.tdoc)
+                    !canEditHomeworkDocument(this.user, this.tdoc) &&
+                    !detailStudentHasActiveRound
                 ) {
                     throw new ValidationError('contest', null, localizedErrorText`比赛结束后不能查看题目。`);
                 }
@@ -2399,7 +2418,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                     || (this instanceof ProblemSubmitHandler && this.canSubmitLoadedProblem);
                 if (studentEntry && postContestProblemMode !== 'correction' && contest.getParticipationMode(this.tdoc) === 'individual'
                     && hasTeachPaperScores(this.tdoc.rule, this.tdoc.setConfig?.settings.codePolicy)
-                    && contestMembershipUsesContainerFace(this.tdoc, this.tsdoc, false)) {
+                    && contestMembershipUsesContainerFace(this.tdoc, this.tsdoc, false, detailNow, detailOpenOptions)) {
                     if (opensPaper) await openLegacyPaperOnEntry(domainId, this.tdoc, this.tsdoc, this.user._id, contest);
                     if (this.tdoc.setConfig || this.tsdoc.startAt instanceof Date) this.studentPaper = this.tdoc;
                 }
@@ -3195,7 +3214,14 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         if (this.virtualAttempt) {
             await virtualContestService.assertActiveForUser(this.pdoc.domainId, this.virtualAttempt._id, this.user._id, this.pdoc.docId);
         } else {
-            if (tid && this.tdoc && contest.isDone(this.tdoc)) {
+            const submitNow = new Date();
+            const submitAfterDeadline = tid && this.tdoc
+                ? await examControlModel().resolveContestAfterDeadlineState(this.pdoc.domainId, this.tdoc.docId, submitNow, this.tdoc, { latch: false })
+                : null;
+            const submitStudentHasActiveRound = tid && this.tdoc && contest.isDone(this.tdoc)
+                ? await examControlModel().hasActiveExtendedRoundForUser(this.tdoc, this.user._id, submitNow)
+                : false;
+            if (tid && this.tdoc && contest.isDone(this.tdoc) && !submitStudentHasActiveRound) {
                 if (!allowsPostContestView(this.tdoc)) {
                     throw new ValidationError('contest', null, localizedErrorText`比赛结束后不能查看题目。`);
                 }
@@ -3204,11 +3230,15 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                 }
             }
             const postContestPractice =
-                !!tid && effectiveProblemKind(this.pdoc) !== SUBJECTIVE_KIND && canUsePostContestPractice(this.tdoc, this.tsdoc);
+                !!tid && effectiveProblemKind(this.pdoc) !== SUBJECTIVE_KIND && canUsePostContestPractice(this.tdoc, this.tsdoc, submitNow, {
+                    afterDeadlineOpen: submitAfterDeadline?.open,
+                    afterDeadlineAt: submitAfterDeadline ? (submitAfterDeadline.latestBlockingDeadline ?? submitAfterDeadline.bufferEndAt) : null,
+                });
             if (
                 tid &&
                 !postContestPractice &&
                 !contest.isOngoing(this.tdoc, this.tsdoc) &&
+                !submitStudentHasActiveRound &&
                 !homeworkManagerBeforePersonalStart(this.user, this.tdoc, this.tsdoc)
             ) {
                 throw new ContestNotLiveError(this.tdoc.docId);
@@ -3309,6 +3339,13 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         if (this.virtualAttempt) {
             await virtualContestService.assertActiveForUser(domainId, this.virtualAttempt._id, this.user._id, this.pdoc.docId);
         }
+        const postNow = new Date();
+        const postAfterDeadline = !this.virtualAttempt && tid && this.tdoc
+            ? await examControlModel().resolveContestAfterDeadlineState(domainId, this.tdoc.docId, postNow, this.tdoc)
+            : null;
+        const postStudentHasActiveRound = !this.virtualAttempt && tid && this.tdoc && contest.isDone(this.tdoc)
+            ? await examControlModel().hasActiveExtendedRoundForUser(this.tdoc, this.user._id, postNow)
+            : false;
         const submissionScope = this.virtualAttempt
             ? {
                   postContestPractice: false,
@@ -3317,13 +3354,17 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                   sourceContestId: this.virtualAttempt.sourceContestId,
               }
             : tid
-              ? getContestSubmissionScope(this.tdoc, this.tsdoc, tid)
+              ? getContestSubmissionScope(this.tdoc, this.tsdoc, tid, postNow, {
+                    afterDeadlineOpen: postAfterDeadline?.open,
+                    afterDeadlineAt: postAfterDeadline ? (postAfterDeadline.latestBlockingDeadline ?? postAfterDeadline.bufferEndAt) : null,
+                })
               : { postContestPractice: false, recordContestId: undefined };
         if (
             !this.virtualAttempt &&
             tid &&
             !submissionScope.postContestPractice &&
             !contest.isOngoing(this.tdoc, this.tsdoc) &&
+            !postStudentHasActiveRound &&
             !homeworkManagerBeforePersonalStart(this.user, this.tdoc, this.tsdoc)
         ) {
             throw new ContestNotLiveError(this.tdoc.docId);

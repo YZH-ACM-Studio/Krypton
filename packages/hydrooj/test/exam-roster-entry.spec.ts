@@ -1336,7 +1336,16 @@ describe('ROOM.2 genuine entry-gate rules in paper.ts & homework.ts (Q27 / Q28 /
                         allowsPostContestView: () => false,
                         canUsePostContestPractice: () => false,
                         getPostContestPracticeState: () => ({ open: false, eligible: false }),
+                        hasActiveExtendedRound: async () => false,
                         isPostContestPracticeRule: () => false,
+                        resolveCanUsePostContestPractice: async () => false,
+                        resolveContestAfterDeadline: async (_d: string, _t: ObjectId, now = new Date()) => ({
+                            open: false,
+                            bufferEndAt: now,
+                            blockingCount: 0,
+                            latestBlockingDeadline: null,
+                        }),
+                        resolvePostContestPracticeState: async () => ({ open: false, eligible: false }),
                     };
                 }
                 if (request === '../model/contest-team-gate') {
@@ -1684,6 +1693,13 @@ describe('ROOM.2 genuine entry-gate rules in paper.ts & homework.ts (Q27 / Q28 /
                     return {
                         allowsPostContestView: () => false,
                         getPostContestPracticeState: () => ({ open: false }),
+                        hasActiveExtendedRound: async () => false,
+                        resolveContestAfterDeadline: async (_d: string, _t: ObjectId, now = new Date()) => ({
+                            open: false,
+                            bufferEndAt: now,
+                            blockingCount: 0,
+                            latestBlockingDeadline: null,
+                        }),
                     };
                 }
                 if (request === '../lib/set-publication') {

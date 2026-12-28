@@ -838,4 +838,129 @@ describe('merged knowledge graph course nodes', () => {
         expect(helpers.isPublicProfileCourseNode(privateView)).to.equal(false);
         expect(helpers.isPublicProfileCourseNode(corruptView)).to.equal(false);
     });
+
+    it('attaches and clears virtualAttributionId on course nodes for admin or ownerUids only with CAS, disabled rejection, and invariant preservation (A71/A73/X10)', async () => {
+        fixture.courseLate.courseVisibility = 'private';
+        fixture.courseLate.ownerUids = [7];
+        const attrActive = new ObjectId() as MindmapObjectId;
+        const attrDisabled = new ObjectId() as MindmapObjectId;
+        const attrOtherActive = new ObjectId() as MindmapObjectId;
+        const catalog = new Map<string, { id: string; name: string; active: boolean }>([
+            [attrActive.toHexString(), { id: attrActive.toHexString(), name: '计算机学院教研室', active: true }],
+            [attrDisabled.toHexString(), { id: attrDisabled.toHexString(), name: '旧教研室', active: false }],
+            [attrOtherActive.toHexString(), { id: attrOtherActive.toHexString(), name: '软件学院教研室', active: true }],
+        ]);
+        const oplogs: Record<string, unknown>[] = [];
+        const savedHydro = (global as any).Hydro;
+        (global as any).Hydro = {
+            model: {
+                oplog: {
+                    add: async (row: Record<string, unknown>) => {
+                        oplogs.push(row);
+                    },
+                },
+                virtualAttribution: {
+                    requireAssignableVirtualAttribution: async (raw: unknown) => {
+                        const hex = raw instanceof ObjectId ? raw.toHexString() : String(raw || '');
+                        const item = catalog.get(hex);
+                        if (!item) throw new framework.ValidationError('virtualAttributionId');
+                        if (!item.active) throw new framework.ValidationError('virtualAttributionId');
+                        return item;
+                    },
+                },
+            },
+        };
+        try {
+            const setAttribution = (api as unknown as Record<string, any>).setCourseNodeVirtualAttribution;
+            expect(typeof setAttribution).to.equal('function');
+
+            // Unrelated teacher (uid 99) denied
+            const denied = await rejected(() =>
+                setAttribution({
+                    domainId: 'system',
+                    actor: actor(99, false),
+                    nodeId: fixture.courseLate._id.toHexString(),
+                    expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+                    virtualAttributionId: attrActive.toHexString(),
+                }),
+            );
+            expect(denied.name).to.equal('PermissionError');
+
+            // Responsible teacher (ownerUids includes 7) attaches active virtual attribution
+            const orderBefore = fixture.courseLate.order;
+            const attached = await setAttribution({
+                domainId: 'system',
+                actor: actor(7, false),
+                nodeId: fixture.courseLate._id.toHexString(),
+                expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+                virtualAttributionId: attrActive.toHexString(),
+            });
+            expect(attached.virtualAttributionId).to.equal(attrActive.toHexString());
+            expect(attached.ownerUids).to.deep.equal([7]);
+            expect(attached.visibility).to.equal('private');
+            expect(attached.order).to.equal(orderBefore);
+            expect(oplogs.at(-1)?.operator).to.equal(7);
+
+            // Stale expectedUpdatedAt rejected
+            const stale = await rejected(() =>
+                setAttribution({
+                    domainId: 'system',
+                    actor: actor(7, false),
+                    nodeId: fixture.courseLate._id.toHexString(),
+                    expectedUpdatedAt: atSecond(1),
+                    virtualAttributionId: attrOtherActive.toHexString(),
+                }),
+            );
+            expect(stale.name).to.equal('MindmapConflictError');
+
+            // Disabled attribution rejected for new assignment
+            const disabledErr = await rejected(() =>
+                setAttribution({
+                    domainId: 'system',
+                    actor: actor(1, true),
+                    nodeId: fixture.courseLate._id.toHexString(),
+                    expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+                    virtualAttributionId: attrDisabled.toHexString(),
+                }),
+            );
+            expect(disabledErr.name).to.equal('ValidationError');
+
+            // Non-course child node rejected
+            const nonCourse = await rejected(() =>
+                setAttribution({
+                    domainId: 'system',
+                    actor: actor(1, true),
+                    nodeId: fixture.child._id.toHexString(),
+                    expectedUpdatedAt: new Date(fixture.child.updatedAt.getTime()),
+                    virtualAttributionId: attrActive.toHexString(),
+                }),
+            );
+            expect(nonCourse.name).to.equal('MindmapRequestError');
+
+            // Even after attrActive is disabled, keeping same or clearing it works while preserving ownerUids
+            catalog.get(attrActive.toHexString())!.active = false;
+            const kept = await setAttribution({
+                domainId: 'system',
+                actor: actor(7, false),
+                nodeId: fixture.courseLate._id.toHexString(),
+                expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+                virtualAttributionId: attrActive.toHexString(),
+            });
+            expect(kept.virtualAttributionId).to.equal(attrActive.toHexString());
+
+            const cleared = await setAttribution({
+                domainId: 'system',
+                actor: actor(1, true),
+                nodeId: fixture.courseLate._id.toHexString(),
+                expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+                virtualAttributionId: null,
+            });
+            expect(cleared.virtualAttributionId).to.equal(undefined);
+            expect(cleared.ownerUids).to.deep.equal([7]);
+            expect(oplogs.at(-1)?.operator).to.equal(1);
+        } finally {
+            if (savedHydro === undefined) delete (global as any).Hydro;
+            else (global as any).Hydro = savedHydro;
+        }
+    });
 });

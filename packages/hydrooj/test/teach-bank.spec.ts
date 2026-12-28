@@ -104,6 +104,8 @@ interface Item {
     courseId: string | null;
     nodePath: string[];
     rawMax: number | null;
+    virtualAttributionId?: string;
+    virtualAttribution?: { id: string; name: string; active: boolean };
 }
 
 interface Page {
@@ -835,7 +837,16 @@ function isNullableNumber(value: unknown): value is number | null {
 function readItem(value: unknown): Item {
     expect(isRecord(value)).to.equal(true);
     if (!isRecord(value)) throw new TypeError('bank item');
-    expect(Object.keys(value).sort()).to.deep.equal(ITEM_KEYS);
+    const optionalKeys = ['virtualAttribution', 'virtualAttributionId'];
+    const actualKeys = Object.keys(value).sort();
+    const baseKeys = actualKeys.filter((key) => !optionalKeys.includes(key));
+    expect(baseKeys).to.deep.equal(ITEM_KEYS);
+    if (Object.hasOwn(value, 'virtualAttributionId')) {
+        expect(typeof value.virtualAttributionId).to.equal('string');
+    }
+    if (Object.hasOwn(value, 'virtualAttribution')) {
+        expect(isRecord(value.virtualAttribution)).to.equal(true);
+    }
     expect(typeof value.docId).to.equal('number');
     expect(typeof value.pid).to.equal('string');
     expect(typeof value.title).to.equal('string');
@@ -888,6 +899,12 @@ function readItem(value: unknown): Item {
         courseId,
         nodePath: value.nodePath,
         rawMax: value.rawMax,
+        ...(typeof value.virtualAttributionId === 'string' ? { virtualAttributionId: value.virtualAttributionId } : {}),
+        ...(isRecord(value.virtualAttribution)
+            ? {
+                  virtualAttribution: value.virtualAttribution as { id: string; name: string; active: boolean },
+              }
+            : {}),
     };
 }
 
@@ -1625,5 +1642,210 @@ describe('teach bank', () => {
         expect(afterRevokeTree.map((c) => c.id)).to.deep.equal([hiddenCourseId, publicCourseId]);
         const afterRevokeDirect = await rejectionOf(() => bank(ownerTeacher, { type: 'exam', course: privateCourseId }));
         expect(afterRevokeDirect instanceof ValidationError).to.equal(true);
+    });
+
+    it('filters teach knowledge tree and bank page by virtualAttributionId AFTER visibility and problem ACL checks (A71/A72/A73/X10)', async () => {
+        const mergedMapId = '66b900000000000000000088';
+        const privateCourseId = '66b900000000000000000095';
+        const privateNodeId = '66b9000000000000000000a5';
+        const publicCourseId = '66b900000000000000000096';
+        const publicNodeId = '66b9000000000000000000a6';
+        const sharedAttrId = new ObjectId('66b9000000000000000000f1');
+        const otherAttrId = new ObjectId('66b9000000000000000000f2');
+
+        let attrName = '计算机学院教研室';
+        let attrActive = true;
+        const savedVirtualAttr = hydroModel.virtualAttribution;
+        hydroModel.virtualAttribution = {
+            getVirtualAttributionsByIds: async (ids: unknown[]) => {
+                const map = new Map<string, { id: string; name: string; active: boolean }>();
+                for (const raw of ids) {
+                    const hex = raw instanceof ObjectId ? raw.toHexString() : String(raw || '');
+                    if (hex === sharedAttrId.toHexString()) map.set(hex, { id: hex, name: attrName, active: attrActive });
+                    if (hex === otherAttrId.toHexString()) map.set(hex, { id: hex, name: '软件学院教研室', active: true });
+                }
+                return map;
+            },
+            listVirtualAttributions: async () => [
+                { id: sharedAttrId.toHexString(), name: attrName, active: attrActive },
+                { id: otherAttrId.toHexString(), name: '软件学院教研室', active: true },
+            ],
+        };
+        try {
+            const privateSource: Source & { visibility: string; ownerUids: number[]; virtualAttributionId?: string } = {
+                courseId: privateCourseId,
+                title: '私人教研导图',
+                hidden: true,
+                visibility: 'private',
+                ownerUids: [TEACHER],
+                virtualAttributionId: sharedAttrId.toHexString(),
+                mapId: mergedMapId,
+                rootNodeId: privateCourseId,
+                pinnedDocIds: [],
+                nodes: [node(privateNodeId, '私人章节', 0, null)],
+            };
+            const publicSource: Source & { visibility: string; ownerUids: number[]; virtualAttributionId?: string } = {
+                courseId: publicCourseId,
+                title: '公开教研导图',
+                hidden: false,
+                visibility: 'public',
+                ownerUids: [],
+                virtualAttributionId: sharedAttrId.toHexString(),
+                mapId: mergedMapId,
+                rootNodeId: publicCourseId,
+                pinnedDocIds: [],
+                nodes: [node(publicNodeId, '公开章节', 0, null)],
+            };
+            sources.push(privateSource, publicSource);
+
+            problems.push(
+                problem(201, {
+                    title: '公开署名题',
+                    owner: TEACHER,
+                    hidden: false,
+                    virtualAttributionId: sharedAttrId,
+                    knowledgeMapId: new ObjectId(mergedMapId),
+                    knowledgeNodeIds: [new ObjectId(publicNodeId)],
+                }),
+                problem(202, {
+                    title: '未共享隐藏署名题',
+                    owner: TEACHER,
+                    hidden: true,
+                    virtualAttributionId: sharedAttrId,
+                    knowledgeMapId: new ObjectId(mergedMapId),
+                    knowledgeNodeIds: [new ObjectId(privateNodeId)],
+                }),
+                problem(203, {
+                    title: '未署名公开题',
+                    owner: TEACHER,
+                    hidden: false,
+                    knowledgeMapId: new ObjectId(mergedMapId),
+                    knowledgeNodeIds: [new ObjectId(publicNodeId)],
+                }),
+                problem(204, {
+                    title: '另一署名公开题',
+                    owner: TEACHER,
+                    hidden: false,
+                    virtualAttributionId: otherAttrId,
+                }),
+            );
+
+            const otherTeacher = actor(OTHER, [PERM.PERM_VIEW, PERM.PERM_CREATE_PROBLEM, PERM.PERM_VIEW_PROBLEM_BANK], [PRIV.PRIV_USER_PROFILE]);
+            const ownerTeacher = teacher();
+
+            // Other teacher filtering knowledge tree by sharedAttrId sees ONLY publicCourseId, NEVER privateCourseId (A72/X10)
+            const otherTreeBody = (await invoke('teach_knowledge_tree', otherTeacher, {
+                type: 'exam',
+                virtualAttributionId: sharedAttrId.toHexString(),
+            })) as { courses: Array<{ id: string; total: number; nodes: Array<{ id: string; count: number }>; virtualAttribution?: { name: string } }> };
+            expect(otherTreeBody.courses.map((c) => c.id)).to.deep.equal([publicCourseId]);
+            expect(otherTreeBody.courses[0]?.virtualAttribution?.name).to.equal('计算机学院教研室');
+            // Scenario B: unattributed problem 203 in publicCourseId MUST NOT inflate tree counts when filtering by sharedAttrId
+            expect(otherTreeBody.courses[0]?.total).to.equal(1);
+            expect(otherTreeBody.courses[0]?.nodes[0]?.count).to.equal(1);
+
+            // Scenario A1: unattributed visible public course containing an attributed public problem MUST still appear with exact count 1
+            const unattributedCourseId = new ObjectId().toHexString();
+            const unattributedNodeId = new ObjectId().toHexString();
+            sources.push({
+                courseId: unattributedCourseId,
+                title: '既有未署名公开课',
+                hidden: false,
+                visibility: 'public',
+                ownerUids: [TEACHER],
+                mapId: mergedMapId,
+                rootNodeId: new ObjectId().toHexString(),
+                pinnedDocIds: [],
+                nodes: [node(unattributedNodeId, '动态规划', 0, null)],
+            });
+            problems.push(
+                problem(205, {
+                    title: '未署名课程下的署名公开题',
+                    owner: TEACHER,
+                    hidden: false,
+                    virtualAttributionId: sharedAttrId,
+                    knowledgeMapId: new ObjectId(mergedMapId),
+                    knowledgeNodeIds: [new ObjectId(unattributedNodeId)],
+                }),
+            );
+            const withUnattributedCourseTree = (await invoke('teach_knowledge_tree', otherTeacher, {
+                type: 'exam',
+                virtualAttributionId: sharedAttrId.toHexString(),
+            })) as { courses: Array<{ id: string; total: number; nodes: Array<{ id: string; count: number }> }> };
+            expect(withUnattributedCourseTree.courses.map((c) => c.id)).to.deep.equal([publicCourseId, unattributedCourseId]);
+            expect(withUnattributedCourseTree.courses[1]?.total).to.equal(1);
+            expect(withUnattributedCourseTree.courses[1]?.nodes[0]?.count).to.equal(1);
+
+            // Other teacher filtering bank by sharedAttrId sees ONLY public attributed problems 205 & 201 (never hidden unshared 202)
+            const otherBank = await bank(otherTeacher, {
+                type: 'exam',
+                virtualAttributionId: sharedAttrId.toHexString(),
+            });
+            expect(docIds(otherBank)).to.deep.equal([205, 201]);
+            expect(otherBank.total).to.equal(2);
+            expect(otherBank.pageCount).to.equal(1);
+            expect((otherBank.items[0] as any)?.virtualAttribution?.name).to.equal('计算机学院教研室');
+            expect(otherBank.items[0]?.ownerName).to.equal(names.get(TEACHER));
+
+            // Owner filtering by sharedAttrId sees private + public + unattributedCourse and problems 205, 202, 201
+            const ownerTreeBody = (await invoke('teach_knowledge_tree', ownerTeacher, {
+                type: 'exam',
+                virtualAttributionId: sharedAttrId.toHexString(),
+            })) as { courses: Array<{ id: string; total: number }> };
+            expect(ownerTreeBody.courses.map((c) => c.id)).to.deep.equal([privateCourseId, publicCourseId, unattributedCourseId]);
+            expect(ownerTreeBody.courses[0]?.total).to.equal(1);
+            expect(ownerTreeBody.courses[1]?.total).to.equal(1);
+            expect(ownerTreeBody.courses[2]?.total).to.equal(1);
+            const ownerBank = await bank(ownerTeacher, {
+                type: 'exam',
+                virtualAttributionId: sharedAttrId.toHexString(),
+            });
+            expect(docIds(ownerBank)).to.deep.equal([205, 202, 201]);
+            expect(ownerBank.total).to.equal(3);
+
+            // Scenario A2: otherAttrId has NO visible attributed course and its problem 204 is unattached to any course -> tree returns [] while course=all bank still returns [204]
+            const otherAttrTree = (await invoke('teach_knowledge_tree', otherTeacher, {
+                type: 'exam',
+                virtualAttributionId: otherAttrId.toHexString(),
+            })) as { courses: Array<{ id: string }> };
+            expect(otherAttrTree.courses).to.deep.equal([]);
+            const otherAttrBank = await bank(otherTeacher, {
+                type: 'exam',
+                course: 'all',
+                node: 'all',
+                virtualAttributionId: otherAttrId.toHexString(),
+            });
+            expect(docIds(otherAttrBank)).to.deep.equal([204]);
+
+            // Live rename & disable reflect immediately and keep history filterable (X10)
+            attrName = '计算机学院算法教研室';
+            attrActive = false;
+            const afterRenameDisable = await bank(otherTeacher, {
+                type: 'exam',
+                virtualAttributionId: sharedAttrId.toHexString(),
+            });
+            expect(docIds(afterRenameDisable)).to.deep.equal([205, 201]);
+            expect((afterRenameDisable.items[0] as any)?.virtualAttribution).to.deep.equal({
+                id: sharedAttrId.toHexString(),
+                name: '计算机学院算法教研室',
+                active: false,
+            });
+
+            // Unattributed problem 203 keeps original shape without virtualAttributionId (A73)
+            const allOtherBank = await bank(otherTeacher, { type: 'exam' });
+            const p203 = allOtherBank.items.find((item) => item.docId === 203) as unknown as Record<string, unknown>;
+            expect(Object.keys(p203).sort()).to.deep.equal(ITEM_KEYS);
+
+            // Invalid virtualAttributionId rejected
+            const invalidBank = await rejectionOf(() => bank(otherTeacher, { type: 'exam', virtualAttributionId: 'bad-id' }));
+            expect(invalidBank instanceof ValidationError).to.equal(true);
+            const invalidTree = await rejectionOf(() =>
+                invoke('teach_knowledge_tree', otherTeacher, { type: 'exam', virtualAttributionId: 'bad-id' }),
+            );
+            expect(invalidTree instanceof ValidationError).to.equal(true);
+        } finally {
+            if (savedVirtualAttr === undefined) delete hydroModel.virtualAttribution;
+            else hydroModel.virtualAttribution = savedVirtualAttr;
+        }
     });
 });

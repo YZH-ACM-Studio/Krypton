@@ -2,6 +2,12 @@ import type { ObjectId } from 'mongodb';
 
 export type CourseNodeVisibility = 'public' | 'hidden' | 'private';
 
+export interface MindmapVirtualAttribution {
+    id: string;
+    name: string;
+    active: boolean;
+}
+
 /** A node belongs to exactly one knowledge map. */
 export interface MindmapNode {
     _id: ObjectId;
@@ -21,6 +27,8 @@ export interface MindmapNode {
     courseVisibility?: CourseNodeVisibility;
     /** Course nodes only. Responsible teachers, ascending and deduped. Required there. */
     ownerUids?: number[];
+    /** Course nodes only. Optional non-login display attribution id. */
+    virtualAttributionId?: ObjectId;
     /** Sibling ordering within the same parent (smaller = first). */
     order: number;
     createdAt: Date;

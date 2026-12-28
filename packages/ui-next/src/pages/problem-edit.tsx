@@ -39,6 +39,7 @@ import { MultiSelect } from '@/components/ui/multi-select';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { replaceRouteTokens } from '@/lib/format';
 import { downloadProblemPackage } from '@/lib/problem-package';
@@ -48,6 +49,14 @@ import type { ManagedSourceMetaView, ManagedSourceTemplateOption, ManagedSourceT
 import { ProblemEditConflict, problemUploadRevision, readStatementImageUpload, saveProblemForm } from '@/lib/problem-save-response';
 import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 import { requiresLegacyProgrammingTagNormalization, type ProgrammingTagState } from '@/lib/programming-tag-state';
+import { toast } from '@/components/ui/toast';
+import {
+  attributionOptionLabel,
+  readOptionalVirtualAttributionDisplay,
+  readVirtualAttributionDisplayList,
+  type VirtualAttributionDisplay,
+} from './mindmap/virtual-attribution-api';
+import { VirtualAttributionCatalogDialog } from './mindmap/virtual-attribution-dialog';
 
 interface ManagedMindmapOption {
   id: string;
@@ -170,6 +179,10 @@ interface ProblemEditPageData {
   managedContributionUdict?: Record<string, { _id: number; uname: string }>;
   selfCheckEnabled?: boolean;
   selfCheckSummary?: unknown;
+  canEditVirtualAttribution?: boolean;
+  canManageVirtualAttributions?: boolean;
+  virtualAttribution?: unknown;
+  virtualAttributionOptions?: unknown;
 }
 
 interface ProgrammingTagPreview {
@@ -493,6 +506,71 @@ export function ProblemEditPage() {
   const canPublish = !isCreate && capabilities.canPublish === true;
   const canDelete = !isCreate && capabilities.canDelete === true;
   const canArchive = !isCreate && capabilities.canArchive === true && !pdoc.archivedAt;
+  const canEditVirtualAttribution = !isCreate && data.canEditVirtualAttribution === true && !pdoc.archivedAt;
+  const canManageVirtualAttributions = data.canManageVirtualAttributions === true;
+  const initialVirtualAttribution = useMemo(() => {
+    try {
+      return readOptionalVirtualAttributionDisplay(data.virtualAttribution);
+    } catch {
+      return null;
+    }
+  }, [data.virtualAttribution]);
+  const [savedVirtualAttribution, setSavedVirtualAttribution] = useState<VirtualAttributionDisplay | null>(
+    () => initialVirtualAttribution,
+  );
+  const [draftVirtualAttributionId, setDraftVirtualAttributionId] = useState<string>(
+    () => initialVirtualAttribution?.id ?? '',
+  );
+  const [virtualAttributionOptions, setVirtualAttributionOptions] = useState<VirtualAttributionDisplay[]>(() => {
+    try {
+      return readVirtualAttributionDisplayList(data.virtualAttributionOptions);
+    } catch {
+      return [];
+    }
+  });
+  const [virtualAttributionSaving, setVirtualAttributionSaving] = useState(false);
+  const [virtualAttributionError, setVirtualAttributionError] = useState<string | null>(null);
+  const [virtualAttributionCatalogOpen, setVirtualAttributionCatalogOpen] = useState(false);
+
+  const saveProblemVirtualAttribution = async () => {
+    if (!canEditVirtualAttribution || virtualAttributionSaving) return;
+    setVirtualAttributionSaving(true);
+    setVirtualAttributionError(null);
+    try {
+      const targetUrl = domainPath(`${problemUrl}/virtual-attribution`);
+      const response = await fetchHydroResponse(
+        targetUrl,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            virtualAttributionId: draftVirtualAttributionId,
+            expectedVirtualAttributionId: savedVirtualAttribution?.id ?? '',
+          }),
+        },
+        '展示署名保存失败',
+      );
+      if (!response.ok) {
+        throw new Error(await readHydroResponseError(response, `展示署名保存失败（HTTP ${response.status}）`));
+      }
+      const body: unknown = await response.json();
+      const nextAttr =
+        body && typeof body === 'object' && !Array.isArray(body) && Object.hasOwn(body, 'virtualAttribution')
+          ? readOptionalVirtualAttributionDisplay((body as Record<string, unknown>).virtualAttribution)
+          : null;
+      setSavedVirtualAttribution(nextAttr);
+      setDraftVirtualAttributionId(nextAttr?.id ?? '');
+      toast.success(nextAttr ? `已设置展示署名为「${nextAttr.name}」` : '已清空展示署名');
+    } catch (cause) {
+      setVirtualAttributionError(cause instanceof Error && cause.message ? cause.message : '展示署名保存失败');
+    } finally {
+      setVirtualAttributionSaving(false);
+    }
+  };
   const canManageCollaborators = !isCreate && capabilities.canManageCollaborators === true;
   const canManageContributions = !isCreate && capabilities.canManageContributions === true;
   const canReviewManaged = managed && !isCreate && capabilities.canPublish === true;
@@ -1969,6 +2047,57 @@ export function ProblemEditPage() {
               </footer>
             ) : null}
           </form>
+            {canEditVirtualAttribution ? (
+              <Panel
+                title="展示署名（非登录）"
+                actions={
+                  canManageVirtualAttributions ? (
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setVirtualAttributionCatalogOpen(true)}>
+                      <Tag />
+                      管理展示署名
+                    </Button>
+                  ) : undefined
+                }
+              >
+                <div className="space-y-3">
+                  <p className="text-xs text-fg-subtle">
+                    用于按教研室或课程组对外署名与筛选，不修改真实出题人、维护者及任何权限。
+                  </p>
+                  {virtualAttributionError ? <Alert tone="danger">{virtualAttributionError}</Alert> : null}
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <span className="block text-xs font-medium text-fg-subtle">展示署名</span>
+                      <SimpleSelect
+                        ariaLabel="展示署名"
+                        value={draftVirtualAttributionId}
+                        disabled={virtualAttributionSaving}
+                        onValueChange={setDraftVirtualAttributionId}
+                        options={[
+                          { value: '', label: '不设置（保留原出题人）' },
+                          ...virtualAttributionOptions
+                            .filter((item) => item.active || item.id === (savedVirtualAttribution?.id ?? ''))
+                            .map((item) => ({ value: item.id, label: attributionOptionLabel(item) })),
+                          ...(savedVirtualAttribution &&
+                          !virtualAttributionOptions.some((item) => item.id === savedVirtualAttribution.id)
+                            ? [{ value: savedVirtualAttribution.id, label: attributionOptionLabel(savedVirtualAttribution) }]
+                            : []),
+                        ]}
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      disabled={virtualAttributionSaving || draftVirtualAttributionId === (savedVirtualAttribution?.id ?? '')}
+                      loading={virtualAttributionSaving}
+                      onClick={() => void saveProblemVirtualAttribution()}
+                      className="shrink-0"
+                    >
+                      保存展示署名
+                    </Button>
+                  </div>
+                </div>
+              </Panel>
+            ) : null}
             {!isCreate && (canDelete || canArchive) ? (
               <Panel flush title="危险操作">
                 <div className="divide-y divide-line-subtle">
@@ -2115,6 +2244,13 @@ export function ProblemEditPage() {
       {statementAttachmentGuard.dialog}
       {navigationGuard.guardDialog}
       </ProblemEditorWorkspace>
+      {canManageVirtualAttributions ? (
+        <VirtualAttributionCatalogDialog
+          open={virtualAttributionCatalogOpen}
+          onOpenChange={setVirtualAttributionCatalogOpen}
+          onCatalogChange={(items) => setVirtualAttributionOptions(items)}
+        />
+      ) : null}
     </Page>
   );
 }

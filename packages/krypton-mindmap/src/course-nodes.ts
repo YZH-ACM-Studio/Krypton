@@ -1,14 +1,23 @@
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, ObjectId, PRIV, PrivilegeError } from 'hydrooj';
+import { localizedErrorText, ObjectId, PermissionError, PRIV, PrivilegeError } from 'hydrooj';
 import { getMergedMap, nodesColl } from './db';
 import { MindmapConflictError, MindmapRequestError } from './error';
-import type { CourseNodeVisibility, MindmapNode } from './types';
+import type { CourseNodeVisibility, MindmapNode, MindmapVirtualAttribution } from './types';
 
 export { getMergedMap };
-export type { CourseNodeVisibility };
+export type { CourseNodeVisibility, MindmapVirtualAttribution };
 
 const logger = new Logger('krypton-mindmap.course-nodes');
 const MAX_OWNER_UIDS = 50;
+const OBJECT_ID_HEX = /^[0-9a-fA-F]{24}$/;
+
+export interface VirtualAttributionServiceClient {
+    requireAssignableVirtualAttribution(id: ObjectId | string): Promise<MindmapVirtualAttribution>;
+    getVirtualAttributionsByIds(
+        ids: ReadonlyArray<ObjectId | string | null | undefined>,
+    ): Promise<Map<string, MindmapVirtualAttribution>>;
+    listVirtualAttributions(options?: { activeOnly?: boolean }): Promise<Array<MindmapVirtualAttribution & { revision?: number }>>;
+}
 
 export const COURSE_NODE_VISIBILITIES = ['public', 'hidden', 'private'] as const;
 
@@ -27,6 +36,8 @@ export interface CourseNodeView {
     order: number;
     visibility: CourseNodeVisibility;
     ownerUids: number[];
+    virtualAttributionId?: string;
+    virtualAttribution?: MindmapVirtualAttribution;
 }
 
 export interface MindmapActor {
@@ -92,12 +103,20 @@ export function toCourseView(node: MindmapNode): CourseNodeView {
     if (!Array.isArray(node.ownerUids) || node.ownerUids.some((uid) => typeof uid !== 'number')) {
         throw new MindmapRequestError(localizedErrorText`课程节点缺少公开状态或负责教师`);
     }
+    let virtualAttributionId: string | undefined;
+    if (Object.hasOwn(node, 'virtualAttributionId') && node.virtualAttributionId !== undefined) {
+        if (!(node.virtualAttributionId instanceof ObjectId)) {
+            throw new MindmapRequestError(localizedErrorText`课程节点展示署名无效`);
+        }
+        virtualAttributionId = node.virtualAttributionId.toHexString();
+    }
     return {
         id: node._id.toHexString(),
         title: node.topic,
         order: node.order,
         visibility: node.courseVisibility,
         ownerUids: [...node.ownerUids],
+        ...(virtualAttributionId ? { virtualAttributionId } : {}),
     };
 }
 
@@ -268,6 +287,96 @@ export async function setCourseNodeSettings(input: CourseNodeSettings): Promise<
         nodeId.toHexString(),
         visibility,
         ownerUids.length,
+    );
+    return toCourseView(updated);
+}
+
+function virtualAttributionService(): VirtualAttributionServiceClient | null {
+    const service = (global as any).Hydro?.model?.virtualAttribution as Partial<VirtualAttributionServiceClient> | undefined;
+    if (!service || typeof service !== 'object') return null;
+    return service as VirtualAttributionServiceClient;
+}
+
+function parseOptionalVirtualAttributionId(raw: unknown): ObjectId | null {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (raw instanceof ObjectId) return raw;
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        if (!OBJECT_ID_HEX.test(trimmed)) {
+            throw new MindmapRequestError(localizedErrorText`展示署名编号无效`);
+        }
+        return new ObjectId(trimmed.toLowerCase());
+    }
+    throw new MindmapRequestError(localizedErrorText`展示署名编号无效`);
+}
+
+export async function setCourseNodeVirtualAttribution(input: {
+    domainId?: string;
+    actor: MindmapActor;
+    nodeId: string;
+    expectedUpdatedAt: Date;
+    virtualAttributionId: unknown;
+}): Promise<CourseNodeView> {
+    const map = await getMergedMap();
+    if (!(input.expectedUpdatedAt instanceof Date) || Number.isNaN(input.expectedUpdatedAt.getTime())) {
+        throw new MindmapRequestError(localizedErrorText`节点版本无效`);
+    }
+    const nodeId = parseNodeId(input.nodeId);
+    const existing = await nodesColl.findOne({ _id: nodeId, mapId: map._id });
+    if (!existing) throw new MindmapRequestError(localizedErrorText`导图节点不存在`);
+    if (!sameId(existing.parentId, map.rootNodeId)) {
+        throw new MindmapRequestError(localizedErrorText`只能修改课程节点的展示署名`);
+    }
+    const course = toCourseView(existing);
+    if (!canEditCourseSubtree(input.actor, course)) {
+        throw new PermissionError();
+    }
+    const nextId = parseOptionalVirtualAttributionId(input.virtualAttributionId);
+    const currentId = existing.virtualAttributionId ?? null;
+    const unchanged = (currentId === null && nextId === null) || (currentId !== null && nextId !== null && currentId.equals(nextId));
+    if (nextId && !unchanged) {
+        const service = virtualAttributionService();
+        if (typeof service?.requireAssignableVirtualAttribution !== 'function') {
+            throw new TypeError('virtualAttribution service is unavailable');
+        }
+        await service.requireAssignableVirtualAttribution(nextId);
+    }
+    if (existing.updatedAt.getTime() !== input.expectedUpdatedAt.getTime()) {
+        throw new MindmapConflictError(localizedErrorText`课程节点已被其他操作修改，请刷新后重试`);
+    }
+    if (unchanged) return course;
+    const now = new Date(Math.max(Date.now(), input.expectedUpdatedAt.getTime() + 1));
+    const update = nextId
+        ? { $set: { virtualAttributionId: nextId, updatedAt: now } }
+        : { $set: { updatedAt: now }, $unset: { virtualAttributionId: '' as const } };
+    const updated = await nodesColl.findOneAndUpdate(
+        { _id: nodeId, mapId: map._id, parentId: map.rootNodeId, updatedAt: input.expectedUpdatedAt },
+        update,
+        { returnDocument: 'after' },
+    );
+    if (!updated) {
+        throw new MindmapConflictError(localizedErrorText`课程节点已被其他操作修改，请刷新后重试`);
+    }
+    const domainId = input.domainId || 'system';
+    const oplogAdd = (global as any).Hydro?.model?.oplog?.add;
+    if (typeof oplogAdd === 'function') {
+        await oplogAdd({
+            type: 'mindmap.course-node.virtual-attribution',
+            domainId,
+            operator: input.actor._id,
+            nodeId,
+            before: currentId ? currentId.toHexString() : null,
+            after: nextId ? nextId.toHexString() : null,
+            time: now,
+        });
+    }
+    logger.info(
+        'Mindmap course node attribution domain=%s actor=%d node=%s attribution=%s result=success',
+        domainId,
+        input.actor._id,
+        nodeId.toHexString(),
+        nextId ? nextId.toHexString() : 'none',
     );
     return toCourseView(updated);
 }

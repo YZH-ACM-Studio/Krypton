@@ -18,6 +18,7 @@ import {
     isCourseNodeVisibility,
     isPublicProfileCourseNode,
     listCourseNodes,
+    setCourseNodeVirtualAttribution,
 } from './src/course-nodes';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';
@@ -47,6 +48,7 @@ export const mindmapModel = {
     canAccessCourseNode,
     getMergedMap,
     listTeachKnowledgeSources,
+    setCourseNodeVirtualAttribution,
 };
 
 export async function apply(ctx: Context) {

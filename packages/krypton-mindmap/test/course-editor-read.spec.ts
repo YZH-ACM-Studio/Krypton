@@ -114,6 +114,7 @@ const calls = {
     deleteNode: [] as unknown[][],
     loggerWarn: [] as unknown[][],
     moveNode: [] as unknown[][],
+    setCourseNodeVirtualAttribution: [] as unknown[][],
     updateNode: [] as unknown[][],
 };
 
@@ -367,7 +368,21 @@ const courseApi = {
     getMergedMap,
     toCourseView: courseViewOf,
     listCourseNodes,
-    setCourseNodeSettings,
+    async setCourseNodeSettings(): Promise<CoursePayload> {
+        return courseViewOf(graphNodes[1]);
+    },
+    async setCourseNodeVirtualAttribution(...args: unknown[]): Promise<CoursePayload> {
+        calls.setCourseNodeVirtualAttribution.push(args);
+        const [input] = args as [{ nodeId: string; virtualAttributionId?: string | null }];
+        const node = graphNodes.find((item) => item._id.toHexString() === input.nodeId);
+        if (!node) throw new Error('missing course node');
+        const nextId = typeof input.virtualAttributionId === 'string' && input.virtualAttributionId.trim()
+            ? new ObjectId(input.virtualAttributionId.trim()) as MindmapObjectId
+            : undefined;
+        if (nextId) (node as any).virtualAttributionId = nextId;
+        else delete (node as any).virtualAttributionId;
+        return courseViewOf(node);
+    },
 };
 
 const modelStub = {
@@ -550,16 +565,31 @@ async function dispatchEditor(input: {
     operation?: 'create' | 'update' | 'move' | 'delete';
     payload?: Record<string, unknown>;
     problems?: boolean;
+    attribution?: boolean;
 }): Promise<{ body: EditorBody; status: number }> {
-    const routePath = input.problems ? '/api/mindmap/problems' : input.method === 'POST' ? '/mindmap/:nodeId/nodes' : '/mindmap/:nodeId/edit';
+    const routePath = input.problems
+        ? '/api/mindmap/problems'
+        : input.attribution
+          ? '/mindmap/:nodeId/attribution'
+          : input.method === 'POST'
+            ? '/mindmap/:nodeId/nodes'
+            : '/mindmap/:nodeId/edit';
     const found = routes.get(routePath);
     if (!found) expect.fail(`missing route for ${input.method ?? 'GET'}`);
     const nodeHex = input.node.toHexString();
     const problemQuery = { mapId: mapId.toHexString(), nodeId: nodeHex };
-    const path = input.problems ? '/api/mindmap/problems' : input.method === 'POST' ? `/mindmap/${nodeHex}/nodes` : `/mindmap/${nodeHex}/edit`;
-    const body = input.operation
-        ? { operation: input.operation, payload: JSON.stringify(input.payload ?? {}) }
-        : {};
+    const path = input.problems
+        ? '/api/mindmap/problems'
+        : input.attribution
+          ? `/mindmap/${nodeHex}/attribution`
+          : input.method === 'POST'
+            ? `/mindmap/${nodeHex}/nodes`
+            : `/mindmap/${nodeHex}/edit`;
+    const body = input.attribution
+        ? { payload: JSON.stringify(input.payload ?? {}) }
+        : input.operation
+          ? { operation: input.operation, payload: JSON.stringify(input.payload ?? {}) }
+          : {};
     const request = {
         method: (input.method ?? 'GET').toLowerCase(),
         host: 'example.test',
@@ -593,6 +623,7 @@ async function dispatchEditor(input: {
                 domainId: DOMAIN_ID,
                 nodeId: nodeHex,
                 ...(input.problems ? problemQuery : {}),
+                ...(input.attribution ? { payload: JSON.stringify(input.payload ?? {}) } : {}),
                 ...(input.operation ? { operation: input.operation, payload: JSON.stringify(input.payload ?? {}) } : {}),
             },
             request,
@@ -932,5 +963,47 @@ describe('course node editor read access', () => {
         expectDenied(await openEditor(makeUser(MAINTAINER)), MAINTAINER, courseId);
         expect((await dispatchEditor({ user: makeUser(RESPONSIBLE), node: childId, problems: true })).status).to.equal(404);
         expect((await dispatchEditor({ user: makeUser(MAINTAINER), node: childId, problems: true })).status).to.equal(404);
+    });
+
+    it('gates POST /mindmap/:nodeId/attribution to admin & ownerUids only (denying bound-course maintainer/owner and strangers)', async () => {
+        const attrHex = new ObjectId('67c000000000000000000001').toHexString();
+        const payload = { virtualAttributionId: attrHex, expectedUpdatedAt: STAMP.toISOString() };
+
+        // Responsible teacher succeeds
+        const ownerRes = await dispatchEditor({
+            user: makeUser(RESPONSIBLE),
+            node: courseId,
+            method: 'POST',
+            attribution: true,
+            payload,
+        });
+        expect(ownerRes.status).to.equal(200);
+        expect((ownerRes.body as any).ok).to.equal(true);
+        expect(calls.setCourseNodeVirtualAttribution).to.have.lengthOf(1);
+
+        // Admin succeeds
+        const adminRes = await dispatchEditor({
+            user: makeAdmin(),
+            node: courseId,
+            method: 'POST',
+            attribution: true,
+            payload: { virtualAttributionId: '', expectedUpdatedAt: STAMP.toISOString() },
+        });
+        expect(adminRes.status).to.equal(200);
+        expect(calls.setCourseNodeVirtualAttribution).to.have.lengthOf(2);
+
+        // Bound-course maintainer, course owner, and stranger are all rejected with 403
+        for (const deniedUid of [MAINTAINER, COURSE_OWNER, STRANGER]) {
+            const res = await dispatchEditor({
+                user: makeUser(deniedUid),
+                node: courseId,
+                method: 'POST',
+                attribution: true,
+                payload,
+            });
+            expect(res.status, `uid=${deniedUid}`).to.equal(403);
+            expect(res.body.error?.name).to.equal('PermissionError');
+        }
+        expect(calls.setCourseNodeVirtualAttribution).to.have.lengthOf(2);
     });
 });

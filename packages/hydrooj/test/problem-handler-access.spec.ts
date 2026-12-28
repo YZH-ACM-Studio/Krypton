@@ -101,7 +101,9 @@ const calls = {
     practiceContextIssues: [] as any[],
     practicePolicyReads: [] as any[],
     practiceTargetAccess: [] as any[],
+    virtualAttributionSets: [] as any[],
 };
+let virtualAttributionCatalog: Array<{ id: string; name: string; active: boolean; revision: number }> = [];
 let getMultiResults: any[][] = [];
 let recordGetMultiResults: any[][] = [];
 let getResults: any[] = [];
@@ -209,6 +211,16 @@ const problemStub = {
         );
     },
     canEditProblemMetadata: (user: any) => user.canEditMetadata ?? maintainResult,
+    canEditProblemVirtualAttribution: (user: any) => user.canEditVirtualAttribution ?? user.canEditMetadata ?? maintainResult,
+    async setVirtualAttribution(input: any) {
+        calls.virtualAttributionSets.push(input);
+        const raw = typeof input.virtualAttributionId === 'string' ? input.virtualAttributionId.trim() : '';
+        const matched = raw ? virtualAttributionCatalog.find((item) => item.id === raw) : null;
+        return {
+            pdoc: { domainId: input.domainId, docId: input.pid, ...(raw ? { virtualAttributionId: new ObjectId(raw) } : {}) },
+            virtualAttribution: matched ? { id: matched.id, name: matched.name, active: matched.active } : null,
+        };
+    },
     canSubmitProblem: (user: any) =>
         user.hasPerm?.(PERM.PERM_SUBMIT_PROBLEM) === true || user.canSubmitManagedDraft === true || user.canSubmitContribution === true,
     canManageProblemCollaborators: (user: any) => user.canManageCollaborators ?? maintainResult,
@@ -928,6 +940,33 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         };
     }
     if (request === '../model/problem-pid-namespace') return pidNamespaceStub;
+    if (request === '../model/virtual-attribution') {
+        return {
+            parseVirtualAttributionId: (raw: unknown) => {
+                if (raw === undefined || raw === null) return null;
+                if (typeof raw !== 'string') throw new GenericError('invalid virtualAttributionId');
+                const trimmed = raw.trim();
+                if (!trimmed) return null;
+                if (!ObjectId.isValid(trimmed)) throw new GenericError('invalid virtualAttributionId');
+                return new ObjectId(trimmed);
+            },
+            listVirtualAttributions: async (options?: { activeOnly?: boolean }) =>
+                virtualAttributionCatalog.filter((item) => !options?.activeOnly || item.active),
+            getVirtualAttributionById: async (raw: unknown) => {
+                const hex = raw instanceof ObjectId ? raw.toHexString() : typeof raw === 'string' ? raw.trim() : '';
+                return virtualAttributionCatalog.find((item) => item.id === hex) || null;
+            },
+            getVirtualAttributionsByIds: async (ids: unknown[]) => {
+                const wanted = new Set(ids.map((id) => (id instanceof ObjectId ? id.toHexString() : String(id || '').trim())));
+                return new Map(virtualAttributionCatalog.filter((item) => wanted.has(item.id)).map((item) => [item.id, item]));
+            },
+            toVirtualAttributionDisplay: (item: { id: string; name: string; active: boolean }) => ({
+                id: item.id,
+                name: item.name,
+                active: item.active,
+            }),
+        };
+    }
     if (request === '../model/practice-integrity') return practiceIntegrityStub;
     if (request === '../model/practice-integrity-access') return practiceIntegrityAccessStub;
     if (request === '../model/discussion') return discussionStub;
@@ -995,6 +1034,7 @@ const {
     ProblemReviewHandler,
     ProblemSourceTemplateHandler,
     ProblemSubmitHandler,
+    ProblemVirtualAttributionHandler,
     apply: applyProblemHandlers,
 } = handlerModule as any;
 
@@ -1054,6 +1094,7 @@ async function captureFailure(run: () => Promise<unknown>) {
 beforeEach(() => {
     sourceTemplateFixture = INITIAL_SOURCE_TEMPLATES.filter((template) => ['self', 'pat_basic'].includes(template.id));
     sourceTemplateWrites.length = 0;
+    virtualAttributionCatalog = [];
     for (const values of Object.values(calls)) values.length = 0;
     getMultiResults = [];
     recordGetMultiResults = [];
@@ -6480,5 +6521,182 @@ describe('source template administration handlers', () => {
         await handler.get();
         expect(handler.response.body.managedSourceTemplates).to.deep.equal([]);
         expect(handler.response.body.sourceTemplateUrl).to.equal('');
+    });
+});
+
+describe('MAP.2 problem virtual attribution filtering, display, and edit boundary (A71-A73 / X10)', () => {
+    const sharedAttrId = new ObjectId('67a000000000000000000001');
+    const disabledAttrId = new ObjectId('67a000000000000000000002');
+
+    beforeEach(() => {
+        virtualAttributionCatalog = [
+            { id: sharedAttrId.toHexString(), name: '计算机学院教研室', active: true, revision: 1 },
+            { id: disabledAttrId.toHexString(), name: '历史教研组', active: false, revision: 2 },
+        ];
+    });
+
+    it('filters /p by virtualAttributionId AFTER problemBankScope and projects live attribution display', async () => {
+        const bankScope = { $or: [{ hidden: { $ne: true } }, { owner: 42 }] };
+        getMultiResults = [
+            [
+                {
+                    domainId: 'system',
+                    docId: 101,
+                    pid: 'P101',
+                    owner: 7,
+                    title: '署名公开题',
+                    hidden: false,
+                    virtualAttributionId: sharedAttrId,
+                },
+            ],
+        ];
+        countResult = 1;
+        const teacher = makeHandler(ProblemMainHandler, {
+            canBrowse: true,
+            scope: bankScope,
+            hasPriv: () => false,
+        });
+        await teacher.get(
+            'system',
+            1,
+            '',
+            20,
+            false,
+            false,
+            'default',
+            '',
+            '',
+            0,
+            'all',
+            'active',
+            'all',
+            '',
+            null,
+            sharedAttrId.toHexString(),
+        );
+
+        const lastQuery = calls.getMulti.at(-1)?.query;
+        expect(lastQuery).to.have.property('$and');
+        expect(lastQuery.$and[0]).to.deep.equal(bankScope);
+        expect(lastQuery.$and.some((part: any) => part?.virtualAttributionId instanceof ObjectId && part.virtualAttributionId.equals(sharedAttrId))).to.equal(true);
+        expect(teacher.response.body.filters.virtualAttributionId).to.equal(sharedAttrId.toHexString());
+        expect(teacher.response.body.virtualAttributionsById[sharedAttrId.toHexString()]).to.deep.equal({
+            id: sharedAttrId.toHexString(),
+            name: '计算机学院教研室',
+            active: true,
+        });
+        expect(teacher.response.body.virtualAttributionOptions).to.have.lengthOf(2);
+        expect(teacher.response.body.canManageVirtualAttributions).to.equal(false);
+
+        // Invalid virtualAttributionId fails closed
+        const badHandler = makeHandler(ProblemMainHandler, { canBrowse: true, scope: bankScope });
+        const invalidErr = await captureFailure(() =>
+            badHandler.get('system', 1, '', 20, false, false, 'default', '', '', 0, 'all', 'active', 'all', '', null, 'not-an-object-id'),
+        );
+        expect(invalidErr).to.be.instanceOf(GenericError);
+    });
+
+    it('displays live virtualAttribution on ProblemDetailHandler while keeping real authorUdocs intact, and strips it in contest mode', async () => {
+        const normal = makeHandler(ProblemDetailHandler, {});
+        getResults = [
+            {
+                domainId: 'system',
+                docId: 7,
+                owner: 42,
+                hidden: false,
+                title: 'P7',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                tag: [],
+                virtualAttributionId: sharedAttrId,
+            },
+        ];
+        await normal._prepare('system', 7);
+        await normal.get('system');
+        expect(normal.response.body.virtualAttribution).to.deep.equal({
+            id: sharedAttrId.toHexString(),
+            name: '计算机学院教研室',
+            active: true,
+        });
+        expect(normal.response.body.udoc._id).to.equal(42);
+
+        // In contest mode, _prepare strips virtualAttributionId & returns null virtualAttribution
+        const contestTid = new ObjectId();
+        const contestHandler = makeHandler(ProblemDetailHandler, {
+            hasPerm: () => true,
+        });
+        contestHandler.tdoc = { docId: contestTid, domainId: 'system', rule: 'acm', pids: [7], beginAt: new Date(Date.now() - 60000), endAt: new Date(Date.now() + 60000) };
+        contestHandler.tsdoc = { attend: 1 };
+        getResults = [
+            {
+                domainId: 'system',
+                docId: 7,
+                owner: 42,
+                hidden: false,
+                title: 'P7',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                tag: [],
+                virtualAttributionId: sharedAttrId,
+            },
+        ];
+        await contestHandler._prepare('system', 7, contestTid);
+        await contestHandler.get('system', contestTid);
+        expect(contestHandler.response.body.virtualAttribution).to.equal(null);
+        expect(contestHandler.response.body.pdoc.virtualAttributionId).to.equal(undefined);
+    });
+
+    it('exposes active + currently attached disabled options on ProblemEditHandler and gates POST /p/:pid/virtual-attribution', async () => {
+        const editor = makeHandler(ProblemEditHandler, {
+            canEditContent: true,
+            canEditVirtualAttribution: true,
+            hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM,
+        });
+        editor.pdoc = {
+            domainId: 'system',
+            docId: 7,
+            owner: 42,
+            hidden: false,
+            title: 'P7',
+            content: 'statement',
+            config: '',
+            additional_file: [],
+            data: [],
+            tag: [],
+            virtualAttributionId: disabledAttrId,
+        };
+        await editor.get();
+        expect(editor.response.body.canEditVirtualAttribution).to.equal(true);
+        expect(editor.response.body.canManageVirtualAttributions).to.equal(true);
+        expect(editor.response.body.virtualAttribution?.id).to.equal(disabledAttrId.toHexString());
+        expect(editor.response.body.virtualAttributionOptions.map((o: any) => o.id)).to.deep.equal([
+            sharedAttrId.toHexString(),
+            disabledAttrId.toHexString(),
+        ]);
+
+        // Authorized metadata maintainer can attach via POST /p/:pid/virtual-attribution
+        const writer = makeHandler(ProblemVirtualAttributionHandler, { canEditVirtualAttribution: true });
+        writer.pdoc = { domainId: 'system', docId: 7, owner: 42 };
+        writer.request = { json: true, body: { virtualAttributionId: sharedAttrId.toHexString(), expectedVirtualAttributionId: '' } };
+        await writer.post('system', 7, sharedAttrId.toHexString(), '');
+        expect(calls.virtualAttributionSets).to.have.lengthOf(1);
+        expect(calls.virtualAttributionSets[0]).to.deep.include({
+            domainId: 'system',
+            pid: 7,
+            virtualAttributionId: sharedAttrId.toHexString(),
+            expectedVirtualAttributionId: '',
+        });
+        expect(writer.response.body.ok).to.equal(true);
+        expect(writer.response.body.virtualAttribution?.name).to.equal('计算机学院教研室');
+
+        // Tag-only / unauthorized user is rejected before calling setVirtualAttribution
+        const denied = makeHandler(ProblemVirtualAttributionHandler, { canEditVirtualAttribution: false });
+        denied.pdoc = { domainId: 'system', docId: 7, owner: 99 };
+        denied.request = { json: true, body: { virtualAttributionId: sharedAttrId.toHexString() } };
+        const err = await captureFailure(() => denied.post('system', 7, sharedAttrId.toHexString()));
+        expect(err).to.be.instanceOf(TestPermissionError);
+        expect(calls.virtualAttributionSets).to.have.lengthOf(1);
     });
 });

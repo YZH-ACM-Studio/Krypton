@@ -2,6 +2,11 @@ import { isRecord } from '@hydrooj/common';
 import type { ChapterDraft } from '../types';
 import { readMindmapSnapshot, type CourseNodeVisibility, type KnowledgeMap, type MindmapNode } from '../../mindmap/types';
 import type { PlannedMove } from '../../mindmap/tree';
+import {
+  readOptionalVirtualAttributionDisplay,
+  readVirtualAttributionDisplayList,
+  type VirtualAttributionDisplay,
+} from '../../mindmap/virtual-attribution-api';
 
 export interface CourseNodeView {
   id: string;
@@ -9,6 +14,8 @@ export interface CourseNodeView {
   order: number;
   visibility: CourseNodeVisibility;
   ownerUids: number[];
+  virtualAttributionId?: string;
+  virtualAttribution?: VirtualAttributionDisplay;
 }
 
 export interface CourseNodeEditorSnapshot {
@@ -17,6 +24,7 @@ export interface CourseNodeEditorSnapshot {
   referenceCounts: Record<string, number>;
   config: KnowledgeMap;
   canEdit: boolean;
+  virtualAttributions?: VirtualAttributionDisplay[];
 }
 
 export interface ListedProblem {
@@ -57,7 +65,19 @@ function readCourseNode(value: unknown): CourseNodeView {
     if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0) throw new Error(INVALID_SNAPSHOT);
     owners.push(uid);
   }
-  return { id, title, order, visibility, ownerUids: owners };
+  const virtualAttributionId = typeof value.virtualAttributionId === 'string' && value.virtualAttributionId.length > 0
+    ? value.virtualAttributionId
+    : undefined;
+  const virtualAttribution = readOptionalVirtualAttributionDisplay(value.virtualAttribution) ?? undefined;
+  return {
+    id,
+    title,
+    order,
+    visibility,
+    ownerUids: owners,
+    ...(virtualAttributionId ? { virtualAttributionId } : {}),
+    ...(virtualAttribution ? { virtualAttribution } : {}),
+  };
 }
 
 /** Fail closed: the edit payload is `unknown` until this returns. */
@@ -72,12 +92,16 @@ export function parseCourseNodeEditorSnapshot(raw: unknown): CourseNodeEditorSna
   for (const node of snapshot.nodes) {
     if (!Object.hasOwn(snapshot.referenceCounts, node._id)) throw new Error('服务器未返回节点引用状态');
   }
+  const virtualAttributions = Object.hasOwn(raw, 'virtualAttributions')
+    ? readVirtualAttributionDisplayList(raw.virtualAttributions)
+    : undefined;
   return {
     canEdit: raw.canEdit,
     courseNode,
     nodes: snapshot.nodes,
     referenceCounts: snapshot.referenceCounts,
     config: snapshot.config,
+    ...(virtualAttributions !== undefined ? { virtualAttributions } : {}),
   };
 }
 

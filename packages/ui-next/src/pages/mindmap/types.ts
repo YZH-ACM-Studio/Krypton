@@ -1,4 +1,5 @@
 import { isRecord } from '@hydrooj/common';
+import { readVirtualAttributionDisplayList, type VirtualAttributionDisplay } from './virtual-attribution-api';
 
 export type CourseNodeVisibility = 'public' | 'hidden' | 'private';
 
@@ -16,6 +17,8 @@ export interface MindmapNode {
   courseVisibility?: CourseNodeVisibility;
   /** Present only on a course node. Positive user ids. */
   ownerUids?: number[];
+  /** Present only on a course node when attached to a non-login virtual attribution. */
+  virtualAttributionId?: string;
   order: number;
   createdAt: string;
   updatedAt: string;
@@ -57,6 +60,7 @@ export interface MindmapSnapshot {
   nodes: MindmapNode[];
   config: KnowledgeMap | null;
   referenceCounts: Record<string, number>;
+  virtualAttributions?: VirtualAttributionDisplay[];
 }
 
 function requiredText(record: Record<string, unknown>, key: string, invalid: string): string {
@@ -116,6 +120,7 @@ function readNode(value: unknown): MindmapNode {
   }
   const courseVisibility = readCourseVisibility(value);
   const ownerUids = readOwnerUids(value);
+  const virtualAttributionId = optionalText(value, 'virtualAttributionId', '展示署名标识格式无效');
   const description = optionalText(value, 'description', '节点说明格式无效');
   const color = optionalText(value, 'color', '节点颜色格式无效');
   return {
@@ -130,6 +135,7 @@ function readNode(value: unknown): MindmapNode {
     problemIds: textList(value, 'problemIds', '收录题格式无效'),
     ...(courseVisibility ? { courseVisibility } : {}),
     ...(ownerUids ? { ownerUids } : {}),
+    ...(virtualAttributionId ? { virtualAttributionId } : {}),
     order,
     createdAt: requiredText(value, 'createdAt', '节点创建时间格式无效'),
     updatedAt: requiredText(value, 'updatedAt', '节点更新时间格式无效'),
@@ -168,9 +174,13 @@ export function readMindmapSnapshot(value: unknown): MindmapSnapshot {
   if (!isRecord(value) || !Array.isArray(value.nodes) || !Object.hasOwn(value, 'config')) {
     throw new Error('服务器返回的导图快照格式无效');
   }
+  const virtualAttributions = Object.hasOwn(value, 'virtualAttributions')
+    ? readVirtualAttributionDisplayList(value.virtualAttributions)
+    : undefined;
   return {
     nodes: value.nodes.map((node) => readNode(node)),
     config: value.config === null ? null : readConfig(value.config),
     referenceCounts: readReferenceCounts(value.referenceCounts),
+    ...(virtualAttributions !== undefined ? { virtualAttributions } : {}),
   };
 }

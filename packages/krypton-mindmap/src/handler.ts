@@ -25,9 +25,12 @@ import {
     canSeeCourseNode,
     getMergedMap,
     setCourseNodeSettings,
+    setCourseNodeVirtualAttribution,
     toCourseView,
     type CourseNodeView,
     type MindmapActor,
+    type MindmapVirtualAttribution,
+    type VirtualAttributionServiceClient,
 } from './course-nodes';
 import { ALGORITHM_KNOWLEDGE_MAP_TITLE } from './default-map';
 import { MindmapRequestError } from './error';
@@ -82,9 +85,41 @@ function serializeNode(node: MindmapNode) {
         _id: node._id.toHexString(),
         mapId: node.mapId.toHexString(),
         parentId: node.parentId ? node.parentId.toHexString() : null,
+        ...(node.virtualAttributionId ? { virtualAttributionId: node.virtualAttributionId.toHexString() } : {}),
         ...(node.createdAt ? { createdAt: new Date(node.createdAt).toISOString() } : {}),
         ...(node.updatedAt ? { updatedAt: new Date(node.updatedAt).toISOString() } : {}),
     };
+}
+
+const ATTRIBUTION_HEX = /^[0-9a-fA-F]{24}$/;
+
+function virtualAttributionClient(): Partial<VirtualAttributionServiceClient> | undefined {
+    return (global as any).Hydro?.model?.virtualAttribution as Partial<VirtualAttributionServiceClient> | undefined;
+}
+
+async function resolveVirtualAttributions(ids: readonly string[]): Promise<Map<string, MindmapVirtualAttribution>> {
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (!unique.length) return new Map();
+    const client = virtualAttributionClient();
+    if (typeof client?.getVirtualAttributionsByIds !== 'function') {
+        throw new TypeError('virtualAttribution service is unavailable');
+    }
+    return await client.getVirtualAttributionsByIds(unique);
+}
+
+async function listCatalogVirtualAttributions(): Promise<Array<MindmapVirtualAttribution & { revision?: number }>> {
+    const client = virtualAttributionClient();
+    if (typeof client?.listVirtualAttributions !== 'function') return [];
+    return await client.listVirtualAttributions();
+}
+
+function parseFilterVirtualAttributionId(raw: unknown): string | null {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw !== 'string') throw new MindmapRequestError(localizedErrorText`展示署名编号无效`);
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!ATTRIBUTION_HEX.test(trimmed)) throw new MindmapRequestError(localizedErrorText`展示署名编号无效`);
+    return trimmed.toLowerCase();
 }
 
 function serializeMap(config: KnowledgeMapDoc) {
@@ -213,11 +248,13 @@ async function adminSnapshot(
     if (staleMapId) logger.error('Mindmap admin found unavailable map id map=%s', staleMapId);
     const nodes = loadedNodes ?? (await listAllNodes(map._id, map));
     const referenceCounts = await getNodeReferenceCounts(domainId, map._id, nodes, undefined, map);
+    const virtualAttributions = await listCatalogVirtualAttributions();
     return {
         nodes: nodes.map(serializeNode),
         config: serializeMap(map),
         referenceCounts,
         staleMapId,
+        ...(virtualAttributions.length ? { virtualAttributions } : {}),
     };
 }
 
@@ -245,12 +282,20 @@ async function courseEditorSnapshot(
         if (count === undefined) throw new Error(`mindmap reference count missing node=${id}`);
         referenceCounts[id] = count;
     }
+    const resolvedMap = course.virtualAttributionId ? await resolveVirtualAttributions([course.virtualAttributionId]) : new Map();
+    const resolvedAttr = course.virtualAttributionId ? resolvedMap.get(course.virtualAttributionId) : undefined;
+    const enrichedCourse: CourseNodeView = {
+        ...course,
+        ...(resolvedAttr ? { virtualAttribution: resolvedAttr } : {}),
+    };
+    const virtualAttributions = canEdit ? await listCatalogVirtualAttributions() : [];
     return {
-        courseNode: course,
+        courseNode: enrichedCourse,
         nodes: subtree.map(serializeNode),
         referenceCounts,
         config: serializeMap(map),
         canEdit,
+        ...(canEdit && virtualAttributions.length ? { virtualAttributions } : {}),
     };
 }
 
@@ -551,21 +596,49 @@ class MindmapPage extends Handler {
 
     @param('map', Types.ObjectId, true)
     @param('course', Types.ObjectId, true)
-    async get(_args: unknown, mapId?: ObjectId, courseId?: ObjectId) {
+    @param('virtualAttributionId', Types.String, true)
+    async get(_args: unknown, mapId?: ObjectId, courseId?: ObjectId, rawVirtualAttributionId?: string) {
         const map = await getMergedMap();
         if (mapId && !map._id.equals(mapId)) {
             this.response.redirect = '/mindmap';
             return;
         }
+        const filterAttributionId = parseFilterVirtualAttributionId(rawVirtualAttributionId);
         const actor = actorOf(this.user as ActorUser);
         const nodes = await listAllNodes(map._id, map);
+        // Security-first: apply course visibility BEFORE attribution resolution or filtering (A72/X10).
         const visible = courseViewsFromNodes(map, nodes).filter((course) => canSeeCourseNode(actor, course));
-        const mineIds = await mineCourseNodeIds(String(this.domain?._id), actor._id, visible);
-        const courses: PublicCourseView[] = visible.map((course) => ({
-            ...course,
-            mine: mineIds.has(course.id),
-            canEdit: canEditCourseSubtree(actor, course),
-        }));
+        const attributionIds = [
+            ...visible.map((course) => course.virtualAttributionId).filter((id): id is string => Boolean(id)),
+            ...(filterAttributionId ? [filterAttributionId] : []),
+        ];
+        const attributionMap = await resolveVirtualAttributions(attributionIds);
+        const optionMap = new Map<string, MindmapVirtualAttribution>();
+        for (const course of visible) {
+            if (!course.virtualAttributionId) continue;
+            const resolved = attributionMap.get(course.virtualAttributionId);
+            if (resolved) optionMap.set(resolved.id, resolved);
+        }
+        if (filterAttributionId) {
+            const requestedAttr = attributionMap.get(filterAttributionId);
+            if (requestedAttr) optionMap.set(requestedAttr.id, requestedAttr);
+        }
+        const virtualAttributionOptions = [...optionMap.values()].sort((left, right) =>
+            left.name.localeCompare(right.name, 'zh-CN') || left.id.localeCompare(right.id),
+        );
+        const filteredVisible = filterAttributionId
+            ? visible.filter((course) => course.virtualAttributionId === filterAttributionId)
+            : visible;
+        const mineIds = await mineCourseNodeIds(String(this.domain?._id), actor._id, filteredVisible);
+        const courses: PublicCourseView[] = filteredVisible.map((course) => {
+            const resolvedAttr = course.virtualAttributionId ? attributionMap.get(course.virtualAttributionId) : undefined;
+            return {
+                ...course,
+                ...(resolvedAttr ? { virtualAttribution: resolvedAttr } : {}),
+                mine: mineIds.has(course.id),
+                canEdit: canEditCourseSubtree(actor, course),
+            };
+        });
         const selected = courseId ? courses.find((course) => course.id === courseId.toHexString()) : defaultCourse(courses);
         if (courseId && !selected) throw new NotFoundError(localizedErrorText`课程节点`, courseId.toHexString());
         const exposeProblemMetadata = canExposeProblemMetadata(this.user, String(this.domain?._id || ''));
@@ -578,6 +651,8 @@ class MindmapPage extends Handler {
             courses,
             course: selected ? selected.id : null,
             nodes: visibleNodes.map((node) => serializePublicNode(node, exposeProblemMetadata)),
+            ...(filterAttributionId ? { virtualAttributionId: filterAttributionId } : {}),
+            ...(virtualAttributionOptions.length ? { virtualAttributionOptions } : {}),
         };
     }
 }
@@ -729,6 +804,55 @@ class AdminCourseNodeSettings extends AdminBase {
             throw error;
         }
     }
+
+    @param('payload', Types.String, true)
+    async postAttribution(_ctx: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user as ActorUser);
+        let payload: Record<string, unknown> = {};
+        try {
+            payload = parsePayload(payloadJson);
+            assertOnlyKeys(payload, ['nodeId', 'expectedUpdatedAt', 'virtualAttributionId'], '课程节点展示署名');
+            const saved = await setCourseNodeVirtualAttribution({
+                domainId,
+                actor,
+                nodeId: requiredString(payload, 'nodeId'),
+                expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+                virtualAttributionId: payload.virtualAttributionId ?? null,
+            });
+            this.response.body = { ok: true, courseNode: saved, ...(await adminSnapshot(domainId)) };
+        } catch (error: unknown) {
+            const failure = asMutationFailure(error);
+            const code = typeof failure.code === 'number' ? failure.code : 500;
+            const format = 'Mindmap course node attribution failed domain=%s actor=%d node=%s operation=attribution result=error code=%d error=%s';
+            const values = [domainId, actor._id, String(payload.nodeId || '-'), code, failure.stack || failure.message || String(error)] as const;
+            if (code < 500) logger.warn(format, ...values);
+            else logger.error(format, ...values);
+            throw error;
+        }
+    }
+}
+
+class MindmapCourseAttributionHandler extends Handler {
+    @param('nodeId', Types.ObjectId)
+    @param('payload', Types.String, true)
+    async post(_args: unknown, nodeId: ObjectId, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user as ActorUser);
+        const map = await getMergedMap();
+        const nodes = await listAllNodes(map._id, map);
+        requireCourseEditor(actor, nodeId, domainId, map, nodes);
+        const payload = parsePayload(payloadJson);
+        assertOnlyKeys(payload, ['expectedUpdatedAt', 'virtualAttributionId'], '课程节点展示署名');
+        const saved = await setCourseNodeVirtualAttribution({
+            domainId,
+            actor,
+            nodeId: nodeId.toHexString(),
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            virtualAttributionId: payload.virtualAttributionId ?? null,
+        });
+        this.response.body = { ok: true, ...(await courseEditorSnapshot(domainId, saved, true)) };
+    }
 }
 
 class MindmapCourseEditPage extends Handler {
@@ -808,6 +932,7 @@ class AdminRebuildGoneHandler extends Handler {
 export function applyHandlers(ctx: Context) {
     ctx.Route('mindmap_main', '/mindmap', MindmapPage);
     ctx.Route('mindmap_course_edit', '/mindmap/:nodeId/edit', MindmapCourseEditPage);
+    ctx.Route('mindmap_course_attribution', '/mindmap/:nodeId/attribution', MindmapCourseAttributionHandler);
     ctx.Route('mindmap_course_nodes', '/mindmap/:nodeId/nodes', MindmapCourseNodes);
     ctx.Route('mindmap_api_problems', '/api/mindmap/problems', ProblemsApi);
     ctx.Route('admin_mindmap', '/admin/mindmap', AdminMindmapPage);

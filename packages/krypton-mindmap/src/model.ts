@@ -64,7 +64,7 @@ interface NodeMutationContext extends MutationContext {
 
 const DOC_ID_TEXT = /^[1-9]\d*$/;
 const NODE_PATCH_KEYS = ['topic', 'description', 'color', 'tags', 'problemIds'];
-const REJECTED_NODE_PATCH_KEYS = ['coursePins', 'courseVisibility', 'ownerUids'];
+const REJECTED_NODE_PATCH_KEYS = ['coursePins', 'courseVisibility', 'ownerUids', 'virtualAttributionId'];
 
 function objectId(value: ObjectId | string, field = 'nodeId'): ObjectId {
     if (value instanceof ObjectId) return value;
@@ -645,14 +645,18 @@ function assertCourseNodeInvariants(map: KnowledgeMapDoc, nodes: MindmapNode[]):
             ) {
                 conflict(localizedErrorText`课程节点缺少负责教师`, 'course-owners-invalid');
             }
+            if (Object.hasOwn(node, 'virtualAttributionId') && node.virtualAttributionId !== undefined && !(node.virtualAttributionId instanceof ObjectId)) {
+                conflict(localizedErrorText`课程节点展示署名无效`, 'course-attribution-invalid');
+            }
             courses.set(node._id.toHexString(), {
                 id: node._id.toHexString(),
                 title: node.topic,
                 order: node.order,
                 visibility: node.courseVisibility,
                 ownerUids: [...node.ownerUids],
+                ...(node.virtualAttributionId ? { virtualAttributionId: node.virtualAttributionId.toHexString() } : {}),
             });
-        } else if (Object.hasOwn(node, 'courseVisibility') || Object.hasOwn(node, 'ownerUids')) {
+        } else if (Object.hasOwn(node, 'courseVisibility') || Object.hasOwn(node, 'ownerUids') || Object.hasOwn(node, 'virtualAttributionId')) {
             conflict(localizedErrorText`非课程节点不能包含课程属性`, 'non-course-metadata');
         }
     }

@@ -43,6 +43,7 @@ import { readTeamExamModeContext } from '@/components/team-exam-mode';
 import { Badge } from '@/components/ui/badge';
 import { CompetitiveCompanionBridge } from '@/components/competitive-companion-bridge';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
+import { readOptionalVirtualAttributionDisplay } from './mindmap/virtual-attribution-api';
 import { Button } from '@/components/ui/button';
 import { confirmFormSubmit } from '@/components/ui/dialog';
 import { Page, PageHeader, Toolbar, Workspace } from '@/components/ui/page';
@@ -220,6 +221,7 @@ interface ProblemDetailPageData {
   practiceBar?: unknown;
   practiceEnforcement?: unknown;
   antiAiMarkerView?: unknown;
+  virtualAttribution?: unknown;
 }
 
 type ProblemReactionChoice = 'up' | 'down' | 'what';
@@ -1162,6 +1164,13 @@ export function ProblemDetailPage() {
   const antiAiCopyFailed = antiAiCopyInitialization.failed || antiAiRenderFailed;
   const authorUdocs: ProblemAuthorView[] = Array.isArray(data.authorUdocs) ? data.authorUdocs : EMPTY_AUTHORS;
   const dataContributorUdocs: ProblemAuthorView[] = Array.isArray(data.dataContributorUdocs) ? data.dataContributorUdocs : EMPTY_AUTHORS;
+  const virtualAttribution = useMemo(() => {
+    try {
+      return readOptionalVirtualAttributionDisplay(data.virtualAttribution);
+    } catch {
+      return null;
+    }
+  }, [data.virtualAttribution]);
   const canEditProblem = data.canEditProblem === true;
   const canArchiveProblem = data.canArchiveProblem === true && !pdoc.archivedAt;
   const canRejudgeProblem = data.canRejudgeProblem === true;
@@ -1589,6 +1598,7 @@ export function ProblemDetailPage() {
         {/* Info chips */}
         <div className="flex flex-wrap gap-x-4 gap-y-1.5 rounded-lg border border-line bg-surface-sunken px-3 py-2">
           {!inContest ? <InfoChip icon={User} label="出题人" value={<ProblemAuthorText authors={authorUdocs} />} /> : null}
+          {!inContest && virtualAttribution ? <InfoChip icon={Tag} label="展示署名" value={virtualAttribution.name} /> : null}
           {!inContest && dataContributorUdocs.length ? (
             <InfoChip icon={HardDrive} label="数据贡献者" value={<ProblemAuthorText authors={dataContributorUdocs} />} />
           ) : null}
@@ -1924,6 +1934,7 @@ export function ProblemDetailPage() {
         {!virtualContestActive ? <InfoChip icon={Trophy} label="通过率" value={`${rate}%`} /> : null}
         {!inContest && pdoc.origStat ? <InfoChip icon={BarChart3} label="赛时通过率" value={origStatChipValue(pdoc.origStat)} /> : null}
         {!inContest ? <InfoChip icon={User} label="出题人" value={<ProblemAuthorText authors={authorUdocs} />} /> : null}
+        {!inContest && virtualAttribution ? <InfoChip icon={Tag} label="展示署名" value={virtualAttribution.name} /> : null}
         {!inContest && dataContributorUdocs.length ? (
           <InfoChip icon={HardDrive} label="数据贡献者" value={<ProblemAuthorText authors={dataContributorUdocs} />} />
         ) : null}

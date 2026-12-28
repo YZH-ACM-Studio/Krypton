@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, presentHydroResponseError } from '@/lib/error-presenter';
 import { readMindmapSnapshot, type CourseNodeVisibility, type MindmapSnapshot, type PanelProblem, type ProblemOption } from './types';
 
@@ -11,6 +12,12 @@ export interface CourseNodeSettingsInput {
   expectedUpdatedAt: string;
   visibility: CourseNodeVisibility;
   ownerUids: number[];
+}
+
+export interface CourseNodeAttributionInput {
+  nodeId: string;
+  expectedUpdatedAt: string;
+  virtualAttributionId: string;
 }
 
 export class MindmapApiError extends Error {
@@ -86,12 +93,29 @@ export async function saveCourseNodeSettings(input: CourseNodeSettingsInput): Pr
     visibility: input.visibility,
     ownerUids: input.ownerUids,
   }));
-  const response = await fetchHydroResponse('/admin/mindmap/course-nodes', {
+  const response = await fetchHydroResponse(domainPath('/admin/mindmap/course-nodes'), {
     method: 'POST',
     headers: { Accept: 'application/json' },
     body: form,
   });
   if (!response.ok) throw await errorFromResponse(response, `课程节点设置保存失败（HTTP ${response.status}）`);
+  return readSnapshot(await response.json());
+}
+
+export async function saveCourseNodeAttribution(input: CourseNodeAttributionInput): Promise<MindmapSnapshot> {
+  const form = new URLSearchParams();
+  form.set('operation', 'attribution');
+  form.set('payload', JSON.stringify({
+    nodeId: input.nodeId,
+    expectedUpdatedAt: input.expectedUpdatedAt,
+    virtualAttributionId: input.virtualAttributionId,
+  }));
+  const response = await fetchHydroResponse(domainPath('/admin/mindmap/course-nodes'), {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    body: form,
+  });
+  if (!response.ok) throw await errorFromResponse(response, `课程节点展示署名保存失败（HTTP ${response.status}）`);
   return readSnapshot(await response.json());
 }
 

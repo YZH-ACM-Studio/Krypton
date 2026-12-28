@@ -41,6 +41,7 @@ const LIST_PROJECTION: (keyof ProblemDoc)[] = [
     'nAccept',
     'hidden',
     'owner',
+    'virtualAttributionId',
     'schoolBank',
     'knowledgeMapId',
     'knowledgeNodeIds',
@@ -58,16 +59,25 @@ export interface TeachKnowledgeNode {
     children: TeachKnowledgeNode[];
 }
 
+export interface TeachVirtualAttribution {
+    id: string;
+    name: string;
+    active: boolean;
+}
+
 export interface TeachKnowledgeCourse {
     id: string;
     title: string;
     hidden: boolean;
     total: number;
     nodes: TeachKnowledgeNode[];
+    virtualAttributionId?: string;
+    virtualAttribution?: TeachVirtualAttribution;
 }
 
 export interface TeachKnowledgeTree {
     courses: TeachKnowledgeCourse[];
+    virtualAttributions?: TeachVirtualAttribution[];
 }
 
 export interface TeachBankItem {
@@ -86,6 +96,8 @@ export interface TeachBankItem {
     courseId: string | null;
     nodePath: string[];
     rawMax: number | null;
+    virtualAttributionId?: string;
+    virtualAttribution?: TeachVirtualAttribution;
 }
 
 export interface TeachBankPage {
@@ -120,6 +132,7 @@ interface Source {
     hidden: boolean;
     visibility: CourseVisibility;
     ownerUids: number[];
+    virtualAttributionId?: string;
     mapId: string;
     rootNodeId: string;
     pinnedDocIds: number[];
@@ -179,6 +192,7 @@ interface BankQuery {
     q: string;
     exclude: number[];
     page: number;
+    virtualAttributionId: ObjectId | null;
 }
 
 function invalid(field: string, detail: LocalizedErrorText): never {
@@ -244,6 +258,10 @@ function readSource(value: unknown): Source {
     if (typeof value.hidden !== 'boolean') throw new TypeError('teach knowledge source hidden is invalid');
     const visibility = readSourceVisibility(value, value.hidden);
     const ownerUids = readSourceOwnerUids(value, visibility);
+    let virtualAttributionId: string | undefined;
+    if (Object.hasOwn(value, 'virtualAttributionId') && value.virtualAttributionId !== undefined && value.virtualAttributionId !== null && value.virtualAttributionId !== '') {
+        virtualAttributionId = hexId(value.virtualAttributionId, 'source virtualAttributionId');
+    }
     if (!Array.isArray(value.nodes)) throw new TypeError('teach knowledge source nodes are invalid');
     const nodes = value.nodes.map((node) => readSourceNode(node));
     for (const node of nodes) {
@@ -251,7 +269,65 @@ function readSource(value: unknown): Source {
         if (node.parentId === rootNodeId) node.parentId = null;
     }
     const pinnedDocIds = readPinnedDocIds(value.pinnedDocIds, `teach knowledge course ${courseId} pins`);
-    return { courseId, title: value.title, hidden: value.hidden, visibility, ownerUids, mapId, rootNodeId, pinnedDocIds, nodes };
+    return {
+        courseId,
+        title: value.title,
+        hidden: value.hidden,
+        visibility,
+        ownerUids,
+        ...(virtualAttributionId ? { virtualAttributionId } : {}),
+        mapId,
+        rootNodeId,
+        pinnedDocIds,
+        nodes,
+    };
+}
+
+interface TeachVirtualAttributionService {
+    getVirtualAttributionsByIds?: (
+        ids: ReadonlyArray<ObjectId | string | null | undefined>,
+    ) => Promise<Map<string, TeachVirtualAttribution>>;
+    listVirtualAttributions?: (options?: { activeOnly?: boolean }) => Promise<TeachVirtualAttribution[]>;
+}
+
+function virtualAttributionService(): TeachVirtualAttributionService | undefined {
+    return (global.Hydro?.model as { virtualAttribution?: TeachVirtualAttributionService } | undefined)?.virtualAttribution;
+}
+
+async function resolveVirtualAttributions(ids: readonly string[]): Promise<Map<string, TeachVirtualAttribution>> {
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (!unique.length) return new Map();
+    const service = virtualAttributionService();
+    if (typeof service?.getVirtualAttributionsByIds !== 'function') {
+        throw new TypeError('virtualAttribution service is not registered');
+    }
+    const raw = await service.getVirtualAttributionsByIds(unique);
+    const out = new Map<string, TeachVirtualAttribution>();
+    for (const [key, value] of raw.entries()) {
+        if (typeof value?.id === 'string' && typeof value?.name === 'string' && typeof value?.active === 'boolean') {
+            out.set(key, { id: value.id, name: value.name, active: value.active });
+        }
+    }
+    return out;
+}
+
+async function listTeachVirtualAttributions(): Promise<TeachVirtualAttribution[]> {
+    const service = virtualAttributionService();
+    if (typeof service?.listVirtualAttributions !== 'function') return [];
+    const listed = await service.listVirtualAttributions();
+    if (!Array.isArray(listed)) return [];
+    return listed
+        .filter((item) => typeof item?.id === 'string' && typeof item?.name === 'string' && typeof item?.active === 'boolean')
+        .map((item) => ({ id: item.id, name: item.name, active: item.active }));
+}
+
+function parseVirtualAttributionFilter(value: unknown): ObjectId | null {
+    if (value === undefined || value === null || value === '' || value === 'all') return null;
+    if (typeof value !== 'string') invalid('virtualAttributionId', localizedErrorText`展示署名筛选无效。`);
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === 'all') return null;
+    if (!/^[0-9a-fA-F]{24}$/.test(trimmed)) invalid('virtualAttributionId', localizedErrorText`展示署名筛选无效。`);
+    return new ObjectId(trimmed.toLowerCase());
 }
 
 function canUseTeachSource(
@@ -605,6 +681,7 @@ function parseBankQuery(args: Record<string, unknown>): BankQuery {
         q: parseQueryText(args.q),
         exclude: parseExclude(args.exclude),
         page: parsePage(args.page),
+        virtualAttributionId: parseVirtualAttributionFilter(args.virtualAttributionId),
     };
 }
 
@@ -676,6 +753,7 @@ function listFilter(actor: ProblemAclUser, query: BankQuery, course: ValidatedSo
     }
     if (query.q) filter = withAnd(filter, textFilter(query.q));
     if (query.exclude.length) filter = withAnd(filter, { docId: { $nin: query.exclude } });
+    if (query.virtualAttributionId) filter = withAnd(filter, { virtualAttributionId: query.virtualAttributionId });
     return filter;
 }
 
@@ -734,11 +812,14 @@ async function itemOf(
     actor: ProblemAclUser,
     placements: ReadonlyMap<number, Placement>,
     names: ReadonlyMap<number, string>,
+    attributions: ReadonlyMap<string, TeachVirtualAttribution>,
 ): Promise<TeachBankItem> {
     const docId = readDocId(doc);
     const owner = readOwner(doc);
     const place = placements.get(docId) ?? { courseId: null, nodePath: [] };
     const kind = effectiveProblemKind(doc);
+    const attrHex = hexOf(doc.virtualAttributionId);
+    const attr = attrHex ? attributions.get(attrHex) : undefined;
     return {
         docId,
         pid: readText(doc.pid, 'pid', String(doc.docId)),
@@ -755,6 +836,8 @@ async function itemOf(
         courseId: place.courseId,
         nodePath: [...place.nodePath],
         rawMax: await judgedRawMaxOf(doc, kind),
+        ...(attrHex ? { virtualAttributionId: attrHex } : {}),
+        ...(attr ? { virtualAttribution: attr } : {}),
     };
 }
 
@@ -799,8 +882,14 @@ function missingProblem(docId: number): never {
     throw localizeError(new NotFoundError(docId), '{0} not found.', docId);
 }
 
-function treeQueryFilter(actor: ProblemAclUser, type: TeachType, index: GlobalTreeIndex): Filter<ProblemDoc> {
-    const base = baseFilter(actor, type, 'all');
+function treeQueryFilter(
+    actor: ProblemAclUser,
+    type: TeachType,
+    index: GlobalTreeIndex,
+    filterAttrId: ObjectId | null = null,
+): Filter<ProblemDoc> {
+    let base = baseFilter(actor, type, 'all');
+    if (filterAttrId) base = withAnd(base, { virtualAttributionId: filterAttrId });
     if (index.courses.length === 0) return withAnd(base, { docId: { $in: [] } });
     const mapMatch = index.mapOids.length === 1 ? index.mapOids[0] : { $in: index.mapOids };
     const linkedClauses: Filter<ProblemDoc>[] = [
@@ -815,9 +904,19 @@ function treeQueryFilter(actor: ProblemAclUser, type: TeachType, index: GlobalTr
 
 export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachKnowledgeTree> {
     const type = teachType(args.type);
-    const validated = (await loadSources(actor)).map((source) => validateSource(source));
-    const index = buildGlobalTreeIndex(validated);
-    const docs = await problem.getMulti(domainId, treeQueryFilter(actor, type, index), TREE_PROJECTION).toArray();
+    const filterAttrId = parseVirtualAttributionFilter(args.virtualAttributionId);
+    // Security-first: loadSources(actor) filters course visibility BEFORE virtualAttributionId filtering (A72/X10).
+    const allVisible = (await loadSources(actor)).map((source) => validateSource(source));
+    const filterHex = filterAttrId?.toHexString() ?? null;
+    const index = buildGlobalTreeIndex(allVisible);
+    const courseAttrIds = allVisible
+        .map((entry) => entry.source.virtualAttributionId)
+        .filter((id): id is string => Boolean(id));
+    const [docs, attributionMap, catalogAttributions] = await Promise.all([
+        problem.getMulti(domainId, treeQueryFilter(actor, type, index, filterAttrId), TREE_PROJECTION).toArray(),
+        resolveVirtualAttributions(courseAttrIds),
+        listTeachVirtualAttributions(),
+    ]);
     const courseCounts = new Int32Array(index.courses.length);
     const courseSeen = new Int32Array(index.courses.length);
     const nodeCounts = index.courses.map((course) => new Int32Array(course.nodeCount));
@@ -877,14 +976,26 @@ export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser
         }
     }
 
-    return {
-        courses: index.courses.map((course, courseIndex) => ({
+    const visibleCourses: TeachKnowledgeCourse[] = [];
+    for (let courseIndex = 0; courseIndex < index.courses.length; courseIndex += 1) {
+        const course = index.courses[courseIndex];
+        const attrId = course.source.virtualAttributionId;
+        if (filterHex && attrId !== filterHex && courseCounts[courseIndex] === 0) continue;
+        const attr = attrId ? attributionMap.get(attrId) : undefined;
+        visibleCourses.push({
             id: course.source.courseId,
             title: course.source.title,
             hidden: course.source.hidden,
             total: courseCounts[courseIndex],
             nodes: renderTreeNodes(course.roots, nodeCounts[courseIndex]),
-        })),
+            ...(attrId ? { virtualAttributionId: attrId } : {}),
+            ...(attr ? { virtualAttribution: attr } : {}),
+        });
+    }
+
+    return {
+        courses: visibleCourses,
+        ...(catalogAttributions.length ? { virtualAttributions: catalogAttributions } : {}),
     };
 }
 
@@ -900,9 +1011,10 @@ async function bankPage(
     actor: ProblemAclUser,
     placements: ReadonlyMap<number, Placement>,
     names: ReadonlyMap<number, string>,
+    attributions: ReadonlyMap<string, TeachVirtualAttribution>,
 ): Promise<TeachBankPage> {
     return {
-        items: await Promise.all(pageDocs.map((doc) => itemOf(doc, actor, placements, names))),
+        items: await Promise.all(pageDocs.map((doc) => itemOf(doc, actor, placements, names, attributions))),
         page: query.page,
         pageCount: Math.max(1, Math.ceil(total / PAGE_SIZE)),
         total,
@@ -920,8 +1032,9 @@ export async function teachBankPage(domainId: string, actor: ProblemAclUser, arg
         problem.count(domainId, filter),
     ]);
     const placements = resolvePlacements(docs, validated);
-    const names = await ownerNames(domainId, docs);
-    return bankPage(query, readTotal(total), docs, actor, placements, names);
+    const attrIds = docs.map((doc) => hexOf(doc.virtualAttributionId)).filter((id): id is string => id !== null);
+    const [names, attributions] = await Promise.all([ownerNames(domainId, docs), resolveVirtualAttributions(attrIds)]);
+    return bankPage(query, readTotal(total), docs, actor, placements, names, attributions);
 }
 
 export async function teachBankPreview(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPreview> {
@@ -933,14 +1046,16 @@ export async function teachBankPreview(domainId: string, actor: ProblemAclUser, 
     if (!Number.isSafeInteger(docId) || docId < 1) missingProblem(0);
     const doc = await problem.getMulti(domainId, withAnd(baseFilter(actor, type, 'all'), { docId }), PREVIEW_PROJECTION).limit(1).next();
     if (!doc) missingProblem(docId);
-    const [validated, names] = await Promise.all([
+    const attrHex = hexOf(doc.virtualAttributionId);
+    const [validated, names, attributions] = await Promise.all([
         loadSources(actor).then((list) => list.map((source) => validateSource(source))),
         ownerNames(domainId, [doc]),
+        resolveVirtualAttributions(attrHex ? [attrHex] : []),
     ]);
     const placements = resolvePlacements([doc], validated);
     const kind = effectiveProblemKind(doc);
     return {
-        item: await itemOf(doc, actor, placements, names),
+        item: await itemOf(doc, actor, placements, names, attributions),
         content: readContent(doc),
         objective: objectiveOf(kind, doc.config),
         limits: limitsOf(doc.config),

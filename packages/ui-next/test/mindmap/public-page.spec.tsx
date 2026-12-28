@@ -261,4 +261,29 @@ describe('public mindmap page by course node', () => {
     await user.click(screen.getByRole('combobox', { name: COURSE_LABEL }));
     expect(screen.getByRole('option', { name: '教师甲私人导图' })).toHaveTextContent('私人');
   });
+
+  it('displays course virtual attribution badge and navigates with virtualAttributionId filter (MAP.2 A72/X10)', async () => {
+    const navigation = installLocation();
+    try {
+      const user = userEvent.setup();
+      const attrId = '67d000000000000000000001';
+      const data = pageData();
+      (data.courses as Record<string, unknown>[])[0].virtualAttributionId = attrId;
+      (data.courses as Record<string, unknown>[])[0].virtualAttribution = {
+        id: attrId,
+        name: '计算机学院教研室',
+        active: true,
+      };
+      data.virtualAttributionId = '';
+      data.virtualAttributionOptions = [{ id: attrId, name: '计算机学院教研室', active: true }];
+      renderPage(data);
+
+      expect(screen.getByText(/署名.*计算机学院教研室/)).toBeInTheDocument();
+      await user.click(screen.getByRole('combobox', { name: '展示署名' }));
+      await user.click(screen.getByRole('option', { name: '计算机学院教研室' }));
+      expect(navigation.assign).toHaveBeenCalledWith(`/mindmap?virtualAttributionId=${attrId}`);
+    } finally {
+      navigation.restore();
+    }
+  });
 });

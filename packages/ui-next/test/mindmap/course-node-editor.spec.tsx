@@ -1290,4 +1290,76 @@ describe('course node editor page', () => {
     (bad.courseNode as Record<string, unknown>).visibility = 'internal';
     expect(() => parseCourseNodeEditorSnapshot(bad)).toThrow();
   });
+
+  it('allows responsible teacher to attach/clear course virtual attribution via POST /mindmap/:nodeId/attribution while keeping bound-course maintainer read-only (MAP.2)', async () => {
+    const user = userEvent.setup();
+    const attrId = '67d000000000000000000011';
+    const editable = courseSnapshot(true);
+    editable.virtualAttributions = [{ id: attrId, name: '计算机学院教研室', active: true }];
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method || 'GET').toUpperCase();
+        const body = bodyText(init?.body);
+        calls.push({ url, method, body });
+        if (url.includes(`/mindmap/${COURSE_ID}/attribution`) && method === 'POST') {
+          const updated = cloneSnapshot(editable);
+          (updated.courseNode as Record<string, unknown>).virtualAttributionId = attrId;
+          (updated.courseNode as Record<string, unknown>).virtualAttribution = {
+            id: attrId,
+            name: '计算机学院教研室',
+            active: true,
+          };
+          return new Response(JSON.stringify({ ok: true, ...updated }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ problems: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    const view = render(
+      <BootstrapProvider bootstrap={makeBootstrap('mindmap_course_edit.html', editable)}>
+        <CourseNodeEditor nodeId={COURSE_ID} initial={parseCourseNodeEditorSnapshot(editable)} />
+      </BootstrapProvider>,
+    );
+
+    await user.click(screen.getByRole('combobox', { name: '展示署名' }));
+    await user.click(screen.getByRole('option', { name: '计算机学院教研室' }));
+    await user.click(screen.getByRole('button', { name: '保存展示署名' }));
+
+    await waitFor(() => {
+      const postCall = calls.find((c) => c.url.includes(`/mindmap/${COURSE_ID}/attribution`) && c.method === 'POST');
+      expect(postCall).toBeTruthy();
+      const params = new URLSearchParams(postCall?.body || '');
+      const parsed = JSON.parse(params.get('payload') || '{}') as Record<string, unknown>;
+      expect(parsed.virtualAttributionId).toBe(attrId);
+      expect(typeof parsed.expectedUpdatedAt).toBe('string');
+    });
+
+    view.unmount();
+
+    // Read-only bound-course maintainer sees attribution text with NO combobox or save button
+    const readonly = courseSnapshot(false);
+    (readonly.courseNode as Record<string, unknown>).virtualAttributionId = attrId;
+    (readonly.courseNode as Record<string, unknown>).virtualAttribution = {
+      id: attrId,
+      name: '计算机学院教研室',
+      active: true,
+    };
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('mindmap_course_edit.html', readonly)}>
+        <CourseNodeEditor nodeId={COURSE_ID} initial={parseCourseNodeEditorSnapshot(readonly)} />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByText('计算机学院教研室')).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: '展示署名' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存展示署名' })).toBeNull();
+  });
 });

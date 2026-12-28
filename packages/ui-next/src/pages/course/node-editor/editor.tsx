@@ -19,6 +19,7 @@ import { MindmapCanvas } from '@/pages/mindmap/canvas';
 import { MindmapOutline } from '@/pages/mindmap/outline';
 import type { KnowledgeMap, MindmapNode } from '@/pages/mindmap/types';
 import type { PlannedMove } from '@/pages/mindmap/tree';
+import { attributionOptionLabel } from '@/pages/mindmap/virtual-attribution-api';
 import { getJson, postForm } from '@/pages/teach/api';
 import { BankPane } from '@/pages/teach/compose/bank-pane';
 import type { TeachBankItem } from '@/pages/teach/model';
@@ -151,6 +152,7 @@ export function CourseNodeEditor({
   const [draftTopic, setDraftTopic] = useState(initial?.nodes.find((node) => node._id === initial.courseNode.id)?.topic ?? '');
   const [draftDescription, setDraftDescription] = useState('');
   const [draftColor, setDraftColor] = useState('');
+  const [draftAttributionId, setDraftAttributionId] = useState(initial?.courseNode.virtualAttributionId ?? '');
   const [childTopic, setChildTopic] = useState('');
   const [problemTab, setProblemTab] = useState<'all' | 'collected'>('all');
   const [listed, setListed] = useState<{ nodeId: string; problems: ListedProblem[] } | null>(null);
@@ -304,6 +306,47 @@ export function CourseNodeEditor({
     if (!descriptionFocused.current) setDraftDescription(selected.description ?? '');
     setDraftColor(selected.color ?? '');
   }, [selected]);
+
+  const currentCourseAttributionId = snapshot?.courseNode.virtualAttributionId ?? '';
+  useEffect(() => {
+    setDraftAttributionId(currentCourseAttributionId);
+  }, [currentCourseAttributionId]);
+
+  const saveCourseAttribution = () => {
+    if (!canEdit) return;
+    enqueue(async () => {
+      const current = snapshotRef.current;
+      const courseNodeDoc = current?.nodes.find((item) => item._id === current.courseNode.id);
+      if (!current?.canEdit || !courseNodeDoc) return;
+      beginSave();
+      if (mountedRef.current) setError('');
+      try {
+        const form = new URLSearchParams();
+        form.set(
+          'payload',
+          JSON.stringify({
+            expectedUpdatedAt: courseNodeDoc.updatedAt,
+            virtualAttributionId: draftAttributionId,
+          }),
+        );
+        const raw = await postForm(
+          `/mindmap/${encodeURIComponent(nodeId)}/attribution`,
+          form,
+          '课程展示署名保存失败',
+        );
+        const next = parseCourseNodeEditorSnapshot(raw);
+        if (next.courseNode.id !== current.courseNode.id) throw new Error('课程节点与保存结果不一致');
+        replaceSnapshot(next);
+        if (mountedRef.current) setSavedClock(formatSavedClock(clockRef.current.now()));
+      } catch (cause) {
+        const message = cause instanceof Error && cause.message ? cause.message : '课程展示署名保存失败';
+        console.error('course node attribution save failed', { courseNodeId: nodeId, error: cause });
+        if (mountedRef.current) setError(message);
+      } finally {
+        endSave();
+      }
+    });
+  };
 
   useEffect(() => {
     if (!mapId || !selectedId) return undefined;
@@ -717,6 +760,53 @@ export function CourseNodeEditor({
                       ariaLabel="节点颜色"
                     />
                   </FormField>
+                  {selected._id === snapshot.courseNode.id ? (
+                    canEdit ? (
+                      <div className="grid gap-2 border-t border-line-subtle pt-3">
+                        <FormField label="展示署名（非登录）" hint="仅用于对外署名展示与筛选，不赋予登录或权限。">
+                          <SimpleSelect
+                            value={draftAttributionId}
+                            disabled={saving}
+                            onValueChange={setDraftAttributionId}
+                            ariaLabel="展示署名"
+                            options={[
+                              { value: '', label: '不设置（保留原负责教师）' },
+                              ...(snapshot.virtualAttributions ?? [])
+                                .filter((item) => item.active || item.id === currentCourseAttributionId)
+                                .map((item) => ({ value: item.id, label: attributionOptionLabel(item) })),
+                              ...(snapshot.courseNode.virtualAttribution &&
+                              !(snapshot.virtualAttributions ?? []).some(
+                                (item) => item.id === snapshot.courseNode.virtualAttribution?.id,
+                              )
+                                ? [
+                                    {
+                                      value: snapshot.courseNode.virtualAttribution.id,
+                                      label: attributionOptionLabel(snapshot.courseNode.virtualAttribution),
+                                    },
+                                  ]
+                                : []),
+                            ]}
+                          />
+                        </FormField>
+                        <div>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={saving || draftAttributionId === currentCourseAttributionId}
+                            onClick={saveCourseAttribution}
+                          >
+                            保存展示署名
+                          </Button>
+                        </div>
+                      </div>
+                    ) : snapshot.courseNode.virtualAttribution ? (
+                      <div className="grid gap-1 border-t border-line-subtle pt-3">
+                        <span className="text-sm font-medium text-fg">展示署名</span>
+                        <p className="text-sm text-fg">{snapshot.courseNode.virtualAttribution.name}</p>
+                      </div>
+                    ) : null
+                  ) : null}
                   {chapters ? (
                     <div className="grid gap-1.5">
                       <span className="text-sm font-medium text-fg">对应章节</span>

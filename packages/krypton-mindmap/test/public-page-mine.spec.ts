@@ -189,6 +189,7 @@ function courseViewOf(node: FixtureNode): CoursePayload {
         order: node.order,
         visibility: node.courseVisibility,
         ownerUids: [...(node.ownerUids ?? [])],
+        ...((node as any).virtualAttributionId ? { virtualAttributionId: (node as any).virtualAttributionId.toHexString() } : {}),
     };
 }
 
@@ -876,5 +877,53 @@ describe('mindmap public page mine courses', () => {
         // Anonymous & unrelated teacher do NOT see private course
         const guestRes = await dispatchMindmapPage(makeGuest());
         expect(courseById(guestRes.body, courseB)).to.equal(undefined);
+    });
+
+    it('filters /mindmap by virtualAttributionId AFTER visibility filtering so private courses never leak to other teachers (A72/X10)', async () => {
+        const sharedAttrId = new ObjectId() as MindmapObjectId;
+        const pub = nodes.find((node) => node._id.equals(courseA)) as any;
+        const priv = nodes.find((node) => node._id.equals(courseB)) as any;
+        pub.virtualAttributionId = sharedAttrId;
+        priv.courseVisibility = 'private';
+        priv.ownerUids = [TEACHER_B];
+        priv.virtualAttributionId = sharedAttrId;
+
+        const savedHydro = (global as any).Hydro;
+        (global as any).Hydro = {
+            model: {
+                virtualAttribution: {
+                    getVirtualAttributionsByIds: async (ids: unknown[]) => {
+                        const out = new Map<string, { id: string; name: string; active: boolean }>();
+                        for (const raw of ids) {
+                            const hex = raw instanceof ObjectId ? raw.toHexString() : String(raw || '');
+                            if (hex === sharedAttrId.toHexString()) {
+                                out.set(hex, { id: hex, name: '计算机学院教研室', active: true });
+                            }
+                        }
+                        return out;
+                    },
+                },
+            },
+        };
+        try {
+            // Unrelated teacher filtering by sharedAttrId sees ONLY the public course, NEVER the private course
+            const otherRes = await dispatchMindmapPage(makeTeacher(99), { virtualAttributionId: sharedAttrId.toHexString() });
+            expect(otherRes.status).to.equal(200);
+            expect(coursesOf(otherRes.body).map((c) => c.id)).to.deep.equal([courseA.toHexString()]);
+            expect((otherRes.body as any).virtualAttributionId).to.equal(sharedAttrId.toHexString());
+            expect((coursesOf(otherRes.body)[0] as any)?.virtualAttribution?.name).to.equal('计算机学院教研室');
+
+            // Responsible teacher filtering by sharedAttrId sees BOTH public and their own private course
+            const ownerRes = await dispatchMindmapPage(makeTeacher(TEACHER_B), { virtualAttributionId: sharedAttrId.toHexString() });
+            expect(ownerRes.status).to.equal(200);
+            expect(coursesOf(ownerRes.body).map((c) => c.id)).to.deep.equal([courseA.toHexString(), courseB.toHexString()]);
+
+            // Invalid virtualAttributionId fails closed with 400
+            const invalidRes = await dispatchMindmapPage(makeTeacher(99), { virtualAttributionId: 'not-an-oid' });
+            expect(invalidRes.status).to.equal(400);
+        } finally {
+            if (savedHydro === undefined) delete (global as any).Hydro;
+            else (global as any).Hydro = savedHydro;
+        }
     });
 });

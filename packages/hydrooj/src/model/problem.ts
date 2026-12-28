@@ -191,6 +191,13 @@ import {
 import { langs } from './setting';
 import SystemModel from './system';
 import UserModel from './user';
+import {
+    getVirtualAttributionById,
+    parseVirtualAttributionId,
+    requireAssignableVirtualAttribution,
+    toVirtualAttributionDisplay,
+    type VirtualAttributionDisplay,
+} from './virtual-attribution';
 
 export interface ProblemDoc extends Document {}
 export type Field = keyof ProblemDoc;
@@ -1074,6 +1081,7 @@ export class ProblemModel {
         'origStat',
         'statementFormat',
         'programmingStatement',
+        'virtualAttributionId',
     ];
 
     /** Internal fields exposed only after the stable editor ACL read. */
@@ -1098,6 +1106,7 @@ export class ProblemModel {
         'knowledgeNodeIds',
         'managedAuthoring',
         'structureRevision',
+        'virtualAttributionId',
     ];
 
     static isProblemBankAdmin(user: ProblemAclUser) {
@@ -1162,6 +1171,18 @@ export class ProblemModel {
 
     static canEditProblemMetadata(user: ProblemAclUser, pdoc: ProblemDoc) {
         return canEditProblemMetadataAccess(user, pdoc);
+    }
+
+    /** Display attribution follows actual metadata maintenance eligibility (excluding temporary tag-only contributions). */
+    static canEditProblemVirtualAttribution(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
+        if (!canEditProblemMetadataAccess(user, pdoc)) return false;
+        if (!user._tagContributionPids?.has(pdoc.docId)) return true;
+        const withoutTagContribution = Object.assign(
+            Object.create(Object.getPrototypeOf(user)),
+            user,
+            { _tagContributionPids: undefined },
+        ) as ProblemAclUser;
+        return canEditProblemMetadataAccess(withoutTagContribution, pdoc);
     }
 
     static canEditProblemData(user: ProblemAclUser, pdoc: ProblemDoc) {
@@ -3040,6 +3061,141 @@ export class ProblemModel {
                 return { pdoc: result, preview };
             },
             { capability: 'tag' },
+        );
+    }
+
+    /**
+     * Attach or clear the optional non-login display attribution on a problem.
+     * Preserves owner, maintainer, permits, contributions, pidNamespaceId, sourceMeta, and content untouched.
+     */
+    static async setVirtualAttribution(input: {
+        domainId: string;
+        pid: number;
+        user: ProblemAclUser;
+        virtualAttributionId: unknown;
+        expectedVirtualAttributionId?: unknown;
+        expectedStructureRevision?: number;
+    }): Promise<{ pdoc: ProblemDoc; virtualAttribution: VirtualAttributionDisplay | null }> {
+        const nextId = parseVirtualAttributionId(input.virtualAttributionId);
+        const hasExpectedAttr = input.expectedVirtualAttributionId !== undefined;
+        const expectedAttrId = hasExpectedAttr ? parseVirtualAttributionId(input.expectedVirtualAttributionId, 'expectedVirtualAttributionId') : null;
+        return await ProblemModel.withAuthorizedWriteClaim(
+            input.domainId,
+            input.pid,
+            input.user,
+            'virtual-attribution-set',
+            async (claim) => {
+                const current = await document.coll.findOne(
+                    {
+                        domainId: input.domainId,
+                        docType: document.TYPE_PROBLEM,
+                        docId: input.pid,
+                        'aclWriteClaim.requestId': claim.requestId,
+                        'aclWriteClaim.actor': claim.actor,
+                        'aclWriteClaim.operation': claim.operation,
+                        'aclWriteClaim.capability': claim.capability,
+                        'aclWriteClaim.state': 'active',
+                    },
+                    {
+                        projection: {
+                            domainId: 1,
+                            docId: 1,
+                            pid: 1,
+                            owner: 1,
+                            maintainer: 1,
+                            authoringMode: 1,
+                            hidden: 1,
+                            pidNamespaceId: 1,
+                            managedAuthoring: 1,
+                            archivedAt: 1,
+                            structureRevision: 1,
+                            virtualAttributionId: 1,
+                        },
+                    },
+                );
+                if (!current) throw new Error(`problem write claim ownership lost before virtual attribution write: ${claim.requestId}`);
+                if (!ProblemModel.canEditProblemVirtualAttribution(input.user, current as ProblemDoc)) {
+                    throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+                }
+                if (current.archivedAt) {
+                    throw new ValidationError('archivedAt', null, localizedErrorText`已归档题目不能修改展示署名`);
+                }
+                if (input.expectedStructureRevision !== undefined && current.structureRevision !== input.expectedStructureRevision) {
+                    throw new ProblemStructureConflictError(input.pid);
+                }
+                const currentId = current.virtualAttributionId instanceof ObjectId ? current.virtualAttributionId : null;
+                if (hasExpectedAttr) {
+                    const expectedHex = expectedAttrId ? expectedAttrId.toHexString() : null;
+                    const actualHex = currentId ? currentId.toHexString() : null;
+                    if (expectedHex !== actualHex) {
+                        throw new ValidationError(
+                            'expectedVirtualAttributionId',
+                            null,
+                            localizedErrorText`题目展示署名已被其他操作修改，请刷新后重试`,
+                        );
+                    }
+                }
+                const unchanged =
+                    (currentId === null && nextId === null) ||
+                    (currentId !== null && nextId !== null && currentId.equals(nextId));
+                if (unchanged) {
+                    const resolved = currentId ? await getVirtualAttributionById(currentId) : null;
+                    return {
+                        pdoc: current as ProblemDoc,
+                        virtualAttribution: resolved ? toVirtualAttributionDisplay(resolved) : null,
+                    };
+                }
+                let resolvedDisplay: VirtualAttributionDisplay | null = null;
+                if (nextId) {
+                    const assignable = await requireAssignableVirtualAttribution(nextId);
+                    resolvedDisplay = toVirtualAttributionDisplay(assignable);
+                }
+                const filter: Record<string, unknown> = {
+                    domainId: input.domainId,
+                    docType: document.TYPE_PROBLEM,
+                    docId: input.pid,
+                    'aclWriteClaim.requestId': claim.requestId,
+                    'aclWriteClaim.actor': claim.actor,
+                    'aclWriteClaim.operation': claim.operation,
+                    'aclWriteClaim.capability': claim.capability,
+                    'aclWriteClaim.state': 'active',
+                    archivedAt: { $exists: false },
+                    ...(currentId ? { virtualAttributionId: currentId } : { virtualAttributionId: { $exists: false } }),
+                    ...(input.expectedStructureRevision !== undefined ? { structureRevision: input.expectedStructureRevision } : {}),
+                };
+                const update = nextId ? { $set: { virtualAttributionId: nextId } } : { $unset: { virtualAttributionId: '' as const } };
+                const updated = await document.coll.findOneAndUpdate(filter, update, { returnDocument: 'after' });
+                if (!updated) {
+                    throw new ValidationError(
+                        'expectedVirtualAttributionId',
+                        null,
+                        localizedErrorText`题目展示署名已被其他操作修改，请刷新后重试`,
+                    );
+                }
+                await OplogModel.add({
+                    type: 'problem.virtual-attribution.set',
+                    domainId: input.domainId,
+                    operator: input.user._id,
+                    problemId: input.pid,
+                    requestId: claim.requestId,
+                    before: currentId ? currentId.toHexString() : null,
+                    after: nextId ? nextId.toHexString() : null,
+                    result: 'success',
+                    time: new Date(),
+                } as any);
+                logger.info(
+                    'Problem virtual attribution updated domain=%s pid=%s docId=%d actor=%d before=%s after=%s result=success',
+                    input.domainId,
+                    current.pid || `P${current.docId}`,
+                    current.docId,
+                    input.user._id,
+                    currentId ? currentId.toHexString() : 'none',
+                    nextId ? nextId.toHexString() : 'none',
+                );
+                bus.emit('problem/edit', updated, claim.requestId, { hidden: current.hidden });
+                return { pdoc: updated as ProblemDoc, virtualAttribution: resolvedDisplay };
+            },
+            { capability: 'metadata' },
         );
     }
 

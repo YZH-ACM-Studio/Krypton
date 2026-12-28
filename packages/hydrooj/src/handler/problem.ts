@@ -2,6 +2,13 @@ import { hasTeachPaperScores, readStoredSetConfig } from '@hydrooj/common';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
+import {
+    getVirtualAttributionById,
+    getVirtualAttributionsByIds,
+    listVirtualAttributions,
+    parseVirtualAttributionId,
+    toVirtualAttributionDisplay,
+} from '../model/virtual-attribution';
 import * as fsPromises from 'node:fs/promises';
 import { basename } from 'path';
 import { PassThrough, Writable } from 'stream';
@@ -941,6 +948,7 @@ const PROBLEM_TAG_WORKSPACE_PROJECTION = [
     'managedAuthoring.metadataStatus',
     'managedAuthoring.workingTitle',
     'managedAuthoring.selectedMindmapNodeIds',
+    'virtualAttributionId',
 ] as any;
 
 function problemWorkspaceProjection(
@@ -1128,6 +1136,7 @@ export class ProblemMainHandler extends Handler {
     @param('managedReview', Types.Range(['all', 'pending']), true)
     @param('pidNamespaceId', Types.String, true)
     @param('contest', Types.ObjectId, true)
+    @param('virtualAttributionId', Types.String, true)
     async get(
         _domainId: string,
         page = 1,
@@ -1144,6 +1153,7 @@ export class ProblemMainHandler extends Handler {
         managedReview: 'all' | 'pending' = 'all',
         pidNamespaceId = '',
         contestId: ObjectId = null,
+        virtualAttributionId = '',
     ) {
         const domainId = String(this.domain?._id);
         await problem.refreshProblemAcl(this.user, domainId);
@@ -1195,9 +1205,11 @@ export class ProblemMainHandler extends Handler {
                   .next()
             : null;
         if (contestId && !selectedContest) throw new ContestNotFoundError(domainId, contestId);
+        const parsedVirtualAttributionId = parseVirtualAttributionId(virtualAttributionId);
         const filterParts: Filter<ProblemDoc>[] = [problemBankScope];
         if (selectedContest) filterParts.push({ docId: { $in: selectedContest.pids || [] } });
         if (pidNamespaceId) filterParts.push({ pidNamespaceId });
+        if (parsedVirtualAttributionId) filterParts.push({ virtualAttributionId: parsedVirtualAttributionId });
         if (kindSlug) {
             const problemKind = parseProblemKindSlug(kindSlug);
             filterParts.push(
@@ -1333,6 +1345,15 @@ export class ProblemMainHandler extends Handler {
                 ? await listManagedTrainingOptions(domainId)
                 : [];
         const pidNamespaces = quick ? [] : (await listPidNamespaces(domainId)).map(pidNamespaceClientOption);
+        const [virtualAttributionOptions, pageVirtualAttributionMap] = quick
+            ? [[], new Map()]
+            : await Promise.all([
+                  listVirtualAttributions(),
+                  getVirtualAttributionsByIds(pdocs.map((pdoc) => pdoc.virtualAttributionId)),
+              ]);
+        const virtualAttributionsById = Object.fromEntries(
+            [...pageVirtualAttributionMap.entries()].map(([id, view]) => [id, toVirtualAttributionDisplay(view)]),
+        );
         const contestOptions =
             quick || !contestAccessFilter
                 ? []
@@ -1367,7 +1388,11 @@ export class ProblemMainHandler extends Handler {
                 managedReview,
                 pidNamespaceId,
                 contest: contestId?.toHexString() || '',
+                virtualAttributionId: parsedVirtualAttributionId?.toHexString() || '',
             },
+            virtualAttributionOptions: virtualAttributionOptions.map(toVirtualAttributionDisplay),
+            virtualAttributionsById,
+            canManageVirtualAttributions: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
             contestOptions: contestOptions.map((tdoc) => ({
                 id: tdoc.docId.toHexString(),
                 title: tdoc.title,
@@ -2389,6 +2414,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             delete this.pdoc.knowledgeMapId;
             delete this.pdoc.knowledgeNodeIds;
             delete this.pdoc.reactions;
+            delete this.pdoc.virtualAttributionId;
         }
         let ddoc = this.domain;
         if (this.pdoc.reference) {
@@ -2480,7 +2506,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             problem.getStatus(this.pdoc.domainId, this.pdoc.docId, this.user._id),
             user.getById(this.pdoc.domainId, this.pdoc.owner),
         ]);
-        const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeDetail] = await Promise.all([
+        const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeDetail, virtualAttribution] = await Promise.all([
             solution.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             discussion.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             tid ? Promise.resolve(this.udoc ? [this.udoc] : []) : problemAuthorUsers(this.pdoc, this.udoc),
@@ -2515,6 +2541,9 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                           );
                           return null;
                       })
+                : Promise.resolve(null),
+            !tid && this.pdoc.virtualAttributionId
+                ? getVirtualAttributionById(this.pdoc.virtualAttributionId).then((view) => (view ? toVirtualAttributionDisplay(view) : null))
                 : Promise.resolve(null),
         ]);
         const knowledgeMapView = knowledgeDetail?.view ?? null;
@@ -2656,6 +2685,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             udoc: this.udoc,
             authorUdocs,
             dataContributorUdocs,
+            virtualAttribution,
             knowledgeMapView,
             psdoc: !tid
                 ? ordinaryProgramming
@@ -3618,6 +3648,25 @@ export class ProblemEditHandler extends ProblemManageHandler {
     async get() {
         const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
         this.response.body.problemAuthoringCapabilities = capabilities;
+        const canEditVirtualAttribution =
+            typeof problem.canEditProblemVirtualAttribution === 'function'
+                ? problem.canEditProblemVirtualAttribution(this.user, this.pdoc)
+                : false;
+        const [currentVirtualAttribution, catalogVirtualAttributions] = await Promise.all([
+            this.pdoc.virtualAttributionId
+                ? getVirtualAttributionById(this.pdoc.virtualAttributionId).then((view) => (view ? toVirtualAttributionDisplay(view) : null))
+                : Promise.resolve(null),
+            canEditVirtualAttribution ? listVirtualAttributions() : Promise.resolve([]),
+        ]);
+        const currentVirtualId = currentVirtualAttribution?.id || '';
+        this.response.body.canEditVirtualAttribution = canEditVirtualAttribution;
+        this.response.body.canManageVirtualAttributions = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        this.response.body.virtualAttribution = currentVirtualAttribution;
+        if (canEditVirtualAttribution) {
+            this.response.body.virtualAttributionOptions = catalogVirtualAttributions
+                .filter((item) => item.active || item.id === currentVirtualId)
+                .map(toVirtualAttributionDisplay);
+        }
         if (capabilities.canViewSelfCheck) {
             const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
                 translate: handlerTranslator(this),
@@ -4417,6 +4466,31 @@ export class ProblemEditHandler extends ProblemManageHandler {
         const responsePid = newPid || pdoc.docId;
         this.response.body = { ok: true, pid: responsePid, problemKind };
         this.response.redirect = this.url('problem_detail', { pid: responsePid });
+    }
+}
+
+export class ProblemVirtualAttributionHandler extends ProblemManageHandler {
+    @route('pid', Types.ProblemId)
+    @post('virtualAttributionId', Types.String, true)
+    @post('expectedVirtualAttributionId', Types.String, true)
+    async post(_domainId: string, _pid: string | number, virtualAttributionId = '', expectedVirtualAttributionId?: string) {
+        if (!problem.canEditProblemVirtualAttribution(this.user, this.pdoc)) {
+            throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+        }
+        const hasExpected = Object.hasOwn(this.request.body || {}, 'expectedVirtualAttributionId');
+        const result = await problem.setVirtualAttribution({
+            domainId: this.pdoc.domainId,
+            pid: this.pdoc.docId,
+            user: this.user,
+            virtualAttributionId,
+            ...(hasExpected ? { expectedVirtualAttributionId: expectedVirtualAttributionId ?? '' } : {}),
+        });
+        this.response.template = null;
+        this.response.body = {
+            ok: true,
+            virtualAttributionId: result.virtualAttribution?.id ?? '',
+            virtualAttribution: result.virtualAttribution,
+        };
     }
 }
 
@@ -5981,6 +6055,7 @@ export async function apply(ctx: Context) {
     ctx.Route('problem_submit', '/p/:pid/submit', ProblemSubmitHandler);
     ctx.Route('problem_hack', '/p/:pid/hack/:rid', ProblemHackHandler, PERM.PERM_SUBMIT_PROBLEM);
     ctx.Route('problem_edit', '/p/:pid/edit', ProblemEditHandler);
+    ctx.Route('problem_virtual_attribution', '/p/:pid/virtual-attribution', ProblemVirtualAttributionHandler);
     ctx.Route('problem_programming_tags_preview', '/p/:pid/tags/preview', ProblemProgrammingTagPreviewHandler);
     ctx.Route('problem_programming_tags_apply', '/p/:pid/tags/apply', ProblemProgrammingTagApplyHandler);
     ctx.Route('problem_config', '/p/:pid/config', ProblemConfigHandler);

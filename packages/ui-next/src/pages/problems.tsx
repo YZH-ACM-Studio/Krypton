@@ -1,5 +1,5 @@
 import { type Dispatch, type FormEvent, type SetStateAction, useEffect, useMemo, useState } from 'react';
-import { Archive, CheckCircle2, Copy, Eye, EyeOff, LockKeyhole, Pencil, SlidersHorizontal, Users, XCircle } from 'lucide-react';
+import { Archive, CheckCircle2, Copy, Eye, EyeOff, LockKeyhole, Pencil, SlidersHorizontal, Tag, Users, XCircle } from 'lucide-react';
 import { effectiveProblemKind, type ProblemKind } from '@hydrooj/common';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
 import { ManagedPublicationForm } from '@/components/managed-programming-authority';
@@ -27,6 +27,12 @@ import { replaceRouteTokens } from '@/lib/format';
 import { managedSourceFieldViews, type ManagedSourceMetaView, type ManagedSourceTemplateOption } from '@/lib/managed-problem-source';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { createRequestId } from '@/lib/request-id';
+import {
+  attributionOptionLabel,
+  readVirtualAttributionDisplayList,
+  type VirtualAttributionDisplay,
+} from './mindmap/virtual-attribution-api';
+import { VirtualAttributionCatalogDialog } from './mindmap/virtual-attribution-dialog';
 
 const KIND_LABEL: Record<ProblemKind, string> = {
   programming: '编程题',
@@ -48,6 +54,7 @@ interface BankFilters {
   lifecycle?: 'active' | 'archived' | 'all';
   managedReview?: 'all' | 'pending';
   pidNamespaceId?: string;
+  virtualAttributionId?: string;
 }
 
 interface ProblemListDocument {
@@ -58,6 +65,7 @@ interface ProblemListDocument {
   archivedAt?: unknown;
   hidden?: boolean;
   owner?: string | number;
+  virtualAttributionId?: string;
   sourceMeta?: ManagedSourceMetaView;
   structureLockedAt?: unknown;
   structureRevision: number;
@@ -120,6 +128,9 @@ interface ProblemsPageData {
   sourceTemplateUrl?: string;
   canManagePidNamespaces?: boolean;
   canFilterOwner?: boolean;
+  virtualAttributionOptions?: VirtualAttributionDisplay[];
+  virtualAttributionsById?: Record<string, VirtualAttributionDisplay>;
+  canManageVirtualAttributions?: boolean;
 }
 
 const BULK_VERIFIER_STATUSES = new Set(['applied', 'already-present', 'conflict-higher-role', 'failed'] as const);
@@ -212,6 +223,7 @@ function FilterFields({
   problemKinds,
   contestOptions,
   pidNamespaces,
+  virtualAttributionOptions,
   canFilterOwner,
   canReviewManaged,
   compact = false,
@@ -222,6 +234,7 @@ function FilterFields({
   problemKinds: Array<{ kind: ProblemKind; slug: string }>;
   contestOptions: Array<{ id: string; title: string; beginAt?: string | Date }>;
   pidNamespaces: Array<{ namespaceId: string; name: string; pidPattern: string }>;
+  virtualAttributionOptions: readonly VirtualAttributionDisplay[];
   canFilterOwner: boolean;
   canReviewManaged: boolean;
   compact?: boolean;
@@ -273,6 +286,23 @@ function FilterFields({
           ]}
         />
       </label>
+      {virtualAttributionOptions.length > 0 ? (
+        <label className={wideClass}>
+          <span className="text-xs font-medium text-fg-subtle">展示署名</span>
+          <SimpleSelect
+            name="virtualAttributionId"
+            ariaLabel="展示署名"
+            defaultValue={filters.virtualAttributionId || ''}
+            options={[
+              { value: '', label: '全部展示署名' },
+              ...virtualAttributionOptions.map((item) => ({
+                value: item.id,
+                label: attributionOptionLabel(item),
+              })),
+            ]}
+          />
+        </label>
+      ) : null}
       <label className={fieldClass}>
         <span className="text-xs font-medium text-fg-subtle">标签</span>
         <Input name="tag" defaultValue={filters.tag || ''} placeholder="精确标签" />
@@ -357,6 +387,7 @@ function FilterForm({
   problemKinds,
   contestOptions,
   pidNamespaces,
+  virtualAttributionOptions,
   canFilterOwner,
   canReviewManaged,
   compact = false,
@@ -368,6 +399,7 @@ function FilterForm({
   problemKinds: Array<{ kind: ProblemKind; slug: string }>;
   contestOptions: Array<{ id: string; title: string; beginAt?: string | Date }>;
   pidNamespaces: Array<{ namespaceId: string; name: string; pidPattern: string }>;
+  virtualAttributionOptions: readonly VirtualAttributionDisplay[];
   canFilterOwner: boolean;
   canReviewManaged: boolean;
   compact?: boolean;
@@ -380,6 +412,7 @@ function FilterForm({
       problemKinds={problemKinds}
       contestOptions={contestOptions}
       pidNamespaces={pidNamespaces}
+      virtualAttributionOptions={virtualAttributionOptions}
       canFilterOwner={canFilterOwner}
       canReviewManaged={canReviewManaged}
       compact={compact}
@@ -802,6 +835,14 @@ export function ProblemsPage() {
   const [selectedContributionPids, setSelectedContributionPids] = useState<Set<number>>(new Set());
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchMessage, setBatchMessage] = useState('');
+  const [attributionCatalogOpen, setAttributionCatalogOpen] = useState(false);
+  const [virtualAttributionOptions, setVirtualAttributionOptions] = useState<VirtualAttributionDisplay[]>(() =>
+    readVirtualAttributionDisplayList(data.virtualAttributionOptions),
+  );
+  const [virtualAttributionsById, setVirtualAttributionsById] = useState<Record<string, VirtualAttributionDisplay>>(
+    () => data.virtualAttributionsById || {},
+  );
+  const canManageVirtualAttributions = data.canManageVirtualAttributions === true;
   const filtersActive = Boolean(
     query ||
     filters.kind ||
@@ -812,6 +853,7 @@ export function ProblemsPage() {
     (filters.lifecycle && filters.lifecycle !== 'active') ||
     (filters.managedReview && filters.managedReview !== 'all') ||
     filters.pidNamespaceId ||
+    filters.virtualAttributionId ||
     sort !== 'default',
   );
   const problemsBaseUrl = buildUrlWithQuery(bs.urls.problems, {
@@ -824,6 +866,7 @@ export function ProblemsPage() {
     lifecycle: filters.lifecycle === 'active' ? '' : filters.lifecycle,
     managedReview: filters.managedReview === 'all' ? '' : filters.managedReview,
     pidNamespaceId: filters.pidNamespaceId || '',
+    virtualAttributionId: filters.virtualAttributionId || '',
     sort: sort === 'default' ? '' : sort,
   });
 
@@ -850,6 +893,12 @@ export function ProblemsPage() {
         )}
         actions={(
           <>
+            {canManageVirtualAttributions ? (
+              <Button type="button" variant="secondary" onClick={() => setAttributionCatalogOpen(true)}>
+                <Tag />
+                管理展示署名
+              </Button>
+            ) : null}
             {pdocs.some((pdoc) => canManageContributionsByDocId[String(pdoc.docId)]) ? (
               <Button
                 type="button"
@@ -898,6 +947,7 @@ export function ProblemsPage() {
           problemKinds={problemKinds}
           contestOptions={contestOptions}
           pidNamespaces={pidNamespaces}
+          virtualAttributionOptions={virtualAttributionOptions}
           canFilterOwner={!!data.canFilterOwner}
           canReviewManaged={!!data.canReviewManaged}
         />
@@ -916,6 +966,7 @@ export function ProblemsPage() {
             problemKinds={problemKinds}
             contestOptions={contestOptions}
             pidNamespaces={pidNamespaces}
+            virtualAttributionOptions={virtualAttributionOptions}
             canFilterOwner={!!data.canFilterOwner}
             canReviewManaged={!!data.canReviewManaged}
             compact
@@ -1012,6 +1063,11 @@ export function ProblemsPage() {
                       </div>
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-fg-subtle">
                         <span>出题人 · {ownerNames[String(pdoc.owner)] || `UID ${pdoc.owner}`}</span>
+                        {pdoc.virtualAttributionId && virtualAttributionsById[String(pdoc.virtualAttributionId)] ? (
+                          <Badge variant="outline" size="sm">
+                            署名 · {virtualAttributionsById[String(pdoc.virtualAttributionId)].name}
+                          </Badge>
+                        ) : null}
                         <span className="inline-flex items-center gap-1">
                           {pdoc.hidden ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                           {pdoc.hidden ? '隐藏' : '已发布'}
@@ -1161,6 +1217,16 @@ export function ProblemsPage() {
         domainId={bs.domain?.id || 'system'}
         setBatchMessage={setBatchMessage}
       />
+      {canManageVirtualAttributions ? (
+        <VirtualAttributionCatalogDialog
+          open={attributionCatalogOpen}
+          onOpenChange={setAttributionCatalogOpen}
+          onCatalogChange={(items) => {
+            setVirtualAttributionOptions(items);
+            setVirtualAttributionsById(Object.fromEntries(items.map((item) => [item.id, item])));
+          }}
+        />
+      ) : null}
     </Page>
   );
 }

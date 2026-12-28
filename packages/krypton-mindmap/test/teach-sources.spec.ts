@@ -679,4 +679,15 @@ describe('teach knowledge sources', { concurrency: 1 }, () => {
         const afterSwitch = await list({ actor: actor(99) });
         expect(afterSwitch.map((s) => s.courseId)).to.deep.equal([id.coursePublic]);
     });
+
+    it('projects optional virtualAttributionId on course teach sources while keeping unattributed courses clean (A72/A73)', async () => {
+        seed();
+        const attrId = new ObjectId('64f0a10000000000000000ff');
+        (requireNode(id.coursePublic) as any).virtualAttributionId = attrId;
+        const sources = await teachList()();
+        const pub = sources.find((s) => s.courseId === id.coursePublic) as any;
+        const hidden = sources.find((s) => s.courseId === id.courseHidden) as any;
+        expect(pub?.virtualAttributionId).to.equal(attrId.toHexString());
+        expect(hidden?.virtualAttributionId).to.equal(undefined);
+    });
 });

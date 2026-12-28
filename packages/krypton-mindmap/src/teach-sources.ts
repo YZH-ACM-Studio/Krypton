@@ -28,6 +28,8 @@ export interface TeachKnowledgeSource {
     visibility: CourseNodeVisibility;
     /** Responsible teacher uids (ascending, deduped). */
     ownerUids: number[];
+    /** Optional non-login display attribution id. */
+    virtualAttributionId?: string;
     /** Merged knowledge map id. */
     mapId: string;
     /** Course node id. Its direct children use `parentId: null`. Siblings are ordered by `order`, then id. */
@@ -88,6 +90,12 @@ function courseOwnerUidsOf(node: MindmapNode, nodeId: string): number[] {
         throw new TypeError(`teach knowledge course owners are invalid node=${nodeId}`);
     }
     return [...node.ownerUids];
+}
+
+function courseVirtualAttributionOf(node: MindmapNode, nodeId: string): string | undefined {
+    if (!Object.hasOwn(node, 'virtualAttributionId') || node.virtualAttributionId === undefined) return undefined;
+    if (node.virtualAttributionId instanceof ObjectId) return node.virtualAttributionId.toHexString();
+    throw new TypeError(`teach knowledge course virtualAttributionId is invalid node=${nodeId}`);
 }
 
 function compareSourceNodes(left: TeachKnowledgeSourceNode, right: TeachKnowledgeSourceNode): number {
@@ -236,6 +244,7 @@ export async function listTeachKnowledgeSources(options: ListTeachKnowledgeSourc
         }
         const visibility = courseVisibilityOf(course, courseId);
         const ownerUids = courseOwnerUidsOf(course, courseId);
+        const virtualAttributionId = courseVirtualAttributionOf(course, courseId);
         const title = nodeTitle(course, courseId);
         const courseView: CourseNodeView = {
             id: courseId,
@@ -243,6 +252,7 @@ export async function listTeachKnowledgeSources(options: ListTeachKnowledgeSourc
             order: nodeOrder(course, courseId),
             visibility,
             ownerUids,
+            ...(virtualAttributionId ? { virtualAttributionId } : {}),
         };
         if (!options.includePrivate && !canUseCourseNodeInTeach(options.actor ?? null, courseView)) continue;
         sources.push({
@@ -251,6 +261,7 @@ export async function listTeachKnowledgeSources(options: ListTeachKnowledgeSourc
             hidden: visibility !== 'public',
             visibility,
             ownerUids,
+            ...(virtualAttributionId ? { virtualAttributionId } : {}),
             mapId,
             rootNodeId: courseId,
             pinnedDocIds: pinnedDocIds(course, courseId),

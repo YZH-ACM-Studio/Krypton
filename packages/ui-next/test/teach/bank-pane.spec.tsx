@@ -1072,4 +1072,115 @@ describe('compose bank pane', () => {
     expect(screen.getByText('课程')).toBeInTheDocument();
     expect(screen.getAllByText('选项很多的单选题').length).toBeGreaterThan(0);
   });
+
+  it('filters teach knowledge tree and bank items by virtualAttributionId and displays attribution badge while preserving real ownerName (MAP.2 A72/X10)', async () => {
+    const attrId = '67d000000000000000000021';
+    tree = {
+      ...algoTree(),
+      virtualAttributions: [
+        { id: attrId, name: '计算机学院教研室', active: true },
+        { id: '67d000000000000000000022', name: '已停用教研组', active: false },
+      ],
+    } as typeof tree;
+    bankItems = [
+      {
+        ...HIDDEN_SHARED,
+        virtualAttributionId: attrId,
+        virtualAttribution: { id: attrId, name: '计算机学院教研室', active: true },
+      } as TeachBankItem,
+    ];
+
+    const { user } = renderLoaded({ type: 'exam' });
+    await openNode(user, '图论');
+    await screen.findByText('别人共享的隐藏题');
+
+    const row = rowOf('P0042');
+    expect(within(row).getByText('共享自郑老师')).toBeInTheDocument();
+    expect(within(row).getByText('计算机学院教研室')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('combobox', { name: '展示署名' }));
+    await user.click(screen.getByRole('option', { name: '计算机学院教研室' }));
+
+    await waitFor(() => {
+      const matchedBank = captured.some((req) => {
+        const parsed = new URL(req.url, ORIGIN);
+        return parsed.pathname.endsWith('/teach-api/bank') && parsed.searchParams.get('virtualAttributionId') === attrId;
+      });
+      const matchedTree = captured.some((req) => {
+        const parsed = new URL(req.url, ORIGIN);
+        return parsed.pathname.endsWith('/teach-api/knowledge-tree') && parsed.searchParams.get('virtualAttributionId') === attrId;
+      });
+      expect(matchedBank).toBe(true);
+      expect(matchedTree).toBe(true);
+    });
+  });
+
+  it('falls back to 全部课程 and still queries /teach-api/bank when virtualAttributionId filter yields zero visible courses (MAP.2 A72/A73 Scenario A)', async () => {
+    const attrId = '67d000000000000000000031';
+    const catalog = [{ id: attrId, name: '计算机学院教研室', active: true }];
+    tree = {
+      ...algoTree(),
+      virtualAttributions: catalog,
+    } as typeof tree;
+    const unattachedPublic = bankItem({
+      docId: 99,
+      pid: 'P0099',
+      title: '未挂课程的公开署名题',
+      kind: 'programming',
+      courseId: null,
+      nodePath: [],
+    });
+    bankItems = [
+      {
+        ...unattachedPublic,
+        virtualAttributionId: attrId,
+        virtualAttribution: { id: attrId, name: '计算机学院教研室', active: true },
+      } as TeachBankItem,
+    ];
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const parsed = new URL(url, ORIGIN);
+        if (
+          parsed.pathname.endsWith('/teach-api/knowledge-tree') &&
+          parsed.searchParams.get('virtualAttributionId') === attrId
+        ) {
+          captured.push({ url, method: init?.method || 'GET', body: '' });
+          return new Response(JSON.stringify({ courses: [], virtualAttributions: catalog }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return originalFetch(input, init);
+      }),
+    );
+
+    const { user } = renderLoaded({ type: 'exam' });
+    // Initially viewing tree for default course 'algo'
+    await screen.findByText('图论');
+
+    // Switch to virtualAttributionId whose attributed course is private (server returns courses: [])
+    await user.click(screen.getByRole('combobox', { name: '展示署名' }));
+    await user.click(screen.getByRole('option', { name: '计算机学院教研室' }));
+
+    // Must fall back to course=all, keep course combobox usable, NEVER dead-end on 没有课程/还没有课程, and display P0099
+    await screen.findByText('未挂课程的公开署名题');
+    expect(screen.queryByText('还没有课程')).toBeNull();
+    expect(screen.queryByText('没有课程')).toBeNull();
+    expect(screen.getByRole('combobox', { name: '课程' })).toBeInTheDocument();
+    expect(
+      captured.some((req) => {
+        const parsed = new URL(req.url, ORIGIN);
+        return (
+          parsed.pathname.endsWith('/teach-api/bank') &&
+          parsed.searchParams.get('course') === 'all' &&
+          parsed.searchParams.get('node') === 'all' &&
+          parsed.searchParams.get('virtualAttributionId') === attrId
+        );
+      }),
+    ).toBe(true);
+  });
 });

@@ -37,6 +37,12 @@ import { TEACH_KIND_LABEL, TEACH_TYPE_NOUN, parseTeachBankPage, parseTeachKnowle
 import type { TeachBankItem, TeachKnowledgeCourse, TeachKnowledgeNode, TeachKnowledgeTree } from '../model';
 import { getJson, teachApi } from '../api';
 import type { TeachBankQuery } from '../api';
+import {
+  attributionOptionLabel,
+  readOptionalVirtualAttributionDisplay,
+  readVirtualAttributionDisplayList,
+  type VirtualAttributionDisplay,
+} from '@/pages/mindmap/virtual-attribution-api';
 import { poolName } from '../paper-pools';
 import { armRowDrag, type RowDragCleanupRef } from './arm-row-drag';
 import { BankPreview } from './bank-preview';
@@ -65,6 +71,28 @@ function messageOf(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function readTreeVirtualAttributions(raw: unknown): VirtualAttributionDisplay[] {
+  if (!isRecord(raw) || !Object.hasOwn(raw, 'virtualAttributions')) return [];
+  return readVirtualAttributionDisplayList(raw.virtualAttributions);
+}
+
+function readBankVirtualAttributions(raw: unknown): Map<number, VirtualAttributionDisplay> {
+  const result = new Map<number, VirtualAttributionDisplay>();
+  if (!isRecord(raw) || !Array.isArray(raw.items)) return result;
+  for (const entry of raw.items) {
+    if (!isRecord(entry) || typeof entry.docId !== 'number') continue;
+    const attr = readOptionalVirtualAttributionDisplay(entry.virtualAttribution);
+    if (attr) result.set(entry.docId, attr);
+  }
+  return result;
+}
+
+function withVirtualAttributionQuery(url: string, virtualAttributionId: string): string {
+  if (virtualAttributionId === 'all' || !virtualAttributionId) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}virtualAttributionId=${encodeURIComponent(virtualAttributionId)}`;
+}
+
 function isPaperDrag(active: { data: { current: unknown } } | null): boolean {
   if (!active) return false;
   const current: unknown = active.data.current;
@@ -78,10 +106,14 @@ function defaultCourseId(courses: readonly TeachKnowledgeCourse[]): string | nul
   return (withProblems ?? courses[0]).id;
 }
 
-function keepCourseId(courses: readonly TeachKnowledgeCourse[], current: string | null): string | null {
+function keepCourseId(
+  courses: readonly TeachKnowledgeCourse[],
+  current: string | null,
+  fallbackAll = false,
+): string | null {
   if (current === 'all') return 'all';
   if (current !== null && courses.some((course) => course.id === current)) return current;
-  return defaultCourseId(courses);
+  return defaultCourseId(courses) ?? (fallbackAll ? 'all' : null);
 }
 
 function assertTreeIdentity(courses: readonly TeachKnowledgeCourse[]): void {
@@ -160,6 +192,9 @@ function dragStarter(
 }
 
 function courseOptions(courses: readonly TeachKnowledgeCourse[]): SimpleSelectOption[] {
+  if (courses.length === 0) {
+    return [{ value: 'all', label: '全部课程（不按知识点筛）' }];
+  }
   return [
     ...courses.map((course) => ({
       value: course.id,
@@ -236,6 +271,7 @@ function TreeRows({
 
 function BankRow({
   item,
+  virtualAttribution,
   inPaper,
   selected,
   locked,
@@ -245,6 +281,7 @@ function BankRow({
   onAdd,
 }: {
   item: TeachBankItem;
+  virtualAttribution: VirtualAttributionDisplay | null;
   inPaper: boolean;
   selected: boolean;
   locked: boolean;
@@ -321,6 +358,7 @@ function BankRow({
             {firstTag ? <span>{firstTag}</span> : null}
             {rate ? <span className="tabular">{rate}</span> : null}
             {sharedFrom ? <span>{sharedFrom}</span> : null}
+            {virtualAttribution ? <Badge variant="outline" size="sm">{virtualAttribution.name}</Badge> : null}
             {inPaper ? <span>已加入</span> : null}
           </span>
         </span>
@@ -385,6 +423,9 @@ export function BankPane({
   const [source, setSource] = useState<SourceFilter>('all');
   const [kind, setKind] = useState<KindFilter>('all');
   const [difficulty, setDifficulty] = useState<DifficultyFilter>('all');
+  const [virtualAttributionId, setVirtualAttributionId] = useState<string>('all');
+  const [virtualAttributions, setVirtualAttributions] = useState<VirtualAttributionDisplay[]>([]);
+  const [itemAttributions, setItemAttributions] = useState<ReadonlyMap<number, VirtualAttributionDisplay>>(() => new Map());
   const [qInput, setQInput] = useState('');
   const [q, setQ] = useState('');
   const [onlyNew, setOnlyNew] = useState(false);
@@ -427,6 +468,7 @@ export function BankPane({
     source,
     kind,
     String(difficulty),
+    virtualAttributionId,
     q,
     excludeKey,
     String(refreshToken),
@@ -480,7 +522,7 @@ export function BankPane({
     }
     setTreeLoading(true);
     setTreeError(null);
-    getJson(teachApi.knowledgeTree(type), TREE_FALLBACK)
+    getJson(withVirtualAttributionQuery(teachApi.knowledgeTree(type), virtualAttributionId), TREE_FALLBACK)
       .then((raw) => {
         if (cancelled) return;
         const parsed = parseTeachKnowledgeTree(raw);
@@ -488,8 +530,13 @@ export function BankPane({
         const keep = loadedType.current === type;
         loadedType.current = type;
         setTree(parsed);
-        setCourseId((current) => keepCourseId(parsed.courses, keep ? current : null));
-        if (!keep) setNodeId(null);
+        setVirtualAttributions(readTreeVirtualAttributions(raw));
+        const hasAttrFilter = virtualAttributionId !== 'all';
+        setCourseId((current) => {
+          const next = keepCourseId(parsed.courses, keep ? current : null, hasAttrFilter);
+          if (!keep || (current !== null && next !== current)) setNodeId(null);
+          return next;
+        });
       })
       .catch((caught: unknown) => {
         if (cancelled) return;
@@ -502,7 +549,7 @@ export function BankPane({
     return () => {
       cancelled = true;
     };
-  }, [type, refreshToken, localRefresh]);
+  }, [type, virtualAttributionId, refreshToken, localRefresh]);
 
   useEffect(() => {
     if (!listing || courseId === null) return undefined;
@@ -523,10 +570,11 @@ export function BankPane({
       page: requestedPage,
     };
     setListLoading(true);
-    getJson(teachApi.bank(query), LIST_FALLBACK)
+    getJson(withVirtualAttributionQuery(teachApi.bank(query), virtualAttributionId), LIST_FALLBACK)
       .then((raw) => {
         if (cancelled || requestId !== listRequest.current) return;
         const parsed = parseTeachBankPage(raw);
+        const parsedAttrs = readBankVirtualAttributions(raw);
         if (!Number.isInteger(parsed.pageCount) || parsed.pageCount < 0) {
           throw new TypeError('题库页数不正确');
         }
@@ -538,6 +586,12 @@ export function BankPane({
         setTotal(parsed.total);
         setLoadedPage(requestedPage);
         setItems((current) => (requestedPage === 1 ? visible : appendUnique(current, visible)));
+        setItemAttributions((current) => {
+          if (requestedPage === 1) return parsedAttrs;
+          const merged = new Map(current);
+          for (const [docId, attr] of parsedAttrs) merged.set(docId, attr);
+          return merged;
+        });
         setSettled(true);
         setListError(null);
         onItemsLoadedRef.current(visible);
@@ -555,7 +609,7 @@ export function BankPane({
     return () => {
       cancelled = true;
     };
-  }, [listing, courseId, nodeId, fetchPage, fetchTick, type, source, kind, difficulty, q, excludeKey, refreshToken, localRefresh]);
+  }, [listing, courseId, nodeId, fetchPage, fetchTick, type, source, kind, difficulty, virtualAttributionId, q, excludeKey, refreshToken, localRefresh]);
 
   function selectCourse(next: string) {
     setCourseId(next);
@@ -672,7 +726,9 @@ export function BankPane({
         const query: TeachBankQuery = {
           type, course: place.courseId, node: place.nodeId, source, kind, difficulty, q, exclude: excluded, page,
         };
-        const result = parseTeachBankPage(await getJson(teachApi.bank(query), LIST_FALLBACK));
+        const result = parseTeachBankPage(
+          await getJson(withVirtualAttributionQuery(teachApi.bank(query), virtualAttributionId), LIST_FALLBACK),
+        );
         if (token !== selectRequest.current) return;
         if (result.page !== page || result.total !== total || result.pageCount !== pageCount) {
           throw new Error('筛选结果有变化，请刷新题库后重新全选。');
@@ -755,7 +811,7 @@ export function BankPane({
       className={cn('relative flex h-full min-h-0 flex-col', paperOver && 'ring-2 ring-inset ring-brand')}
     >
       <div {...(previewDocId !== null ? { inert: true } : {})} className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b border-line px-3 py-3">
+      <div className="space-y-2 border-b border-line px-3 py-3">
         <div className="flex items-center gap-2">
           <span className="shrink-0 text-sm text-fg-muted">课程</span>
           <div className="min-w-0 flex-1">
@@ -772,6 +828,29 @@ export function BankPane({
             )}
           </div>
         </div>
+        {virtualAttributions.length > 0 ? (
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 text-sm text-fg-muted">署名</span>
+            <div className="min-w-0 flex-1">
+              <SimpleSelect
+                size="sm"
+                ariaLabel="展示署名"
+                value={virtualAttributionId}
+                options={[
+                  { value: 'all', label: '全部展示署名' },
+                  ...virtualAttributions.map((item) => ({
+                    value: item.id,
+                    label: attributionOptionLabel(item),
+                  })),
+                ]}
+                onValueChange={(next) => {
+                  setVirtualAttributionId(next);
+                  onClearSelectionRef.current();
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
       </div>
       {treeError ? (
         <div className="flex items-start gap-2 px-3 py-3">
@@ -784,7 +863,7 @@ export function BankPane({
           </Button>
         </div>
       ) : null}
-      {tree && tree.courses.length === 0 && !treeLoading ? (
+      {tree && tree.courses.length === 0 && !treeLoading && courseId !== 'all' ? (
         <EmptyState compact title="还没有课程" description="知识点树没有返回课程。" />
       ) : null}
       {course && nodeId === null ? (
@@ -945,6 +1024,7 @@ export function BankPane({
               <BankRow
                 key={item.docId}
                 item={item}
+                virtualAttribution={itemAttributions.get(item.docId) ?? null}
                 inPaper={inPaper.has(item.docId)}
                 selected={selection.has(item.docId)}
                 locked={locked}

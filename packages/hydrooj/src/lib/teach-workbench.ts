@@ -1075,7 +1075,7 @@ export async function buildTeachComposePayload(domainId: string, actor: User, ty
     const needExamStarted = parsed.config !== null || type === 'exam';
     const [{ container, paper }, options, examStartedCount] = await Promise.all([
         loadTeachBase(domainId, actor, type, doc, parsed, access),
-        listKnowledgeMindmapOptions(),
+        listKnowledgeMindmapOptions({ actor }),
         needExamStarted ? countStartedParticipants(domainId, parsed.id, parsed.config !== null) : Promise.resolve(0),
     ]);
     return {

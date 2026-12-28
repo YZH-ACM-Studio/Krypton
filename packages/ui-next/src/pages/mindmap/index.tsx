@@ -15,9 +15,16 @@ import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/compo
 import { Difficulty } from '@/components/ui/verdict';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { loadNodeProblems, mindmapProblemHref, MindmapApiError } from './api';
 import { initialCollapsedNodes, MindmapCanvas } from './canvas';
 import { readMindmapSnapshot, type CourseNodeVisibility, type KnowledgeMap, type MindmapNode, type PanelProblem } from './types';
+import {
+  attributionOptionLabel,
+  readOptionalVirtualAttributionDisplay,
+  readVirtualAttributionDisplayList,
+  type VirtualAttributionDisplay,
+} from './virtual-attribution-api';
 
 /** Complement of the `lg` sidebar (`min-width: 1024px`), including fractional widths in between. */
 const PUBLIC_DESKTOP_QUERY = '(min-width: 1024px)';
@@ -33,6 +40,8 @@ interface PublicCourseNode {
   ownerUids: number[];
   mine: boolean;
   canEdit: boolean;
+  virtualAttributionId?: string;
+  virtualAttribution?: VirtualAttributionDisplay;
 }
 
 interface PublicMindmapPageData {
@@ -41,6 +50,8 @@ interface PublicMindmapPageData {
   course: string | null;
   courses: PublicCourseNode[];
   nodes: MindmapNode[];
+  virtualAttributionId: string;
+  virtualAttributionOptions: VirtualAttributionDisplay[];
 }
 
 function readPublicCourse(value: unknown): PublicCourseNode {
@@ -57,7 +68,21 @@ function readPublicCourse(value: unknown): PublicCourseNode {
     if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid <= 0) throw new Error('课程节点格式无效');
     owners.push(uid);
   }
-  return { id, title, order, visibility, ownerUids: owners, mine, canEdit };
+  const virtualAttributionId = typeof value.virtualAttributionId === 'string' && value.virtualAttributionId.length > 0
+    ? value.virtualAttributionId
+    : undefined;
+  const virtualAttribution = readOptionalVirtualAttributionDisplay(value.virtualAttribution) ?? undefined;
+  return {
+    id,
+    title,
+    order,
+    visibility,
+    ownerUids: owners,
+    mine,
+    canEdit,
+    ...(virtualAttributionId ? { virtualAttributionId } : {}),
+    ...(virtualAttribution ? { virtualAttribution } : {}),
+  };
 }
 
 /** Mine courses keep server order, then the rest keep server order. */
@@ -94,11 +119,15 @@ function readPublicMindmapPage(value: unknown): PublicMindmapPageData {
     seen.add(course.id);
   }
   const course = readSelectedCourse(value.course, seen);
+  const virtualAttributionId = typeof value.virtualAttributionId === 'string' ? value.virtualAttributionId : '';
+  const virtualAttributionOptions = readVirtualAttributionDisplayList(value.virtualAttributionOptions);
   return {
     config: snapshot.config,
     course,
     courses,
     nodes: snapshot.nodes,
+    virtualAttributionId,
+    virtualAttributionOptions,
   };
 }
 
@@ -109,12 +138,23 @@ function readSelectedCourse(value: unknown, courseIds: ReadonlySet<string>): str
   return value;
 }
 
-function coursePageHref(courseId: string): string {
-  return `/mindmap?course=${encodeURIComponent(courseId)}`;
+function coursePageHref(courseId: string, virtualAttributionId = ''): string {
+  const params = new URLSearchParams();
+  params.set('course', courseId);
+  if (virtualAttributionId) params.set('virtualAttributionId', virtualAttributionId);
+  return domainPath(`/mindmap?${params.toString()}`);
+}
+
+function attributionFilterHref(virtualAttributionId: string): string {
+  return domainPath(
+    virtualAttributionId
+      ? `/mindmap?virtualAttributionId=${encodeURIComponent(virtualAttributionId)}`
+      : '/mindmap',
+  );
 }
 
 function courseEditHref(courseId: string): string {
-  return `/mindmap/${encodeURIComponent(courseId)}/edit`;
+  return domainPath(`/mindmap/${encodeURIComponent(courseId)}/edit`);
 }
 
 function useMatchMedia(query: string): boolean {
@@ -319,7 +359,7 @@ export function MindmapPage() {
   }, [problems, query, sort]);
   const compact = !useMatchMedia(PUBLIC_DESKTOP_QUERY);
 
-  if (data.courses.length === 0) {
+  if (data.courses.length === 0 && !data.virtualAttributionId) {
     return (
       <Workspace className="flex w-full min-w-0 overflow-hidden">
         <EmptyState className="my-auto" icon={<Network />} title="还没有公开的知识图谱" description="管理员公开课程后会在这里显示。" />
@@ -329,6 +369,47 @@ export function MindmapPage() {
 
   const config = data.config;
   const currentCourse = data.courses.find((course) => course.id === data.course) ?? null;
+  const attributionSelect = data.virtualAttributionOptions.length > 0 ? (
+    <SimpleSelect
+      value={data.virtualAttributionId}
+      onValueChange={(nextId) => window.location.assign(attributionFilterHref(nextId))}
+      options={[
+        { value: '', label: '全部展示署名' },
+        ...data.virtualAttributionOptions.map((item) => ({
+          value: item.id,
+          label: attributionOptionLabel(item),
+        })),
+      ]}
+      ariaLabel="展示署名"
+      size="sm"
+      className="w-48 shrink-0"
+      contentClassName="[&_[role=option]]:min-h-10"
+    />
+  ) : null;
+
+  if (data.courses.length === 0) {
+    return (
+      <Workspace className="flex w-full min-w-0 overflow-hidden">
+        <div className="shrink-0 px-4 pt-4 sm:px-6">
+          <PageHeader title={config.title} />
+        </div>
+        <Toolbar className="h-10 shrink-0 flex-nowrap border-b border-line bg-surface px-2">
+          {attributionSelect}
+        </Toolbar>
+        <EmptyState
+          className="my-auto"
+          icon={<Network />}
+          title="当前展示署名下暂无可见课程"
+          description="请切换其他展示署名，或清除筛选查看全部可见课程。"
+          action={(
+            <Button type="button" variant="secondary" size="sm" onClick={() => window.location.assign(attributionFilterHref(''))}>
+              清除署名筛选
+            </Button>
+          )}
+        />
+      </Workspace>
+    );
+  }
 
   return (
     <ReactFlowProvider>
@@ -339,7 +420,7 @@ export function MindmapPage() {
         <Toolbar className="h-10 shrink-0 flex-nowrap border-b border-line bg-surface px-2">
           <SimpleSelect
             {...(data.course === null ? {} : { value: data.course })}
-            onValueChange={(courseId) => window.location.assign(coursePageHref(courseId))}
+            onValueChange={(courseId) => window.location.assign(coursePageHref(courseId, data.virtualAttributionId))}
             options={coursesForMenu(data.courses).map((course) => ({
               value: course.id,
               label: course.title,
@@ -351,6 +432,12 @@ export function MindmapPage() {
             className="w-56 shrink-0"
             contentClassName="[&_[role=option]]:min-h-10"
           />
+          {attributionSelect}
+          {currentCourse?.virtualAttribution ? (
+            <Badge variant="outline" size="sm" className="shrink-0">
+              署名 · {currentCourse.virtualAttribution.name}
+            </Badge>
+          ) : null}
           {currentCourse?.canEdit ? (
             <Button asChild variant="secondary" size="sm" className="shrink-0">
               <a href={courseEditHref(currentCourse.id)}>编辑</a>

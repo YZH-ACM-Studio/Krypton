@@ -19,8 +19,10 @@ import { loadNodeProblems, mindmapProblemHref, searchMindmapProblems } from './a
 import { resolveRootBranchSides } from './layout';
 import { mergeMindmapTagDraft } from './tree';
 import type { CourseNodeVisibility, MindmapNode, PanelProblem, ProblemOption } from './types';
+import { attributionOptionLabel, type VirtualAttributionDisplay } from './virtual-attribution-api';
 
 const TEACHER_HINT = '负责教师可以编辑这门课下面的知识点，不能改课程节点本身';
+const ATTRIBUTION_HINT = '仅用于对外署名展示与筛选，不赋予登录、编辑或负责教师权限';
 const COLLECTED_HINT = '收录题：把不是挂在这个知识点上的题也算进来';
 const PUBLIC_DESCRIPTION = '出现在公开导图页，所有人可见，教师可用于组卷';
 const HIDDEN_DESCRIPTION = '只有管理员和负责教师能在导图页看到；其他教师组卷时仍能用';
@@ -174,26 +176,35 @@ function canonicalOwnerUids(ids: readonly number[]): number[] {
 function CourseNodeSettings({
   node,
   busy,
+  virtualAttributions,
   onSave,
+  onSaveAttribution,
   onDirtyChange,
 }: {
   node: MindmapNode;
   busy: boolean;
+  virtualAttributions?: readonly VirtualAttributionDisplay[];
   onSave: (node: MindmapNode, settings: CourseNodeSettingsDraft) => Promise<void>;
+  onSaveAttribution?: (node: MindmapNode, virtualAttributionId: string) => Promise<void>;
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const domainId = useBootstrap().domain.id;
   const serverVisibility: CourseNodeVisibility = node.courseVisibility ?? 'public';
   const serverOwners = node.ownerUids ?? [];
+  const serverAttributionId = node.virtualAttributionId ?? '';
   const [visibility, setVisibility] = useState<CourseNodeVisibility>(serverVisibility);
   const [ownerUids, setOwnerUids] = useState<number[]>(() => [...serverOwners]);
-  const courseDirty = visibility !== serverVisibility || !sameNumbers(ownerUids, serverOwners);
+  const [attributionId, setAttributionId] = useState<string>(serverAttributionId);
+  const courseDirty =
+    visibility !== serverVisibility || !sameNumbers(ownerUids, serverOwners) || attributionId !== serverAttributionId;
   const courseDirtyRef = useRef(courseDirty);
   courseDirtyRef.current = courseDirty;
   const seenCourseVersion = useRef(node.updatedAt);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingAttr, setSavingAttr] = useState(false);
+  const [attrError, setAttrError] = useState<string | null>(null);
   const idsKey = ownerUids.join(',');
   const [loaded, setLoaded] = useState<{ key: string; users: DomainUserOption[] } | null>(null);
   const users = loaded?.key === idsKey ? loaded.users : ownerUids.map((id) => ({ _id: id }));
@@ -226,7 +237,8 @@ function CourseNodeSettings({
     if (courseDirtyRef.current) return;
     setVisibility(node.courseVisibility ?? 'public');
     setOwnerUids(node.ownerUids ? [...node.ownerUids] : []);
-  }, [node.courseVisibility, node.ownerUids, node.updatedAt]);
+    setAttributionId(node.virtualAttributionId ?? '');
+  }, [node.courseVisibility, node.ownerUids, node.updatedAt, node.virtualAttributionId]);
 
   useEffect(() => {
     onDirtyChange(courseDirty);
@@ -250,6 +262,29 @@ function CourseNodeSettings({
       setSaving(false);
     }
   };
+
+  const saveAttribution = async () => {
+    if (!onSaveAttribution) return;
+    setAttrError(null);
+    setSavingAttr(true);
+    try {
+      await onSaveAttribution(node, attributionId);
+      toast.success('已保存课程节点展示署名');
+    } catch (error) {
+      console.error('mindmap course node attribution failed', error);
+      setAttrError(error instanceof Error ? error.message : '课程节点展示署名保存失败');
+    } finally {
+      setSavingAttr(false);
+    }
+  };
+
+  const selectableAttributions = (virtualAttributions ?? []).filter(
+    (item) => item.active || item.id === serverAttributionId,
+  );
+  const attributionOptions = [
+    { value: '', label: '不设置（保留原负责教师）' },
+    ...selectableAttributions.map((item) => ({ value: item.id, label: attributionOptionLabel(item) })),
+  ];
 
   const visibilityGroupLabelId = `course-visibility-label-${node._id}`;
   const visibilityRadioName = `course-visibility-${node._id}`;
@@ -306,6 +341,32 @@ function CourseNodeSettings({
           保存课程节点设置
         </Button>
       </div>
+      {onSaveAttribution ? (
+        <div className="flex flex-col gap-2 border-t border-line-subtle pt-3">
+          <FormField label="展示署名（非登录）" hint={ATTRIBUTION_HINT}>
+            <SimpleSelect
+              ariaLabel="展示署名"
+              value={attributionId}
+              disabled={busy || savingAttr}
+              onValueChange={setAttributionId}
+              options={attributionOptions}
+            />
+          </FormField>
+          {attrError ? <Alert tone="danger">{attrError}</Alert> : null}
+          <div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={busy || savingAttr || attributionId === serverAttributionId}
+              loading={savingAttr}
+              onClick={() => void saveAttribution()}
+            >
+              保存展示署名
+            </Button>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -318,8 +379,10 @@ export function MindmapInspector({
   layoutDirection,
   referenceCount,
   busy,
+  virtualAttributions,
   onSave,
   onSaveCourseSettings,
+  onSaveCourseAttribution,
   onMoveSide,
   onCreateChild,
   onCreateSibling,
@@ -333,8 +396,10 @@ export function MindmapInspector({
   layoutDirection: 'RIGHT' | 'DOWN';
   referenceCount: number;
   busy: boolean;
+  virtualAttributions?: readonly VirtualAttributionDisplay[];
   onSave: (node: MindmapNode, fields: Record<string, unknown>) => Promise<void>;
   onSaveCourseSettings: (node: MindmapNode, settings: CourseNodeSettingsDraft) => Promise<void>;
+  onSaveCourseAttribution?: (node: MindmapNode, virtualAttributionId: string) => Promise<void>;
   onMoveSide: (node: MindmapNode, side: 'left' | 'right') => void;
   onCreateChild: (node: MindmapNode) => void;
   onCreateSibling: (node: MindmapNode) => void;
@@ -358,8 +423,10 @@ export function MindmapInspector({
       layoutDirection={layoutDirection}
       referenceCount={referenceCount}
       busy={busy}
+      virtualAttributions={virtualAttributions}
       onSave={onSave}
       onSaveCourseSettings={onSaveCourseSettings}
+      onSaveCourseAttribution={onSaveCourseAttribution}
       onMoveSide={onMoveSide}
       onCreateChild={onCreateChild}
       onCreateSibling={onCreateSibling}
@@ -377,8 +444,10 @@ function NodeInspectorForm({
   layoutDirection,
   referenceCount,
   busy,
+  virtualAttributions,
   onSave,
   onSaveCourseSettings,
+  onSaveCourseAttribution,
   onMoveSide,
   onCreateChild,
   onCreateSibling,
@@ -392,8 +461,10 @@ function NodeInspectorForm({
   layoutDirection: 'RIGHT' | 'DOWN';
   referenceCount: number;
   busy: boolean;
+  virtualAttributions?: readonly VirtualAttributionDisplay[];
   onSave: (node: MindmapNode, fields: Record<string, unknown>) => Promise<void>;
   onSaveCourseSettings: (node: MindmapNode, settings: CourseNodeSettingsDraft) => Promise<void>;
+  onSaveCourseAttribution?: (node: MindmapNode, virtualAttributionId: string) => Promise<void>;
   onMoveSide: (node: MindmapNode, side: 'left' | 'right') => void;
   onCreateChild: (node: MindmapNode) => void;
   onCreateSibling: (node: MindmapNode) => void;
@@ -783,7 +854,14 @@ function NodeInspectorForm({
 
           {!isRoot && rootId !== null && node.parentId === rootId ? (
             node.courseVisibility && node.ownerUids ? (
-              <CourseNodeSettings node={node} busy={busy} onSave={onSaveCourseSettings} onDirtyChange={setCourseDirty} />
+              <CourseNodeSettings
+                node={node}
+                busy={busy}
+                virtualAttributions={virtualAttributions}
+                onSave={onSaveCourseSettings}
+                onSaveAttribution={onSaveCourseAttribution}
+                onDirtyChange={setCourseDirty}
+              />
             ) : (
               <section className="flex flex-col gap-3">
                 <h3 className="text-sm font-semibold text-fg">课程节点</h3>

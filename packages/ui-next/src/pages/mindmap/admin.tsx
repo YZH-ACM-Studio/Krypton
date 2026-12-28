@@ -1,5 +1,5 @@
 import { ReactFlowProvider } from '@xyflow/react';
-import { AlertCircle, Check, ChevronLeft, Eye, MoreHorizontal, Network, Plus, Trash2, X } from 'lucide-react';
+import { AlertCircle, Check, ChevronLeft, Eye, MoreHorizontal, Network, Plus, Tag, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -17,12 +17,21 @@ import { Textarea } from '@/components/ui/textarea';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { mindmapProblemHref, MindmapApiError, mutateKnowledgeMap, mutateMindmap, saveCourseNodeSettings } from './api';
+import {
+  mindmapProblemHref,
+  MindmapApiError,
+  mutateKnowledgeMap,
+  mutateMindmap,
+  saveCourseNodeAttribution,
+  saveCourseNodeSettings,
+} from './api';
 import { initialCollapsedNodes, MindmapCanvas } from './canvas';
 import { MindmapInspector } from './inspector';
 import { MindmapOutline } from './outline';
 import { childrenByParent, nodePath, siblingIndex, type PlannedMove } from './tree';
 import { readMindmapSnapshot, type CourseNodeVisibility, type MindmapNode, type MindmapSnapshot, type ProblemOption } from './types';
+import type { VirtualAttributionDisplay } from './virtual-attribution-api';
+import { VirtualAttributionCatalogDialog } from './virtual-attribution-dialog';
 
 type SaveState = 'saved' | 'saving' | 'failed';
 type MobilePane = 'outline' | 'preview' | 'inspector';
@@ -65,6 +74,10 @@ export function AdminMindmapPage() {
   const [mapTitle, setMapTitle] = useState(() => snapshot.config?.title ?? '');
   const [layoutDraft, setLayoutDraft] = useState<'RIGHT' | 'DOWN'>(() => snapshot.config?.layoutDirection ?? 'RIGHT');
   const [inspectorDirty, setInspectorDirty] = useState(false);
+  const [attributionCatalogOpen, setAttributionCatalogOpen] = useState(false);
+  const [virtualAttributions, setVirtualAttributions] = useState<VirtualAttributionDisplay[]>(
+    () => snapshot.virtualAttributions ?? [],
+  );
   const mutationInFlight = useRef(false);
 
   const config = snapshot.config;
@@ -186,10 +199,34 @@ export function AdminMindmapPage() {
         ownerUids: settings.ownerUids,
       });
       setSnapshot(next);
+      if (next.virtualAttributions) setVirtualAttributions(next.virtualAttributions);
       setSaveState('saved');
       setSavedAt(new Date());
     } catch (error) {
       recordFailure(error, '课程节点设置保存失败');
+      throw error;
+    } finally {
+      mutationInFlight.current = false;
+    }
+  };
+
+  const saveCourseAttribution = async (node: MindmapNode, virtualAttributionId: string) => {
+    if (mutationInFlight.current) throw new MindmapApiError('正在保存，请稍候', 409);
+    mutationInFlight.current = true;
+    setSaveState('saving');
+    setFailure(null);
+    try {
+      const next = await saveCourseNodeAttribution({
+        nodeId: node._id,
+        expectedUpdatedAt: node.updatedAt,
+        virtualAttributionId,
+      });
+      setSnapshot(next);
+      if (next.virtualAttributions) setVirtualAttributions(next.virtualAttributions);
+      setSaveState('saved');
+      setSavedAt(new Date());
+    } catch (error) {
+      recordFailure(error, '课程节点展示署名保存失败');
       throw error;
     } finally {
       mutationInFlight.current = false;
@@ -302,6 +339,9 @@ export function AdminMindmapPage() {
                 保存设置
               </Button>
             ) : null}
+            <Button type="button" variant="ghost" size="sm" onClick={() => setAttributionCatalogOpen(true)}>
+              <Tag /> 管理展示署名
+            </Button>
             {publicMapHref ? (
               <Button variant="ghost" size="sm" asChild className="hidden xl:inline-flex">
                 <a href={publicMapHref}>
@@ -468,10 +508,12 @@ export function AdminMindmapPage() {
                 layoutDirection={config.layoutDirection}
                 referenceCount={selected ? snapshot.referenceCounts[selected._id] || 0 : 0}
                 busy={busy}
+                virtualAttributions={virtualAttributions}
                 onSave={async (node, fields) => {
                   await runMutation('update', { id: node._id, expectedUpdatedAt: node.updatedAt, fields });
                 }}
                 onSaveCourseSettings={saveCourseSettings}
+                onSaveCourseAttribution={saveCourseAttribution}
                 onMoveSide={moveSide}
                 onCreateChild={openCreateChild}
                 onCreateSibling={openCreateSibling}
@@ -500,6 +542,11 @@ export function AdminMindmapPage() {
         busy={busy}
         onClose={() => setDeleteRequest(null)}
         onConfirm={deleteNode}
+      />
+      <VirtualAttributionCatalogDialog
+        open={attributionCatalogOpen}
+        onOpenChange={setAttributionCatalogOpen}
+        onCatalogChange={(items) => setVirtualAttributions(items)}
       />
     </ReactFlowProvider>
   );

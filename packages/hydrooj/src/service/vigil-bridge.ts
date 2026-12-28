@@ -1042,6 +1042,235 @@ export async function getExamNetworkRequestOnVigil(expected: VigilExamNetworkReq
     return projection;
 }
 
+export const VIGIL_SINGLE_MACHINE_WINDOW_STATUSES = Object.freeze([
+    'not_sent',
+    'sent',
+    'unknown',
+    'failed',
+    'applied',
+    'awaiting_release',
+    'released',
+    'capability_not_supported',
+] as const);
+
+export type VigilSingleMachineWindowExecutionStatus =
+    (typeof VIGIL_SINGLE_MACHINE_WINDOW_STATUSES)[number];
+
+export interface VigilSingleMachineWindowRequestPayload {
+    requestId: string;
+    idempotencyKey: string;
+    domainId: string;
+    contestId: string;
+    eventId: string;
+    executionId: string;
+    activityId: string;
+    networkPolicyRevision: number;
+    endpointId: string;
+    ojUserId: number;
+    controlVersion: number;
+    operation: 'adjust' | 'release';
+    startAt: string;
+    baseHardEndAt: string;
+    targetHardEndAt?: string | null;
+    policy: {
+        hosts: string[];
+        ips: string[];
+        ports: number[];
+    };
+    expectedSessionId?: string | null;
+}
+
+export interface VigilSingleMachineWindowProjection {
+    domainId: string;
+    contestId: string;
+    eventId: string;
+    executionId: string;
+    activityId: string;
+    endpointId: string;
+    networkPolicyRevision: number;
+    desiredOperation: 'adjust' | 'release';
+    desiredWindowRevision: number;
+    confirmedWindowRevision: number;
+    baseHardEndAt: string;
+    desiredHardEndAt: string;
+    confirmedLockUntil: string | null;
+    executionStatus: VigilSingleMachineWindowExecutionStatus;
+    clientConfirmed: boolean;
+    lastCommandId: string | null;
+    failureReason: string | null;
+    retryCount: number;
+    alertSuppressedCount: number;
+    projectionRevision: number;
+    online: boolean;
+    updatedAt: string;
+    affectedUids: number[];
+}
+
+function parseStrictIsoTimestamp(value: unknown, message: string, nullable = false): string | null {
+    const raw = bridgeString(value, message, nullable);
+    if (raw === null) return null;
+    const parsed = new Date(raw);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== raw) {
+        throw new VigilProtocolError(message);
+    }
+    return raw;
+}
+
+export function parseVigilSingleMachineWindowProjection(value: unknown): VigilSingleMachineWindowProjection {
+    const malformed = 'Vigil single-machine network window projection was malformed.';
+    const record = exactBridgeRecord(
+        value,
+        [
+            'activityId',
+            'affectedUids',
+            'alertSuppressedCount',
+            'baseHardEndAt',
+            'clientConfirmed',
+            'confirmedLockUntil',
+            'confirmedWindowRevision',
+            'contestId',
+            'desiredHardEndAt',
+            'desiredOperation',
+            'desiredWindowRevision',
+            'domainId',
+            'endpointId',
+            'eventId',
+            'executionId',
+            'executionStatus',
+            'failureReason',
+            'lastCommandId',
+            'networkPolicyRevision',
+            'online',
+            'projectionRevision',
+            'retryCount',
+            'updatedAt',
+        ],
+        malformed,
+    );
+    const domainId = bridgeString(record.domainId, malformed)!;
+    const contestId = bridgeString(record.contestId, malformed)!;
+    const eventId = bridgeString(record.eventId, malformed)!;
+    const executionId = bridgeString(record.executionId, malformed)!;
+    const activityId = bridgeString(record.activityId, malformed)!;
+    const endpointId = bridgeString(record.endpointId, malformed)!;
+    const networkPolicyRevision = bridgeInteger(record.networkPolicyRevision, malformed)!;
+    const desiredOperation = bridgeString(record.desiredOperation, malformed);
+    const desiredWindowRevision = bridgeInteger(record.desiredWindowRevision, malformed)!;
+    const confirmedWindowRevision = bridgeInteger(record.confirmedWindowRevision, malformed)!;
+    const baseHardEndAt = parseStrictIsoTimestamp(record.baseHardEndAt, malformed)!;
+    const desiredHardEndAt = parseStrictIsoTimestamp(record.desiredHardEndAt, malformed)!;
+    const confirmedLockUntil = parseStrictIsoTimestamp(record.confirmedLockUntil, malformed, true);
+    const executionStatus = bridgeString(record.executionStatus, malformed);
+    const lastCommandId = bridgeString(record.lastCommandId, malformed, true);
+    const failureReason = bridgeString(record.failureReason, malformed, true);
+    const retryCount = bridgeInteger(record.retryCount, malformed)!;
+    const alertSuppressedCount = bridgeInteger(record.alertSuppressedCount, malformed)!;
+    const projectionRevision = bridgeInteger(record.projectionRevision, malformed)!;
+    const updatedAt = parseStrictIsoTimestamp(record.updatedAt, malformed)!;
+    if (
+        !/^[a-f0-9]{24}$/.test(contestId) ||
+        !/^[a-f0-9]{24}$/.test(eventId) ||
+        !/^[a-f0-9]{24}$/.test(executionId) ||
+        networkPolicyRevision < 1 ||
+        (desiredOperation !== 'adjust' && desiredOperation !== 'release') ||
+        desiredWindowRevision < 0 ||
+        confirmedWindowRevision < 0 ||
+        retryCount < 0 ||
+        alertSuppressedCount < 0 ||
+        projectionRevision < 1 ||
+        typeof record.clientConfirmed !== 'boolean' ||
+        typeof record.online !== 'boolean' ||
+        !executionStatus ||
+        !(VIGIL_SINGLE_MACHINE_WINDOW_STATUSES as readonly string[]).includes(executionStatus) ||
+        !Array.isArray(record.affectedUids)
+    ) {
+        throw new VigilProtocolError(malformed);
+    }
+    const affectedUids = record.affectedUids.map((item) => {
+        const uid = bridgeInteger(item, malformed)!;
+        if (uid < 1) throw new VigilProtocolError(malformed);
+        return uid;
+    });
+    // Fail closed against forged clientConfirmed=true without terminal applied/released confirmation.
+    if (record.clientConfirmed) {
+        if (
+            (executionStatus !== 'applied' && executionStatus !== 'released') ||
+            confirmedWindowRevision < desiredWindowRevision ||
+            confirmedLockUntil === null
+        ) {
+            throw new VigilProtocolError('Vigil single-machine network window confirmation was inconsistent.');
+        }
+    }
+    return {
+        domainId,
+        contestId,
+        eventId,
+        executionId,
+        activityId,
+        endpointId,
+        networkPolicyRevision,
+        desiredOperation,
+        desiredWindowRevision,
+        confirmedWindowRevision,
+        baseHardEndAt,
+        desiredHardEndAt,
+        confirmedLockUntil,
+        executionStatus: executionStatus as VigilSingleMachineWindowExecutionStatus,
+        clientConfirmed: record.clientConfirmed,
+        lastCommandId,
+        failureReason,
+        retryCount,
+        alertSuppressedCount,
+        projectionRevision,
+        online: record.online,
+        updatedAt,
+        affectedUids: Array.from(new Set(affectedUids)).sort((a, b) => a - b),
+    };
+}
+
+export async function dispatchSingleMachineNetworkWindowOnVigil(
+    payload: VigilSingleMachineWindowRequestPayload,
+): Promise<VigilSingleMachineWindowProjection> {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-network/window-adjust`, {
+        method: 'POST',
+        body: payload,
+        retries: 1,
+        timeout: 10_000,
+    });
+    const projection = parseVigilSingleMachineWindowProjection(raw);
+    if (
+        projection.domainId !== payload.domainId ||
+        projection.contestId !== payload.contestId ||
+        projection.eventId !== payload.eventId ||
+        projection.executionId !== payload.executionId ||
+        projection.activityId !== payload.activityId ||
+        projection.endpointId !== payload.endpointId
+    ) {
+        throw new VigilProtocolError('Vigil single-machine network window response identity mismatch.');
+    }
+    return projection;
+}
+
+export async function querySingleMachineNetworkWindowOnVigil(input: {
+    activityId: string;
+    endpointId: string;
+    refresh?: boolean;
+}): Promise<VigilSingleMachineWindowProjection> {
+    if (!input.activityId || !input.endpointId) {
+        throw new TypeError('activityId and endpointId are required.');
+    }
+    const query = input.refresh ? '?refresh=true' : '';
+    const raw = await fetchVigilJson(
+        `${baseUrl()}/api/integrations/oj/exam-network/window-status/${encodeURIComponent(input.activityId)}/${encodeURIComponent(input.endpointId)}${query}`,
+        { retries: 1, timeout: 10_000 },
+    );
+    const projection = parseVigilSingleMachineWindowProjection(raw);
+    if (projection.activityId !== input.activityId || projection.endpointId !== input.endpointId) {
+        throw new VigilProtocolError('Vigil single-machine network window status identity mismatch.');
+    }
+    return projection;
+}
+
 export async function revokeEndpointOnVigilStrict(endpointId: string, actorUid: number, reason: string): Promise<void> {
     await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/endpoints/${encodeURIComponent(endpointId)}/revoke`, {
         method: 'POST',

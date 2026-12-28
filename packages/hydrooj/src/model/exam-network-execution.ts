@@ -1,8 +1,18 @@
 import { createHash } from 'node:crypto';
+import {
+    NO_NETWORK_WAIT,
+    resolveNetworkWaitState,
+    type NetworkWaitState,
+} from '@hydrooj/common';
 import { LocalizedErrorText } from '@hydrooj/framework';
 import { Collection, ObjectId } from 'mongodb';
 import db from '../service/db';
-import type { VigilExamNetworkProjection, VigilExamNetworkProjectionItem } from '../service/vigil-bridge';
+import type {
+    VigilExamNetworkProjection,
+    VigilExamNetworkProjectionItem,
+    VigilSingleMachineWindowExecutionStatus,
+    VigilSingleMachineWindowProjection,
+} from '../service/vigil-bridge';
 import { ExamNetworkConfigError, ExamNetworkRevisionRef, loadExamTargetRevisionByFrozenRef } from './exam-network-config';
 
 export type ExamNetworkExecutionOperation = 'apply' | 'stop';
@@ -691,14 +701,247 @@ export class ExamNetworkExecutionService {
 export const examNetworkExecutionColl = db.collection<ExamNetworkExecutionDoc>('exam.networkExecutions');
 export const examNetworkExecutionService = new ExamNetworkExecutionService(examNetworkExecutionColl);
 
+export interface ExamSingleMachineNetworkWindowDoc {
+    _id: ObjectId;
+    domainId: string;
+    contestId: ObjectId;
+    eventId: ObjectId;
+    executionId: ObjectId;
+    activityId: string;
+    endpointId: string;
+    networkPolicyRevision: number;
+    desiredOperation: 'adjust' | 'release';
+    desiredWindowRevision: number;
+    confirmedWindowRevision: number;
+    baseHardEndAt: Date;
+    desiredHardEndAt: Date;
+    confirmedLockUntil: Date | null;
+    executionStatus: VigilSingleMachineWindowExecutionStatus;
+    clientConfirmed: boolean;
+    lastCommandId: string | null;
+    failureReason: string | null;
+    retryCount: number;
+    alertSuppressedCount: number;
+    projectionRevision: number;
+    online: boolean;
+    affectedUids: number[];
+    updatedAt: Date;
+}
+
+type SingleMachineWindowCollection = Pick<
+    Collection<ExamSingleMachineNetworkWindowDoc>,
+    'createIndex' | 'deleteMany' | 'find' | 'findOne' | 'findOneAndUpdate' | 'insertOne'
+>;
+
+export function deriveParticipantNetworkWaitFromWindow(input: {
+    networkLockActive: boolean;
+    switchPendingConfirmation?: boolean;
+    oldEndpointReleasePending?: boolean;
+    window: {
+        endpointId: string;
+        baseHardEndAt: Date;
+        desiredHardEndAt: Date;
+        confirmedLockUntil: Date | null;
+        executionStatus: VigilSingleMachineWindowExecutionStatus;
+        clientConfirmed: boolean;
+    } | null;
+    effectiveDeadline: Date | null;
+    now: Date;
+}): NetworkWaitState {
+    if (!input.networkLockActive) return { ...NO_NETWORK_WAIT };
+    const lastApplyFailed =
+        input.window?.executionStatus === 'failed' ||
+        input.window?.executionStatus === 'capability_not_supported';
+    if (input.switchPendingConfirmation) {
+        return resolveNetworkWaitState({
+            networkLockActive: true,
+            switchPendingConfirmation: true,
+            confirmedLockUntil: input.window?.confirmedLockUntil ?? null,
+            effectiveDeadline: input.effectiveDeadline,
+            now: input.now,
+            lastApplyFailed,
+            endpointId: input.window?.endpointId ?? null,
+            oldEndpointReleasePending: input.oldEndpointReleasePending,
+        });
+    }
+    if (!input.window || !input.effectiveDeadline) return { ...NO_NETWORK_WAIT };
+    // A13: Once the student's personal effective deadline has passed, the round has ended;
+    // never show network-wait obscuring or allow late receipts to reopen the round.
+    if (input.now.getTime() >= input.effectiveDeadline.getTime()) {
+        return {
+            waiting: false,
+            reason: 'none',
+            obscurePaper: false,
+            confirmedLockUntil: input.window.confirmedLockUntil
+                ? new Date(input.window.confirmedLockUntil.getTime())
+                : null,
+            endpointId: input.window.endpointId,
+            ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
+        };
+    }
+    if (input.window.confirmedLockUntil === null) {
+        if (!input.window.clientConfirmed) {
+            return {
+                waiting: true,
+                reason: lastApplyFailed ? 'lock_apply_failed' : 'extend_lock_expired_pending',
+                obscurePaper: true,
+                confirmedLockUntil: null,
+                endpointId: input.window.endpointId,
+                ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
+            };
+        }
+        return {
+            waiting: false,
+            reason: 'none',
+            obscurePaper: false,
+            confirmedLockUntil: null,
+            endpointId: input.window.endpointId,
+            ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
+        };
+    }
+    return resolveNetworkWaitState({
+        networkLockActive: true,
+        confirmedLockUntil: input.window.confirmedLockUntil,
+        effectiveDeadline: input.effectiveDeadline,
+        now: input.now,
+        lastApplyFailed,
+        endpointId: input.window.endpointId,
+        oldEndpointReleasePending: input.oldEndpointReleasePending,
+    });
+}
+
+export class ExamSingleMachineNetworkWindowService {
+    private indexesPromise?: Promise<void>;
+
+    constructor(
+        private readonly windows: SingleMachineWindowCollection,
+        private readonly idFactory: () => ObjectId = () => new ObjectId(),
+    ) {}
+
+    ensureIndexes(): Promise<void> {
+        this.indexesPromise ||= Promise.all([
+            this.windows.createIndex(
+                { domainId: 1, activityId: 1, endpointId: 1 },
+                { name: 'examSingleMachineWindowIdentity', unique: true },
+            ),
+            this.windows.createIndex(
+                { domainId: 1, eventId: 1, endpointId: 1 },
+                { name: 'examSingleMachineWindowEvent' },
+            ),
+            this.windows.createIndex(
+                { domainId: 1, contestId: 1, endpointId: 1 },
+                { name: 'examSingleMachineWindowContest' },
+            ),
+        ]).then(() => undefined);
+        return this.indexesPromise;
+    }
+
+    get(domainId: string, activityId: string, endpointId: string): Promise<ExamSingleMachineNetworkWindowDoc | null> {
+        if (!domainId || !activityId || !endpointId) throw new TypeError('single-machine window identity is invalid');
+        return this.windows.findOne({ domainId, activityId, endpointId });
+    }
+
+    listByEvent(domainId: string, eventId: ObjectId): Promise<ExamSingleMachineNetworkWindowDoc[]> {
+        assertIdentity(domainId, eventId);
+        return this.windows.find({ domainId, eventId }).toArray();
+    }
+
+    async upsertProjection(
+        projection: VigilSingleMachineWindowProjection,
+    ): Promise<{ window: ExamSingleMachineNetworkWindowDoc; changed: boolean }> {
+        if (
+            !ObjectId.isValid(projection.contestId) ||
+            !ObjectId.isValid(projection.eventId) ||
+            !ObjectId.isValid(projection.executionId)
+        ) {
+            throw new ExamNetworkExecutionError('projection_identity_mismatch');
+        }
+        const contestId = new ObjectId(projection.contestId);
+        const eventId = new ObjectId(projection.eventId);
+        const executionId = new ObjectId(projection.executionId);
+        const current = await this.windows.findOne({
+            domainId: projection.domainId,
+            activityId: projection.activityId,
+            endpointId: projection.endpointId,
+        });
+        if (current) {
+            if (projection.projectionRevision < current.projectionRevision) {
+                return { window: current, changed: false };
+            }
+            if (projection.projectionRevision === current.projectionRevision) {
+                return { window: current, changed: false };
+            }
+        }
+        const payloadFields = {
+            domainId: projection.domainId,
+            contestId,
+            eventId,
+            executionId,
+            activityId: projection.activityId,
+            endpointId: projection.endpointId,
+            networkPolicyRevision: projection.networkPolicyRevision,
+            desiredOperation: projection.desiredOperation,
+            desiredWindowRevision: projection.desiredWindowRevision,
+            confirmedWindowRevision: projection.confirmedWindowRevision,
+            baseHardEndAt: new Date(projection.baseHardEndAt),
+            desiredHardEndAt: new Date(projection.desiredHardEndAt),
+            confirmedLockUntil: projection.confirmedLockUntil ? new Date(projection.confirmedLockUntil) : null,
+            executionStatus: projection.executionStatus,
+            clientConfirmed: projection.clientConfirmed,
+            lastCommandId: projection.lastCommandId,
+            failureReason: projection.failureReason,
+            retryCount: projection.retryCount,
+            alertSuppressedCount: projection.alertSuppressedCount,
+            projectionRevision: projection.projectionRevision,
+            online: projection.online,
+            affectedUids: [...projection.affectedUids],
+            updatedAt: new Date(projection.updatedAt),
+        };
+        if (!current) {
+            const doc: ExamSingleMachineNetworkWindowDoc = {
+                _id: this.idFactory(),
+                ...payloadFields,
+            };
+            await this.windows.insertOne(doc);
+            return { window: doc, changed: true };
+        }
+        const updated = await this.windows.findOneAndUpdate(
+            {
+                domainId: projection.domainId,
+                activityId: projection.activityId,
+                endpointId: projection.endpointId,
+                projectionRevision: current.projectionRevision,
+            },
+            { $set: payloadFields },
+            { returnDocument: 'after' },
+        );
+        if (updated) return { window: updated, changed: true };
+        const latest = await this.windows.findOne({
+            domainId: projection.domainId,
+            activityId: projection.activityId,
+            endpointId: projection.endpointId,
+        });
+        if (!latest) throw new ExamNetworkExecutionError('execution_not_found');
+        if (latest.projectionRevision >= projection.projectionRevision) {
+            return { window: latest, changed: false };
+        }
+        throw new ExamNetworkExecutionError('projection_revision_conflict');
+    }
+}
+
+export const examSingleMachineNetworkWindowColl = db.collection<ExamSingleMachineNetworkWindowDoc>('exam.networkWindows');
+export const examSingleMachineNetworkWindowService = new ExamSingleMachineNetworkWindowService(examSingleMachineNetworkWindowColl);
+
 interface ExecutionModelContext {
     on(event: string, callback: (domainId: string) => Promise<void>): void;
 }
 
 export async function apply(ctx: ExecutionModelContext): Promise<void> {
     await examNetworkExecutionService.ensureIndexes();
+    await examSingleMachineNetworkWindowService.ensureIndexes();
     ctx.on('domain/delete', async (domainId: string) => {
         await examNetworkExecutionColl.deleteMany({ domainId });
+        await examSingleMachineNetworkWindowColl.deleteMany({ domainId });
     });
 }
 

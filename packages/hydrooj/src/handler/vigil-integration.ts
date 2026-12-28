@@ -21,6 +21,7 @@ import {
     formalSetEnd,
     isExamPaperFinalized,
     isExamPaperStarted,
+    NO_NETWORK_WAIT,
     resolveRoundCloseReason,
     roundPersonalEnd,
     storedSetConfigOrNull,
@@ -58,7 +59,13 @@ import {
 import * as contestModel from '../model/contest';
 import * as contestTeam from '../model/contest-team';
 import * as document from '../model/document';
-import { getParticipantControl, type ExamControlVigilSyncRecord } from '../model/exam-control';
+import {
+    computeEffectiveNetworkWait,
+    getParticipantControl,
+    reconcileParticipantNetworkWindowProjection,
+    type ExamControlNetworkWindowRecord,
+    type ExamControlVigilSyncRecord,
+} from '../model/exam-control';
 import { buildVigilContestRoleResolution, type VigilContestRoleResolution } from '../model/vigil-contest-role';
 import system from '../model/system';
 import db from '../service/db';
@@ -68,9 +75,11 @@ import {
     closeSessionOnVigil,
     executeRecordingDelete,
     parseVigilExamNetworkProjection,
+    parseVigilSingleMachineWindowProjection,
     previewRecordingDelete,
     syncStudentPersonalDeadlineOnVigil,
     type VerifiedVigilSession,
+    type VigilSingleMachineWindowExecutionStatus,
     verifyAccessTokenWithVigil,
     vigilProtocolLocalizedMessage,
 } from '../service/vigil-bridge';
@@ -117,6 +126,24 @@ export interface VigilStudentControlSyncProjection {
     updatedAt: string;
 }
 
+export interface VigilStudentNetworkWindowProjection {
+    activityId: string;
+    endpointId: string;
+    desiredOperation: 'adjust' | 'release';
+    desiredWindowRevision: number;
+    confirmedWindowRevision: number;
+    baseHardEndAt: string;
+    desiredHardEndAt: string;
+    confirmedLockUntil: string | null;
+    executionStatus: VigilSingleMachineWindowExecutionStatus;
+    clientConfirmed: boolean;
+    failureReason: string | null;
+    retryCount: number;
+    alertSuppressedCount: number;
+    projectionRevision: number;
+    updatedAt: string;
+}
+
 export interface VigilStudentControlProjection {
     contestId: string;
     domainId: string;
@@ -137,6 +164,14 @@ export interface VigilStudentControlProjection {
     sourceSeatId: string | null;
     canEnterAfterContestEnd: boolean;
     vigilSync: VigilStudentControlSyncProjection | null;
+    networkWait: {
+        waiting: boolean;
+        reason: string;
+        obscurePaper: boolean;
+        confirmedLockUntil: string | null;
+        endpointId: string | null;
+    };
+    networkWindow: VigilStudentNetworkWindowProjection | null;
 }
 
 function invalidateVigilLockoutForUser(domainId: string, uid: number): void {
@@ -242,18 +277,38 @@ async function loadOptionalParticipantControl(
     domainId: string,
     tid: ObjectId,
     uid: number,
-): Promise<{
-    firstEnteredAt: Date | null;
-    paused: boolean;
-    controlVersion: number;
-    vigilSync: ExamControlVigilSyncRecord | null;
-}> {
+) {
     const ctrl = await getParticipantControl(domainId, tid, uid);
     return {
         firstEnteredAt: ctrl.firstEnteredAt,
         paused: ctrl.paused,
         controlVersion: ctrl.controlVersion,
+        networkWait: ctrl.networkWait ?? { ...NO_NETWORK_WAIT },
+        networkWindow: ctrl.networkWindow ?? null,
         vigilSync: ctrl.vigilSync ?? null,
+    };
+}
+
+function serializeNetworkWindow(
+    record: ExamControlNetworkWindowRecord | null,
+): VigilStudentNetworkWindowProjection | null {
+    if (!record) return null;
+    return {
+        activityId: record.activityId,
+        endpointId: record.endpointId,
+        desiredOperation: record.desiredOperation,
+        desiredWindowRevision: record.desiredWindowRevision,
+        confirmedWindowRevision: record.confirmedWindowRevision,
+        baseHardEndAt: record.baseHardEndAt.toISOString(),
+        desiredHardEndAt: record.desiredHardEndAt.toISOString(),
+        confirmedLockUntil: record.confirmedLockUntil ? record.confirmedLockUntil.toISOString() : null,
+        executionStatus: record.executionStatus,
+        clientConfirmed: record.clientConfirmed,
+        failureReason: record.failureReason,
+        retryCount: record.retryCount,
+        alertSuppressedCount: record.alertSuppressedCount,
+        projectionRevision: record.projectionRevision,
+        updatedAt: record.updatedAt.toISOString(),
     };
 }
 
@@ -390,6 +445,10 @@ export async function resolveVigilStudentControlProjection(
         && (roundState === 'open' || (roundState === null && contestEndAtDate !== null && now.getTime() < contestEndAtDate.getTime())),
     );
 
+    const dynamicNetworkWait = typeof computeEffectiveNetworkWait === 'function'
+        ? computeEffectiveNetworkWait(control, effectiveDeadline, now)
+        : control.networkWait;
+
     return {
         contestId: tid.toHexString(),
         domainId: resolvedDomainId,
@@ -410,6 +469,16 @@ export async function resolveVigilStudentControlProjection(
         sourceSeatId: seat.sourceSeatId,
         canEnterAfterContestEnd,
         vigilSync: serializeVigilSync(control.vigilSync),
+        networkWait: {
+            waiting: dynamicNetworkWait.waiting,
+            reason: dynamicNetworkWait.reason,
+            obscurePaper: dynamicNetworkWait.obscurePaper,
+            confirmedLockUntil: dynamicNetworkWait.confirmedLockUntil
+                ? dynamicNetworkWait.confirmedLockUntil.toISOString()
+                : null,
+            endpointId: dynamicNetworkWait.endpointId ?? null,
+        },
+        networkWindow: serializeNetworkWindow(control.networkWindow),
     };
 }
 
@@ -621,6 +690,37 @@ class VigilExamNetworkProjectionHandler extends VigilApiHandler {
                 projectionRevision: projection.projectionRevision,
                 changed: applied.changed,
                 stage: 'callback',
+            });
+            this.response.body = { ok: true, changed: applied.changed };
+        } catch (error) {
+            if (!(error instanceof ExamNetworkExecutionError)) throw error;
+            throwProjectionValidationError(error.localizedMessage);
+        }
+    }
+}
+
+class VigilExamNetworkWindowProjectionHandler extends VigilApiHandler {
+    async post() {
+        let projection;
+        try {
+            projection = parseVigilSingleMachineWindowProjection(this.request.body);
+        } catch (error) {
+            throwProjectionValidationError(examNetworkProjectionParseDetail(error));
+        }
+        try {
+            const applied = await reconcileParticipantNetworkWindowProjection(projection);
+            await OplogModel.log(this, 'exam.network.window.callback', {
+                eventId: new ObjectId(projection.eventId),
+                executionId: new ObjectId(projection.executionId),
+                activityId: projection.activityId,
+                endpointId: projection.endpointId,
+                desiredWindowRevision: projection.desiredWindowRevision,
+                confirmedWindowRevision: projection.confirmedWindowRevision,
+                executionStatus: projection.executionStatus,
+                clientConfirmed: projection.clientConfirmed,
+                projectionRevision: projection.projectionRevision,
+                changed: applied.changed,
+                stage: 'window_callback',
             });
             this.response.body = { ok: true, changed: applied.changed };
         } catch (error) {
@@ -1749,6 +1849,11 @@ export async function apply(ctx: Context) {
     ctx.Route('vigil_notify_session_closed', '/api/vigil/notify-session-closed', VigilNotifySessionClosedHandler);
     ctx.Route('vigil_student_control_state', '/api/vigil/student-control-state', VigilStudentControlStateHandler);
     ctx.Route('vigil_exam_network_projection', '/api/vigil/exam-network/projection', VigilExamNetworkProjectionHandler);
+    ctx.Route(
+        'vigil_exam_network_window_projection',
+        '/api/vigil/exam-network/window-projection',
+        VigilExamNetworkWindowProjectionHandler,
+    );
     ctx.Route('vigil_student_finish', '/api/vigil/student-finish', VigilStudentFinishHandler);
     ctx.Route('vigil_reset_student_finish', '/api/vigil/reset-student-finish', VigilResetStudentFinishHandler);
     ctx.Route('vigil_exchange_access_token', '/api/vigil/exchange-access-token', VigilExchangeAccessTokenHandler);

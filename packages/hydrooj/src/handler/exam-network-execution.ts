@@ -37,8 +37,10 @@ import {
     getExamNetworkControlPlaneOnVigil,
     getExamNetworkRequestOnVigil,
     preflightExamNetworkOnVigil,
+    querySingleMachineNetworkWindowOnVigil,
     VigilExamNetworkRequestPayload,
 } from '../service/vigil-bridge';
+import { reconcileParticipantNetworkWindowProjection } from '../model/exam-control';
 
 interface ResolvedExecutionConfig {
     configRevision: number;
@@ -597,6 +599,63 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
     }
 }
 
+class ExamNetworkWindowStatusHandler extends ExamNetworkExecutionBaseHandler {
+    @param('eventId', Types.ObjectId)
+    async post(_args: unknown, eventId: ObjectId) {
+        assertExactBody(this, ['endpointId', 'refresh']);
+        const body = this.request.body as Record<string, unknown>;
+        const endpointId = typeof body.endpointId === 'string' ? body.endpointId.trim() : '';
+        if (!endpointId || endpointId.length > 128) throw new ValidationError('endpointId');
+        const refresh = body.refresh === true;
+        const domainId = String(this.domain._id);
+        try {
+            await this.loadEvent(eventId);
+            const execution = await examNetworkExecutionService.get(domainId, eventId);
+            if (!execution) throw new ExamNetworkExecutionError('execution_not_found');
+            const projection = await querySingleMachineNetworkWindowOnVigil({
+                activityId: execution.activityId,
+                endpointId,
+                refresh,
+            });
+            if (
+                projection.domainId !== domainId
+                || projection.eventId !== eventId.toHexString()
+                || projection.activityId !== execution.activityId
+                || projection.endpointId !== endpointId
+            ) {
+                throw new ExamNetworkExecutionError('projection_identity_mismatch');
+            }
+            const applied = await reconcileParticipantNetworkWindowProjection(projection);
+            await OplogModel.log(this, 'exam.network.window.status_query', {
+                eventId,
+                executionId: execution._id,
+                activityId: execution.activityId,
+                endpointId,
+                refresh,
+                executionStatus: applied.record.executionStatus,
+                clientConfirmed: applied.record.clientConfirmed,
+                projectionRevision: applied.record.projectionRevision,
+                changed: applied.changed,
+                stage: 'status_query',
+            });
+            this.response.body = {
+                window: {
+                    ...applied.record,
+                    baseHardEndAt: applied.record.baseHardEndAt.toISOString(),
+                    desiredHardEndAt: applied.record.desiredHardEndAt.toISOString(),
+                    confirmedLockUntil: applied.record.confirmedLockUntil
+                        ? applied.record.confirmedLockUntil.toISOString()
+                        : null,
+                    updatedAt: applied.record.updatedAt.toISOString(),
+                },
+                changed: applied.changed,
+            };
+        } catch (error) {
+            translateExecutionError(error);
+        }
+    }
+}
+
 export async function apply(ctx: Context) {
     ctx.effect(() => {
         const disposeTarget = registerExamTargetResolver(resolveExamTargetSources);
@@ -607,4 +666,9 @@ export async function apply(ctx: Context) {
         };
     });
     ctx.Route('exam_network_execution', '/api/admin/exam-events/:eventId/network-execution', ExamNetworkExecutionHandler);
+    ctx.Route(
+        'exam_network_window_status',
+        '/api/admin/exam-events/:eventId/network-execution/window-status',
+        ExamNetworkWindowStatusHandler,
+    );
 }

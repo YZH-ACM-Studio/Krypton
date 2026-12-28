@@ -217,6 +217,22 @@ describe('unified workbench export', () => {
     expect(requests).toEqual([]);
   });
 
+  it('drops the sample and pool choice when the paper becomes fixed with the export dialog open', async () => {
+    const user = userEvent.setup();
+    const source = payload();
+    const { rerender } = render(<TeachExportButton payload={source} filter={{ current: null }} />);
+    await user.click(screen.getByRole('button', { name: '导出' }));
+    await user.click(screen.getByRole('checkbox', { name: '空白卷' }));
+    await user.click(screen.getByRole('tab', { name: '完整题池' }));
+    expect(redrawPaperSample).not.toHaveBeenCalled();
+    const fixed = { ...source, paper: { ...source.paper, examPaperQuotas: null } };
+    rerender(<TeachExportButton payload={fixed} filter={{ current: null }} />);
+    expect(screen.queryByRole('tab', { name: '完整题池' })).toBeNull();
+    expect(redrawPaperSample).toHaveBeenCalledWith('exam', target);
+    await user.click(screen.getByRole('button', { name: '下载文件' }));
+    expect(buildPaperWords).toHaveBeenCalledWith('exam', target, 'blank', { scope: 'sample', referenceCode: false });
+  });
+
   it('does not include the whole class when the last group is cleared', async () => {
     const user = userEvent.setup();
     render(<TeachExportButton payload={payload()} filter={{ current: null }} />);

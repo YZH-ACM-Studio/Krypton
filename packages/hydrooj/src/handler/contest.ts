@@ -1887,6 +1887,7 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
 async function assertLegacyExamPaper(
     authoritativeDomainId: string, current: Tdoc | undefined, pids: number[], pidsChanged: boolean,
     nextExamScores: Tdoc['score'], nextExamPaperQuotas: ExamPaperQuotas | null, nextExamPassScore: number | null,
+    settings?: Pick<Tdoc, 'rule' | 'hidden'>,
 ) {
     const poolPids = normalizeExamPaperPids(pids);
     let examPaperKinds: Map<number, ProblemKind> | undefined;
@@ -1911,7 +1912,15 @@ async function assertLegacyExamPaper(
         { score: nextExamScores ?? current?.score, examPaperQuotas: nextExamPaperQuotas }, poolPids, examPaperKinds,
     );
     if (maximum === null) {
-        throw new ValidationError('problemScores', null, localizedErrorText`抽题时，同一题型的候选题分值必须一致。请选中该题型的全部候选题一起改分。`);
+        // A historical draw without a pass line can keep its original weights on a settings-only edit.
+        const unchangedDraw = current?.rule === 'exam' && settings?.rule === 'exam' && (!current.hidden || settings.hidden)
+            && current.examPassScore == null && nextExamPassScore === null
+            && legacyPaperVersion(current) === legacyPaperVersion({
+                ...current, pids, score: nextExamScores ?? current.score, examPaperQuotas: nextExamPaperQuotas ?? undefined,
+            });
+        if (!unchangedDraw) {
+            throw new ValidationError('problemScores', null, localizedErrorText`抽题时，同一题型的候选题分值必须一致。请选中该题型的全部候选题一起改分。`);
+        }
     }
     if (nextExamPassScore !== null) {
         try {
@@ -2470,7 +2479,7 @@ export class ContestEditHandler extends Handler {
             await assertSetBasicEdit(this.tdoc, { rule, pids, ...(nextExamScores ? { score: nextExamScores } : {}) });
         } else {
             await assertLegacyExamPaper(authoritativeDomainId, tid ? this.tdoc : undefined, pids, pidsChanged,
-                nextExamScores, nextExamPaperQuotas, nextExamPassScore);
+                nextExamScores, nextExamPaperQuotas, nextExamPassScore, { rule, hidden });
         }
         if (autoHideTargets.length) await assertCanPublishAutoHiddenProblems(authoritativeDomainId, autoHideTargets, this.user);
         const actorUnhideTargets = Array.from(

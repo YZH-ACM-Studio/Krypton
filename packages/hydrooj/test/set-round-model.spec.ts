@@ -3,6 +3,7 @@ import { after, beforeEach, it } from 'node:test';
 import { ObjectId, type Document } from 'mongodb';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
 import { clientProblemConfig, templateSourceHash } from '../src/lib/problem-config';
+import { withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import type { RoundDoc } from '../src/model/set-round';
 
 function clone<T>(value: T): T {
@@ -124,7 +125,7 @@ get: async (domain: string, contestId: ObjectId) => {
     assert.ok(contestId.equals(tid));
     return clone(contestDoc);
 } });
-stub('../src/model/contest-participation.ts', { isTeamBatchFinalizationPending: () => false });
+stub('../src/model/contest-participation.ts', { isTeamBatchFinalizationPending: () => false, getParticipationMode: () => 'individual' });
 stub('../src/model/problem.ts', { __esModule: true, default: {
     claimStructureLockForSubmission: async (domain: string, pid: number, locking: boolean, actor: number) => {
         assert.equal(domain, domainId);
@@ -181,7 +182,7 @@ stub('../src/model/record.ts', { __esModule: true, default: {
 } });
 const model = require('../src/model/set-round.ts') as typeof import('../src/model/set-round');
 stub('../src/model/contest-team.ts', {});
-const { loadFormalCourseExamState } = require('../src/lib/course-exam-set.ts') as typeof import('../src/lib/course-exam-set');
+const { loadFormalCourseExamState, finalizeFormalSetForUser } = require('../src/lib/course-exam-set.ts') as typeof import('../src/lib/course-exam-set');
 after(() => {
     for (const [id, previous] of original) {
         if (previous) require.cache[id] = previous;
@@ -239,6 +240,41 @@ function save(target: RoundDoc, operationId = 'op', now = baseTime) {
         uid: 1, settings: config.settings, operationId, now, finalEnd: contestDoc.endAt,
         items: [{ pid: 1, body: { main: 'A' }, baseVersion: 0 }] };
 }
+
+for (const forced of [false, true]) {
+    it(`rejects a queued ${forced ? 'proctor' : 'student'} finish if a new formal round opened`, async () => {
+        const first = round();
+        const retake = withSetParticipantBoundary(domainId, tid, first.participantKey, async () => {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            first.state = 'closed';
+            first.closedAt = baseTime;
+            delete first.openSlot;
+            return round(2);
+        });
+        const finish = finalizeFormalSetForUser(domainId, tid, 1, forced, baseTime);
+        const [next] = await Promise.all([retake, assert.rejects(finish, { name: 'ValidationError' })]);
+        assert.equal(next.state, 'open');
+        assert.equal(next.closedAt, null);
+        assert.equal(persisted.length, 0);
+    });
+}
+
+it('closes the current formal round even when an older round supplies the chosen score', async () => {
+    config.settings.retake.pick = 'highest_total';
+    const first = round(1, 'closed', [1]);
+    const current = round(2, 'open', [1]);
+    answer(first, 1, 90);
+    answer(current, 1, 20);
+    let marked = false;
+    await finalizeFormalSetForUser(domainId, tid, 1, false, baseTime, async () => {
+        assert.equal(current.state, 'closed');
+        assert.ok(persisted.at(-1)?.setRoundId.equals(first._id));
+        marked = true;
+    });
+    assert.equal(marked, true);
+    assert.equal(current.total, 20);
+    assert.equal(persisted.at(-1)?.score, 90);
+});
 
 it('scores every candidate before selecting the highest whole round and keeps another participant out', async () => {
     const first = round(1, 'closed');

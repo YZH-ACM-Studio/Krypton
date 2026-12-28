@@ -30,6 +30,7 @@ import type {
 } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
 import { SetWorkspaceShell } from './shell';
+import { postWorkspaceStart } from './start';
 
 const loadSections = () => import('./sections');
 const LazyObjectiveKindPage = lazy(() => import('./objective-page').then((mod) => ({ default: mod.ObjectiveKindPage })));
@@ -45,7 +46,6 @@ const MINUTE_MS = 60_000;
 const COLUMN_COLLAPSED = '1';
 const NARROW_QUERY = '(max-width: 1023px)';
 const DRAFT_FALLBACK = '加载草稿失败。';
-const START_FALLBACK = '开始作答失败。';
 const ATTEND_FALLBACK = '开始做作业失败。';
 const FINALIZE_FALLBACK = '交卷失败。';
 const UNSAVED_NOTE = '还有未保存的修改。请先保存本题型答案，或放弃这些修改后再交卷。交卷不会自动保存。';
@@ -706,20 +706,11 @@ export function SetWorkspacePage(): ReactElement {
     startLock.current = true;
     setStartPending(true);
     setStartError(null);
-    const url = ws.urls.start;
-    const body = ws.kind === 'homework' ? new URLSearchParams({ operation: 'start' }) : new URLSearchParams();
-    void (async () => {
-      try {
-        if (!url) throw new TypeError('start url is missing');
-        if (ws.officialRound !== undefined) await postJson(url, {}, START_FALLBACK);
-        else await postForm(url, body, START_FALLBACK);
-        window.location.assign(sectionHref(ws, 'problems'));
-      } catch (error) {
-        startLock.current = false;
-        setStartPending(false);
-        setStartError(errorText(error));
-      }
-    })();
+    void postWorkspaceStart(ws, 'start').catch((error: unknown) => {
+      startLock.current = false;
+      setStartPending(false);
+      setStartError(errorText(error));
+    });
   };
 
   const confirmFinalize = (discard = false) => {

@@ -94,7 +94,7 @@ import {
 import { contestViewerClass, loadTeacherContainerScope, teacherContestFilter, teacherSeesContest } from '../lib/container-visibility';
 import {
     examShowsVerdict, isExamDraftsClearing, isExamPaperDrawEnabled, isExamPaperFinalized, isExamPaperStarted, isSameExamAttempt,
-    projectStudentContestTdoc, resolveExamPaperPids,
+    legacyExamAttemptTag, projectStudentContestTdoc, resolveExamPaperPids,
 } from '../lib/exam-paper';
 import { hasIndividualPaper, openLegacyPaperOnEntry } from '../lib/legacy-paper-start';
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
@@ -2276,6 +2276,14 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 throw new ValidationError('tid', null, localizedErrorText`请先在考试页点「开始作答」，开始后才能看题和提交。`);
             }
         }
+        const examAttempt = !virtual && this.tdoc?.rule === 'exam' && hasIndividualPaper(this.tdoc) && this.tsdoc?.attend === 1
+            ? legacyExamAttemptTag(this.tsdoc) : null;
+        const expected = this.request?.query?.examAttempt;
+        if (expected !== undefined && (!examAttempt || expected !== examAttempt)) {
+            logger.warn('Exam problem request rejected domain=%s tid=%s uid=%d pid=%s stage=prepare reason=attempt_changed',
+                domainId, tid, this.user._id, pid);
+            throw new ValidationError('round', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+        }
         // Window only. isOngoing(tdoc, tsdoc) is false while a personal start is still required.
         const homeworkDoc = this.tdoc;
         if (
@@ -2635,6 +2643,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             owner_udoc: tid && this.tdoc.owner !== this.pdoc.owner ? await user.getById(this.pdoc.domainId, this.tdoc.owner) : null,
             mode,
             postContestPracticeActive,
+            ...(examAttempt ? { examAttempt } : {}),
             ...(contestSelfStatus !== undefined ? { contestSelfStatus } : {}),
             ...(antiAiMarkerView ? { antiAiMarkerView } : {}),
             canPreviewSubjective: effectiveProblemKind(this.pdoc) === SUBJECTIVE_KIND && problem.canMaintainProblem(this.user, this.pdoc),
@@ -3040,8 +3049,10 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         const uid = this.user._id;
         return withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participantKey(uid), async () => {
             const [current, latest] = await Promise.all([contest.get(domainId, tid), contest.getStatus(domainId, tid, uid)]);
+            const expected = this.request?.query?.examAttempt;
             if (!current || current.rule !== 'exam' || !hasIndividualPaper(current) || latest?.attend !== 1
                 || !isSameExamAttempt(this.tsdoc, latest) || isExamPaperFinalized(latest)
+                || (expected !== undefined && expected !== legacyExamAttemptTag(latest))
                 || !await canAccessExamAwareContestProblem(current, latest, pid, false, uid)) {
                 logger.warn('Exam problem submission rejected domain=%s tid=%s uid=%d pid=%d reason=attempt_changed', domainId, tid, uid, pid);
                 throw new ValidationError('round', null, localizedErrorText`本轮考试已结束或试卷已改变，请重新打开题目集。`);
@@ -3352,7 +3363,8 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                 pid: this.pdoc.docId,
             });
         }
-        const rid = await this.withSubmissionAttempt(pretest ? undefined : submissionScope.recordContestId, async () => {
+        const guardedContest = pretest && this.request?.query?.examAttempt === undefined ? undefined : submissionScope.recordContestId;
+        const rid = await this.withSubmissionAttempt(guardedContest, async () => {
             const recordId = await record.add(
                 domainId,
                 this.pdoc.docId,

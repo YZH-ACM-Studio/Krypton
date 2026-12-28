@@ -67,7 +67,7 @@ function loadModule(): typeof import('../src/lib/course-exam-set') {
             if (request === '../model/set-round') {
                 return {
                     participantKey: (uid: number, team?: ObjectId | null) => team ? `t:${team.toHexString()}` : `u:${uid}`,
-                    settleParticipantRounds: async () => rounds,
+                    listRounds: async () => rounds,
                     settleParticipant: async (_domain: string, _tid: ObjectId, _uid: number, { now: at }: { now: Date }) => {
                         for (const item of rounds) {
                             const deadline = roundPersonalEnd(config.settings, endAt, item.startedAt);

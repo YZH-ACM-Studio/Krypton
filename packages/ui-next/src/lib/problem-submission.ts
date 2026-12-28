@@ -1,5 +1,16 @@
 import { readHydroResponseError } from './error-presenter';
 
+/** An exam tab keeps the clock it opened with, including when it links to the other submission page. */
+export function standaloneExamAttempt(tid: string | null, value: unknown) {
+  if (value !== undefined && (!tid || typeof value !== 'string' || !/^\d+\.\d+$/.test(value))) {
+    throw new Error('考试轮次无效，请重新打开题目集。');
+  }
+  return {
+    draftSuffix: value === undefined ? '' : `:exam:${tid}:${value}`,
+    url: (path: string) => value === undefined ? path : `${path}${path.includes('?') ? '&' : '?'}examAttempt=${value}`,
+  };
+}
+
 function unconfirmedSubmission(reason: string) {
   return `${reason} 提交结果未确认，请先核对提交记录。`;
 }

@@ -293,39 +293,35 @@ function settingsPatch(
 ): Partial<ContestFormState> {
   const errors = fieldErrorsOf(draft, type, fullScore);
   if (timeInvalid(draft.time) || hasFieldErrors(errors)) throw new TypeError('teach_settings_invalid');
-  const timeUnchanged = JSON.stringify(draft.time) === JSON.stringify(base.time);
-  // The rest of the form is merged onto a fresh snapshot at save time.
-  const timePatch = timeUnchanged ? {} : {
-      beginDate: draft.time.beginDate,
-      beginTime: draft.time.beginTime,
-      windowHours: windowHoursFrom(draft.time),
-      personalHours: personalHoursFrom(draft.time.personalMinutes),
-    };
-  const patch: Partial<ContestFormState> = {
-    title: draft.title,
-    content: draft.content,
-    maintainer: draft.maintainer.slice(),
-    ...timePatch,
-  };
-  if (type === 'oi') patch.rule = draft.rule;
+  // Only apply the teacher's edits to the fresh form fetched just before saving.
+  const patch: Partial<ContestFormState> = {};
+  if (draft.title !== base.title) patch.title = draft.title;
+  if (draft.content !== base.content) patch.content = draft.content;
+  if (type === 'oi' && draft.rule !== base.rule) patch.rule = draft.rule;
+  if (draft.time.beginDate !== base.time.beginDate || draft.time.beginTime !== base.time.beginTime
+    || draft.time.endDate !== base.time.endDate || draft.time.endTime !== base.time.endTime) {
+    patch.beginDate = draft.time.beginDate;
+    patch.beginTime = draft.time.beginTime;
+    patch.windowHours = windowHoursFrom(draft.time);
+  }
+  if (draft.time.personalMinutes !== base.time.personalMinutes) patch.personalHours = personalHoursFrom(draft.time.personalMinutes);
+  if (draft.allowPostContestView !== base.allowPostContestView) patch.allowPostContestView = draft.allowPostContestView;
   if (showsLock(type)) {
-    const lock = lockFromText(draft.lockText);
-    if (lock.error) throw new TypeError('teach_settings_invalid');
-    patch.lockMinutes = lock.value;
-    patch.allowPostContestView = draft.allowPostContestView;
-    patch.allowPostContestPractice = draft.allowPostContestPractice;
-    patch.allowPostContestSubmit = draft.allowPostContestSubmit;
-    patch.allowViewCode = draft.allowViewCode;
-    patch.keepScoreboardHidden = draft.keepScoreboardHidden;
+    if (draft.lockText !== base.lockText) patch.lockMinutes = lockFromText(draft.lockText).value;
+    if (draft.allowPostContestPractice !== base.allowPostContestPractice || draft.allowPostContestSubmit !== base.allowPostContestSubmit) {
+      patch.allowPostContestPractice = draft.allowPostContestPractice;
+      patch.allowPostContestSubmit = draft.allowPostContestSubmit;
+    }
+    if (draft.allowViewCode !== base.allowViewCode) patch.allowViewCode = draft.allowViewCode;
+    if (draft.keepScoreboardHidden !== base.keepScoreboardHidden) patch.keepScoreboardHidden = draft.keepScoreboardHidden;
   }
   if (type === 'exam') {
-    const pass = passFromText(draft.passText, fullScore);
-    const attempt = pass.value === null ? { value: null, error: null } : attemptFromText(draft.attemptText);
-    if (pass.error || attempt.error) throw new TypeError('teach_settings_invalid');
-    patch.examShowVerdict = draft.examShowVerdict;
-    patch.examPassScore = pass.value;
-    patch.examAttemptLimit = attempt.value;
-    patch.allowPostContestView = draft.allowPostContestView;
+    if (draft.examShowVerdict !== base.examShowVerdict) patch.examShowVerdict = draft.examShowVerdict;
+    if (draft.passText !== base.passText || !draftFieldEqual(draft, base, 'attemptText')) {
+      const pass = passFromText(draft.passText, fullScore);
+      patch.examPassScore = pass.value;
+      patch.examAttemptLimit = pass.value === null ? null : attemptFromText(draft.attemptText).value;
+    }
   }
   return patch;
 }
@@ -526,9 +522,17 @@ function SettingsContestForm({
       const patch = settingsPatch(base, submitted, kind, fullScore);
       const outcome = await save((latest) => {
         if (latest.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
-        const setConfigContest = configured || latest.value.state.rule === 'contest';
+        const state = latest.value.state;
+        if (state.rule !== base.rule || state.setCodePolicy !== snapshot.state.setCodePolicy) {
+          throw new Error('赛制已变更，请刷新页面后重新核对设置。');
+        }
+        if ((patch.rule !== undefined || patch.examPassScore !== undefined)
+          && snapshot.state.legacyPaperVersion !== undefined && state.legacyPaperVersion !== snapshot.state.legacyPaperVersion) {
+          throw new Error('试卷已被修改，请刷新后再保存设置。');
+        }
+        const setConfigContest = configured || state.rule === 'contest';
         const body = contestFormBody({
-          ...latest.value.state,
+          ...state,
           ...patch,
           ...(setConfigContest ? { rated: false } : {}),
         });

@@ -526,17 +526,19 @@ describe('set workspace page', () => {
 
   it.each(['overview', 'problems'])('resumes an interrupted retake from %s without restarting the clock or loading drafts', async (section) => {
     const user = userEvent.setup();
+    const resume = `${PAPER_START}?examAttempt=${Date.parse(STARTED_AT)}.1`;
     await openAt(`?section=${section}`, {
       kind: 'paper', phase: 'answering', groups: [], locked: { reason: 'retry_retake' },
-      durationMinutes: 120, startAt: STARTED_AT, draftList: PAPER_DRAFT, start: PAPER_START, canSubmit: false,
+      durationMinutes: 120, startAt: STARTED_AT, draftList: PAPER_DRAFT, start: resume, canSubmit: false,
+      paper: { ...paperFacts(), attemptsUsed: 1, attemptLimit: 3 },
     });
     expect(await findCopy('本轮已开始计时')).toBeInTheDocument();
     expect(transport.postForm).not.toHaveBeenCalled();
     expect(transport.getJson).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '继续准备本轮' }));
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(formCall().path).toBe(PAPER_START);
-    expect(formCall().body.toString()).toBe('');
+    expect(formCall().path).toBe(resume);
+    expect(formCall().body.get('startIntent')).toBe('resume');
     await waitFor(() => expect(locationAssign()).toHaveBeenCalledWith(`/paper/${TID}?section=problems`));
   });
 
@@ -1275,8 +1277,7 @@ describe('set workspace page', () => {
   });
 
   it('does not save the programming draft on hand-in while a debounce would have been pending', async () => {
-    useDebounceTimers();
-    await openAt('?section=problems&q=1002', {
+    const ws = await openAt('?section=problems&q=1002', {
       kind: 'paper',
       phase: 'answering',
       startAt: STARTED_AT,
@@ -1285,9 +1286,10 @@ describe('set workspace page', () => {
       draftUpsert: PAPER_UPSERT,
     });
 
-    expect(screen.getByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: PROGRAM_TITLE })).toBeInTheDocument();
+    useDebounceTimers();
     replaceEditor(PROGRAM_CODE);
-    expect(localStorage.getItem(`ws-code:${codeDraftScope(workspace({ kind: 'paper' }), bootstrapFor({}))}:${PROGRAM_PID}`)).toBe(PROGRAM_CODE);
+    expect(localStorage.getItem(`ws-code:${codeDraftScope(ws, bootstrapFor({}))}:${PROGRAM_PID}`)).toBe(PROGRAM_CODE);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(800);
     });

@@ -21,7 +21,8 @@ import {
   type ExamServerClock,
 } from '@/lib/exam-server-clock';
 import { durationText, formatMoment } from '@/pages/problem-sets/model';
-import { postForm, postJson } from '@/pages/teach/api';
+import { postForm } from '@/pages/teach/api';
+import { postWorkspaceStart } from './start';
 import { isAcmWorkspace, firstOpenTarget, postDeadlinePracticeHref, sectionHref, objectiveVerdictPending, type CellState, type SetWorkspace, type WsGroup, type WsInfoRow, type WsItem, type WsPaper } from '@/pages/set-workspace/model';
 
 const MINUTE_MS = 60_000;
@@ -31,8 +32,6 @@ const ISO_IN_TEXT = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\
 const CLIENT_TITLE = '请在机房客户端进入';
 const CLIENT_NOTE = '这场考试只能用机房电脑上的 Krypton 客户端参加。在浏览器里只能查看说明和公告。';
 const ATTEND_FALLBACK = '开始做作业失败。';
-const START_FALLBACK = '开始作答失败。';
-const RETAKE_FALLBACK = '再考一次失败。';
 const TEAM_LINK = '打开原题页（代码快照）';
 
 type ActionTone = 'info' | 'success' | 'neutral' | 'warning';
@@ -707,16 +706,6 @@ function ConfirmDialog({
   );
 }
 
-async function postStart(ws: SetWorkspace, kind: DialogKind): Promise<void> {
-  const url = ws.urls.start;
-  if (!url) throw new TypeError('start url is missing');
-  const body = ws.kind === 'homework' ? new URLSearchParams({ operation: 'start' }) : new URLSearchParams();
-  const fallback = kind === 'retake' ? RETAKE_FALLBACK : START_FALLBACK;
-  if (ws.officialRound !== undefined) await postJson(url, {}, fallback);
-  else await postForm(url, body, fallback);
-  window.location.assign(problemsHome(ws));
-}
-
 async function postAttend(ws: SetWorkspace, code?: string): Promise<void> {
   const url = ws.urls.attend;
   if (!url) throw new TypeError('attend url is missing');
@@ -785,7 +774,7 @@ function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServe
     onStart: () => { setDialogError(null); setDialog('start'); },
     onStartNow: () => {
       setActionError(null);
-      void postStart(ws, 'start').catch((error: unknown) => {
+      void postWorkspaceStart(ws, 'start').catch((error: unknown) => {
         setActionError(errorText(error));
       });
     },
@@ -799,7 +788,7 @@ function ActionCardBody({ ws, clock, now }: { ws: SetWorkspace; clock: ExamServe
     setPending(true);
     setDialogError(null);
     try {
-      await postStart(ws, dialog);
+      await postWorkspaceStart(ws, dialog);
     } catch (error) {
       setPending(false);
       setDialogError(errorText(error));

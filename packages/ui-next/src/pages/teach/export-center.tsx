@@ -1,5 +1,5 @@
 import { Download, RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -18,16 +18,16 @@ function errorMessage(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : '导出失败，请重试。';
 }
 
-function ExportDialog({ payload, filter, close }: {
+function ExportDialog({ payload, random, filter, close }: {
   payload: TeachWorkbenchPayload;
+  random: boolean;
   filter: GradeFilter | null;
   close: () => void;
 }) {
-  const { container, paper } = payload;
+  const { container } = payload;
   const caps = effectiveTeachCapabilities(payload.capabilities);
   const individual = individualScores(payload);
   const practice = container.type === 'practice';
-  const random = Boolean(paper.examPaperQuotas || paper.drawPools?.length);
   const [blank, setBlank] = useState(false);
   const [answers, setAnswers] = useState(false);
   const [reference, setReference] = useState(false);
@@ -82,7 +82,7 @@ function ExportDialog({ payload, filter, close }: {
     setProgress('正在准备文件…');
     try {
       await downloadTeachingFiles(payload, {
-        blank, answers, grades, papers, round, paper: { scope, referenceCode: answers && reference },
+        blank, answers, grades, papers, round, paper: { scope: random ? scope : 'sample', referenceCode: answers && reference },
       }, selection, groupIds, setProgress);
       close();
     } catch (cause) {
@@ -246,12 +246,18 @@ export function TeachExportButton({ payload, filter }: {
   filter: { current: GradeFilter | null };
 }) {
   const [dialog, setDialog] = useState<{ filter: GradeFilter | null } | null>(null);
+  const { container: { type, id }, paper } = payload;
+  const random = Boolean(paper.examPaperQuotas || paper.drawPools?.length);
+  // Word and print share the same sample even when the export dialog is closed.
+  useLayoutEffect(() => {
+    if (!random) redrawPaperSample(type, id);
+  }, [type, id, random]);
   return (
     <>
       <Button type="button" variant="secondary" onClick={() => setDialog({ filter: filter.current })}>
         <Download />导出
       </Button>
-      {dialog ? <ExportDialog payload={payload} filter={dialog.filter} close={() => setDialog(null)} /> : null}
+      {dialog ? <ExportDialog payload={payload} random={random} filter={dialog.filter} close={() => setDialog(null)} /> : null}
     </>
   );
 }

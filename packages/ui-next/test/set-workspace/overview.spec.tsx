@@ -622,15 +622,17 @@ describe('workspace overview', () => {
   });
 
   it('posts the start url after confirming another paper attempt', async () => {
+    const startAt = new Date(NOW - 90 * MINUTE_MS);
+    const retake = `${PAPER_START}?examAttempt=${startAt.getTime()}.1`;
     const user = await renderOverview(workspace({
       kind: 'paper',
       flavor: 'paper',
       title: '期中考试',
       phase: 'ended',
-      window: windowOf({ durationMinutes: 90 }),
+      window: windowOf({ durationMinutes: 90, startAt: startAt.toISOString() }),
       action: actionOf({ canRetake: true, canSubmit: false }),
       paper: paperFacts({ canRetake: true, attemptsUsed: 1, attemptLimit: 2 }),
-      urls: urlsOf(PAPER_OVERVIEW, { start: PAPER_START }),
+      urls: urlsOf(PAPER_OVERVIEW, { start: retake }),
     }));
 
     expect(controlByName('再考一次')).toHaveAttribute('data-variant', 'primary');
@@ -645,7 +647,8 @@ describe('workspace overview', () => {
     await waitFor(() => {
       expect(transport.postForm).toHaveBeenCalledTimes(1);
     });
-    expect(postCall()[0]).toBe(PAPER_START);
+    expect(postCall()[0]).toBe(retake);
+    expect(postCall()[1].get('startIntent')).toBe('retake');
   });
 
   it('offers a retake while a submitted paper is still inside the window', async () => {

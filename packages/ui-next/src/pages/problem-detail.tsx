@@ -57,6 +57,7 @@ import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { replaceRouteTokens } from '@/lib/format';
 import { isTerminalJudgeStatus } from '@/lib/pretest-results';
+import { standaloneExamAttempt } from '@/lib/problem-submission';
 import { shouldShowNoTestdataWarning } from '@/lib/problem-testcase-warning';
 import {
   practiceDraftIdentity,
@@ -198,6 +199,7 @@ interface ProblemDetailPageData {
   ctdocs?: RelatedContestDoc[];
   dataContributorUdocs?: ProblemAuthorView[];
   discussionCount?: number;
+  examAttempt?: unknown;
   examMode?: ExamModeData | null;
   htdocs?: RelatedContestDoc[];
   knowledgeMapView?: {
@@ -1211,6 +1213,7 @@ export function ProblemDetailPage() {
   const inContest = !!tdoc && tdoc.docId && mode !== 'normal';
   const isHomework = tdoc?.rule === 'homework';
   const tid = tdoc?.docId ? String(tdoc.docId) : null;
+  const examAttempt = standaloneExamAttempt(tid, data.examAttempt);
   const recordContextTid = tid;
   const recordPracticeScope = postContestPracticeActive || undefined;
   const contestUrl = tid
@@ -1241,7 +1244,7 @@ export function ProblemDetailPage() {
     status: 1,
   });
   const examSubmitHref = examMode?.enabled && examUrls.submit
-    ? replaceRouteTokens(examUrls.submit, { PID: String(pdoc.docId || pid) })
+    ? examAttempt.url(replaceRouteTokens(examUrls.submit, { PID: String(pdoc.docId || pid) }))
     : '';
   const recordDetailRouteBase = examUrls.record || bs.urls.recordDetail;
   const recordDetailRoute = virtualContestActive
@@ -1319,7 +1322,7 @@ export function ProblemDetailPage() {
   const contestQS = tid ? (virtualContestActive ? `?tid=${tid}&virtual=1` : `?tid=${tid}`) : '';
   const submitUrl = practiceIntegrity
     ? practiceProblemEntryUrl(`${problemUrl}/submit`, practiceIntegrity.entry, practiceIntegrity.mode === 'preview')
-    : `${problemUrl}/submit${contestQS}`;
+    : examAttempt.url(`${problemUrl}/submit${contestQS}`);
   const independentSubmitUrl = submitUrl;
   const problemCanPretest = setExperience?.allowSelfTest !== false && (config.type === 'default' || config.type === undefined || config.type == null);
   // 客观题结构化作答（PLAN P3.2 Rev.11）：服务端 parseConfig 对
@@ -1336,8 +1339,9 @@ export function ProblemDetailPage() {
   const canPreviewSubjective = !!data.canPreviewSubjective;
   const objectiveInteractive = canSubmit && (!teamExamMode || teamExamMode.canSubmit) && (!isSubjective || inContest || canPreviewSubjective);
   const showObjective = isObjective && (objectiveInteractive || !isSubjective);
-  const objectiveDraftKey = `objective-draft:${bs.user?.id || 0}/${bs.domain?.id || 'default'}/${pdoc.docId || pid}${tid ? `@${tid}` : ''}${practiceDraftScope ? `@practice:${practiceDraftScope}` : ''}`;
-  const ideCacheKey = `${bs.user?.id || 0}/${bs.domain?.id || 'default'}/${pid}${practiceDraftScope ? `/practice/${practiceDraftScope}` : ''}`;
+  const contestDraftScope = examAttempt.draftSuffix || (tid ? `@${tid}` : '');
+  const objectiveDraftKey = `objective-draft:${bs.user?.id || 0}/${bs.domain?.id || 'default'}/${pdoc.docId || pid}${contestDraftScope}${practiceDraftScope ? `@practice:${practiceDraftScope}` : ''}`;
+  const ideCacheKey = `${bs.user?.id || 0}/${bs.domain?.id || 'default'}/${pid}${practiceDraftScope ? `/practice/${practiceDraftScope}` : ''}${examAttempt.draftSuffix}`;
   const preferredLang = bs.locale?.startsWith('zh') ? 'zh' : 'en';
   // `samples` is still needed for the IDE/pretest panel even though the
   // problem-statement markdown now renders sample blocks inline (see

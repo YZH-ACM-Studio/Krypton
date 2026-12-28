@@ -4,6 +4,7 @@ import type { TeachStatus, TeachTab, TeachType } from '@hydrooj/common';
 import { Eye, MoreHorizontal } from 'lucide-react';
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -14,6 +15,7 @@ import { Menu } from '@/components/ui/menu';
 import type { MenuItem } from '@/components/ui/menu';
 import { Page, PageHeader } from '@/components/ui/page';
 import { PageTabs } from '@/components/ui/page-tabs';
+import { toast } from '@/components/ui/toast';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { useBootstrap } from '@/lib/bootstrap';
 import { useClockNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
@@ -44,6 +46,7 @@ import type { EffectiveTeachCapabilities, TeachAudienceSummary, TeachWorkbenchPa
 import { TeachCollaboratorsPanel } from './teach-collab-panel';
 import { TeachExportButton } from './export-center';
 import type { GradeFilter } from './export-center-model';
+import { WorkbenchSaveContext } from './workbench-save';
 
 const TAB_LABEL: Record<TeachTab, string> = {
   overview: '概况',
@@ -376,60 +379,75 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   const tabRef = useRef(activeTab);
   const dirtyRef = useRef(dirtyTabs);
   const switching = useRef(false);
+  const savesInFlight = useRef(0);
+  const [discardState, setDiscardState] = useState<'confirming' | 'discarded' | null>(null);
   tabRef.current = activeTab;
   dirtyRef.current = dirtyTabs;
+
+  function beginSave() {
+    savesInFlight.current += 1;
+    return () => { savesInFlight.current -= 1; };
+  }
 
   async function chooseTab(next: TeachTab) {
     if (!allowedTabs.includes(next)) return;
     const current = tabRef.current;
     if (next === current || switching.current) return;
+    if (savesInFlight.current) {
+      toast.info('设置正在保存，请在保存完成后切换页签。');
+      return;
+    }
     const editsAtClick = dirtyRef.current;
-    if (editsAtClick.has(current)) {
-      switching.current = true;
-      let discard = false;
-      try {
-        discard = await confirmDialog(DISCARD_MESSAGE, {
+    const dirty = editsAtClick.has(current);
+    const editedDuringRead = () => !dirty && (dirtyRef.current !== editsAtClick || savesInFlight.current > 0);
+    switching.current = true;
+    try {
+      if (dirty) {
+        // A timer may already be due when the teacher opens the dialog.
+        flushSync(() => setDiscardState('confirming'));
+        const discard = await confirmDialog(DISCARD_MESSAGE, {
           title: DISCARD_TITLE,
           confirmLabel: '放弃修改',
           destructive: true,
         });
-      } finally {
-        switching.current = false;
+        if (!discard || tabRef.current !== current) return;
+        // Remove the abandoned editor before any read, even if the read fails immediately.
+        flushSync(() => setDiscardState('discarded'));
       }
-      if (!discard || tabRef.current !== current) return;
-    }
-    setNavigationError('');
-    if ((next === 'advanced' || (next === 'students' && !container.setPurpose)) && legacyStale.current && caps.canEditContent) {
-      switching.current = true;
-      try {
-        await legacy.reload();
-        legacyStale.current = false;
-      } catch (cause) {
-        setNavigationError(cause instanceof Error ? cause.message : '无法读取最新设置。');
-        return;
-      } finally {
-        switching.current = false;
-      }
-    }
-    // The composition page can change the pool in a separate tab after the most recent settings save.
-    if (paperStale.current || (next === 'problems' && container.setPurpose)) {
-      switching.current = true;
-      try {
-        const refreshed = await readCurrentWorkbench(container.type, container.id);
-        if (dirtyRef.current !== editsAtClick) {
-          setNavigationError('读取题单期间本页有改动，请核对后再切换页签。');
+      setNavigationError('');
+      if ((next === 'advanced' || (next === 'students' && !container.setPurpose)) && legacyStale.current && caps.canEditContent) {
+        try {
+          await legacy.reload();
+          if (editedDuringRead()) {
+            setNavigationError('读取设置期间本页有改动，请核对后再切换页签。');
+            return;
+          }
+          legacyStale.current = false;
+        } catch (cause) {
+          setNavigationError(cause instanceof Error ? cause.message : '无法读取最新设置。');
           return;
         }
-        refreshWorkbench(refreshed);
-      } catch (cause) {
-        setNavigationError(cause instanceof Error ? cause.message : '无法读取最新题单。');
-        return;
-      } finally {
-        switching.current = false;
       }
+      // The composition page can change any paper in another window.
+      if (paperStale.current || next === 'problems') {
+        try {
+          const refreshed = await readCurrentWorkbench(container.type, container.id);
+          if (editedDuringRead()) {
+            setNavigationError('读取题单期间本页有改动，请核对后再切换页签。');
+            return;
+          }
+          refreshWorkbench(refreshed);
+        } catch (cause) {
+          setNavigationError(cause instanceof Error ? cause.message : '无法读取最新题单。');
+          return;
+        }
+      }
+      window.history.replaceState(null, '', domainPath(teachPath(container.type, container.id, next)));
+      setTab(next);
+    } finally {
+      switching.current = false;
+      if (dirty) setDiscardState(null);
     }
-    window.history.replaceState(null, '', domainPath(teachPath(container.type, container.id, next)));
-    setTab(next);
   }
 
   const handleSelfRevoke = async () => {
@@ -547,15 +565,19 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         )
       ) : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
-      <WorkbenchTab
-        tab={activeTab}
-        payload={payload}
-        onNavigateTab={onNavigateTab}
-        onSettingsSaved={onSettingsSaved}
-        onLegacyAssignCleared={onLegacyAssignCleared}
-        onRefresh={refreshWorkbench}
-        exportFilter={exportFilter}
-      />
+      {discardState === 'discarded' ? <p role="status">正在读取最新内容…</p> : (
+        <WorkbenchSaveContext.Provider value={{ paused: discardState === 'confirming', begin: beginSave }}>
+          <WorkbenchTab
+            tab={activeTab}
+            payload={payload}
+            onNavigateTab={onNavigateTab}
+            onSettingsSaved={onSettingsSaved}
+            onLegacyAssignCleared={onLegacyAssignCleared}
+            onRefresh={refreshWorkbench}
+            exportFilter={exportFilter}
+          />
+        </WorkbenchSaveContext.Provider>
+      )}
     </Page>
   );
 }

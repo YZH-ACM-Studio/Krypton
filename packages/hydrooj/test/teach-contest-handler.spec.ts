@@ -1008,6 +1008,55 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
         });
     }
 
+    for (const versioned of [true, false]) {
+        it(`reschedules an unchanged mixed-score legacy draw with a ${versioned ? 'versioned' : 'pre-version'} settings form`, async () => {
+            const editor = makeEditor('exam', [5, 6]);
+            editor.tdoc.score = { 5: 100, 6: 50 };
+            editor.tdoc.examPaperQuotas = { programming: 1 };
+            for (const pid of editor.tdoc.pids) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Q', problemKind: 'programming' });
+            await editor.get('system', 'contest');
+            const version = editor.response.body.legacyPaperVersion;
+            const args = postUpdateArgs('exam', '5,6', versioned ? JSON.stringify(editor.tdoc.score) : '');
+            args[4] = 3;
+            args[51] = JSON.stringify(editor.tdoc.examPaperQuotas);
+            await editor.postUpdate(...args, false, undefined, versioned ? version : undefined);
+            expect(editor.tdoc.endAt.toISOString()).to.equal('2099-01-01T03:00:00.000Z');
+            expect(legacyPaperVersion(editor.tdoc)).to.equal(version);
+            expect(editor.tdoc.score).to.deep.equal({ 5: 100, 6: 50 });
+            expect(editor.tdoc.examPaperQuotas).to.deep.equal({ programming: 1 });
+            expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
+        });
+    }
+
+    it('requires uniform drawn scores when changing a legacy paper, pass line or publication', async () => {
+        const editor = makeEditor('exam', [5, 6]);
+        editor.tdoc.score = { 5: 100, 6: 50 };
+        editor.tdoc.examPaperQuotas = { programming: 1 };
+        for (const pid of [5, 6, 7]) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Q', problemKind: 'programming' });
+        const version = legacyPaperVersion(editor.tdoc);
+        const cases = [
+            { change: 'score', scores: { 5: 90, 6: 50 } },
+            { change: 'pool', pids: '5,6,7', scores: { 5: 100, 6: 50, 7: 100 } },
+            { change: 'order', pids: '6,5' },
+            { change: 'quota', quota: 2 },
+            { change: 'pass line', pass: '40' },
+            { change: 'cleared pass line', previousPass: 40 },
+            { change: 'publication', hidden: true },
+        ];
+        for (const item of cases) {
+            Object.assign(editor.tdoc, { hidden: item.hidden ?? false });
+            editor.tdoc.examPassScore = item.previousPass;
+            const args = postUpdateArgs('exam', item.pids ?? '5,6', JSON.stringify(item.scores ?? editor.tdoc.score));
+            args[4] = 3;
+            args[51] = JSON.stringify({ programming: item.quota ?? 1 });
+            args[53] = item.pass ?? '';
+            const failure = await editor.postUpdate(...args, false, undefined, version).then(() => null, errorView);
+            expect(failure?.field, item.change).to.equal('problemScores');
+            expect(edits, item.change).to.have.length(0);
+        }
+        expect(recalcCalls).to.have.length(0);
+    });
+
     it('checks uniform drawn scores and the pass line in legacy management and the composer', async () => {
         const editor = makeEditor('exam', [5, 6, 7]);
         editor.tdoc.examPaperQuotas = { programming: 1 };

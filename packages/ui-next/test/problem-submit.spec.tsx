@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
+import { ProblemDetailPage } from '../src/pages/problem-detail';
 import { ProblemSubmitPage } from '../src/pages/problem-submit';
 
 vi.mock('@/components/krypton-ide', async (importOriginal) => ({
@@ -10,16 +11,19 @@ vi.mock('@/components/krypton-ide', async (importOriginal) => ({
   ),
 }));
 
-function page(data: Record<string, unknown> = {}) {
+function page(data: Record<string, unknown> = {}, detail = false) {
   const bootstrap: KryptonBootstrap = {
     appName: 'Krypton', siteName: 'Krypton', locale: 'zh_CN', theme: 'light', generatedAt: '',
     user: { id: 5, signedIn: true } as KryptonBootstrap['user'],
     domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
-    urls: { problems: '/p', problemDetail: '/p/__PID__', recordDetail: '/record/__RID__' } as KryptonBootstrap['urls'],
+    urls: {
+      problems: '/p', problemDetail: '/p/__PID__', recordDetail: '/record/__RID__', records: '/record',
+      contests: '/contest', contestDetail: '/contest/__TID__',
+    } as KryptonBootstrap['urls'],
     udict: {},
-    page: { templateName: 'problem_submit.html', data: { pdoc: { docId: 42 }, langRange: { c: 'C' }, ...data } },
+    page: { templateName: detail ? 'problem_detail.html' : 'problem_submit.html', data: { pdoc: { docId: 42 }, langRange: { c: 'C' }, ...data } },
   };
-  render(<BootstrapProvider bootstrap={bootstrap}><ProblemSubmitPage /></BootstrapProvider>);
+  return render(<BootstrapProvider bootstrap={bootstrap}>{detail ? <ProblemDetailPage /> : <ProblemSubmitPage />}</BootstrapProvider>);
 }
 
 const code = 'int main() {}';
@@ -40,6 +44,49 @@ afterEach(() => {
 });
 
 describe('independent problem submit page', () => {
+  const exam = { tdoc: { docId: 'exam', rule: 'exam', pids: [42] }, mode: 'contest', canSubmitProblem: true, examAttempt: '1700000000000.0' };
+
+  it('pins the standalone exam submission link and POST to the displayed attempt', async () => {
+    const post = vi.fn().mockResolvedValue(Response.json({ rid: 'r1' }));
+    vi.stubGlobal('fetch', post);
+    const detail = page(exam, true);
+    const url = `/p/42/submit?tid=exam&examAttempt=${exam.examAttempt}`;
+    expect(screen.getByRole('link', { name: '提交' })).toHaveAttribute('href', url);
+    detail.unmount();
+    page(exam);
+    expect(screen.getByRole('link', { name: 'A. 42' })).toHaveAttribute('href', `/p/42?tid=exam&examAttempt=${exam.examAttempt}`);
+    await submit();
+    expect(post).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('keeps standalone exam code drafts separate when the retake includes the same question', () => {
+    const first = page(exam);
+    fireEvent.change(screen.getByLabelText('代码'), { target: { value: 'first attempt' } });
+    first.unmount();
+    const second = page({ ...exam, examAttempt: '1700000300000.1' });
+    expect(screen.getByLabelText('代码')).toHaveValue('');
+    second.unmount();
+    page(exam);
+    expect(screen.getByLabelText('代码')).toHaveValue('first attempt');
+  });
+
+  it('isolates standalone exam choices and submits only the retake answer', async () => {
+    const post = vi.fn().mockResolvedValue(Response.json({ rid: 'r2' }));
+    vi.stubGlobal('fetch', post);
+    const pdoc = { docId: 42, config: { type: 'objective', questions: [{ key: '1', kind: 'single', choices: ['甲', '乙'], score: 10 }] } };
+    const first = page({ ...exam, pdoc }, true);
+    fireEvent.click(await screen.findByRole('radio', { name: /^A\./ }));
+    first.unmount();
+    const examAttempt = '1700000300000.1';
+    page({ ...exam, pdoc, examAttempt }, true);
+    expect(await screen.findByRole('radio', { name: /^A\./ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('radio', { name: /^B\./ }));
+    fireEvent.click(screen.getByRole('button', { name: '提交答案' }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '确认提交' })));
+    expect(post).toHaveBeenCalledExactlyOnceWith(`/p/42/submit?tid=exam&examAttempt=${examAttempt}`, expect.objectContaining({ method: 'POST' }));
+    expect(JSON.parse(post.mock.calls[0][1].body).code).toContain('B');
+  });
+
   it.each([400, 409, 500])('posts once and shows the original %d message', async (status) => {
     const message = '本次提交未通过校验';
     const error = { name: 'ValidationError', errorCode: 'ValidationError', code: status, status, params: [], message };

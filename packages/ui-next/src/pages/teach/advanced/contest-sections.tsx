@@ -1,6 +1,7 @@
 import { isRecord } from '@hydrooj/common';
 import {
   Component,
+  useContext,
   useEffect,
   useId,
   useRef,
@@ -37,6 +38,7 @@ import {
 } from '../legacy-forms';
 import { usesAcmScoring, type TeachWorkbenchPayload } from '../model';
 import { TeachCollaboratorsPanel } from '../teach-collab-panel';
+import { WorkbenchSaveContext } from '../workbench-save';
 import {
   countChangedKeys,
   useLegacySnapshot,
@@ -291,6 +293,7 @@ function useSectionSave(
   options?: { beforeSave?: () => void; onSaved?: () => void },
 ): SectionSave {
   const { save } = useLegacySnapshot();
+  const workbenchSave = useContext(WorkbenchSaveContext);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const savingRef = useRef(false);
@@ -299,9 +302,10 @@ function useSectionSave(
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (savingRef.current) return;
+    if (savingRef.current || workbenchSave?.paused) return;
     savingRef.current = true;
     const form = new FormData(event.currentTarget);
+    const finishSave = workbenchSave?.begin();
     setSaving(true);
     setError(null);
     void Promise.resolve().then(() => {
@@ -317,6 +321,7 @@ function useSectionSave(
       console.error('teach contest section save failed', { id: payload.container.id, error: caught });
       setError(messageOf(caught, SECTION_SAVE_FAILED));
     }).finally(() => {
+      finishSave?.();
       savingRef.current = false;
       setSaving(false);
     });
@@ -328,9 +333,10 @@ function useSectionSave(
 function SectionForm({ save, children }: { save: SectionSave; children: ReactNode }) {
   const formRef = useRef<HTMLFormElement>(null);
   const previousValues = useRef('');
+  const autosavePaused = useContext(WorkbenchSaveContext)?.paused;
   useEffect(() => {
     const form = formRef.current;
-    if (!form || save.saving) return;
+    if (!form || save.saving || autosavePaused) return;
     const values = JSON.stringify([...new FormData(form)]);
     if (values !== previousValues.current) {
       previousValues.current = values;

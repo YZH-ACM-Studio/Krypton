@@ -5,6 +5,7 @@ import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, parseLang, SET_EXPERIENCE_DEFAULTS, STATUS, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
 import { requirePublishedForStudent, storedSetConfigOrNull } from '../src/lib/set-publication';
+import { participantKey, withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import type { RoundDoc } from '../src/model/set-round';
 
 const hydroHost = globalThis as unknown as {
@@ -192,6 +193,7 @@ interface RouteCtx {
 
 interface PaperModule {
     apply: (ctx: RouteCtx) => Promise<void>;
+    finalizePaperForUser: typeof import('../src/handler/paper').finalizePaperForUser;
     projectAndAbsolutizeStudentPdict?: unknown;
 }
 
@@ -420,9 +422,9 @@ function paperClientUrls(tid: string, lockKind: boolean, startAt: Date): Record<
         ranking: null,
         clarify: `/exam-mode/${tid}/announcements`,
         print: `/exam-mode/${tid}/print`,
-        start: `/paper/${tid}/start`,
+        start: `/paper/${tid}/start${attempt}`,
         attend: null,
-        draftList: `/paper/${tid}/draft`,
+        draftList: `/paper/${tid}/draft${attempt}`,
         saveAnswers: null,
         draftUpsert: `/paper/${tid}/draft/__PID__${attempt}`,
         submitKind: null,
@@ -491,6 +493,9 @@ const contestStub = {
     },
     isClientFinished(tsdoc: StatusDoc | null | undefined) {
         return !!tsdoc?.clientFinishedAt;
+    },
+    async markClientFinished() {
+        currentStatus = { ...currentStatus, clientFinishedAt: new Date() };
     },
     getParticipationMode(tdoc: { participationMode?: unknown } | null | undefined) {
         return tdoc?.participationMode === 'team' ? 'team' : 'individual';
@@ -648,7 +653,7 @@ const documentStub = {
         return { ...currentStatus, ...update };
     },
     collStatus: {
-        async findOneAndUpdate(_filter: unknown, update: { $set: StatusDoc; $unset?: Record<string, 1> }) {
+        async findOneAndUpdate(_filter: unknown, update: { $set: StatusDoc; $unset?: Record<string, 1> }): Promise<StatusDoc | null> {
             currentStatus = { ...currentStatus, ...update.$set };
             for (const field of Object.keys(update.$unset ?? {})) Reflect.deleteProperty(currentStatus, field);
             return currentStatus;
@@ -903,9 +908,65 @@ const statementArchive = {
     },
 };
 
+// Exercise the draft model against the single (tid, uid, pid) row shared by successive attempts.
+const draftCollection = {
+    createIndex: async () => undefined,
+    find() { return emptyCursor(paperDrafts); },
+    async findOne() { return paperDrafts[0] ?? null; },
+    async findOneAndUpdate(_filter: unknown, update: { $set: object; $setOnInsert?: object; $unset?: Record<string, unknown> }) {
+        const row = Object.assign({}, paperDrafts[0] ?? update.$setOnInsert, update.$set);
+        for (const key of Object.keys(update.$unset ?? {})) Reflect.deleteProperty(row, key);
+        paperDrafts = [row];
+        return row;
+    },
+    async findOneAndReplace(filter: { _id: ObjectId }, replacement: object) {
+        const row = { ...replacement, _id: filter._id };
+        paperDrafts = [row];
+        return row;
+    },
+    async updateMany(filter: { _id?: { $in: ObjectId[] } }, update: { $addToSet: { lockedKinds: string }; $set: object }) {
+        for (const row of paperDrafts) {
+            if (!row || typeof row !== 'object' || !('_id' in row) || !('lockedKinds' in row) || !Array.isArray(row.lockedKinds)) throw new Error('Invalid draft');
+            const draftId = row._id;
+            if (!(draftId instanceof ObjectId)) throw new Error('Invalid draft id');
+            if (filter._id && !filter._id.$in.some((id) => id.equals(draftId))) continue;
+            row.lockedKinds.push(update.$addToSet.lockedKinds);
+            Object.assign(row, update.$set);
+        }
+    },
+};
+
+function useStoredPaperDrafts(t: TestContext) {
+    const model = requireFromTest('../src/model/paper-draft') as typeof import('../src/model/paper-draft');
+    const store = paperHydroojStub.PaperDraftModel;
+    t.mock.method(store, 'getDraftsForUser', model.getDraftsForUser);
+    t.mock.method(store, 'getDraft', model.getDraft);
+    t.mock.method(store, 'lockKindForUser', model.lockKindForUser);
+    t.mock.method(store, 'upsertDraft', model.upsertDraft);
+}
+
 const originalLoad = Module._load;
 const cacheBefore = new Set(Object.keys(requireFromTest.cache));
+const vigilSessions = { async deleteClientSessionByVigilSessionId() { return 1; } };
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+    if (parent?.filename.endsWith('/lib/teach-paper-statement.ts')) {
+        if (request === '../model/system') return { default: { get: () => 'https://school.example' } };
+        if (request === '../model/domain') return { default: { get: async () => ({ host: ['course.example'] }) } };
+    }
+    if (parent?.filename.endsWith('/model/paper-draft.ts') && request === '../service/db') {
+        return { __esModule: true, default: { collection: () => draftCollection } };
+    }
+    if (parent?.filename.endsWith('/lib/course-exam-gate.ts')) {
+        if (request === '../model/contest') return contestStub;
+        if (request === './course-exam' || request === './course-video') return {};
+    }
+    if (parent?.filename.endsWith('/handler/vigil-integration.ts')) {
+        if (request === 'hydrooj') return { ...paperHydroojStub, post: noopDecorator };
+        if (request === '../model/contest') return contestStub;
+        if (request === '../service/db') return { collection: () => ({}) };
+        if (request === '@hydrooj/krypton-vigilguard/src/helpers') return vigilSessions;
+        if (request === '../lib/vigil-integration-attendance' || request.startsWith('../model/') || request.startsWith('../service/')) return {};
+    }
     if (parent?.filename.endsWith('/lib/issued-workspace.ts') && request === './issued-paper') {
         return { loadIssuedViews: async (doc: ContestDoc, versions: Record<number, string>, pids: number[]) => {
             expect(doc.domainId).to.equal(DOMAIN);
@@ -927,10 +988,11 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
             TYPE_CONTEST: 30,
             get: async () => currentDoc,
             collStatus: {
-                async updateOne(filter: { docId: ObjectId; uid: number }, { $set }: { $set: StatusDoc }) {
+                async updateOne(filter: { docId: ObjectId; uid: number; startAt: Date | null }, { $set }: { $set: StatusDoc }) {
                     expect(filter.docId.equals(currentDoc!.docId)).to.equal(true);
                     expect(filter.uid).to.equal(CLIENT_UID);
-                    if (!currentStatus?.attend || currentStatus.startAt || Boolean(currentStatus.journal?.length) === !!$set.issuedStatements) {
+                    if (!currentStatus?.attend || (currentStatus.startAt ?? null) !== filter.startAt || currentStatus.issuedPaperPids
+                        || currentStatus.issuedStatements || Boolean(currentStatus.journal?.length) === !!$set.issuedStatements) {
                         return { matchedCount: 0 };
                     }
                     currentStatus = { ...currentStatus, ...$set };
@@ -1036,7 +1098,7 @@ function errorName(error: unknown): string {
     return error instanceof Error ? error.name : String(error);
 }
 
-async function settle(work: Promise<void>): Promise<unknown> {
+async function settle(work: Promise<unknown>): Promise<unknown> {
     try {
         await work;
         return undefined;
@@ -1289,6 +1351,202 @@ after(() => {
     }
 });
 
+async function finishFromVigil(tid: ObjectId) {
+    const vigil = requireFromTest('../src/handler/vigil-integration') as Pick<PaperModule, 'apply'>;
+    const routes: Record<string, new () => object> = {};
+    await vigil.apply({
+        Route(name, _path, HandlerClass) { routes[name] = HandlerClass; },
+        Connection() {},
+        inject() {},
+    });
+    const FinishHandler = routes.vigil_student_finish;
+    const handler = new FinishHandler() as {
+        response: ResponseBag;
+        post: (args: object, sid: string, uid: number, tid: string, reason: string, machine: string, student: string, name: string) => Promise<void>;
+    };
+    handler.response = { body: {} };
+    await handler.post({}, 'session', CLIENT_UID, tid.toHexString(), 'student_exit', 'machine', '0001', 'student');
+    return handler.response.body;
+}
+
+function readCourseExam(tid: ObjectId) {
+    const gate = requireFromTest('../src/lib/course-exam-gate') as typeof import('../src/lib/course-exam-gate');
+    return gate.resolveCourseExamCompletion({ domainId: DOMAIN, contestId: tid, uid: CLIENT_UID });
+}
+
+/** Queue a real read or finish request behind a participant write that is already in progress. */
+async function duringParticipantWrite<T>(tid: ObjectId, request: () => Promise<T>, change: () => void) {
+    const write = withSetParticipantBoundary(DOMAIN, tid, participantKey(CLIENT_UID), async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        change();
+    });
+    const [, result] = await Promise.all([write, request()]);
+    return result;
+}
+
+describe('queued exam finalization', { concurrency: false }, () => {
+    it('keeps the new attempt open when an expired course exam waits for the participant', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        exam.duration = 0.25;
+        currentStatus = first;
+        const next = { attend: 1, startAt: at(-500), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+        const result = await duringParticipantWrite(exam.docId, () => readCourseExam(exam.docId), () => { currentStatus = next; });
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(draftOwners.size).to.equal(0);
+        expect(currentStatus).to.equal(next);
+        expect(result).to.include({ complete: false, windowClosed: false, lockKind: 'open', examHref: `/exam-mode/${exam.docId}` });
+    });
+
+    it('rechecks the personal time limit before settling an expired course exam', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        exam.duration = 0.25;
+        currentStatus = first;
+        const result = await duringParticipantWrite(exam.docId, () => readCourseExam(exam.docId), () => {
+            currentDoc = { ...exam, duration: 1 };
+        });
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(draftOwners.size).to.equal(0);
+        expect(result).to.include({ complete: false, windowClosed: false, lockKind: 'open' });
+    });
+
+    it('never acts on a different expired attempt even when both clocks match', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        exam.duration = 0.25;
+        currentStatus = first;
+        const next = { ...first, examJournalAfter: new ObjectId() };
+        const result = await duringParticipantWrite(exam.docId, () => readCourseExam(exam.docId), () => { currentStatus = next; });
+        expect(result.windowClosed).to.equal(true);
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(draftOwners.size).to.equal(0);
+        expect(currentStatus).to.equal(next);
+    });
+
+    it('settles a still expired course exam once without requiring newer attempt fields', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        exam.duration = 0.25;
+        currentStatus = { attend: 1, startAt: first.startAt };
+        await readCourseExam(exam.docId);
+        await readCourseExam(exam.docId);
+        expect(issued.mock.callCount()).to.equal(1);
+        expect(issued.mock.calls[0].arguments[0]).to.deep.include({
+            startAt: first.startAt, examAttemptsUsed: { $exists: false }, examJournalAfter: { $exists: false },
+            examDraftsClearing: { $exists: false }, paperFinalizedAt: { $exists: false },
+        });
+        expect(currentStatus).to.have.property('examAttemptsUsed', 1);
+        expect(currentStatus?.paperFinalizedAt).to.be.instanceOf(Date);
+    });
+
+    it('acknowledges an unstarted Vigil exit without creating an exam attempt', async (t) => {
+        const { exam, issued } = bindAttemptChange(t);
+        currentStatus = { attend: 1 };
+        const marked = t.mock.method(contestStub, 'markClientFinished');
+        const deleted = t.mock.method(vigilSessions, 'deleteClientSessionByVigilSessionId');
+        expect(await finishFromVigil(exam.docId)).to.include({ ok: true, count: 0, alreadyFinished: false });
+        expect(await finishFromVigil(exam.docId)).to.include({ ok: true, count: 0, alreadyFinished: true });
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(marked.mock.callCount()).to.equal(1);
+        expect(deleted.mock.callCount()).to.equal(2);
+        expect(draftOwners.size).to.equal(0);
+        expect(currentStatus).to.have.keys('attend', 'clientFinishedAt');
+    });
+
+    it('settles a legacy retake without submitting drafts left before its start', async (t) => {
+        useStoredPaperDrafts(t);
+        const { exam, first, issued } = bindAttemptChange(t);
+        exam.duration = 0.25;
+        currentStatus = { ...first, examAttemptsUsed: 1 };
+        paperDrafts = [{ pid: PROBLEM_PID, code: 'previous attempt', createdAt: at(-HOUR), updatedAt: new Date() }];
+        await readCourseExam(exam.docId);
+        expect(codeInserts).to.equal(0);
+        expect(issued.mock.callCount()).to.equal(1);
+        expect(currentStatus).to.have.property('examAttemptsUsed', 2);
+    });
+
+    it('rejects a Vigil exit when its first status read returns an attempt opened after the request', async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+        const { exam, first, issued } = bindAttemptChange(t);
+        currentStatus = first;
+        t.mock.method(contestStub, 'getStatus').mock.mockImplementationOnce(async () => {
+            t.mock.timers.tick(100);
+            currentStatus = { attend: 1, startAt: new Date(), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+            return currentStatus;
+        });
+        const error = await settle(finishFromVigil(exam.docId));
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(currentStatus).not.to.have.property('clientFinishedAt');
+        expect(error).to.be.instanceOf(StubValidationError);
+    });
+
+    it('does not acknowledge a Vigil exit if the final attempt write conflicts', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        currentStatus = first;
+        issued.mock.mockImplementationOnce(async () => null);
+        const deleted = t.mock.method(vigilSessions, 'deleteClientSessionByVigilSessionId');
+        expect(await settle(finishFromVigil(exam.docId))).to.be.instanceOf(StubValidationError);
+        expect(currentStatus).to.equal(first);
+        expect(deleted.mock.callCount()).to.equal(0);
+    });
+
+    it('cannot finish the first attempt if it opened while an unstarted exit waited', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        currentStatus = { attend: 1 };
+        const error = await settle(duringParticipantWrite(exam.docId, () => finishFromVigil(exam.docId), () => {
+            currentStatus = first;
+        }));
+        expect(error).to.be.instanceOf(StubValidationError);
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(currentStatus).to.equal(first);
+    });
+
+    it('rejects a queued Vigil finish without submitting or blocking the retake', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        currentStatus = first;
+        const next = { attend: 1, startAt: at(-500), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+        const deleted = t.mock.method(vigilSessions, 'deleteClientSessionByVigilSessionId');
+        const error = await settle(duringParticipantWrite(exam.docId, () => finishFromVigil(exam.docId), () => {
+            currentStatus = next;
+        }));
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(draftOwners.size).to.equal(0);
+        expect(currentStatus).to.equal(next);
+        expect(deleted.mock.callCount()).to.equal(0);
+        expect(error).to.be.instanceOf(StubValidationError);
+    });
+
+    it('rejects a force submit queued before the retake was issued', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        currentStatus = first;
+        const next = { attend: 1, startAt: at(-500), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+        const error = await settle(duringParticipantWrite(exam.docId, () => paperModule.finalizePaperForUser(
+            DOMAIN, exam.docId, CLIENT_UID, { meta: { proctorForced: true } },
+        ), () => { currentStatus = next; }));
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(draftOwners.size).to.equal(0);
+        expect(currentStatus).to.equal(next);
+        expect(error).to.be.instanceOf(StubValidationError);
+    });
+
+    it('records the Vigil finish before another participant write can start', async (t) => {
+        const { exam, first, issued } = bindAttemptChange(t);
+        currentStatus = first;
+        const writing = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        t.mock.method(contestStub, 'markClientFinished', async () => {
+            writing.resolve();
+            await release.promise;
+            currentStatus = { ...currentStatus, clientFinishedAt: new Date() };
+        });
+        const finish = finishFromVigil(exam.docId);
+        await Promise.race([writing.promise, finish]);
+        const next = withSetParticipantBoundary(DOMAIN, exam.docId, participantKey(CLIENT_UID), async () => currentStatus?.clientFinishedAt);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        release.resolve();
+        expect(await finish).to.include({ ok: true, alreadyFinished: false });
+        expect(await next).to.be.instanceOf(Date);
+        expect(issued.mock.callCount()).to.equal(1);
+    });
+});
+
 describe('contest and paper workspace routes', { concurrency: false }, () => {
     it('correlates the first client workspace and rejects unbound, mixed-session or non-timing reports', async () => {
         const tid = new ObjectId();
@@ -1516,8 +1774,8 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const stamp = new URL(urls.draftUpsert, 'https://school.test').searchParams.get('examAttempt');
         const start = currentStatus.startAt.getTime();
         expect(stamp).to.equal(`${start}.1`);
-        expect(urls.start).to.equal(`/paper/${exam.docId}/start`);
-        expect(urls.draftList).to.equal(`/paper/${exam.docId}/draft`);
+        expect(urls.start).to.equal(`/paper/${exam.docId}/start?examAttempt=${stamp}`);
+        expect(urls.draftList).to.equal(`/paper/${exam.docId}/draft?examAttempt=${stamp}`);
         for (const examAttempt of [`${start + 1}.1`, `${start}.0`, '']) {
             const stale = bindPaperRoute('paper_draft_upsert', user, exam, currentStatus);
             stale.request.query = { examAttempt };
@@ -1575,6 +1833,192 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const error = await settle(list.get({ domainId: DOMAIN }));
         expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
         expect(draftOwners.size).to.equal(0);
+    });
+
+    it('prevents a delayed legacy retake recovery from opening a third attempt', async (t) => {
+        const { exam, user, retake, issued } = bindAttemptChange(t);
+        exam.examAttemptLimit = 3;
+        const clear = t.mock.method(paperHydroojStub.PaperDraftModel, 'clearDrafts');
+        const failure = new Error('draft storage failed');
+        clear.mock.mockImplementationOnce(async () => { throw failure; });
+        expect(await settle(retake.post({ domainId: DOMAIN }))).to.equal(failure);
+        const waiting = currentStatus;
+        expect(waiting?.examDraftsClearing).to.equal(true);
+        const page = bindPaper(user, exam, waiting);
+        await page.get({ domainId: DOMAIN });
+        const url = readWorkspace(page.response.body)?.urls?.start;
+        if (!url) throw new Error('Missing retake recovery URL');
+        const query = Object.fromEntries(new URL(url, 'https://school.test').searchParams);
+        const first = bindPaperRoute('paper_start', user, exam, waiting);
+        first.request.query = query;
+        first.request.body = { startIntent: 'resume' };
+        const queued = bindPaperRoute('paper_start', user, exam, waiting);
+        await first.post({ domainId: DOMAIN });
+        expect(currentStatus).not.to.have.property('examDraftsClearing');
+        const second = { ...currentStatus, examAttemptsUsed: 2, paperFinalizedAt: new Date(), score: 40 };
+        const saved = { pid: PROBLEM_PID, answers: { main: 'second' } };
+        paperDrafts = [saved];
+        const delayed = bindPaperRoute('paper_start', user, exam, second);
+        delayed.request.query = query;
+        delayed.request.body = { startIntent: 'resume' };
+        const wrongAction = bindPaperRoute('paper_start', user, exam, second);
+        wrongAction.request.query = { examAttempt: `${second.startAt?.getTime()}.2` };
+        wrongAction.request.body = { startIntent: 'resume' };
+        for (const stale of [delayed, queued, wrongAction]) {
+            const error = await settle(stale.post({ domainId: DOMAIN }));
+            expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
+            expect(currentStatus).to.equal(second);
+            expect(paperDrafts).to.deep.equal([saved]);
+        }
+        expect(issued.mock.callCount()).to.equal(1);
+        expect(clear.mock.callCount()).to.equal(2);
+    });
+
+    it('binds a legacy retake confirmation to the failed paper shown on the page', async (t) => {
+        const { exam, user, failed, issued } = bindAttemptChange(t);
+        exam.examAttemptLimit = 3;
+        const page = bindPaper(user, exam, failed);
+        await page.get({ domainId: DOMAIN });
+        const url = readWorkspace(page.response.body)?.urls?.start;
+        if (!url) throw new Error('Missing retake confirmation URL');
+        const query = Object.fromEntries(new URL(url, 'https://school.test').searchParams);
+        const start = bindPaperRoute('paper_start', user, exam, failed);
+        start.request.query = query;
+        start.request.body = { startIntent: 'retake' };
+        await start.post({ domainId: DOMAIN });
+        const second = { ...currentStatus, examAttemptsUsed: 2, paperFinalizedAt: new Date(), score: 40 };
+        const stale = bindPaperRoute('paper_start', user, exam, second);
+        stale.request.query = query;
+        stale.request.body = { startIntent: 'retake' };
+        expect(await settle(stale.post({ domainId: DOMAIN }))).to.be.instanceOf(StubValidationError);
+        expect(currentStatus).to.equal(second);
+        expect(issued.mock.callCount()).to.equal(1);
+    });
+
+    it('keeps a delayed first start from confirming a legacy retake', async (t) => {
+        const { exam, user, failed, issued } = bindAttemptChange(t);
+        const page = bindPaper(user, exam, { attend: 1 });
+        await page.get({ domainId: DOMAIN });
+        const url = readWorkspace(page.response.body)?.urls?.start;
+        if (!url) throw new Error('Missing first start URL');
+        const start = bindPaperRoute('paper_start', user, exam, failed);
+        start.request.query = Object.fromEntries(new URL(url, 'https://school.test').searchParams);
+        for (const body of [{ startIntent: 'start' }, undefined]) {
+            start.request.body = body;
+            expect(await settle(start.post({ domainId: DOMAIN }))).to.be.instanceOf(StubValidationError);
+        }
+        expect(issued.mock.callCount()).to.equal(0);
+        expect(currentStatus).to.equal(failed);
+    });
+
+    it('blocks a legacy retake until the persisted score recalculation finishes', async (t) => {
+        const { exam, user, failed, retake, issued } = bindAttemptChange(t);
+        const pending = { ...exam, statusRecalcToken: 'pending-after-grading-failure' };
+        const clear = t.mock.method(paperHydroojStub.PaperDraftModel, 'clearDrafts');
+        const capture = t.mock.method(statementArchive, 'captureIssuedStatements');
+        currentDoc = pending;
+        const error = await settle(retake.post({ domainId: DOMAIN }));
+        expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('重算');
+        expect(currentStatus).to.equal(failed);
+        expect([capture, issued, clear].map((method) => method.mock.callCount())).to.deep.equal([0, 0, 0]);
+        const page = bindPaper(user, pending, failed);
+        await page.get({ domainId: DOMAIN });
+        expect(readWorkspace(page.response.body)).to.have.nested.property('action.canRetake', false);
+        expect(readWorkspace(page.response.body)).to.have.nested.property('paper.score', null);
+        expect(readWorkspace(page.response.body)).to.have.nested.property('paper.passed', null);
+        const passed = { ...failed, score: 70 };
+        const retry = bindPaperRoute('paper_start', user, exam, passed);
+        expect(await settle(retry.post({ domainId: DOMAIN }))).to.be.instanceOf(StubValidationError).with.property('message').that.includes('及格');
+        expect(currentStatus).to.equal(passed);
+    });
+
+    it('rejects a legacy draft URL first fetched after another attempt begins', async (t) => {
+        const { exam, user, first, failed, retake } = bindAttemptChange(t);
+        const page = bindPaper(user, exam, first);
+        await page.get({ domainId: DOMAIN });
+        const url = readWorkspace(page.response.body)?.urls?.draftList;
+        if (!url) throw new Error('Missing legacy draft URL');
+        currentStatus = failed;
+        await retake.post({ domainId: DOMAIN });
+        const saved = { pid: PROBLEM_PID, answers: { main: 'second' }, contentAcceptedAt: new Date() };
+        paperDrafts = [saved];
+        const list = bindPaperRoute('paper_draft_list', user, exam, currentStatus);
+        list.request.query = Object.fromEntries(new URL(url, 'https://school.test').searchParams);
+        const read = t.mock.method(paperHydroojStub.PaperDraftModel, 'getDraftsForUser');
+        const error = await settle(list.get({ domainId: DOMAIN }));
+        expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
+        expect(read.mock.callCount()).to.equal(0);
+        list.request.query = undefined;
+        await list.get({ domainId: DOMAIN });
+        expect(list.response.body.drafts).to.deep.equal([saved]);
+    });
+
+    it('isolates legacy retake drafts left behind without a clearing flag', async (t) => {
+        useStoredPaperDrafts(t);
+        const { exam, user, first } = bindAttemptChange(t);
+        const second = { ...first, startAt: at(-1000), examAttemptsUsed: 1, examJournalAfter: new ObjectId() };
+        const old = {
+            pid: PROBLEM_PID, answers: { main: 'first' }, code: 'first', lockedKinds: ['single'],
+            createdAt: first.startAt, contentAcceptedAt: at(-2000), updatedAt: new Date(),
+        };
+        paperDrafts = [old];
+        const list = bindPaperRoute('paper_draft_list', user, exam, second);
+        await list.get({ domainId: DOMAIN });
+        expect(list.response.body.drafts).to.deep.equal([]);
+        const page = bindPaper(user, exam, second);
+        await page.get({ domainId: DOMAIN });
+        expect(readWorkspace(page.response.body)).to.have.nested.property('groups[0].items[0].state', 'empty');
+        expect(readWorkspace(page.response.body)).to.have.nested.property('paper.lockedKinds').that.deep.equals([]);
+        const submit = bindPaperRoute('paper_submit_code', user, exam, second);
+        expect(await settle(submit.post({ domainId: DOMAIN }, PROBLEM_PID))).to.be.instanceOf(StubValidationError);
+        const finalize = bindPaperRoute('paper_finalize', user, exam, second);
+        await finalize.post({ domainId: DOMAIN });
+        expect(finalize.response.body.count).to.equal(0);
+        expect(currentStatus?.examAttemptsUsed).to.equal(2);
+        expect(codeInserts).to.equal(0);
+        const saved = { pid: PROBLEM_PID, answers: { main: 'second' }, contentAcceptedAt: second.startAt };
+        paperDrafts = [saved];
+        const review = bindPaperRoute('paper_draft_list', user, exam, { ...second, examAttemptsUsed: 2, paperFinalizedAt: new Date() });
+        await review.get({ domainId: DOMAIN });
+        expect(review.response.body.drafts).to.deep.equal([saved]);
+    });
+
+    it('ignores update-only draft timestamps as proof of a legacy retake answer', async (t) => {
+        useStoredPaperDrafts(t);
+        const { exam, user, first } = bindAttemptChange(t);
+        const second = { ...first, startAt: at(-1000), examAttemptsUsed: 1, examJournalAfter: new ObjectId() };
+        const draft = { pid: PROBLEM_PID, answers: { main: 'old' }, updatedAt: new Date() };
+        paperDrafts = [draft];
+        for (const status of [first, second, { ...second, paperFinalizedAt: new Date(), examAttemptsUsed: 2 }]) {
+            const list = bindPaperRoute('paper_draft_list', user, exam, status);
+            await list.get({ domainId: DOMAIN });
+            expect(list.response.body.drafts).to.deep.equal(status === first ? [draft] : []);
+        }
+    });
+
+    it('keeps old legacy retake locks and code out of the first new save', async (t) => {
+        useStoredPaperDrafts(t);
+        const { exam, user, first } = bindAttemptChange(t);
+        const second = { ...first, startAt: at(-1000), examAttemptsUsed: 1, examJournalAfter: new ObjectId() };
+        const old = {
+            _id: new ObjectId(), domainId: DOMAIN, tid: exam.docId, uid: user._id,
+            pid: PROBLEM_PID, answers: { main: 'old' }, code: 'old', lang: 'cpp', lockedKinds: ['blank'],
+            problemFingerprint: 'previous', judgeResult: { main: 'correct' }, updatedAt: at(-2000), createdAt: first.startAt,
+        };
+        paperDrafts = [old];
+        const lock = bindPaperRoute('paper_lock_kind', user, exam, second);
+        await lock.post({ domainId: DOMAIN }, 'single');
+        expect(old.lockedKinds).to.deep.equal(['blank']);
+        const save = bindPaperRoute('paper_draft_upsert', user, exam, second);
+        await save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"new"}');
+        const draft = save.response.body.draft;
+        expect(draft).to.have.nested.property('answers.main', 'new');
+        expect(draft).to.have.property('lockedKinds').that.deep.equals([]);
+        expect(draft).to.have.property('problemFingerprint', '');
+        for (const field of ['code', 'lang', 'judgeResult']) expect(draft).not.to.have.property(field);
+        expect(paperDrafts).to.deep.equal([draft]);
+        await lock.post({ domainId: DOMAIN }, 'single');
+        expect(paperDrafts[0]).to.have.property('lockedKinds').that.deep.equals(['single']);
     });
 
     ['clear', 'acknowledge'].forEach((stage) => {

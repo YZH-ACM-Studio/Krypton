@@ -1,0 +1,17 @@
+import { postForm, postJson } from '@/pages/teach/api';
+import { sectionHref, type SetWorkspace } from './model';
+
+export async function postWorkspaceStart(ws: SetWorkspace, action: 'start' | 'retake'): Promise<void> {
+  const url = ws.urls.start;
+  if (!url) throw new TypeError('start url is missing');
+  const fallback = action === 'retake' ? '再考一次失败。' : '开始作答失败。';
+  if (ws.officialRound !== undefined) {
+    await postJson(url, {}, fallback);
+  } else {
+    const body = new URLSearchParams();
+    if (ws.kind === 'homework') body.set('operation', 'start');
+    if (ws.kind === 'paper') body.set('startIntent', ws.locked?.reason === 'retry_retake' ? 'resume' : action);
+    await postForm(url, body, fallback);
+  }
+  window.location.assign(sectionHref(ws, 'problems'));
+}

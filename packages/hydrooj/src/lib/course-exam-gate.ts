@@ -2,6 +2,7 @@ import { Logger } from '@hydrooj/utils';
 import { readStoredSetConfig } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { ContestNotFoundError, localizedErrorText, ValidationError } from '../error';
+import type { Tdoc } from '../interface';
 import * as contest from '../model/contest';
 import { findCoursesBoundToExam, readStoredCourseExam, supportsCourseExam, type CourseExamBinding } from './course-exam';
 import {
@@ -9,6 +10,7 @@ import {
     isCourseExamCompleteFromStatus,
     isCourseExamEnded,
     shouldSettleCourseExam,
+    type CourseExamCompleteStatus,
     type CourseExamCompletionResolution,
 } from './course-exam-complete';
 import { isCourseVideoComplete, listCourseVideos, studentVisibleVideos } from './course-video';
@@ -19,6 +21,7 @@ import {
     isExamPaperStarted,
     isExamPaperUnstartedClosed,
     isExamPaperWindowClosed,
+    isSameExamAttempt,
 } from './exam-paper';
 
 const logger = new Logger('course-exam-gate');
@@ -141,6 +144,33 @@ export async function assertCourseExamWatchGate(params: {
     }
 }
 
+function legacyCourseExamState(tdoc: Tdoc, tsdoc: CourseExamCompleteStatus | null | undefined, now: Date) {
+    const attended = Boolean(tsdoc?.attend);
+    const started = isExamPaperStarted(tsdoc);
+    const windowClosed = isExamPaperWindowClosed(tdoc, tsdoc, now);
+    const ended = isCourseExamEnded(tdoc.endAt, now) || isExamPaperUnstartedClosed(tdoc, tsdoc, now);
+    const complete = isCourseExamCompleteFromStatus(tdoc, tsdoc);
+    const hasPids = examPaperPidsForCompletion(tdoc, tsdoc).length > 0;
+    const settle = shouldSettleCourseExam({
+        complete,
+        attend: attended,
+        started,
+        windowClosed,
+        examRule: tdoc.rule === 'exam',
+        hasPids,
+        finalized: isExamPaperFinalized(tsdoc),
+    });
+    const resolution = buildCourseExamCompletionResolution({
+        complete,
+        attended,
+        windowClosed,
+        ended,
+        canRetake: canOpenExamPaperAfterFail(tdoc, tsdoc, now),
+        contestId: tdoc.docId,
+    });
+    return { settle, resolution };
+}
+
 export async function resolveCourseExamCompletion(params: {
     domainId: string;
     contestId: ObjectId;
@@ -163,7 +193,7 @@ export async function resolveCourseExamCompletion(params: {
         }
         throw error;
     }
-    let tsdoc = await contest.getStatus(params.domainId, params.contestId, params.uid);
+    const tsdoc = await contest.getStatus(params.domainId, params.contestId, params.uid);
     if (tdoc.setConfig !== undefined) {
         if (readStoredSetConfig(tdoc).publication !== 'published') {
             return buildCourseExamCompletionResolution({ missingContest: true, complete: false,
@@ -180,50 +210,26 @@ export async function resolveCourseExamCompletion(params: {
             contestId: params.contestId,
         });
     }
-    const attended = Boolean(tsdoc?.attend);
-    const started = isExamPaperStarted(tsdoc);
-    const windowClosed = isExamPaperWindowClosed(tdoc, tsdoc, now);
-    const ended = isCourseExamEnded(tdoc.endAt, now) || isExamPaperUnstartedClosed(tdoc, tsdoc, now);
-    let complete = isCourseExamCompleteFromStatus(tdoc, tsdoc);
-    const hasPids = examPaperPidsForCompletion(tdoc, tsdoc).length > 0;
+    const initial = legacyCourseExamState(tdoc, tsdoc, now);
+    if (!initial.settle) return initial.resolution;
 
-    if (shouldSettleCourseExam({
-        complete,
-        attend: attended,
-        started,
-        windowClosed,
-        examRule: tdoc.rule === 'exam',
-        hasPids,
-        finalized: isExamPaperFinalized(tsdoc),
-    })) {
-        const latest = await contest.getStatus(params.domainId, params.contestId, params.uid);
-        const alreadyFinalized = latest?.paperFinalizedAt instanceof Date && !Number.isNaN(latest.paperFinalizedAt.getTime());
-        let wrote = false;
-        if (!alreadyFinalized) {
-            const { finalizePaperForUser } = await import('../handler/paper');
-            await finalizePaperForUser(params.domainId, params.contestId, params.uid, { tdoc });
-            tsdoc = await contest.getStatus(params.domainId, params.contestId, params.uid);
-            wrote = tsdoc?.paperFinalizedAt instanceof Date && !Number.isNaN(tsdoc.paperFinalizedAt.getTime());
-        } else {
-            tsdoc = latest;
+    const { domainId, contestId, uid } = params;
+    const { finalizePaperForUser, withLegacyExamParticipant } = require('../handler/paper') as typeof import('../handler/paper');
+    return withLegacyExamParticipant(domainId, contestId, uid, async () => {
+        const [current, latest] = await Promise.all([contest.get(domainId, contestId), contest.getStatus(domainId, contestId, uid)]);
+        if (current.setConfig !== undefined) throw new ValidationError('contest', null, localizedErrorText`考试设置已改变，请刷新后重试。`);
+        const live = legacyCourseExamState(current, latest, now);
+        const sameAttempt = isSameExamAttempt(tsdoc, latest);
+        if (!sameAttempt || !live.settle) {
+            logger.info('Course exam completion domain=%s contest=%s uid=%d stage=settle-on-read skipped=%s',
+                domainId, contestId, uid, sameAttempt ? 'no_longer_due' : 'attempt_changed');
+            return live.resolution;
         }
-        complete = isCourseExamCompleteFromStatus(tdoc, tsdoc);
-        logger.info(
-            'Course exam completion domain=%s contest=%s uid=%d stage=settle-on-read wrote=%s',
-            params.domainId,
-            String(params.contestId),
-            params.uid,
-            wrote,
-        );
-    }
-
-    return buildCourseExamCompletionResolution({
-        complete,
-        attended,
-        windowClosed,
-        ended,
-        canRetake: canOpenExamPaperAfterFail(tdoc, tsdoc, now),
-        contestId: params.contestId,
+        await finalizePaperForUser(domainId, contestId, uid, { tdoc: current, requestedAt: now, expectedAttempt: latest });
+        const settled = await contest.getStatus(domainId, contestId, uid);
+        logger.info('Course exam completion domain=%s contest=%s uid=%d stage=settle-on-read wrote=%s',
+            domainId, contestId, uid, isExamPaperFinalized(settled));
+        return legacyCourseExamState(current, settled, now).resolution;
     });
 }
 

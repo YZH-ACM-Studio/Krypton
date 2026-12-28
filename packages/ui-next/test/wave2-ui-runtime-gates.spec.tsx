@@ -1,4 +1,4 @@
-import { STATUS } from '@hydrooj/common';
+import { createDraftConfig, STATUS } from '@hydrooj/common';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProblemMineCreateAction } from '@/components/problem-mine-create-action';
@@ -717,12 +717,30 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
 
   it('preserves /d/:domainId/ on TeachWorkbenchPage, OverviewTab, AdvancedTab, and GradesTab links', async () => {
     window.history.replaceState(null, '', `/d/cs2026/teach/exam/${tid}`);
-    const examPayload = makeTeachGatePayload();
+    const examPayload = makeTeachGatePayload({}, {
+      canEditContent: true, canViewGrades: true, canViewRoster: true, canViewCode: true,
+    });
+    const editPath = `/d/cs2026/contest/${tid}/edit`;
+    const gradesPath = `/d/cs2026/teach/exam/${tid}/participants?grades=roster&scores=paper`;
+    const rapidPath = `/d/cs2026/teach/exam/${tid}/rapid-passes`;
     const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
       const url = String(input);
-      if (url.endsWith('/participants')) {
+      if (url === editPath) {
+        return Response.json({
+          page_name: 'contest_edit', inviteCode: '', duration: 2, beginAt: examPayload.container.beginAt,
+          participationRevision: 1, teamModeClearConfirmation: '', scopeSchools: [], scopeGroups: [],
+          canAutoHideProblems: false, activeTeamCount: 0, recordCount: 1, canManageTeamBatches: false,
+          canUpdatePlannedTeamBatch: false, teamBatches: [],
+          tdoc: {
+            _id: tid, title: examPayload.container.title, content: '', rule: 'exam', pids: [101],
+            participationMode: 'individual', setConfig: { ...createDraftConfig('exam'), publication: 'published' },
+          },
+        });
+      }
+      if (url === gradesPath) {
         return new Response(
           JSON.stringify({
+            participationMode: 'individual',
             participants: [
               {
                 uid: 10,
@@ -738,13 +756,6 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
               },
             ],
             groups: [],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url.endsWith('/scoreboard')) {
-        return new Response(
-          JSON.stringify({
             rows: [
               [
                 { type: 'rank', value: '#' },
@@ -763,7 +774,7 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (url.endsWith('/rapid-passes')) {
+      if (url === rapidPath) {
         return new Response(JSON.stringify({ rule: { enabled: false, minutes: 8, minProblems: 4 }, revision: 0, signals: {} }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -840,5 +851,6 @@ describe('wave 5 review regression gates: domainPath preservation & personalLimi
       const studentLink = screen.getByRole('link', { name: /张小明/ });
       expect(studentLink).toHaveAttribute('href', `/d/cs2026/teach/exam/${tid}?tab=records&uidOrName=10`);
     });
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([editPath, gradesPath, rapidPath]);
   });
 });

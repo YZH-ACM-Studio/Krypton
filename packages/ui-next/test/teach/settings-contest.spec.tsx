@@ -240,7 +240,7 @@ function examDocument(title: string): Record<string, unknown> {
   });
 }
 
-function oiDocument(rule: 'ledo' | 'ioi', title: string): Record<string, unknown> {
+function oiDocument(rule: 'oi' | 'ledo' | 'ioi', title: string): Record<string, unknown> {
   return editDocument({
     rule,
     title,
@@ -427,6 +427,18 @@ function installFetch(type: TeachType, raw: Record<string, unknown>): RecordedCa
     if (call.method === 'GET' && url.pathname === EDIT_PATH) return jsonResponse(raw);
     if (call.method === 'POST' && url.pathname === EDIT_PATH) return jsonResponse({ saved: true });
     if (call.method === 'GET' && url.pathname === sharePath) return jsonResponse(shareState());
+    if (call.method === 'GET' && url.pathname === `/teach/${type}/${CONTEST_ID}/collaborators`) {
+      return jsonResponse({
+        owner: { uid: MAINTAINER_ID, name: '教师' }, canManage: true,
+        grantableCapabilities: ['view_set'], canGrantSyncProblemVerify: false, collaborators: [],
+      });
+    }
+    if (call.method === 'GET' && url.pathname === `/teach/${type}/${CONTEST_ID}/share-codes`) {
+      return jsonResponse({
+        canGenerateCopy: true, canGenerateCollaborate: false, grantableCapabilities: [], canGrantSyncProblemVerify: false,
+        ownGrantableHiddenProblems: [], unshareableHiddenProblems: [], codes: [],
+      });
+    }
     if (call.method === 'POST' && url.pathname === '/d/system/api/users') {
       return jsonResponse(userIds(body).map((id) => ({ _id: id, uname: 'teacher', displayName: '协作者' })));
     }
@@ -655,6 +667,62 @@ describe('contest and exam settings', () => {
     await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
     expect(postedParams(calls).get('duration')).toBe('1');
   });
+
+  it('keeps an unsaved OI title when another teacher switched the paper to an exam before save', async () => {
+    const raw = oiDocument('oi', '期末');
+    raw.legacyPaperVersion = 'a'.repeat(64);
+    const calls = renderSettings('oi', 'oi', '期末', raw, true);
+    fireEvent.change(await screen.findByLabelText('标题'), { target: { value: '期末修订' } });
+    const exam = examDocument('期末');
+    if (!isRecord(exam.tdoc)) throw new Error('missing exam');
+    Object.assign(exam.tdoc, { examPaperQuotas: { programming: 1 }, examPassScore: 60, examAttemptLimit: 2, score: { 8: 100, 9: 100 } });
+    Object.assign(raw, exam, { legacyPaperVersion: 'b'.repeat(64) });
+
+    await userEvent.setup().click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/赛制.*刷新/)).toBeInTheDocument();
+    expect(calls.filter((call) => call.pathname === EDIT_PATH && call.method === 'GET')).toHaveLength(2);
+    expectNoEditPost(calls);
+    expect(inputByLabel('标题')).toHaveValue('期末修订');
+    expect(screen.getByTestId('settings-dirty').textContent).toBe('settings');
+  });
+
+  it('merges a title edit with a newer exam pass line and retake limit', async () => {
+    const raw = examDocument('期末');
+    const calls = renderSettings('exam', 'exam', '期末', raw, true);
+    fireEvent.change(await screen.findByLabelText('标题'), { target: { value: '期末修订' } });
+    if (!isRecord(raw.tdoc)) throw new Error('missing exam');
+    Object.assign(raw.tdoc, { examPassScore: 60, examAttemptLimit: 2, examShowVerdict: false });
+    await userEvent.setup().click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
+    expectPostedForm(calls, raw, { title: '期末修订' });
+  });
+
+  it('allows an explicit OI rule change against the original paper version', async () => {
+    const raw = oiDocument('oi', '校赛');
+    raw.legacyPaperVersion = 'c'.repeat(64);
+    const calls = renderSettings('oi', 'oi', '校赛', raw, true);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: 'IOI' }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
+    expectPostedForm(calls, raw, { rule: 'ioi' });
+  });
+
+  it('blocks an explicit OI rule change after another teacher edits the scores', async () => {
+    const raw = oiDocument('oi', '校赛');
+    raw.legacyPaperVersion = 'c'.repeat(64);
+    const calls = renderSettings('oi', 'oi', '校赛', raw, true);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: 'IOI' }));
+    if (!isRecord(raw.tdoc)) throw new Error('missing contest');
+    raw.tdoc.score = { 8: 50, 9: 50 };
+    raw.legacyPaperVersion = 'd'.repeat(64);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/试卷.*刷新/)).toBeInTheDocument();
+    expectNoEditPost(calls);
+    expect(screen.getByTestId('settings-dirty').textContent).toBe('settings');
+  });
+
   it('saves an exam pass score and attempt limit without dropping the rest of the snapshot', async () => {
     const user = userEvent.setup();
     const title = '期末整卷';

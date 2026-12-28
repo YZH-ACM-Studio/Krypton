@@ -15,6 +15,7 @@ import {
   TEACH_TYPE_LABEL,
   type TeachWorkbenchPayload,
 } from '@/pages/teach/model';
+import { buildPaperWord, paperExportPath, redrawPaperSample } from '@/pages/teach/paper-export-actions';
 import { useWorkbenchDirty } from '@/pages/teach/settings-kit';
 import { TeachWorkbenchPage } from '@/pages/teach/workbench';
 
@@ -52,10 +53,6 @@ vi.mock('@/pages/teach/tabs/grades', () => ({
 
 vi.mock('@/pages/teach/tabs/records', () => ({
   RecordsTab: () => <div>页签-提交</div>,
-}));
-
-vi.mock('@/pages/teach/tabs/advanced', () => ({
-  AdvancedTab: () => <div>页签-高级</div>,
 }));
 
 const GENERATED_AT = '2024-06-15T04:00:00.000Z';
@@ -305,6 +302,40 @@ function serverWindow(type: TeachType, durationMinutes: number | null): string {
   }, new Date(examServerClock(GENERATED_AT).now()));
 }
 
+function cachedSampleId() {
+  return new URL(paperExportPath('exam', EXAM_ID, false), window.location.href).searchParams.get('sampleId');
+}
+
+async function exportSampleWord() {
+  const sampleId = 'c'.repeat(64);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({
+    type: 'exam', title: EXAM_TITLE, answers: false, grouped: true, sampleId,
+    sections: [{
+      kind: 'programming', heading: '编程题', drawNote: null,
+      items: [{ label: '7-1', pid: 101, title: '题目 101', score: null, kind: 'programming', statement: '相加。', options: null, answer: null }],
+    }],
+  }));
+  await buildPaperWord('exam', EXAM_ID, false);
+  expect(cachedSampleId()).toBe(sampleId);
+}
+
+async function decideTabChange(action: '放弃修改' | '取消') {
+  const dialog = screen.getByRole('dialog', { name: DISCARD_TITLE });
+  await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: action })); });
+}
+
+function delayNextRequest() {
+  const send = vi.mocked(fetch).getMockImplementation();
+  if (!send) throw new Error('missing workbench transport');
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  vi.mocked(fetch).mockImplementationOnce(async (input, init) => {
+    await pending;
+    return send(input, init);
+  });
+  return () => act(async () => finish());
+}
+
 function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = false) {
   const data = examPayload();
   data.container.type = purpose === 'homework' ? 'homework' : 'exam';
@@ -449,6 +480,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
+  redrawPaperSample('exam', EXAM_ID);
   window.history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
 });
@@ -641,6 +674,125 @@ describe('teach workbench page', () => {
     expect(fixture.writes).toHaveLength(0);
   });
 
+  it('discards the pending ACM point removal before a slow problems read', async () => {
+    const fixture = unifiedFixture('contest', true);
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '成绩与反馈' }));
+    await user.click(screen.getByRole('combobox', { name: '代码题计分' }));
+    await user.click(await screen.findByRole('option', { name: 'ACM' }));
+    const dialog = await screen.findByRole('dialog', { name: '切换到 ACM 计分？' });
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: '切换到 ACM' })); });
+    expect(screen.getByText('等待自动保存…')).toBeVisible();
+    const finishRead = delayNextRequest();
+    fireEvent.click(tabNamed('题目'));
+    await decideTabChange('放弃修改');
+    expect(fetch).toHaveBeenLastCalledWith(`/teach/exam/${EXAM_ID}`, expect.anything());
+    await act(() => vi.advanceTimersByTimeAsync(1350));
+    expect(fixture.writes).toEqual([]);
+    await finishRead();
+    expect(tabNamed('题目')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getAllByText('20 分')).toHaveLength(2);
+  });
+
+  it('restores saved settings after discarding edits even if the problems read fails', async () => {
+    const fixture = unifiedFixture('exam');
+    fixture.failRead(true);
+    renderWorkbench(fixture.data, 'settings');
+    const title = await screen.findByRole('textbox', { name: '题目集名称' });
+    vi.useFakeTimers();
+    fireEvent.change(title, { target: { value: '已放弃的标题' } });
+    fireEvent.click(tabNamed('题目'));
+    await decideTabChange('放弃修改');
+    await act(() => vi.advanceTimersByTimeAsync(1200));
+    expect(fixture.writes).toEqual([]);
+    expect(screen.getByText(/无法读取最新题单/)).toBeVisible();
+    expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
+    const restored = screen.getByRole('textbox', { name: '题目集名称' });
+    expect(restored).toHaveValue(EXAM_TITLE);
+    fireEvent.change(restored, { target: { value: '重新输入的标题' } });
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(fixture.writes).toMatchObject([{ expectedRevision: 3, basic: { title: '重新输入的标题' } }]);
+  });
+
+  it('pauses pending settings until the teacher cancels the discard dialog', async () => {
+    const fixture = unifiedFixture('exam');
+    renderWorkbench(fixture.data, 'settings');
+    const title = await screen.findByRole('textbox', { name: '题目集名称' });
+    vi.useFakeTimers();
+    fireEvent.change(title, { target: { value: '继续保存的标题' } });
+    act(() => {
+      vi.advanceTimersByTime(799);
+      fireEvent.click(tabNamed('题目'));
+      vi.advanceTimersByTime(1);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1200));
+    expect(fixture.writes).toEqual([]);
+    await decideTabChange('取消');
+    expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(fixture.writes).toMatchObject([{ expectedRevision: 3, basic: { title: '继续保存的标题' } }]);
+  });
+
+  it('does not offer to discard a settings save already in flight', async () => {
+    const fixture = unifiedFixture('exam');
+    renderWorkbench(fixture.data, 'settings');
+    const title = await screen.findByRole('textbox', { name: '题目集名称' });
+    const finishSave = delayNextRequest();
+    vi.useFakeTimers();
+    fireEvent.change(title, { target: { value: '正在保存的标题' } });
+    // The write can start before React paints the saving indicator.
+    act(() => {
+      vi.advanceTimersByTime(1000);
+      fireEvent.click(tabNamed('题目'));
+    });
+    expect(screen.queryByRole('dialog', { name: DISCARD_TITLE })).toBeNull();
+    expect(screen.getByText('正在保存…')).toBeVisible();
+    expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
+    await finishSave();
+    expect(fixture.writes).toMatchObject([{ expectedRevision: 3, basic: { title: '正在保存的标题' } }]);
+    await act(async () => { fireEvent.click(tabNamed('题目')); });
+    expect(tabNamed('题目')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('discards pending advanced settings without posting the legacy form during a slow problems read', async () => {
+    const fixture = unifiedFixture('contest');
+    renderWorkbench(fixture.data, 'advanced');
+    const enabled = await screen.findByRole('switch', { name: /启用 Vigil 反作弊/ });
+    vi.useFakeTimers();
+    fireEvent.click(enabled);
+    fireEvent.click(tabNamed('题目'));
+    await act(() => vi.advanceTimersByTimeAsync(1200));
+    expect(fixture.audienceWrites).toEqual([]);
+    const finishRead = delayNextRequest();
+    await decideTabChange('放弃修改');
+    await act(() => vi.advanceTimersByTimeAsync(1200));
+    expect(fixture.audienceWrites).toEqual([]);
+    await finishRead();
+    expect(tabNamed('题目')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('keeps new edits made while refreshing the legacy form for the advanced tab', async () => {
+    const fixture = unifiedFixture('contest');
+    renderWorkbench(fixture.data, 'settings');
+    const title = await screen.findByRole('textbox', { name: '题目集名称' });
+    vi.useFakeTimers();
+    fireEvent.change(title, { target: { value: '第一次标题' } });
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    const finishRead = delayNextRequest();
+    fireEvent.click(tabNamed('高级'));
+    expect(fetch).toHaveBeenLastCalledWith(`/contest/${EXAM_ID}/edit`, expect.anything());
+    fireEvent.change(title, { target: { value: '第二次标题' } });
+    await finishRead();
+    expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
+    expect(title).toHaveValue('第二次标题');
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(fixture.writes).toMatchObject([
+      { expectedRevision: 3, basic: { title: '第一次标题' } },
+      { expectedRevision: 4, basic: { title: '第二次标题' } },
+    ]);
+  });
+
   it('confirms clearing the same revision of a paper populated since opening the workbench', async () => {
     const fixture = unifiedFixture('contest', true);
     fixture.setFreshPaper({ ...fixture.data.paper, target: 40 });
@@ -708,13 +860,16 @@ describe('teach workbench page', () => {
       stages: null, examPaperQuotas: quotas,
     };
     const { user } = renderWorkbench(fixture.data, 'settings');
-    await user.click(await screen.findByRole('button', { name: '关闭随机抽题' }));
+    const repair = await screen.findByRole('button', { name: '关闭随机抽题' });
+    await exportSampleWord();
+    await user.click(repair);
     const dialog = await screen.findByRole('dialog', { name: '关闭草稿中的随机抽题？' });
     await user.click(within(dialog).getByRole('button', { name: '关闭随机抽题' }));
     await screen.findByText('所有更改已保存');
     expect(fixture.writes).toEqual([expect.objectContaining({ expectedRevision: 3, settings: expect.objectContaining({
       codePolicy: 'acm', draw: expect.objectContaining({ enabled: false }),
     }) })]);
+    expect(cachedSampleId()).toBeNull();
     await user.click(screen.getByRole('button', { name: '导出' }));
     const options = within(await screen.findByRole('dialog', { name: '导出题目集资料' }));
     const blank = options.getByRole('checkbox', { name: /空白卷/ });
@@ -792,6 +947,33 @@ describe('teach workbench page', () => {
     expect(await screen.findByText('P101')).toBeVisible();
     expect(screen.queryByText(/无法读取最新题单/)).toBeNull();
     expect(fixture.writes).toHaveLength(0);
+  });
+
+  it('rereads the legacy paper order and scores and forgets the old sample when the paper becomes fixed', async () => {
+    const data = examPayload();
+    data.capabilities.canEditContent = false;
+    data.paper.examPaperQuotas = { programming: 1 };
+    const { user } = renderWorkbench(data, 'grades');
+    await exportSampleWord();
+    const fresh = examPayload();
+    fresh.paper.problems.reverse();
+    fresh.paper.problems[0]!.score = 35;
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(fresh));
+    await user.click(tabNamed('题目'));
+    expect(await screen.findByText('P102')).toBeVisible();
+    expect(screen.getAllByText(/^P10[12]$/).map((node) => node.textContent)).toEqual(['P102', 'P101']);
+    expect(screen.getByText('35 分')).toBeVisible();
+    expect(cachedSampleId()).toBeNull();
+  });
+
+  it('keeps the sample for the same random paper when revisiting the problems tab', async () => {
+    const fixture = unifiedFixture('exam');
+    fixture.data.paper.drawPools = [{ id: 'pool-1', kind: 'programming', name: '排序', count: 1, pids: [101, 102] }];
+    const { user } = renderWorkbench(fixture.data, 'grades');
+    await exportSampleWord();
+    await user.click(tabNamed('题目'));
+    expect(await screen.findByText('候选 2 道，每人抽 1 道')).toBeVisible();
+    expect(cachedSampleId()).toBe('c'.repeat(64));
   });
 
   it('stays on settings if the teacher edits while the problems tab is loading', async () => {

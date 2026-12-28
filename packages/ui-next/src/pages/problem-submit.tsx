@@ -25,7 +25,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { readProblemSubmission, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
+import { readProblemSubmission, standaloneExamAttempt, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
 import { practiceDraftIdentity, practiceProblemEntryUrl, readPracticeEnforcement, readPracticeIntegrityPageContext } from '@/lib/practice-integrity';
@@ -67,6 +67,7 @@ interface SubmitPageData {
   practiceIntegrity?: unknown;
   practiceEnforcement?: unknown;
   virtualContestActive?: boolean;
+  examAttempt?: unknown;
   examMode?: {
     enabled?: boolean;
     urls?: { overview?: string; problem?: string; record?: string };
@@ -88,12 +89,13 @@ export function ProblemSubmitPage() {
     : '';
   const problemUrl = canonicalProblemUrl;
   const tid = tdoc?.docId ? String(tdoc.docId) : null;
+  const examAttempt = standaloneExamAttempt(tid, data.examAttempt);
   const virtualContestActive = data.virtualContestActive === true;
   const contestQS = tid ? (virtualContestActive ? `?tid=${tid}&virtual=1` : `?tid=${tid}`) : '';
   const practiceIntegrity = readPracticeIntegrityPageContext(data.practiceIntegrity);
   const submitUrl = practiceIntegrity
     ? practiceProblemEntryUrl(`${problemUrl}/submit`, practiceIntegrity.entry, practiceIntegrity.mode === 'preview')
-    : `${problemUrl}/submit${contestQS}`;
+    : examAttempt.url(`${problemUrl}/submit${contestQS}`);
   const practiceControlled = practiceIntegrity?.controlled === true;
   const practicePolicy = practiceControlled ? practiceIntegrity.policy! : null;
   const practiceEnforcement = readPracticeEnforcement(data.practiceEnforcement);
@@ -103,7 +105,7 @@ export function ProblemSubmitPage() {
   const practiceDraftScope = practiceIntegrity ? practiceDraftIdentity(practiceIntegrity) : null;
   const problemDetailUrl = practiceIntegrity
     ? practiceProblemEntryUrl(problemUrl, practiceIntegrity.entry, practiceIntegrity.mode === 'preview')
-    : examProblemUrl || `${problemUrl}${contestQS}`;
+    : examAttempt.url(examProblemUrl || `${problemUrl}${contestQS}`);
   const examOverviewUrl = data.examMode?.enabled ? data.examMode.urls?.overview || '' : '';
   const examRecordTemplate = data.examMode?.enabled ? data.examMode.urls?.record || '' : '';
   const submitFromExamShell = Boolean(examProblemUrl);
@@ -124,7 +126,8 @@ export function ProblemSubmitPage() {
 
   // Code state — KryptonIDE in simple mode is controlled via value/onValueChange.
   const structureKey = isStructuredAnswer ? `:${Number(pdoc.structureRevision) || 0}` : '';
-  const baseCacheKey = `krypton:submit:${bs.user?.id || 0}/${bs.domain?.id || 'default'}/${pid}${tid ? `:${tid}` : ''}${structureKey}`;
+  const contestDraftScope = examAttempt.draftSuffix || (tid ? `:${tid}` : '');
+  const baseCacheKey = `krypton:submit:${bs.user?.id || 0}/${bs.domain?.id || 'default'}/${pid}${contestDraftScope}${structureKey}`;
   const langKey = `krypton:submit-lang:${pid}${tid ? `:${tid}` : ''}${practiceDraftScope ? `:practice:${practiceDraftScope}` : ''}`;
   const availableLangs = useMemo(() => Object.keys(langRange), [langRange]);
   const [lang, setLang] = useState<string>(() => {

@@ -5,20 +5,21 @@
  * `(domainId, tid, uid, pid)`. Upserts are idempotent.
  *
  * Lifecycle:
- *   - student visits paper → reads all drafts (createIfMissing)
+ *   - student visits paper → reads the drafts for the current attempt
  *   - student edits + clicks save → upsertDraft
  *   - student locks a kind via paper UI → lockKind (appends to lockedKinds)
- *   - student finalizes / time expires / proctor force-submits → handlers
- *     read drafts, build records, then `clearDrafts(tid, uid)` (or keep for audit)
+ *   - finalization reads current drafts and keeps them for review
+ *   - a retake clears the previous drafts before enabling writes
  *
  * The `problemFingerprint` field is computed from the problem's judging-affecting
  * config at draft-create time. Force-unlock (PRD §1.5) recomputes fingerprints,
  * so stale drafts can be detected on read and warned to the user.
  */
-import { ObjectId } from 'mongodb';
-import type { QuestionKind } from '@hydrooj/common';
+import type { ObjectId } from 'mongodb';
+import type { ExamPaperStatusClock, QuestionKind } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { Context } from '../context';
+import { examStatusAcceptsDraft } from '../lib/exam-paper';
 import db from '../service/db';
 import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 
@@ -82,39 +83,41 @@ export interface UpsertDraftPayload {
     problemFingerprint: string;
 }
 
+const draftTimes = { _id: 1, contentAcceptedAt: 1, createdAt: 1, updatedAt: 1 };
+
 /**
  * Idempotent upsert. The `problemFingerprint` is captured on first save;
  * subsequent saves do NOT overwrite the original fingerprint (so a mid-exam
  * force-unlock is detectable). Caller is responsible for comparing the
  * stored fingerprint against the current one on load and reacting.
  */
-export async function upsertDraft(domainId: string, tid: ObjectId, pid: number, uid: number, payload: UpsertDraftPayload, acceptedAt = new Date()): Promise<PaperDraft> {
+export async function upsertDraft(
+    domainId: string, tid: ObjectId, pid: number, uid: number, payload: UpsertDraftPayload,
+    acceptedAt = new Date(), attempt?: ExamPaperStatusClock,
+): Promise<PaperDraft> {
     await ensureIndexes();
     const now = new Date();
-    const setOnInsert: Partial<PaperDraft> = {
-        _id: new ObjectId() as any,
-        domainId,
-        tid,
-        pid,
-        uid,
-        lockedKinds: [],
-        problemFingerprint: payload.problemFingerprint,
-        createdAt: now,
-    };
+    const key = { domainId, tid, uid, pid };
+    const initial = { ...key, lockedKinds: [], problemFingerprint: payload.problemFingerprint, createdAt: now };
     const $set: Partial<PaperDraft> = { updatedAt: now };
     if (payload.answers !== undefined || payload.code !== undefined) $set.contentAcceptedAt = acceptedAt;
     if (payload.answers !== undefined) $set.answers = payload.answers;
     if (payload.code !== undefined) $set.code = payload.code;
     if (payload.lang !== undefined) $set.lang = payload.lang;
 
-    const doc = await coll.findOneAndUpdate(
-        { domainId, tid, uid, pid },
-        { $set, $setOnInsert: setOnInsert as any },
-        { upsert: true, returnDocument: 'after' },
-    );
+    const existing = attempt ? await coll.findOne(key, { projection: draftTimes }) : null;
+    const stale = existing && !examStatusAcceptsDraft(attempt, existing);
+    const doc = stale
+        ? await coll.findOneAndReplace(
+            { ...key, _id: existing._id, updatedAt: existing.updatedAt },
+            { ...initial, answers: {}, updatedAt: now, ...$set },
+            { returnDocument: 'after' },
+        )
+        : await coll.findOneAndUpdate(key, { $set, $setOnInsert: initial }, { upsert: true, returnDocument: 'after' });
     if (!doc) {
         throw new Error(`Paper draft upsert returned no document domain=${domainId} tid=${tid} uid=${uid} pid=${pid}`);
     }
+    if (stale) logger.info('Replaced prior exam draft domain=%s tid=%s uid=%d pid=%d', domainId, tid, uid, pid);
     return doc;
 }
 
@@ -138,14 +141,16 @@ export async function markDraftSubmitted(
     }
 }
 
-export async function getDraft(domainId: string, tid: ObjectId, pid: number, uid: number): Promise<PaperDraft | null> {
+export async function getDraft(domainId: string, tid: ObjectId, pid: number, uid: number, attempt?: ExamPaperStatusClock): Promise<PaperDraft | null> {
     await ensureIndexes();
-    return await coll.findOne({ domainId, tid, pid, uid });
+    const draft = await coll.findOne({ domainId, tid, pid, uid });
+    return draft && examStatusAcceptsDraft(attempt, draft) ? draft : null;
 }
 
-export async function getDraftsForUser(domainId: string, tid: ObjectId, uid: number): Promise<PaperDraft[]> {
+export async function getDraftsForUser(domainId: string, tid: ObjectId, uid: number, attempt?: ExamPaperStatusClock): Promise<PaperDraft[]> {
     await ensureIndexes();
-    return await coll.find({ domainId, tid, uid }).toArray();
+    const drafts = await coll.find({ domainId, tid, uid }).toArray();
+    return attempt ? drafts.filter((draft) => examStatusAcceptsDraft(attempt, draft)) : drafts;
 }
 
 /**
@@ -167,12 +172,16 @@ export async function lockKind(domainId: string, tid: ObjectId, pid: number, uid
 }
 
 /** Lock a kind across every draft for `(tid, uid)`. */
-export async function lockKindForUser(domainId: string, tid: ObjectId, uid: number, kind: QuestionKind): Promise<void> {
+export async function lockKindForUser(domainId: string, tid: ObjectId, uid: number, kind: QuestionKind, attempt?: ExamPaperStatusClock): Promise<void> {
     await ensureIndexes();
-    await coll.updateMany({ domainId, tid, uid }, { $addToSet: { lockedKinds: kind as any } as any, $set: { updatedAt: new Date() } });
+    const scope = { domainId, tid, uid };
+    const rows = await coll.find(scope, { projection: draftTimes }).toArray();
+    const ids = rows.filter((draft) => examStatusAcceptsDraft(attempt, draft)).map((draft) => draft._id);
+    if (!ids.length) return;
+    await coll.updateMany({ ...scope, _id: { $in: ids } }, { $addToSet: { lockedKinds: kind }, $set: { updatedAt: new Date() } });
 }
 
-/** Drop all drafts for `(tid, uid)`. Used after final submit succeeds. */
+/** Drop the previous drafts while the new attempt is waiting for its cleanup receipt. */
 export async function clearDrafts(domainId: string, tid: ObjectId, uid: number): Promise<number> {
     await ensureIndexes();
     const res = await coll.deleteMany({ domainId, tid, uid });

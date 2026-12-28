@@ -42,7 +42,7 @@ import {
     ValidationError,
 } from 'hydrooj';
 import { ContestClientFinishedError, ContestNotAttendedError, ContestNotFoundError, ContestNotLiveError, ContestTeamConflictError } from '../error';
-import type { Tdoc } from '../interface';
+import type { ContestStat, Tdoc } from '../interface';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { captureLegacyPaper, openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
 import type { IssuedViews } from '../lib/issued-paper';
@@ -89,6 +89,8 @@ import {
     isExamPaperStarted,
     isExamPaperWindowClosed,
     isSameExamAttempt,
+    legacyExamAttemptTag,
+    matchesExamAttemptIdentity,
     normalizeExamPaperPids,
     parseFrozenExamPaperPids,
     projectStudentContestTdoc,
@@ -290,6 +292,9 @@ async function writeExamPaperStart(domainId: string, tid: ObjectId, uid: number,
 function assertExamPaperCanRetake(tdoc: any, tsdoc: any) {
     const now = new Date();
     const formal = formalPaperDoc(tdoc);
+    if (formal.statusRecalcToken !== undefined) {
+        throw new ValidationError('contest', null, localizedErrorText`成绩重算尚未完成，请稍后再补考。`);
+    }
     const closedAtFormal = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
     if (!closedAtFormal && canRetakeExamPaper(formal, tsdoc, now)) return;
     if (!isExamPaperFinalized(tsdoc)) {
@@ -348,6 +353,9 @@ async function writeExamPaperRetakeStart(domainId: string, tid: ObjectId, uid: n
     if (!live) throw new NotFoundError(localizedErrorText`Contest`);
     const formalLive = formalPaperDoc(live);
     const latest = await contest.getStatus(domainId, tid, uid);
+    if (!isSameExamAttempt(tsdoc, latest)) {
+        throw new ValidationError('round', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+    }
     assertExamPaperCanRetake(formalLive, latest);
     let examPaperPids: number[] | undefined;
     if (isExamPaperDrawEnabled(live)) {
@@ -548,15 +556,24 @@ function assertExamPaperStartedForWrite(handler: PaperBaseHandler) {
 }
 
 /** Retakes reuse the same draft keys. Hold the participant lock through the status change and draft clear. */
-function withLegacyExamParticipant<T>(domainId: string, tid: ObjectId, uid: number, work: () => Promise<T>) {
+export function withLegacyExamParticipant<T>(domainId: string, tid: ObjectId, uid: number, work: () => Promise<T>) {
     return withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participantKey(uid), work));
 }
 
-/** Bind writes from an open tab to the clock and completed attempt count shown in that tab. */
-function legacyExamAttemptTag(status: ExamPaperStatusClock) {
-    const startAt = asExamPaperDate(status.startAt);
-    if (!startAt) throw new ValidationError('contest', null, localizedErrorText`还没有开始答题`);
-    return `${startAt.getTime()}.${examAttemptsUsed(status)}`;
+function examStartIntent(status: ExamPaperStatusClock) {
+    if (isExamPaperFinalized(status)) return 'retake';
+    return isExamPaperStarted(status) ? 'resume' : 'start';
+}
+
+function bindLegacyExamUrls(workspace: SetWorkspace, status: ExamPaperStatusClock | null) {
+    const attempt = legacyExamAttemptTag(status);
+    const bind = (url: string | null) => url && `${url}${url.includes('?') ? '&' : '?'}examAttempt=${attempt ?? 'unstarted'}`;
+    const { urls } = workspace;
+    urls.start = bind(urls.start);
+    if (!attempt || workspace.locked) return;
+    urls.draftList = bind(urls.draftList);
+    if (!workspace.action.canSubmit) return;
+    for (const key of ['draftUpsert', 'lockKind', 'submitCode', 'finalize'] as const) urls[key] = bind(urls[key]);
 }
 
 class PaperBaseHandler extends Handler {
@@ -706,8 +723,8 @@ class PaperBaseHandler extends Handler {
         const domainId = this.domain._id;
         return withLegacyExamParticipant(domainId, this.tid, this.user._id, async () => {
             const latest = await contest.getStatus(domainId, this.tid, this.user._id);
-            this.assertCurrentExamAttempt(latest, 'draft-read');
-            return PaperDraftModel.getDraftsForUser(domainId, this.tid, this.user._id);
+            this.assertCurrentExamAttempt(latest, 'draft-read', this.request.query?.examAttempt);
+            return PaperDraftModel.getDraftsForUser(domainId, this.tid, this.user._id, latest);
         });
     }
 
@@ -956,9 +973,10 @@ async function gradeObjectiveDraft(
     uid: number,
     pid: number,
     pdoc: any,
+    attempt: ExamPaperStatusClock,
     kindFilter?: string,
 ): Promise<Record<string, 'correct' | 'wrong' | 'partial'>> {
-    const draft = await PaperDraftModel.getDraft(domainId, tid, pid, uid);
+    const draft = await PaperDraftModel.getDraft(domainId, tid, pid, uid, attempt);
     if (!draft) return {};
     const config = parsedProblemConfig(pdoc);
     const answers = config?.answers || {};
@@ -1086,6 +1104,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const formal = formalPaperDoc(this.tdoc);
         const legacyFormalClosed = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
         const canRetakeLegacy = !this.examPaperAdminPreview && !legacyFormalClosed && canRetakeExamPaper(formal, this.tsdoc, now);
+        const recalculating = formal.statusRecalcToken !== undefined;
         const workspace = buildSetWorkspace({
             kind: 'paper',
             tdoc: formal,
@@ -1096,9 +1115,9 @@ class PaperLayoutHandler extends PaperBaseHandler {
             drafts: draftFacts.drafts,
             journal: workspaceJournal(this.tdoc, this.tsdoc),
             paperFacts: {
-                score: examAttemptScore(this.tsdoc),
-                passed: isExamAttemptPassed(this.tdoc, this.tsdoc),
-                judging: paperFinalized && isExamAttemptJudgePending(this.tsdoc),
+                score: recalculating ? null : examAttemptScore(this.tsdoc),
+                passed: recalculating ? null : isExamAttemptPassed(this.tdoc, this.tsdoc),
+                judging: paperFinalized && (recalculating || isExamAttemptJudgePending(this.tsdoc)),
                 passScore: readExamPassScore(this.tdoc),
                 attemptLimit: readExamAttemptLimit(this.tdoc),
                 attemptsUsed: examAttemptsUsed(this.tsdoc),
@@ -1135,13 +1154,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 submitByKind,
             }),
         });
-        if (workspace.action.canSubmit && !workspace.locked) {
-            const attempt = legacyExamAttemptTag(this.tsdoc);
-            for (const key of ['draftUpsert', 'lockKind', 'submitCode', 'finalize'] as const) {
-                const url = workspace.urls[key];
-                if (url) workspace.urls[key] = `${url}${url.includes('?') ? '&' : '?'}examAttempt=${attempt}`;
-            }
-        }
+        if (!this.examPaperAdminPreview) bindLegacyExamUrls(workspace, this.tsdoc);
         workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
         this.renderWorkspace({ ...formal, endAt: examPaperPersonalEnd(formal, this.tsdoc) }, workspace, pdict, views);
     }
@@ -1274,7 +1287,7 @@ class PaperDraftUpsertHandler extends PaperBaseHandler {
             assertPidInExamPaper(this.tdoc, this.tsdoc, pid);
             return PaperDraftModel.upsertDraft(domainId, this.tid, pid, this.user._id, {
                 answers: parsedAnswers, code, lang, problemFingerprint: fp,
-            }, acceptedAt);
+            }, acceptedAt, this.tsdoc);
         });
         this.response.body = { draft, fingerprintChanged: draft.problemFingerprint !== fp };
     }
@@ -1301,7 +1314,7 @@ class PaperLockKindHandler extends PaperBaseHandler {
         }
         const paperPids = examPaperPidsOrThrow(this.tdoc, this.tsdoc);
         const pdict = await this.getProblemDict(paperPids);
-        await PaperDraftModel.lockKindForUser(domainId, this.tid, this.user._id, kind as any);
+        await PaperDraftModel.lockKindForUser(domainId, this.tid, this.user._id, kind as any, this.tsdoc);
 
         // Immediate grading for that kind across all objective problems.
         const aggregateResults: Record<string, Record<string, 'correct' | 'wrong' | 'partial'>> = {};
@@ -1316,7 +1329,7 @@ class PaperLockKindHandler extends PaperBaseHandler {
             }
             const cfg = pdoc.config; // getProblemDict 已解析
             if (cfg?.type !== 'objective') continue;
-            const results = await gradeObjectiveDraft(domainId, this.tid, this.user._id, pid, pdoc, kind);
+            const results = await gradeObjectiveDraft(domainId, this.tid, this.user._id, pid, pdoc, this.tsdoc, kind);
             if (Object.keys(results).length > 0) aggregateResults[pid] = results;
         }
         await OplogModel.log(this, 'paper.lock_kind', { tid: this.tid, kind });
@@ -1344,7 +1357,7 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
             throw new ValidationError('type', null, localizedErrorText`Only default and structured-code problems support immediate submit`);
         }
 
-        const draft = await PaperDraftModel.getDraft(domainId, this.tid, pid, this.user._id);
+        const draft = await PaperDraftModel.getDraft(domainId, this.tid, pid, this.user._id, this.tsdoc);
         if (!draft || !draft.code) {
             throw new ValidationError('draft', null, localizedErrorText`No code saved yet — call save first`);
         }
@@ -1449,6 +1462,22 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
 // ─── POST /paper/:tid/start ───────────────────────────────────────────────
 
 class PaperStartHandler extends PaperBaseHandler {
+    private assertStartTarget(latest: LegacyExamStatus) {
+        const expected = this.request.query?.examAttempt;
+        const requested = this.request.body?.startIntent;
+        const intent = examStartIntent(latest);
+        // Older pages have no tag. Their request can still only perform the action observed before taking the lock.
+        const unchanged = intent === examStartIntent(this.tsdoc) && (intent === 'start' || matchesExamAttemptIdentity(this.tsdoc, latest));
+        const tagMatches = expected === undefined ? requested === undefined || intent === 'start'
+            : expected === (legacyExamAttemptTag(latest) ?? 'unstarted');
+        if (!unchanged || !tagMatches || (requested !== undefined && requested !== intent)) {
+            logger.warn('Exam paper request rejected domain=%s tid=%s uid=%d stage=start reason=attempt_changed intent=%s',
+                this.domain._id, this.tid, this.user._id, intent);
+            throw new ValidationError('round', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+        }
+        return intent;
+    }
+
     async post() {
         const domainId = String(this.domain?._id);
         if (this.examPaperAdminPreview) {
@@ -1457,12 +1486,13 @@ class PaperStartHandler extends PaperBaseHandler {
         if (!this.tsdoc?.attend) {
             throw new ContestNotAttendedError(this.tid);
         }
-        const { tsdoc, formal } = await withLegacyExamParticipant(domainId, this.tid, this.user._id, async () => {
+        const { tsdoc, formal, intent } = await withLegacyExamParticipant(domainId, this.tid, this.user._id, async () => {
             const current = await contest.get(domainId, this.tid);
             if (!current) throw new NotFoundError(localizedErrorText`Contest`);
             if (current.rule !== 'exam' || storedSetConfigOrNull(current)) throw new ValidationError('contest');
             let latest = await contest.getStatus(domainId, this.tid, this.user._id);
             if (!latest?.attend) throw new ContestNotAttendedError(this.tid);
+            const startIntent = this.assertStartTarget(latest);
             const formalDoc = formalPaperDoc(current);
             if (isExamDraftsClearing(latest)) {
                 if (isExamPaperDrawEnabled(current)) assertFrozenExamPaperPids(current, latest);
@@ -1473,11 +1503,11 @@ class PaperStartHandler extends PaperBaseHandler {
                 assertExamPaperCanStart(formalDoc, latest);
                 latest = await writeExamPaperStart(domainId, this.tid, this.user._id, formalDoc);
             }
-            return { tsdoc: latest, formal: formalDoc };
+            return { tsdoc: latest, formal: formalDoc, intent: startIntent };
         });
         this.tdoc = formal;
         this.tsdoc = tsdoc;
-        await OplogModel.log(this, 'paper.start', { tid: this.tid, startAt: tsdoc.startAt });
+        await OplogModel.log(this, 'paper.start', { tid: this.tid, startAt: tsdoc.startAt, intent });
         this.response.body = {
             started: true,
             startAt: tsdoc.startAt,
@@ -1488,31 +1518,59 @@ class PaperStartHandler extends PaperBaseHandler {
 
 // ─── POST /api/contests/:tid/paper/finalize ───────────────────────────────
 
+type LegacyExamStatus = ExamPaperStatusClock & Pick<ContestStat, 'examJournalAfter' | 'examAttemptsUsed' | 'examDraftsClearing'>
+    & { attend?: number };
+
 export async function finalizePaperForUser(
     domainId: string,
     tid: ObjectId,
     uid: number,
-    options: { tdoc?: any; meta?: any } = {},
+    options: {
+        tdoc?: Tdoc;
+        meta?: Record<string, unknown>;
+        requestedAt?: Date;
+        expectedAttempt?: LegacyExamStatus | null;
+        markClientFinished?: () => Promise<void>;
+    } = {},
 ): Promise<ObjectId[]> {
+    const requestedAt = options.requestedAt ?? new Date();
     const tdoc = options.tdoc || (await contest.get(domainId, tid));
     if (!tdoc) throw new NotFoundError(localizedErrorText`Contest`);
     if (tdoc.setConfig !== undefined) {
         const { finalizeFormalSetForUser } = require('../lib/course-exam-set') as typeof import('../lib/course-exam-set');
-        await finalizeFormalSetForUser(domainId, tid, uid, options.meta?.proctorForced === true);
+        await finalizeFormalSetForUser(domainId, tid, uid, options.meta?.proctorForced === true, requestedAt, options.markClientFinished);
         return [];
     }
     if (tdoc.rule !== 'exam') return [];
-    return withLegacyExamParticipant(domainId, tid, uid, () => finalizeLegacyExam(domainId, tid, uid, tdoc, options.meta));
+    const expected = options.expectedAttempt === undefined ? await contest.getStatus(domainId, tid, uid) : options.expectedAttempt;
+    return withLegacyExamParticipant(domainId, tid, uid, async () => {
+        const [current, existing] = await Promise.all([contest.get(domainId, tid), contest.getStatus(domainId, tid, uid)]);
+        if (current.rule !== 'exam' || current.setConfig !== undefined) throw new ValidationError('contest');
+        assertExamDraftsReady(existing);
+        if ((options.meta?.proctorForced === true || options.markClientFinished) && expected?.startAt == null && existing?.startAt == null) {
+            await options.markClientFinished?.();
+            logger.info('Exam finalization skipped domain=%s tid=%s uid=%d reason=unstarted', domainId, tid, uid);
+            return [];
+        }
+        const startedAt = asExamPaperDate(existing?.startAt);
+        if (!expected?.attend || !existing?.attend || !startedAt || startedAt > requestedAt || !isSameExamAttempt(expected, existing)) {
+            logger.warn('Exam paper request rejected domain=%s tid=%s uid=%d stage=finalize reason=attempt_changed', domainId, tid, uid);
+            throw new ValidationError('round', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+        }
+        const rids = await finalizeLegacyExam(domainId, tid, uid, current, existing, options.meta);
+        await options.markClientFinished?.();
+        return rids;
+    });
 }
 
-async function finalizeLegacyExam(domainId: string, tid: ObjectId, uid: number, tdoc: Tdoc, meta?: unknown): Promise<ObjectId[]> {
-    const existing = await contest.getStatus(domainId, tid, uid);
-    assertExamDraftsReady(existing);
+async function finalizeLegacyExam(
+    domainId: string, tid: ObjectId, uid: number, tdoc: Tdoc, existing: LegacyExamStatus, meta?: unknown,
+): Promise<ObjectId[]> {
     if (existing?.paperFinalizedAt instanceof Date && !Number.isNaN(existing.paperFinalizedAt.getTime())) {
         return [];
     }
 
-    const drafts = await PaperDraftModel.getDraftsForUser(domainId, tid, uid);
+    const drafts = await PaperDraftModel.getDraftsForUser(domainId, tid, uid, existing);
     const pdict: Record<number, any> = {};
     const paperPids = examPaperPidsOrThrow(tdoc, existing);
     const drawEnabled = isExamPaperDrawEnabled(tdoc);
@@ -1539,7 +1597,7 @@ async function finalizeLegacyExam(domainId: string, tid: ObjectId, uid: number, 
 
         if (type === 'objective') {
             const isSubjective = effectiveProblemKind(pdoc) === 'subjective';
-            if (!isSubjective) await gradeObjectiveDraft(domainId, tid, uid, draft.pid, pdoc);
+            if (!isSubjective) await gradeObjectiveDraft(domainId, tid, uid, draft.pid, pdoc, existing);
             const rawSubjectiveAnswer = draft.answers?.main;
             if (isSubjective && rawSubjectiveAnswer !== undefined && typeof rawSubjectiveAnswer !== 'string') {
                 throw new ValidationError('answer', null, localizedErrorText`主观题答案必须是文本`);
@@ -1589,35 +1647,37 @@ async function finalizeLegacyExam(domainId: string, tid: ObjectId, uid: number, 
         if (!(rdoc.contest instanceof ObjectId) || !rdoc.contest.equals(tid)) throw new ValidationError('contest');
         await contest.updateStatus(domainId, tid, uid, rid, rdoc.pid, rdoc);
     }
-    const tsdoc = await contest.getStatus(domainId, tid, uid);
-    if (!(tsdoc?.paperFinalizedAt instanceof Date) || Number.isNaN(tsdoc.paperFinalizedAt.getTime())) {
-        const paperFinalizedAt = new Date();
-        const examAttemptsUsedNext = examAttemptsUsed(existing) + 1;
-        const written = await document.collStatus.findOneAndUpdate(
-            {
-                domainId,
-                docType: document.TYPE_CONTEST,
-                docId: tid,
-                uid,
-                paperFinalizedAt: { $exists: false },
-            },
-            { $set: { paperFinalizedAt, examAttemptsUsed: examAttemptsUsedNext } },
-            { returnDocument: 'after' },
-        );
-        const settled = written || (await contest.getStatus(domainId, tid, uid));
-        if (!(settled?.paperFinalizedAt instanceof Date) || Number.isNaN(settled.paperFinalizedAt.getTime())) {
-            throw new ValidationError('contest', null, localizedErrorText`已经交卷`);
-        }
-        logger.info(
-            'Paper finalized domain=%s tid=%s uid=%d rids=%d used=%d paperFinalizedAt=%s result=success',
+    const paperFinalizedAt = new Date();
+    const examAttemptsUsedNext = examAttemptsUsed(existing) + 1;
+    const written = await document.collStatus.findOneAndUpdate(
+        {
             domainId,
-            String(tid),
+            docType: document.TYPE_CONTEST,
+            docId: tid,
             uid,
-            rids.length,
-            examAttemptsUsed(settled),
-            paperFinalizedAt.toISOString(),
-        );
+            attend: existing.attend,
+            startAt: existing.startAt,
+            ...examJournalFloorFilter(existing),
+            examAttemptsUsed: existing.examAttemptsUsed ?? { $exists: false },
+            examDraftsClearing: { $exists: false },
+            paperFinalizedAt: { $exists: false },
+        },
+        { $set: { paperFinalizedAt, examAttemptsUsed: examAttemptsUsedNext } },
+        { returnDocument: 'after' },
+    );
+    if (!written || !isExamPaperFinalized(written) || written.examAttemptsUsed !== examAttemptsUsedNext) {
+        logger.warn('Exam finalization conflict domain=%s tid=%s uid=%d used=%d rids=%d', domainId, tid, uid, examAttemptsUsed(existing), rids.length);
+        throw new ValidationError('round', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
     }
+    logger.info(
+        'Paper finalized domain=%s tid=%s uid=%d rids=%d used=%d paperFinalizedAt=%s result=success',
+        domainId,
+        String(tid),
+        uid,
+        rids.length,
+        examAttemptsUsed(written),
+        paperFinalizedAt.toISOString(),
+    );
     return rids;
 }
 
@@ -1635,7 +1695,7 @@ class PaperFinalizeHandler extends PaperBaseHandler {
             if (isExamPaperWindowClosed(formal, latest, new Date())) {
                 throw new ValidationError('contest', null, localizedErrorText`Contest finalize window has closed`);
             }
-            return finalizePaperForUser(domainId, this.tid, this.user._id, { tdoc: formal });
+            return finalizePaperForUser(domainId, this.tid, this.user._id, { tdoc: formal, expectedAttempt: latest });
         });
         const closedVigilSession = await this.closeVigilClientSession(domainId);
         await OplogModel.log(this, 'paper.finalize', { tid: this.tid, count: rids.length });

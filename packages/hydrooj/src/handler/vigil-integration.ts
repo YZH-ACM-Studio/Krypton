@@ -516,6 +516,7 @@ class VigilStudentFinishHandler extends VigilApiHandler {
         studentIdInput = '',
         realNameInput = '',
     ) {
+        const requestedAt = new Date();
         if (!ObjectId.isValid(ojContestId)) {
             this.response.status = 400;
             this.response.body = { error: 'invalid_contest_id' };
@@ -541,26 +542,34 @@ class VigilStudentFinishHandler extends VigilApiHandler {
 
         const before = await contestModel.getStatus(domainId, tid, ojUserId);
         const alreadyFinished = contestModel.isClientFinished(before);
+        const hasPaper = tdoc.setConfig !== undefined || tdoc.rule === 'exam';
+        const markFinished = async () => {
+            await contestModel.markClientFinished(domainId, tid, ojUserId, {
+                reason: closeReason || (hasPaper ? 'student_submit' : 'student_exit'),
+                sessionId,
+                machineId,
+                studentIdInput,
+                realNameInput,
+            });
+        };
         let rids: ObjectId[] = [];
-        if (!alreadyFinished && (tdoc.setConfig !== undefined || tdoc.rule === 'exam')) {
+        if (!alreadyFinished && hasPaper) {
             const { finalizePaperForUser } = require('./paper') as typeof import('./paper');
             rids = await finalizePaperForUser(domainId, tid, ojUserId, {
                 tdoc,
+                requestedAt,
+                expectedAttempt: before,
+                markClientFinished: markFinished,
                 meta: {
                     clientFinished: true,
                     sessionId,
                     closeReason,
                 },
             });
+        } else if (!alreadyFinished) {
+            await markFinished();
         }
 
-        await contestModel.markClientFinished(domainId, tid, ojUserId, {
-            reason: closeReason || (tdoc.setConfig !== undefined || tdoc.rule === 'exam' ? 'student_submit' : 'student_exit'),
-            sessionId,
-            machineId,
-            studentIdInput,
-            realNameInput,
-        });
         const deletedLocalClientSessions = await deleteLocalClientSession(sessionId);
         await OplogModel.log(this as any, 'vigil.student_finish', {
             sessionId,
@@ -866,6 +875,7 @@ class VigilForceFinalizeHandler extends VigilApiHandler {
     @param('ojUserId', Types.Int)
     @param('ojContestId', Types.String)
     async post(_args: any, sessionId: string, ojUserId: number, ojContestId: string) {
+        const requestedAt = new Date();
         if (!ObjectId.isValid(ojContestId)) throw new ValidationError('ojContestId');
         const tid = new ObjectId(ojContestId);
 
@@ -880,6 +890,7 @@ class VigilForceFinalizeHandler extends VigilApiHandler {
         const { finalizePaperForUser } = require('./paper') as typeof import('./paper');
         const rids = await finalizePaperForUser(domainId, tid, ojUserId, {
             tdoc,
+            requestedAt,
             meta: { proctorForced: true, sessionId },
         });
 

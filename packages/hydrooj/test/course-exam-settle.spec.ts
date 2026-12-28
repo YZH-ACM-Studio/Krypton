@@ -44,30 +44,35 @@ describe('course exam settle-on-read', () => {
         const gate = readHydrooj('src/lib/course-exam-gate.ts');
         const hasCompleted = extractExportedFunction(gate, 'hasCompletedCourseExam');
         const completion = extractExportedFunction(gate, 'resolveCourseExamCompletion');
+        const legacy = gate.slice(gate.indexOf('function legacyCourseExamState('), gate.indexOf(completion));
         expect(hasCompleted).to.include('resolveCourseExamCompletion');
         expect(hasCompleted).to.match(/return\s+\w+\.complete/);
         expect(hasCompleted).not.to.include('isCourseExamCompleteFromStatus');
-        expect(completion).to.include('shouldSettleCourseExam');
-        expect(completion).to.include('isCourseExamEnded');
-        expect(completion).to.include('isExamPaperUnstartedClosed');
+        expect(legacy).to.include('shouldSettleCourseExam(');
+        expect(legacy).to.include('isCourseExamEnded(');
+        expect(legacy).to.include('isExamPaperUnstartedClosed(');
         expect(completion).not.to.include('enterAllowed');
-        expect(completion).to.include('started');
-        expect(completion).to.include('hasPids');
+        expect(legacy).to.include('started');
+        expect(legacy).to.include('hasPids');
+        expect(completion).to.include('legacyCourseExamState(current, latest, now)');
         expect(completion).to.include('finalizePaperForUser');
-        expect(completion).to.include("await import('../handler/paper')");
+        expect(completion).to.include("require('../handler/paper')");
         expect(completion).to.include('stage=settle-on-read');
     });
 
-    it('settles only through finalizePaperForUser after re-reading paperFinalizedAt', () => {
+    it('settles only through finalizePaperForUser after rechecking the attempt under the participant lock', () => {
         const gate = readHydrooj('src/lib/course-exam-gate.ts');
         const complete = readHydrooj('src/lib/course-exam-complete.ts');
         const completion = extractExportedFunction(gate, 'resolveCourseExamCompletion');
-        const statusAt = completion.indexOf('contest.getStatus');
-        const finalizedAt = completion.indexOf('paperFinalizedAt');
-        const finalizeAt = completion.indexOf('finalizePaperForUser');
-        expect(statusAt).to.be.at.least(0);
-        expect(finalizedAt).to.be.greaterThan(statusAt);
-        expect(finalizeAt).to.be.greaterThan(finalizedAt);
+        const lockAt = completion.indexOf('return withLegacyExamParticipant(');
+        const statusAt = completion.indexOf('contest.getStatus', lockAt);
+        const recheckAt = completion.indexOf('isSameExamAttempt(tsdoc, latest)');
+        const finalizeAt = completion.indexOf('await finalizePaperForUser(');
+        expect(lockAt).to.be.at.least(0);
+        expect(statusAt).to.be.greaterThan(lockAt);
+        expect(recheckAt).to.be.greaterThan(statusAt);
+        expect(finalizeAt).to.be.greaterThan(recheckAt);
+        expect(gate).to.include('finalized: isExamPaperFinalized(tsdoc)');
         expect(completion).not.to.include('setStatus');
         expect(completion).not.to.include('updateStatus');
         expect(completion).not.to.match(/try\s*\{[\s\S]*finalizePaperForUser[\s\S]*catch/);

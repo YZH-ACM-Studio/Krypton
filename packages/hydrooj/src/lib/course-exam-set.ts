@@ -7,13 +7,17 @@ import * as contest from '../model/contest';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import { getTeamByMember } from '../model/contest-team';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
-import { handInRound, participantKey, projectParticipantStatus, settleParticipant, settleParticipantRounds, type RoundDoc } from '../model/set-round';
+import { handInRound, listRounds, participantKey, projectParticipantStatus, settleParticipant, type RoundDoc } from '../model/set-round';
 import { courseRoundComplete } from './set-public-score';
 import { withSetParticipantBoundary } from './set-participant-boundary';
 import { createSetPermissionReader } from './set-permissions';
 import { canShowFormalSetScore } from './set-round-score-visible';
 
 const logger = new Logger('course-set-round');
+
+function currentRound(rounds: RoundDoc[]) {
+    return rounds.find((round) => round.state === 'open') ?? rounds.at(-1) ?? null;
+}
 
 export function canShowFormalCourseScore(tdoc: Tdoc, config: SetConfig, round: RoundDoc | null, uid: number, now = new Date()) {
     return canShowFormalSetScore(tdoc, config, round, createSetPermissionReader(tdoc.domainId, uid), now);
@@ -22,7 +26,7 @@ export function canShowFormalCourseScore(tdoc: Tdoc, config: SetConfig, round: R
 /** Course gates and cards read the same whole-round result as the grade book. */
 export async function loadFormalCourseExamState(domainId: string, tid: ObjectId, uid: number, now = new Date()) {
     const { tdoc, config, rounds, chosen, projection } = await settleParticipant(domainId, tid, uid, { now, requirePublished: true });
-    const current = rounds.find((round) => round.state === 'open') ?? rounds.at(-1) ?? null;
+    const current = currentRound(rounds);
     const entry = planRoundEntry(config.settings, { beginAt: tdoc.beginAt, endAt: tdoc.endAt, now }, rounds);
     const fullWindowRequired = current ? config.settings.retake.requireFullWindow : config.settings.personalLimit.requireFullWindow;
     const startUntil = fullWindowRequired && config.settings.personalLimit.hours !== null
@@ -49,27 +53,39 @@ export async function loadFormalCourseExamState(domainId: string, tid: ObjectId,
 }
 
 /** Old privileged and student finalizers close accepted work without reading drafts. */
-export async function finalizeFormalSetForUser(domainId: string, tid: ObjectId, uid: number, forced = false, now = new Date()): Promise<void> {
+export async function finalizeFormalSetForUser(
+    domainId: string, tid: ObjectId, uid: number, forced = false, now = new Date(), markClientFinished?: () => Promise<void>,
+): Promise<void> {
     await withContestTeamReadBoundary(domainId, tid, async () => {
         const tdoc = await contest.get(domainId, tid);
-        const config = readStoredSetConfig(tdoc);
-        if (config.publication !== 'published') throw new ValidationError('contest', null, localizedErrorText`请先发布题目集。`);
+        if (readStoredSetConfig(tdoc).publication !== 'published') throw new ValidationError('contest', null, localizedErrorText`请先发布题目集。`);
         if (isTeamBatchFinalizationPending(tdoc)) throw new ValidationError('contestTeamId');
         const isTeam = getParticipationMode(tdoc) === 'team';
         const team = isTeam ? await getTeamByMember(domainId, tid, uid) : null;
         if (isTeam && !team) throw new ValidationError('contestTeamId');
         const teamId = team?.teamId ?? null;
-        await withSetParticipantBoundary(domainId, tid, participantKey(uid, teamId), async () => {
-            const rounds = await settleParticipantRounds(domainId, tid, uid, teamId, now);
-            const current = rounds.find((round) => round.state === 'open') ?? rounds.at(-1);
+        const key = participantKey(uid, teamId);
+        // The status can refer to the highest scoring round instead of the open one.
+        const expected = currentRound(await listRounds(domainId, tid, key));
+        await withSetParticipantBoundary(domainId, tid, key, async () => {
+            const [live, rounds] = await Promise.all([contest.get(domainId, tid), listRounds(domainId, tid, key)]);
+            const config = readStoredSetConfig(live);
+            if (config.publication !== 'published') throw new ValidationError('contest', null, localizedErrorText`请先发布题目集。`);
+            const current = currentRound(rounds);
+            if (current?._id.toHexString() !== expected?._id.toHexString() || (current && current.startedAt > now)) {
+                logger.warn('Formal finish rejected domain=%s tid=%s uid=%d expected=%s current=%s forced=%s',
+                    domainId, tid, uid, expected?._id, current?._id, forced);
+                throw new ValidationError('roundId', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
+            }
             if (!current) {
                 if (!forced) throw new ValidationError('contest', null, localizedErrorText`请先开始作答。`);
                 logger.info('formal round finalize skipped domain=%s tid=%s uid=%d stage=unstarted forced=true', domainId, tid.toHexString(), uid);
                 return;
             }
-            await handInRound(current, forced ? { ...config.settings, earlyHandIn: true } : config.settings, now, tdoc.endAt);
+            await handInRound(current, forced ? { ...config.settings, earlyHandIn: true } : config.settings, now, live.endAt);
             const projection = await projectParticipantStatus(domainId, tid, uid, teamId);
             await contest.persistSetParticipantStatus(domainId, tid, uid, teamId, projection);
+            await markClientFinished?.();
             logger.info('formal round finalized domain=%s tid=%s uid=%d round=%s forced=%s passed=%s',
                 domainId, tid.toHexString(), uid, current._id.toHexString(), forced,
                 roundPassed(config.settings, projection.score));

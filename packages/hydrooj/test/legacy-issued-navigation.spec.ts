@@ -8,9 +8,12 @@ import { captureLegacyPaper } from '../src/lib/legacy-paper-start';
 global.Hydro ||= { model: {}, module: { hash: {} }, ui: {} } as typeof global.Hydro;
 const domainId = 'course';
 const tid = new ObjectId();
+const originalRoundId = new ObjectId();
 const uid = 42;
 const startAt = new Date(Date.now() - 60_000);
 const clock = { attend: 1, startAt };
+let liveStatus: typeof clock & { examPaperPids?: number[]; examAttemptsUsed?: number; examJournalAfter?: ObjectId } = clock;
+const submissions: Document[] = [];
 const archive = new Map<string, Document>();
 const reads: { ids: string[]; content: boolean }[] = [];
 const recordQueries: Document[] = [];
@@ -35,7 +38,11 @@ function cursor(rows: Document[] = []) {
 
 function collection(name: string) {
     return {
-        async findOne() { return null; },
+        async findOne(filter: Document) {
+            if (name !== 'contest.rounds') return null;
+            assert.deepEqual(filter, { _id: originalRoundId, domainId, tid, participantKey: `u:${uid}` });
+            return { ...filter, paperPids: issued.issuedPaperPids, issuedStatements: issued.issuedStatements };
+        },
         find(filter: Document, { projection }: { projection?: Document } = {}) {
             if (name !== 'contest.issuedStatements') return cursor();
             assert.equal(filter.domainId, domainId);
@@ -57,7 +64,12 @@ function collection(name: string) {
 
 const problem = {
     PROJECTION_CONTEST_LIST: ['docId', 'pid', 'title'],
-    async get(_domain: string, pid: number) { return question(pid); },
+    inc: async () => {},
+    PROJECTION_LIST: ['domainId', 'docId', 'pid', 'title', 'problemKind'],
+    async get(_domain: string, pid: number, fields?: string[]) {
+        const row = question(pid);
+        return fields ? Object.fromEntries(Object.entries(row).filter(([field]) => fields.includes(field))) : row;
+    },
     async getList(_domain: string, pids: number[], _hidden: boolean, _throw: boolean, fields: string[], byIdOnly = false) {
         return Object.fromEntries(pids.flatMap((pid) => {
             const row = Object.fromEntries(Object.entries(question(pid)).filter(([field]) => fields.includes(field)));
@@ -72,29 +84,42 @@ const document = {
     TYPE_CONTEST: 30, getMulti: () => cursor(),
     collStatus: {
         async findOne(filter: Document) {
-            assert.deepEqual(filter, { domainId, docType: 30, docId: tid, uid, startAt });
+            assert.deepEqual(filter, { domainId, docType: 30, docId: tid, uid, startAt: liveStatus.startAt });
             return { ...issued, ...(tdoc.examPaperQuotas ? { examPaperPids: issued.issuedPaperPids } : {}) };
         },
     },
 };
 const contest = {
     getParticipationMode: () => 'individual', usesAcmScoring: () => false, homeworkStartRequired: () => false,
-    isNotStarted: () => false, isDone: () => false, isOngoing: () => true, isClientRequired: () => false,
-    getStatus: async () => clock, getMulti: () => cursor(), getMultiClarification: async () => [], get: async () => tdoc,
+    isNotStarted: () => false, isDone: () => tdoc.endAt <= new Date(), isOngoing: () => tdoc.endAt > new Date(), isClientRequired: () => false,
+    getStatus: async () => liveStatus, getMulti: () => cursor(), getMultiClarification: async () => [], get: async () => tdoc,
+    updateStatus: async () => {},
+    requirePublishedForStudent: () => {}, studentRecordHitsContestScope: async () => true,
     canShowSelfRecordForUser: async () => true, canShowRecordForUser: async () => true,
     canShowScoreboardForUser: async () => false, applyProjection: async (_doc: Tdoc, row: Document) => row,
 };
 const models: Record<string, object> = {
     contest, document, problem,
+    'set-round': { readParticipantPaper: async () => tdoc.pids },
+    domain: { incUserInDomain: async () => {} },
     user: { getById: async (_domain: string, id: number) => ({ _id: id }), getList: async () => ({}) },
     discussion: { count: async () => 0 }, solution: { count: async () => 0 }, training: { getMulti: () => cursor() },
     system: { get: () => 20 },
     record: {
+        async add(_domain: string, pid: number, actor: number, _lang: string, code: string, _judge: boolean, options: Document) {
+            submissions.push({ pid, actor, code, ...options });
+            return new ObjectId();
+        },
         STAT_QUERY: {}, PROJECTION_LIST: ['pid'], getList: async () => ({}),
+        collHistory: { find: () => cursor() },
+        get: async (_domain: string, rid: ObjectId) => ({
+            _id: rid, contest: tid, uid, domainId, pid: 11, lang: 'cpp', code: 'int main() {}',
+            ...(tdoc.setConfig ? { setRoundId: originalRoundId } : {}),
+        }),
         RECORD_GENERATE: new ObjectId(), RECORD_PRETEST: new ObjectId(), RECORD_VERIFY: new ObjectId(),
         getMulti(_domain: string, query: Document) {
             recordQueries.push(query);
-            return cursor(query.pid ? [{ _id: new ObjectId(), contest: tid, uid, domainId, pid: query.pid }] : []);
+            return cursor(typeof query.pid === 'number' ? [{ _id: new ObjectId(), contest: tid, uid, domainId, pid: query.pid }] : []);
         },
     },
 };
@@ -120,7 +145,7 @@ Module._load = function stub(request: string, parent: NodeModule, isMain: boolea
     if (handlers.has(parent?.filename)) {
         if (request === './discussion') return { DiscussionDetailHandler: class {} };
         if (request === './problem-reference' || request === '../service/vigil-bridge') return {};
-        if (request.startsWith('../model/') && !['builtin', 'setting', 'problem-access'].includes(request.slice(9))) {
+        if (request.startsWith('../model/') && !['builtin', 'setting', 'problem-access', 'contest-team-gate'].includes(request.slice(9))) {
             return { __esModule: true, default: {} };
         }
     }
@@ -130,7 +155,8 @@ after(() => { Module._load = load; });
 
 const { ContestDetailHandler, ContestProblemListHandler } = require('../src/handler/contest');
 const { ProblemDetailHandler, ProblemSubmitHandler } = require('../src/handler/problem');
-const { RecordListHandler } = require('../src/handler/record');
+Object.assign(require('../src/model/setting').langs, { cpp: { display: 'C++' } });
+const { RecordDetailHandler, RecordListHandler } = require('../src/handler/record');
 const paper = require('../src/handler/paper');
 const routes: Record<string, new () => Document> = {};
 before(() => paper.apply({
@@ -138,33 +164,109 @@ before(() => paper.apply({
     Connection() {}, inject() {},
 }));
 
-async function issueAndReorder(rule = 'oi', draw = false) {
+async function issueAndReorder(rule = 'oi', draw = false, pids = [11, 12]) {
     archive.clear();
+    liveStatus = clock;
+    submissions.length = 0;
     recordQueries.length = 0;
     edited = false;
     tdoc = {
-        _id: tid, domainId, docType: 30, docId: tid, rule, owner: 8, pids: [11, 12], title: '试卷', content: '',
+        _id: tid, domainId, docType: 30, docId: tid, rule, owner: 8, pids, title: '试卷', content: '',
         attend: 1, duration: 1, beginAt: new Date(+startAt - 1_000), endAt: new Date(+startAt + 3_600_000),
         hintOverrides: { 11: 'off' }, ...(draw ? { examPaperQuotas: { programming: 1 } } : {}),
     };
     issued = await captureLegacyPaper(domainId, tdoc, draw ? [11] : tdoc.pids);
     reads.length = 0;
     edited = true;
-    tdoc.pids = [12, 11];
+    tdoc.pids = [...pids].reverse();
 }
 
 function page(Handler: new () => Document) {
     return Object.assign(new Handler(), {
-        tdoc, tsdoc: { ...clock }, user: {
+        tdoc, tsdoc: { ...liveStatus }, user: {
             _id: uid, own: (): boolean => false, hasPriv: () => false,
             hasPerm: (perm: bigint) => perm === builtin.PERM.PERM_SUBMIT_PROBLEM || perm === builtin.PERM.PERM_ATTEND_CONTEST,
         },
         domain: { _id: domainId }, request: { method: 'get', json: false }, response: { body: {} as Document },
-        UiContext: {}, ctx: { parallel: async () => {} }, args: {}, url: (name: string) => name,
+        UiContext: {}, ctx: { parallel: async () => {} }, args: {}, url: (name: string) => name, translate: (text: string) => text,
     });
 }
 
 describe('issued paper navigation after a legacy reorder', () => {
+    async function startExam(draw = false) {
+        await issueAndReorder('exam', draw);
+        Object.assign(tdoc, { examPassScore: 60, examAttemptLimit: 2, endAt: new Date(+startAt + 7_200_000) });
+        if (draw) liveStatus = { ...clock, examPaperPids: [11] };
+    }
+
+    function retakeExam() {
+        liveStatus = { ...liveStatus, startAt: new Date(+startAt + 30_000), examAttemptsUsed: 1, examJournalAfter: new ObjectId() };
+    }
+
+    async function openExamQuestion(Handler: new () => Document, examAttempt?: string) {
+        const handler = page(Handler);
+        Object.assign(handler.request, { query: { tid: String(tid), examAttempt } });
+        await handler._prepare(domainId, 11, tid);
+        if (handler instanceof ProblemSubmitHandler) await handler.prepare(domainId, tid);
+        await handler.get(domainId, tid);
+        return handler.response.body;
+    }
+
+    async function prepareExamPost(examAttempt?: string) {
+        const handler = page(ProblemSubmitHandler);
+        Object.assign(handler.request, { method: 'post', query: { tid: String(tid), examAttempt } });
+        handler.limitRate = async () => {};
+        await handler._prepare(domainId, 11, tid);
+        await handler.prepare(domainId, tid);
+        return handler;
+    }
+
+    async function postExamCode(examAttempt?: string) {
+        const handler = await prepareExamPost(examAttempt);
+        await handler.post(domainId, 'cpp', 'int main() {}', false, [], tid);
+    }
+
+    it('binds standalone exam question and submit pages to the same displayed attempt', async () => {
+        await startExam(true);
+        const detail = await openExamQuestion(ProblemDetailHandler);
+        const submit = await openExamQuestion(ProblemSubmitHandler, detail.examAttempt);
+        assert.equal(detail.examAttempt, `${+startAt}.0`);
+        assert.equal(submit.examAttempt, detail.examAttempt);
+    });
+
+    it('rejects a stale standalone exam link and submission after drawing the same question again', async () => {
+        await startExam(true);
+        const first = await openExamQuestion(ProblemSubmitHandler);
+        retakeExam();
+        const current = await openExamQuestion(ProblemSubmitHandler);
+        assert.equal(current.pdoc.content, first.pdoc.content);
+        const changed = (error: unknown) => error instanceof ValidationError && error.params[0] === 'round';
+        for (const stale of [first.examAttempt, `${+liveStatus.startAt}.0`, '']) {
+            await assert.rejects(postExamCode(stale), changed);
+            await assert.rejects(openExamQuestion(ProblemSubmitHandler, stale), changed);
+        }
+        assert.equal(submissions.length, 0);
+        await postExamCode(current.examAttempt);
+        assert.equal(submissions.length, 1);
+        assert.equal(submissions[0].contest, tid);
+    });
+
+    it('accepts a standalone exam submission from a legacy page without an attempt parameter', async () => {
+        await startExam();
+        await postExamCode();
+        assert.equal(submissions.length, 1);
+    });
+
+    it('rechecks a tagged standalone exam self-test when a retake starts after request preparation', async () => {
+        await startExam();
+        const first = await openExamQuestion(ProblemSubmitHandler);
+        const handler = await prepareExamPost(first.examAttempt);
+        retakeExam();
+        await assert.rejects(handler.post(domainId, 'cpp', 'int main() {}', true, ['42'], tid),
+            (error: unknown) => error instanceof ValidationError && error.params[0] === 'round');
+        assert.equal(submissions.length, 0);
+    });
+
     [['browser', 'oi'], ['client', 'oi'], ['client', 'exam']].forEach(([mode, rule]) => {
         it(`uses the original letters and titles in the ${mode} ${rule} list without publishing statements`, async () => {
             await issueAndReorder(rule);

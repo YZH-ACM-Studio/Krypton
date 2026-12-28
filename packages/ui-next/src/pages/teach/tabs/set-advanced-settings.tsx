@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   deadlineMode,
   disabledDraw,
@@ -35,6 +35,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { DangerPanel, SharePanel, useWorkbenchDirty } from '../settings-kit';
 import { TeachCollaboratorsPanel } from '../teach-collab-panel';
 import type { TeachWorkbenchPayload } from '../model';
+import { WorkbenchSaveContext } from '../workbench-save';
 import {
   CONTEST_KEYS,
   CONTEST_LABELS,
@@ -310,6 +311,7 @@ export function LegacyExamDeadline({
   const [tiers, setTiers] = useState<LateTier[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const workbenchSave = useContext(WorkbenchSaveContext);
   const [version, reload] = useState(0);
   const dirty = saved !== null && JSON.stringify([late, tiers]) !== JSON.stringify([saved.late, tiersOf(saved)]);
   const { guardDialog } = useUnsavedChangesGuard(dirty || busy);
@@ -334,13 +336,14 @@ export function LegacyExamDeadline({
     };
   }, [url, version]);
   async function save() {
-    if (!saved || busy) return;
+    if (!saved || busy || workbenchSave?.paused) return;
     const cutoffError = validateDeadlineCutoff(late, saved.beginAt, saved.endAt);
     if (cutoffError) {
       setError(cutoffError);
       return;
     }
     setBusy(true);
+    const finishSave = workbenchSave?.begin();
     try {
       const result = readLegacyDeadline(
         await postJson(url, { expectedRevision: saved.revision, late: deadlineWithTiers(late, tiers) }, '保存失败'),
@@ -353,6 +356,7 @@ export function LegacyExamDeadline({
     } catch (cause) {
       setError(errorText(cause));
     } finally {
+      finishSave?.();
       setBusy(false);
     }
   }
@@ -557,6 +561,8 @@ export function SetAdvancedSettings({
   const [category, setCategory] = useState<Category>('basic');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const workbenchSave = useContext(WorkbenchSaveContext);
+  const autosavePaused = workbenchSave?.paused;
   const [loadAttempt, setLoadAttempt] = useState(0);
   const activeRequest = useRef(false);
   const clearPointsRevision = useRef<number | null>(null);
@@ -618,7 +624,7 @@ export function SetAdvancedSettings({
     const initial = loadedRef.current;
     const snapshot = draftRef.current;
     const deadline = deadlineRef.current;
-    if (!initial || !snapshot || activeRequest.current) return;
+    if (!initial || !snapshot || activeRequest.current || autosavePaused) return;
     if (
       snapshot.settings.personalLimit.hours !== null &&
       !isPositiveSafeIntMinutes(personalLimitMinutesOf(snapshot.settings.personalLimit.hours))
@@ -646,6 +652,7 @@ export function SetAdvancedSettings({
     const sent = JSON.stringify(snapshot);
     const sentDeadline = commitDeadline ? JSON.stringify(deadline) : null;
     activeRequest.current = true;
+    const finishSave = workbenchSave?.begin();
     setSaving(true);
     setError(null);
     if (commitDeadline) setDeadlineError(null);
@@ -715,6 +722,7 @@ export function SetAdvancedSettings({
         else setError(errorText(caught));
       }
     } finally {
+      finishSave?.();
       activeRequest.current = false;
       if (mounted.current) setSaving(false);
     }
@@ -723,12 +731,12 @@ export function SetAdvancedSettings({
   const saveRef = useRef(save);
   saveRef.current = save;
   useEffect(() => {
-    if (!dirty || saving || error || draftIssue) return;
+    if (!dirty || saving || error || draftIssue || autosavePaused) return;
     const timer = window.setTimeout(() => {
       void saveRef.current();
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [dirty, fingerprint, saving, error, draftIssue]);
+  }, [dirty, fingerprint, saving, error, draftIssue, autosavePaused]);
 
   if (!loaded || !draft) {
  return (

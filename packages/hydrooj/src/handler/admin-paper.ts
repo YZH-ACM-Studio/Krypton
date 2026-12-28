@@ -128,6 +128,7 @@ class ForceSubmitHandler extends AdminPaperHandler {
     @param('tid', Types.ObjectId)
     @param('uid', Types.Int)
     async post({ domainId }: { domainId: string }, tid: ObjectId, uid: number) {
+        const requestedAt = new Date();
         const tdoc = await contest.get(domainId, tid);
         if (!tdoc) throw new NotFoundError(localizedErrorText`Contest`);
         // 复用 finalize 主路径（PLAN P3.2）：此前这里是它的复制品，且
@@ -136,6 +137,7 @@ class ForceSubmitHandler extends AdminPaperHandler {
         // raw+parse、附带 objective draft 判分与 contest.updateStatus。
         const rids = await finalizePaperForUser(domainId, tid, uid, {
             tdoc,
+            requestedAt,
             meta: { proctorForced: true, forcedBy: this.user._id },
         });
         await OplogModel.log(this, 'paper.force_submit', { tid, uid, count: rids.length });

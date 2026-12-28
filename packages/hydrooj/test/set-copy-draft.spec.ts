@@ -527,4 +527,66 @@ describe('SetDraftCreateHandler copy sanitization, ready gate, and setPoints cle
         assert.equal(addDraftCount, 0);
         assert.equal(editedPatches.length, 0);
     });
+
+    it('A77: direct copy via /teach/draft preserves immediate objective feedback from a configured contest while new drafts default to after_deadline', async () => {
+        problems.set(1, {
+            domainId: DOMAIN,
+            docType: 10,
+            docId: 1,
+            pid: 'P1',
+            title: '客观题样例',
+            owner: OWNER,
+            hidden: false,
+            problemKind: 'single',
+        });
+        const freshContest = createDraftConfig('contest');
+        assert.deepEqual(freshContest.settings.feedback.objective, { when: 'after_deadline', reveal: 'full' });
+
+        const sourceId = new ObjectId();
+        const immediateConfig = {
+            ...freshContest,
+            publication: 'published' as const,
+            revision: 3,
+            settings: {
+                ...freshContest.settings,
+                feedback: {
+                    ...freshContest.settings.feedback,
+                    objective: { when: 'immediate' as const, reveal: 'full' as const },
+                    gradesReleased: true,
+                },
+            },
+        };
+        contests.set(sourceId.toHexString(), {
+            domainId: DOMAIN,
+            docType: 30,
+            _id: sourceId,
+            docId: sourceId,
+            owner: OWNER,
+            rule: 'contest',
+            title: '即时反馈比赛',
+            content: '',
+            pids: [1],
+            setConfig: immediateConfig,
+            schoolShared: { sharedBy: OWNER, sharedAt: new Date('2026-10-01T00:00:00.000Z'), schoolIds: [SCHOOL_A] },
+        });
+
+        const adminRoute = routeNamed('set_draft_create');
+        const handler = new adminRoute.HandlerClass();
+        const actor = makeActor(COPIER_A);
+        const origHasPriv = actor.hasPriv;
+        actor.hasPriv = (...wanted: number[]) => wanted.includes(PRIV.PRIV_EDIT_SYSTEM) || origHasPriv(...wanted);
+        handler.user = actor;
+        handler.domain = { _id: DOMAIN };
+        await handler.post({ kind: 'contest', title: '比赛复制件', sourceId: sourceId.toHexString() });
+
+        assert.equal(editedPatches.length, 1);
+        const copiedConfig = editedPatches[0].patch.setConfig as import('@hydrooj/common').SetConfig;
+        assert.deepEqual(copiedConfig.settings.feedback.objective, { when: 'immediate', reveal: 'full' });
+        assert.equal(copiedConfig.settings.feedback.gradesReleased, false);
+        // Legacy ACM contest copy also keeps immediate objective feedback.
+        const legacyCopied = copiedDraftUpdate({ rule: 'acm', pids: [1] }, 'contest');
+        assert.deepEqual(legacyCopied.setConfig.settings.feedback.objective, { when: 'immediate', reveal: 'full' });
+        // Source remains untouched.
+        assert.equal(immediateConfig.settings.feedback.gradesReleased, true);
+    });
 });

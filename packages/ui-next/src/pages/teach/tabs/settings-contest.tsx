@@ -1,4 +1,12 @@
-import { parseExamAttemptLimit, parseExamPassScore, type TeachTab, type TeachType } from '@hydrooj/common';
+import {
+  parseExamAttemptLimit,
+  parseExamPassScore,
+  planPostEndAccessPatch,
+  resolvePostEndAccess,
+  type PostEndAccessMode,
+  type TeachTab,
+  type TeachType,
+} from '@hydrooj/common';
 import { useEffect, useId, useMemo, useRef, useState, type ReactElement } from 'react';
 import { TimeWindowField, timeWindowErrors, timeWindowFromIso, timeWindowHours, type TimeWindowValue } from '@/components/teach/time-window-field';
 import { MarkdownEditor } from '@/components/markdown-renderer';
@@ -8,6 +16,7 @@ import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { toast } from '@/components/ui/toast';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { useBootstrap } from '@/lib/bootstrap';
@@ -33,11 +42,11 @@ const LOCK_BLOCKS_PERSONAL = '已经设了封榜，不能再设个人限时。';
 const PERSONAL_BLOCKS_LOCK = '已经设了个人限时，不能封榜。';
 const LOCK_CONFLICT = '封榜和个人限时不能同时设置。';
 const LOCK_INVALID = '封榜必须是 1 以上的整数分钟';
-const VIEW_LABEL = '允许查看题目';
-const VIEW_DESCRIPTION = '结束后学生还能打开题面。';
-const PRACTICE_LABEL = '允许补题';
-const PRACTICE_DESCRIPTION = '结束后继续提交，记作补题，不进正式榜单。';
-const PRACTICE_BLOCKED = '先允许查看题目';
+const BUFFER_INVALID = '考后封锁与缓冲时长必须是非负整数分钟。';
+const VIRTUAL_LABEL = '允许虚拟参赛';
+const VIRTUAL_DESCRIPTION = '结束后允许学生发起虚拟参赛。';
+const PRINT_LABEL = '允许打印';
+const PRINT_DESCRIPTION = '允许参赛者在比赛中提交打印请求。';
 const CODE_LABEL = '允许查看他人代码';
 const CODE_DESCRIPTION = '结束后能看到其他人的提交代码。';
 const BOARD_LABEL = '赛后保持榜单隐藏';
@@ -74,8 +83,11 @@ interface SettingsDraft {
   allowPostContestView: boolean | null;
   allowPostContestPractice: boolean | null;
   allowPostContestSubmit: boolean | null;
+  allowVirtual: boolean | null;
   allowViewCode: boolean;
+  allowPrint: boolean;
   keepScoreboardHidden: boolean;
+  clientBlockAfterText: string;
   maintainer: number[];
 }
 
@@ -83,6 +95,7 @@ interface FieldErrors {
   lock: string | null;
   pass: string | null;
   attempt: string | null;
+  buffer: string | null;
 }
 
 const DRAFT_KEYS = [
@@ -97,12 +110,15 @@ const DRAFT_KEYS = [
   'allowPostContestView',
   'allowPostContestPractice',
   'allowPostContestSubmit',
+  'allowVirtual',
   'allowViewCode',
+  'allowPrint',
   'keepScoreboardHidden',
+  'clientBlockAfterText',
   'maintainer',
 ] as const satisfies ReadonlyArray<keyof SettingsDraft>;
 
-const EMPTY_FIELD_ERRORS: FieldErrors = { lock: null, pass: null, attempt: null };
+const EMPTY_FIELD_ERRORS: FieldErrors = { lock: null, pass: null, attempt: null, buffer: null };
 
 function contestKind(type: TeachType): ContestTeachType | null {
   if (type === 'exam' || type === 'acm' || type === 'oi') return type;
@@ -189,8 +205,11 @@ function draftFromState(state: ContestFormState, configured = false): SettingsDr
     allowPostContestView: state.allowPostContestView,
     allowPostContestPractice: state.allowPostContestPractice,
     allowPostContestSubmit: state.allowPostContestSubmit,
+    allowVirtual: state.allowVirtual,
     allowViewCode: state.allowViewCode,
+    allowPrint: state.allowPrint,
     keepScoreboardHidden: state.keepScoreboardHidden,
+    clientBlockAfterText: String(state.vigil.clientLoginBlockAfterMinutes),
     maintainer: state.maintainer.slice(),
   };
 }
@@ -265,12 +284,28 @@ function personalHoursFrom(raw: string): number | null {
   return minutes / 60;
 }
 
-function fieldErrorsOf(draft: SettingsDraft, type: ContestTeachType, fullScore: number | null): FieldErrors {
-  const errors: FieldErrors = { lock: null, pass: null, attempt: null };
+function bufferFromText(raw: string): { value: number | null; error: string | null } {
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) return { value: null, error: BUFFER_INVALID };
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 0) return { value: null, error: BUFFER_INVALID };
+  return { value, error: null };
+}
+
+function fieldErrorsOf(
+  draft: SettingsDraft,
+  type: ContestTeachType,
+  fullScore: number | null,
+  clientRequired: boolean,
+): FieldErrors {
+  const errors: FieldErrors = { lock: null, pass: null, attempt: null, buffer: null };
   if (showsLock(type)) {
     const lock = lockFromText(draft.lockText);
     if (lock.error) errors.lock = lock.error;
     else if (lock.value !== null && textFilled(draft.time.personalMinutes)) errors.lock = LOCK_CONFLICT;
+    if (clientRequired) {
+      errors.buffer = bufferFromText(draft.clientBlockAfterText).error;
+    }
   }
   if (type === 'exam') {
     const pass = passFromText(draft.passText, fullScore);
@@ -282,7 +317,7 @@ function fieldErrorsOf(draft: SettingsDraft, type: ContestTeachType, fullScore: 
 }
 
 function hasFieldErrors(errors: FieldErrors): boolean {
-  return errors.lock !== null || errors.pass !== null || errors.attempt !== null;
+  return errors.lock !== null || errors.pass !== null || errors.attempt !== null || errors.buffer !== null;
 }
 
 function settingsPatch(
@@ -290,11 +325,13 @@ function settingsPatch(
   draft: SettingsDraft,
   type: ContestTeachType,
   fullScore: number | null,
-): Partial<ContestFormState> {
-  const errors = fieldErrorsOf(draft, type, fullScore);
+  clientRequired: boolean,
+): { patch: Partial<ContestFormState>; clientBlockAfterMinutes?: number } {
+  const errors = fieldErrorsOf(draft, type, fullScore, clientRequired);
   if (timeInvalid(draft.time) || hasFieldErrors(errors)) throw new TypeError('teach_settings_invalid');
   // Only apply the teacher's edits to the fresh form fetched just before saving.
   const patch: Partial<ContestFormState> = {};
+  let clientBlockAfterMinutes: number | undefined;
   if (draft.title !== base.title) patch.title = draft.title;
   if (draft.content !== base.content) patch.content = draft.content;
   if (type === 'oi' && draft.rule !== base.rule) patch.rule = draft.rule;
@@ -305,15 +342,20 @@ function settingsPatch(
     patch.windowHours = windowHoursFrom(draft.time);
   }
   if (draft.time.personalMinutes !== base.time.personalMinutes) patch.personalHours = personalHoursFrom(draft.time.personalMinutes);
-  if (draft.allowPostContestView !== base.allowPostContestView) patch.allowPostContestView = draft.allowPostContestView;
   if (showsLock(type)) {
     if (draft.lockText !== base.lockText) patch.lockMinutes = lockFromText(draft.lockText).value;
-    if (draft.allowPostContestPractice !== base.allowPostContestPractice || draft.allowPostContestSubmit !== base.allowPostContestSubmit) {
-      patch.allowPostContestPractice = draft.allowPostContestPractice;
-      patch.allowPostContestSubmit = draft.allowPostContestSubmit;
-    }
+    if (draft.allowPostContestView !== base.allowPostContestView) patch.allowPostContestView = draft.allowPostContestView;
+    if (draft.allowPostContestPractice !== base.allowPostContestPractice) patch.allowPostContestPractice = draft.allowPostContestPractice;
+    if (draft.allowPostContestSubmit !== base.allowPostContestSubmit) patch.allowPostContestSubmit = draft.allowPostContestSubmit;
+    if (draft.allowVirtual !== base.allowVirtual) patch.allowVirtual = draft.allowVirtual;
     if (draft.allowViewCode !== base.allowViewCode) patch.allowViewCode = draft.allowViewCode;
+    if (draft.allowPrint !== base.allowPrint) patch.allowPrint = draft.allowPrint;
     if (draft.keepScoreboardHidden !== base.keepScoreboardHidden) patch.keepScoreboardHidden = draft.keepScoreboardHidden;
+    if (clientRequired && draft.clientBlockAfterText !== base.clientBlockAfterText) {
+      const parsedBuffer = bufferFromText(draft.clientBlockAfterText);
+      if (parsedBuffer.value === null) throw new TypeError('teach_settings_invalid');
+      clientBlockAfterMinutes = parsedBuffer.value;
+    }
   }
   if (type === 'exam') {
     if (draft.examShowVerdict !== base.examShowVerdict) patch.examShowVerdict = draft.examShowVerdict;
@@ -323,7 +365,7 @@ function settingsPatch(
       patch.examAttemptLimit = pass.value === null ? null : attemptFromText(draft.attemptText).value;
     }
   }
-  return patch;
+  return { patch, ...(clientBlockAfterMinutes !== undefined ? { clientBlockAfterMinutes } : {}) };
 }
 
 function FieldAlert({ message }: { message: string | null | undefined }): ReactElement | null {
@@ -425,17 +467,28 @@ function SettingsContestForm({
   const locale = useBootstrap().locale;
   const { save, reload } = useLegacySnapshot();
   const { setTabDirty } = useWorkbenchDirty();
+  const clientRequired = !configured && (snapshot.state.participationMode === 'team' || snapshot.state.vigil.entryMode === 'client_required');
   const fullScore = paperFullScore(paperFromPayload(payload.paper, payload.container));
   const dirtyCount = countChangedKeys(comparableSettings(base), comparableSettings(draft), DRAFT_KEYS);
   const { guardDialog } = useUnsavedChangesGuard(dirtyCount > 0);
   const timeErrors = showErrors ? timeWindowErrors(draft.time) : undefined;
-  const fieldErrors = showErrors ? fieldErrorsOf(draft, kind, fullScore) : EMPTY_FIELD_ERRORS;
+  const fieldErrors = showErrors ? fieldErrorsOf(draft, kind, fullScore, clientRequired) : EMPTY_FIELD_ERRORS;
   const lockActive = lockFromText(draft.lockText).value !== null;
   const personalActive = textFilled(draft.time.personalMinutes);
   const lockDisablesPersonal = showsLock(kind) && lockActive && !personalActive;
   const personalDisablesLock = showsLock(kind) && personalActive && !lockActive;
-  const viewOn = draft.allowPostContestView !== false;
-  const practiceOn = draft.allowPostContestPractice !== false && draft.allowPostContestSubmit !== false;
+  const baseAccess = resolvePostEndAccess({
+    practiceKind: 'contest_correction',
+    allowPostContestView: base.allowPostContestView,
+    allowPostContestPractice: base.allowPostContestPractice,
+    allowPostContestSubmit: base.allowPostContestSubmit,
+  });
+  const currentAccess = resolvePostEndAccess({
+    practiceKind: 'contest_correction',
+    allowPostContestView: draft.allowPostContestView,
+    allowPostContestPractice: draft.allowPostContestPractice,
+    allowPostContestSubmit: draft.allowPostContestSubmit,
+  });
   const passEntered = textFilled(draft.passText);
   const ruleChoices = kind === 'oi' ? oiRuleChoices(snapshot.state.rule) : [];
 
@@ -480,18 +533,22 @@ function SettingsContestForm({
     setDraft((current) => ({ ...current, [key]: value }));
   }
 
-  function updateView(on: boolean): void {
-    // Closing view only disables the practice switch. The draft flags stay,
-    // so reopening view restores the switch and a save does not rewrite them.
-    update('allowPostContestView', on);
-  }
-
-  function updatePractice(on: boolean): void {
-    if (!viewOn) return;
+  function selectPostEndAccess(target: PostEndAccessMode): void {
+    if (target === baseAccess) {
+      setDraft((current) => ({
+        ...current,
+        allowPostContestView: base.allowPostContestView,
+        allowPostContestPractice: base.allowPostContestPractice,
+        allowPostContestSubmit: base.allowPostContestSubmit,
+      }));
+      return;
+    }
+    const mapped = planPostEndAccessPatch('contest_correction', target);
     setDraft((current) => ({
       ...current,
-      allowPostContestPractice: on,
-      allowPostContestSubmit: on,
+      allowPostContestView: mapped.allowPostContestView,
+      allowPostContestPractice: mapped.allowPostContestPractice ?? null,
+      allowPostContestSubmit: mapped.allowPostContestSubmit ?? null,
     }));
   }
 
@@ -507,7 +564,7 @@ function SettingsContestForm({
       setSaveError(ADVANCED_DIRTY_ERROR);
       return;
     }
-    const errors = fieldErrorsOf(draft, kind, fullScore);
+    const errors = fieldErrorsOf(draft, kind, fullScore, clientRequired);
     if (timeInvalid(draft.time) || hasFieldErrors(errors)) {
       setShowErrors(true);
       return;
@@ -519,7 +576,7 @@ function SettingsContestForm({
     setShowErrors(false);
     try {
       const submitted = cloneSettingsDraft(draft);
-      const patch = settingsPatch(base, submitted, kind, fullScore);
+      const { patch, clientBlockAfterMinutes } = settingsPatch(base, submitted, kind, fullScore, clientRequired);
       const outcome = await save((latest) => {
         if (latest.kind !== 'contest') throw new TypeError('teach_snapshot_kind_invalid');
         const state = latest.value.state;
@@ -534,6 +591,9 @@ function SettingsContestForm({
         const body = contestFormBody({
           ...state,
           ...patch,
+          ...(clientBlockAfterMinutes !== undefined
+            ? { vigil: { ...state.vigil, clientLoginBlockAfterMinutes: clientBlockAfterMinutes } }
+            : {}),
           ...(setConfigContest ? { rated: false } : {}),
         });
         if (configured) {
@@ -688,42 +748,84 @@ function SettingsContestForm({
           </div>
         </Panel>
       ) : null}
-      {!configured ? <Panel title={kind === 'exam' ? '结束以后' : '赛后'}>
+      {!configured && showsLock(kind) ? <Panel title="截止与赛后">
         <div className="divide-y divide-line-subtle">
-          <SwitchRow
-            id={`${fieldId}-view`}
-            label={VIEW_LABEL}
-            description={VIEW_DESCRIPTION}
-            checked={viewOn}
-            onCheckedChange={updateView}
-          />
-          {showsLock(kind) ? (
-            <>
-              <SwitchRow
-                id={`${fieldId}-practice`}
-                label={PRACTICE_LABEL}
-                description={PRACTICE_DESCRIPTION}
-                checked={practiceOn}
-                disabled={!viewOn}
-                disabledReason={PRACTICE_BLOCKED}
-                onCheckedChange={updatePractice}
-              />
-              <SwitchRow
-                id={`${fieldId}-code`}
-                label={CODE_LABEL}
-                description={CODE_DESCRIPTION}
-                checked={draft.allowViewCode}
-                onCheckedChange={(next) => update('allowViewCode', next)}
-              />
-              {!configured ? <SwitchRow
-                id={`${fieldId}-board`}
-                label={BOARD_LABEL}
-                description={BOARD_DESCRIPTION}
-                checked={draft.keepScoreboardHidden}
-                onCheckedChange={(next) => update('keepScoreboardHidden', next)}
-              /> : null}
-            </>
+          {clientRequired ? (
+            <FormField
+              inline
+              className="py-3"
+              label="考后封锁与缓冲（分钟）"
+              htmlFor={`${fieldId}-buffer`}
+              hint="客户端场次的考后封锁与考后缓冲共用同一时长；填 0 表示到点立即解除，不设额外缓冲。"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Input
+                  id={`${fieldId}-buffer`}
+                  type="number"
+                  min={0}
+                  step={1}
+                  className="w-24 shrink-0 tabular"
+                  value={draft.clientBlockAfterText}
+                  invalid={fieldErrors.buffer !== null}
+                  onChange={(event) => update('clientBlockAfterText', event.target.value)}
+                />
+                <span className="shrink-0 text-sm text-fg-muted">分钟</span>
+              </div>
+              <FieldAlert message={fieldErrors.buffer} />
+            </FormField>
           ) : null}
+          <FormField inline className="py-3" label="结束后题目访问" hint="统一控制赛后是否可查看题面与继续自由补题。">
+            <RadioGroup orientation="horizontal" aria-label="结束后题目访问">
+              <RadioGroupItem
+                name={`${fieldId}-post-end-access`}
+                label="禁止查看"
+                checked={currentAccess === 'hidden'}
+                onChange={() => selectPostEndAccess('hidden')}
+              />
+              <RadioGroupItem
+                name={`${fieldId}-post-end-access`}
+                label="仅查看"
+                checked={currentAccess === 'view_only'}
+                onChange={() => selectPostEndAccess('view_only')}
+              />
+              <RadioGroupItem
+                name={`${fieldId}-post-end-access`}
+                label="允许自由补题（不计入正式成绩）"
+                checked={currentAccess === 'practice'}
+                onChange={() => selectPostEndAccess('practice')}
+              />
+            </RadioGroup>
+          </FormField>
+          {snapshot.state.participationMode !== 'team' ? (
+            <SwitchRow
+              id={`${fieldId}-virtual`}
+              label={VIRTUAL_LABEL}
+              description={VIRTUAL_DESCRIPTION}
+              checked={draft.allowVirtual !== false}
+              onCheckedChange={(next) => update('allowVirtual', base.allowVirtual === null && next ? null : next)}
+            />
+          ) : null}
+          <SwitchRow
+            id={`${fieldId}-code`}
+            label={CODE_LABEL}
+            description={CODE_DESCRIPTION}
+            checked={draft.allowViewCode}
+            onCheckedChange={(next) => update('allowViewCode', next)}
+          />
+          <SwitchRow
+            id={`${fieldId}-print`}
+            label={PRINT_LABEL}
+            description={PRINT_DESCRIPTION}
+            checked={draft.allowPrint}
+            onCheckedChange={(next) => update('allowPrint', next)}
+          />
+          <SwitchRow
+            id={`${fieldId}-board`}
+            label={BOARD_LABEL}
+            description={BOARD_DESCRIPTION}
+            checked={draft.keepScoreboardHidden}
+            onCheckedChange={(next) => update('keepScoreboardHidden', next)}
+          />
         </div>
       </Panel> : null}
       <TeachCollaboratorsPanel

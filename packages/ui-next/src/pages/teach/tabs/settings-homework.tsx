@@ -1,12 +1,13 @@
 import type { TeachTab } from '@hydrooj/common';
 import { Plus, X } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactElement } from 'react';
+import { useEffect, useId, useRef, useState, type ReactElement } from 'react';
 import { MarkdownEditor } from '@/components/markdown-renderer';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { toast } from '@/components/ui/toast';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { useBootstrap } from '@/lib/bootstrap';
@@ -31,7 +32,7 @@ import {
   useWorkbenchDirty,
 } from '../settings-kit';
 import { TeachCollaboratorsPanel } from '../teach-collab-panel';
-import { DeadlineModeField, SetAdvancedSettings } from './set-advanced-settings';
+import { SetAdvancedSettings } from './set-advanced-settings';
 
 const LOADING = '正在读取设置。';
 const LOAD_FAILED = '题目集设置没有加载出来。';
@@ -368,8 +369,10 @@ export function SettingsHomeworkTab({
   const titleId = 'homework-settings-title';
   const verdictId = 'homework-settings-verdict';
   const listId = 'homework-settings-list';
+  const lateSwitchId = 'homework-settings-late-switch';
   const lateDateId = 'homework-settings-late-date';
   const lateTimeId = 'homework-settings-late-time';
+  const accessGroupName = useId();
   const homework = snapshot?.kind === 'homework' ? snapshot.value : null;
   const [draft, setDraft] = useState<SettingsDraft | null>(null);
   const [base, setBase] = useState<SettingsDraft | null>(null);
@@ -534,107 +537,142 @@ export function SettingsHomeworkTab({
         <div className="flex min-w-0 flex-col gap-6">
           {draft ? (
             <Panel title="时间" description={configured ? '统一开放与结束时间。' : TIME_DESCRIPTION}>
-              <div className="flex flex-col gap-5">
-                <TimeWindowField
-                  idPrefix="homework-settings"
-                  mode="homework"
-                  showPersonal={!configured}
-                  endLabel="截止"
-                  value={windowOf(draft)}
-                  personalDisabledReason={lateLocksPersonal ? LATE_LOCKS_PERSONAL : null}
-                  errors={issues.length > 0 ? windowErrors : undefined}
-                  onChange={(next) => commit((current) => ({
-                    ...current,
-                    beginDate: next.beginDate,
-                    beginTime: next.beginTime,
-                    deadlineDate: next.endDate,
-                    deadlineTime: next.endTime,
-                    personalMinutes: next.personalMinutes,
-                  }))}
+              <TimeWindowField
+                idPrefix="homework-settings"
+                mode="homework"
+                showPersonal={!configured}
+                endLabel="截止"
+                value={windowOf(draft)}
+                personalDisabledReason={lateLocksPersonal ? LATE_LOCKS_PERSONAL : null}
+                errors={issues.length > 0 ? windowErrors : undefined}
+                onChange={(next) => commit((current) => ({
+                  ...current,
+                  beginDate: next.beginDate,
+                  beginTime: next.beginTime,
+                  deadlineDate: next.endDate,
+                  deadlineTime: next.endTime,
+                  personalMinutes: next.personalMinutes,
+                }))}
+              />
+            </Panel>
+          ) : null}
+          {draft && !configured ? (
+            <Panel title="截止与赛后">
+              <div className="divide-y divide-line-subtle">
+                <div className="pb-3">
+                  <FormField
+                    label="结束后题目访问"
+                    hint={draft.lateOn ? '开启正式迟交时不能同时开启自由补题。' : '自由补题允许学生在截止后继续提交，不计入正式成绩。'}
+                    inline
+                  >
+                    <RadioGroup orientation="horizontal" aria-label="结束后题目访问">
+                      <RadioGroupItem
+                        name={accessGroupName}
+                        label="仅查看"
+                        checked={!draft.practice}
+                        onChange={() => commit((current) => ({ ...current, practice: false }))}
+                      />
+                      <RadioGroupItem
+                        name={accessGroupName}
+                        label="允许自由补题（不计入正式成绩）"
+                        checked={draft.practice}
+                        disabled={draft.lateOn}
+                        onChange={() => commit((current) => ({ ...current, practice: true }))}
+                      />
+                    </RadioGroup>
+                  </FormField>
+                </div>
+                <SwitchRow
+                  id={lateSwitchId}
+                  label="允许正式迟交"
+                  description="在迟交截止前按扣分规则计入正式成绩。"
+                  checked={draft.lateOn}
+                  disabled={personalLocksLate || draft.practice}
+                  disabledReason={
+                    personalLocksLate
+                      ? '已经设置了个人限时，不能同时开启正式迟交。清空个人限时后可开启。'
+                      : draft.practice
+                        ? '已经开启自由补题，不能同时开启正式迟交。请先将结束后题目访问切换为「仅查看」。'
+                        : undefined
+                  }
+                  onCheckedChange={(on) => commit((current) => ({ ...withLate(current, on), ...(on ? { practice: false } : {}) }))}
                 />
-                {!configured ? <div className="divide-y divide-line-subtle border-t border-line-subtle">
-                  <DeadlineModeField
-                    mode={draft.lateOn ? 'late' : draft.practice ? 'practice' : 'off'}
-                    allowLate={!personalLocksLate}
-                    onChange={(mode) => commit((current) => ({ ...withLate(current, mode === 'late'), practice: mode === 'practice' }))}
-                  />
-                  <div className="py-3">
-                    <FormField label="迟交截止" htmlFor={lateDateId} inline>
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <Input
-                          id={lateDateId}
-                          type="date"
-                          aria-label="迟交截止日期"
-                          value={draft.lateDate}
-                          disabled={!draft.lateOn}
-                          invalid={issues.includes(LATE_MISSING) || issues.includes(LATE_ORDER) || issues.includes(LATE_WHOLE_DAY)}
-                          onChange={(event) => commit((current) => ({ ...current, lateDate: event.target.value }))}
-                          className="min-w-0 flex-1"
-                        />
-                        <Input
-                          id={lateTimeId}
-                          type="time"
-                          aria-label="迟交截止时间"
-                          value={draft.lateTime}
-                          disabled={!draft.lateOn}
-                          invalid={issues.includes(LATE_MISSING) || issues.includes(LATE_ORDER) || issues.includes(LATE_WHOLE_DAY)}
-                          onChange={(event) => commit((current) => ({ ...current, lateTime: event.target.value }))}
-                          className="w-28 shrink-0"
-                        />
-                      </div>
-                    </FormField>
-                  </div>
-                  <div className="py-3">
-                    <FormField label="扣分规则" hint={PENALTY_HINT} inline>
-                      <div className="flex flex-col gap-2">
-                        {draft.penaltyRules.map((row) => (
-                          <div key={row.id} className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span className="shrink-0 text-sm text-fg-muted">超过</span>
-                            <Input
-                              type="text"
-                              inputMode="decimal"
-                              aria-label="超过的小时数"
-                              value={row.hours}
-                              disabled={!draft.lateOn}
-                              invalid={issues.includes(HOURS_ERROR) && readHours(row.hours) === null}
-                              onChange={(event) => updateTier(row.id, { hours: event.target.value })}
-                              className="w-20 shrink-0"
-                            />
-                            <span className="shrink-0 text-sm text-fg-muted">小时 → 得分 ×</span>
-                            <Input
-                              type="text"
-                              inputMode="decimal"
-                              aria-label="得分系数"
-                              value={row.coefficient}
-                              disabled={!draft.lateOn}
-                              invalid={issues.includes(COEFFICIENT_ERROR) && readCoefficient(row.coefficient) === null}
-                              onChange={(event) => updateTier(row.id, { coefficient: event.target.value })}
-                              className="w-20 shrink-0"
-                            />
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              iconOnly
-                              aria-label="删除这一档"
-                              disabled={!draft.lateOn}
-                              onClick={() => commit((current) => ({
-                                ...current,
-                                penaltyRules: current.penaltyRules.filter((item) => item.id !== row.id),
-                              }))}
-                            >
-                              <X />
-                            </Button>
-                          </div>
-                        ))}
-                        <Button type="button" variant="ghost" size="sm" disabled={!draft.lateOn} onClick={addTier}>
-                          <Plus />
-                          加一档
-                        </Button>
-                      </div>
-                    </FormField>
-                  </div>
-                </div> : null}
+                <div className="py-3">
+                  <FormField label="迟交截止" htmlFor={lateDateId} inline>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <Input
+                        id={lateDateId}
+                        type="date"
+                        aria-label="迟交截止日期"
+                        value={draft.lateDate}
+                        disabled={!draft.lateOn}
+                        invalid={issues.includes(LATE_MISSING) || issues.includes(LATE_ORDER) || issues.includes(LATE_WHOLE_DAY)}
+                        onChange={(event) => commit((current) => ({ ...current, lateDate: event.target.value }))}
+                        className="min-w-0 flex-1"
+                      />
+                      <Input
+                        id={lateTimeId}
+                        type="time"
+                        aria-label="迟交截止时间"
+                        value={draft.lateTime}
+                        disabled={!draft.lateOn}
+                        invalid={issues.includes(LATE_MISSING) || issues.includes(LATE_ORDER) || issues.includes(LATE_WHOLE_DAY)}
+                        onChange={(event) => commit((current) => ({ ...current, lateTime: event.target.value }))}
+                        className="w-28 shrink-0"
+                      />
+                    </div>
+                  </FormField>
+                </div>
+                <div className="py-3">
+                  <FormField label="扣分规则" hint={PENALTY_HINT} inline>
+                    <div className="flex flex-col gap-2">
+                      {draft.penaltyRules.map((row) => (
+                        <div key={row.id} className="flex min-w-0 flex-wrap items-center gap-2">
+                          <span className="shrink-0 text-sm text-fg-muted">超过</span>
+                          <Input
+                            type="text"
+                            inputMode="decimal"
+                            aria-label="超过的小时数"
+                            value={row.hours}
+                            disabled={!draft.lateOn}
+                            invalid={issues.includes(HOURS_ERROR) && readHours(row.hours) === null}
+                            onChange={(event) => updateTier(row.id, { hours: event.target.value })}
+                            className="w-20 shrink-0"
+                          />
+                          <span className="shrink-0 text-sm text-fg-muted">小时 → 得分 ×</span>
+                          <Input
+                            type="text"
+                            inputMode="decimal"
+                            aria-label="得分系数"
+                            value={row.coefficient}
+                            disabled={!draft.lateOn}
+                            invalid={issues.includes(COEFFICIENT_ERROR) && readCoefficient(row.coefficient) === null}
+                            onChange={(event) => updateTier(row.id, { coefficient: event.target.value })}
+                            className="w-20 shrink-0"
+                          />
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            iconOnly
+                            aria-label="删除这一档"
+                            disabled={!draft.lateOn}
+                            onClick={() => commit((current) => ({
+                              ...current,
+                              penaltyRules: current.penaltyRules.filter((item) => item.id !== row.id),
+                            }))}
+                          >
+                            <X />
+                          </Button>
+                        </div>
+                      ))}
+                      <Button type="button" variant="ghost" size="sm" disabled={!draft.lateOn} onClick={addTier}>
+                        <Plus />
+                        加一档
+                      </Button>
+                    </div>
+                  </FormField>
+                </div>
               </div>
             </Panel>
           ) : null}

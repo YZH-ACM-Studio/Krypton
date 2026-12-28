@@ -688,6 +688,8 @@ export interface Tdoc extends Document {
     exclusive?: boolean;
     clientLoginBlockBeforeMinutes?: number;
     clientLoginBlockAfterMinutes?: number;
+    /** Web-only post-exam buffer in minutes (default 0); client_required uses clientLoginBlockAfterMinutes. */
+    postExamBufferMinutes?: number;
 
     // ── Krypton: live media + recording + 8-class event detection ─────────
     /**

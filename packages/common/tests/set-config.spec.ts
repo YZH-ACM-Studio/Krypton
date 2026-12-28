@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import { describe, it } from 'node:test';
 import type { ProblemKind } from '../problem-kind';
 import {
+    POST_END_ACCESS_MODES,
     SET_CONFIG_TEXT,
     assertCanCreateSetKind,
     assertSetCombination,
@@ -11,6 +12,9 @@ import {
     feedbackSideForProblem,
     parseSetConfig,
     parseSetDrawPools,
+    planPostEndAccessPatch,
+    resolvePostEndAccess,
+    resolvePostEndPracticeKind,
     setDrawShortages,
     formatSetDrawShortages,
     SetDrawShortageError,
@@ -19,6 +23,7 @@ import {
     storedSetConfigOrNull,
     setConfigMessage,
     setCreateKindsAllowed,
+    supportsVirtualContestOption,
     type SetConfig,
     type SetSettings,
 } from '../set-config';
@@ -149,9 +154,11 @@ describe('problem set configuration', () => {
         expect(contest.settings.earlyHandIn).to.equal(false);
         expect(homework.settings.feedback.objective).to.deep.equal({ when: 'after_deadline', reveal: 'full' });
         expect(exam.settings.feedback.objective).to.deep.equal({ when: 'after_deadline', reveal: 'full' });
-        expect(contest.settings.feedback.objective.when).to.equal('immediate');
+        expect(contest.settings.feedback.objective).to.deep.equal({ when: 'after_deadline', reveal: 'full' });
         expect(homework.settings.feedback.code).to.deep.equal({ when: 'immediate', reveal: 'full', afterDeadline: 'same' });
-        expect(exam.settings.feedback.code.when).to.equal('immediate');
+        expect(exam.settings.feedback.code).to.deep.equal({ when: 'immediate', reveal: 'full', afterDeadline: 'same' });
+        expect(contest.settings.feedback.code).to.deep.equal({ when: 'immediate', reveal: 'full', afterDeadline: 'same' });
+        expect(contest.settings.feedback.programFillChannel).to.equal('code');
         expect(homework.settings.scoreboard).to.equal('off');
         expect(exam.settings.scoreboard).to.equal('off');
         expect(contest.settings.scoreboard).to.equal('live');
@@ -411,5 +418,112 @@ describe('problem set configuration', () => {
         expect(codeOf(() => mapLegacyContest({ rule: 'exam', examPaperQuotas: {} }))).to.equal('set_legacy_field_invalid');
         const closed = mapLegacyContest({ rule: 'homework', penaltySince: end, endAt: end, penaltyRules: { 24: 0.5 } });
         expect(closed.settings.late).to.deep.equal({ enabled: false });
+    });
+
+    it('maps all 27 legacy post-end switch triples losslessly and never expands unsupported practice kinds (X05 / A78-A80)', () => {
+        expect(POST_END_ACCESS_MODES).to.deep.equal(['hidden', 'view_only', 'practice']);
+
+        expect(resolvePostEndPracticeKind({ purpose: 'homework', rule: 'homework', participationMode: 'individual' })).to.equal('set_practice');
+        expect(resolvePostEndPracticeKind({ purpose: 'exam', rule: 'exam', participationMode: 'individual' })).to.equal('set_practice');
+        expect(resolvePostEndPracticeKind({ purpose: 'exam', rule: 'exam', participationMode: 'team' })).to.equal('none');
+        expect(resolvePostEndPracticeKind({ purpose: 'contest', rule: 'contest', participationMode: 'individual' })).to.equal('none');
+        expect(resolvePostEndPracticeKind({ purpose: 'contest', rule: 'contest', participationMode: 'team' })).to.equal('none');
+        for (const rule of ['acm', 'oi', 'ioi', 'strictioi', 'ledo']) {
+            expect(resolvePostEndPracticeKind({ purpose: 'contest', rule, participationMode: 'individual' })).to.equal('contest_correction');
+            expect(resolvePostEndPracticeKind({ rule, participationMode: 'individual' })).to.equal('contest_correction');
+        }
+        expect(resolvePostEndPracticeKind({ rule: 'homework', participationMode: 'individual' })).to.equal('set_practice');
+        expect(resolvePostEndPracticeKind({ rule: 'exam', participationMode: 'individual' })).to.equal('set_practice');
+
+        expect(supportsVirtualContestOption({ purpose: 'homework', rule: 'homework', participationMode: 'individual' })).to.equal(false);
+        expect(supportsVirtualContestOption({ purpose: 'exam', rule: 'exam', participationMode: 'individual' })).to.equal(false);
+        expect(supportsVirtualContestOption({ purpose: 'contest', rule: 'contest', participationMode: 'individual' })).to.equal(true);
+        expect(supportsVirtualContestOption({ purpose: 'contest', rule: 'acm', participationMode: 'individual' })).to.equal(true);
+        expect(supportsVirtualContestOption({ purpose: 'contest', rule: 'acm', participationMode: 'team' })).to.equal(false);
+        expect(supportsVirtualContestOption({ rule: 'acm', participationMode: 'individual' })).to.equal(true);
+        expect(supportsVirtualContestOption({ rule: 'acm', participationMode: 'team' })).to.equal(false);
+        expect(supportsVirtualContestOption({ rule: 'exam', participationMode: 'individual' })).to.equal(false);
+
+        const tri = [undefined, true, false] as const;
+        const onTime = new Date('2026-11-10T08:00:00.000Z');
+        for (const view of tri) {
+            for (const practice of tri) {
+                for (const submit of tri) {
+                    const expectedContest = view === false
+                        ? 'hidden'
+                        : practice !== false && submit !== false
+                            ? 'practice'
+                            : 'view_only';
+                    expect(resolvePostEndAccess({
+                        practiceKind: 'contest_correction',
+                        allowPostContestView: view,
+                        allowPostContestPractice: practice,
+                        allowPostContestSubmit: submit,
+                    })).to.equal(expectedContest);
+
+                    expect(resolvePostEndAccess({
+                        practiceKind: 'set_practice',
+                        allowPostContestView: view,
+                        allowPostContestPractice: practice,
+                        allowPostContestSubmit: submit,
+                        late: { enabled: false },
+                    })).to.equal(view === false ? 'hidden' : 'view_only');
+
+                    expect(resolvePostEndAccess({
+                        practiceKind: 'set_practice',
+                        allowPostContestView: view,
+                        allowPostContestPractice: practice,
+                        allowPostContestSubmit: submit,
+                        late: { enabled: false, practice: true },
+                    })).to.equal(view === false ? 'hidden' : submit !== false ? 'practice' : 'view_only');
+
+                    expect(resolvePostEndAccess({
+                        practiceKind: 'set_practice',
+                        allowPostContestView: view,
+                        allowPostContestPractice: practice,
+                        allowPostContestSubmit: submit,
+                        late: { enabled: true, onTimeAt: onTime, rules: { 0: 0.8 } },
+                    })).to.equal(view === false ? 'hidden' : 'view_only');
+
+                    expect(resolvePostEndAccess({
+                        practiceKind: 'none',
+                        allowPostContestView: view,
+                        allowPostContestPractice: practice,
+                        allowPostContestSubmit: submit,
+                    })).to.equal(view === false ? 'hidden' : 'view_only');
+                }
+            }
+        }
+
+        // Explicit write mapping keeps formal late intact when changing view_only/hidden and rejects mutually exclusive or unsupported practice.
+        const formalLate = { enabled: true as const, onTimeAt: onTime, rules: { 0: 0.8 } };
+        expect(codeOf(() => planPostEndAccessPatch('set_practice', 'practice', formalLate))).to.equal('set_config_late_invalid');
+        expect(codeOf(() => planPostEndAccessPatch('none', 'practice', { enabled: false }))).to.equal('set_config_late_invalid');
+        expect(planPostEndAccessPatch('set_practice', 'hidden', formalLate)).to.deep.equal({ allowPostContestView: false });
+        expect(planPostEndAccessPatch('set_practice', 'view_only', formalLate)).to.deep.equal({ allowPostContestView: true });
+        expect(planPostEndAccessPatch('set_practice', 'view_only', { enabled: false, practice: true })).to.deep.equal({
+            allowPostContestView: true,
+            late: { enabled: false },
+        });
+        expect(planPostEndAccessPatch('set_practice', 'practice', { enabled: false })).to.deep.equal({
+            allowPostContestView: true,
+            allowPostContestSubmit: true,
+            late: { enabled: false, practice: true },
+        });
+        expect(planPostEndAccessPatch('contest_correction', 'hidden')).to.deep.equal({
+            allowPostContestView: false,
+            allowPostContestPractice: false,
+            allowPostContestSubmit: false,
+        });
+        expect(planPostEndAccessPatch('contest_correction', 'view_only')).to.deep.equal({
+            allowPostContestView: true,
+            allowPostContestPractice: false,
+            allowPostContestSubmit: false,
+        });
+        expect(planPostEndAccessPatch('contest_correction', 'practice')).to.deep.equal({
+            allowPostContestView: true,
+            allowPostContestPractice: true,
+            allowPostContestSubmit: true,
+        });
     });
 });

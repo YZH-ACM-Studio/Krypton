@@ -72,7 +72,7 @@ const VIGIL_FIELDS = [
 
 const TEAM_BATCH_FIELDS = ['plannedTeamBatchId'] as const;
 
-const OTHER_FIELDS = ['rated', 'allowVirtual', 'allowPrint', 'autoHide', 'langs'] as const;
+const OTHER_FIELDS = ['rated', 'autoHide', 'langs'] as const;
 
 const VIGIL_FLAGS = [
   'vigilEnabled',
@@ -428,7 +428,7 @@ function vigilFromForm(form: FormData, participationMode: ContestFormState['part
     screenshotIntervalMs: readCount(form, 'screenshotIntervalMs', 1000, '截图间隔'),
     exclusive: readFlag(form, 'exclusive'),
     clientLoginBlockBeforeMinutes: readCount(form, 'clientLoginBlockBeforeMinutes', 0, '封锁开始'),
-    clientLoginBlockAfterMinutes: readCount(form, 'clientLoginBlockAfterMinutes', 0, '封锁结束'),
+    clientLoginBlockAfterMinutes: readCount(form, 'clientLoginBlockAfterMinutes', 0, '考后封锁与缓冲'),
     liveEnabled: readFlag(form, 'liveEnabled'),
     recordEnabled: readFlag(form, 'recordEnabled'),
     cameraEnabled: readFlag(form, 'cameraEnabled'),
@@ -594,6 +594,7 @@ function VigilEntryForm({
     snapshotVersion.current += 1;
   }
   const versionAtSaveStart = useRef(0);
+  const adoptedVersion = useRef(0);
   const awaitingOwnSave = useRef(false);
   const [adoptNonce, setAdoptNonce] = useState(0);
   const save = useSectionSave(payload, dirtyCount, (form, latest) => contestFormBody({
@@ -609,8 +610,14 @@ function VigilEntryForm({
     },
   });
   useEffect(() => {
-    if (!awaitingOwnSave.current || snapshotVersion.current <= versionAtSaveStart.current) return;
-    awaitingOwnSave.current = false;
+    const ownSaveArrived = awaitingOwnSave.current && snapshotVersion.current > versionAtSaveStart.current;
+    const externalRefresh = !awaitingOwnSave.current
+      && snapshotVersion.current > adoptedVersion.current
+      && dirtyCount === 0
+      && !save.saving;
+    if (!ownSaveArrived && !externalRefresh) return;
+    if (ownSaveArrived) awaitingOwnSave.current = false;
+    adoptedVersion.current = snapshotVersion.current;
     const next = linkShown(snapshot.state.vigil, snapshot.state.participationMode);
     setBaseline(next);
     setVigil(next);
@@ -626,8 +633,8 @@ function VigilEntryForm({
       networkWhitelistPorts: next.networkWhitelistPorts,
       vigilProcessWhitelist: next.vigilProcessWhitelist,
     });
-    setNetworkTouched(true);
-  }, [adoptNonce, snapshot]);
+    if (ownSaveArrived) setNetworkTouched(true);
+  }, [adoptNonce, snapshot, dirtyCount, save.saving]);
   const showAdminResync = snapshot.tid !== null && isSystemAdmin(bootstrap.user.priv);
 
   return (
@@ -752,18 +759,30 @@ function VigilEntryForm({
             />
             <p className="text-2xs text-fg-subtle">比赛开始前 N 分钟开始拒绝普通网页登录</p>
           </div>
-          <div className="min-w-0 space-y-1.5">
-            <label className="text-sm font-medium" htmlFor="clientLoginBlockAfterMinutes">封锁结束（分钟）</label>
-            <Input
-              id="clientLoginBlockAfterMinutes"
-              type="number"
-              name="clientLoginBlockAfterMinutes"
-              min={0}
-              value={counts.clientLoginBlockAfterMinutes}
-              onChange={(event) => setCounts((current) => ({ ...current, clientLoginBlockAfterMinutes: event.target.value }))}
-            />
-            <p className="text-2xs text-fg-subtle">比赛结束后 N 分钟解除拒绝</p>
-          </div>
+          {vigil.entryMode === 'client_required' ? (
+            <div className="min-w-0 space-y-1.5">
+              <label className="text-sm font-medium" htmlFor="clientLoginBlockAfterMinutes">考后封锁与缓冲（分钟）</label>
+              <Input
+                id="clientLoginBlockAfterMinutes"
+                type="number"
+                name="clientLoginBlockAfterMinutes"
+                min={0}
+                value={counts.clientLoginBlockAfterMinutes}
+                onChange={(event) => setCounts((current) => ({ ...current, clientLoginBlockAfterMinutes: event.target.value }))}
+              />
+              <p className="text-2xs text-fg-subtle">
+                比赛结束后 N 分钟解除普通浏览器封锁，并同步作为考后缓冲时长（填 0 表示不延迟；与「设置 → 截止与赛后」共用同一数值）
+              </p>
+            </div>
+          ) : (
+            <div className="min-w-0 space-y-1.5">
+              <input type="hidden" name="clientLoginBlockAfterMinutes" value={counts.clientLoginBlockAfterMinutes} />
+              <p className="text-sm font-medium">考后缓冲</p>
+              <p className="text-2xs text-fg-subtle">
+                普通网页场次不封锁网页登录，考后缓冲时长请在「设置 → 截止与赛后」中统一配置。
+              </p>
+            </div>
+          )}
         </div>
         <div className="space-y-1.5">
           <label className="text-sm font-medium" htmlFor="vigilProcessWhitelist">进程白名单（每行一个，加在服务器全局默认之上）</label>
@@ -1196,8 +1215,6 @@ function readOwnedFlag(form: FormData, name: (typeof OTHER_FIELDS)[number], labe
 
 interface OtherDraft {
   rated: boolean;
-  allowVirtual: boolean;
-  allowPrint: boolean;
   autoHide: boolean;
   langs: string[];
 }
@@ -1213,8 +1230,6 @@ function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayloa
   const canAutoHide = snapshot.extras.canAutoHideProblems;
   const base: OtherDraft = {
     rated: ratedDisabled ? false : state.rated,
-    allowVirtual: state.allowVirtual !== false,
-    allowPrint: state.allowPrint,
     autoHide: state.autoHide,
     langs: state.langs,
   };
@@ -1222,7 +1237,7 @@ function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayloa
   const [langs, setLangs] = useState<LangOption[]>(() => resolveLangs(state.langs));
   const comparable: OtherDraft = { ...draft, langs: langs.map((item) => item.value) };
   const dirtyKeys = OTHER_FIELDS.filter((key) => {
-    if (key === 'langs' || key === 'allowVirtual' || key === 'allowPrint') return !configured && (key === 'langs' || rating);
+    if (key === 'langs') return !configured;
     if (key === 'rated') return rating && !isSetConfigContest;
     if (key === 'autoHide') return canAutoHide;
     return true;
@@ -1235,9 +1250,6 @@ function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayloa
       patch.rated = false;
     } else if (showsRating(latest.state.rule)) {
       patch.rated = latest.state.participationMode === 'team' ? false : readOwnedFlag(form, 'rated', '计入 Rating');
-      patch.allowPrint = readOwnedFlag(form, 'allowPrint', '允许打印');
-      const virtual = readOwnedFlag(form, 'allowVirtual', '允许赛后虚拟参赛');
-      patch.allowVirtual = latest.state.allowVirtual === null && virtual ? null : virtual;
     }
     if (latest.extras.canAutoHideProblems) patch.autoHide = readOwnedFlag(form, 'autoHide', '自动隐藏题目');
     return contestFormBody({ ...latest.state, ...patch });
@@ -1267,24 +1279,6 @@ function OtherContestForm({ payload, snapshot }: { payload: TeachWorkbenchPayloa
               onCheckedChange={(checked) => setDraft((current) => ({ ...current, autoHide: checked }))}
             >
               比赛中自动隐藏题目（赛后自动公开）
-            </FlagSwitch>
-          ) : null}
-          {rating && !configured ? (
-            <FlagSwitch
-              name="allowPrint"
-              checked={draft.allowPrint}
-              onCheckedChange={(checked) => setDraft((current) => ({ ...current, allowPrint: checked }))}
-            >
-              允许打印
-            </FlagSwitch>
-          ) : null}
-          {rating && !configured ? (
-            <FlagSwitch
-              name="allowVirtual"
-              checked={draft.allowVirtual}
-              onCheckedChange={(checked) => setDraft((current) => ({ ...current, allowVirtual: checked }))}
-            >
-              允许赛后虚拟参赛
             </FlagSwitch>
           ) : null}
         </div>

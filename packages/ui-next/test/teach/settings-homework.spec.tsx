@@ -331,8 +331,8 @@ function labelByText(text: string): HTMLLabelElement {
 }
 
 function lateSwitch(): HTMLInputElement {
-  const control = screen.getByRole('switch', { name: '开启截止后作答' });
-  if (!(control instanceof HTMLInputElement)) throw new TypeError('允许迟交');
+  const control = screen.getByRole('switch', { name: '允许正式迟交' });
+  if (!(control instanceof HTMLInputElement)) throw new TypeError('允许正式迟交');
   return control;
 }
 
@@ -521,6 +521,7 @@ describe('settings homework tab', () => {
 
     expect(screen.getByRole('heading', { name: '基本信息' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '时间' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '截止与赛后' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '协作者与权限' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '手动分享码（推荐）' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '学校内共享' })).toBeInTheDocument();
@@ -533,6 +534,7 @@ describe('settings homework tab', () => {
 
     expect(lateSwitch()).toBeChecked();
     expect(lateSwitch()).toBeEnabled();
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeDisabled();
     expect(personalInput()).toBeDisabled();
     expect(screen.getByText(LATE_LOCKS_PERSONAL)).toBeInTheDocument();
     expect(screen.queryByText(PERSONAL_HINT)).not.toBeInTheDocument();
@@ -541,6 +543,7 @@ describe('settings homework tab', () => {
 
     expect(lateSwitch()).not.toBeChecked();
     expect(lateSwitch()).toBeEnabled();
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeEnabled();
     expect(screen.queryByText(LATE_LOCKS_PERSONAL)).not.toBeInTheDocument();
     expect(screen.getByText(PERSONAL_HINT)).toBeInTheDocument();
     expect(personalInput()).toBeEnabled();
@@ -548,15 +551,16 @@ describe('settings homework tab', () => {
     setInputValue(personalInput(), '90');
 
     expect(personalInput()).toHaveValue(90);
-    await user.click(lateSwitch());
-    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
-    expect(screen.getByRole('radio', { name: '迟交（计入正式成绩）' })).toBeDisabled();
+    expect(lateSwitch()).toBeDisabled();
+    await user.click(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' }));
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeChecked();
   });
 
   it('saves free practice for a missed fixed homework without enabling late grading', async () => {
     const { calls, user } = await renderHomework({ extensionDays: 0, penaltyRules: {} });
-    await user.click(lateSwitch());
-    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' }));
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeChecked();
+    expect(lateSwitch()).toBeDisabled();
     const posted = await saveEdit(user, calls);
     expect(posted.get('deadlinePractice')).toBe('true');
     expect(posted.get('deadlineRevision')).toBe('4');
@@ -577,7 +581,7 @@ describe('settings homework tab', () => {
     setInputValue(personalInput(), '90');
 
     expect(personalInput()).toHaveValue(90);
-    expect(lateSwitch()).toBeEnabled();
+    expect(lateSwitch()).toBeDisabled();
     expect(screen.getByText('1 项修改未保存')).toBeInTheDocument();
 
     const params = await saveEdit(user, calls);
@@ -600,8 +604,6 @@ describe('settings homework tab', () => {
     }
 
     await user.click(lateSwitch());
-    expect(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' })).toBeChecked();
-    await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
 
     expect(lateSwitch()).toBeChecked();
     expect(personalInput()).toBeDisabled();
@@ -724,7 +726,6 @@ describe('settings homework tab', () => {
       expect(elapsedDays).toBeLessThan(2);
       const { calls, user, stamp } = await renderHomework({ extensionDays: 0, penaltyRules: {}, ...spring });
       await user.click(lateSwitch());
-      await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
       const late = lateDeadlineInputs();
       expect(late.date).toHaveValue('2026-03-09');
       expect(late.time).toHaveValue('23:59');

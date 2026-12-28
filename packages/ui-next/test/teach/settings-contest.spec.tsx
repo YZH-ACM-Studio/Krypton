@@ -39,9 +39,6 @@ const VIEW_LABEL = '允许查看题目';
 const PRACTICE_LABEL = '允许补题';
 const CODE_LABEL = '允许查看他人代码';
 const BOARD_LABEL = '赛后保持榜单隐藏';
-const VIEW_DESCRIPTION = '结束后学生还能打开题面。';
-const PRACTICE_DESCRIPTION = '结束后继续提交，记作补题，不进正式榜单。';
-const PRACTICE_BLOCKED = '先允许查看题目';
 const CODE_DESCRIPTION = '结束后能看到其他人的提交代码。';
 const BOARD_DESCRIPTION = '结束后普通学生也看不到榜单。';
 const VERDICT_LABEL = '学生能看到每题对错';
@@ -414,7 +411,7 @@ function pageBootstrap(): KryptonBootstrap {
   };
 }
 
-function installFetch(type: TeachType, raw: Record<string, unknown>): RecordedCall[] {
+function installFetch(type: TeachType, raw: Record<string, unknown>, configured = false): RecordedCall[] {
   const calls: RecordedCall[] = [];
   const sharePath = `/teach/${type}/${CONTEST_ID}/share`;
   const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
@@ -423,7 +420,22 @@ function installFetch(type: TeachType, raw: Record<string, unknown>): RecordedCa
     const body = await readRequestBody(init?.body);
     const call: RoutedCall = { method, url, body };
     calls.push({ method, pathname: url.pathname, body });
-    if (call.method === 'GET' && url.pathname.endsWith('/set-settings')) return jsonResponse({ settings: createDraftConfig('exam').settings, revision: 1, lockAt: null });
+    if (call.method === 'GET' && url.pathname.endsWith('/set-settings')) {
+      if (!configured && type === 'exam') {
+        return jsonResponse({
+          late: { enabled: false },
+          revision: 1,
+          beginAt: BEGIN.toISOString(),
+          endAt: END.toISOString(),
+          entryMode: 'client_required',
+          postExamBufferMinutes: 0,
+          clientLoginBlockAfterMinutes: 10,
+          allowPostContestView: true,
+          allowPostContestSubmit: true,
+        });
+      }
+      return jsonResponse({ settings: createDraftConfig('exam').settings, revision: 1, lockAt: null });
+    }
     if (call.method === 'GET' && url.pathname === EDIT_PATH) return jsonResponse(raw);
     if (call.method === 'POST' && url.pathname === EDIT_PATH) return jsonResponse({ saved: true });
     if (call.method === 'GET' && url.pathname === sharePath) return jsonResponse(shareState());
@@ -461,7 +473,7 @@ function renderSettings(
   scored: boolean,
   configured = false,
 ): RecordedCall[] {
-  const calls = installFetch(type, raw);
+  const calls = installFetch(type, raw, configured);
   const payload = workbench(type, rule, title, scored);
   if (configured) payload.container.setPublication = 'published';
   render(
@@ -582,8 +594,9 @@ describe('contest and exam settings', () => {
 
     expect(await screen.findByRole('heading', { name: '基本信息' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '时间' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '赛后' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '截止与赛后' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '结束以后' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: '赛后' })).toBeNull();
     expect(screen.queryByRole('heading', { name: '成绩与补考' })).toBeNull();
     expect(screen.queryByText('赛制')).toBeNull();
     expect(screen.getByText(TIME_DESCRIPTION)).toBeInTheDocument();
@@ -734,18 +747,18 @@ describe('contest and exam settings', () => {
     const calls = renderSettings('exam', 'exam', title, raw, true);
 
     expect(await screen.findByRole('heading', { name: '成绩与补考' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '结束以后' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '截止与赛后' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '结束以后' })).toBeNull();
     expect(screen.queryByRole('heading', { name: '赛后' })).toBeNull();
     expect(screen.queryByLabelText('封榜')).toBeNull();
     expect(screen.queryByText('赛制')).toBeNull();
+    expect(screen.queryByRole('switch', { name: VIEW_LABEL })).toBeNull();
     expect(screen.queryByRole('switch', { name: PRACTICE_LABEL })).toBeNull();
     expect(screen.queryByRole('switch', { name: CODE_LABEL })).toBeNull();
     expect(screen.queryByRole('switch', { name: BOARD_LABEL })).toBeNull();
     expect(screen.getByText(EXAM_OPEN_HINT)).toBeInTheDocument();
     expect(switchByLabel(VERDICT_LABEL)).toBeChecked();
     expect(screen.getByText(VERDICT_DESCRIPTION)).toBeInTheDocument();
-    expect(switchByLabel(VIEW_LABEL)).toBeChecked();
-    expect(screen.getByText(VIEW_DESCRIPTION)).toBeInTheDocument();
     expect(screen.getByText(PASS_HINT)).toBeInTheDocument();
     expect(screen.getByText(ATTEMPT_HINT)).toBeInTheDocument();
     expect(screen.getByText(ATTEMPT_SUFFIX)).toBeInTheDocument();
@@ -799,7 +812,7 @@ describe('contest and exam settings', () => {
     expectNoEditPost(calls);
   });
 
-  it('disables practice after closing view and posts both practice flags when practice is opened', async () => {
+  it('uses unified 3-state post-end access without duplicate switches and preserves all 27 tri-state combinations on unrelated edits (Q39 / A78 / X05)', async () => {
     const user = userEvent.setup();
     const raw = acmDocument('校赛');
     const parsed = parseContestSnapshot(raw);
@@ -808,32 +821,25 @@ describe('contest and exam settings', () => {
     expect(parsed.state.allowPostContestSubmit).toBe(false);
     const calls = renderSettings('acm', 'acm', '校赛', raw, false);
 
-    expect(await screen.findByRole('heading', { name: '赛后' })).toBeInTheDocument();
-    await waitFor(() => expect(switchByLabel(VIEW_LABEL)).toBeChecked());
-    expect(screen.getByText(VIEW_DESCRIPTION)).toBeInTheDocument();
-    expect(switchByLabel(PRACTICE_LABEL)).toBeEnabled();
-    expect(switchByLabel(PRACTICE_LABEL)).not.toBeChecked();
-    expect(screen.getByText(PRACTICE_DESCRIPTION)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '截止与赛后' })).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: VIEW_LABEL })).toBeNull();
+    expect(screen.queryByRole('switch', { name: PRACTICE_LABEL })).toBeNull();
+    expect(screen.getByRole('radio', { name: '仅查看' })).toBeChecked();
+    expect(screen.getByRole('switch', { name: '允许虚拟参赛' })).not.toBeChecked();
+    expect(screen.getByRole('switch', { name: '允许打印' })).not.toBeChecked();
+    expect(screen.getByLabelText('考后封锁与缓冲（分钟）')).toHaveValue(10);
     expect(screen.getByText(CODE_DESCRIPTION)).toBeInTheDocument();
     expect(screen.getByText(BOARD_DESCRIPTION)).toBeInTheDocument();
 
-    await user.click(switchByLabel(VIEW_LABEL));
-    await waitFor(() => expect(switchByLabel(PRACTICE_LABEL)).toBeDisabled());
-    expect(switchByLabel(VIEW_LABEL)).not.toBeChecked();
-    expect(screen.getByText(PRACTICE_LABEL)).toBeInTheDocument();
-    expect(screen.getByText(PRACTICE_BLOCKED)).toBeInTheDocument();
-    expect(screen.queryByText(PRACTICE_DESCRIPTION)).toBeNull();
+    // Switch to 禁止查看, then 允许自由补题, and save explicit 0 buffer.
+    await user.click(screen.getByRole('radio', { name: '禁止查看' }));
+    expect(screen.getByRole('radio', { name: '禁止查看' })).toBeChecked();
     expect(switchByLabel(CODE_LABEL)).toBeEnabled();
     expect(switchByLabel(BOARD_LABEL)).toBeEnabled();
 
-    await user.click(switchByLabel(VIEW_LABEL));
-    await waitFor(() => expect(switchByLabel(PRACTICE_LABEL)).toBeEnabled());
-    expect(switchByLabel(VIEW_LABEL)).toBeChecked();
-    expect(screen.getByText(PRACTICE_DESCRIPTION)).toBeInTheDocument();
-    expect(screen.queryByText(PRACTICE_BLOCKED)).toBeNull();
-
-    await user.click(switchByLabel(PRACTICE_LABEL));
-    await waitFor(() => expect(switchByLabel(PRACTICE_LABEL)).toBeChecked());
+    await user.click(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' }));
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeChecked();
+    setInputValue(inputByLabel('考后封锁与缓冲（分钟）'), '0');
     await user.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(editPosts(calls)).toHaveLength(1));
 
@@ -841,11 +847,46 @@ describe('contest and exam settings', () => {
     expect(posted.get('allowPostContestPractice')).toBe('true');
     expect(posted.get('allowPostContestSubmit')).toBe('true');
     expect(posted.get('allowPostContestView')).toBe('true');
+    expect(posted.get('clientLoginBlockAfterMinutes')).toBe('0');
     expectPostedForm(calls, raw, {
       allowPostContestView: true,
       allowPostContestPractice: true,
       allowPostContestSubmit: true,
+      vigil: { ...parsed.state.vigil, clientLoginBlockAfterMinutes: 0 },
     });
+
+    // Enumerate all 27 tri-state combinations (missing/true/false) and verify an unrelated title edit keeps every raw flag untouched.
+    const tri = [undefined, true, false] as const;
+    for (const view of tri) {
+      for (const practice of tri) {
+        for (const submit of tri) {
+          cleanup();
+          const comboRaw = acmDocument('组合测试');
+          const tdoc = comboRaw.tdoc as Record<string, unknown>;
+          if (view === undefined) delete tdoc.allowPostContestView;
+          else tdoc.allowPostContestView = view;
+          if (practice === undefined) delete tdoc.allowPostContestPractice;
+          else tdoc.allowPostContestPractice = practice;
+          if (submit === undefined) delete tdoc.allowPostContestSubmit;
+          else tdoc.allowPostContestSubmit = submit;
+
+          const comboCalls = renderSettings('acm', 'acm', '组合测试', comboRaw, false);
+          const expectedRadio = view === false
+            ? '禁止查看'
+            : practice !== false && submit !== false
+              ? '允许自由补题（不计入正式成绩）'
+              : '仅查看';
+          expect(await screen.findByRole('radio', { name: expectedRadio })).toBeChecked();
+          setInputValue(inputByLabel('标题'), '仅修改标题');
+          await user.click(screen.getByRole('button', { name: '保存' }));
+          await waitFor(() => expect(editPosts(comboCalls)).toHaveLength(1));
+          const params = postedParams(comboCalls);
+          expect(params.get('allowPostContestView')).toBe(view === undefined ? null : String(view));
+          expect(params.get('allowPostContestPractice')).toBe(practice === undefined ? null : String(practice));
+          expect(params.get('allowPostContestSubmit')).toBe(submit === undefined ? null : String(submit));
+        }
+      }
+    }
   });
 
   it('shows one unsaved change after the title changes and restores it on discard', async () => {
@@ -886,7 +927,7 @@ describe('contest and exam settings', () => {
     expect(screen.getByText('赛制')).toBeInTheDocument();
     expect(ruleTabNames()).toEqual(['OI', 'IOI', '严格 IOI', 'Ledo']);
     expect(screen.getByRole('tab', { name: 'Ledo' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByRole('heading', { name: '赛后' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '截止与赛后' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '成绩与补考' })).toBeNull();
     expect(inputByLabel('封榜')).toBeInTheDocument();
     expect(screen.getByText(CONTEST_OPEN_HINT)).toBeInTheDocument();
@@ -957,13 +998,13 @@ describe('contest and exam settings', () => {
     );
 
     const user = userEvent.setup();
-    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    const practiceRadio = await screen.findByRole('radio', { name: '允许自由补题（不计入正式成绩）' });
     expect(screen.getByTestId('settings-dirty').textContent).toBe('');
 
-    await user.click(toggle);
+    await user.click(practiceRadio);
     await waitFor(() => expect(screen.getByTestId('settings-dirty').textContent).toBe('settings'));
 
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await user.click(screen.getByRole('button', { name: '保存截止与赛后设置' }));
     const nextEnd = localStamp(updatedEnd);
     await waitFor(() => {
       expect(screen.getByTestId('settings-dirty').textContent).toBe('');
@@ -1053,13 +1094,13 @@ describe('contest and exam settings', () => {
     );
 
     const user = userEvent.setup();
-    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    const practiceRadio = await screen.findByRole('radio', { name: '允许自由补题（不计入正式成绩）' });
     expect(inputByLabel('标题')).toHaveValue(title);
 
     // Teacher edits basic info AND toggles LegacyExamDeadline.
     setInputValue(inputByLabel('标题'), editedTitle);
     setInputValue(inputByLabel(PASS_LABEL), editedPass);
-    await user.click(toggle);
+    await user.click(practiceRadio);
 
     // Trying to save basic info first shows the guard message without posting.
     await user.click(screen.getByRole('button', { name: '保存' }));
@@ -1067,7 +1108,7 @@ describe('contest and exam settings', () => {
     expect(postedEdits).toHaveLength(0);
 
     // Teacher follows the prompt and saves LegacyExamDeadline.
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await user.click(screen.getByRole('button', { name: '保存截止与赛后设置' }));
     const nextEnd = localStamp(updatedEnd);
     await waitFor(() => {
       expect(inputByLabel('结束日期')).toHaveValue(nextEnd.date);
@@ -1157,16 +1198,16 @@ describe('contest and exam settings', () => {
     );
 
     const user = userEvent.setup();
-    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
+    const practiceRadio = await screen.findByRole('radio', { name: '允许自由补题（不计入正式成绩）' });
     expect(inputByLabel('标题')).toHaveValue(title);
 
     // Edit basic fields AND toggle LegacyExamDeadline.
     setInputValue(inputByLabel('标题'), editedTitle);
     setInputValue(inputByLabel(PASS_LABEL), editedPass);
-    await user.click(toggle);
+    await user.click(practiceRadio);
 
     // Save LegacyExamDeadline; its reload() GET #2 stays in flight while advancedDirty clears.
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await user.click(screen.getByRole('button', { name: '保存截止与赛后设置' }));
     await waitFor(() => expect(editGetCount).toBe(2));
 
     // Teacher clicks basic 保存 while reload() GET #2 is still in flight.

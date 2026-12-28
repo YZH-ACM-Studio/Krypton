@@ -113,56 +113,227 @@ describe('problem set settings autosave', () => {
       vi.useRealTimers();
     }
   });
-  it('requires explicit commit for deadline mode changes and validates onTimeAt strictly without placeholder beginAt', async () => {
+  it('merges deadline and post-end settings with formal late validation, mutual exclusion, and no duplicate switches (Q39 / A78-A80)', async () => {
     const user = await open('作答与时间');
-    expect(screen.getByRole('switch', { name: '开启截止后作答' })).not.toBeChecked();
-    await user.click(screen.getByRole('switch', { name: '开启截止后作答' }));
+    expect(screen.getByRole('heading', { name: '截止与赛后' })).toBeVisible();
+    expect(screen.queryByRole('switch', { name: '结束后允许查看题目' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: '结束后允许补题' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: '结束后允许提交' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: '允许虚拟参赛' })).toBeNull();
 
-    const practiceRadio = screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' });
-    const lateRadio = screen.getByRole('radio', { name: '迟交（计入正式成绩）' });
-    expect(practiceRadio).toBeChecked();
-    expect(practiceRadio.getAttribute('name')).toBeTruthy();
-    expect(lateRadio.getAttribute('name')).toBe(practiceRadio.getAttribute('name'));
+    const lateSwitch = screen.getByRole('switch', { name: '允许正式迟交' });
+    const hiddenRadio = screen.getByRole('radio', { name: '禁止查看' });
+    const viewOnlyRadio = screen.getByRole('radio', { name: '仅查看' });
+    const practiceRadio = screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' });
+    expect(lateSwitch).not.toBeChecked();
+    expect(viewOnlyRadio).toBeChecked();
+    expect(hiddenRadio.getAttribute('name')).toBeTruthy();
+    expect(practiceRadio.getAttribute('name')).toBe(hiddenRadio.getAttribute('name'));
+
+    // Switching to formal late disables free practice and requires explicit commit.
+    await user.click(lateSwitch);
+    expect(practiceRadio).toBeDisabled();
+    const cutoffInput = screen.getByLabelText('按时提交截止');
+    expect(cutoffInput).toHaveValue('');
 
     await new Promise((resolve) => setTimeout(resolve, 950));
     expect(transport.postJson).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole('button', { name: '放弃未保存更改' }));
-    expect(screen.getByRole('switch', { name: '开启截止后作答' })).not.toBeChecked();
+    expect(lateSwitch).not.toBeChecked();
+    expect(practiceRadio).toBeEnabled();
     expect(transport.postJson).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('switch', { name: '开启截止后作答' }));
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    // Selecting free practice autosaves and disables formal late with a clear explanation.
+    await user.click(practiceRadio);
     await saved();
     expect(transport.postJson).toHaveBeenCalledTimes(1);
     expect(transport.postJson.mock.calls[0][1].settings.late).toEqual({ enabled: false, practice: true });
+    expect(transport.postJson.mock.calls[0][1].allowPostContestView).toBe(true);
+    expect(transport.postJson.mock.calls[0][1].allowPostContestSubmit).toBe(true);
+    expect(lateSwitch).toBeDisabled();
 
-    await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
-    const cutoffInput = screen.getByLabelText('按时提交截止');
-    expect(cutoffInput).toHaveValue('');
-    await new Promise((resolve) => setTimeout(resolve, 950));
-    expect(transport.postJson).toHaveBeenCalledTimes(1);
-
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
-    expect(await screen.findByText('请填写有效的按时提交截止时间。')).toBeVisible();
-    expect(transport.postJson).toHaveBeenCalledTimes(1);
-
-    fireEvent.change(cutoffInput, { target: { value: '2099-11-01T00:00' } });
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
-    expect(await screen.findByText('按时提交截止须晚于开放时间。')).toBeVisible();
-    expect(transport.postJson).toHaveBeenCalledTimes(1);
-
-    fireEvent.change(cutoffInput, { target: { value: '2099-11-23T00:00' } });
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
-    expect(await screen.findByText('按时提交截止须早于统一结束时间。')).toBeVisible();
-    expect(transport.postJson).toHaveBeenCalledTimes(1);
-
-    fireEvent.change(cutoffInput, { target: { value: '2099-11-10T12:00' } });
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    // Switching back to view_only re-enables formal late.
+    await user.click(viewOnlyRadio);
     await saved();
     expect(transport.postJson).toHaveBeenCalledTimes(2);
-    expect(transport.postJson.mock.calls[1][1].settings.late).toMatchObject({ enabled: true, rules: { 0: 0.8 } });
-    expect(transport.postJson.mock.calls[1][1].settings.late).not.toHaveProperty('practice');
+    expect(transport.postJson.mock.calls[1][1].settings.late).toEqual({ enabled: false });
+    expect(transport.postJson.mock.calls[1][1].allowPostContestView).toBe(true);
+    expect(lateSwitch).toBeEnabled();
+
+    await user.click(lateSwitch);
+    const cutoffAgain = screen.getByLabelText('按时提交截止');
+    expect(cutoffAgain).toHaveValue('');
+
+    await user.click(screen.getByRole('button', { name: '保存正式迟交设置' }));
+    expect(await screen.findByText('请填写有效的按时提交截止时间。')).toBeVisible();
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
+
+    fireEvent.change(cutoffAgain, { target: { value: '2099-11-01T00:00' } });
+    await user.click(screen.getByRole('button', { name: '保存正式迟交设置' }));
+    expect(await screen.findByText('按时提交截止须晚于开放时间。')).toBeVisible();
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
+
+    fireEvent.change(cutoffAgain, { target: { value: '2099-11-23T00:00' } });
+    await user.click(screen.getByRole('button', { name: '保存正式迟交设置' }));
+    expect(await screen.findByText('按时提交截止须早于统一结束时间。')).toBeVisible();
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
+
+    fireEvent.change(cutoffAgain, { target: { value: '2099-11-10T12:00' } });
+    await user.click(screen.getByRole('button', { name: '保存正式迟交设置' }));
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(3);
+    expect(transport.postJson.mock.calls[2][1].settings.late).toMatchObject({ enabled: true, rules: { 0: 0.8 } });
+    expect(transport.postJson.mock.calls[2][1].settings.late).not.toHaveProperty('practice');
+    expect(transport.postJson.mock.calls[2][1]).not.toHaveProperty('allowPostContestView');
+    expect(transport.postJson.mock.calls[2][1]).not.toHaveProperty('allowPostContestPractice');
+    expect(transport.postJson.mock.calls[2][1]).not.toHaveProperty('allowPostContestSubmit');
+
+    // Old duplicate panel under 高级规则 is removed.
+    await user.click(screen.getByRole('tab', { name: '高级规则' }));
+    expect(screen.queryByRole('heading', { name: '竞赛与赛后' })).toBeNull();
+  });
+
+  it('shows a single post-exam buffer field per entryMode and preserves explicit 0 on client exams (Q14-Q16)', async () => {
+    // 1. Web exam shows ONLY 考后缓冲（分钟）
+    transport.getJson.mockResolvedValueOnce({
+      ...response(),
+      purpose: 'exam',
+      rule: 'exam',
+      entryMode: 'open',
+      postExamBufferMinutes: 0,
+      clientLoginBlockAfterMinutes: 30,
+    });
+    const first = render(<SetAdvancedSettings type="exam" id="web-1" />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
+    const webBuffer = screen.getByLabelText('考后缓冲（分钟）');
+    expect(webBuffer).toHaveValue(0);
+    expect(screen.queryByLabelText('考后封锁与缓冲（分钟）')).toBeNull();
+
+    fireEvent.change(webBuffer, { target: { value: '-2' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/非负整数/);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    fireEvent.change(webBuffer, { target: { value: '12' } });
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1]).toMatchObject({ postExamBufferMinutes: 12 });
+    expect(transport.postJson.mock.calls[0][1]).not.toHaveProperty('clientLoginBlockAfterMinutes');
+    first.unmount();
+
+    // 2. Client-required exam shows ONLY 考后封锁与缓冲（分钟） and preserves explicit 0.
+    transport.postJson.mockClear();
+    transport.getJson.mockResolvedValueOnce({
+      ...response(),
+      purpose: 'exam',
+      rule: 'exam',
+      entryMode: 'client_required',
+      postExamBufferMinutes: 0,
+      clientLoginBlockAfterMinutes: 0,
+    });
+    render(<SetAdvancedSettings type="exam" id="client-1" />);
+    await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
+    const clientBuffer = screen.getByLabelText('考后封锁与缓冲（分钟）');
+    expect(clientBuffer).toHaveValue(0);
+    expect(screen.queryByLabelText('考后缓冲（分钟）')).toBeNull();
+
+    fireEvent.change(clientBuffer, { target: { value: '15' } });
+    await saved();
+    expect(transport.postJson.mock.calls[0][1]).toMatchObject({ clientLoginBlockAfterMinutes: 15 });
+    expect(transport.postJson.mock.calls[0][1]).not.toHaveProperty('postExamBufferMinutes');
+
+    fireEvent.change(clientBuffer, { target: { value: '0' } });
+    await saved();
+    expect(transport.postJson.mock.calls[1][1]).toMatchObject({ clientLoginBlockAfterMinutes: 0 });
+    expect(clientBuffer).toHaveValue(0);
+  });
+
+  it('omits untouched post-end tri-state flags on unrelated saves across all 27 flag combinations and only shows virtual/practice where supported (X05 / A78)', async () => {
+    const tri = [undefined, true, false] as const;
+    for (const view of tri) {
+      for (const practice of tri) {
+        for (const submit of tri) {
+          const raw: Record<string, unknown> = {
+            ...response(),
+            purpose: 'contest',
+            rule: 'acm',
+          };
+          if (view !== undefined) raw.allowPostContestView = view;
+          if (practice !== undefined) raw.allowPostContestPractice = practice;
+          if (submit !== undefined) raw.allowPostContestSubmit = submit;
+          const initial = parseResponse(raw);
+          const draft = draftOf(initial);
+          const req = settingsRequest({ ...draft, basic: { ...initial.basic!, title: '仅改标题' } }, initial, {
+            purpose: 'contest',
+            rule: 'acm',
+            participationMode: 'individual',
+          });
+          expect(Object.hasOwn(req, 'allowPostContestView')).toBe(false);
+          expect(Object.hasOwn(req, 'allowPostContestPractice')).toBe(false);
+          expect(Object.hasOwn(req, 'allowPostContestSubmit')).toBe(false);
+        }
+      }
+    }
+
+    // Individual ACM contest shows virtual switch + 3-state access, and selecting 仅查看 writes all 3 cleanly (A78).
+    transport.getJson.mockResolvedValueOnce({
+      ...response(),
+      purpose: 'contest',
+      rule: 'acm',
+      allowVirtual: true,
+      allowPostContestView: true,
+      allowPostContestPractice: true,
+      allowPostContestSubmit: true,
+      audience: {
+        participantScopeMode: 'none',
+        participantGroupIds: [],
+        participantSchoolIds: [],
+        _code: '',
+        participationMode: 'individual',
+        participationRevision: 0,
+        activeTeamCount: 0,
+        teamModeClearConfirmation: '',
+      },
+    });
+    const acmView = render(<SetAdvancedSettings type="acm" id="acm-1" />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
+    expect(screen.getByRole('switch', { name: '允许虚拟参赛' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeChecked();
+    await user.click(screen.getByRole('radio', { name: '仅查看' }));
+    await saved();
+    expect(transport.postJson.mock.calls[0][1]).toMatchObject({
+      allowPostContestView: true,
+      allowPostContestPractice: false,
+      allowPostContestSubmit: false,
+    });
+    acmView.unmount();
+
+    // New configured contest (rule='contest') shows virtual switch (individual) but does NOT expand unsupported free practice.
+    transport.postJson.mockClear();
+    transport.getJson.mockResolvedValueOnce({
+      ...response(),
+      purpose: 'contest',
+      rule: 'contest',
+      audience: {
+        participantScopeMode: 'none',
+        participantGroupIds: [],
+        participantSchoolIds: [],
+        _code: '',
+        participationMode: 'individual',
+        participationRevision: 0,
+        activeTeamCount: 0,
+        teamModeClearConfirmation: '',
+      },
+    });
+    render(<SetAdvancedSettings type="exam" id="contest-new" />);
+    await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
+    expect(screen.getByRole('switch', { name: '允许虚拟参赛' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: '禁止查看' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: '仅查看' })).toBeChecked();
+    expect(screen.queryByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeNull();
   });
   it('groups feedback and only publishes grades through the explicit action', async () => {
     const value = response();
@@ -389,48 +560,157 @@ describe('problem set settings autosave', () => {
 });
 
 describe('legacy exam deadline panel', () => {
-  it('tracks dirty state, rejects invalid onTimeAt cutoffs, and invokes onSaved after commit', async () => {
+  it('merges buffer, 3-state post-end access, and formal late validation and invokes onSaved after commit', async () => {
     const legacyPayload = {
       late: { enabled: false },
       revision: 2,
       beginAt: '2099-11-01T00:00:00.000Z',
       endAt: '2099-11-21T23:59:00.000Z',
+      entryMode: 'client_required',
+      postExamBufferMinutes: 0,
+      clientLoginBlockAfterMinutes: 0,
+      allowPostContestView: true,
+      allowPostContestSubmit: true,
     };
     transport.getJson.mockResolvedValueOnce(legacyPayload);
     transport.postJson.mockResolvedValueOnce({
+      ...legacyPayload,
       late: { enabled: false, practice: true },
       revision: 3,
-      beginAt: legacyPayload.beginAt,
-      endAt: legacyPayload.endAt,
+      clientLoginBlockAfterMinutes: 10,
     });
     const onDirtyChange = vi.fn<(dirty: boolean) => void>();
     const onSaved = vi.fn<() => void>();
 
     render(<LegacyExamDeadline id="exam-9" onDirtyChange={onDirtyChange} onSaved={onSaved} />);
     const user = userEvent.setup();
-    const toggle = await screen.findByRole('switch', { name: '开启截止后作答' });
-    expect(screen.getByRole('button', { name: '保存截止后设置' })).toBeDisabled();
+    expect(await screen.findByRole('heading', { name: '截止与赛后' })).toBeVisible();
+    const bufferInput = screen.getByLabelText('考后封锁与缓冲（分钟）');
+    expect(bufferInput).toHaveValue(0);
+    expect(screen.queryByLabelText('考后缓冲（分钟）')).toBeNull();
+    const lateSwitch = screen.getByRole('switch', { name: '允许正式迟交' });
+    expect(screen.getByRole('radio', { name: '仅查看' })).toBeChecked();
+    expect(screen.getByRole('button', { name: '保存截止与赛后设置' })).toBeDisabled();
 
-    await user.click(toggle);
+    await user.click(lateSwitch);
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-    expect(screen.getByRole('button', { name: '保存截止后设置' })).toBeEnabled();
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '保存截止与赛后设置' })).toBeEnabled();
 
-    await user.click(screen.getByRole('radio', { name: '迟交（计入正式成绩）' }));
     const cutoffInput = screen.getByLabelText('按时提交截止');
     expect(cutoffInput).toHaveValue('');
     fireEvent.change(cutoffInput, { target: { value: '2099-11-01T00:00' } });
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await user.click(screen.getByRole('button', { name: '保存截止与赛后设置' }));
     expect(await screen.findByText('按时提交截止须晚于开放时间。')).toBeVisible();
     expect(transport.postJson).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('radio', { name: '自由补题（不计入正式成绩）' }));
-    await user.click(screen.getByRole('button', { name: '保存截止后设置' }));
+    await user.click(lateSwitch);
+    fireEvent.change(bufferInput, { target: { value: '10' } });
+    await user.click(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' }));
+    await user.click(screen.getByRole('button', { name: '保存截止与赛后设置' }));
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
     expect(transport.postJson).toHaveBeenCalledWith(
       '/teach/exam/exam-9/set-settings',
-      { expectedRevision: 2, late: { enabled: false, practice: true } },
+      {
+        expectedRevision: 2,
+        late: { enabled: false, practice: true },
+        allowPostContestView: true,
+        allowPostContestSubmit: true,
+        clientLoginBlockAfterMinutes: 10,
+      },
       '保存失败',
     );
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('preserves existing free practice after view_only -> formal late on/off -> practice roundtrip in both SetAdvancedSettings and LegacyExamDeadline', async () => {
+    // 1. LegacyExamDeadline
+    const legacyPracticePayload = {
+      late: { enabled: false, practice: true },
+      revision: 2,
+      beginAt: '2099-11-01T00:00:00.000Z',
+      endAt: '2099-11-21T23:59:00.000Z',
+      entryMode: 'client_required',
+      postExamBufferMinutes: 0,
+      clientLoginBlockAfterMinutes: 5,
+      allowPostContestView: true,
+      allowPostContestSubmit: true,
+    };
+    transport.getJson.mockResolvedValueOnce(legacyPracticePayload);
+    transport.postJson.mockResolvedValueOnce({
+      ...legacyPracticePayload,
+      revision: 3,
+      clientLoginBlockAfterMinutes: 15,
+    });
+    const onDirtyChange = vi.fn<(dirty: boolean) => void>();
+    const first = render(<LegacyExamDeadline id="exam-practice" onDirtyChange={onDirtyChange} />);
+    const user = userEvent.setup();
+    expect(await screen.findByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeChecked();
+    const saveLegacyBtn = screen.getByRole('button', { name: '保存截止与赛后设置' });
+    expect(saveLegacyBtn).toBeDisabled();
+
+    await user.click(screen.getByRole('radio', { name: '仅查看' }));
+    const legacyLate = screen.getByRole('switch', { name: '允许正式迟交' });
+    await user.click(legacyLate);
+    await user.click(legacyLate);
+    await user.click(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' }));
+
+    expect(saveLegacyBtn).toBeDisabled();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    fireEvent.change(screen.getByLabelText('考后封锁与缓冲（分钟）'), { target: { value: '15' } });
+    expect(saveLegacyBtn).toBeEnabled();
+    await user.click(saveLegacyBtn);
+    await waitFor(() => expect(transport.postJson).toHaveBeenCalledTimes(1));
+    expect(transport.postJson).toHaveBeenCalledWith(
+      '/teach/exam/exam-practice/set-settings',
+      {
+        expectedRevision: 2,
+        late: { enabled: false, practice: true },
+        clientLoginBlockAfterMinutes: 15,
+      },
+      '保存失败',
+    );
+    first.unmount();
+
+    // 2. Configured SetAdvancedSettings
+    transport.postJson.mockClear();
+    const configuredPractice = {
+      ...response(),
+      purpose: 'homework',
+      rule: 'homework',
+      entryMode: 'open',
+      postExamBufferMinutes: 0,
+      clientLoginBlockAfterMinutes: 30,
+      allowPostContestView: true,
+      allowPostContestSubmit: true,
+      settings: {
+        ...createDraftConfig('homework').settings,
+        late: { enabled: false as const, practice: true as const },
+      },
+    };
+    transport.getJson.mockResolvedValueOnce(configuredPractice);
+    render(<SetAdvancedSettings type="homework" id="hw-practice" />);
+    await user.click(await screen.findByRole('tab', { name: '作答与时间' }));
+    expect(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' })).toBeChecked();
+    const saveLateBtn = screen.getByRole('button', { name: '保存正式迟交设置' });
+    expect(saveLateBtn).toBeDisabled();
+
+    await user.click(screen.getByRole('radio', { name: '仅查看' }));
+    const cfgLate = screen.getByRole('switch', { name: '允许正式迟交' });
+    await user.click(cfgLate);
+    await user.click(cfgLate);
+    await user.click(screen.getByRole('radio', { name: '允许自由补题（不计入正式成绩）' }));
+
+    expect(saveLateBtn).toBeDisabled();
+    expect(screen.getByText('所有更改已保存')).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('考后缓冲（分钟）'), { target: { value: '6' } });
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1].settings.late).toEqual({ enabled: false, practice: true });
+    expect(transport.postJson.mock.calls[0][1].postExamBufferMinutes).toBe(6);
   });
 });

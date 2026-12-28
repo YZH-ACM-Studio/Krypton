@@ -1,5 +1,7 @@
 import {
-    assertSetCombination, changeDeadlinePolicy, currentDeadlineTerms, deadlineMode, examPaperQuotasEqual, legacyHomeworkLate, parseSetConfig, parseSetSettings,
+    assertSetCombination, changeDeadlinePolicy, currentDeadlineTerms, deadlineMode,
+    DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES, DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES,
+    effectivePostExamBufferMinutes, examPaperQuotasEqual, legacyHomeworkLate, parseSetConfig, parseSetSettings,
     readDeadlineTerms, readLate,
     type SetDeadlineTerms, type SetLatePolicy,
 } from '@hydrooj/common';
@@ -23,8 +25,10 @@ export function deadlineAfterSwitch(previous: SetLatePolicy, next: SetDeadlineTe
     return endAt;
 }
 
-function practiceSubmitOption(late: SetDeadlineTerms) {
-    return deadlineMode(late) === 'practice' ? { allowPostContestSubmit: true } : {};
+function practiceSubmitOption(previous: SetLatePolicy, next: SetDeadlineTerms) {
+    return deadlineMode(previous) !== 'practice' && deadlineMode(next) === 'practice'
+        ? { allowPostContestSubmit: true }
+        : {};
 }
 
 export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | 'penaltySince' | 'penaltyRules' | 'beginAt' | 'endAt' | 'entryMode'>, posted: unknown, expectedRevision: number, now: Date, requestedEnd = doc.endAt, keepRequestedEnd = requestedEnd.getTime() !== doc.endAt.getTime()) {
@@ -35,7 +39,7 @@ export function planLegacyDeadline(doc: Pick<Tdoc, 'rule' | 'legacyDeadline' | '
     const endAt = !keepRequestedEnd && current.late.enabled && !next.enabled
         ? doc.entryMode === 'client_required' ? doc.endAt : deadlineAfterSwitch(current.late, next, doc.endAt, now) : requestedEnd;
     const late = changeDeadlinePolicy(current.late, next, current.revision, doc, now);
-    return { ...practiceSubmitOption(next), legacyDeadline: { revision: current.revision + 1, late }, endAt,
+    return { ...practiceSubmitOption(current.late, next), legacyDeadline: { revision: current.revision + 1, late }, endAt,
         ...(doc.rule === 'homework' ? { penaltySince: next.enabled ? next.onTimeAt : endAt, penaltyRules: next.enabled ? next.rules : {} } : {}) };
 }
 
@@ -71,7 +75,7 @@ export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, r
         throw new ValidationError('setConfig', null, localizedErrorText`请在「编辑题目」中修改抽题开关、题池及抽题数量。`);
     }
     assertSetCombination(parsed);
-    return { ...practiceSubmitOption(next), setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
+    return { ...practiceSubmitOption(currentConfig.settings.late, next), setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
 }
 
 export const SET_CONTEST_OPTION_KEYS = [
@@ -102,6 +106,60 @@ export function postedSetContestOptions(body: Record<string, unknown>): Partial<
         if (typeof body[key] !== 'boolean') throw new TypeError(`invalid contest option: ${key}`);
         result[key] = body[key];
     }
+    return result;
+}
+
+export const MAX_POST_EXAM_BUFFER_MINUTES = 525_600;
+
+export interface SetPostExamBufferOptions {
+    entryMode: 'open' | 'client_required';
+    postExamBufferMinutes: number;
+    clientLoginBlockAfterMinutes: number;
+}
+
+export type PostedSetBufferOptions = Partial<Pick<SetPostExamBufferOptions, 'postExamBufferMinutes' | 'clientLoginBlockAfterMinutes'>>;
+
+function readNonNegativeBufferInt(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new TypeError('exam_control_buffer_invalid');
+    }
+    return value;
+}
+
+function readPostedBufferInt(value: unknown): number {
+    const minutes = readNonNegativeBufferInt(value);
+    if (minutes > MAX_POST_EXAM_BUFFER_MINUTES) {
+        throw new TypeError('exam_control_buffer_overflow');
+    }
+    return minutes;
+}
+
+export function setPostExamBufferOptions(
+    doc: Pick<Partial<Tdoc>, 'entryMode' | 'postExamBufferMinutes' | 'clientLoginBlockAfterMinutes'>,
+): SetPostExamBufferOptions {
+    const entryMode = doc.entryMode === 'client_required' ? 'client_required' : 'open';
+    const postExamBufferMinutes = doc.postExamBufferMinutes === undefined || doc.postExamBufferMinutes === null
+        ? DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES
+        : readNonNegativeBufferInt(doc.postExamBufferMinutes);
+    const clientLoginBlockAfterMinutes = doc.clientLoginBlockAfterMinutes === undefined || doc.clientLoginBlockAfterMinutes === null
+        ? DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES
+        : readNonNegativeBufferInt(doc.clientLoginBlockAfterMinutes);
+    effectivePostExamBufferMinutes({ entryMode, postExamBufferMinutes, clientLoginBlockAfterMinutes });
+    return { entryMode, postExamBufferMinutes, clientLoginBlockAfterMinutes };
+}
+
+export function postedSetBufferOptions(
+    body: Record<string, unknown>,
+    entryMode: Tdoc['entryMode'],
+): PostedSetBufferOptions {
+    const isClient = entryMode === 'client_required';
+    const hasWeb = Object.hasOwn(body, 'postExamBufferMinutes');
+    const hasClient = Object.hasOwn(body, 'clientLoginBlockAfterMinutes');
+    if (isClient && hasWeb) throw new TypeError('exam_control_buffer_mode_mismatch:web_on_client');
+    if (!isClient && hasClient) throw new TypeError('exam_control_buffer_mode_mismatch:client_on_web');
+    const result: PostedSetBufferOptions = {};
+    if (hasWeb) result.postExamBufferMinutes = readPostedBufferInt(body.postExamBufferMinutes);
+    if (hasClient) result.clientLoginBlockAfterMinutes = readPostedBufferInt(body.clientLoginBlockAfterMinutes);
     return result;
 }
 

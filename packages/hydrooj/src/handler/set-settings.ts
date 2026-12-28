@@ -1,6 +1,7 @@
 import {
     isRecord,
     assertSetPublishable,
+    contestBufferEndAt,
     currentDeadlineTerms,
     deadlineMode,
     parseSetConfig,
@@ -11,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
 import { localizedErrorText, PermissionError, ValidationError } from '../error';
+import { allowsPostContestSubmit, allowsPostContestView } from '../lib/contest-correction';
 import { assertUnrankRosterCanEnable, readUnrankRoster } from '../lib/contest-unrank-roster';
 import { rejectSetConfigError } from '../lib/set-config-error';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
@@ -20,9 +22,11 @@ import {
     planLegacyDeadline,
     parseSetBasicInfo,
     planSetSettingsUpdate,
+    postedSetBufferOptions,
     postedSetContestOptions,
     setBasicInfo,
     setContestOptions,
+    setPostExamBufferOptions,
 } from '../lib/set-settings-edit';
 import { loadSetPublishFacts } from '../lib/set-publish-facts';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
@@ -351,6 +355,54 @@ function storedConfig(doc: unknown): unknown {
     return doc.setConfig;
 }
 
+function parsePostedBufferOptions(
+    body: Record<string, unknown>,
+    doc: Pick<Tdoc, 'entryMode' | 'postExamBufferMinutes' | 'clientLoginBlockAfterMinutes' | 'endAt'>,
+) {
+    let bufferOptions;
+    try {
+        bufferOptions = postedSetBufferOptions(body, doc.entryMode);
+    } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        if (error.message.startsWith('exam_control_buffer_mode_mismatch:web_on_client')) {
+            throw new ValidationError(
+                'postExamBufferMinutes',
+                null,
+                localizedErrorText`要求使用考试客户端的场次请直接设置「考后封锁与缓冲（分钟）」。`,
+            );
+        }
+        if (error.message.startsWith('exam_control_buffer_mode_mismatch:client_on_web')) {
+            throw new ValidationError(
+                'clientLoginBlockAfterMinutes',
+                null,
+                localizedErrorText`普通网页场次请设置「考后缓冲（分钟）」。`,
+            );
+        }
+        if (error.message === 'exam_control_buffer_invalid') {
+            throw new ValidationError('postExamBufferMinutes', null, localizedErrorText`考后缓冲或封锁时长必须是非负整数分钟。`);
+        }
+        if (error.message === 'exam_control_buffer_overflow') {
+            throw new ValidationError('postExamBufferMinutes', null, localizedErrorText`考后缓冲或封锁时长过大，已超出有效时间范围。`);
+        }
+        throw error;
+    }
+    if (doc.endAt instanceof Date) {
+        try {
+            contestBufferEndAt(doc.endAt, {
+                entryMode: doc.entryMode,
+                postExamBufferMinutes: bufferOptions.postExamBufferMinutes ?? doc.postExamBufferMinutes,
+                clientLoginBlockAfterMinutes: bufferOptions.clientLoginBlockAfterMinutes ?? doc.clientLoginBlockAfterMinutes,
+            });
+        } catch (error) {
+            if (error instanceof TypeError && (error.message === 'exam_control_time_invalid' || error.message === 'exam_control_buffer_invalid')) {
+                throw new ValidationError('postExamBufferMinutes', null, localizedErrorText`考后缓冲或封锁时长过大，已超出有效时间范围。`);
+            }
+            throw error;
+        }
+    }
+    return bufferOptions;
+}
+
 class SetSettingsHandler extends Handler {
     private async writeSettings(loaded: { domainId: string; id: ObjectId; tdoc: Tdoc }, patch: Partial<Tdoc>, options?: Parameters<typeof contest.edit>[3]) {
         const { domainId, id, tdoc } = loaded;
@@ -407,6 +459,7 @@ class SetSettingsHandler extends Handler {
         const legacyAssign = readLegacyAssign(loaded.tdoc.assign);
         if (loaded.tdoc.setConfig === undefined && (loaded.type === 'homework' || loaded.type === 'exam')) {
             const { revision, late } = legacyDeadlineSettings(loaded.tdoc);
+            const buffer = setPostExamBufferOptions(loaded.tdoc);
             this.response.template = null;
             this.response.body = {
                 revision,
@@ -415,6 +468,9 @@ class SetSettingsHandler extends Handler {
                 beginAt: loaded.tdoc.beginAt,
                 endAt: loaded.tdoc.endAt,
                 legacyAssign,
+                ...buffer,
+                allowPostContestView: allowsPostContestView(loaded.tdoc),
+                allowPostContestSubmit: allowsPostContestSubmit(loaded.tdoc),
             };
             return;
         }
@@ -446,10 +502,16 @@ class SetSettingsHandler extends Handler {
             loadActiveTeamCount(loaded.domainId, loaded.id, participationMode),
         ]);
         const groups = mergeGroupViews(available, referenced);
+        const buffer = setPostExamBufferOptions({
+            ...loaded.tdoc,
+            entryMode: participationMode === 'team' ? 'client_required' : loaded.tdoc.entryMode,
+        });
         this.response.body = {
             basic: setBasicInfo(loaded.tdoc),
             settings: config.settings,
             revision: config.revision,
+            purpose: config.purpose,
+            rule: loaded.tdoc.rule,
             langs: loaded.tdoc.langs ?? [],
             languageOptions: Object.entries(setting.langs)
                 .filter(([, lang]) => !lang.disabled && !lang.hidden)
@@ -459,6 +521,7 @@ class SetSettingsHandler extends Handler {
             audience: buildAudienceView(loaded.tdoc, activeTeamCount),
             legacyAssign,
             lockAt: loaded.tdoc.lockAt?.toISOString() ?? null,
+            ...buffer,
             ...setContestOptions(loaded.tdoc),
         };
     }
@@ -489,10 +552,19 @@ class SetSettingsHandler extends Handler {
         if (loaded.tdoc.setConfig === undefined && (loaded.type === 'homework' || loaded.type === 'exam')) {
             const before = legacyDeadlineSettings(loaded.tdoc);
             const pending = loaded.tdoc.statusRecalcToken;
+            const bufferOptions = parsePostedBufferOptions(body, loaded.tdoc);
+            let contestOptions;
+            try {
+                contestOptions = postedSetContestOptions(body);
+            } catch (error) {
+                if (!(error instanceof TypeError)) throw error;
+                throw new ValidationError('contestOptions', null, localizedErrorText`比赛设置必须是布尔值。`);
+            }
             let changes: ReturnType<typeof planLegacyDeadline>;
             try {
-                const next = readDeadlineTerms(body.late);
-                const retry = pending && before.revision === expectedRevision + 1
+                const next = Object.hasOwn(body, 'late') ? readDeadlineTerms(body.late) : currentDeadlineTerms(before.late);
+                const hasExtraEdits = Object.keys(bufferOptions).length > 0 || Object.keys(contestOptions).length > 0;
+                const retry = pending && !hasExtraEdits && before.revision === expectedRevision + 1
                     && JSON.stringify(currentDeadlineTerms(before.late)) === JSON.stringify(next);
                 changes = retry ? { legacyDeadline: before, endAt: loaded.tdoc.endAt }
                     : planLegacyDeadline(loaded.tdoc, next, expectedRevision, now);
@@ -500,19 +572,41 @@ class SetSettingsHandler extends Handler {
             const regrade = before.late.enabled && changes.legacyDeadline.late.enabled
                 && JSON.stringify(currentDeadlineTerms(before.late)) !== JSON.stringify(currentDeadlineTerms(changes.legacyDeadline.late));
             const token = pending ?? (regrade ? randomUUID() : undefined);
-            if (changes.legacyDeadline.revision !== before.revision) {
-                await this.writeSettings(loaded, { ...changes, ...(token ? { statusRecalcToken: token } : {}) });
+            const legacyPatch: Partial<Tdoc> = {
+                ...changes,
+                ...contestOptions,
+                ...bufferOptions,
+                ...(token ? { statusRecalcToken: token } : {}),
+            };
+            if (changes.legacyDeadline.revision !== before.revision || Object.keys(bufferOptions).length > 0 || Object.keys(contestOptions).length > 0) {
+                await this.writeSettings(loaded, legacyPatch);
             }
-            logger.info('legacy deadline updated domain=%s tid=%s mode=%s revision=%d', loaded.domainId, loaded.id,
-                deadlineMode(changes.legacyDeadline.late), changes.legacyDeadline.revision);
+            const savedLegacyDoc: Tdoc = { ...loaded.tdoc, ...legacyPatch };
+            logger.info(
+                'legacy deadline updated domain=%s tid=%s mode=%s revision=%d buffer=%j options=%j',
+                loaded.domainId,
+                loaded.id,
+                deadlineMode(changes.legacyDeadline.late),
+                changes.legacyDeadline.revision,
+                bufferOptions,
+                Object.keys(contestOptions),
+            );
             if (token) {
                 await contest.recalcStatus(loaded.domainId, loaded.id);
                 await document.coll.updateOne({ domainId: loaded.domainId, docType: document.TYPE_CONTEST, docId: loaded.id, statusRecalcToken: token },
                     { $unset: { statusRecalcToken: '' } });
             }
             this.response.template = null;
-            this.response.body = { revision: changes.legacyDeadline.revision, late: currentDeadlineTerms(changes.legacyDeadline.late),
-                beginAt: loaded.tdoc.beginAt, endAt: changes.endAt, legacyAssign: readLegacyAssign(loaded.tdoc.assign) };
+            this.response.body = {
+                revision: changes.legacyDeadline.revision,
+                late: currentDeadlineTerms(changes.legacyDeadline.late),
+                beginAt: loaded.tdoc.beginAt,
+                endAt: changes.endAt,
+                legacyAssign: readLegacyAssign(loaded.tdoc.assign),
+                ...setPostExamBufferOptions(savedLegacyDoc),
+                allowPostContestView: allowsPostContestView(savedLegacyDoc),
+                allowPostContestSubmit: allowsPostContestSubmit(savedLegacyDoc),
+            };
             return;
         }
         const beforeConfig = parseSetConfig(storedConfig(loaded.tdoc));
@@ -562,6 +656,8 @@ class SetSettingsHandler extends Handler {
         }
         const candidate: Tdoc = { ...loaded.tdoc, ...basicPatch, ...audiencePatch };
         const effectiveParticipationMode = getParticipationMode(candidate);
+        const effectiveEntryMode: Tdoc['entryMode'] = effectiveParticipationMode === 'team' ? 'client_required' : candidate.entryMode;
+        const bufferOptions = parsePostedBufferOptions(body, { ...candidate, entryMode: effectiveEntryMode });
         let lockAt = loaded.tdoc.lockAt ?? null;
         if (Object.hasOwn(body, 'lockAt')) {
             if (body.lockAt === null) lockAt = null;
@@ -688,8 +784,9 @@ class SetSettingsHandler extends Handler {
             ...audiencePatch,
             lockAt,
             langs,
-            ...contestOptions,
             ...result,
+            ...contestOptions,
+            ...bufferOptions,
             ...(lockChanged ? { unlocked: false } : {}),
             ...(needsRecalc ? { statusRecalcToken: randomUUID() } : {}),
         };
@@ -723,7 +820,7 @@ class SetSettingsHandler extends Handler {
         if (needsRecalc) await contest.recalcConfiguredSet(savedDoc);
         const activeTeamCount = await loadActiveTeamCount(loaded.domainId, loaded.id, getParticipationMode(savedDoc));
         logger.info(
-            'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s audience=%s deadline=%s draw=%s->%s policy=%s->%s',
+            'problem set settings updated domain=%s tid=%s type=%s rounds=%d revision=%d basic=%s audience=%s deadline=%s buffer=%j options=%j draw=%s->%s policy=%s->%s',
             loaded.domainId,
             loaded.id.toHexString(),
             loaded.type,
@@ -732,6 +829,8 @@ class SetSettingsHandler extends Handler {
             Boolean(basic),
             hasAudience,
             deadlineMode(after.late),
+            bufferOptions,
+            Object.keys(contestOptions),
             before.draw.enabled,
             after.draw.enabled,
             before.codePolicy,
@@ -742,10 +841,16 @@ class SetSettingsHandler extends Handler {
             basic: setBasicInfo(savedDoc),
             settings: result.setConfig.settings,
             revision: result.setConfig.revision,
+            purpose: result.setConfig.purpose,
+            rule: savedDoc.rule,
             langs,
             lockAt: lockAt?.toISOString() ?? null,
             audience: buildAudienceView(savedDoc, activeTeamCount),
             legacyAssign: readLegacyAssign(savedDoc.assign),
+            ...setPostExamBufferOptions({
+                ...savedDoc,
+                entryMode: getParticipationMode(savedDoc) === 'team' ? 'client_required' : savedDoc.entryMode,
+            }),
             ...setContestOptions(savedDoc),
         };
     }

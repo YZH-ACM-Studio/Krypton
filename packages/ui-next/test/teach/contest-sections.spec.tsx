@@ -406,6 +406,33 @@ describe('vigil entry section', () => {
     expect(body.get('title')).toBe(TITLE);
     expect(body.get('pids')).toBe(PIDS);
   });
+
+  it('shows unified 考后封锁与缓冲（分钟） only for client_required and preserves explicit 0 without duplicating web buffer (Q15)', async () => {
+    const clientRaw = checkedSnapshot(contestEdit({ entryMode: 'client_required', vigilEnabled: true, clientLoginBlockAfterMinutes: 0 }));
+    installFetch(clientRaw);
+    const first = renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    expect(await screen.findByLabelText('考后封锁与缓冲（分钟）')).toHaveValue(0);
+    first.unmount();
+
+    const openRaw = checkedSnapshot(contestEdit({ entryMode: 'open', vigilEnabled: true, clientLoginBlockAfterMinutes: 30 }));
+    installFetch(openRaw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    expect(await screen.findByText('启用 Vigil 反作弊')).toBeInTheDocument();
+    expect(screen.queryByLabelText('考后封锁与缓冲（分钟）')).toBeNull();
+    expect(screen.queryByLabelText('封锁结束（分钟）')).toBeNull();
+  });
 });
 
 describe('planned team batch section', () => {
@@ -494,6 +521,30 @@ describe('other contest settings section', () => {
     const post = calls.find((call) => call.method === 'POST')!;
     const params = new URLSearchParams(post.body);
     expect(params.get('rated')).toBe('false');
+    expect(params.get('autoHide')).toBe('true');
+  });
+
+  it('omits duplicate allowVirtual and allowPrint switches from OtherContestSettingsSection while preserving their snapshot values (Q39)', async () => {
+    const oi = checkedSnapshot(contestEdit({ rule: 'oi', allowVirtual: false, allowPrint: true, autoHide: false }));
+    const calls = installFetch(oi);
+    renderSection(OtherContestSettingsSection, 'oi', workbench({
+      type: 'oi',
+      rule: 'oi',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    expect(await screen.findByText(RATING_LABEL)).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: '允许赛后虚拟参赛' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: '允许打印' })).toBeNull();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('switch', { name: /比赛中自动隐藏题目/ }));
+    await waitFor(() => expect(calls.some((call) => call.method === 'POST')).toBe(true), { timeout: 2500 });
+    const post = calls.find((call) => call.method === 'POST')!;
+    const params = new URLSearchParams(post.body);
+    expect(params.get('allowVirtual')).toBe('false');
+    expect(params.get('allowPrint')).toBe('true');
     expect(params.get('autoHide')).toBe('true');
   });
 });

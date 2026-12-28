@@ -156,4 +156,34 @@ describe('problem set lifecycle', () => {
         expect(Object.hasOwn(copy.settings.late, 'history')).to.equal(false);
         expect(Object.hasOwn(copy.settings, 'experience')).to.equal(false);
     });
+
+    it('defaults new homework, exam, and contest drafts to after_deadline objective feedback while copies preserve immediate feedback (A77)', () => {
+        for (const purpose of ['homework', 'exam', 'contest'] as const) {
+            const draft = buildDraftFields(purpose, `新建-${purpose}`);
+            expect(draft.setConfig.settings.feedback.objective).to.deep.equal({ when: 'after_deadline', reveal: 'full' });
+            expect(draft.setConfig.settings.feedback.code).to.deep.equal({ when: 'immediate', reveal: 'full', afterDeadline: 'same' });
+            expect(draft.setConfig.settings.feedback.programFillChannel).to.equal('code');
+            expect(draft.setConfig.settings.feedback.gradesReleased).to.equal(false);
+        }
+
+        const base = createDraftConfig('contest');
+        const immediateContest = parseSetConfig({
+            ...base,
+            publication: 'published',
+            revision: 3,
+            settings: {
+                ...base.settings,
+                feedback: {
+                    ...base.settings.feedback,
+                    objective: { when: 'immediate', reveal: 'full' },
+                    gradesReleased: true,
+                },
+            },
+        });
+        const copied = copyConfigAsDraft(immediateContest);
+        expect(copied.settings.feedback.objective).to.deep.equal({ when: 'immediate', reveal: 'full' });
+        expect(copied.settings.feedback.gradesReleased).to.equal(false);
+        expect(immediateContest.settings.feedback.objective).to.deep.equal({ when: 'immediate', reveal: 'full' });
+        expect(immediateContest.settings.feedback.gradesReleased).to.equal(true);
+    });
 });

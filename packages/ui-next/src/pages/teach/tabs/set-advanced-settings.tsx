@@ -1,9 +1,18 @@
 import { useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
-  deadlineMode,
+  DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES,
+  DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES,
   disabledDraw,
+  isRecord,
   isTeachType,
+  planPostEndAccessPatch,
   readDeadlineTerms,
+  resolvePostEndAccess,
+  resolvePostEndPracticeKind,
+  supportsVirtualContestOption,
+  type PostEndAccessMode,
+  type PostEndCapabilityInput,
+  type PostEndPracticeKind,
   type SetDeadlineTerms,
   SET_CODE_POLICIES,
   SET_FEEDBACK_WHENS,
@@ -38,7 +47,6 @@ import type { TeachWorkbenchPayload } from '../model';
 import { WorkbenchSaveContext } from '../workbench-save';
 import {
   CONTEST_KEYS,
-  CONTEST_LABELS,
   deadlineWithTiers,
   tiersOf,
   type LateTier,
@@ -131,36 +139,75 @@ function Choice<T extends string>({
     </Field>
   );
 }
-export function DeadlineModeField({
-  mode,
-  allowLate = true,
+function hasOwn(target: object, key: string): boolean {
+  return Object.hasOwn(target, key);
+}
+
+function isNonNegativeSafeInt(value: number | null): value is number {
+  return value !== null && Number.isSafeInteger(value) && value >= 0;
+}
+
+function capabilityOf(
+  type: string,
+  response: SettingsResponse,
+  workbench?: TeachWorkbenchPayload,
+): PostEndCapabilityInput {
+  const purpose = response.purpose
+    ?? (type === 'homework' ? 'homework' : type === 'exam' ? 'exam' : type === 'acm' || type === 'oi' ? 'contest' : null);
+  const rule = response.rule
+    ?? workbench?.container.rule
+    ?? (type === 'acm' || type === 'oi' || type === 'homework' || type === 'exam' ? type : null);
+  const participationMode = response.audience?.participationMode ?? workbench?.container.participationMode ?? 'individual';
+  return { purpose, rule, participationMode };
+}
+
+function PostEndAccessField({
+  value,
+  practiceKind,
+  practiceDisabled = false,
+  practiceDisabledNote,
   onChange,
 }: {
-  mode: ReturnType<typeof deadlineMode>;
-  allowLate?: boolean;
-  onChange: (value: ReturnType<typeof deadlineMode>) => void;
+  value: PostEndAccessMode;
+  practiceKind: PostEndPracticeKind;
+  practiceDisabled?: boolean;
+  practiceDisabledNote?: string;
+  onChange: (value: PostEndAccessMode) => void;
 }) {
   const groupName = useId();
   return (
-    <div className="flex flex-col gap-3">
-      <Check label="开启截止后作答" value={mode !== 'off'} onChange={(on) => onChange(on ? 'practice' : 'off')} />
-      {mode !== 'off' ? (
-        <RadioGroup orientation="horizontal" aria-label="截止后作答方式">
+    <div className="flex flex-col gap-2">
+      <span className="text-sm font-medium text-fg">结束后题目访问</span>
+      <RadioGroup orientation="horizontal" aria-label="结束后题目访问">
+        <RadioGroupItem
+          name={groupName}
+          label="禁止查看"
+          checked={value === 'hidden'}
+          onChange={() => onChange('hidden')}
+        />
+        <RadioGroupItem
+          name={groupName}
+          label="仅查看"
+          checked={value === 'view_only'}
+          onChange={() => onChange('view_only')}
+        />
+        {practiceKind !== 'none' ? (
           <RadioGroupItem
             name={groupName}
-            label="自由补题（不计入正式成绩）"
-            checked={mode === 'practice'}
+            label="允许自由补题（不计入正式成绩）"
+            checked={value === 'practice'}
+            disabled={practiceDisabled}
             onChange={() => onChange('practice')}
           />
-          <RadioGroupItem
-            name={groupName}
-            label="迟交（计入正式成绩）"
-            checked={mode === 'late'}
-            disabled={!allowLate}
-            onChange={() => onChange('late')}
-          />
-        </RadioGroup>
-      ) : null}
+        ) : null}
+      </RadioGroup>
+      {practiceKind === 'none' ? (
+        <p className="text-xs text-fg-muted">当前题目集类型不支持自由补题，仅可控制结束后是否允许查看题目。</p>
+      ) : practiceDisabled && practiceDisabledNote ? (
+        <p className="text-xs text-fg-muted">{practiceDisabledNote}</p>
+      ) : (
+        <p className="text-xs text-fg-muted">自由补题在结束后允许继续提交练习，不计入正式成绩或榜单。</p>
+      )}
     </div>
   );
 }
@@ -182,90 +229,103 @@ function validateDeadlineCutoff(
   return null;
 }
 
-function DeadlinePanel({
+function FormalLateFields({
   late,
+  savedLate,
   setLate,
   tiers,
   setTiers,
-  allowPractice,
+  disabled = false,
+  note,
   footer,
 }: {
   late: SetDeadlineTerms;
+  savedLate?: SetDeadlineTerms;
   setLate: (value: SetDeadlineTerms) => void;
   tiers: LateTier[];
   setTiers: (value: LateTier[]) => void;
-  allowPractice: boolean;
+  disabled?: boolean;
+  note?: string;
   footer?: ReactNode;
 }) {
-  function change(mode: ReturnType<typeof deadlineMode>) {
-    if (mode === 'late') {
-      setLate({ enabled: true, onTimeAt: new Date(Number.NaN), rules: { 0: 0.8 } });
-    } else {
-      setLate(mode === 'practice' ? { enabled: false, practice: true } : { enabled: false });
-    }
-  }
   return (
-    <Panel title={allowPractice ? '截止后作答' : '迟交'}>
-      <div className="flex flex-col gap-5">
-        {allowPractice ? (
-          <DeadlineModeField mode={deadlineMode(late)} onChange={change} />
-        ) : (
-          <Check label="允许迟交" value={late.enabled} onChange={(on) => change(on ? 'late' : 'off')} />
-        )}
-        {late.enabled ? (
-          <>
-            <Field label="按时提交截止">
-              <Input
-                aria-label="按时提交截止"
-                type="datetime-local"
-                value={localDate(late.onTimeAt)}
-                onChange={(event) => {
-                  if (late.enabled) setLate({ ...late, onTimeAt: new Date(event.currentTarget.value) });
-                }}
-              />
-            </Field>
-            <p className="text-xs text-fg-muted">统一结束时间仍是最终截止，迟交只延续当前轮。</p>
-            {tiers.map((tier, index) => (
-              <div key={index} className="grid items-end gap-3 sm:grid-cols-3">
-                <Field label="超过小时数">
-                  <Input
-                    aria-label={`第 ${index + 1} 档超过小时数`}
-                    type="number"
-                    min={0}
-                    value={tier.hours}
-                    onChange={(event) =>
-                      setTiers(tiers.map((row, offset) => (offset === index ? { ...row, hours: event.currentTarget.value } : row)))
-                    }
-                  />
-                </Field>
-                <Field label="得分系数">
-                  <Input
-                    aria-label={`第 ${index + 1} 档得分系数`}
-                    type="number"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={tier.coefficient}
-                    onChange={(event) =>
-                      setTiers(tiers.map((row, offset) => (offset === index ? { ...row, coefficient: event.currentTarget.value } : row)))
-                    }
-                  />
-                </Field>
-                <Button variant="ghost" onClick={() => setTiers(tiers.filter((_, offset) => offset !== index))}>
-                  删除第 {index + 1} 档
-                </Button>
-              </div>
-            ))}
-            <div>
-              <Button variant="secondary" onClick={() => setTiers([...tiers, { hours: '', coefficient: '0.5' }])}>
-                增加扣分档
+    <div className="flex flex-col gap-4 border-t border-line-subtle pt-4">
+      <Check
+        label="允许正式迟交"
+        note={note ?? '在统一结束时间前按扣分规则计入正式成绩，可与个人限时并存。'}
+        value={late.enabled}
+        disabled={disabled}
+        onChange={(on) => {
+          if (on) {
+            if (savedLate?.enabled) {
+              setLate(savedLate);
+              setTiers(tiersOf({ late: savedLate }));
+            } else {
+              setLate({ enabled: true, onTimeAt: new Date(Number.NaN), rules: { 0: 0.8 } });
+              if (!tiers.length) setTiers([{ hours: '0', coefficient: '0.8' }]);
+            }
+          } else {
+            const restored: SetDeadlineTerms = savedLate && !savedLate.enabled && savedLate.practice
+              ? { enabled: false, practice: true }
+              : { enabled: false };
+            setLate(restored);
+            setTiers(tiersOf({ late: restored }));
+          }
+        }}
+      />
+      {late.enabled ? (
+        <>
+          <Field label="按时提交截止">
+            <Input
+              aria-label="按时提交截止"
+              type="datetime-local"
+              value={localDate(late.onTimeAt)}
+              onChange={(event) => {
+                if (late.enabled) setLate({ ...late, onTimeAt: new Date(event.currentTarget.value) });
+              }}
+            />
+          </Field>
+          <p className="text-xs text-fg-muted">统一结束时间仍是最终截止，正式迟交只延续当前轮。</p>
+          {tiers.map((tier, index) => (
+            <div key={index} className="grid items-end gap-3 sm:grid-cols-3">
+              <Field label="超过小时数">
+                <Input
+                  aria-label={`第 ${index + 1} 档超过小时数`}
+                  type="number"
+                  min={0}
+                  value={tier.hours}
+                  onChange={(event) =>
+                    setTiers(tiers.map((row, offset) => (offset === index ? { ...row, hours: event.currentTarget.value } : row)))
+                  }
+                />
+              </Field>
+              <Field label="得分系数">
+                <Input
+                  aria-label={`第 ${index + 1} 档得分系数`}
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={tier.coefficient}
+                  onChange={(event) =>
+                    setTiers(tiers.map((row, offset) => (offset === index ? { ...row, coefficient: event.currentTarget.value } : row)))
+                  }
+                />
+              </Field>
+              <Button variant="ghost" onClick={() => setTiers(tiers.filter((_, offset) => offset !== index))}>
+                删除第 {index + 1} 档
               </Button>
             </div>
-          </>
-        ) : null}
-        {footer}
-      </div>
-    </Panel>
+          ))}
+          <div>
+            <Button variant="secondary" onClick={() => setTiers([...tiers, { hours: '', coefficient: '0.5' }])}>
+              增加扣分档
+            </Button>
+          </div>
+        </>
+      ) : null}
+      {footer}
+    </div>
   );
 }
 
@@ -282,17 +342,56 @@ function readLegacyDeadline(raw: unknown) {
     || typeof raw.beginAt !== 'string'
     || !Number.isFinite(Date.parse(raw.beginAt))
   ) {
-    throw new Error('截止后设置响应无效。');
+    throw new Error('截止与赛后设置响应无效。');
   }
   const endAt = 'endAt' in raw && typeof raw.endAt === 'string' && Number.isFinite(Date.parse(raw.endAt))
     ? raw.endAt
     : null;
+  let entryMode: 'open' | 'client_required' = 'open';
+  if (hasOwn(raw, 'entryMode') && Reflect.get(raw, 'entryMode') !== undefined) {
+    const mode: unknown = Reflect.get(raw, 'entryMode');
+    if (mode !== 'open' && mode !== 'client_required') throw new Error('进入模式无效。');
+    entryMode = mode;
+  }
+  let postExamBufferMinutes = DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES;
+  if (hasOwn(raw, 'postExamBufferMinutes') && Reflect.get(raw, 'postExamBufferMinutes') !== undefined) {
+    const value: unknown = Reflect.get(raw, 'postExamBufferMinutes');
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error('考后缓冲时长必须是非负整数分钟。');
+    }
+    postExamBufferMinutes = value;
+  }
+  let clientLoginBlockAfterMinutes = DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES;
+  if (hasOwn(raw, 'clientLoginBlockAfterMinutes') && Reflect.get(raw, 'clientLoginBlockAfterMinutes') !== undefined) {
+    const value: unknown = Reflect.get(raw, 'clientLoginBlockAfterMinutes');
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error('考后封锁与缓冲时长必须是非负整数分钟。');
+    }
+    clientLoginBlockAfterMinutes = value;
+  }
+  let allowPostContestView = true;
+  if (hasOwn(raw, 'allowPostContestView') && Reflect.get(raw, 'allowPostContestView') !== undefined) {
+    const value: unknown = Reflect.get(raw, 'allowPostContestView');
+    if (typeof value !== 'boolean') throw new Error('结束后题目访问设置无效。');
+    allowPostContestView = value;
+  }
+  let allowPostContestSubmit = true;
+  if (hasOwn(raw, 'allowPostContestSubmit') && Reflect.get(raw, 'allowPostContestSubmit') !== undefined) {
+    const value: unknown = Reflect.get(raw, 'allowPostContestSubmit');
+    if (typeof value !== 'boolean') throw new Error('结束后提交设置无效。');
+    allowPostContestSubmit = value;
+  }
   return {
     late: readDeadlineTerms(raw.late),
     revision: raw.revision,
     beginAt: raw.beginAt,
     endAt,
     pending: 'pending' in raw && raw.pending === true,
+    entryMode,
+    postExamBufferMinutes,
+    clientLoginBlockAfterMinutes,
+    allowPostContestView,
+    allowPostContestSubmit,
   };
 }
 
@@ -309,11 +408,31 @@ export function LegacyExamDeadline({
   const [saved, setSaved] = useState<ReturnType<typeof readLegacyDeadline> | null>(null);
   const [late, setLate] = useState<SetDeadlineTerms>({ enabled: false });
   const [tiers, setTiers] = useState<LateTier[]>([]);
+  const [bufferMinutes, setBufferMinutes] = useState<number | null>(DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES);
+  const [postEndAccessOverride, setPostEndAccessOverride] = useState<PostEndAccessMode | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const workbenchSave = useContext(WorkbenchSaveContext);
   const [version, reload] = useState(0);
-  const dirty = saved !== null && JSON.stringify([late, tiers]) !== JSON.stringify([saved.late, tiersOf(saved)]);
+  const initialBuffer = saved
+    ? saved.entryMode === 'client_required'
+      ? saved.clientLoginBlockAfterMinutes
+      : saved.postExamBufferMinutes
+    : DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES;
+  const baseAccess: PostEndAccessMode = saved
+    ? resolvePostEndAccess({
+        practiceKind: 'set_practice',
+        allowPostContestView: saved.allowPostContestView,
+        allowPostContestSubmit: saved.allowPostContestSubmit,
+        late: saved.late,
+      })
+    : 'view_only';
+  const effectiveAccess = postEndAccessOverride ?? baseAccess;
+  const dirty = saved !== null && (
+    JSON.stringify([late, tiers]) !== JSON.stringify([saved.late, tiersOf(saved)])
+    || postEndAccessOverride !== null
+    || bufferMinutes !== initialBuffer
+  );
   const { guardDialog } = useUnsavedChangesGuard(dirty || busy);
   useEffect(() => {
     onDirtyChange?.(dirty || busy);
@@ -322,11 +441,13 @@ export function LegacyExamDeadline({
   useEffect(() => {
     let active = true;
     setSaved(null);
-    getJson(url, '无法读取截止后设置。').then(readLegacyDeadline).then((result) => {
+    getJson(url, '无法读取截止与赛后设置。').then(readLegacyDeadline).then((result) => {
       if (!active) return;
       setSaved(result);
       setLate(result.late);
       setTiers(tiersOf(result));
+      setBufferMinutes(result.entryMode === 'client_required' ? result.clientLoginBlockAfterMinutes : result.postExamBufferMinutes);
+      setPostEndAccessOverride(null);
       setError('');
     }).catch((cause: unknown) => {
       if (active) setError(errorText(cause));
@@ -342,15 +463,44 @@ export function LegacyExamDeadline({
       setError(cutoffError);
       return;
     }
+    const bufferChanged = bufferMinutes !== initialBuffer;
+    if (bufferChanged && !isNonNegativeSafeInt(bufferMinutes)) {
+      setError(saved.entryMode === 'client_required' ? '考后封锁与缓冲时长必须是非负整数分钟。' : '考后缓冲时长必须是非负整数分钟。');
+      return;
+    }
+    let nextLate: SetDeadlineTerms;
+    const extra: Record<string, unknown> = {};
+    try {
+      nextLate = deadlineWithTiers(late, tiers);
+      if (postEndAccessOverride !== null && postEndAccessOverride !== baseAccess) {
+        const accessPatch = planPostEndAccessPatch('set_practice', postEndAccessOverride, nextLate);
+        extra.allowPostContestView = accessPatch.allowPostContestView;
+        if (accessPatch.allowPostContestSubmit !== undefined) {
+          extra.allowPostContestSubmit = accessPatch.allowPostContestSubmit;
+        }
+        if (accessPatch.late !== undefined) {
+          nextLate = accessPatch.late;
+        }
+      }
+    } catch (cause: unknown) {
+      setError(errorText(cause));
+      return;
+    }
+    if (bufferChanged && bufferMinutes !== null) {
+      if (saved.entryMode === 'client_required') extra.clientLoginBlockAfterMinutes = bufferMinutes;
+      else extra.postExamBufferMinutes = bufferMinutes;
+    }
     setBusy(true);
     const finishSave = workbenchSave?.begin();
     try {
       const result = readLegacyDeadline(
-        await postJson(url, { expectedRevision: saved.revision, late: deadlineWithTiers(late, tiers) }, '保存失败'),
+        await postJson(url, { expectedRevision: saved.revision, late: nextLate, ...extra }, '保存失败'),
       );
       setSaved(result);
       setLate(result.late);
       setTiers(tiersOf(result));
+      setBufferMinutes(result.entryMode === 'client_required' ? result.clientLoginBlockAfterMinutes : result.postExamBufferMinutes);
+      setPostEndAccessOverride(null);
       setError('');
       onSaved?.();
     } catch (cause) {
@@ -369,26 +519,63 @@ export function LegacyExamDeadline({
       ) : null}
       {saved ? (
         <fieldset className="w-full" disabled={busy}>
-          <DeadlinePanel
-            late={late}
-            setLate={(next) => {
-              setLate(next);
-              setError('');
-            }}
-            tiers={tiers}
-            setTiers={(next) => {
-              setTiers(next);
-              setError('');
-            }}
-            allowPractice
-            footer={(
-              <div>
-                <Button onClick={() => { void save(); }} disabled={!saved.pending && !dirty}>
-                  {saved.pending ? '重试成绩重算' : '保存截止后设置'}
-                </Button>
+          <Panel title="截止与赛后">
+            <div className="flex flex-col gap-5">
+              <div className="flex flex-col gap-1.5">
+                <NumberField
+                  label={saved.entryMode === 'client_required' ? '考后封锁与缓冲（分钟）' : '考后缓冲（分钟）'}
+                  value={bufferMinutes}
+                  min={0}
+                  step={1}
+                  onChange={(value) => {
+                    setBufferMinutes(value);
+                    setError('');
+                  }}
+                />
+                <p className="text-xs text-fg-muted">
+                  {saved.entryMode === 'client_required'
+                    ? '客户端场次的考后封锁与考后缓冲共用同一时长；填 0 表示到点立即解除，不设额外缓冲。'
+                    : '统一截止后延迟开放赛后反馈、自由补题与答案的分钟数（填 0 表示不延迟）；不影响学生访问 OJ 其他页面。'}
+                </p>
               </div>
-            )}
-          />
+              <PostEndAccessField
+                value={effectiveAccess}
+                practiceKind="set_practice"
+                practiceDisabled={late.enabled}
+                practiceDisabledNote="开启正式迟交时不能同时开启自由补题；如需自由补题，请先关闭正式迟交。"
+                onChange={(mode) => {
+                  setPostEndAccessOverride(mode === baseAccess ? null : mode);
+                  setError('');
+                }}
+              />
+              <FormalLateFields
+                late={late}
+                savedLate={saved.late}
+                setLate={(next) => {
+                  setLate(next);
+                  setError('');
+                }}
+                tiers={tiers}
+                setTiers={(next) => {
+                  setTiers(next);
+                  setError('');
+                }}
+                disabled={effectiveAccess === 'practice'}
+                note={
+                  effectiveAccess === 'practice'
+                    ? '已开启自由补题，不能同时开启正式迟交；请先将结束后题目访问切换为「仅查看」或「禁止查看」。'
+                    : undefined
+                }
+                footer={(
+                  <div>
+                    <Button onClick={() => { void save(); }} disabled={!saved.pending && !dirty}>
+                      {saved.pending ? '重试成绩重算' : '保存截止与赛后设置'}
+                    </Button>
+                  </div>
+                )}
+              />
+            </div>
+          </Panel>
         </fieldset>
       ) : null}
       {guardDialog}
@@ -434,7 +621,7 @@ function NumberField({
   );
 }
 interface AutosaveDraftIssue {
-  area: 'basic' | 'time' | 'other';
+  area: 'basic' | 'time' | 'buffer' | 'other';
   category: Category | null;
   severity: 'incomplete' | 'invalid';
   message: string;
@@ -452,7 +639,11 @@ function DraftIssueNotice({ issue, className }: { issue: AutosaveDraftIssue; cla
   );
 }
 
-function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): AutosaveDraftIssue | null {
+function autosaveDraftIssue(
+  draft: SettingsDraft,
+  initial: SettingsResponse,
+  capability: PostEndCapabilityInput,
+): AutosaveDraftIssue | null {
   const basic = draft.basic;
   if (basic) {
     if (!/^.{1,64}$/.test(basic.title.trim())) {
@@ -495,6 +686,26 @@ function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): Au
       message: '个人限时须为正整数分钟，修正后将自动保存。',
     };
   }
+  const effectiveEntryMode = capability.participationMode === 'team' ? 'client_required' : initial.entryMode;
+  if (effectiveEntryMode === 'client_required') {
+    if (draft.clientLoginBlockAfterMinutes !== initial.clientLoginBlockAfterMinutes
+      && !isNonNegativeSafeInt(draft.clientLoginBlockAfterMinutes)) {
+      return {
+        area: 'buffer',
+        category: 'answer',
+        severity: 'invalid',
+        message: '考后封锁与缓冲时长必须是非负整数分钟，修正后将自动保存。',
+      };
+    }
+  } else if (draft.postExamBufferMinutes !== initial.postExamBufferMinutes
+    && !isNonNegativeSafeInt(draft.postExamBufferMinutes)) {
+    return {
+      area: 'buffer',
+      category: 'answer',
+      severity: 'invalid',
+      message: '考后缓冲时长必须是非负整数分钟，修正后将自动保存。',
+    };
+  }
   try {
     settingsRequest(
       {
@@ -503,6 +714,7 @@ function autosaveDraftIssue(draft: SettingsDraft, initial: SettingsResponse): Au
         tiers: tiersOf(initial.settings),
       },
       initial,
+      capability,
     );
   } catch (caught: unknown) {
     return { area: 'other', category: null, severity: 'invalid', message: `${errorText(caught)} 修正后将自动保存。` };
@@ -651,6 +863,8 @@ export function SetAdvancedSettings({
     }
     const sent = JSON.stringify(snapshot);
     const sentDeadline = commitDeadline ? JSON.stringify(deadline) : null;
+    const deadlineWasClean = JSON.stringify(deadline) === JSON.stringify({ late: initial.settings.late, tiers: tiersOf(initial.settings) });
+    const capability = capabilityOf(type, initial, workbench);
     activeRequest.current = true;
     const finishSave = workbenchSave?.begin();
     setSaving(true);
@@ -668,18 +882,41 @@ export function SetAdvancedSettings({
       };
       const request = action === 'repairDraw'
         ? { expectedRevision: initial.revision, settings: { ...initial.settings, draw: disabledDraw() } }
-        : settingsRequest(candidate, initial);
+        : settingsRequest(candidate, initial, capability);
       const confirmClearPointsRevision = initial.settings.codePolicy !== 'acm' && candidate.settings.codePolicy === 'acm'
         ? clearPointsRevision.current : null;
-      const response = parseSavedSettings(await postJson(`/teach/${type}/${id}/set-settings`, {
+      const rawResponse = await postJson(`/teach/${type}/${id}/set-settings`, {
         ...request,
         ...(confirmClearPointsRevision !== null ? { confirmClearPointsRevision } : {}),
-      }, '保存失败'), request.expectedRevision);
+      }, '保存失败');
+      const response = parseSavedSettings(rawResponse, request.expectedRevision);
       if (!mounted.current) return;
       if (action === 'repairDraw' && (response.settings.codePolicy !== 'acm' || response.settings.draw.enabled)) {
         throw new Error('服务器未确认关闭随机抽题，请重新读取设置。');
       }
-      const result = { ...response, languageOptions: initial.languageOptions, groups: initial.groups, schools: initial.schools };
+      const rawRecord = isRecord(rawResponse) ? rawResponse : null;
+      const mergedContestOptions = { ...response.contestOptions };
+      if (rawRecord) {
+        for (const key of CONTEST_KEYS) {
+          if (!hasOwn(rawRecord, key)) mergedContestOptions[key] = initial.contestOptions[key];
+        }
+      }
+      const result: SavedSettings = {
+        ...response,
+        purpose: rawRecord && hasOwn(rawRecord, 'purpose') ? response.purpose : initial.purpose,
+        rule: rawRecord && hasOwn(rawRecord, 'rule') ? response.rule : initial.rule,
+        entryMode: rawRecord && hasOwn(rawRecord, 'entryMode') ? response.entryMode : initial.entryMode,
+        postExamBufferMinutes: rawRecord && hasOwn(rawRecord, 'postExamBufferMinutes')
+          ? response.postExamBufferMinutes
+          : initial.postExamBufferMinutes,
+        clientLoginBlockAfterMinutes: rawRecord && hasOwn(rawRecord, 'clientLoginBlockAfterMinutes')
+          ? response.clientLoginBlockAfterMinutes
+          : initial.clientLoginBlockAfterMinutes,
+        contestOptions: mergedContestOptions,
+        languageOptions: initial.languageOptions,
+        groups: initial.groups,
+        schools: initial.schools,
+      };
       loadedRef.current = result;
       setLoaded(result);
       // A response confirms only its own snapshot. Edits made in flight are saved next.
@@ -701,15 +938,27 @@ export function SetAdvancedSettings({
                 ...pending.settings,
                 feedback: { ...pending.settings.feedback, gradesReleased: result.settings.feedback.gradesReleased },
               }
-            : pending.settings;
+            : {
+                ...pending.settings,
+                late: result.settings.late,
+              };
         draftRef.current = {
           ...pending,
           settings: committedSettings,
           ...(commitDeadline ? { tiers: tiersOf(result.settings) } : {}),
+          postExamBufferMinutes: pending.postExamBufferMinutes === snapshot.postExamBufferMinutes
+            ? result.postExamBufferMinutes
+            : pending.postExamBufferMinutes,
+          clientLoginBlockAfterMinutes: pending.clientLoginBlockAfterMinutes === snapshot.clientLoginBlockAfterMinutes
+            ? result.clientLoginBlockAfterMinutes
+            : pending.clientLoginBlockAfterMinutes,
+          postEndAccessOverride: pending.postEndAccessOverride === snapshot.postEndAccessOverride
+            ? null
+            : pending.postEndAccessOverride,
         };
         setDraft(draftRef.current);
       }
-      if (commitDeadline && JSON.stringify(deadlineRef.current) === sentDeadline) {
+      if ((commitDeadline && JSON.stringify(deadlineRef.current) === sentDeadline) || (!commitDeadline && deadlineWasClean)) {
         const nextDeadline = { late: result.settings.late, tiers: tiersOf(result.settings) };
         deadlineRef.current = nextDeadline;
         setDeadlineDraft(nextDeadline);
@@ -727,7 +976,8 @@ export function SetAdvancedSettings({
       if (mounted.current) setSaving(false);
     }
   }
-  const draftIssue = dirty && loaded && draft ? autosaveDraftIssue(draft, loaded) : null;
+  const loadedCapability = loaded ? capabilityOf(type, loaded, workbench) : null;
+  const draftIssue = dirty && loaded && draft && loadedCapability ? autosaveDraftIssue(draft, loaded, loadedCapability) : null;
   const saveRef = useRef(save);
   saveRef.current = save;
   useEffect(() => {
@@ -791,9 +1041,27 @@ export function SetAdvancedSettings({
   const feedback = current.feedback;
   const retake = current.retake;
   const experience = current.experience ?? SET_EXPERIENCE_DEFAULTS;
+  const capability = capabilityOf(type, loaded, workbench);
+  const practiceKind = resolvePostEndPracticeKind(capability);
+  const supportsVirtual = supportsVirtualContestOption(capability);
+  const effectiveEntryMode = capability.participationMode === 'team' ? 'client_required' : loaded.entryMode;
+  const basePostEndAccess = resolvePostEndAccess({
+    practiceKind,
+    allowPostContestView: loaded.contestOptions.allowPostContestView,
+    allowPostContestPractice: loaded.contestOptions.allowPostContestPractice,
+    allowPostContestSubmit: loaded.contestOptions.allowPostContestSubmit,
+    late: loaded.settings.late,
+  });
+  const effectivePostEndAccess = draft.postEndAccessOverride ?? basePostEndAccess;
+  const activeDeadline = deadlineDraft ?? { late: current.late, tiers: draft.tiers };
+  const practiceDisabled = practiceKind === 'set_practice' && (activeDeadline.late.enabled || loaded.settings.late.enabled);
+  const formalLateDisabled = practiceKind === 'set_practice' && effectivePostEndAccess === 'practice';
   function update(next: SettingsDraft) {
     setDraft(next);
     setError(null);
+  }
+  function selectPostEndAccess(mode: PostEndAccessMode) {
+    update({ ...draft!, postEndAccessOverride: mode === basePostEndAccess ? null : mode });
   }
   function patch(next: SetSettings) {
     update({ ...draft!, settings: next });
@@ -1019,51 +1287,118 @@ export function SetAdvancedSettings({
               <p className="mt-2 text-xs text-fg-muted">留空表示不限制；具体题目仍使用自身支持的编译器。</p>
             </div>
           </Panel>
-          <DeadlinePanel
-            late={(deadlineDraft ?? { late: current.late, tiers: draft.tiers }).late}
-            setLate={(late) => {
-              setDeadlineError(null);
-              setDeadlineDraft((existing) => ({
-                late,
-                tiers: existing?.tiers ?? draft.tiers,
-              }));
-            }}
-            tiers={(deadlineDraft ?? { late: current.late, tiers: draft.tiers }).tiers}
-            setTiers={(tiers) => {
-              setDeadlineError(null);
-              setDeadlineDraft((existing) => ({
-                late: existing?.late ?? current.late,
-                tiers,
-              }));
-            }}
-            allowPractice={type === 'homework' || type === 'exam'}
-            footer={(
-              <div className="flex flex-col gap-3">
-                {deadlineError ? <Alert tone="danger">{deadlineError}</Alert> : null}
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="primary"
-                    disabled={!deadlineDirty || saving}
-                    onClick={() => { void save('commitDeadline'); }}
-                  >
-                    保存截止后设置
-                  </Button>
-                  {deadlineDirty ? (
-                    <Button
-                      variant="ghost"
-                      disabled={saving}
-                      onClick={() => {
-                        setDeadlineError(null);
-                        setDeadlineDraft({ late: loaded.settings.late, tiers: tiersOf(loaded.settings) });
-                      }}
-                    >
-                      放弃未保存更改
-                    </Button>
+          <Panel title="截止与赛后">
+            <div className="flex flex-col gap-5">
+              <div className="flex flex-col gap-1.5">
+                {effectiveEntryMode === 'client_required' ? (
+                  <NumberField
+                    label="考后封锁与缓冲（分钟）"
+                    value={draft.clientLoginBlockAfterMinutes}
+                    min={0}
+                    step={1}
+                    onChange={(clientLoginBlockAfterMinutes) => update({ ...draft, clientLoginBlockAfterMinutes })}
+                  />
+                ) : (
+                  <NumberField
+                    label="考后缓冲（分钟）"
+                    value={draft.postExamBufferMinutes}
+                    min={0}
+                    step={1}
+                    onChange={(postExamBufferMinutes) => update({ ...draft, postExamBufferMinutes })}
+                  />
+                )}
+                <p className="text-xs text-fg-muted">
+                  {effectiveEntryMode === 'client_required'
+                    ? '客户端场次的考后封锁与考后缓冲共用同一时长；填 0 表示到点立即解除，不设额外缓冲。'
+                    : '统一截止后延迟开放赛后反馈、自由补题与答案的分钟数（填 0 表示不延迟）；不影响学生访问 OJ 其他页面。'}
+                </p>
+                {draftIssue?.area === 'buffer' ? <DraftIssueNotice issue={draftIssue} /> : null}
+              </div>
+              <PostEndAccessField
+                value={effectivePostEndAccess}
+                practiceKind={practiceKind}
+                practiceDisabled={practiceDisabled}
+                practiceDisabledNote={
+                  activeDeadline.late.enabled
+                    ? '开启正式迟交时不能同时开启自由补题；如需自由补题，请先关闭正式迟交。'
+                    : '请先保存关闭正式迟交，再开启自由补题。'
+                }
+                onChange={selectPostEndAccess}
+              />
+              <FormalLateFields
+                late={activeDeadline.late}
+                savedLate={loaded.settings.late}
+                setLate={(late) => {
+                  setDeadlineError(null);
+                  setDeadlineDraft((existing) => ({
+                    late,
+                    tiers: existing?.tiers ?? draft.tiers,
+                  }));
+                }}
+                tiers={activeDeadline.tiers}
+                setTiers={(tiers) => {
+                  setDeadlineError(null);
+                  setDeadlineDraft((existing) => ({
+                    late: existing?.late ?? current.late,
+                    tiers,
+                  }));
+                }}
+                disabled={formalLateDisabled}
+                note={
+                  formalLateDisabled
+                    ? '已开启自由补题，不能同时开启正式迟交；请先将结束后题目访问切换为「仅查看」或「禁止查看」。'
+                    : undefined
+                }
+                footer={(
+                  <div className="flex flex-col gap-3">
+                    {deadlineError ? <Alert tone="danger">{deadlineError}</Alert> : null}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="primary"
+                        disabled={!deadlineDirty || saving}
+                        onClick={() => { void save('commitDeadline'); }}
+                      >
+                        保存正式迟交设置
+                      </Button>
+                      {deadlineDirty ? (
+                        <Button
+                          variant="ghost"
+                          disabled={saving}
+                          onClick={() => {
+                            setDeadlineError(null);
+                            setDeadlineDraft({ late: loaded.settings.late, tiers: tiersOf(loaded.settings) });
+                          }}
+                        >
+                          放弃未保存更改
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+              />
+              <div className="border-t border-line-subtle pt-4">
+                <div className={GRID}>
+                  {supportsVirtual ? (
+                    <Check
+                      label="允许虚拟参赛"
+                      value={draft.contestOptions.allowVirtual}
+                      onChange={(allowVirtual) => update({ ...draft, contestOptions: { ...draft.contestOptions, allowVirtual } })}
+                    />
                   ) : null}
+                  <Check
+                    label="允许查看其他参与者代码"
+                    value={draft.contestOptions.allowViewCode}
+                    onChange={(allowViewCode) => update({ ...draft, contestOptions: { ...draft.contestOptions, allowViewCode } })}
+                  />
+                  <Check
+                    label="允许虚拟打印"
+                    value={draft.contestOptions.allowPrint}
+                    onChange={(allowPrint) => update({ ...draft, contestOptions: { ...draft.contestOptions, allowPrint } })}
+                  />
                 </div>
               </div>
-            )}
-          />
+            </div>
+          </Panel>
         </>
       ) : null}
       {category === 'feedback' ? (
@@ -1233,18 +1568,6 @@ export function SetAdvancedSettings({
               </div>
             </Panel>
           ) : null}
-          <Panel title="竞赛与赛后">
-            <div className={GRID}>
-              {CONTEST_KEYS.filter((key) => !['homework', 'exam'].includes(type) || !['allowVirtual', 'allowPostContestPractice', 'allowPostContestSubmit'].includes(key)).map((key) => (
-                <Check
-                  key={key}
-                  label={CONTEST_LABELS[key]}
-                  value={draft.contestOptions[key]}
-                  onChange={(value) => update({ ...draft, contestOptions: { ...draft.contestOptions, [key]: value } })}
-                />
-              ))}
-            </div>
-          </Panel>
         </>
       ) : null}
       {category === 'manage' ? (

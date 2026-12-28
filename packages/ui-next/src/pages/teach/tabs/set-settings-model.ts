@@ -1,7 +1,26 @@
-import { currentDeadlineTerms, examPaperQuotasEqual, parseSetSettings, type SetDeadlineTerms, type SetSettings } from '@hydrooj/common';
+import {
+  currentDeadlineTerms,
+  DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES,
+  DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES,
+  examPaperQuotasEqual,
+  parseSetSettings,
+  planPostEndAccessPatch,
+  resolvePostEndAccess,
+  resolvePostEndPracticeKind,
+  SET_PURPOSES,
+  type PostEndAccessMode,
+  type PostEndCapabilityInput,
+  type SetDeadlineTerms,
+  type SetPurpose,
+  type SetSettings,
+} from '@hydrooj/common';
 import { parseGroupRefOptions, type GroupRefOption } from '@/components/teach/group-ref-picker';
 import { getJson } from '../api';
 import { parseTeachWorkbenchPayload, type TeachWorkbenchPayload } from '../model';
+
+function hasOwn(target: object, key: string): boolean {
+  return Object.hasOwn(target, key);
+}
 
 export const CONTEST_DEFAULTS = {
   allowVirtual: true,
@@ -21,6 +40,8 @@ export const CONTEST_LABELS: Record<keyof ContestOptions, string> = {
   allowPrint: '允许虚拟打印',
 };
 export const CONTEST_KEYS = Object.keys(CONTEST_DEFAULTS) as Array<keyof ContestOptions>;
+export const INDEPENDENT_CONTEST_OPTION_KEYS = ['allowVirtual', 'allowViewCode', 'allowPrint'] as const;
+export type PostEndSettingsContext = PostEndCapabilityInput;
 
 export interface SetBasicInfo {
   title: string;
@@ -52,6 +73,11 @@ export interface SettingsResponse {
   basic?: SetBasicInfo;
   settings: SetSettings;
   revision: number;
+  purpose?: SetPurpose;
+  rule?: string;
+  entryMode: 'open' | 'client_required';
+  postExamBufferMinutes: number;
+  clientLoginBlockAfterMinutes: number;
   lockAt: string | null;
   contestOptions: ContestOptions;
   langs: string[];
@@ -118,16 +144,61 @@ export function parseResponse(raw: unknown): SettingsResponse {
     if (typeof value !== 'boolean') throw new Error(`${CONTEST_LABELS[key]}的设置无效。`);
     contestOptions[key] = value;
   }
+  let purpose: SetPurpose | undefined;
+  if (hasOwn(raw, 'purpose') && Reflect.get(raw, 'purpose') !== undefined) {
+    const candidate: unknown = Reflect.get(raw, 'purpose');
+    if (typeof candidate !== 'string' || !(SET_PURPOSES as readonly string[]).includes(candidate)) {
+      throw new Error('题目集类型无效。');
+    }
+    purpose = candidate as SetPurpose;
+  }
+  let rule: string | undefined;
+  if (hasOwn(raw, 'rule') && Reflect.get(raw, 'rule') !== undefined) {
+    const candidate: unknown = Reflect.get(raw, 'rule');
+    if (typeof candidate !== 'string' || candidate.trim() === '') {
+      throw new Error('题目集赛制无效。');
+    }
+    rule = candidate;
+  }
+  let entryMode: 'open' | 'client_required' = 'open';
+  if (hasOwn(raw, 'entryMode') && Reflect.get(raw, 'entryMode') !== undefined) {
+    const candidate: unknown = Reflect.get(raw, 'entryMode');
+    if (candidate !== 'open' && candidate !== 'client_required') {
+      throw new Error('进入模式无效。');
+    }
+    entryMode = candidate;
+  }
+  let postExamBufferMinutes = DEFAULT_WEB_POST_EXAM_BUFFER_MINUTES;
+  if (hasOwn(raw, 'postExamBufferMinutes') && Reflect.get(raw, 'postExamBufferMinutes') !== undefined) {
+    const candidate: unknown = Reflect.get(raw, 'postExamBufferMinutes');
+    if (typeof candidate !== 'number' || !Number.isSafeInteger(candidate) || candidate < 0) {
+      throw new Error('考后缓冲时长必须是非负整数分钟。');
+    }
+    postExamBufferMinutes = candidate;
+  }
+  let clientLoginBlockAfterMinutes = DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES;
+  if (hasOwn(raw, 'clientLoginBlockAfterMinutes') && Reflect.get(raw, 'clientLoginBlockAfterMinutes') !== undefined) {
+    const candidate: unknown = Reflect.get(raw, 'clientLoginBlockAfterMinutes');
+    if (typeof candidate !== 'number' || !Number.isSafeInteger(candidate) || candidate < 0) {
+      throw new Error('考后封锁与缓冲时长必须是非负整数分钟。');
+    }
+    clientLoginBlockAfterMinutes = candidate;
+  }
   return {
     langs: parseStringList(Reflect.get(raw, 'langs') ?? []),
     languageOptions: parseLanguages(Reflect.get(raw, 'languageOptions') ?? []),
     groups: parseGroups(Reflect.get(raw, 'groups') ?? []),
     schools: parseSchools(Reflect.get(raw, 'schools') ?? []),
-    ...(Object.hasOwn(raw, 'audience') && Reflect.get(raw, 'audience') !== undefined
+    ...(hasOwn(raw, 'audience') && Reflect.get(raw, 'audience') !== undefined
       ? { audience: parseAudience(Reflect.get(raw, 'audience')) }
       : {}),
     legacyAssign: parseStringList(Reflect.get(raw, 'legacyAssign') ?? []),
-    ...(Object.hasOwn(raw, 'basic') ? { basic: parseBasicInfo(Reflect.get(raw, 'basic')) } : {}),
+    ...(hasOwn(raw, 'basic') ? { basic: parseBasicInfo(Reflect.get(raw, 'basic')) } : {}),
+    ...(purpose !== undefined ? { purpose } : {}),
+    ...(rule !== undefined ? { rule } : {}),
+    entryMode,
+    postExamBufferMinutes,
+    clientLoginBlockAfterMinutes,
     settings: parseSetSettings(raw.settings),
     revision: raw.revision,
     lockAt: raw.lockAt,
@@ -217,9 +288,9 @@ function parseLanguages(value: unknown): SettingsResponse['languageOptions'] {
 
 function parseSchools(value: unknown): SettingsSchoolOption[] {
   return records(value).map((row) => {
-    const id = Object.hasOwn(row, '_id') ? row._id : row.id;
+    const id = hasOwn(row, '_id') ? row._id : row.id;
     if (typeof id !== 'string' || !id || typeof row.name !== 'string') throw new Error('学校选项无效。');
-    const attachable = Object.hasOwn(row, 'attachable') && row.attachable !== undefined ? row.attachable : true;
+    const attachable = hasOwn(row, 'attachable') && row.attachable !== undefined ? row.attachable : true;
     if (typeof attachable !== 'boolean') throw new Error('学校选项无效。');
     return { id, name: row.name, attachable };
   });
@@ -252,6 +323,9 @@ export interface SettingsDraft {
   lockTime: string;
   contestOptions: ContestOptions;
   langs: string[];
+  postExamBufferMinutes: number | null;
+  clientLoginBlockAfterMinutes: number | null;
+  postEndAccessOverride: PostEndAccessMode | null;
 }
 
 export function draftOf(response: SettingsResponse): SettingsDraft {
@@ -262,6 +336,9 @@ export function draftOf(response: SettingsResponse): SettingsDraft {
     lockTime: response.lockAt === null ? '' : localDate(new Date(response.lockAt)),
     contestOptions: response.contestOptions,
     langs: response.langs,
+    postExamBufferMinutes: response.postExamBufferMinutes,
+    clientLoginBlockAfterMinutes: response.clientLoginBlockAfterMinutes,
+    postEndAccessOverride: null,
   };
 }
 
@@ -283,7 +360,7 @@ export function deadlineWithTiers(late: SetDeadlineTerms, tiers: LateTier[]): Se
       ) {
         throw new Error('迟交小时须不小于 0，得分系数须大于 0 且不超过 1。');
       }
-      if (Object.hasOwn(rules, String(hours))) throw new Error('迟交小时数不能重复。');
+      if (hasOwn(rules, String(hours))) throw new Error('迟交小时数不能重复。');
       rules[String(hours)] = coefficient;
     }
     return { enabled: true, onTimeAt: late.onTimeAt, rules };
@@ -291,8 +368,66 @@ export function deadlineWithTiers(late: SetDeadlineTerms, tiers: LateTier[]): Se
   return currentDeadlineTerms(late);
 }
 
-export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse) {
-  const settings = { ...draft.settings, late: deadlineWithTiers(draft.settings.late, draft.tiers) };
+export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse, context?: PostEndSettingsContext) {
+  let late = deadlineWithTiers(draft.settings.late, draft.tiers);
+  const contestOptionPatch: Partial<ContestOptions> = {};
+  for (const key of INDEPENDENT_CONTEST_OPTION_KEYS) {
+    if (draft.contestOptions[key] !== initial.contestOptions[key]) {
+      contestOptionPatch[key] = draft.contestOptions[key];
+    }
+  }
+  const capability: PostEndCapabilityInput = {
+    purpose: context?.purpose ?? initial.purpose ?? null,
+    rule: context?.rule ?? initial.rule ?? null,
+    participationMode: context?.participationMode ?? initial.audience?.participationMode ?? 'individual',
+  };
+  if (draft.postEndAccessOverride !== null) {
+    const practiceKind = resolvePostEndPracticeKind(capability);
+    const baseAccess = resolvePostEndAccess({
+      practiceKind,
+      allowPostContestView: initial.contestOptions.allowPostContestView,
+      allowPostContestPractice: initial.contestOptions.allowPostContestPractice,
+      allowPostContestSubmit: initial.contestOptions.allowPostContestSubmit,
+      late: initial.settings.late,
+    });
+    if (draft.postEndAccessOverride !== baseAccess) {
+      const accessPatch = planPostEndAccessPatch(practiceKind, draft.postEndAccessOverride, late);
+      contestOptionPatch.allowPostContestView = accessPatch.allowPostContestView;
+      if (accessPatch.allowPostContestPractice !== undefined) {
+        contestOptionPatch.allowPostContestPractice = accessPatch.allowPostContestPractice;
+      }
+      if (accessPatch.allowPostContestSubmit !== undefined) {
+        contestOptionPatch.allowPostContestSubmit = accessPatch.allowPostContestSubmit;
+      }
+      if (accessPatch.late !== undefined) {
+        late = accessPatch.late;
+      }
+    }
+  }
+  const effectiveEntryMode = capability.participationMode === 'team' ? 'client_required' : initial.entryMode;
+  const bufferPatch: { postExamBufferMinutes?: number; clientLoginBlockAfterMinutes?: number } = {};
+  if (effectiveEntryMode === 'client_required') {
+    if (draft.clientLoginBlockAfterMinutes !== initial.clientLoginBlockAfterMinutes) {
+      if (
+        draft.clientLoginBlockAfterMinutes === null
+        || !Number.isSafeInteger(draft.clientLoginBlockAfterMinutes)
+        || draft.clientLoginBlockAfterMinutes < 0
+      ) {
+        throw new Error('考后封锁与缓冲时长必须是非负整数分钟。');
+      }
+      bufferPatch.clientLoginBlockAfterMinutes = draft.clientLoginBlockAfterMinutes;
+    }
+  } else if (draft.postExamBufferMinutes !== initial.postExamBufferMinutes) {
+    if (
+      draft.postExamBufferMinutes === null
+      || !Number.isSafeInteger(draft.postExamBufferMinutes)
+      || draft.postExamBufferMinutes < 0
+    ) {
+      throw new Error('考后缓冲时长必须是非负整数分钟。');
+    }
+    bufferPatch.postExamBufferMinutes = draft.postExamBufferMinutes;
+  }
+  const settings = { ...draft.settings, late };
   let basic = draft.basic;
   if (basic) {
     if (!/^.{1,64}$/.test(basic.title.trim())) throw new Error('标题须为 1 到 64 个字符。');
@@ -325,6 +460,7 @@ export function settingsRequest(draft: SettingsDraft, initial: SettingsResponse)
     expectedRevision: initial.revision,
     lockAt,
     langs: draft.langs,
-    ...draft.contestOptions,
+    ...contestOptionPatch,
+    ...bufferPatch,
   };
 }

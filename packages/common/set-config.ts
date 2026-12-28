@@ -629,7 +629,7 @@ export function presetSettings(purpose: SetPurpose): SetSettings {
         codePolicy: 'highest',
         earlyHandIn: parsed === 'exam',
         feedback: {
-            objective: parsed === 'contest' ? immediateFull() : { when: 'after_deadline', reveal: 'full' },
+            objective: { when: 'after_deadline', reveal: 'full' },
             code: codeImmediateFull(),
             programFillChannel: 'code',
             gradesReleased: false,
@@ -931,4 +931,124 @@ export function summarizeSetSettings(settings: SetSettings): string {
     const late = { late: '允许迟交', practice: '截止后可补题', off: '不允许迟交' }[deadlineMode(settings.late)];
     const draw = settings.draw.enabled ? '开启抽题' : '不抽题';
     return `${code}。${board}。${hours}。${late}。${draw}。`;
+}
+
+export const POST_END_ACCESS_MODES = ['hidden', 'view_only', 'practice'] as const;
+export type PostEndAccessMode = (typeof POST_END_ACCESS_MODES)[number];
+export type PostEndPracticeKind = 'contest_correction' | 'set_practice' | 'none';
+
+const POST_END_CONTEST_CORRECTION_RULES = new Set<string>(['acm', 'oi', 'ioi', 'ledo', 'strictioi']);
+
+export interface PostEndCapabilityInput {
+    purpose?: SetPurpose | null;
+    rule?: string | null;
+    participationMode?: 'individual' | 'team' | string | null;
+}
+
+/**
+ * Classifies which post-end practice mechanism a container actually supports at runtime.
+ * Never expands free practice to container types that lack a runtime practice path.
+ */
+export function resolvePostEndPracticeKind(input: PostEndCapabilityInput): PostEndPracticeKind {
+    const rule = typeof input.rule === 'string' ? input.rule : '';
+    if (POST_END_CONTEST_CORRECTION_RULES.has(rule)) {
+        return 'contest_correction';
+    }
+    const purpose = input.purpose ?? null;
+    if (purpose === 'homework' || purpose === 'exam' || (purpose === null && (rule === 'homework' || rule === 'exam'))) {
+        return input.participationMode === 'team' ? 'none' : 'set_practice';
+    }
+    return 'none';
+}
+
+export function supportsVirtualContestOption(input: PostEndCapabilityInput): boolean {
+    if (input.participationMode === 'team') return false;
+    if (input.purpose === 'contest') return true;
+    if (input.purpose === 'homework' || input.purpose === 'exam') return false;
+    const rule = typeof input.rule === 'string' ? input.rule : '';
+    return POST_END_CONTEST_CORRECTION_RULES.has(rule);
+}
+
+export interface PostEndAccessSource {
+    practiceKind: PostEndPracticeKind;
+    allowPostContestView?: boolean | null;
+    allowPostContestPractice?: boolean | null;
+    allowPostContestSubmit?: boolean | null;
+    late?: SetLatePolicy | SetDeadlineTerms | null;
+}
+
+/** Lossless read projection from stored post-end flags + late policy to the 3-state UI radio. */
+export function resolvePostEndAccess(source: PostEndAccessSource): PostEndAccessMode {
+    if (source.allowPostContestView === false) return 'hidden';
+    if (source.practiceKind === 'contest_correction') {
+        return source.allowPostContestPractice !== false && source.allowPostContestSubmit !== false
+            ? 'practice'
+            : 'view_only';
+    }
+    if (source.practiceKind === 'set_practice') {
+        const mode = source.late ? deadlineMode(source.late) : 'off';
+        return mode === 'practice' && source.allowPostContestSubmit !== false ? 'practice' : 'view_only';
+    }
+    return 'view_only';
+}
+
+export interface PostEndAccessPatch {
+    allowPostContestView: boolean;
+    allowPostContestPractice?: boolean;
+    allowPostContestSubmit?: boolean;
+    late?: SetDeadlineTerms;
+}
+
+/**
+ * Computes the minimal explicit field updates when a teacher intentionally selects a 3-state
+ * post-end access level. Callers must NOT call this when the teacher did not change access level.
+ */
+export function planPostEndAccessPatch(
+    practiceKind: PostEndPracticeKind,
+    target: PostEndAccessMode,
+    currentLate?: SetLatePolicy | SetDeadlineTerms | null,
+): PostEndAccessPatch {
+    const parsedTarget = readEnum(target, POST_END_ACCESS_MODES, 'set_config_late_invalid');
+    if (practiceKind === 'contest_correction') {
+        if (parsedTarget === 'hidden') {
+            return {
+                allowPostContestView: false,
+                allowPostContestPractice: false,
+                allowPostContestSubmit: false,
+            };
+        }
+        if (parsedTarget === 'view_only') {
+            return {
+                allowPostContestView: true,
+                allowPostContestPractice: false,
+                allowPostContestSubmit: false,
+            };
+        }
+        return {
+            allowPostContestView: true,
+            allowPostContestPractice: true,
+            allowPostContestSubmit: true,
+        };
+    }
+    if (practiceKind === 'set_practice') {
+        const mode = currentLate ? deadlineMode(currentLate) : 'off';
+        if (parsedTarget === 'practice') {
+            if (mode === 'late') fail('set_config_late_invalid');
+            return {
+                allowPostContestView: true,
+                allowPostContestSubmit: true,
+                late: { enabled: false, practice: true },
+            };
+        }
+        if (parsedTarget === 'hidden') {
+            return mode === 'practice'
+                ? { allowPostContestView: false, late: { enabled: false } }
+                : { allowPostContestView: false };
+        }
+        return mode === 'practice'
+            ? { allowPostContestView: true, late: { enabled: false } }
+            : { allowPostContestView: true };
+    }
+    if (parsedTarget === 'practice') fail('set_config_late_invalid');
+    return { allowPostContestView: parsedTarget !== 'hidden' };
 }

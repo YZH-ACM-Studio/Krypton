@@ -467,3 +467,290 @@ describe('experience, compiler and group settings', () => {
         expect(schedules[0].pids).to.deep.equal([11]);
     });
 });
+
+describe('POST.1 post-exam buffer, tri-state preservation, and formal late retention (Q14-Q16 / Q39 / X05 / A80)', () => {
+    it('persists web postExamBufferMinutes and client clientLoginBlockAfterMinutes preserving explicit 0 and rejecting invalid values', async () => {
+        // Web session defaults to 0 and saves explicit positive/0 values.
+        const webGet = handler();
+        await webGet.get('system', 'exam', String(id));
+        expect(webGet.response.body).to.include({
+            entryMode: 'open',
+            postExamBufferMinutes: 0,
+            clientLoginBlockAfterMinutes: 30,
+        });
+
+        const setWebTen = handler({
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+            postExamBufferMinutes: 10,
+        });
+        await setWebTen.post('system', 'exam', String(id));
+        expect(current.postExamBufferMinutes).to.equal(10);
+        expect(setWebTen.response.body).to.include({ entryMode: 'open', postExamBufferMinutes: 10 });
+
+        const setWebZero = handler({
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+            postExamBufferMinutes: 0,
+        });
+        await setWebZero.post('system', 'exam', String(id));
+        expect(current.postExamBufferMinutes).to.equal(0);
+        expect(setWebZero.response.body).to.include({ entryMode: 'open', postExamBufferMinutes: 0 });
+
+        for (const bad of [-1, 1.5, Number.NaN, '5', null]) {
+            await rejects(
+                handler({
+                    settings: current.setConfig.settings,
+                    expectedRevision: current.setConfig.revision,
+                    postExamBufferMinutes: bad,
+                }).post('system', 'exam', String(id)),
+                ValidationError,
+            );
+        }
+        await rejects(
+            handler({
+                settings: current.setConfig.settings,
+                expectedRevision: current.setConfig.revision,
+                clientLoginBlockAfterMinutes: 15,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+        expect(writes).to.have.length(2);
+
+        // Client-required session uses clientLoginBlockAfterMinutes ?? 30 and preserves explicit 0 across unrelated edits.
+        current.entryMode = 'client_required';
+        delete current.clientLoginBlockAfterMinutes;
+        const clientGet = handler();
+        await clientGet.get('system', 'exam', String(id));
+        expect(clientGet.response.body).to.include({ entryMode: 'client_required', clientLoginBlockAfterMinutes: 30 });
+
+        const setClientZero = handler({
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+            clientLoginBlockAfterMinutes: 0,
+        });
+        await setClientZero.post('system', 'exam', String(id));
+        expect(current.clientLoginBlockAfterMinutes).to.equal(0);
+        expect(setClientZero.response.body).to.include({ entryMode: 'client_required', clientLoginBlockAfterMinutes: 0 });
+
+        // Unrelated edit must NOT reset explicit 0 to 30.
+        const titleEdit = handler({
+            basic: {
+                title: '保持零缓冲',
+                content: '',
+                beginAt: current.beginAt.toISOString(),
+                endAt: current.endAt.toISOString(),
+                maintainer: [],
+                hidden: false,
+            },
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+        });
+        await titleEdit.post('system', 'exam', String(id));
+        expect(current.clientLoginBlockAfterMinutes).to.equal(0);
+        expect(titleEdit.response.body).to.include({ clientLoginBlockAfterMinutes: 0 });
+
+        for (const bad of [-1, 2.5, Number.NaN, '0', null]) {
+            await rejects(
+                handler({
+                    settings: current.setConfig.settings,
+                    expectedRevision: current.setConfig.revision,
+                    clientLoginBlockAfterMinutes: bad,
+                }).post('system', 'exam', String(id)),
+                ValidationError,
+            );
+        }
+        await rejects(
+            handler({
+                settings: current.setConfig.settings,
+                expectedRevision: current.setConfig.revision,
+                postExamBufferMinutes: 5,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+    });
+
+    it('supports buffer minutes and explicit tri-state preservation on legacy exam set-settings', async () => {
+        delete current.setConfig;
+        current.rule = 'exam';
+        current.entryMode = 'client_required';
+        current.allowPostContestView = undefined;
+        current.allowPostContestPractice = false;
+        current.allowPostContestSubmit = undefined;
+
+        const read = handler();
+        await read.get('system', 'exam', String(id));
+        expect(read.response.body).to.include({
+            entryMode: 'client_required',
+            clientLoginBlockAfterMinutes: 30,
+            allowPostContestView: true,
+            allowPostContestSubmit: true,
+        });
+
+        const saveZero = handler({
+            expectedRevision: 1,
+            late: { enabled: false },
+            clientLoginBlockAfterMinutes: 0,
+        });
+        await saveZero.post('system', 'exam', String(id));
+        expect(current.clientLoginBlockAfterMinutes).to.equal(0);
+        expect(saveZero.response.body).to.include({ clientLoginBlockAfterMinutes: 0 });
+        expect(current.allowPostContestView).to.equal(undefined);
+        expect(current.allowPostContestPractice).to.equal(false);
+        expect(current.allowPostContestSubmit).to.equal(undefined);
+
+        await rejects(
+            handler({ expectedRevision: 2, late: { enabled: false }, clientLoginBlockAfterMinutes: -5 }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+    });
+
+    it('preserves all 27 raw combinations of (allowPostContestView, allowPostContestPractice, allowPostContestSubmit) on unrelated saves (X05)', async () => {
+        const tri = [undefined, true, false] as const;
+        for (const mode of ['homework-off', 'homework-practice', 'contest-acm'] as const) {
+            for (const view of tri) {
+                for (const practice of tri) {
+                    for (const submit of tri) {
+                        const purpose = mode === 'contest-acm' ? 'contest' : 'homework';
+                        const type = mode === 'contest-acm' ? 'acm' : 'homework';
+                        current = {
+                            _id: id, docId: id, domainId: 'system', docType: 30, owner: 7,
+                            rule: mode === 'contest-acm' ? 'acm' : 'homework',
+                            title: 'Orig', content: '', pids: [], attend: 0,
+                            beginAt: new Date('2099-01-01T00:00:00Z'), endAt: new Date('2099-01-01T02:00:00Z'), duration: 0,
+                            setConfig: createDraftConfig(purpose),
+                            unlocked: true,
+                        };
+                        if (mode === 'homework-practice') {
+                            current.setConfig!.settings.late = { enabled: false, practice: true };
+                        }
+                        if (view !== undefined) current.allowPostContestView = view;
+                        if (practice !== undefined) current.allowPostContestPractice = practice;
+                        if (submit !== undefined) current.allowPostContestSubmit = submit;
+
+                        const get = handler();
+                        await get.get('system', type, String(id));
+                        await handler({
+                            basic: { ...(get.response.body!.basic as object), title: 'Unrelated Edit' },
+                            settings: current.setConfig!.settings,
+                            expectedRevision: current.setConfig!.revision,
+                        }).post('system', type, String(id));
+
+                        expect(Object.hasOwn(current, 'allowPostContestView')).to.equal(view !== undefined);
+                        expect(current.allowPostContestView).to.equal(view);
+                        expect(Object.hasOwn(current, 'allowPostContestPractice')).to.equal(practice !== undefined);
+                        expect(current.allowPostContestPractice).to.equal(practice);
+                        expect(Object.hasOwn(current, 'allowPostContestSubmit')).to.equal(submit !== undefined);
+                        expect(current.allowPostContestSubmit).to.equal(submit);
+                    }
+                }
+            }
+        }
+    });
+
+    it('retains formal late penalty history and personal limit across unrelated buffer/title saves (A80 / X05)', async () => {
+        const beginAt = new Date('2099-01-01T00:00:00.000Z');
+        const onTimeAt = new Date('2099-01-02T00:00:00.000Z');
+        const endAt = new Date('2099-01-05T00:00:00.000Z');
+        const history = [{
+            until: new Date('2099-01-01T12:00:00.000Z'),
+            endAt,
+            revision: 1,
+            terms: { enabled: false as const },
+        }];
+        current.rule = 'homework';
+        current.beginAt = beginAt;
+        current.endAt = endAt;
+        current.pids = [1];
+        current.participantScopeMode = 'groups';
+        current.participantGroupIds = [new ObjectId('64b000000000000000000001')];
+        current.setConfig = {
+            ...createDraftConfig('homework'),
+            publication: 'published',
+            revision: 2,
+            settings: {
+                ...createDraftConfig('homework').settings,
+                personalLimit: { hours: 1.5, requireFullWindow: false },
+                late: { enabled: true, onTimeAt, rules: { 0: 0.85, 24: 0.6 }, history },
+            },
+        };
+
+        await handler({
+            settings: current.setConfig.settings,
+            expectedRevision: 2,
+            postExamBufferMinutes: 8,
+        }).post('system', 'homework', String(id));
+
+        expect(current.postExamBufferMinutes).to.equal(8);
+        expect(current.setConfig.settings.personalLimit).to.deep.equal({ hours: 1.5, requireFullWindow: false });
+        expect(current.setConfig.settings.late).to.deep.equal({
+            enabled: true,
+            onTimeAt,
+            rules: { 0: 0.85, 24: 0.6 },
+            history,
+        });
+    });
+
+    it('rejects overflowing buffer minutes on unscheduled drafts and when updating endAt with an existing buffer', async () => {
+        // 1. Unscheduled web draft rejects huge safe integer buffer even when endAt is absent.
+        delete current.beginAt;
+        delete current.endAt;
+        current.entryMode = 'open';
+        await rejects(
+            handler({
+                settings: current.setConfig.settings,
+                expectedRevision: current.setConfig.revision,
+                postExamBufferMinutes: Number.MAX_SAFE_INTEGER,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+
+        // 2. Unscheduled client draft rejects huge safe integer clientLoginBlockAfterMinutes.
+        current.entryMode = 'client_required';
+        await rejects(
+            handler({
+                settings: current.setConfig.settings,
+                expectedRevision: current.setConfig.revision,
+                clientLoginBlockAfterMinutes: Number.MAX_SAFE_INTEGER,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+
+        // 3. Updating ONLY basic.beginAt/endAt against an existing stored huge buffer rejects Date overflow.
+        current.entryMode = 'open';
+        current.postExamBufferMinutes = Number.MAX_SAFE_INTEGER;
+        await rejects(
+            handler({
+                basic: {
+                    title: 'Later Scheduled',
+                    content: '',
+                    beginAt: '2099-01-01T00:00:00.000Z',
+                    endAt: '2099-01-01T02:00:00.000Z',
+                    maintainer: [],
+                    hidden: false,
+                },
+                settings: current.setConfig.settings,
+                expectedRevision: current.setConfig.revision,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+
+        // 4. Updating ONLY basic.endAt close to Date max with a valid stored buffer also rejects Date overflow.
+        current.postExamBufferMinutes = 60;
+        await rejects(
+            handler({
+                basic: {
+                    title: 'Extreme End',
+                    content: '',
+                    beginAt: '2099-01-01T00:00:00.000Z',
+                    endAt: '+275760-09-13T00:00:00.000Z',
+                    maintainer: [],
+                    hidden: false,
+                },
+                settings: current.setConfig.settings,
+                expectedRevision: current.setConfig.revision,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+    });
+});

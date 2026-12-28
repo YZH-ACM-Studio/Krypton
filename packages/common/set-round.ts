@@ -1,3 +1,8 @@
+import {
+    computeBaseRoundDeadline,
+    effectiveRoundDeadline,
+    type RoundCloseReason,
+} from './exam-control';
 import type { ExamPaperQuotas } from './exam-paper';
 import { drawSetPaperPids } from './set-draw';
 import { STATUS } from './status';
@@ -40,6 +45,10 @@ export interface StoredRound {
     state: 'open' | 'closed';
     startedAt: Date;
     closedAt: Date | null;
+    baseDeadlineAt?: Date;
+    effectiveDeadlineAt?: Date;
+    closeReason?: RoundCloseReason;
+    supplementPids?: number[];
     paperPids: number[];
     issuedWithPaperPoints?: true;
     total: number;
@@ -93,9 +102,20 @@ export function personalLimitMs(settings: SetSettings): number | null {
 
 export function roundPersonalEnd(settings: SetSettings, finalEnd: Date, startedAt: Date): Date {
     const end = formalSetEnd(settings.late, finalEnd);
-    const limit = personalLimitMs(settings);
-    if (limit === null) return new Date(end.getTime());
-    return new Date(Math.min(startedAt.getTime() + limit, end.getTime()));
+    return computeBaseRoundDeadline({
+        contestEndAt: end,
+        startedAt,
+        personalLimitMs: personalLimitMs(settings),
+    });
+}
+
+export function roundEffectiveEnd(
+    settings: SetSettings,
+    finalEnd: Date,
+    round: Pick<StoredRound, 'startedAt' | 'effectiveDeadlineAt'>,
+): Date {
+    const base = roundPersonalEnd(settings, finalEnd, round.startedAt);
+    return effectiveRoundDeadline(base, round.effectiveDeadlineAt);
 }
 
 export function lateCoefficient(settings: Pick<SetSettings, 'late'>, acceptedAt: Date): number {
@@ -143,13 +163,13 @@ export function planRoundEntry(
     liveDate(clock.now, 'set_round_not_open');
     clock = { ...clock, endAt: formalSetEnd(settings.late, clock.endAt) };
     if (clock.now.getTime() < clock.beginAt.getTime()) return { action: 'deny', code: 'set_round_not_open' };
-    if (clock.now.getTime() >= clock.endAt.getTime()) return { action: 'deny', code: 'set_round_closed' };
     const open = rounds.find((round) => round.state === 'open');
     if (open) {
-        const remaining = roundPersonalEnd(settings, clock.endAt, open.startedAt).getTime() - clock.now.getTime();
+        const remaining = roundEffectiveEnd(settings, clock.endAt, open).getTime() - clock.now.getTime();
         if (remaining <= 0) return { action: 'deny', code: 'set_round_closed' };
         return { action: 'resume', roundNo: open.roundNo, availableMs: remaining };
     }
+    if (clock.now.getTime() >= clock.endAt.getTime()) return { action: 'deny', code: 'set_round_closed' };
     const closed = rounds.filter((round) => round.state === 'closed');
     const used = closed.reduce((maximum, round) => Math.max(maximum, round.roundNo), 0);
     if (used >= settings.retake.extra + 1) return { action: 'deny', code: 'set_round_attempts_used' };
@@ -456,10 +476,16 @@ export function feedbackOpen(
     now: Date,
     roundClosedAt: Date | null,
     finalEnd: Date,
+    contestAfterDeadlineOpen?: boolean,
 ): boolean {
     if (when === 'immediate') return true;
     if (when === 'after_round') return roundClosedAt !== null && now.getTime() >= roundClosedAt.getTime();
-    if (when === 'after_deadline') return now.getTime() >= finalEnd.getTime();
+    if (when === 'after_deadline') {
+        if (contestAfterDeadlineOpen !== undefined) {
+            return contestAfterDeadlineOpen && now.getTime() >= finalEnd.getTime();
+        }
+        return now.getTime() >= finalEnd.getTime();
+    }
     return gradesReleased;
 }
 

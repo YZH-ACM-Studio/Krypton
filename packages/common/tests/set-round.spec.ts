@@ -20,6 +20,7 @@ import {
     planOfficialSave,
     planRoundStart,
     planRoundEntry,
+    roundEffectiveEnd,
     roundPassed,
     roundPersonalEnd,
     roundTotal,
@@ -350,5 +351,62 @@ describe('formal rounds', () => {
         expect(roundPersonalEnd(settings({ personalLimit: { hours: 1, requireFullWindow: false } }), end, new Date('2026-11-10T09:30:00.000Z')).toISOString()).to.equal(end.toISOString());
         expect(feedbackOpen('after_deadline', false, now, null, end)).to.equal(false);
         expect(feedbackOpen('after_release', true, now, null, end)).to.equal(true);
+    });
+
+    it('A03 / A27 / A28 / A29 / A30: resumes extended open rounds past T while keeping retakes strictly bound to T', () => {
+        const T = new Date('2026-11-10T10:00:00.000Z');
+        const extended = new Date('2026-11-10T10:20:00.000Z');
+        const config = settings({
+            retake: { extra: 1, onlyAfterFail: false, requireFullWindow: false, passScore: null, pick: 'highest_total' },
+        });
+
+        // A03: extended open round resumes past T up to D - 1ms and closes at exact D
+        const openExtended: StoredRound = {
+            ...closed(1, 0),
+            state: 'open',
+            closedAt: null,
+            effectiveDeadlineAt: extended,
+        };
+        expect(roundEffectiveEnd(config, T, openExtended).toISOString()).to.equal(extended.toISOString());
+        expect(planRoundEntry(config, { beginAt: begin, endAt: T, now: new Date('2026-11-10T10:05:00.000Z') }, [openExtended]))
+            .to.deep.equal({ action: 'resume', roundNo: 1, availableMs: 15 * 60_000 });
+        expect(planRoundEntry(config, { beginAt: begin, endAt: T, now: new Date('2026-11-10T10:19:59.999Z') }, [openExtended]))
+            .to.deep.equal({ action: 'resume', roundNo: 1, availableMs: 1 });
+        expect(planRoundEntry(config, { beginAt: begin, endAt: T, now: extended }, [openExtended]))
+            .to.deep.equal({ action: 'deny', code: 'set_round_closed' });
+
+        // A27: round 1 extended to 10:20, handed in at 10:05 -> cannot open round 2 because now >= T
+        const closedExtended: StoredRound = {
+            ...closed(1, 40),
+            closedAt: new Date('2026-11-10T10:05:00.000Z'),
+            closeReason: 'student_hand_in',
+            effectiveDeadlineAt: extended,
+        };
+        expect(planRoundEntry(config, { beginAt: begin, endAt: T, now: new Date('2026-11-10T10:05:00.000Z') }, [closedExtended]))
+            .to.deep.equal({ action: 'deny', code: 'set_round_closed' });
+
+        // A28: round 1 extended to 10:20, handed in at 09:50 -> round 2 opened at 09:52 ends at T (10:00), NOT 10:20
+        const closedEarly: StoredRound = {
+            ...closed(1, 40),
+            closedAt: new Date('2026-11-10T09:50:00.000Z'),
+            closeReason: 'student_hand_in',
+            effectiveDeadlineAt: extended,
+        };
+        expect(planRoundEntry(config, { beginAt: begin, endAt: T, now: new Date('2026-11-10T09:52:00.000Z') }, [closedEarly]))
+            .to.deep.equal({ action: 'open', roundNo: 2, availableMs: 8 * 60_000 });
+
+        // A29: retake requires full 20m window; at 09:50 only 10m left before T -> denied despite round 1 extension to 10:20
+        const fullRetake = settings({
+            personalLimit: { hours: 1 / 3, requireFullWindow: false },
+            retake: { extra: 1, onlyAfterFail: false, requireFullWindow: true, passScore: null, pick: 'highest_total' },
+        });
+        expect(planRoundEntry(fullRetake, { beginAt: begin, endAt: T, now: new Date('2026-11-10T09:50:00.000Z') }, [closedEarly]))
+            .to.deep.equal({ action: 'deny', code: 'set_round_window_short' });
+
+        // feedbackOpen respects contestAfterDeadlineOpen override for Q4/Q14/Q16
+        const afterT = new Date('2026-11-10T10:02:00.000Z');
+        expect(feedbackOpen('after_deadline', false, afterT, T, T, false)).to.equal(false);
+        expect(feedbackOpen('after_deadline', false, afterT, T, T, true)).to.equal(true);
+        expect(feedbackOpen('after_deadline', false, new Date('2026-11-10T09:59:59.999Z'), null, T, true)).to.equal(false);
     });
 });

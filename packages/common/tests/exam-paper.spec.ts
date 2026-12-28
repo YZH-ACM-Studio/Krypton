@@ -5,6 +5,8 @@ import {
     assertExamPaperPoolSatisfiesQuotas,
     canStartExamPaper,
     drawExamPaperPids,
+    examPaperBasePersonalEnd,
+    examPaperCloseReason,
     examPaperPidsForCompletion,
     examPaperPersonalEnd,
     examPaperQuotasEqual,
@@ -287,5 +289,59 @@ describe('exam pass and retake', () => {
             [11, 12],
             new Map([[11, 'single'], [12, 'single']]),
         )).to.equal(null);
+    });
+
+    it('A03 / A27 / A29 / X04: honors personal effectiveDeadlineAt on started legacy papers while retakes stay bound to T and missing closeReason becomes legacy_unknown', () => {
+        const legacyWindow = {
+            beginAt: date('2026-09-18T00:00:00.000Z'),
+            endAt: date('2026-09-18T10:00:00.000Z'),
+            duration: 1 / 3, // 20 min
+            examPassScore: 60,
+            examAttemptLimit: 2,
+            pids: [11, 12],
+            score: { 11: 40, 12: 30 },
+            rule: 'exam',
+        };
+        const started = {
+            startAt: date('2026-09-18T09:30:00.000Z'),
+            effectiveDeadlineAt: date('2026-09-18T10:20:00.000Z'),
+        };
+        // D0 = min(09:30 + 20m, 10:00) = 09:50; D = max(D0, 10:20) = 10:20
+        expect(examPaperBasePersonalEnd(legacyWindow, started).toISOString()).to.equal('2026-09-18T09:50:00.000Z');
+        expect(examPaperPersonalEnd(legacyWindow, started).toISOString()).to.equal('2026-09-18T10:20:00.000Z');
+        expect(isExamPaperInWindow(legacyWindow, started, date('2026-09-18T10:05:00.000Z'))).to.equal(true);
+        expect(isExamPaperInWindow(legacyWindow, started, date('2026-09-18T10:20:00.001Z'))).to.equal(false);
+
+        // Effective deadline never earlier than D0
+        const earlierOverride = {
+            startAt: date('2026-09-18T09:30:00.000Z'),
+            effectiveDeadlineAt: date('2026-09-18T09:40:00.000Z'),
+        };
+        expect(examPaperPersonalEnd(legacyWindow, earlierOverride).toISOString()).to.equal('2026-09-18T09:50:00.000Z');
+
+        // Unstarted student does not inherit an override deadline
+        expect(examPaperPersonalEnd(legacyWindow, { effectiveDeadlineAt: date('2026-09-18T10:20:00.000Z') }).toISOString())
+            .to.equal('2026-09-18T10:00:00.000Z');
+
+        // Corrupted effectiveDeadlineAt fails closed
+        expect(() => examPaperPersonalEnd(legacyWindow, { startAt: date('2026-09-18T09:30:00.000Z'), effectiveDeadlineAt: 'not-a-date' }))
+            .to.throw(TypeError, 'exam_paper_deadline_invalid');
+
+        // A27 / A29: retake strictly uses original T (10:00), not extended 10:20
+        const failedExtended = {
+            ...started,
+            paperFinalizedAt: date('2026-09-18T09:50:00.000Z'),
+            score: 40,
+            examAttemptsUsed: 1,
+        };
+        expect(canRetakeExamPaper(legacyWindow, failedExtended, date('2026-09-18T09:50:00.000Z'))).to.equal(false);
+        expect(canRetakeExamPaper(legacyWindow, failedExtended, date('2026-09-18T10:05:00.000Z'))).to.equal(false);
+
+        // Close reason converges missing on finalized papers to legacy_unknown and null on unfinalized papers
+        expect(examPaperCloseReason(started)).to.equal(null);
+        expect(examPaperCloseReason(failedExtended)).to.equal('legacy_unknown');
+        expect(examPaperCloseReason({ ...failedExtended, closeReason: 'student_hand_in' })).to.equal('student_hand_in');
+        expect(examPaperCloseReason({ ...failedExtended, closeReason: 'admin_force_hand_in' })).to.equal('admin_force_hand_in');
+        expect(() => examPaperCloseReason({ ...failedExtended, closeReason: 'bogus' })).to.throw(TypeError, 'exam_control_close_reason_invalid');
     });
 });

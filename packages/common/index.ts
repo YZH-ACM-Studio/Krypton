@@ -2,6 +2,7 @@ export * from './contest-replay';
 export * from './course-portrait';
 export * from './datetime';
 export * from './error-envelope';
+export * from './exam-control';
 export * from './exam-paper';
 export * from './exam-teacher-errors';
 export * from './lang';

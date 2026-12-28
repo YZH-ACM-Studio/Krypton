@@ -1,3 +1,9 @@
+import {
+    computeBaseRoundDeadline,
+    effectiveRoundDeadline,
+    resolveRoundCloseReason,
+    type RoundCloseReason,
+} from './exam-control';
 import { isRecord } from './object-guards';
 import { PROBLEM_KINDS, parseProblemKind, type ProblemKind } from './problem-kind';
 import type { SetConfig, SetDraw } from './set-config';
@@ -28,6 +34,8 @@ export interface ExamPaperStatusClock {
     examAttemptsUsed?: unknown;
     journal?: unknown;
     score?: unknown;
+    effectiveDeadlineAt?: unknown;
+    closeReason?: unknown;
 }
 
 export const EXAM_ATTEMPT_PENDING_STATUSES = [
@@ -121,13 +129,30 @@ export function canStartExamPaper(tdoc: ExamPaperContestClock, now: Date): boole
     return true;
 }
 
-export function examPaperPersonalEnd(tdoc: ExamPaperContestClock, tsdoc?: ExamPaperStatusClock | null): Date {
+export function examPaperBasePersonalEnd(tdoc: ExamPaperContestClock, tsdoc?: ExamPaperStatusClock | null): Date {
     const endAt = asExamPaperDate(tdoc.endAt);
     if (!endAt) throw new TypeError('exam_paper_end_invalid');
     const durationMs = examPaperDurationMs(tdoc);
     const startAt = asExamPaperDate(tsdoc?.startAt);
-    if (durationMs !== null && startAt) return new Date(startAt.getTime() + durationMs);
-    return endAt;
+    if (durationMs !== null && startAt) {
+        return computeBaseRoundDeadline({ contestEndAt: endAt, startedAt: startAt, personalLimitMs: durationMs });
+    }
+    return new Date(endAt.getTime());
+}
+
+export function examPaperPersonalEnd(tdoc: ExamPaperContestClock, tsdoc?: ExamPaperStatusClock | null): Date {
+    const base = examPaperBasePersonalEnd(tdoc, tsdoc);
+    if (tsdoc && tsdoc.effectiveDeadlineAt !== undefined && tsdoc.effectiveDeadlineAt !== null) {
+        const override = asExamPaperDate(tsdoc.effectiveDeadlineAt);
+        if (!override) throw new TypeError('exam_paper_deadline_invalid');
+        if (isExamPaperStarted(tsdoc)) return effectiveRoundDeadline(base, override);
+    }
+    return base;
+}
+
+export function examPaperCloseReason(tsdoc?: ExamPaperStatusClock | null): RoundCloseReason | null {
+    if (!isExamPaperFinalized(tsdoc)) return null;
+    return resolveRoundCloseReason(tsdoc?.closeReason);
 }
 
 export function isExamPaperStarted(tsdoc?: ExamPaperStatusClock | null): boolean {

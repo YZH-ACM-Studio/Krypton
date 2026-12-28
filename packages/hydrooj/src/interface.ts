@@ -418,6 +418,8 @@ export type RecordDoc = {
     setPracticePretest?: { tid: ObjectId; paperKey: string; kind: 'programming' | 'program_fill' | 'function' };
     /** Server acceptance time for an official round submission, independent of judging time. */
     setAcceptedAt?: Date;
+    /** Original individual ACM journal position for submissions in the same second. */
+    setLegacyAcmOrder?: number;
     /** Exact official subjective-answer revision represented by this manual record. */
     setAnswerVersion?: number;
     setAnswerOperationId?: string;

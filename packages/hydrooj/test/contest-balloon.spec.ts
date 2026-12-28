@@ -167,6 +167,9 @@ const documentStub = {
     async revPushStatus(_domainId: string, _docType: number, _tid: ObjectId, uid: number, _field: string, entry: any) {
         return { uid, rev: 1, journal: [entry] };
     },
+    async revInitStatus(_domainId: string, _docType: number, _tid: ObjectId, uid: number) {
+        return { uid, rev: 1 };
+    },
     async revSetStatus(_domainId: string, _docType: number, _tid: ObjectId, _uid: number, _rev: number, value: any) {
         return value;
     },
@@ -255,7 +258,6 @@ try {
             if (request === './record') return { __esModule: true, default: recordModelStub };
             if (request === './set-round') return setRoundStub;
             if (request === './contest-team-gate') return { withContestTeamBoundary, withContestTeamReadBoundary };
-            if (request === '../lib/set-participant-boundary') return { withSetParticipantBoundary };
             if (request === '../service/student-directory') return { studentDirectory: {} };
             if (request === './message') return { __esModule: true, default: {} };
             if (request === './oplog') return {};

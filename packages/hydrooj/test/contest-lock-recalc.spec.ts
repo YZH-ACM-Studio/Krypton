@@ -129,7 +129,15 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         }
         if (request === './contest-team-status') return contestTeamStatusStub;
         if (request === './document') return documentStub;
-        if (request === './message' || request === './problem' || request === './record' || request === './user') {
+        if (request === './record') {
+            return { __esModule: true, default: {
+                async get(domain: string, id: ObjectId) {
+                    const fact = individualJournal.find((entry) => entry.rid.equals(id));
+                    return fact && { ...fact, domainId: domain, _id: id, uid: 10, contest: loadedContest.docId };
+                },
+            } };
+        }
+        if (request === './message' || request === './problem' || request === './user') {
             return { __esModule: true, default: defaultStub, ProblemModel: defaultStub, User: class {} };
         }
         if (request === './oplog') return defaultStub;

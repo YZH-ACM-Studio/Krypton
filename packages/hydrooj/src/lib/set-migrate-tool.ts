@@ -20,6 +20,7 @@ import {
     type SetConfig,
 } from '@hydrooj/common';
 import { judgedSetAttempts, setRecordAcceptedAt } from './set-judged-attempts';
+import { replayLegacyAcm } from './legacy-acm';
 import { resolveLegacyIssuedPids } from './legacy-paper-start';
 import { setProblemFact } from './set-problem-fact';
 import { legacyAcmWrongAttempts } from './set-scoreboard';
@@ -233,7 +234,9 @@ function planParticipant(
     const floor = status.examJournalAfter;
     if (floor !== undefined) oid(floor, 'examJournalAfter');
     const currentRecords = allRecords.filter((row) => !floor || oid(row._id, 'record_id').toHexString() > floor.toHexString());
+    const frozenAcm = contest.rule === 'acm' && contest.lockAt instanceof Date && contest.lockAt < now && !contest.unlocked;
     const hasFacts = currentRecords.length > 0 || journal.length > 0 || Object.keys(status.detail ?? {}).length > 0
+        || (frozenAcm && Object.keys(status.display ?? {}).length > 0)
         || ['score', 'penaltyScore', 'accept', 'time'].some((field) => status[field] !== undefined && number(status[field], `status_${field}`) !== 0);
     const proof = proveLegacyRound({
         rule: contest.rule, beginAt: contest.beginAt, endAt: contest.endAt, now,
@@ -247,9 +250,17 @@ function planParticipant(
     const pids = resolveLegacyIssuedPids(expected, status, config.settings.draw.enabled);
     if (pids.some((pid) => !pool.includes(pid))) fail('set_migrate_paper_outside_pool');
     const roundId = deterministicId('set-round-v1', contest.domainId, tid.toHexString(), key, String(proof.roundNo));
-    const history = historicalScore(contest, status, pids, hasFacts);
     const recordsById = uniqueBy(currentRecords, (row) => oid(row._id, 'record_id').toHexString(), 'record');
     const journalById = uniqueBy(journal, (row) => oid(row.rid, 'journal_rid').toHexString(), 'journal');
+    const team = statusCollection === 'contest.teamStatuses';
+    const source = frozenAcm && hasFacts
+        ? replayLegacyAcm({ beginAt: contest.beginAt, pids }, journal, status, team, contest.lockAt, proof.closedAt ?? now)
+        : status;
+    if (!source) fail('set_migrate_frozen_acm_journal_conflict');
+    const history = historicalScore(contest, source, pids, hasFacts);
+    // Individual ACM ties followed journal insertion order. Team ties already use the Record ID.
+    const acmOrder = contest.rule === 'acm' && !team
+        ? new Map([...journalById.keys()].map((rid, index) => [rid, index])) : null;
     const incompleteReasons = new Set<string>();
     for (const item of journal) {
         if (floor && oid(item.rid, 'journal_rid').toHexString() <= floor.toHexString()) fail('set_migrate_journal_before_floor');
@@ -300,7 +311,8 @@ function planParticipant(
     const precisePids = new Set(currentRecords.filter((row) => row.setAcceptedAt !== undefined).map((row) => row.pid));
     for (const record of currentRecords) {
         if (!Number.isSafeInteger(record.pid) || record.pid <= 0) fail('set_migrate_record_pid_invalid');
-        if (record.setRoundId !== undefined || record.setAnswerVersion !== undefined || record.setAnswerOperationId !== undefined
+        if (record.setRoundId !== undefined || record.setLegacyAcmOrder !== undefined
+            || record.setAnswerVersion !== undefined || record.setAnswerOperationId !== undefined
             || record.setCodeOperation !== undefined || record.setAutoSaveId !== undefined || record.setAutoSaveHash !== undefined
             || (record.setAcceptedAt !== undefined && contest.rule !== 'exam' && contest.rule !== 'homework')) {
             fail('set_migrate_record_already_bound');
@@ -324,7 +336,8 @@ function planParticipant(
         }
         number(record.score, 'record_score');
         number(record.status, 'record_status');
-        if (acceptedAt.getTime() < recordLowerBound(record, contest.beginAt) && proof.state === 'closed' && contest.rule !== 'exam'
+        const beforeWindow = acceptedAt.getTime() < recordLowerBound(record, contest.beginAt);
+        if (beforeWindow && proof.state === 'closed' && contest.rule !== 'exam'
             && config.settings.personalLimit.hours === null && status.startAt instanceof Date
             && recordLowerBound(record, status.startAt) <= acceptedAt.getTime()) {
             // The current schedule cannot prove the window of these older submissions.
@@ -333,7 +346,7 @@ function planParticipant(
             unboundRecordIds.add(record._id.toHexString());
             continue;
         }
-        if (acceptedAt.getTime() < recordLowerBound(record, proof.startedAt) || acceptedAt > now
+        if (beforeWindow || acceptedAt.getTime() < recordLowerBound(record, proof.startedAt) || acceptedAt > now
             || (proof.closedAt && acceptedAt > proof.closedAt)) fail('set_migrate_record_time_conflict');
         if (!pids.includes(record.pid)) {
             if (config.settings.draw.enabled) fail('set_migrate_record_outside_paper');
@@ -343,14 +356,15 @@ function planParticipant(
             unboundRecordIds.add(record._id.toHexString());
             continue;
         }
+        // With mixed precision a missing timestamp must stay missing. A whole second cannot order a same-second exact receipt.
+        const recordMutation = mutation('record', record, { ...record, setRoundId: roundId,
+            ...(acmOrder ? { setLegacyAcmOrder: acmOrder.get(record._id.toHexString()) } : {}),
+            ...(precisePids.has(record.pid) ? {} : { setAcceptedAt: acceptedAt }) });
         if (codePids.has(record.pid)) {
-            const eligible = judgedSetAttempts([record]);
+            const eligible = judgedSetAttempts([recordMutation.after]);
             if (!eligible.length && record.status !== STATUS.STATUS_CANCELED) incompleteReasons.add('missing_judge_completion');
             attempts.push(...eligible);
         }
-        // With mixed precision a missing timestamp must stay missing. A whole second cannot order a same-second exact receipt.
-        const recordMutation = mutation('record', record, { ...record, setRoundId: roundId,
-            ...(precisePids.has(record.pid) ? {} : { setAcceptedAt: acceptedAt }) });
         mutations.push(recordMutation);
         recordMutationById.set(record._id.toHexString(), recordMutation);
     }
@@ -526,6 +540,9 @@ function buildMigrationPlanCore(
             const config = mapLegacyContest(contest);
             if (!(contest.beginAt instanceof Date) || !(contest.endAt instanceof Date) || !Number.isFinite(contest.beginAt.getTime())
                 || !Number.isFinite(contest.endAt.getTime()) || contest.beginAt >= contest.endAt) fail('set_migrate_invalid_window');
+            if (contest.rule === 'acm' && contest.lockAt != null && (!(contest.lockAt instanceof Date) || !Number.isFinite(+contest.lockAt))) {
+                fail('set_migrate_invalid_lockAt');
+            }
             const pool = ids(contest.pids, 'contest_pids');
             const poolKinds = new Map<number, ProblemKind>();
             const poolFacts: SetProblemFact[] = [];

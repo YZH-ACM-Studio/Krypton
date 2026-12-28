@@ -540,6 +540,32 @@ describe('teach grades excel export', () => {
     expect(fetch.mock.calls.some(([url]) => requestUrl(url).pathname.endsWith('/scoreboard'))).toBe(false);
   });
 
+  it.each([
+    { drawn: true, label: '状态', expected: '已交卷' },
+    { drawn: false, label: '交卷时间', expected: '10-24 15:00' },
+  ])('keeps the scored exam round’s $label on the grades page and shortcut Excel', async ({ drawn, label, expected }) => {
+    const payload = examPayload();
+    payload.container.setCodePolicy = 'highest';
+    payload.capabilities.canViewGrades = true;
+    payload.capabilities.canViewRoster = false;
+    if (drawn) payload.paper.examPaperQuotas = { single: 1 };
+    const account = participant({ uid: 10, uname: 'chen', studentId: '', realName: '', groupIds: [] });
+    installFetch((url) => {
+      expect(url.pathname + url.search).toBe(`/teach/exam/${EXAM_ID}/participants?grades=accounts&scores=paper`);
+      return jsonResponse({
+        ...examBoard(), participationMode: 'individual', groups: [],
+        participants: [{ ...account, startAt: '2026-10-24T06:10:00.000Z', finalizedAt: '2026-10-24T07:00:00.000Z' }],
+      });
+    });
+    renderGrades(payload);
+    expect(await screen.findByText(expected)).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: '导出 Excel' }));
+    await waitFor(() => expect(buildXlsx).toHaveBeenCalledTimes(1));
+    const [header, row] = buildXlsx.mock.calls[0][0][0].rows;
+    expect(row[header.indexOf(label)]).toBe(expected);
+    expect(row[header.indexOf('总分')]).toBe(5);
+  });
+
   it('shows ACM practice status with the original official attempts and full-field counts', async () => {
     const payload = homeworkPayload();
     payload.container.setCodePolicy = 'acm';
@@ -720,6 +746,39 @@ describe('teach grades excel export', () => {
     const sheet = gradesSheet('第一章：循环/数组[期中]', columns, rows);
     expect(sheet.name).toBe('第一章循环数组期中');
     expect(sheet.rows).toEqual([['总分'], [95]]);
+  });
+
+  it('rechecks the legacy grade source at download when scoring starts after the page loaded', async () => {
+    let pending = false;
+    installFetch((url) => {
+      if (url.pathname.endsWith('/participants')) return jsonResponse(homeworkParticipants());
+      if (url.pathname.endsWith('/scoreboard')) {
+        return pending
+          ? jsonResponse({ error: {
+            name: 'ValidationError', errorCode: 'ValidationError', code: 400, status: 400, params: ['score'], message: '请等本次重算完成。',
+          } }, 400)
+          : jsonResponse(homeworkBoard());
+      }
+      throw new Error(url.pathname);
+    });
+    renderGrades(homeworkPayload());
+    expect(await screen.findByRole('cell', { name: /赵一鸣/ })).toBeInTheDocument();
+    pending = true;
+    await userEvent.setup().click(screen.getByRole('button', { name: '导出 Excel' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('请等本次重算完成。');
+    expect(buildXlsx).not.toHaveBeenCalled();
+    expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('requests the teacher live grade snapshot for legacy exams even if the student board is frozen', async () => {
+    const fetch = installFetch((url) => {
+      if (url.pathname.endsWith('/participants')) return jsonResponse(examParticipants());
+      if (url.pathname.endsWith('/scoreboard')) return jsonResponse(examBoard());
+      throw new Error(url.pathname);
+    });
+    await loadGrades(examPayload(), { forExport: true });
+    const request = fetch.mock.calls.map(([url]) => requestUrl(url)).find((url) => url.pathname.endsWith('/scoreboard'));
+    expect(request?.searchParams.get('realtime')).toBe('true');
   });
 
   it('shows the export failure and does not download', async () => {

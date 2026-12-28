@@ -479,17 +479,32 @@ function GradesTable({
   const showBoard = payload.container.type !== 'practice' && boardHref !== null && boardHref !== '';
   const showExcel = payload.container.type === 'homework' || payload.container.type === 'exam';
 
-  async function exportExcel(): Promise<void> {
+  async function exportTable(format: 'csv' | 'xlsx'): Promise<void> {
     if (exportingRef.current) return;
     exportingRef.current = true;
     setExporting(true);
     setExportError(null);
     try {
-      const sheet = gradesSheet(payload.container.title, grades.columns, shown);
+      const current = await loadGrades(payload, { forExport: true });
+      if (current.truncated) throw new Error('名单已截断，无法导出完整成绩。');
+      const byKey = new Map(current.rows.map((row) => [row.key, row]));
+      const names = groupId === 'all' ? null
+        : new Map(current.groups.filter(({ id }) => id === groupId).map((group) => [group.id, group.name]));
+      const rows = shown.map(({ key }) => {
+        const row = byKey.get(key);
+        const selected = row && names ? selectGradeGroups(row, names) : row;
+        if (!selected) throw new Error('成绩名单已变化，请重新核对。');
+        return selected;
+      });
+      if (format === 'csv') {
+        downloadCsv(`${payload.container.title}-成绩.csv`, gradesCsv(current.columns, rows));
+        return;
+      }
+      const sheet = gradesSheet(payload.container.title, current.columns, rows);
       const blob = await buildXlsx([sheet]);
       downloadBlob(`${payload.container.title}-成绩.xlsx`, blob);
     } catch (error: unknown) {
-      console.error('teach grades excel export failed', { type: payload.container.type, id: payload.container.id, error });
+      console.error('teach grades export failed', { type: payload.container.type, id: payload.container.id, format, error });
       setExportError(exportFailure(error));
     } finally {
       exportingRef.current = false;
@@ -515,7 +530,8 @@ function GradesTable({
             <Button
               type="button"
               variant="secondary"
-              onClick={() => downloadCsv(`${payload.container.title}-成绩.csv`, gradesCsv(grades.columns, shown))}
+              disabled={exporting}
+              onClick={() => { void exportTable('csv'); }}
             >
               <Download />
               导出 CSV
@@ -527,7 +543,7 @@ function GradesTable({
                 loading={exporting}
                 title="导出成绩页当前列。逐题明细请使用顶部的「导出」。"
                 onClick={() => {
-                  void exportExcel();
+                  void exportTable('xlsx');
                 }}
               >
                 <FileSpreadsheet />

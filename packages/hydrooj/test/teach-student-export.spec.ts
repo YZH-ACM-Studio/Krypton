@@ -67,8 +67,11 @@ function collection(name: string) {
                 async toArray() {
                     return tables[name].filter((row) => matches(row, query)).map((row) => {
                         if (!projection) return row;
-                        const projected = Object.fromEntries(Object.entries(row).filter(([key]) => projection[key]
-                            || (key === 'journal' && projection['journal.rid'])));
+                        const projected = Object.fromEntries(Object.entries(row).filter(([key]) => projection[key]));
+                        if (row.journal && projection['journal.rid']) {
+                            projected.journal = row.journal.map((item: Document) =>
+                                Object.fromEntries(Object.entries(item).filter(([key]) => projection[`journal.${key}`])));
+                        }
                         if (name === 'contest.answers' && projection.hasAnswer) {
                             assert.ok(projection.hasAnswer.$switch);
                             assert.deepEqual(projection.textBody, { $eq: [{ $type: '$body' }, 'string'] });
@@ -93,6 +96,7 @@ function stub(path: string, exports: unknown) {
 }
 stub('service/server', { Handler: class {} });
 stub('service/db', { __esModule: true, default: { collection } });
+stub('model/contest', { withLegacyGradeRead: () => { throw new Error('unexpected legacy grade read'); } });
 stub('model/set-round', {
     participantKey: (uid: number) => `u:${uid}`,
     listRounds: async (domain: string, id: ObjectId, key: string) => {
@@ -187,27 +191,34 @@ function receiptId(second: number, suffix: string) {
 }
 
 /** Feed the migration planner's actual documents to the export handler. */
-function migrateSubmissions(rule: 'strictioi' | 'ioi' | 'exam', pid: 1 | 2, first: Document, last: Document, winnerIndex: 0 | 1, total: number) {
+function migrateSubmissions(
+    rule: 'strictioi' | 'ioi' | 'exam' | 'homework', pid: 1 | 2, first: Document, last: Document,
+    winnerIndex: 0 | 1, total: number, missingEarlier = false,
+) {
     const contest = {
         domainId, _id: new ObjectId(), docId: tid, docType: 30, owner: 2, title: '旧赛', pids: [pid],
-        rule, beginAt: date(0), endAt: date(3600),
+        rule, beginAt: date(0), endAt: date(3600), ...(rule === 'homework' ? { penaltySince: date(3600), penaltyRules: {} } : {}),
     };
     const base = { domainId, contest: tid, uid: 8, pid, lang: pid === 1 ? 'cpp' : '_', status: STATUS.STATUS_ACCEPTED, judgeAt: date(30) };
     const journal = [first, last].map((row, i) => ({
-        pid, rid: row._id, status: base.status, score: winnerIndex === i ? total : row.score, subtasks: row.subtasks,
+        pid, rid: row._id, status: row.status ?? base.status, score: winnerIndex === i ? total : row.score, subtasks: row.subtasks,
         ...(row.setAcceptedAt ? { setAcceptedAt: row.setAcceptedAt } : {}),
     }));
+    const winner = journal[winnerIndex];
+    if (rule === 'homework') Object.assign(winner, { penaltyScore: total });
+    if (missingEarlier) journal.unshift({ pid, rid: receiptId(0, '1'), status: STATUS.STATUS_WRONG_ANSWER, score: 0, subtasks: undefined });
     const snapshot: MigrationSnapshot = {
         document: [contest, { domainId, _id: new ObjectId(), docType: 10, docId: pid, problemKind: pid === 1 ? 'programming' : 'single' }],
         'document.status': [{ domainId, docId: tid, docType: 30, _id: new ObjectId(), uid: 8, attend: 1, journal,
             ...(rule === 'exam' ? { startAt: date(0), paperFinalizedAt: date(50) } : {}),
-            detail: { [pid]: journal[winnerIndex] }, score: total }],
+            ...(rule === 'homework' ? { penaltyScore: total } : {}),
+            detail: { [pid]: winner }, score: total }],
         record: [{ ...base, ...last }, { ...base, ...first }], 'vigil.paper_draft': [], 'contest.teams': [], 'contest.teamStatuses': [],
         'contest.rounds': [], 'contest.answers': [], 'contest.answerOperations': [],
     };
     const plan = planMigration(snapshot, { domainId, tids: [tid] }, { databaseName: 'test', connectionFingerprint: 'test' }, date(4000));
     assert.deepEqual(plan.diagnostics, []);
-    assert.equal(plan.participants[0].scoreLocked, false);
+    assert.equal(plan.participants[0].scoreLocked, missingEarlier);
     tables['contest.rounds'] = [];
     tables['contest.answers'] = [];
     for (const { collection: name, after: doc } of plan.mutations) {
@@ -218,10 +229,14 @@ function migrateSubmissions(rule: 'strictioi' | 'ioi' | 'exam', pid: 1 | 2, firs
         last: tables.record.find((row) => row._id.equals(last._id))! };
 }
 
-function migrateCode(scenario: 'tie' | 'split' | 'highest') {
+function migrateCode(scenario: 'tie' | 'split' | 'highest' | 'zero') {
     const first = { _id: receiptId(1, '2'), code: 'H' };
-    const last = { _id: receiptId(scenario === 'tie' ? 1 : 2, '1'), code: 'L' };
+    const last = { _id: receiptId(scenario === 'tie' || scenario === 'zero' ? 1 : 2, '1'), code: 'L' };
     if (scenario === 'highest') return migrateSubmissions('ioi', 1, { ...first, score: 100 }, { ...last, score: 30 }, 0, 100);
+    if (scenario === 'zero') {
+        const empty = { score: 0, status: STATUS.STATUS_WRONG_ANSWER, subtasks: { a: { score: 0, status: STATUS.STATUS_WRONG_ANSWER } } };
+        return migrateSubmissions('strictioi', 1, { ...first, ...empty }, { ...last, ...empty }, 0, 0);
+    }
     const a = { score: 60, status: STATUS.STATUS_ACCEPTED };
     const b = { score: 40, status: STATUS.STATUS_ACCEPTED };
     const split = scenario === 'split';
@@ -538,6 +553,148 @@ describe('teacher student export', () => {
         const [student] = (await run({ kind: 'papers' }, 'oi')).students;
         assert.equal(student.total, 60);
         assert.deepEqual(student.problems[0].paper?.submissions.map(({ code, subtasks }) => [code, subtasks]), [['H', ['a']]]);
+    });
+
+    it('uses migrated journal order for the last same-second submission even when another code earned the score', async () => {
+        const { first, last } = migrateCode('tie');
+        assert.ok(first._id.toHexString() > last._id.toHexString());
+        const [student] = (await run({ kind: 'papers', round: 'latest' }, 'oi')).students;
+        assert.equal(student.total, 60);
+        assert.deepEqual(student.problems[0].paper?.submissions.map(({ code, score, subtasks }) => [code, score, subtasks]), [['L', 60, []]]);
+    });
+
+    it('keeps the first migrated zero detail distinct from the last same-second zero submission', async () => {
+        migrateCode('zero');
+        for (const [round, expected] of [['scored', 'H'], ['latest', 'L']]) {
+            const [student] = (await run({ kind: 'papers', round }, 'oi')).students;
+            assert.equal(student.total, 0);
+            assert.deepEqual(student.problems[0].paper?.submissions.map(({ code, score, subtasks }) => [code, score, subtasks]), [[expected, 0, []]]);
+        }
+    });
+
+    it('stops before substituting a tied migrated contributor when only the winning subtask evidence disappears', async () => {
+        const { first, journal } = migrateCode('tie');
+        delete first.subtasks;
+        assert.equal(journal[0].subtasks.a.score, 60);
+        await assert.rejects(run({ kind: 'papers', round: 'scored' }, 'oi'), ValidationError);
+        assert.equal(codeReads, 0);
+    });
+
+    it('compares individual migrated subtasks with the journal when a tied winner still has other subtasks', async () => {
+        const a = { score: 60, status: STATUS.STATUS_ACCEPTED };
+        const b = { score: 40, status: STATUS.STATUS_ACCEPTED };
+        const { first } = migrateSubmissions('strictioi', 1,
+            { _id: receiptId(1, '2'), code: 'H', score: 100, subtasks: { a, b } },
+            { _id: receiptId(1, '1'), code: 'L', score: 60, subtasks: { a } }, 0, 100);
+        first.subtasks = { b };
+        await assert.rejects(run({ kind: 'papers' }, 'oi'), ValidationError);
+        assert.equal(codeReads, 0);
+    });
+
+    it('uses a completed migrated rejudge when the previous contributor no longer wins the tie', async () => {
+        const { first, round } = migrateCode('tie');
+        Object.assign(first, { score: 30, rejudged: true, judgeAt: date(50), subtasks: { a: { score: 30, status: STATUS.STATUS_WRONG_ANSWER } } });
+        round.scoreDirty = true;
+        const [student] = (await run({ kind: 'papers' }, 'oi')).students;
+        assert.equal(student.total, 60);
+        assert.deepEqual(student.problems[0].paper?.submissions.map(({ code, subtasks }) => [code, subtasks]), [['L', ['a']]]);
+    });
+
+    it('requires the locked strict IOI source even if a tied submission could reproduce the points', async () => {
+        const subtasks = { a: { score: 60, status: STATUS.STATUS_ACCEPTED } };
+        const first = submit(60, 1, { _id: receiptId(1, '2'), subtasks });
+        const last = submit(60, 1, { _id: receiptId(1, '1'), subtasks });
+        lockHistory('strictioi', first._id, 60, [first._id, last._id]);
+        delete tables.record[0].subtasks;
+        await assert.rejects(run({ kind: 'papers' }), ValidationError);
+        const [latest] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.equal(latest.problems[0].paper?.submissions[0].rid, last._id.toHexString());
+    });
+
+    it('checks a locked same-second last submission against journal order even when its RID is smaller', async () => {
+        const { last } = migrateSubmissions('ioi', 1,
+            { _id: receiptId(1, '2'), code: 'H', score: 100 }, { _id: receiptId(1, '1'), code: 'L', score: 20 }, 0, 100, true);
+        const latest = () => run({ kind: 'papers', round: 'latest' }, 'oi');
+        const [student] = (await latest()).students;
+        assert.deepEqual([student.total, student.problems[0].paper?.submissions[0].code], [100, 'L']);
+        tables.record = tables.record.filter((row) => !row._id.equals(last._id));
+        await assert.rejects(latest(), ValidationError);
+    });
+
+    it('uses the migrated version of a locked homework answer when both receipts share a whole second', async () => {
+        const { first, last } = migrateSubmissions('homework', 2,
+            { _id: receiptId(2, '1'), code: 'main: A', score: 0 }, { _id: receiptId(2, '2'), code: 'main: B', score: 100 }, 1, 100, true);
+        assert.deepEqual([first.setAnswerVersion, last.setAnswerVersion], [1, 2]);
+        const latest = () => run({ kind: 'papers', round: 'latest' }, 'homework');
+        const [student] = (await latest()).students;
+        assert.deepEqual([student.total, student.problems[0].paper?.answer], [100, 'B']);
+        tables.record = [first];
+        await assert.rejects(latest(), ValidationError);
+    });
+
+    it('stops a locked homework export when the selected version has no corresponding journal receipt', async () => {
+        const { journal } = migrateSubmissions('homework', 2,
+            { _id: receiptId(1, '1'), code: 'main: A', score: 0 }, { _id: receiptId(2, '2'), code: 'main: B', score: 100 }, 1, 100, true);
+        journal.pop();
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }, 'homework'), ValidationError);
+    });
+
+    it('excludes a missing precise receipt before a same-second retake and keeps an ambiguous receipt in scope', async () => {
+        const { journal, last } = migrateSubmissions('exam', 1,
+            { _id: receiptId(49, '1'), code: 'A', score: 0 }, { _id: receiptId(50, '1'), code: 'B', score: 20, setAcceptedAt: date(50) }, 1, 20);
+        tdoc.setConfig.settings.retake.extra = 1;
+        const nextId = new ObjectId();
+        tables['contest.rounds'].push({ domainId, tid, _id: nextId, participantKey: 'u:8', roundNo: 2, state: 'closed',
+            paperPids: [1], startedAt: new Date(+date(50) + 500), closedAt: date(80), total: 100 });
+        const next = submit(100, 60, { _id: receiptId(60, '1'), setRoundId: nextId, code: 'C' });
+        journal.push({ rid: next._id, pid: 1, status: next.status, score: next.score, subtasks: undefined });
+        tables.record = tables.record.filter((row) => !row._id.equals(last._id));
+        const [student] = (await run({ kind: 'papers', round: 'latest' })).students;
+        assert.equal(student.problems[0].paper?.submissions[0].code, 'C');
+        delete journal[1].setAcceptedAt;
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }), ValidationError);
+    });
+
+    it('rejects mixed receipt precision for a locked homework answer even when both versions survived', async () => {
+        migrateSubmissions('homework', 2,
+            { _id: receiptId(2, '1'), code: 'main: A', score: 0 },
+            { _id: receiptId(2, '2'), code: 'main: B', score: 100, setAcceptedAt: new Date(+date(2) + 400) }, 1, 100, true);
+        await assert.rejects(run({ kind: 'papers', round: 'latest' }, 'homework'), ValidationError);
+        const [saved] = (await run({ kind: 'papers', round: 'scored' }, 'homework')).students;
+        assert.equal(saved.problems[0].paper?.answer, 'B');
+    });
+
+    ['papers', 'grades'].forEach((kind) => {
+        it(`limits last_round ${kind} to the counting retake and requires both rounds for highest_total`, async () => {
+            const { last, journal } = migrateCode('highest');
+            const nextId = new ObjectId();
+            const { retake } = tdoc.setConfig.settings;
+            Object.assign(retake, { extra: 1, pick: 'last_round', onlyAfterFail: false });
+            tdoc.endAt = date(4800);
+            const second = { domainId, tid, _id: nextId, participantKey: 'u:8', roundNo: 2, state: 'closed',
+                paperPids: [1], startedAt: date(3650), closedAt: date(3700), total: 100 };
+            tables['contest.rounds'].push(second);
+            const next = submit(100, 3660, { _id: receiptId(3660, '1'), setRoundId: nextId, code: 'C' });
+            journal.push({ rid: next._id, pid: 1, status: next.status, score: next.score, subtasks: undefined });
+            const scored = () => run({ kind, round: 'scored' }, 'oi');
+            for (const missing of [false, true]) {
+                if (missing) tables.record = tables.record.filter((row) => !row._id.equals(last._id));
+                const [student] = (await scored()).students;
+                assert.deepEqual([student.roundNo, student.total, student.problems[0].score], [2, 100, 100]);
+                if (kind === 'papers') assert.equal(student.problems[0].paper?.submissions[0].code, 'C');
+                else assert.equal(codeReads, 0);
+            }
+            retake.pick = 'highest_total';
+            await assert.rejects(scored(), ValidationError);
+            retake.pick = 'last_round';
+            tdoc.endAt = new Date(Date.now() + 60_000);
+            Object.assign(second, { state: 'open', startedAt: new Date(), closedAt: null });
+            await assert.rejects(scored(), ValidationError);
+            tdoc.endAt = date(4800);
+            second.startedAt = date(3650);
+            assert.equal((await scored()).students[0].roundNo, 2);
+            assert.equal(second.state, 'open');
+        });
     });
 
     it('keeps the migrated IOI detail for a same-second tie only while the original result still matches', async () => {

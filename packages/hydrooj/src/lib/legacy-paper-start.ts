@@ -14,12 +14,20 @@ export function hasIndividualPaper(tdoc: Tdoc) {
     return !tdoc.setConfig && tdoc.participationMode !== 'team' && hasTeachPaperScores(tdoc.rule);
 }
 
-export function legacyOfficialRecordFilter(tid: ObjectId) {
+/** Rebuilding an existing journal also needs canceled records to invalidate their previous verdicts. */
+export function legacyPersonalRecordScope(tid: ObjectId) {
     return {
-        contest: tid, status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED] },
+        contest: tid,
         contestTeamId: { $exists: false }, virtualAttemptId: { $exists: false }, setRoundId: { $exists: false },
         setPractice: { $exists: false }, setPracticePretest: { $exists: false }, input: { $exists: false },
-        hackTarget: { $exists: false }, scoreCancellation: { $exists: false },
+        hackTarget: { $exists: false },
+    };
+}
+
+export function legacyOfficialRecordFilter(tid: ObjectId) {
+    return {
+        ...legacyPersonalRecordScope(tid),
+        status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED] }, scoreCancellation: { $exists: false },
     };
 }
 

@@ -1,3 +1,4 @@
+import { rejects } from 'node:assert/strict';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { describe, it } from 'node:test';
@@ -13,6 +14,7 @@ const STATUS = {
     STATUS_WRONG_ANSWER: 2,
     STATUS_COMPILE_ERROR: 7,
     STATUS_CANCELED: 9,
+    STATUS_IGNORED: 30,
 };
 
 const defaultStub = new Proxy({}, { get: () => async () => undefined });
@@ -22,7 +24,6 @@ let storedStatuses: any[] = [];
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === contestPath) {
         if (request === '../context') return { Context: class {} };
-        if (request === '../error') return new Proxy({}, { get: () => class extends Error {} });
         if (request === '../lib/avatar') return { __esModule: true, default: () => '' };
         if (request === '../service/bus') return { __esModule: true, default: defaultStub };
         if (request === '../service/db') {
@@ -46,7 +47,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 teamModeClearConfirmation: () => '',
             };
         }
-        if (request === './contest-team-status') return defaultStub;
+        if (request === './contest-team-status') return { matchesFirstAcceptedRid: () => false };
         if (request === './document') {
             return {
                 TYPE_CONTEST: 30,
@@ -77,7 +78,6 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         }
         if (request === './oplog') return defaultStub;
         if (request === './contest-team') return {};
-        if (request === './contest-team-gate') return { withContestTeamBoundary: async (_d: string, _t: unknown, work: () => unknown) => work() };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -128,7 +128,7 @@ function cellByType(row: any[], type: string) {
     return row.find((cell) => cell.type === type);
 }
 
-describe('personal IOI results on a frozen public scoreboard', () => {
+describe('personal results on a public scoreboard', () => {
     function setup(overrides: Record<string, unknown> = {}) {
         storedContest = { ...contestDoc('ioi'), pids: [11, 12], ...overrides };
         const rule = contestModel.RULES[storedContest.rule];
@@ -148,6 +148,67 @@ describe('personal IOI results on a frozen public scoreboard', () => {
             isExport: false, showDisplayName: false, lockAt: storedContest.lockAt, showSelfResults: true, ...overrides,
         });
     }
+
+    it('omits public ACM header counts when an earlier participant only has totals', async () => {
+        storedContest = { ...contestDoc('acm'), unlocked: true };
+        const journal = [entry(HOUR, 11, STATUS.STATUS_ACCEPTED, 100)];
+        storedStatuses = [
+            { uid: 1, domainId: 'system', attend: 1, accept: 1, time: 600 },
+            { uid: 2, domainId: 'system', attend: 1, journal, ...contestModel.RULES.acm.stat(storedContest, journal) },
+        ];
+        const [, , , pdict] = await board(1, { lockAt: undefined });
+        expect(pdict[11]).not.to.have.property('nSubmit');
+        expect(pdict[11]).not.to.have.property('nAccept');
+    });
+
+    it('replays post-freeze legacy exam grades for an authorized live board without changing the student snapshot', async () => {
+        setup({ rule: 'exam', owner: 3 });
+        const view = scoreboardLockView({ realtime: true, locked: true, rule: 'exam', allowed: true });
+        const [, revealed] = await board(3, { revealLocked: view.revealLocked, lockAt: view.lockAtActive ? lockAt : undefined });
+        const [, frozen] = await board(3);
+        expect(cellByType(rowByUser(revealed, 1), 'total_score').value).to.equal(200);
+        expect(cellByType(rowByUser(frozen, 1), 'total_score').value).to.equal(40);
+        expect(scoreboardLockView({ realtime: true, locked: true, rule: 'exam', allowed: false }).revealLocked).to.equal(false);
+    });
+
+    ['oi', 'ioi', 'exam'].forEach((rule) => {
+        it(`rejects an incomplete frozen ${rule} journal on the teacher board and preserves the student snapshot`, async () => {
+            const invalid = (error: unknown) => error instanceof Error && 'params' in error && Array.isArray(error.params)
+                && error.params[0] === 'journal' && /用户 1/.test(String(error.params[2]));
+            setup({ rule, owner: 3 });
+            delete storedStatuses[0].journal;
+            await rejects(board(3, { revealLocked: true }), invalid);
+            const [, rows] = await board(3, { showSelfResults: false });
+            expect(cellByType(rowByUser(rows, 1), 'total_score').value).to.equal(40);
+
+            setup({ rule, owner: 3 });
+            storedStatuses[0].journal.pop();
+            await rejects(board(3, { revealLocked: true }), invalid);
+
+            setup({ rule, owner: 3 });
+            storedStatuses[0].journal[0].score = 90;
+            await rejects(board(3, { revealLocked: true }), invalid);
+        });
+    });
+
+    it('allows blank frozen paper rows on the teacher board while retaining complete post-lock results', async () => {
+        setup({ rule: 'oi', owner: 3 });
+        storedStatuses.push({ uid: 4, domainId: 'system', attend: 1 });
+        const [, rows] = await board(3, { revealLocked: true });
+        expect(cellByType(rowByUser(rows, 1), 'total_score').value).to.equal(200);
+        expect(cellByType(rowByUser(rows, 4), 'total_score').value).to.equal(0);
+    });
+
+    it('blocks the legacy grade sheet data source during recalculation, including a normal page request', async () => {
+        setup({ owner: 3, statusRecalcToken: 'retry', score: { 11: 20 } });
+        for (const isExport of [false, true]) {
+            await rejects(board(3, { isExport }), (error) => error instanceof Error && 'params' in error
+                && Array.isArray(error.params) && error.params[0] === 'score');
+        }
+        delete storedContest.statusRecalcToken;
+        const [, rows] = await board(3);
+        expect(rows).to.have.length(3);
+    });
 
     it('reveals only the authenticated participant, preserving public ranks, other rows, counters and stored status', async () => {
         setup();
@@ -270,17 +331,60 @@ describe('locked scoreboard view selection', () => {
 });
 
 describe('admin live scoreboard versus the student board', () => {
-    async function boards(ruleName: 'ioi' | 'oi', statuses: any[]) {
+    async function boards(ruleName: 'ioi' | 'oi' | 'acm', statuses: any[]) {
         const tdoc = contestDoc(ruleName);
         const rule = contestModel.RULES[ruleName];
         const pdict: any = { 11: { docId: 11, title: 'A', nAccept: 0, nSubmit: 0 } };
         const liveDocs = statuses.map((tsdoc) => projectContestStatus(rule, tdoc, tsdoc, 'live')).sort(compareByStatusSort(rule.statusSort));
         const frozenDocs = statuses.map((tsdoc) => projectContestStatus(rule, tdoc, tsdoc, 'frozen')).sort(compareByStatusSort(rule.statusSort));
         const [frozenRows] = await rule.scoreboard({ isExport: false, showDisplayName: false, lockAt }, (text) => text, tdoc, pdict, frozenDocs as any);
+        const frozenProblem = { ...pdict[11] };
         const [liveRows] = await rule.scoreboard({ isExport: false, showDisplayName: false }, (text) => text, tdoc, pdict, liveDocs as any);
         markStudentDivergence(liveRows, frozenRows);
-        return { liveRows, frozenRows };
+        return { liveRows, frozenRows, frozenProblem, liveProblem: pdict[11] };
     }
+
+    it('counts only visible valid ACM submissions on the frozen and live scoreboards', async () => {
+        const { frozenProblem, liveProblem } = await boards('acm', [
+            { uid: 1, domainId: 'system', journal: [
+                entry(HOUR, 11, STATUS.STATUS_CANCELED, 0),
+                entry(HOUR + 1000, 11, STATUS.STATUS_IGNORED, 0),
+                entry(HOUR + 2000, 11, STATUS.STATUS_WRONG_ANSWER, 0),
+                entry(3 * HOUR, 11, STATUS.STATUS_ACCEPTED, 100),
+                entry(3 * HOUR + 1000, 11, STATUS.STATUS_ACCEPTED, 100),
+            ] },
+        ]);
+        expect(frozenProblem).to.include({ nSubmit: 1, nAccept: 0 });
+        expect(liveProblem).to.include({ nSubmit: 3, nAccept: 1 });
+    });
+
+    function sameSecondJournal() {
+        const wrong = entry(3 * HOUR, 11, STATUS.STATUS_WRONG_ANSWER, 30);
+        const accepted = entry(3 * HOUR, 11, STATUS.STATUS_ACCEPTED, 100);
+        accepted.rid = new ObjectId(`${wrong.rid.toHexString().slice(0, -1)}1`);
+        return [accepted, wrong];
+    }
+
+    it('keeps the last individual OI submission in same-second journal order', async () => {
+        const journal = sameSecondJournal();
+        const { liveRows } = await boards('oi', [{ uid: 1, domainId: 'system', journal }]);
+        expect(cellByType(rowByUser(liveRows, 1), 'total_score').value).to.equal(30);
+    });
+
+    it('preserves individual ACM unlock order and rank when a smaller RID follows a same-second AC', async () => {
+        const journal = sameSecondJournal();
+        const before = [...journal];
+        const { liveRows, frozenRows } = await boards('acm', [
+            { uid: 1, domainId: 'system', journal },
+            { uid: 2, domainId: 'system', journal: [entry(3 * HOUR + 60000, 11, STATUS.STATUS_ACCEPTED, 100)] },
+        ]);
+        const leader = rowByUser(liveRows, 1);
+        expect(cellByType(leader, 'time').value).to.equal('1\n3:00');
+        expect(leader[0].value).to.equal('1');
+        expect(rowByUser(liveRows, 2)[0].value).to.equal('2');
+        expect(cellByType(rowByUser(frozenRows, 1), 'time').value).to.equal('0\n0:00');
+        expect(journal).to.deep.equal(before);
+    });
 
     it('ranks an IOI contest by the post-lock score and marks cells that differ from the student board', async () => {
         const { liveRows, frozenRows } = await boards('ioi', [

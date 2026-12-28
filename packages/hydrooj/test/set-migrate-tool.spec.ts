@@ -200,6 +200,98 @@ describe('real legacy problem-set migration', () => {
         assert.deepEqual(plan().diagnostics.map(({ code }) => code), ['legacy_paper_edition_incomplete']);
     });
 
+    it('rejects an open postponed paper with a pre-window submission and preserves the closed history unbound', () => {
+        const { snapshot, tids } = fixtures();
+        const index = LEGACY_CONTEST_RULES.indexOf('ioi');
+        const tid = tids[index];
+        const contest = snapshot.document.find((row) => row.docType === 30 && row.docId.equals(tid))!;
+        const status = snapshot['document.status'][index];
+        const [pid] = contest.pids;
+        contest.beginAt = new Date(+begin + 200_000);
+        Object.assign(status, { startAt: new Date(+begin + 5_000), issuedPaperPids: [pid], issuedStatements: { [pid]: 'a'.repeat(64) } });
+        const plan = (at: Date) => planMigration(snapshot, { domainId: 'test', tids: [tid] }, memoryStore(snapshot), at);
+        const open = plan(new Date(+begin + 500_000));
+        assert.deepEqual(open.diagnostics.map(({ code }) => code), ['set_migrate_record_time_conflict']);
+        assert.ok(!open.mutations.some(({ collection }) => collection === 'record' || collection === 'contest.rounds'));
+        const closed = plan(now);
+        assert.deepEqual(closed.diagnostics, []);
+        const round = closed.mutations.find((change) => change.collection === 'contest.rounds')!.after;
+        assert.equal(round.total, 100);
+        assert.equal(round.legacy.scoreLocked, true);
+        assert.deepEqual(round.legacy.incompleteReasons, ['record_before_current_window']);
+        assert.deepEqual(round.startedAt, status.startAt);
+        assert.ok(!closed.mutations.some(({ collection }) => collection === 'record'));
+    });
+
+    it('preserves the official ACM result from the frozen journal when Records are missing', async () => {
+        const { snapshot, tids } = fixtures();
+        const index = LEGACY_CONTEST_RULES.indexOf('acm');
+        const tid = tids[index];
+        const contest = snapshot.document.find((row) => row.docType === 30 && row.docId.equals(tid))!;
+        const status = snapshot['document.status'][index];
+        const [pid] = contest.pids;
+        contest.lockAt = new Date(+begin + 30_000);
+        const accepted = { rid: id(60, 1), pid, status: 1, score: 100 };
+        const wrong = { rid: id(61, 2), pid, status: 2, score: 0 };
+        Object.assign(status, {
+            journal: [accepted, wrong], accept: 0, time: 0, display: { [pid]: { npending: 2 } },
+            detail: { [pid]: { ...wrong, naccept: 1, penalty: 1200, real: 61, time: 1261 } },
+        });
+        delete status.score;
+        snapshot.record = snapshot.record.filter((row) => !row.contest.equals(tid));
+        const store = memoryStore(snapshot);
+        const scope = { domainId: 'test', tids: [tid] };
+        const plan = planMigration(snapshot, scope, store, now);
+        assert.deepEqual(plan.diagnostics, []);
+        assert.equal(plan.participants[0].scoreLocked, true);
+        assert.equal(plan.participants[0].total, 1);
+        await applyMigration(store, plan, gates(plan));
+        await verifyMigration(store, plan);
+        const [round] = store.data['contest.rounds'];
+        assert.deepEqual(round.legacy.incompleteReasons, ['missing_record']);
+        assert.equal(round.accept, 1);
+        assert.equal(round.penaltySeconds, 60);
+        assert.equal(round.detail[pid].naccept, 0);
+        assert.deepEqual(round.detail[pid].rid, accepted.rid);
+        const migrated = store.data['document.status'][index];
+        assert.equal(migrated.accept, 1);
+        assert.equal(migrated.time, 60);
+        assert.deepEqual(migrated.journal, [accepted, wrong]);
+        assert.deepEqual(migrated.detail, round.detail);
+        status.journal = [wrong];
+        assert.deepEqual(planMigration(snapshot, scope, memoryStore(snapshot), now).diagnostics.map(({ code }) => code),
+            ['set_migrate_frozen_acm_journal_conflict']);
+    });
+
+    it('restores the same-second team penalty by RID when the last frozen detail is an AC', () => {
+        const { snapshot, tids } = fixtures();
+        const index = LEGACY_CONTEST_RULES.indexOf('acm');
+        const tid = tids[index];
+        const contest = snapshot.document.find((row) => row.docType === 30 && row.docId.equals(tid))!;
+        const teamId = id(0, 1000);
+        const record = snapshot.record[index];
+        Object.assign(contest, { participationMode: 'team', lockAt: new Date(+begin + 30_000) });
+        const { uid, pid } = record;
+        const accepted = { rid: id(60, 2), pid, status: 1, score: 100 };
+        const wrong = { rid: id(60, 1), pid, status: 2, score: 0 };
+        Object.assign(record, { _id: accepted.rid, contestTeamId: teamId });
+        snapshot.record.push({ ...clone(record), _id: wrong.rid, score: 0, status: 2 });
+        snapshot['contest.teams'].push({ _id: id(0, 1001), domainId: 'test', contestId: tid, teamId, active: true, memberUids: [uid], captainUid: uid });
+        snapshot['contest.teamStatuses'].push({
+            _id: id(0, 1002), domainId: 'test', contestId: tid, teamId, revision: 1,
+            journal: [accepted, wrong], accept: 0, time: 0, display: { [pid]: { npending: 2 } },
+            detail: { [pid]: { ...accepted, naccept: 1, penalty: 1200, real: 60, time: 1260 } },
+        });
+        const plan = planMigration(snapshot, { domainId: 'test', tids: [tid] }, memoryStore(snapshot), now);
+        assert.deepEqual(plan.diagnostics, []);
+        const round = plan.mutations.find((entry) => entry.collection === 'contest.rounds')!.after;
+        assert.equal(round.legacy.scoreLocked, false);
+        assert.equal(round.accept, 1);
+        assert.equal(round.penaltySeconds, 1260);
+        assert.equal(round.detail[pid].naccept, 1);
+        assert.ok(plan.mutations.filter((entry) => entry.collection === 'record').every((entry) => entry.after.setLegacyAcmOrder === undefined));
+    });
+
     it('preserves each legacy selection policy with multiple attempts, weights, lateness and ACM penalties', () => {
         for (const [index, rule] of LEGACY_CONTEST_RULES.entries()) {
             const { snapshot, tids } = fixtures();

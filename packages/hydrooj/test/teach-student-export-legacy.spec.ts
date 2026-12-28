@@ -50,7 +50,17 @@ function cursor(rows: Row[], source: string) {
         return { async toArray() {
             return rows.map((row) => {
                 const copy = Object.fromEntries(Object.entries(row)
-                    .filter(([key]) => fields[key] || (key === 'files' && fields['files.code']) || (key === 'journal' && fields['journal.rid'])));
+                    .filter(([key]) => fields[key] || (key === 'files' && fields['files.code'])));
+                if (fields['journal.rid'] && Array.isArray(row.journal)) {
+                    copy.journal = row.journal.map((entry) => Object.fromEntries(Object.entries(entry)
+                        .filter(([key]) => fields[`journal.${key}`])));
+                }
+                if (row.display) {
+                    const cells = Object.entries(row.display).filter(([pid]) => fields[`display.${pid}.npending`])
+                        .map(([pid, cell]) => [pid, cell && typeof cell === 'object' && 'npending' in cell ? { npending: cell.npending } : {}]);
+                    if (cells.length) copy.display = Object.fromEntries(cells);
+                }
+                if (fields.hasFrozenSubmissions) copy.hasFrozenSubmissions = Object.keys(row.display ?? {}).length > 0;
                 if (fields.hasIssuedPaper) copy.hasIssuedPaper = 'issuedStatements' in row || 'issuedPaperPids' in row;
                 if (fields.hasScoreEvidence) copy.hasScoreEvidence = !!(Object.keys(row.detail ?? {}).length || row.score || row.penaltyScore);
                 if (fields.hasAnswer) {
@@ -64,6 +74,8 @@ function cursor(rows: Row[], source: string) {
 }
 
 let revised = false;
+let currentContest: Tdoc;
+let duringRosterRead: (() => void) | undefined;
 const editions = new Map<string, Row>();
 mock('../src/service/db', { collection(name: string) {
     if (['contest.balloon', 'contest.teams', 'contest.teamInvites', 'contest.teamStatuses'].includes(name)) return {};
@@ -83,6 +95,7 @@ mock('../src/service/db', { collection(name: string) {
 } });
 mock('../src/model/document', {
     TYPE_CONTEST: 30,
+    get: async () => currentContest,
     getMultiStatus(domain: string, type: number, query: { docId: ObjectId; attend: number; uid: { $in: number[] } }) {
         assert.equal(domain, domainId);
         assert.equal(type, 30);
@@ -127,6 +140,17 @@ const { RULES } = load('../src/model/contest') as typeof import('../src/model/co
 const { legacyStudentExports, previewLegacyStudents } = load('../src/lib/teach-student-export-legacy') as typeof import('../src/lib/teach-student-export-legacy');
 const { captureLegacyPaper } = load('../src/lib/legacy-paper-start') as typeof import('../src/lib/legacy-paper-start');
 const { exportAnswerPresence, formatExportAnswer } = load('../src/lib/teach-student-export-content') as typeof import('../src/lib/teach-student-export-content');
+mock('../src/lib/teach-access', {
+    assertTeachPaperCapability: async () => ({ doc: currentContest, access: { canViewRoster: true } }),
+});
+mock('../src/lib/teach-participants', {
+    async loadTeachParticipants() {
+        duringRosterRead?.();
+        return { participants: [student], groups: [] };
+    },
+});
+mock('../src/model/set-round', { participantKey: (uid: number) => `u:${uid}` });
+const { buildStudentExport } = load('../src/lib/teach-student-export') as typeof import('../src/lib/teach-student-export');
 
 it('projects only the same answer flags as Word for legacy and migrated data in MongoDB',
     { skip: !process.env.SET_MIGRATE_MONGO_BINARY }, async () => {
@@ -163,6 +187,8 @@ beforeEach(() => {
     editions.clear();
     revised = false;
     beforeDraftRead = undefined;
+    duringRosterRead = undefined;
+    currentContest = tdoc('exam', { score: { 10: 100 } });
 });
 after(() => {
     global.Hydro = previousHydro;
@@ -187,6 +213,27 @@ function scoreStoredRecords(doc: Tdoc) {
 }
 
 describe('legacy teacher exports', () => {
+    [grades, scored].forEach((request) => {
+        [true, false].forEach((pending) => {
+            it(`rejects mixed grade versions when the roster read overlaps a ${pending ? 'pending' : 'completed'} regrade (${request.kind})`, async () => {
+                submit(10, 'AC', 100, { setAcceptedAt: new Date(+startAt + 500) }, ObjectId.createFromTime(+startAt / 1000));
+                duringRosterRead = () => {
+                    currentContest = tdoc('exam', { score: { 10: 20 }, ...(pending ? { statusRecalcToken: 'pending' } : {}) });
+                    scoreStoredRecords(currentContest);
+                    assert.equal(statuses[0].score, 20);
+                };
+                const read = () => buildStudentExport(domainId, { _id: 2 } as Parameters<typeof buildStudentExport>[1], 'exam', tid, request);
+                await assert.rejects(read(), (e) => e instanceof ValidationError && e.params[0] === 'score');
+                duringRosterRead = undefined;
+                delete currentContest.statusRecalcToken;
+                const fresh = await read();
+                assert.notEqual(fresh.kind, 'preview');
+                if (fresh.kind === 'preview') throw new Error('missing grades');
+                const [result] = fresh.students;
+                assert.deepEqual([result.problems[0].score, result.total, result.maxScore], [20, 20, 20]);
+            });
+        });
+    });
     it('previews only start evidence and checks a conflicting edition when that student is selected', async () => {
         const homework = tdoc('homework', { pids: [10, 11] });
         statuses.push({ uid: 3, startAt, issuedPaperPids: [11], issuedStatements: { 11: 'a'.repeat(64) } },
@@ -329,6 +376,25 @@ describe('legacy teacher exports', () => {
         assert.deepEqual(unstarted.problems, []);
     });
 
+    it('keeps prior drafts touched by grading out of both the retake sheet and the answer export', async () => {
+        const exam = tdoc('exam', { pids: [11, 12] });
+        statuses.push({ uid: 3, startAt, examJournalAfter: new ObjectId(), examAttemptsUsed: 1 });
+        drafts.push(
+            { uid: 3, pid: 11, answers: { main: 'A' }, createdAt: beginAt, updatedAt: now },
+            { uid: 3, pid: 12, answers: { main: 'second attempt' }, contentAcceptedAt: startAt, updatedAt: now },
+        );
+        for (const request of [grades, scored, latest]) {
+            const [paper] = await legacyStudentExports(exam, [student], request, now);
+            assert.equal(paper.roundNo, 2);
+            assert.deepEqual(paper.problems.map((problem) => problem.status), ['unanswered', 'answered']);
+            if (request.kind === 'papers') {
+                assert.deepEqual(paper.problems.map((problem) => problem.paper.answer), [null, 'second attempt']);
+            }
+        }
+        assert.equal(reads.find(({ source }) => source === 'drafts').fields.answers, undefined);
+        assert.deepEqual(codeReads, []);
+    });
+
     it('keeps malformed old exam dates on the explicit paper validation path', async () => {
         const exam = tdoc('exam', { duration: 1 });
         const issued = await captureLegacyPaper(domainId, exam, [10]);
@@ -369,6 +435,158 @@ describe('legacy teacher exports', () => {
         assert.equal(p.paper.submissions[0].code, 'pending');
         assert.equal(p.paper.submissions[0].rid, String(waiting.rid));
         assert.equal(p.paper.submissions[0].score, null);
+    });
+
+    for (const rule of ['oi', 'ioi', 'exam']) {
+        for (const request of [grades, scored, latest]) {
+            it(`restores a first post-freeze ${rule} submission for ${request.kind} ${request.round}`, async () => {
+                const contest = tdoc(rule, { lockAt: new Date(+startAt - 60000) });
+                const attempt = submit(10, 'accepted', 100, { setAcceptedAt: new Date(+startAt + 500) },
+                    ObjectId.createFromTime(+startAt / 1000));
+                scoreStoredRecords(contest);
+                assert.equal(statuses[0].score, 0);
+                assert.deepEqual(statuses[0].detail, {});
+
+                const [sheet] = await legacyStudentExports(contest, [student], request, now);
+                assert.equal(sheet.total, 20);
+                assert.equal(sheet.problems[0].score, 20);
+                assert.equal(sheet.problems[0].status, 'answered');
+                if (request.kind === 'grades') {
+                    assert.equal(sheet.problems[0].paper, undefined);
+                    assert.deepEqual(codeReads, []);
+                    for (const { fields } of reads.filter((row) => row.fields)) {
+                        for (const key of ['journal', 'display', 'code', 'answers', 'submittedAnswers', 'subtasks']) assert.equal(fields[key], undefined);
+                    }
+                } else {
+                    assert.deepEqual(sheet.problems[0].paper.submissions.map(({ code, score }) => [code, score]), [['accepted', 20]]);
+                    assert.deepEqual(codeReads, [[attempt.rid.toHexString()]]);
+                }
+                assert.equal(statuses[0].score, 0);
+                assert.deepEqual(statuses[0].detail, {});
+            });
+        }
+    }
+
+    for (const rule of ['oi', 'ioi']) {
+        it(`replays the post-freeze ${rule} journal in order and keeps the latest score separate`, async () => {
+            const contest = tdoc(rule, { lockAt: startAt });
+            const second = +startAt / 1000;
+            submit(10, 'frozen', 20, { status: STATUS.STATUS_WRONG_ANSWER }, ObjectId.createFromTime(second));
+            const low = ObjectId.createFromTime(second + 1);
+            const high = new ObjectId(`${low.toHexString().slice(0, -1)}f`);
+            submit(10, 'best', 100, {}, high);
+            submit(10, 'last', 60, { status: STATUS.STATUS_WRONG_ANSWER }, low);
+            const journal = scoreStoredRecords(contest);
+            assert.equal(statuses[0].score, 4);
+            const official = RULES[rule].stat({ ...contest, unlocked: true }, journal);
+            assert.equal(official.score, rule === 'oi' ? 12 : 20);
+            const [sheet] = await legacyStudentExports(contest, [student], grades, now);
+            assert.equal(sheet.total, official.score);
+            assert.deepEqual(codeReads, []);
+            const [counted] = await legacyStudentExports(contest, [student], scored, now);
+            const [last] = await legacyStudentExports(contest, [student], latest, now);
+            for (const paper of [counted, last]) {
+                assert.equal(paper.total, official.score);
+                assert.equal(paper.problems[0].score, official.score);
+            }
+            assert.equal(counted.problems[0].paper.submissions[0].code, rule === 'oi' ? 'last' : 'best');
+            assert.equal(last.problems[0].paper.submissions[0].code, 'last');
+            assert.equal(last.problems[0].paper.submissions[0].score, 12);
+        });
+    }
+
+    it('rejects incomplete post-freeze evidence instead of exporting the old IOI score', async () => {
+        const contest = tdoc('ioi', { lockAt: startAt });
+        const second = +startAt / 1000;
+        submit(10, 'frozen', 20, { status: STATUS.STATUS_WRONG_ANSWER }, ObjectId.createFromTime(second));
+        submit(10, 'best', 100, {}, ObjectId.createFromTime(second + 1));
+        const journal = scoreStoredRecords(contest);
+        journal.pop();
+        for (const request of [grades, scored, latest]) {
+            await assert.rejects(legacyStudentExports(contest, [student], request, now),
+                (error: unknown) => error instanceof ValidationError && /用户 3.*题目 10/.test(String(error.params[2])));
+        }
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('reports a same-second post-freeze pending IOI submission alongside the official best', async () => {
+        const contest = tdoc('ioi', { lockAt: startAt });
+        const second = +startAt / 1000 + 1;
+        const low = ObjectId.createFromTime(second);
+        submit(10, 'best', 100, {}, new ObjectId(`${low.toHexString().slice(0, -1)}f`));
+        submit(10, 'pending', 0, { status: STATUS.STATUS_WAITING }, low);
+        submit(10, 'cancelled', 100, { status: STATUS.STATUS_CANCELED }, ObjectId.createFromTime(second + 1));
+        submit(10, 'ignored', 100, { status: STATUS.STATUS_IGNORED }, ObjectId.createFromTime(second + 2));
+        scoreStoredRecords(contest);
+        for (const request of [grades, scored, latest]) {
+            const [sheet] = await legacyStudentExports(contest, [student], request, now);
+            assert.equal(sheet.total, 20);
+            assert.equal(sheet.problems[0].status, 'judging');
+            if (request.kind === 'papers') {
+                assert.deepEqual(sheet.problems[0].paper.submissions.map(({ code, score }) => [code, score]),
+                    request.round === 'scored' ? [['best', 20]] : [['pending', null]]);
+            }
+        }
+    });
+
+    it('keeps post-freeze grades from the official journal but requires the selected submission for Word', async () => {
+        const contest = tdoc('ioi', { lockAt: startAt });
+        submit(10, 'best', 100, {}, ObjectId.createFromTime(+startAt / 1000 + 1));
+        scoreStoredRecords(contest);
+        records.length = 0;
+        const [preview] = await previewLegacyStudents(contest, [student], now);
+        assert.equal(preview.state, 'open');
+        assert.equal(reads[0].fields['journal.rid'], undefined);
+        assert.equal(reads[0].fields.display, undefined);
+        const [sheet] = await legacyStudentExports(contest, [student], grades, now);
+        assert.equal(sheet.total, 20);
+        assert.equal(sheet.problems[0].score, 20);
+        for (const request of [scored, latest]) {
+            await assert.rejects(legacyStudentExports(contest, [student], request, now),
+                (error: unknown) => error instanceof ValidationError && error.params[0] === 'record');
+        }
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('rejects post-freeze results when both the hidden journal entry and its record are gone', async () => {
+        const contest = tdoc('oi', { lockAt: startAt });
+        submit(10, 'hidden', 100, {}, ObjectId.createFromTime(+startAt / 1000 + 1));
+        const journal = scoreStoredRecords(contest);
+        records.length = journal.length = 0;
+        for (const request of [grades, scored, latest]) {
+            await assert.rejects(legacyStudentExports(contest, [student], request, now),
+                (error: unknown) => error instanceof ValidationError && /用户 3.*题目 10/.test(String(error.params[2])));
+        }
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('uses the post-freeze exam receipt for late credit and skips a previous attempt', async () => {
+        const contest = tdoc('exam', { lockAt: startAt, legacyDeadline: {
+            revision: 1, late: { enabled: true, onTimeAt: new Date(+startAt + 1100), rules: { 0: 0.5 } },
+        } });
+        const second = +startAt / 1000;
+        submit(10, 'current', 100, { setAcceptedAt: new Date(+startAt + 1200) }, ObjectId.createFromTime(second + 1));
+        scoreStoredRecords(contest);
+        Object.assign(statuses[0], { examJournalAfter: ObjectId.createFromTime(second), examAttemptsUsed: 1 });
+        submit(10, 'previous', 100, {}, ObjectId.createFromTime(second - 60));
+        const [sheet] = await legacyStudentExports(contest, [student], grades, now);
+        assert.equal(sheet.total, 10);
+        assert.equal(sheet.roundNo, 2);
+        assert.deepEqual(codeReads, []);
+        const [paper] = await legacyStudentExports(contest, [student], scored, now);
+        assert.deepEqual(paper.problems[0].paper.submissions.map(({ code, score }) => [code, score]), [['current', 10]]);
+    });
+
+    it('rejects a post-freeze journal that disagrees with the official record', async () => {
+        const contest = tdoc('oi', { lockAt: startAt });
+        submit(10, 'rejudged', 100, {}, ObjectId.createFromTime(+startAt / 1000 + 1));
+        const journal = scoreStoredRecords(contest);
+        journal[0].score = 90;
+        for (const request of [grades, scored, latest]) {
+            await assert.rejects(legacyStudentExports(contest, [student], request, now),
+                (error: unknown) => error instanceof ValidationError && /用户 3.*题目 10/.test(String(error.params[2])));
+        }
+        assert.deepEqual(codeReads, []);
     });
 
     it('keeps the homework penalty already applied, differentiates saved answers, graded zero and waiting for manual review', async () => {

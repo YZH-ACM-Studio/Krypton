@@ -94,7 +94,7 @@ describe('exam paper wiring', () => {
         const get = src.slice(getStart, getEnd);
         expect(get).to.include("problem.getList(authoritativeDomainId, this.tdoc.pids, true, true, ['docId', 'pid', 'title', 'problemKind'], true)");
         const saveStart = src.indexOf('let previousExamPaperQuotas');
-        const saveEnd = src.indexOf('if (autoHideTargets.length)');
+        const saveEnd = src.indexOf('export class ContestEditHandler', saveStart);
         expect(saveStart).to.be.at.least(0);
         expect(saveEnd).to.be.greaterThan(saveStart);
         const save = src.slice(saveStart, saveEnd);
@@ -102,6 +102,7 @@ describe('exam paper wiring', () => {
         expect(save).to.include('examPaperQuotasChanged || examPaperPoolChanged');
         expect(save).to.include('startAt: { $exists: true }');
         expect(save).to.include('examPaperPids: { $exists: true }');
+        expect(save).to.include('考试已有人开考，不能改抽题');
     });
 
     it('course-exam-complete uses examPaperPidsForCompletion', () => {
@@ -255,7 +256,8 @@ describe('exam paper wiring', () => {
         expect(contestModel).to.include("tdoc.rule === 'exam'");
         expect(contestModel).to.include('examStatusAcceptsJournalRid');
         expect(contestModel).to.include('examJournalFloorFilter');
-        expect(contestModel).to.include("'journal.rid': rid");
+        expect(contestModel).to.include('rev: current.rev ?? { $exists: false }, ...examJournalFloorFilter(current)');
+        expect(contestModel).to.include('const patch = { journal, ...legacyContestStats(tdoc, journal) }');
         expect(contestModel).to.include('manual === true');
         expect(readHydrooj('src/handler/paper.ts')).to.include('$inc: { rev: 1 }');
         expect(readHydrooj('src/model/manual-grade.ts')).to.include('manual: true');

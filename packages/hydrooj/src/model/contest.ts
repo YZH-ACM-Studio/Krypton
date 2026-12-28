@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { studentDirectory } from '../service/student-directory';
 import { sumBy } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
@@ -33,7 +34,11 @@ import avatar from '../lib/avatar';
 import { getPostContestPracticeState } from '../lib/contest-correction';
 import { postContestPracticeCells } from '../lib/contest-problem-status';
 import { contestScoreboardRankValue, isContestUnofficial } from '../lib/contest-unrank';
-import { hasIndividualPaper, hasLegacyAnswer, legacyStatusAnswerEvidence, resolveLegacyIssuedPids } from '../lib/legacy-paper-start';
+import { scoreLegacyAcm } from '../lib/legacy-acm';
+import { replayFrozenScores, usesLegacyPaperLock } from '../lib/legacy-frozen-scores';
+import {
+    hasIndividualPaper, hasLegacyAnswer, legacyOfficialRecordFilter, legacyPersonalRecordScope, legacyStatusAnswerEvidence, resolveLegacyIssuedPids,
+} from '../lib/legacy-paper-start';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { parseProblemConfigObject } from '../lib/problem-config';
@@ -42,7 +47,7 @@ import { setProblemFact } from '../lib/set-problem-fact';
 import { getSetResultVisibility } from '../lib/set-result-visibility';
 import { canUseSetCapability, isSetManager } from '../lib/set-permissions';
 import type { TeachActor } from '../lib/teach-access';
-import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { participantKey as setParticipantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { readUnrankRoster, unrankUpdatesForRoster } from '../lib/contest-unrank-roster';
 import { effectiveLockoutWindow } from '../lib/contest-lockout';
 import {
@@ -55,16 +60,20 @@ import {
     studentRecordHitsContestScope,
 } from '../lib/contest-list-access';
 import {
+    examJournalEntryFromRecord,
     examJournalFloorFilter,
     examStatusAcceptsJournalRid,
+    isExamJournalPendingStatus,
     mergeExamJournalEntry,
     rebuildExamJournalFromRecords,
     readExamPaperQuotas,
+    resolveExamPaperPids,
     type ExamJournalEntry,
+    type ExamJournalRecordFact,
 } from '../lib/exam-paper';
 import { compareByStatusSort, markStudentDivergence, projectContestStatus, sortContestJournal, supportsLockedRealtime } from '../lib/contest-scoreboard-live';
 import { hideSetScoreboardTotals, setScoreboardWithCounts, type SetBoardParticipant, type SetScoreboardInputRow } from '../lib/set-scoreboard';
-import type { ParticipantProblemCounts, ProblemCounts } from '../lib/set-scoreboard-stats';
+import { countSetSubmission, type ParticipantProblemCounts, type ProblemCounts } from '../lib/set-scoreboard-stats';
 import { compareIoiRankKey, formatIoiBoardTime, ioiBoardRankKey, ioiBoardStanding, ioiProblemCellValue, ioiRankKeysTied } from '../lib/contest-ioi-standing';
 import { annotateScoreboardPercentages } from '../lib/scoreboard-score-percentage';
 import bus, { parallelAllSettled } from '../service/bus';
@@ -377,49 +386,7 @@ const acm = buildContestRule({
     showSelfRecord: () => true,
     showRecord: (tdoc, now) => now > tdoc.endAt && !isLocked(tdoc),
     stat(tdoc, journal: AcmJournal[]) {
-        const naccept = Counter<number>();
-        const npending = Counter<number>();
-        const display: Record<number, AcmDetail> = {};
-        const detail: Record<number, AcmDetail> = {};
-        let accept = 0;
-        let time = 0;
-        const lockAt = isLocked(tdoc) ? tdoc.lockAt : null;
-        for (const j of journal) {
-            if (!tdoc.pids.includes(j.pid)) continue;
-            if (j.status === STATUS.STATUS_CANCELED) continue;
-            if (!this.submitAfterAccept && display[j.pid]?.status === STATUS.STATUS_ACCEPTED) continue;
-            if (![STATUS.STATUS_ACCEPTED, STATUS.STATUS_COMPILE_ERROR, STATUS.STATUS_FORMAT_ERROR, STATUS.STATUS_CANCELED].includes(j.status)) {
-                naccept[j.pid]++;
-            }
-            const real = Math.floor((j.rid.getTimestamp().getTime() - tdoc.beginAt.getTime()) / 1000);
-            const penalty = 20 * 60 * naccept[j.pid];
-            detail[j.pid] = {
-                ...j,
-                naccept: naccept[j.pid],
-                time: real + penalty,
-                real,
-                penalty,
-            };
-            if (lockAt && j.rid.getTimestamp() > lockAt) {
-                npending[j.pid]++;
-                // FIXME this is tricky
-                // @ts-ignore
-                display[j.pid] ||= {};
-                display[j.pid].npending = npending[j.pid];
-                continue;
-            }
-            display[j.pid] = detail[j.pid];
-        }
-        for (const d of Object.values(display).filter((i) => i.status === STATUS.STATUS_ACCEPTED)) {
-            accept++;
-            time += d.time;
-        }
-        return {
-            accept,
-            time,
-            detail,
-            display,
-        };
+        return scoreLegacyAcm(tdoc, journal, isLocked(tdoc) ? tdoc.lockAt : null, this.submitAfterAccept);
     },
     async scoreboardHeader(config, _, tdoc, pdict) {
         const columns: ScoreboardRow = [
@@ -473,18 +440,18 @@ const acm = buildContestRule({
             value: `${tsdoc.accept || 0}\n${formatSeconds(tsdoc.time || 0.0, false)}`,
             hover: formatSeconds(tsdoc.time || 0.0),
         });
-        const accepted = {};
-        for (const s of tsdoc.journal || []) {
-            if (!pdict[s.pid]) continue;
-            if (config.lockAt && s.rid.getTimestamp() > config.lockAt) continue;
-            pdict[s.pid].nSubmit++;
-            if (s.status === STATUS.STATUS_ACCEPTED && !accepted[s.pid]) {
-                pdict[s.pid].nAccept++;
-                accepted[s.pid] = true;
-            }
-        }
+        const { problemStats } = legacyAcmHistory(tdoc, tsdoc, udoc.uname, { lockAt: config.lockAt });
         const tsddict = (config.lockAt ? tsdoc.display : tsdoc.detail) || {};
         for (const pid of tdoc.pids) {
+            const total: Partial<ProblemCounts> = pdict[pid];
+            const counts = problemStats.get(pid);
+            if (counts === 'incomplete') {
+                delete total.nAccept;
+                delete total.nSubmit;
+            } else if (typeof counts === 'object' && total.nAccept !== undefined && total.nSubmit !== undefined) {
+                total.nAccept += counts.nAccept;
+                total.nSubmit += counts.nSubmit;
+            }
             const doc = tsddict[pid] || ({} as Partial<AcmDetail>);
             const accept = doc.status === STATUS.STATUS_ACCEPTED;
             const colTime = accept ? formatSeconds(doc.real, false).toString() : '';
@@ -1331,17 +1298,25 @@ async function checkLegacyPaperEdit(current: Tdoc, patch: Partial<Tdoc>) {
     const { domainId, docId } = current;
     const scope = { domainId, docType: document.TYPE_CONTEST, docId };
     const editions = [{ issuedPaperPids: { $exists: true } }, { issuedStatements: { $exists: true } }];
-    // Untimed visits used to write startAt even without issuing a paper.
-    const personalClock = current.rule === 'exam' || current.duration > 0;
+    // An old untimed visit becomes a running clock as soon as a limit is enabled.
+    const enablingTimer = !(current.duration > 0) && (patch.duration ?? 0) > 0;
+    const personalClock = current.rule === 'exam' || current.duration > 0 || enablingTimer;
     const started = personalClock ? scope : { ...scope, $or: editions };
     const projection = { _id: 1 };
-    if (patch.beginAt && patch.beginAt > current.beginAt && await document.collStatus.findOne({
-        ...started, startAt: { $lt: patch.beginAt },
+    const beginAt = patch.beginAt ?? current.beginAt;
+    const endAt = patch.endAt ?? current.endAt;
+    if (enablingTimer && current.rule === 'homework' && await document.collStatus.findOne({
+        ...scope, startAt: { $type: 'date' }, $nor: [...editions, ...legacyStatusAnswerEvidence],
+    }, { projection })) {
+        throw new ValidationError('duration', null, localizedErrorText`无法确认部分学生的开卷时间，不能从旧访问时间开始个人计时。`);
+    }
+    if ((enablingTimer || beginAt > current.beginAt) && await document.collStatus.findOne({
+        ...started, startAt: { $lt: beginAt },
     }, { projection })) {
         throw new ValidationError('beginAt', null, localizedErrorText`已有学生开卷，开始时间不能晚于学生的开卷时间。`);
     }
-    if (patch.endAt && patch.endAt < current.endAt && await document.collStatus.findOne({
-        ...started, startAt: { $gte: patch.endAt },
+    if ((enablingTimer || endAt < current.endAt) && await document.collStatus.findOne({
+        ...started, startAt: { $gte: endAt },
     }, { projection })) {
         throw new ValidationError('endAt', null, localizedErrorText`已有学生开卷，截止时间必须晚于学生的开卷时间。`);
     }
@@ -1368,8 +1343,12 @@ async function checkLegacyPaperEdit(current: Tdoc, patch: Partial<Tdoc>) {
     if (await hasLegacyAnswer(current, { $nin: issued.map((status) => status.uid) })) throw missingOrder();
 }
 
+function editsPaperStructure(patch: Partial<Tdoc>) {
+    return !!(patch.pids || patch.beginAt || patch.endAt || patch.duration !== undefined);
+}
+
 async function rejectStartedStructureChange(domainId: string, tid: ObjectId, current: Tdoc, $set: Partial<Tdoc>, confirmedCorrection: boolean) {
-    if ($set.pids || $set.beginAt || $set.endAt) await checkLegacyPaperEdit(current, $set);
+    if (editsPaperStructure($set)) await checkLegacyPaperEdit(current, $set);
     const started = await db.collection('contest.rounds').countDocuments({ domainId, tid });
     if (started === 0) return;
     if ($set.beginAt && $set.beginAt.getTime() !== current.beginAt.getTime()) {
@@ -1404,7 +1383,11 @@ async function rejectStartedStructureChange(domainId: string, tid: ObjectId, cur
 
 export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions = {}) {
     const write = () => applyContestEdit(domainId, tid, $set, options);
-    return $set.pids || $set.beginAt || $set.endAt ? withContestTeamBoundary(domainId, tid, write) : write();
+    // A retake holds the shared side from eligibility checks through issue and draft cleanup.
+    const changesRetake = $set.score !== undefined || $set.statusRecalcToken !== undefined
+        || $set.examPassScore !== undefined || $set.examAttemptLimit !== undefined || $set.examPaperQuotas !== undefined
+        || options.unset?.examPassScore !== undefined || options.unset?.examAttemptLimit !== undefined || options.unset?.examPaperQuotas !== undefined;
+    return editsPaperStructure($set) || changesRetake ? withContestTeamBoundary(domainId, tid, write) : write();
 }
 
 async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions) {
@@ -1593,6 +1576,30 @@ export async function get(domainId: string, tid: ObjectId): Promise<Tdoc> {
     const tdoc = await document.get(domainId, document.TYPE_CONTEST, tid);
     if (!tdoc) throw new ContestNotFoundError(domainId, tid);
     return tdoc;
+}
+
+function legacyGradeInputs(doc: Tdoc) {
+    const { rule, participationMode, pids, score, examPaperQuotas, beginAt, endAt, duration,
+        penaltySince, penaltyRules, lockAt, unlocked, legacyDeadline } = doc;
+    return { rule, participationMode, pids, score, examPaperQuotas, beginAt, endAt, duration,
+        penaltySince, penaltyRules, lockAt, unlocked, legacyDeadline };
+}
+
+/** Roster and problem lookups can outlive a complete edit and recalculation, including removal of its token. */
+export async function withLegacyGradeRead<T>(doc: Tdoc, read: () => Promise<T>): Promise<T> {
+    const { domainId, docId } = doc;
+    return withContestTeamReadBoundary(domainId, docId, async () => {
+        const current = await get(domainId, docId);
+        if (doc.statusRecalcToken !== undefined || current.statusRecalcToken !== undefined) {
+            logger.warn('Legacy grades pending recalculation domain=%s contest=%s', domainId, docId);
+            throw new ValidationError('score', null, localizedErrorText`这份题目集的成绩尚未重算完成，请在重算完成后重新导出。`);
+        }
+        if (current.setConfig || !isDeepStrictEqual(legacyGradeInputs(doc), legacyGradeInputs(current))) {
+            logger.warn('Legacy scoring rules changed during read domain=%s contest=%s', domainId, docId);
+            throw new ValidationError('score', null, localizedErrorText`读取期间试卷或计分规则已变更，请刷新后重试。`);
+        }
+        return await read();
+    });
 }
 
 export async function getRelated(domainId: string, pid: number, rule?: string) {
@@ -1845,10 +1852,61 @@ function legacyContestStats(tdoc: Tdoc, journal: unknown[]) {
     return rule.stat(tdoc, journal);
 }
 
+interface LegacyGradeStatus {
+    uid: number;
+    rev: number;
+    journal?: ExamJournalEntry[];
+    examJournalAfter?: ObjectId;
+    examPaperPids?: number[];
+    startAt?: Date;
+    detail?: Record<number, { rid?: ObjectId }>;
+    display?: Record<number, unknown>;
+    score?: number;
+    penaltyScore?: number;
+    originalScore?: number;
+    accept?: number;
+    time?: number;
+}
+
+function hasLegacyGrade(status: LegacyGradeStatus) {
+    return [status.score, status.penaltyScore, status.originalScore, status.accept, status.time].some((value) => value != null && value !== 0)
+        || Object.keys(status.detail ?? {}).length > 0 || Object.keys(status.display ?? {}).length > 0;
+}
+
+async function legacyGradeJournal(tdoc: Tdoc, status: LegacyGradeStatus, recalculate: boolean) {
+    const { uid } = status;
+    const { domainId, docId: tid } = tdoc;
+    const missing = () => new ValidationError('journal', null, localizedErrorText`用户 ${uid} 的历史计分记录不完整，无法重算成绩。`);
+    if (status.journal != null && !Array.isArray(status.journal)) throw missing();
+    if (status.examJournalAfter !== undefined && !(status.examJournalAfter instanceof ObjectId)) throw missing();
+    const recover = !status.journal?.length && hasLegacyGrade(status);
+    if (!recover && (!recalculate || tdoc.rule !== 'exam')) return (status.journal ?? []).map((entry) => ({ ...entry }));
+    if (recover && tdoc.rule !== 'exam' && tdoc.rule !== 'homework') throw missing();
+    const scope = recover ? {
+        ...legacyOfficialRecordFilter(tid), pid: { $in: tdoc.rule === 'exam' ? resolveExamPaperPids(tdoc, status) : tdoc.pids },
+    } : legacyPersonalRecordScope(tid);
+    const records = await RecordModel.getMulti(domainId, { ...scope, uid }).project<ExamJournalRecordFact>({
+        _id: 1, uid: 1, pid: 1, contest: 1, status: 1, score: 1, subtasks: 1, lang: 1, setAcceptedAt: 1, manualPending: 1, 'manualGrade.score': 1,
+    }).toArray();
+    const journal = rebuildExamJournalFromRecords(status, records, { uid, contestId: tid });
+    if (recover) {
+        if (!journal.length || journal.some((entry) => isExamJournalPendingStatus(entry.status) && !entry.manual)) throw missing();
+        const details = Object.entries(status.detail ?? {});
+        for (const [pid, detail] of details) {
+            if (!journal.some((entry) => entry.pid === Number(pid) && (!detail?.rid || entry.rid.equals(detail.rid)))) throw missing();
+        }
+        // A matching submission can legitimately be regraded to zero. An unrelated zero cannot explain a positive total.
+        if ((status.score || status.penaltyScore) && !journal.some((entry) => entry.score > 0)
+            && !details.some(([, detail]) => detail?.rid instanceof ObjectId)) throw missing();
+        logger.info('Reconstructed legacy journal domain=%s contest=%s rule=%s uid=%d records=%d', domainId, tid, tdoc.rule, uid, journal.length);
+    }
+    return journal;
+}
+
 export async function updateStatus(domainId: string, tid: ObjectId, uid: number, rid: ObjectId, pid: number, result: Partial<RecordDoc> & { manual?: boolean } = {}) {
     let pendingBalloon: PendingBalloonTask | null = null;
     const updatedStatus = await withContestTeamReadBoundary(domainId, tid, async () => {
-        const { status = STATUS.STATUS_WAITING, score = 0, subtasks, lang, manual } = result;
+        const { manual } = result;
         const tdoc = await get(domainId, tid);
         if (storedSetConfigOrNull(tdoc)) {
             const { acknowledgeParticipantStatus, participantKey, projectParticipantStatus } = require('./set-round') as typeof import('./set-round');
@@ -1907,72 +1965,37 @@ export async function updateStatus(domainId: string, tid: ObjectId, uid: number,
             }
             return synced.status;
         }
-        const incomingJournalEntry: ExamJournalEntry = {
-            ...(result.setAcceptedAt ? { setAcceptedAt: result.setAcceptedAt } : {}),
-            rid,
-            pid,
-            status,
-            score,
-            subtasks,
-            lang,
-            ...(manual === true ? { manual: true as const } : {}),
-        };
-        if (tdoc.rule === 'exam') {
-            if (!Number.isSafeInteger(pid) || pid <= 0) throw new ValidationError('pid');
-            const current = await getStatus(domainId, tid, uid);
-            if (!examStatusAcceptsJournalRid(current, rid)) return current;
-            const existingJournalEntry = (current?.journal || []).find((item) => item?.rid instanceof ObjectId && item.rid.equals(rid));
-            const journalEntry = mergeExamJournalEntry(existingJournalEntry, incomingJournalEntry);
-            const examFilter = {
-                domainId: tdoc.domainId,
-                docType: document.TYPE_CONTEST,
-                docId: tdoc.docId,
-                uid,
-                ...examJournalFloorFilter(current),
-            };
-            // Collections['document.status'] is any, and UpdateFilter<any> types every $push value as never.
-            interface ExamContestJournalStatus {
-                journal: ExamJournalEntry[];
-                rev: number;
+        if (!Number.isSafeInteger(pid) || pid <= 0) throw new ValidationError('pid');
+        return withSetParticipantBoundary(domainId, tid, setParticipantKey(uid), async () => {
+            const isExam = tdoc.rule === 'exam';
+            for (;;) {
+                const prior = await getStatus(domainId, tid, uid);
+                if (isExam && (!prior || !examStatusAcceptsJournalRid(prior, rid))) return prior;
+                // A delayed callback may describe a verdict already superseded by a rejudge or manual grade.
+                const record = await RecordModel.get(domainId, rid);
+                if (!record || !record._id.equals(rid) || record.domainId !== domainId || record.uid !== uid || record.pid !== pid
+                    || !record.contest?.equals(tid) || record.contestTeamId || record.setRoundId || record.virtualAttemptId
+                    || record.setPractice || record.setPracticePretest || record.input || record.hackTarget) throw new ValidationError('record');
+                const current: LegacyGradeStatus = prior ?? await document.revInitStatus(domainId, document.TYPE_CONTEST, tid, uid);
+                const entries = await legacyGradeJournal(tdoc, current, false);
+                const index = entries.findIndex((item) => item.rid.equals(rid));
+                const incoming = examJournalEntryFromRecord(record, manual);
+                if (index < 0) entries.push(incoming);
+                else entries[index] = isExam ? mergeExamJournalEntry(entries[index], incoming) : incoming;
+                const journal = sortContestJournal(entries, 'individual');
+                const patch = { journal, ...legacyContestStats(tdoc, journal) };
+                const updated = isExam ? await document.collStatus.findOneAndUpdate(
+                    { domainId, docType: document.TYPE_CONTEST, docId: tid, uid, rev: current.rev ?? { $exists: false }, ...examJournalFloorFilter(current) },
+                    { $set: patch, $inc: { rev: 1 } }, { returnDocument: 'after' },
+                ) : await document.revSetStatus(domainId, document.TYPE_CONTEST, tid, uid, current.rev, patch);
+                if (!updated) {
+                    logger.info('Retrying legacy grade write domain=%s contest=%s uid=%d rid=%s rev=%s', domainId, tid, uid, rid, current.rev);
+                    continue;
+                }
+                if (tdoc.balloon && record.status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) pendingBalloon = { domainId, tid, uid, rid, pid };
+                return updated;
             }
-            const examStatus = db.collection<ExamContestJournalStatus>('document.status');
-            let examTsdoc = await examStatus.findOneAndUpdate(
-                { ...examFilter, 'journal.rid': rid },
-                { $set: { 'journal.$': journalEntry }, $inc: { rev: 1 } },
-                { returnDocument: 'after' },
-            );
-            examTsdoc ||= await examStatus.findOneAndUpdate(
-                examFilter,
-                { $push: { journal: journalEntry }, $inc: { rev: 1 } },
-                { returnDocument: 'after' },
-            );
-            if (!examTsdoc) return (await getStatus(domainId, tid, uid)) || current;
-            const examJournal = _getStatusJournal(examTsdoc);
-            const examStats = legacyContestStats(tdoc, examJournal);
-            const examUpdated = await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, examTsdoc.rev, { journal: examJournal, ...examStats })
-                || (await getStatus(domainId, tid, uid))
-                || examTsdoc;
-            if (tdoc.balloon && status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
-                pendingBalloon = { domainId, tid, uid, rid, pid };
-            }
-            return examUpdated;
-        }
-        const tsdoc = await document.revPushStatus(
-            tdoc.domainId,
-            document.TYPE_CONTEST,
-            tdoc.docId,
-            uid,
-            'journal',
-            incomingJournalEntry,
-            'rid',
-        );
-        const journal = _getStatusJournal(tsdoc);
-        const stats = legacyContestStats(tdoc, journal);
-        const legacyUpdated = await document.revSetStatus(tdoc.domainId, document.TYPE_CONTEST, tdoc.docId, uid, tsdoc.rev, { journal, ...stats });
-        if (tdoc.balloon && status === STATUS.STATUS_ACCEPTED && !isLocked(tdoc)) {
-            pendingBalloon = { domainId, tid, uid, rid, pid };
-        }
-        return legacyUpdated;
+        });
     });
     if (pendingBalloon) {
         scheduleBalloon(pendingBalloon);
@@ -2095,10 +2118,9 @@ export async function recalcStatus(domainId: string, tid: ObjectId) {
             return [];
         }
         const isExam = tdoc.rule === 'exam';
-        const recalculate = isExam ? recalculateExamStatus : recalculateIndividualStatus;
-        const statuses = tsdocs.filter((row) => row.journal || (isExam && (row.paperFinalizedAt || row.startAt)));
+        const statuses = tsdocs.filter((row) => row.journal || hasLegacyGrade(row) || (isExam && (row.paperFinalizedAt || row.startAt)));
         // Keep the write lock through every revision retry, including when another participant's write fails.
-        const results = await Promise.allSettled(statuses.map((row) => recalculate(tdoc, row)));
+        const results = await Promise.allSettled(statuses.map((row) => recalculateIndividualStatus(tdoc, row)));
         const updated = [];
         const failures: unknown[] = [];
         for (const [index, result] of results.entries()) {
@@ -2115,39 +2137,23 @@ export async function recalcStatus(domainId: string, tid: ObjectId) {
         return updated;
     });
 
-    async function recalculateExamStatus(contestDoc: Tdoc, initialStatus: any) {
-        const records = await RecordModel.getMulti(domainId, { contest: tid, uid: initialStatus.uid }).toArray();
+    async function recalculateIndividualStatus(contestDoc: Tdoc, initialStatus: LegacyGradeStatus) {
         let current = initialStatus;
         for (;;) {
-            const journal = rebuildExamJournalFromRecords(current, records, { uid: current.uid, contestId: tid });
-            const stats = RULES[contestDoc.rule].stat(contestDoc, journal);
+            // A failed revision check invalidates both the status and any record facts used to build it.
+            const journal = sortContestJournal(await legacyGradeJournal(contestDoc, current, true), 'individual');
+            const stats = legacyContestStats(contestDoc, journal);
             const updated = await document.revSetStatus(domainId, document.TYPE_CONTEST, tid, current.uid, current.rev, { journal, ...stats });
             if (updated) {
-                logger.info(
-                    'exam journal rebuilt domain=%s contest=%s uid=%d journal=%d score=%s previousScore=%s',
-                    domainId,
-                    String(tid),
-                    current.uid,
-                    journal.length,
-                    stats.score,
-                    current.score,
-                );
+                if (contestDoc.rule === 'exam') {
+                    logger.info('exam journal rebuilt domain=%s contest=%s uid=%d journal=%d score=%s previousScore=%s',
+                        domainId, tid, current.uid, journal.length, stats.score, current.score);
+                }
                 return updated;
             }
+            logger.info('Retrying legacy grade recalculation domain=%s contest=%s uid=%d rev=%s', domainId, tid, current.uid, current.rev);
             current = await document.getStatus(domainId, document.TYPE_CONTEST, tid, current.uid);
             if (!current) return null;
-        }
-    }
-
-    async function recalculateIndividualStatus(contestDoc: Tdoc, initialStatus: any) {
-        let current = initialStatus;
-        for (;;) {
-            const journal = _getStatusJournal(current);
-            const stats = RULES[contestDoc.rule].stat(contestDoc, journal);
-            const updated = await document.revSetStatus(domainId, document.TYPE_CONTEST, tid, current.uid, current.rev, { journal, ...stats });
-            if (updated) return updated;
-            current = await document.getStatus(domainId, document.TYPE_CONTEST, tid, current.uid);
-            if (!current?.journal) return null;
         }
     }
 }
@@ -2280,35 +2286,54 @@ type GradeParticipant = Pick<SetScoreboardInputRow, 'uid' | 'uname' | 'team' | '
     teamId?: ObjectId;
 };
 
-function legacyAcmGrade(tdoc: Tdoc, { uid, uname, team, unrank, status }: GradeParticipant, locked: boolean): SetBoardParticipant {
-    const participant = team?.memberUids.length === 0 ? '参赛队伍' : uname;
+function legacyAcmHistory(
+    tdoc: Tdoc, status: AcmGradeStatus, participant: string, { lockAt, requireJournal }: { lockAt?: Date; requireJournal?: boolean },
+) {
     const journal = status.journal === undefined ? [] : status.journal;
-    const hasResult = Object.keys(status.detail ?? {}).length > 0 || (locked && Object.keys(status.display ?? {}).length > 0)
+    const detail: AcmGradeStatus['detail'] = lockAt ? status.display : status.detail;
+    const hasResult = Object.keys(detail ?? {}).length > 0 || (requireJournal && Object.keys(status.display ?? {}).length > 0)
         || (status.accept !== undefined && status.accept !== 0) || (status.time !== undefined && status.time !== 0);
     const invalidJournal = () => new ValidationError('scores', null, localizedErrorText`${participant} 的旧赛提交日志缺失或无效，无法核对 ACM 成绩。`);
-    if (!Array.isArray(journal) || (locked && hasResult && !journal.length)) throw invalidJournal();
-    const problemStats: ParticipantProblemCounts = new Map(tdoc.pids.map((pid) => [pid, { nAccept: 0, nSubmit: 0 }]));
+    if (!Array.isArray(journal) || (requireJournal && hasResult && !journal.length)) throw invalidJournal();
+    const problemStats: ParticipantProblemCounts = new Map();
+    for (const pid of tdoc.pids) {
+        problemStats.set(pid, hasResult && !journal.length ? 'incomplete' : { nAccept: 0, nSubmit: 0 });
+    }
     const submissions = new Map<string, contestTeamStatus.TeamContestJournalEntry>();
     for (const entry of journal) {
         if (!(entry?.rid instanceof ObjectId) || !Number.isSafeInteger(entry.pid) || !Number.isSafeInteger(entry.status)) throw invalidJournal();
+        if (lockAt && entry.rid.getTimestamp() > lockAt) continue;
         const rid = entry.rid.toHexString();
         if (submissions.has(rid)) throw invalidJournal();
         submissions.set(rid, entry);
-        const counts = problemStats.get(entry.pid);
-        if (typeof counts !== 'object') continue;
-        counts.nSubmit++;
-        if (entry.status === STATUS.STATUS_ACCEPTED) counts.nAccept = 1;
+        countSetSubmission(problemStats, entry.pid, entry.status);
     }
-    for (const [pid, item] of Object.entries(status.detail ?? {})) {
+    for (const [pid, item] of Object.entries(detail ?? {})) {
+        if (lockAt && !item.rid && item.npending) continue;
         const entry = item.rid instanceof ObjectId && submissions.get(item.rid.toHexString());
         if (entry && entry.pid === Number(pid) && entry.status === item.status) continue;
-        if (locked) throw invalidJournal();
+        if (requireJournal) throw invalidJournal();
         problemStats.set(Number(pid), 'incomplete');
     }
-    // The individual unlock keeps journal order within each second. Team scoring breaks ties by RID.
+    if (typeof status.accept === 'number' && status.accept > 0 && journal.length) {
+        // A solved total can outlive both the submission and its detail. Other problems may still have complete counts.
+        const unattributed = tdoc.pids.filter((pid) => {
+            const counts = problemStats.get(pid);
+            return detail?.[pid]?.status !== STATUS.STATUS_ACCEPTED && (typeof counts !== 'object' || !counts.nAccept);
+        });
+        if (status.accept > tdoc.pids.length - unattributed.length) {
+            if (requireJournal) throw invalidJournal();
+            for (const pid of unattributed) problemStats.set(pid, 'incomplete');
+        }
+    }
+    return { problemStats, journal, empty: !hasResult && !journal.length };
+}
+
+function legacyAcmGrade(tdoc: Tdoc, { uid, uname, team, unrank, status }: GradeParticipant, locked: boolean): SetBoardParticipant {
+    const participant = team?.memberUids.length === 0 ? '参赛队伍' : uname;
+    const { problemStats, journal, empty } = legacyAcmHistory(tdoc, status, participant, { requireJournal: locked });
     const result: AcmGradeStatus = locked ? RULES.acm.stat({ ...tdoc, unlocked: true },
-        team ? sortContestJournal(journal) : _getStatusJournal({ journal: [...journal] })) : status;
-    const empty = !hasResult && !journal.length;
+        sortContestJournal(journal, getParticipationMode(tdoc))) : status;
     const accept = empty ? 0 : result.accept;
     const time = empty ? 0 : result.time;
     if (typeof accept !== 'number' || !Number.isSafeInteger(accept) || accept < 0
@@ -2326,6 +2351,7 @@ export async function getTeachGradeBoard(tdoc: Tdoc, accounts: ReadonlyMap<numbe
     if (!configured && tdoc.rule !== 'acm') throw new ValidationError('scores');
     const locked = !configured && isLocked(tdoc);
     const practiceRounds = new Map<number, ObjectId | null>();
+    const roundTimes = new Map<number, { startedAt: Date | null; closedAt: Date | null }>();
     const partialTeams = new Map<string, { teamId: string; name: string; memberUids: number[]; revision: number }>();
     let participants: GradeParticipant[];
     if (getParticipationMode(tdoc) === 'team') {
@@ -2365,8 +2391,11 @@ export async function getTeachGradeBoard(tdoc: Tdoc, accounts: ReadonlyMap<numbe
         scores = participants.map(({ uid, uname, team, unrank }, index) => {
             const score = results.get(keys[index]);
             if (!score) throw new Error(`set_scoreboard_participant_missing:${keys[index]}`);
-            if (!team) practiceRounds.set(uid, score.setRoundId);
-            return { ...score, uid, uname, team, unrank };
+            if (!team) {
+                practiceRounds.set(uid, score.setRoundId);
+                roundTimes.set(uid, { startedAt: score.setRoundStartedAt, closedAt: score.setRoundClosedAt });
+            }
+            return { ...score, uid, uname, team, unrank, formalSubmitted: score.setRoundId !== null };
         });
     } else {
         scores = participants.map((participant) => legacyAcmGrade(tdoc, participant, locked));
@@ -2388,7 +2417,7 @@ export async function getTeachGradeBoard(tdoc: Tdoc, accounts: ReadonlyMap<numbe
             }
         }
     }
-    return { rows, pdict, practiceRounds };
+    return { rows, pdict, practiceRounds, roundTimes };
 }
 
 export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, string>, withRoster: boolean) {
@@ -2571,7 +2600,10 @@ async function individualScoreboard(
         return [rows, udict];
     }
     const stored = await getMultiStatus(domainId, { docId: tid }).toArray();
-    const liveDocs = stored.map((tsdoc) => projectContestStatus(rule, tdoc, tsdoc, 'live')).sort(compareByStatusSort(rule.statusSort));
+    const paper = usesLegacyPaperLock(tdoc);
+    const liveDocs = stored.map((tsdoc) => paper
+        ? { ...tsdoc, ...replayFrozenScores(tdoc, rule, tsdoc) }
+        : projectContestStatus(rule, tdoc, tsdoc, 'live')).sort(compareByStatusSort(rule.statusSort));
     const frozenDocs = stored.map((tsdoc) => projectContestStatus(rule, tdoc, tsdoc, 'frozen')).sort(compareByStatusSort(rule.statusSort));
     const liveConfig: ScoreboardConfig = { ...config, revealLocked: false };
     delete liveConfig.lockAt;
@@ -2629,10 +2661,11 @@ export async function getScoreboard(
     if (practiceBoard && (!legacyDraw || manager || practicePaper)) config = { ...config, setPracticeColumns: true };
     const practiceRounds = practiceBoard ? new Map<number, ObjectId | null>() : undefined;
     const scoreStartedAt = Date.now();
-    const [rows, udict] =
+    const readBoard = () =>
         getParticipationMode(tdoc) === 'team'
-            ? await getTeamScoreboard.call(this, tdoc, config, pdict, visibleTdoc.pids)
-            : await individualScoreboard(this.translate.bind(this), domainId, tid, tdoc, pdict, config, this.user._id, canViewHiddenScoreboard.call(this, tdoc), visibleTdoc.pids, manager, practiceRounds);
+            ? getTeamScoreboard.call(this, tdoc, config, pdict, visibleTdoc.pids)
+            : individualScoreboard(this.translate.bind(this), domainId, tid, tdoc, pdict, config, this.user._id, canViewHiddenScoreboard.call(this, tdoc), visibleTdoc.pids, manager, practiceRounds);
+    const [rows, udict] = setConfig ? await readBoard() : await withLegacyGradeRead(tdoc, readBoard);
     const scoreMs = Date.now() - scoreStartedAt;
     await bus.parallel('contest/scoreboard', visibleTdoc, rows, udict, pdict);
     if (setConfig ? !setConfig.settings.draw.enabled && setConfig.settings.codePolicy !== 'acm' : readExamPaperQuotas(tdoc.examPaperQuotas) === null) {
@@ -2998,6 +3031,7 @@ global.Hydro.model.contest = {
     addDraft,
     requirePublishedForStudent,
     getListStatus,
+    withLegacyGradeRead,
     getMultiStatus,
     attend,
     edit,

@@ -284,6 +284,60 @@ describe('teach grades model', () => {
     expect(xml).toContain('<c r="D2"><v>80</v></c>');
   });
 
+  it('exports official ACM solved counts across homework and exams, separating zero, no round and practice only', async () => {
+    const participants = people([
+      person({ uid: 11, studentId: '001', realName: '甲' }),
+      person({ uid: 12, studentId: '002', realName: '乙' }),
+      person({ uid: 13, studentId: '003', realName: '丙' }),
+      person({ uid: 14, studentId: '004', realName: '丁', attended: false }),
+    ]);
+    const grades = (type: 'exam' | 'homework') => {
+      const practice = type === 'homework';
+      const header = [{ type: 'user', value: 'User' }, { type: 'solved', value: 'Solved' }, { type: 'time', value: 'Penalty' },
+        { type: 'problem', value: 'A', raw: 101, ...(practice && { practiceColumn: 'code' }) }];
+      const entry = (uid: number, solved: number | null, practiceOnly = false) => [
+        { type: 'user', raw: uid, value: `user${uid}`, formalSubmitted: solved !== null, practiceOnly },
+        { type: 'solved', value: practiceOnly ? '' : String(solved ?? 0) },
+        { type: 'time', value: solved ? '00:01:02' : '00:00:00' },
+        { type: 'record', value: solved ? '+\n00:01:02' : '', ...(practice && { practice: { formal: solved, best: 1, pending: false } }) },
+      ];
+      return {
+        ...buildGrades({
+          type, rule: type, setCodePolicy: 'acm', paper: paperOf(type, type, [problem(101, 'programming', null)]),
+          board: parseScoreboard({ rows: [header, entry(11, 1), entry(12, 0), entry(13, null), ...(practice ? [entry(14, null, true)] : [])] }),
+          participants, roster: null, groupsById: new Map(),
+        }),
+        groups: [], practice: null,
+      };
+    };
+    const sheets = summarySheets([{ title: '作业', grades: grades('homework') }, { title: '考试', grades: grades('exam') }]);
+    expect(sheets[0].rows).toEqual([
+      ['学号', '姓名', '作业', '考试', '合计'],
+      ['001', '甲', 1, 1, 2],
+      ['002', '乙', 0, 0, 0],
+      ['003', '丙', null, null, 0],
+      ['004', '丁', null, null, 0],
+    ]);
+    const workbook = readZip(new Uint8Array(await (await buildXlsx(sheets)).arrayBuffer()));
+    const xml = workbook.get('xl/worksheets/sheet1.xml');
+    expect(xml).toContain('<c r="C2"><v>1</v></c>');
+    expect(xml).toContain('<c r="D3"><v>0</v></c>');
+    expect(xml).not.toMatch(/<c r="[CD][45]"><v>/);
+  });
+
+  it('rejects malformed official ACM solved counts and keeps IOI points when solved is a tiebreak', () => {
+    const header = [{ type: 'user', value: 'User' }, { type: 'solved', value: 'Solved' }];
+    const user = { type: 'user', raw: 7, value: 'student7' };
+    for (const value of ['', '-1', '0.5', 'x']) {
+      expect(() => parseScoreboard({ rows: [header, [user, { type: 'solved', value }]] })).toThrow('通过数');
+    }
+    const board = parseScoreboard({ rows: [
+      [...header, { type: 'total_score', value: 'Total' }],
+      [user, { type: 'solved', value: '1' }, { type: 'total_score', value: '97' }],
+    ] });
+    expect(board.rows[0].totalScore).toBe(97);
+  });
+
   it('reopens a missed student’s CSV and XLSX with a blank official grade and numeric practice score', async () => {
     const header = [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'total_score', value: 'Total' },
       { type: 'problem', value: 'A', raw: 101, practiceColumn: 'code' }];

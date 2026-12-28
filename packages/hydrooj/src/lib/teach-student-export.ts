@@ -5,6 +5,7 @@ import {
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
+import { withLegacyGradeRead } from '../model/contest';
 import { getParticipationMode } from '../model/contest-participation';
 import { participantKey, type RoundDoc } from '../model/set-round';
 import db from '../service/db';
@@ -99,7 +100,7 @@ export async function buildStudentExport(
     }
     const students = config
         ? await configuredStudentExports(tdoc, config, participants, request, now)
-        : await legacyStudentExports(tdoc, participants, request, now);
+        : await withLegacyGradeRead(tdoc, () => legacyStudentExports(tdoc, participants, request, now));
     // Match the numbering actually shown in the student's workspace.
     for (const student of students) student.problems = numberProblems(student.problems, !config && type === 'oi');
     return { kind: request.kind, round: request.round, title: tdoc.title, exportedAt: new Date().toISOString(), groups, students };

@@ -68,6 +68,7 @@ export interface CodeAttempt {
     score: number;
     status: number;
     recordId: string;
+    legacyAcmOrder?: number;
     subtasks?: Readonly<Record<string, { score: number; status: number }>>;
 }
 
@@ -260,7 +261,11 @@ type CodeScore = Pick<CodeAttempt, 'score' | 'acceptedAt' | 'recordId' | 'status
 type ScoredAnswer = Pick<OfficialAnswer, 'pid' | 'rawScore' | 'acceptedAt' | 'status' | 'rid'>;
 
 export function compareCodeAttempts(left: CodeAttempt, right: CodeAttempt): number {
-    return left.acceptedAt.getTime() - right.acceptedAt.getTime() || left.recordId.localeCompare(right.recordId);
+    const time = left.acceptedAt.getTime() - right.acceptedAt.getTime();
+    if (time) return time;
+    // A newly accepted submission follows any migrated ones with the same timestamp.
+    const order = (left.legacyAcmOrder ?? Number.MAX_SAFE_INTEGER) - (right.legacyAcmOrder ?? Number.MAX_SAFE_INTEGER);
+    return order || left.recordId.localeCompare(right.recordId);
 }
 
 function orderedAttempts(attempts: readonly CodeAttempt[], compare = compareCodeAttempts) {

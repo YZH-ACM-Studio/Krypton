@@ -237,7 +237,8 @@ function parseHeader(raw: unknown): { cells: HeaderCell[]; columns: ScoreboardTa
 
 function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
   if (!Array.isArray(raw) || raw.length !== header.length) invalid('排行榜行无效');
-  const acm = header.some((column) => column.kind === 'solved');
+  // IOI also lists solved as a tiebreak alongside its points total.
+  const acm = header.some((column) => column.kind === 'solved') && !header.some((column) => column.kind === 'total');
   let uid: number | null = null;
   let uname: string | null = null;
   let practiceOnly = false;
@@ -299,6 +300,10 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
     }
   }
   if (!team && uid === null) invalid('排行榜行缺少用户');
+  if (acm && formalSubmitted) {
+    if (solved === null || !/^\d+$/.test(solved)) invalid('排行榜通过数无效');
+    totalScore = requireSafeInt(Number(solved), '排行榜通过数无效');
+  }
   return {
     uid: team ? null : uid,
     uname: team ? null : uname,
@@ -953,8 +958,7 @@ function buildContest(input: {
         const submitted = draft.board?.formalSubmitted ?? false;
         row.cells.formalStatus = submitted ? '已交' : '未交';
         if (!submitted) row.cells.total = '';
-        const total = submitted ? row.totalScore ?? plainScore(draft.board?.solved ?? '') : null;
-        row.cells.formalScore = total === null ? '' : String(total);
+        row.cells.formalScore = row.totalScore === null ? '' : String(row.totalScore);
         const practiceCells: Record<string, GradePracticeCell> = {};
         let bestSum = 0;
         let hasBest = false;

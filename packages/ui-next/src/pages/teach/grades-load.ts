@@ -124,7 +124,9 @@ export async function loadGrades(payload: TeachWorkbenchPayload, options?: { for
   } else {
     const scoreboard = payload.container.links.scoreboard;
     if (!scoreboard) throw new TypeError('成绩页缺少排行榜链接');
-    [participantsRaw, boardRaw] = await Promise.all([getJson(path + query, LOAD_FAILED), getJson(scoreboard, LOAD_FAILED)]);
+    const live = canViewGrades && ['oi', 'ioi', 'exam'].includes(payload.container.rule);
+    const boardUrl = live ? `${scoreboard}${scoreboard.includes('?') ? '&' : '?'}realtime=true` : scoreboard;
+    [participantsRaw, boardRaw] = await Promise.all([getJson(path + query, LOAD_FAILED), getJson(boardUrl, LOAD_FAILED)]);
   }
   const participants = attachProblemFacts(participantsRaw, parseTeachParticipants(participantsRaw));
   const groups = uniqueGroups(participants.groups);

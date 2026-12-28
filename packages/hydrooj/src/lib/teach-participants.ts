@@ -339,11 +339,18 @@ export async function loadTeachGradeParticipants(
     const result = await participantsForContainer(domainId, actor, type, id, tdoc, scope, fields);
     const { getTeachGradeBoard } = require('../model/contest') as typeof import('../model/contest');
     const accounts = new Map(result.participants.filter((person) => person.attended).map((person) => [person.uid, person.uname]));
-    const { rows, pdict, practiceRounds } = await getTeachGradeBoard(tdoc, accounts, scope === 'gradeRoster');
-    if (scoring === 'paper') {
-        for (const row of rows.slice(1)) {
-            const person = row.find((cell) => cell.type === 'user');
-            if (person && practiceRounds.get(person.raw) === null) person.formalSubmitted = false;
+    const { rows, pdict, practiceRounds, roundTimes } = await getTeachGradeBoard(tdoc, accounts, scope === 'gradeRoster');
+    const participationMode = getParticipationMode(tdoc);
+    if (fields === 'activity' && tdoc.setConfig && participationMode === 'individual') {
+        for (const person of result.participants) {
+            if (!person.attended) continue;
+            const times = roundTimes.get(person.uid);
+            if (!times) invalidParticipants();
+            const started = readOptionalDate(times.startedAt, 'startedAt');
+            const closed = readOptionalDate(times.closedAt, 'closedAt');
+            if (practiceRounds.get(person.uid) && !started) invalidParticipants();
+            person.startAt = started?.toISOString() ?? null;
+            person.finalizedAt = closed?.toISOString() ?? null;
         }
     }
     if (practicePurpose(tdoc) && new Date() >= (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt)) {
@@ -353,7 +360,6 @@ export async function loadTeachGradeParticipants(
         const visible = new Map(result.participants.map((person) => [person.uid, person.uname]));
         await attachPracticeScores(tdoc, rows, { accounts: visible }, problems, practiceRounds);
     }
-    const participationMode = getParticipationMode(tdoc);
     logger.info('teach grades domain=%s container=%s actor=%d scope=%s scoring=%s mode=%s rows=%d',
         domainId, id.toHexString(), actor._id, scope, scoring, participationMode, rows.length - 1);
     return { ...result, participationMode, rows, pdict };

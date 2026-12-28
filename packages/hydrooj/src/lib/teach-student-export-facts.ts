@@ -1,4 +1,4 @@
-import type { OfficialAnswer } from '@hydrooj/common';
+import type { CodeAttempt, OfficialAnswer } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
@@ -91,6 +91,7 @@ export interface ExportJournalEntry {
     rid: ObjectId;
     status: number;
     setAcceptedAt?: Date;
+    subtasks?: CodeAttempt['subtasks'];
 }
 
 interface SourceStatus {
@@ -104,19 +105,23 @@ interface SourceStatus {
 
 /** A participant has one journal across retakes. Use record bindings even at a shared second boundary. */
 export async function readExportJournals(
-    { domainId, docId: tid }: Tdoc, uids: number[], available: RoundDoc[], rounds: RoundDoc[], records: RecordDoc[],
+    { domainId, docId: tid }: Tdoc, uids: number[], available: RoundDoc[], rounds: RoundDoc[], records: RecordDoc[], needContributors: boolean,
 ) {
     const selected = new Set(rounds.map((round) => round._id.toHexString()));
-    const earlierIds = available.filter((round) => !selected.has(round._id.toHexString())).map((round) => round._id);
-    const [rows, earlier] = await Promise.all([
+    const otherIds = available.filter((round) => !selected.has(round._id.toHexString())).map((round) => round._id);
+    const strict = needContributors && rounds.some((round) => round.legacy?.sourceRule === 'strictioi');
+    const [rows, others] = await Promise.all([
         db.collection<SourceStatus>('document.status').find({ domainId, docType: 30, docId: tid, uid: { $in: uids } }, {
-            projection: { _id: 1, uid: 1, 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1, 'journal.setAcceptedAt': 1 },
+            projection: {
+                _id: 1, uid: 1, 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1, 'journal.setAcceptedAt': 1,
+                ...(strict ? { 'journal.subtasks': 1 } : {}),
+            },
         }).toArray(),
-        earlierIds.length ? record.coll.find({ domainId, contest: tid, setRoundId: { $in: earlierIds } }, {
+        otherIds.length ? record.coll.find({ domainId, contest: tid, setRoundId: { $in: otherIds } }, {
             projection: { _id: 1, setRoundId: 1 },
         }).toArray() : [],
     ]);
-    const binding = new Map([...records, ...earlier].map((row) => [row._id.toHexString(), row.setRoundId!]));
+    const binding = new Map([...records, ...others].map((row) => [row._id.toHexString(), row.setRoundId!]));
     const owners = new Map(available.map((round) => [round._id.toHexString(), round.participantKey]));
     const statuses = new Map(rows.map((row) => [participantKey(row.uid), row]));
     if (statuses.size !== rows.length) throw new TypeError('teach_export_journal_scope');
@@ -133,7 +138,7 @@ export async function readExportJournals(
                 continue;
             }
             if (!status?.journal) continue;
-            const start = index ? Math.floor(+round.startedAt / 1000) * 1000 : -Infinity;
+            const start = index ? +round.startedAt : -Infinity;
             const end = history[index + 1] && round.closedAt ? +round.closedAt : Infinity;
             journals.set(id, status.journal.filter((entry) => {
                 const bound = binding.get(entry.rid.toHexString());
@@ -143,7 +148,8 @@ export async function readExportJournals(
                 }
                 // An unbound journal entry is evidence of a gap. Only exclude it if clearly outside this round.
                 const time = +setRecordAcceptedAt(entry.rid, entry.setAcceptedAt);
-                return time >= start && time <= end;
+                const latestPossible = entry.setAcceptedAt === undefined ? time + 999 : time;
+                return latestPossible >= start && time <= end;
             }));
         }
     }

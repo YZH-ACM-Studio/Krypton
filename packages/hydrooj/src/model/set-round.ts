@@ -11,6 +11,7 @@ import { Context } from '../context';
 import { localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
 import type { ProblemDict, RecordDoc, Tdoc } from '../interface';
 import { captureIssuedStatements, registerIssuedStatements } from '../lib/issued-paper';
+import { replayLegacyAcm } from '../lib/legacy-acm';
 import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer, validateSetAnswerPrecheck } from '../lib/set-answer-grading';
 import { setValidationError } from '../lib/set-config-error';
@@ -109,7 +110,7 @@ export async function loadReplayRounds(domainId: string, tid: ObjectId): Promise
     const filter = { domainId, roundId: { $in: ids } };
     const [records, saved, changes] = await Promise.all([
         record.coll.find({ domainId, setRoundId: { $in: ids } }, { projection: {
-            _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setAnswerVersion: 1,
+            _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1, setAnswerVersion: 1,
         } }).toArray(),
         answers.find(filter, { projection: { roundId: 1, pid: 1, version: 1, rawScore: 1, acceptedAt: 1, status: 1, rid: 1 } }).toArray(),
         operations.find({ ...filter, tid, state: 'complete' }, { projection: { roundId: 1,
@@ -608,7 +609,10 @@ export interface SetScoreReadOptions {
     visibility?: (round: RoundDoc, pid: number) => Pick<SetResultVisibility, 'score' | 'verdict'>;
 }
 
-export type SetParticipantScoreResult = SetParticipantProjection & { problemStats: ParticipantProblemCounts };
+export type SetParticipantScoreResult = SetParticipantProjection & {
+    setRoundStartedAt: Date | null;
+    problemStats: ParticipantProblemCounts;
+};
 
 interface LegacyStatusJournalDoc {
     _id: ObjectId;
@@ -631,7 +635,7 @@ interface PreparedScoreboardRound {
 }
 
 const SCOREBOARD_RECORD_PROJECTION = {
-    _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setAnswerVersion: 1, subtasks: 1,
+    _id: 1, setRoundId: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setLegacyAcmOrder: 1, setAnswerVersion: 1, subtasks: 1,
 } as const;
 
 const SCOREBOARD_ANSWER_PROJECTION = {
@@ -653,8 +657,10 @@ async function loadSetScoreFacts(tdoc: Tdoc): Promise<SetScoreFacts> {
     };
 }
 
-function emptyParticipantScore(revision: number): SetParticipantScoreResult {
-    return { ...setParticipantProjection(null, revision), problemStats: new Map() };
+function scoreboardParticipantScore(
+    selected: RoundDoc | null, revision: number, problemStats: ParticipantProblemCounts,
+): SetParticipantScoreResult {
+    return { ...setParticipantProjection(selected, revision), setRoundStartedAt: selected?.startedAt ?? null, problemStats };
 }
 
 function prepareScoreboardRoundView(
@@ -777,23 +783,45 @@ function applyLockedHistory(
 }
 
 /** A locked migrated round keeps its original journal even when individual Records were lost. */
-async function countLockedHistory(round: RoundDoc, next: RoundDoc | undefined, closedAt: Date | null, cutoff: Date | undefined,
-    pids: Set<number>, counts: ParticipantProblemCounts) {
-    const target = legacyJournalLookupTarget(round, closedAt, pids);
-    const source = target
-        ? await db.collection<LegacyStatusJournalDoc>(target.team ? 'contest.teamStatuses' : 'document.status')
+async function loadLockedHistory({ viewRound: round, originalClosedAt, verdictPids }: PreparedScoreboardRound) {
+    const target = legacyJournalLookupTarget(round, originalClosedAt, verdictPids);
+    return target
+        ? db.collection<LegacyStatusJournalDoc>(target.team ? 'contest.teamStatuses' : 'document.status')
             .findOne({ _id: target.sourceStatusId, domainId: round.domainId, [target.team ? 'contestId' : 'docId']: round.tid },
                 { projection: { 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1 } })
         : null;
-    applyLockedHistory(round, next, closedAt, cutoff, pids, source, counts);
 }
 
 function projectLockedRound(
-    round: RoundDoc,
-    paperPids: number[],
+    tdoc: Tdoc,
+    prepared: PreparedScoreboardRound,
     codePolicy: SetSettings['codePolicy'],
     cutoff: Date | undefined,
+    source: Pick<LegacyStatusJournalDoc, 'journal'> | null,
+    counts: ParticipantProblemCounts,
 ): RoundDoc {
+    const { viewRound, nextRound, originalClosedAt, paperPids, verdictPids } = prepared;
+    let round = viewRound;
+    if (codePolicy === 'acm' && round.legacy?.sourceRule === 'acm' && tdoc.lockAt && verdictPids.size) {
+        // Earlier migrations persisted the frozen board. Verify the journal before projecting the official result.
+        const consistent = round.total === round.accept
+            && Object.values(round.detail ?? {}).every((item) => item.score === Number(item.status === STATUS.STATUS_ACCEPTED));
+        const score = consistent && originalClosedAt && replayLegacyAcm(
+            { beginAt: round.scoreStartedAt ?? tdoc.beginAt, pids: round.paperPids }, source?.journal,
+            { accept: round.accept, time: round.penaltySeconds, detail: round.detail },
+            round.participantKey.startsWith('t:'), tdoc.lockAt, originalClosedAt, cutoff,
+        );
+        if (!score) {
+            throw new ValidationError('scores', null, localizedErrorText`第 ${round.roundNo} 轮的旧赛提交日志与通过数或罚时无法核对，无法还原成绩。`);
+        }
+        round = {
+            ...round, total: score.accept, accept: score.accept, penaltySeconds: score.time,
+            detail: Object.fromEntries(Object.entries(score.detail).map(([pid, item]) => [pid, {
+                ...item, score: Number(item.status === STATUS.STATUS_ACCEPTED), acceptedAt: item.rid.getTimestamp(),
+            }])),
+        };
+    }
+    applyLockedHistory(round, nextRound, originalClosedAt, cutoff, verdictPids, source, counts);
     const detail = Object.fromEntries(Object.entries(round.detail ?? {}).filter(([pid, value]) =>
         paperPids.includes(Number(pid)) && (!cutoff || (value.acceptedAt instanceof Date && value.acceptedAt <= cutoff))));
     const fullPaper = !cutoff && paperPids.length === round.paperPids.length;
@@ -810,8 +838,7 @@ function projectLockedRound(
             }
             detail[pid] = { ...item, naccept };
         }
-        if (fullPaper && (round.total !== detailTotal || (round.accept !== undefined && round.accept !== detailTotal)
-            || (round.penaltySeconds !== undefined && round.penaltySeconds !== penaltySeconds))) {
+        if (fullPaper && (round.total !== detailTotal || round.accept !== detailTotal || round.penaltySeconds !== penaltySeconds)) {
             throw new ValidationError('scores', null, localizedErrorText`第 ${round.roundNo} 轮的历史通过数或罚时与逐题明细不符，无法还原成绩。`);
         }
     }
@@ -865,7 +892,7 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
     let factLoad: Promise<SetScoreFacts> | undefined;
     return async (key: string, selectedRound?: ObjectId | null): Promise<SetParticipantScoreResult> => {
         const existing = await listRounds(domainId, tid, key);
-        if (!existing.length) return emptyParticipantScore(config.revision);
+        if (!existing.length) return scoreboardParticipantScore(null, config.revision, new Map());
         const facts = await (factLoad ??= loadSetScoreFacts(tdoc));
         const publicRounds: RoundDoc[] = [];
         const problemStats: ParticipantProblemCounts = new Map();
@@ -875,13 +902,13 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
             const prepared = prepareScoreboardRoundView(tdoc, config, facts, round, existing[index + 1], viewAt, options);
             for (const item of prepared.problemInclusions) includeRoundProblem(problemStats, item.pid, item.countable, item.incomplete);
             if (prepared.viewRound.legacy?.scoreLocked) {
-                await countLockedHistory(prepared.viewRound, prepared.nextRound, prepared.originalClosedAt, options.cutoff, prepared.verdictPids, problemStats);
-                publicRounds.push(projectLockedRound(prepared.viewRound, prepared.paperPids, config.settings.codePolicy, options.cutoff));
+                const source = await loadLockedHistory(prepared);
+                publicRounds.push(projectLockedRound(tdoc, prepared, config.settings.codePolicy, options.cutoff, source, problemStats));
                 continue;
             }
             const [records, current] = await Promise.all([
                 record.coll.find({ domainId, setRoundId: prepared.viewRound._id }, {
-                    projection: { _id: 1, pid: 1, status: 1, score: 1, judgeAt: 1, setAcceptedAt: 1, setAnswerVersion: 1, subtasks: 1 },
+                    projection: SCOREBOARD_RECORD_PROJECTION,
                 }).toArray(),
                 answers.find({ domainId: prepared.viewRound.domainId, roundId: prepared.viewRound._id },
                     { projection: { pid: 1, version: 1, acceptedAt: 1, rawScore: 1, status: 1, rid: 1 } }).toArray(),
@@ -897,7 +924,7 @@ function scoreRoundsForSet(tdoc: Tdoc, options: SetScoreReadOptions) {
         }
         const selected = selectedRound === undefined ? selectRound(config.settings, publicRounds)
             : publicRounds.find((round) => round._id.equals(selectedRound)) ?? null;
-        return { ...setParticipantProjection(selected, config.revision), problemStats };
+        return scoreboardParticipantScore(selected, config.revision, problemStats);
     };
 }
 
@@ -924,7 +951,7 @@ export async function readSetScoreboardParticipants(
         list.push(round);
     }
     for (const key of uniqueKeys) {
-        if (!roundsByKey.has(key)) results.set(key, emptyParticipantScore(config.revision));
+        if (!roundsByKey.has(key)) results.set(key, scoreboardParticipantScore(null, config.revision, new Map()));
     }
     if (!allRounds.length) return results;
 
@@ -1046,8 +1073,7 @@ export async function readSetScoreboardParticipants(
                 const source = target
                     ? (target.team ? teamStatusesById : individualStatusesById).get(target.sourceStatusId.toHexString()) ?? null
                     : null;
-                applyLockedHistory(prepared.viewRound, prepared.nextRound, prepared.originalClosedAt, options.cutoff, prepared.verdictPids, source, problemStats);
-                publicRounds.push(projectLockedRound(prepared.viewRound, prepared.paperPids, config.settings.codePolicy, options.cutoff));
+                publicRounds.push(projectLockedRound(tdoc, prepared, config.settings.codePolicy, options.cutoff, source, problemStats));
                 continue;
             }
             const id = prepared.viewRound._id.toHexString();
@@ -1064,7 +1090,7 @@ export async function readSetScoreboardParticipants(
             ));
         }
         const selected = selectRound(config.settings, publicRounds);
-        results.set(key, { ...setParticipantProjection(selected, config.revision), problemStats });
+        results.set(key, scoreboardParticipantScore(selected, config.revision, problemStats));
     }
 
     return results;

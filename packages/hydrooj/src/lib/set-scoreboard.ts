@@ -27,6 +27,7 @@ export interface SetScoreboardInputRow {
     accept?: number;
     time?: number;
     unrank?: boolean;
+    formalSubmitted?: boolean;
     detail: Record<string, { score?: unknown; rid?: unknown; naccept?: unknown; real?: unknown; penalty?: unknown }> | null | undefined;
     team?: SetScoreboardTeam | null;
     problemStats?: ParticipantProblemCounts;
@@ -72,6 +73,7 @@ function userCell(row: SetScoreboardInputRow): ScoreboardRow[number] {
         type: 'user',
         value: row.uname,
         raw: row.uid,
+        ...(row.formalSubmitted !== undefined && { formalSubmitted: row.formalSubmitted }),
     };
     if (row.team) {
         return {

@@ -290,6 +290,79 @@ describe('configured sets runtime integrations', () => {
         expect(JSON.stringify(result)).not.to.include('原题面');
     });
 
+    it('returns the scoring round times with closed fixed and drawn exam grades for a grades-only collaborator', async () => {
+        storedContest.rule = 'exam';
+        storedContest.setConfig.purpose = 'exam';
+        const settings = storedContest.setConfig.settings;
+        settings.codePolicy = 'highest';
+        const first = addRound(1, true);
+        first.closedAt = new Date(+first.startedAt + 62_000);
+        addRecord(first._id, 77, new Date(+first.startedAt + 60_000));
+        const status = data.get('document.status')![0];
+        Object.assign(status, { setRoundId: first._id, setRoundClosedAt: first.closedAt });
+
+        const check = async (selected: typeof first, score: number) => {
+            const result = await readCollaboratorGrades('exam', 'paper');
+            if (!('rows' in result)) throw new Error('missing grade rows');
+            expect(result.rows[1][2].score).to.equal(score);
+            expect(result.participants[0]).to.include({
+                uid: 7, startAt: selected.startedAt.toISOString(), finalizedAt: selected.closedAt!.toISOString(),
+                studentId: '', realName: '',
+            });
+            expect(JSON.stringify(result)).not.to.include(selected._id.toHexString());
+        };
+        await check(first, 77);
+        settings.draw = { enabled: true, quotas: { programming: 1 }, redrawEachRound: true, allowRepeatAcrossRounds: true };
+        settings.retake = { ...settings.retake, extra: 1, onlyAfterFail: false, pick: 'highest_total' };
+        const second = addRound(2, true);
+        second.startedAt = new Date(+first.closedAt + 1000);
+        addRecord(second._id, 0, new Date(+second.startedAt + 60_000));
+        Object.assign(status, { startAt: second.startedAt, paperFinalizedAt: second.closedAt });
+        await check(first, 77);
+        settings.retake.pick = 'last_round';
+        await check(second, 0);
+    });
+
+    it('uses the open drawn homework round times and leaves an unissued paper unstarted', async () => {
+        storedContest.rule = 'homework';
+        storedContest.setConfig.purpose = 'homework';
+        storedContest.setConfig.settings.codePolicy = 'highest';
+        storedContest.setConfig.settings.draw = { enabled: true, quotas: { programming: 1 }, redrawEachRound: true, allowRepeatAcrossRounds: true };
+        const first = addRound(1);
+        data.get('document.status')!.push({ ...data.get('document.status')![0], uid: 9, startAt: first.startedAt });
+        const result = await readCollaboratorGrades('homework', 'paper');
+        expect(result.participants[0]).to.include({ uid: 7, startAt: first.startedAt.toISOString(), finalizedAt: null });
+        expect(result.participants[1]).to.include({ uid: 9, startAt: null, finalizedAt: null });
+    });
+
+    it('distinguishes zero solved from an unissued ACM exam before practice opens', async () => {
+        storedContest.rule = 'exam';
+        storedContest.setConfig.purpose = 'exam';
+        storedContest.setConfig.settings.codePolicy = 'acm';
+        data.get('document.status')!.push({ ...data.get('document.status')![0], uid: 9 });
+        addRecord(addRound(1, true)._id, 0, new Date(+storedContest.beginAt + 60_000));
+        const result = await readCollaboratorGrades('exam', 'acm');
+        if (!('rows' in result)) throw new Error('missing grade rows');
+        expect(result.rows[1][1].raw).to.equal(7);
+        expect(result.rows[1][1].formalSubmitted).not.to.equal(false);
+        expect(result.rows[1][2].value).to.equal('0');
+        expect(result.rows[2][1]).to.include({ raw: 9, formalSubmitted: false });
+    });
+
+    it('marks an unissued ACM team separately from a team with a zero solved round', async () => {
+        storedContest.participationMode = 'team';
+        storedContest.setConfig.settings.codePolicy = 'acm';
+        const team = { teamId: new ObjectId(), domainId: 'test', contestId: storedContest.docId, revision: 1,
+            active: true, captainUid: 7, memberUids: [7], name: 'Here', nameKey: 'here' };
+        const absent = { ...team, teamId: new ObjectId(), name: 'Absent', nameKey: 'absent', captainUid: 9, memberUids: [9] };
+        data.set('contest.teams', [team, absent]);
+        addRound(1, true).participantKey = `t:${team.teamId}`;
+        const { rows } = await contest.getTeachGradeBoard(storedContest, new Map([[7, 'student']]), true);
+        expect(rows[1][1].formalSubmitted).not.to.equal(false);
+        expect(rows[1][2].value).to.equal('0');
+        expect(rows[2][1]).to.include({ value: 'Absent', formalSubmitted: false });
+    });
+
     it('limits practice-only homework rows to the authorized grade roster and keeps their formal grade blank', async () => {
         storedContest.rule = 'homework';
         storedContest.setConfig.purpose = 'homework';
@@ -596,6 +669,38 @@ describe('configured sets runtime integrations', () => {
         return { accepted, wrong, status, accounts: new Map([[7, 'student']]) };
     }
 
+    it('excludes canceled and ignored submissions from legacy ACM teacher counts', async () => {
+        const { accepted, status, accounts } = legacyAcmFixture();
+        for (const verdict of [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED]) {
+            const journal = [{ ...accepted, status: verdict, score: 0 }];
+            Object.assign(status, { journal }, contest.RULES.acm.stat(storedContest, journal));
+            const { rows, pdict } = await contest.getTeachGradeBoard(storedContest, accounts, false);
+            expect(pdict[1]).to.deep.equal({ nSubmit: 0, nAccept: 0 });
+            expect(rows[1][4].problemCounts).to.deep.equal({ nSubmit: 0, nAccept: 0 });
+        }
+    });
+
+    it('keeps legacy ACM totals but omits teacher counts when only totals survive', async () => {
+        const { status, accounts } = legacyAcmFixture();
+        Object.assign(status, { accept: 1, time: 60 });
+        const { rows, pdict } = await contest.getTeachGradeBoard(storedContest, accounts, false);
+        expect(rows[1][2].value).to.equal('1');
+        expect(rows[1][3].raw).to.equal(60);
+        expect(pdict[1]).to.deep.equal({});
+        expect(rows[1][4]).not.to.have.property('problemCounts');
+    });
+
+    it('keeps verified legacy ACM counts when part of the solved history is missing', async () => {
+        const { accepted, status, accounts } = legacyAcmFixture();
+        storedContest.pids = [1, 2];
+        Object.assign(status, { journal: [accepted], accept: 2, time: 120 });
+        const { rows, pdict } = await contest.getTeachGradeBoard(storedContest, accounts, false);
+        expect(rows[1][2].value).to.equal('2');
+        expect(pdict[1]).to.deep.equal({ nSubmit: 1, nAccept: 1 });
+        expect(pdict[2]).to.deep.equal({});
+        expect(rows[1][5]).not.to.have.property('problemCounts');
+    });
+
     it('matches official unlock order on teacher ACM grades when a smaller RID follows a same-second AC', async () => {
         const { accepted, wrong, status, accounts } = legacyAcmFixture();
         storedContest.lockAt = new Date(+storedContest.beginAt + 30000);
@@ -651,6 +756,76 @@ describe('configured sets runtime integrations', () => {
         expect((await grade())[1][2].value).to.equal('0');
     });
 
+    [
+        { scenario: 'migrating a frozen journal without Records', historical: false, withRecords: false },
+        { scenario: 'an earlier frozen migration without Records', historical: true, withRecords: false },
+        { scenario: 'migrating opposite same-second Record and journal orders', historical: false, withRecords: true },
+    ].forEach(({ scenario, historical, withRecords }) => {
+        it(`reads the official ACM result after ${scenario}`, async () => {
+            const { accepted, wrong, status, accounts } = legacyAcmFixture();
+            storedContest.lockAt = new Date(+storedContest.beginAt + 30_000);
+            storedContest.endAt = new Date(+storedContest.beginAt + 600_000);
+            const journal = [accepted, historical || withRecords ? wrong : { ...wrong, rid: ObjectId.createFromTime(+storedContest.beginAt / 1000 + 61) }];
+            const frozen = contest.RULES.acm.stat(storedContest, journal);
+            const official = contest.RULES.acm.stat({ ...storedContest, unlocked: true }, journal);
+            expect(frozen.accept).to.equal(0);
+            expect(official.time).to.equal(60);
+            Object.assign(status, { _id: new ObjectId(), journal }, frozen);
+            const snapshot = Object.fromEntries(SET_MIGRATE_COLLECTIONS.map((name) => [name, []])) as MigrationSnapshot;
+            snapshot.document.push(storedContest, { ...problems.get(1), _id: new ObjectId(), domainId: 'test', docType: 10 });
+            snapshot['document.status'].push(status);
+            if (withRecords) {
+                for (const { rid, ...submission } of [wrong, accepted]) {
+                    snapshot.record.push({ ...submission, _id: rid, uid: 7, domainId: 'test', contest: storedContest.docId, judgeAt: new Date() });
+                }
+            }
+            const plan = planMigration(snapshot, { domainId: 'test', tids: [storedContest.docId] },
+                { databaseName: 'test', connectionFingerprint: 'fixture' }, new Date());
+            expect(plan.diagnostics).to.deep.equal([]);
+            const round = plan.mutations.find((change) => change.collection === 'contest.rounds')!.after;
+            const migrated = plan.mutations.find((change) => change.collection === 'document.status')!.after;
+            storedContest.setConfig = plan.mutations.find((change) => change.collection === 'document')!.after.setConfig;
+            expect(round.legacy.scoreLocked).to.equal(!withRecords);
+            if (historical) {
+                // Previous migrations copied the frozen total and final wrong attempt into both documents.
+                const detail = { 1: { ...frozen.detail[1], score: 0, acceptedAt: wrong.rid.getTimestamp() } };
+                Object.assign(round, { total: 0, accept: 0, penaltySeconds: 0, detail });
+                Object.assign(migrated, { score: 0, accept: 0, time: 0, detail, display: detail });
+            }
+            data.set('contest.rounds', [round]);
+            data.set('document.status', [migrated]);
+            data.set('record', plan.mutations.filter((change) => change.collection === 'record').map((change) => change.after));
+            const rounds: typeof import('../src/model/set-round') = require(roundPath);
+            const beforeReveal = await rounds.createParticipantScoreReader(storedContest, { cutoff: storedContest.lockAt })(7);
+            expect(beforeReveal.accept).to.equal(0);
+            expect(beforeReveal.detail[1]?.rid).to.equal(undefined);
+            const individual = await rounds.createParticipantScoreReader(storedContest)(7);
+            expect(individual.accept).to.equal(1);
+            expect(individual.detail[1].naccept).to.equal(0);
+            expect(individual.detail[1].rid).to.deep.equal(accepted.rid);
+            if (withRecords) {
+                const refreshed = await rounds.projectParticipantStatus('test', storedContest.docId, 7, null, round._id);
+                expect(refreshed.time).to.equal(60);
+                expect(refreshed.detail[1].naccept).to.equal(0);
+            }
+            const { rows, pdict } = await contest.getTeachGradeBoard(storedContest, accounts, false);
+            expect(rows[1][2].value).to.equal(String(official.accept));
+            expect(rows[1][3].raw).to.equal(official.time);
+            expect(rows[1][4].value).to.match(/^\+\n/);
+            expect(rows[1][4].problemCounts).to.deep.equal({ nSubmit: 2, nAccept: 1 });
+            expect(pdict[1]).to.deep.equal({ nSubmit: 2, nAccept: 1 });
+            expect(migrated.journal).to.deep.equal(journal);
+            if (historical) {
+                expect(round.total).to.equal(0);
+                expect(migrated.accept).to.equal(0);
+                expect(round.detail[1].rid).to.deep.equal(wrong.rid);
+                delete migrated.journal;
+                await rejects(contest.getTeachGradeBoard(storedContest, accounts, false),
+                    (error: unknown) => error instanceof ValidationError && /提交日志/.test(error.params[2]));
+            }
+        });
+    });
+
     it('keeps teacher ACM grades on locked migrated rounds with or without the historical wrong-attempt count', async () => {
         const { accepted, wrong, status, accounts } = legacyAcmFixture();
         storedContest.endAt = new Date(+storedContest.beginAt + 600000);
@@ -683,6 +858,13 @@ describe('configured sets runtime integrations', () => {
         delete round.detail[1].naccept;
         await checkGrade();
         expect(round.detail[1]).not.to.have.property('naccept');
+        for (const field of ['accept', 'penaltySeconds']) {
+            const value = round[field];
+            delete round[field];
+            await rejects(contest.getAcmGradeRows(storedContest, accounts, false),
+                (error: unknown) => error instanceof ValidationError && /通过数|罚时/.test(error.params[2]));
+            round[field] = value;
+        }
         for (const penalty of [1199, 0]) {
             round.detail[1].penalty = penalty;
             await rejects(contest.getAcmGradeRows(storedContest, accounts, false),
@@ -878,11 +1060,223 @@ describe('configured sets runtime integrations', () => {
         expect(data.get('record') ?? []).to.have.length(0);
     });
 
+    function finishLegacyRecalculation() {
+        return finishLegacyPaperRecalc(contest, docModel as never, storedContest, 1, storedContest.statusRecalcToken);
+    }
+
+    describe('legacy grade reconciliation', () => {
+        beforeEach(() => {
+            delete storedContest.setConfig;
+            storedContest.rule = 'homework';
+            storedContest.penaltySince = storedContest.endAt;
+            storedContest.statusRecalcToken = 'pending';
+            const status = data.get('document.status')![0];
+            delete status.score;
+            Object.assign(status, { journal: [], rev: 1 });
+        });
+        const finish = finishLegacyRecalculation;
+
+        (['homework', 'exam'] as const).forEach((rule) => {
+            it(`keeps the previous ${rule} grade and pending token when only a total survives`, async () => {
+                storedContest.rule = rule;
+                const status = data.get('document.status')![0];
+                const field = rule === 'homework' ? 'penaltyScore' : 'score';
+                status[field] = 5;
+                await rejects(finish(), ValidationError);
+                expect(status).to.include({ [field]: 5, rev: 1 });
+                expect(storedContest.statusRecalcToken).to.equal('pending');
+            });
+        });
+
+        it('rejects missing homework history even for a zero-valued answer', async () => {
+            const status = data.get('document.status')![0];
+            delete status.journal;
+            Object.assign(status, { score: 0, detail: { 1: { pid: 1, score: 0 } } });
+            await rejects(finish(), ValidationError);
+            expect(status.detail[1].score).to.equal(0);
+            expect(storedContest.statusRecalcToken).to.equal('pending');
+        });
+
+        it('rebuilds a missing homework journal from the matching formal grade only', async () => {
+            const status = data.get('document.status')![0];
+            const answer = {
+                domainId: 'test', contest: storedContest.docId, uid: 7, pid: 1, _id: new ObjectId(),
+                status: STATUS.STATUS_MANUAL_GRADED, score: 75, manualGrade: { score: 75 },
+            };
+            data.set('record', [answer, { ...answer, _id: new ObjectId(), virtualAttemptId: new ObjectId(), score: 100 }]);
+            Object.assign(status, { penaltyScore: 75, detail: { 1: examJournalEntryFromRecord(answer, true) } });
+            storedContest.score = { 1: 20 };
+            await finish();
+            expect(status.penaltyScore).to.equal(15);
+            expect(status.journal).to.have.length(1);
+            expect(status.journal[0]).to.include({ rid: answer._id, manual: true, score: 75 });
+        });
+
+        it('requires the current exam attempt to explain the saved detail', async () => {
+            storedContest.rule = 'exam';
+            const status = data.get('document.status')![0];
+            const old = {
+                domainId: 'test', contest: storedContest.docId, uid: 7, pid: 1, _id: new ObjectId(),
+                status: STATUS.STATUS_ACCEPTED, score: 100,
+            };
+            const floor = new ObjectId();
+            Object.assign(status, { examJournalAfter: floor, score: 5, detail: { 1: { rid: new ObjectId(), pid: 1, score: 5 } } });
+            data.set('record', [old, { ...old, _id: new ObjectId(), virtualAttemptId: new ObjectId() }]);
+            await rejects(finish(), ValidationError);
+            expect(status).to.include({ score: 5, rev: 1 });
+            expect(storedContest.statusRecalcToken).to.equal('pending');
+        });
+
+        it('does not erase a historical total with a pending submission alone', async () => {
+            const status = data.get('document.status')![0];
+            status.penaltyScore = 5;
+            data.set('record', [{ domainId: 'test', contest: storedContest.docId, uid: 7, pid: 1, _id: new ObjectId(),
+                status: STATUS.STATUS_WAITING, score: 0 }]);
+            await rejects(finish(), ValidationError);
+            expect(status).to.include({ penaltyScore: 5, rev: 1 });
+            expect(storedContest.statusRecalcToken).to.equal('pending');
+        });
+
+        it('keeps a current manual exam grade when its waiting placeholder arrives late', async () => {
+            storedContest.rule = 'exam';
+            const { domainId, docId: tid } = storedContest;
+            const status = data.get('document.status')![0];
+            delete status.rev;
+            const rid = new ObjectId();
+            data.set('record', [{ domainId, contest: tid, uid: 7, pid: 1, _id: rid,
+                status: STATUS.STATUS_MANUAL_GRADED, score: 75, manualGrade: { score: 75, revision: 2 } }]);
+            await contest.updateStatus(domainId, tid, 7, rid, 1, { manual: true, status: STATUS.STATUS_WAITING, score: 0 });
+            await contest.updateStatus(domainId, tid, 7, rid, 1, { status: STATUS.STATUS_MANUAL_GRADED, score: 35 });
+            expect(status.score).to.equal(75);
+            expect(status.journal).to.have.length(1);
+            expect(status.journal[0]).to.include({ rid, manual: true, status: STATUS.STATUS_MANUAL_GRADED, score: 75 });
+        });
+
+        it('accepts a manual correction to zero when the original detail identifies the record', async () => {
+            const { domainId, docId: tid } = storedContest;
+            const status = data.get('document.status')![0];
+            const rid = new ObjectId();
+            Object.assign(status, { penaltyScore: 5, detail: { 1: { rid, pid: 1, score: 5 } } });
+            data.set('record', [{ domainId, contest: tid, uid: 7, pid: 1, _id: rid,
+                status: STATUS.STATUS_MANUAL_GRADED, score: 0, manualGrade: { score: 0, revision: 2 } }]);
+            await finish();
+            expect(status.penaltyScore).to.equal(0);
+            expect(status.journal[0]).to.include({ rid, manual: true, score: 0 });
+        });
+
+        it('discards a live callback if a new exam floor wins during its grade write', async (t) => {
+            storedContest.rule = 'exam';
+            const { domainId, docId: tid } = storedContest;
+            const status = data.get('document.status')![0];
+            const rid = new ObjectId();
+            data.set('record', [{ domainId, contest: tid, uid: 7, pid: 1, _id: rid, status: STATUS.STATUS_ACCEPTED, score: 100 }]);
+            const opened = { ...status, examJournalAfter: new ObjectId() };
+            const persist = docModel.collStatus.findOneAndUpdate;
+            const write = t.mock.method(docModel.collStatus, 'findOneAndUpdate');
+            write.mock.mockImplementationOnce(async (...args: Parameters<typeof persist>) => {
+                data.set('document.status', [opened]);
+                return persist(...args);
+            });
+            await contest.updateStatus(domainId, tid, 7, rid, 1, { status: STATUS.STATUS_ACCEPTED, score: 100 });
+            expect(write.mock.callCount()).to.equal(1);
+            expect(opened.journal).to.deep.equal([]);
+            expect(opened).not.to.have.property('score');
+        });
+
+        it('accepts an empty paper and preserves a manual grade on a different paper', async () => {
+            const statuses = data.get('document.status')!;
+            Object.assign(statuses[0], { score: 0, detail: {}, penaltyScore: 0 });
+            const answer = { rid: new ObjectId(), pid: 1, manual: true, status: STATUS.STATUS_MANUAL_GRADED, score: 75 };
+            statuses.push({ ...statuses[0], uid: 8, journal: [answer] });
+            storedContest.score = { 1: 20 };
+            await finish();
+            expect(statuses[0].penaltyScore).to.equal(0);
+            expect(statuses[1].penaltyScore).to.equal(15);
+            expect(statuses[1].detail[1]).to.include({ manual: true, score: 75 });
+            expect(storedContest).not.to.have.property('statusRecalcToken');
+        });
+
+        it('reloads the exam verdict on a status revision retry', async (t) => {
+            storedContest.rule = 'exam';
+            const { domainId, docId: tid } = storedContest;
+            const status = data.get('document.status')![0];
+            const old = { _id: new ObjectId(), domainId, contest: tid, uid: 7, pid: 1, score: 0, status: STATUS.STATUS_WRONG_ANSWER };
+            data.set('record', [old]);
+            status.journal = [examJournalEntryFromRecord(old)];
+            const persist = docModel.revSetStatus;
+            t.mock.method(docModel, 'revSetStatus', async (...args: Parameters<typeof persist>) => {
+                if (args[4] === 1) {
+                    const latest = { ...old, score: 100, status: STATUS.STATUS_ACCEPTED };
+                    data.set('record', [latest]);
+                    data.set('document.status', [{ ...status, score: 100, rev: 2, journal: [examJournalEntryFromRecord(latest)] }]);
+                }
+                return persist(...args);
+            });
+            await finish();
+            const current = data.get('document.status')![0];
+            expect(current.score).to.equal(100);
+            expect(current.journal[0]).to.include({ status: STATUS.STATUS_ACCEPTED, score: 100 });
+            expect(storedContest).not.to.have.property('statusRecalcToken');
+        });
+
+        it('retains a finished homework rejudge when the first judge callback resumes late', async (t) => {
+            const { domainId, docId: tid } = storedContest;
+            const rid = new ObjectId();
+            data.set('record', [{ domainId, contest: tid, _id: rid, pid: 1, uid: 7, status: STATUS.STATUS_WAITING, score: 0 }]);
+            const judgePath = require.resolve('../src/handler/judge');
+            const previousApp = global.app;
+            const previousJudge = require.cache[judgePath];
+            const decorator = () => () => undefined;
+            let judge: typeof import('../src/handler/judge').JudgeResultCallbackContext;
+            const problem = {
+                async updateStatus(_domain: string, _pid: number, _uid: number, _rid: ObjectId, status: number) {
+                    if (status === STATUS.STATUS_ACCEPTED) {
+                        await judge.end(domainId, rid, { status: STATUS.STATUS_WRONG_ANSWER, score: 30 });
+                        await finish();
+                    }
+                    return { updated: true, firstAccepted: false };
+                },
+                incMany: async () => undefined,
+            };
+            Object.assign(global, { app: { broadcast() {}, parallel: async () => undefined } });
+            t.after(() => {
+                global.app = previousApp;
+                if (previousJudge) require.cache[judgePath] = previousJudge;
+                else delete require.cache[judgePath];
+            });
+            try {
+                Module._load = function loadJudge(request: string, parent: NodeModule, isMain: boolean) {
+                    if (parent?.filename === judgePath) {
+                        if (request === '../model/contest') return contest;
+                        if (request === '../model/problem') return { __esModule: true, default: problem };
+                        if (request === '../model/record') return { __esModule: true, default: record };
+                        if (request === '../model/builtin') return { STATUS, STATUS_SHORT_TEXTS: {} };
+                        if (request === '../service/server') return { Handler: class {}, ConnectionHandler: class {}, post: decorator, subscribe: decorator, Types: {} };
+                        if (request === '../logger') return { Logger: class {} };
+                        if (request.startsWith('../')) return {};
+                    }
+                    return originalLoad.call(this, request, parent, isMain);
+                };
+                delete require.cache[judgePath];
+                judge = require(judgePath).JudgeResultCallbackContext;
+            } finally {
+                Module._load = originalLoad;
+            }
+            await judge.end(domainId, rid, { status: STATUS.STATUS_ACCEPTED, score: 100 });
+            const current = data.get('document.status')![0];
+            expect(data.get('record')![0].score).to.equal(30);
+            expect(current.penaltyScore).to.equal(30);
+            expect(current.journal).to.have.length(1);
+            expect(current.journal[0]).to.include({ status: STATUS.STATUS_WRONG_ANSWER, score: 30 });
+            expect(storedContest).not.to.have.property('statusRecalcToken');
+        });
+    });
+
     it('reports every failed legacy OI status write in a single recalculation', async (t) => {
         delete storedContest.setConfig;
         storedContest.rule = 'oi';
         const statuses = data.get('document.status')!;
-        statuses[0].journal = [];
+        Object.assign(statuses[0], { score: 0, journal: [] });
         statuses.push({ ...statuses[0], uid: 8 });
         const errors = [new Error('first write failed'), new Error('second write failed')];
         t.mock.method(docModel, 'revSetStatus', async (_domain, _type, _tid, uid) => { throw errors[uid - 7]; });
@@ -917,7 +1311,7 @@ describe('configured sets runtime integrations', () => {
                 }
                 return persist(...args);
             });
-            const finish = () => finishLegacyPaperRecalc(contest, docModel as never, storedContest, 1, storedContest.statusRecalcToken);
+            const finish = finishLegacyRecalculation;
             const first = withContestTeamBoundary(domainId, docId, finish);
             let scoreAtRetry: number;
             const retry = withContestTeamBoundary(domainId, docId, async () => {

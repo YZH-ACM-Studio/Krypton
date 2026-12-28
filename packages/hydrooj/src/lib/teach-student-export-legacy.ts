@@ -7,15 +7,16 @@ import {
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
-import { RULES } from '../model/contest';
+import { isLocked, RULES } from '../model/contest';
 import * as document from '../model/document';
 import { coll as draftCollection, type PaperDraft } from '../model/paper-draft';
 import record from '../model/record';
-import { examStatusAcceptsJournalRid, isExamDraftsClearing } from './exam-paper';
+import { examStatusAcceptsDraft, examStatusAcceptsJournalRid, isExamDraftsClearing } from './exam-paper';
 import { restoreIssuedStatements } from './issued-paper';
+import { replayFrozenScores, usesLegacyPaperLock, type FrozenPaperStatus } from './legacy-frozen-scores';
 import { legacyOfficialRecordFilter, legacyPaperOrder } from './legacy-paper-start';
 import { canonicalJson } from './homework-kind-submit';
-import { legacyCodeScoreBreakdown, setRecordAcceptedAt } from './set-judged-attempts';
+import { compareAccepted, legacyCodeScoreBreakdown, legacyJournalOrder, overlapsAcceptance, setRecordAcceptedAt } from './set-judged-attempts';
 import { participantKey, withSetParticipantBoundary } from './set-participant-boundary';
 import type { TeachParticipant } from './teach-participants';
 import {
@@ -47,16 +48,18 @@ interface LegacyStatus extends AttemptIdentity {
     issuedStatements?: Record<number, string>;
     issuedPaperPids?: number[];
     detail?: Record<number, Detail>;
-    journal?: Pick<Detail, 'pid' | 'status' | 'rid' | 'setAcceptedAt'>[];
+    journal?: FrozenPaperStatus['journal'];
+    display?: FrozenPaperStatus['display'];
     score?: number;
     penaltyScore?: number;
 }
 
 type Fact = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'status' | 'score' | 'manualPending' | 'subtasks' | 'setAcceptedAt'>
     & Partial<Pick<RecordDoc, 'rejudged'>>;
+type Receipt = Pick<Fact, 'pid' | '_id' | 'setAcceptedAt'>;
 type Body = Pick<RecordDoc, '_id' | 'uid' | 'pid' | 'code' | 'lang' | 'setAcceptedAt'> & { files?: { code?: string } };
-type DraftTime = Pick<PaperDraft, 'uid' | 'pid' | 'contentAcceptedAt' | 'updatedAt'>;
-type Saved = DraftTime & Pick<PaperDraft, 'answers' | 'submittedAnswers' | 'submittedRid'> & Partial<Pick<PaperDraft, 'createdAt'>>;
+type DraftTime = Pick<PaperDraft, 'uid' | 'pid' | 'contentAcceptedAt' | 'updatedAt'> & Partial<Pick<PaperDraft, 'createdAt'>>;
+type Saved = DraftTime & Pick<PaperDraft, 'answers' | 'submittedAnswers' | 'submittedRid'>;
 type Draft = Saved | (DraftTime & { hasAnswer: boolean | null });
 interface Selection { fact: Fact; subtasks: string[]; score: number | null }
 
@@ -72,20 +75,6 @@ function points(tdoc: Tdoc, pid: number, entry?: Detail) {
     }
     // Homework already stores the weighted, late-adjusted points. Ledo stores a penalized percentage.
     return tdoc.rule === 'homework' ? value : scaleByContestProblemScore(tdoc, pid, value);
-}
-
-type Receipt = Pick<Fact, '_id' | 'setAcceptedAt'>;
-
-function compareAccepted(a: Receipt, b: Receipt) {
-    return +setRecordAcceptedAt(a._id, a.setAcceptedAt) - +setRecordAcceptedAt(b._id, b.setAcceptedAt)
-        || a._id.toHexString().localeCompare(b._id.toHexString());
-}
-
-/** An ObjectId supplies only a second. An exact time inside that second cannot order the two receipts. */
-function overlapsAcceptance(a: Receipt, b: Receipt) {
-    if ((a.setAcceptedAt === undefined) === (b.setAcceptedAt === undefined)) return false;
-    return Math.floor(+setRecordAcceptedAt(a._id, a.setAcceptedAt) / 1000)
-        === Math.floor(+setRecordAcceptedAt(b._id, b.setAcceptedAt) / 1000);
 }
 
 /** The most recently accepted code need not be the submission selected at hand-in. */
@@ -124,7 +113,10 @@ function countsAsRetry(item: Fact) {
  * Strict IOI mutates journal scores into cumulative values. Ledo applies a retry penalty.
  * Use the original records to recover individual submission scores in both cases.
  */
-function selectSubmissions(tdoc: Tdoc, status: LegacyStatus, pid: number, attempts: Fact[], request: TeachStudentExportRequest): Selection[] {
+function selectSubmissions(
+    tdoc: Tdoc, status: LegacyStatus, pid: number, attempts: Fact[], request: TeachStudentExportRequest,
+    order: (left: Receipt, right: Receipt) => number,
+): Selection[] {
     if (request.kind === 'grades') return [];
     const detail = status.detail?.[pid];
     const latest = attempts.at(-1);
@@ -144,8 +136,8 @@ function selectSubmissions(tdoc: Tdoc, status: LegacyStatus, pid: number, attemp
         const missing = (entry: Pick<Detail, 'rid' | 'setAcceptedAt'>) => {
             if (present.has(entry.rid.toHexString())) return false;
             if (contributors || retryPenalty || !latest) return true;
-            const receipt = { _id: entry.rid, setAcceptedAt: entry.setAcceptedAt };
-            return overlapsAcceptance(receipt, latest) || compareAccepted(receipt, latest) > 0;
+            const receipt = { pid, _id: entry.rid, setAcceptedAt: entry.setAcceptedAt };
+            return overlapsAcceptance(receipt, latest) || order(receipt, latest) > 0;
         };
         if ((detail && missing(detail)) || status.journal?.some((entry) => entry.pid === pid
             && entry.status !== STATUS.STATUS_CANCELED && entry.status !== STATUS.STATUS_IGNORED
@@ -344,12 +336,14 @@ async function readLegacyPapers(
         throw new ValidationError('score', null, localizedErrorText`这份题目集的成绩尚未重算完成，请在重算完成后重新导出。`);
     }
     const includePaper = request.kind === 'papers';
+    const frozen = usesLegacyPaperLock(tdoc) && isLocked(tdoc, now);
     const rows = await document.getMultiStatus(domainId, document.TYPE_CONTEST, {
         docId: tid, uid: { $in: students.map((student) => student.uid) }, attend: 1,
     }).project<LegacyStatus>({
         uid: 1, startAt: 1, paperFinalizedAt: 1, examJournalAfter: 1, examAttemptsUsed: 1, examDraftsClearing: 1,
         examPaperPids: 1, detail: 1, score: 1, penaltyScore: 1, issuedPaperPids: 1, issuedStatements: 1,
-        ...(includePaper ? { 'journal.pid': 1, 'journal.status': 1, 'journal.rid': 1, 'journal.setAcceptedAt': 1 } : {}),
+        ...(includePaper || frozen ? { 'journal.pid': 1, 'journal.status': 1, 'journal.rid': 1, 'journal.setAcceptedAt': 1 } : {}),
+        ...(frozen ? { 'journal.score': 1, ...Object.fromEntries(tdoc.pids.map((pid) => [`display.${pid}.npending`, 1])) } : {}),
     }).toArray();
     const statuses = new Map(rows.map((row) => [row.uid, row]));
     if (statuses.size !== rows.length) throw new ValidationError('participants');
@@ -372,29 +366,30 @@ async function readLegacyPapers(
         rule === 'homework' || rule === 'exam' ? draftCollection.find({ domainId, tid, ...scope, answers: { $exists: true } })
             .project<Draft>({
                 uid: 1, pid: 1, contentAcceptedAt: 1, updatedAt: 1,
+                ...(rule === 'exam' || (includePaper && request.round === 'latest') ? { createdAt: 1 } : {}),
                 ...(includePaper ? { answers: 1 } : { hasAnswer: exportAnswerPresence('$answers') }),
-                ...(includePaper && request.round === 'latest' ? { createdAt: 1, submittedAnswers: 1, submittedRid: 1 } : {}),
+                ...(includePaper && request.round === 'latest' ? { submittedAnswers: 1, submittedRid: 1 } : {}),
             }).toArray() : [],
     ]);
     const byUser = Map.groupBy(facts.filter((fact) => examStatusAcceptsJournalRid(statuses.get(fact.uid), fact._id)), (fact) => fact.uid);
     const drafts = Map.groupBy(draftRows, (draft) => draft.uid);
     const selectedIds: ObjectId[] = [];
     const issued = students.map((student) => {
-        const status = statuses.get(student.uid);
-        if (!status) return null;
-        if (status.examJournalAfter !== undefined && !(status.examJournalAfter instanceof ObjectId)) {
+        const stored = statuses.get(student.uid);
+        if (!stored) return null;
+        if (stored.examJournalAfter !== undefined && !(stored.examJournalAfter instanceof ObjectId)) {
             throw new ValidationError('examJournalAfter', null, localizedErrorText`用户 ${student.uid} 的旧卷作答轮次边界无效。`);
         }
         const attempts = byUser.get(student.uid) ?? [];
+        const status: LegacyStatus = frozen ? { ...stored, ...replayFrozenScores(tdoc, RULES[rule], stored, attempts) } : stored;
         if (rule === 'exam' && status.journal?.some((entry) => entry.pid === 0 && entry.status === STATUS.STATUS_WAITING
             && examStatusAcceptsJournalRid(status, entry.rid) && !attempts.some((item) => entry.rid.equals(item._id)))) {
             throw new ValidationError('journal', null,
                 localizedErrorText`用户 ${student.uid} 的旧试卷缺少原始提交记录，无法确认等待评测的提交属于哪道题。`);
         }
-        const saved = new Map((drafts.get(student.uid) ?? []).filter((draft) => {
-            // A legacy retake updates the status before clearing the previous drafts.
-            return rule !== 'exam' || !status.startAt || (draft.contentAcceptedAt ?? draft.updatedAt) >= status.startAt;
-        }).map((draft) => [draft.pid, draft]));
+        const saved = new Map((drafts.get(student.uid) ?? [])
+            .filter((draft) => rule !== 'exam' || examStatusAcceptsDraft(status, draft))
+            .map((draft) => [draft.pid, draft]));
         const paper = readRound({
             rule, beginAt: tdoc.beginAt, endAt: tdoc.endAt, now, startAt: status.startAt,
             finalizedAt: status.paperFinalizedAt, attemptsUsed: status.examAttemptsUsed,
@@ -410,10 +405,11 @@ async function readLegacyPapers(
             throw new ValidationError('paperPids', null, localizedErrorText`用户 ${student.uid} 的旧试卷与计分题目不一致。`);
         }
         const grouped = Map.groupBy(attempts, (fact) => fact.pid);
+        const order = frozen && rule !== 'exam' ? legacyJournalOrder(status.journal) : compareAccepted;
         const items = pids.map((pid) => {
             const tries = grouped.get(pid) ?? [];
-            tries.sort(compareAccepted);
-            const selected = selectSubmissions(tdoc, status, pid, tries, request);
+            tries.sort(order);
+            const selected = selectSubmissions(tdoc, status, pid, tries, request, order);
             for (const { fact } of selected) selectedIds.push(fact._id);
             return { pid, tries, selected, draft: saved.get(pid) };
         });
@@ -429,7 +425,9 @@ export async function previewLegacyStudents(tdoc: Tdoc, students: TeachParticipa
     if (!students.length) return [];
     const { domainId, docId: tid, endAt } = tdoc;
     const personalLimitHours = tdoc.duration > 0 ? tdoc.duration : null;
-    type Opening = Pick<LegacyStatus, 'uid' | 'startAt' | 'paperFinalizedAt'> & { hasIssuedPaper: boolean; hasScoreEvidence: boolean };
+    type Opening = Pick<LegacyStatus, 'uid' | 'startAt' | 'paperFinalizedAt'> & {
+        hasIssuedPaper: boolean; hasScoreEvidence: boolean; hasFrozenSubmissions?: boolean;
+    };
     const rows = await document.getMultiStatus(domainId, document.TYPE_CONTEST, {
         docId: tid, uid: { $in: students.map(({ uid }) => uid) }, attend: 1,
     }).project<Opening>({
@@ -442,6 +440,7 @@ export async function previewLegacyStudents(tdoc: Tdoc, students: TeachParticipa
             { $ne: [{ $ifNull: ['$detail', {}] }, {}] },
             { $ne: [{ $ifNull: ['$score', 0] }, 0] }, { $ne: [{ $ifNull: ['$penaltyScore', 0] }, 0] },
         ] },
+        ...(usesLegacyPaperLock(tdoc) && isLocked(tdoc, now) ? { hasFrozenSubmissions: { $ne: [{ $ifNull: ['$display', {}] }, {}] } } : {}),
     }).toArray();
     const states = new Map<number, 'open' | 'closed' | null>();
     const unresolved: number[] = [];
@@ -449,7 +448,7 @@ export async function previewLegacyStudents(tdoc: Tdoc, students: TeachParticipa
         if (states.has(row.uid)) throw new ValidationError('participants');
         const opening = legacyRoundOpening({
             rule, endAt, now, personalLimitHours, startAt: row.startAt, finalizedAt: row.paperFinalizedAt,
-            hasIssuedPaper: row.hasIssuedPaper, hasOfficialFacts: row.hasScoreEvidence,
+            hasIssuedPaper: row.hasIssuedPaper, hasOfficialFacts: row.hasScoreEvidence || row.hasFrozenSubmissions === true,
         });
         states.set(row.uid, opening?.state ?? null);
         if (!opening) unresolved.push(row.uid);

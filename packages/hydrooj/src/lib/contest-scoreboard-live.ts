@@ -1,7 +1,7 @@
 import { storedSetConfigOrNull } from '@hydrooj/common';
 import type { ScoreboardNode, ScoreboardRow, Tdoc } from '../interface';
 
-const REVEAL_RULES = new Set(['acm', 'oi', 'ioi']);
+const REVEAL_RULES = new Set(['acm', 'oi', 'ioi', 'exam']);
 
 interface JournalEntry {
     rid: { getTimestamp(): Date; toHexString(): string };
@@ -37,10 +37,11 @@ export function scoreboardLockView(input: { realtime: boolean; locked: boolean; 
     };
 }
 
-export function sortContestJournal<T extends JournalEntry>(journal: T[] | undefined): T[] {
-    return [...(journal || [])].sort((left, right) => {
+/** Individual unlock preserves the journal order within a second. Teams break ties by RID. */
+export function sortContestJournal<T extends JournalEntry>(journal: readonly T[] | undefined, mode: 'individual' | 'team'): T[] {
+    return [...(journal ?? [])].sort((left, right) => {
         const delta = left.rid.getTimestamp().getTime() - right.rid.getTimestamp().getTime();
-        if (delta !== 0) return delta;
+        if (delta !== 0 || mode === 'individual') return delta;
         return left.rid.toHexString().localeCompare(right.rid.toHexString());
     });
 }
@@ -64,7 +65,7 @@ export function compareByStatusSort(sort: Record<string, 1 | -1>) {
 /** Read-time projection. `live` ignores the lock. `frozen` uses the contest as stored. */
 export function projectContestStatus<T extends StatusDoc>(rule: ContestRuleStat, tdoc: Tdoc, tsdoc: T, mode: 'live' | 'frozen'): T {
     if (storedSetConfigOrNull(tdoc)) return tsdoc;
-    const journal = sortContestJournal(tsdoc.journal);
+    const journal = sortContestJournal(tsdoc.journal, tdoc.participationMode === 'team' ? 'team' : 'individual');
     const view = mode === 'live' ? { ...tdoc, unlocked: true } : tdoc;
     const projected = rule.stat(view, journal);
     return { ...tsdoc, ...projected, journal };

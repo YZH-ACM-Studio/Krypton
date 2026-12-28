@@ -22,26 +22,51 @@ export function setRecordAcceptedAt(rid: unknown, value: unknown): Date {
     return acceptedAt;
 }
 
-/** Legacy contests sorted the journal by ObjectId timestamp, preserving insertion order within each second. */
+interface Receipt {
+    _id: ObjectId;
+    setAcceptedAt?: Date;
+}
+
+export function compareAccepted(a: Receipt, b: Receipt) {
+    return +setRecordAcceptedAt(a._id, a.setAcceptedAt) - +setRecordAcceptedAt(b._id, b.setAcceptedAt)
+        || a._id.toHexString().localeCompare(b._id.toHexString());
+}
+
+/** An ObjectId supplies only a second. An exact receipt in that second cannot order the two submissions. */
+export function overlapsAcceptance(a: Receipt, b: Receipt) {
+    if ((a.setAcceptedAt === undefined) === (b.setAcceptedAt === undefined)) return false;
+    return Math.floor(+setRecordAcceptedAt(a._id, a.setAcceptedAt) / 1000)
+        === Math.floor(+setRecordAcceptedAt(b._id, b.setAcceptedAt) / 1000);
+}
+
+type JournalReceipt = (Receipt & { pid: number }) | Pick<CodeAttempt, 'acceptedAt' | 'recordId' | 'pid'>;
+
+/** Legacy contests sorted by submission time, preserving journal order within each second. */
+export function legacyJournalOrder(journal?: readonly { rid: ObjectId }[], repeated: 'reject' | 'first' = 'reject') {
+    const position = new Map<string, number>();
+    for (const [index, { rid }] of (journal ?? []).entries()) {
+        const key = rid.toHexString();
+        if (!position.has(key)) position.set(key, index);
+        else if (repeated === 'reject') position.set(key, -1);
+    }
+    const time = (row: JournalReceipt) => '_id' in row ? setRecordAcceptedAt(row._id, row.setAcceptedAt) : row.acceptedAt;
+    const index = (row: JournalReceipt) => position.get('_id' in row ? row._id.toHexString() : row.recordId);
+    return (left: JournalReceipt, right: JournalReceipt) => {
+        const delta = +time(left) - +time(right);
+        if (delta) return delta;
+        const a = index(left);
+        const b = index(right);
+        if (a === undefined || b === undefined || a < 0 || b < 0) {
+            throw new ValidationError('journal', null, localizedErrorText`题目 ${left.pid} 无法核实同秒提交的原始顺序，无法生成完整答卷。`);
+        }
+        return a - b;
+    };
+}
+
 export function legacyCodeScoreBreakdown(
     settings: Parameters<typeof codeScoreBreakdown>[0], attempts: readonly CodeAttempt[], journal?: readonly { rid: ObjectId }[],
 ) {
-    if (!journal) return codeScoreBreakdown(settings, attempts);
-    const position = new Map<string, number>();
-    for (const [index, { rid }] of journal.entries()) {
-        const key = rid.toHexString();
-        if (!position.has(key)) position.set(key, index);
-    }
-    return codeScoreBreakdown(settings, attempts, (left, right) => {
-        const delta = left.acceptedAt.getTime() - right.acceptedAt.getTime();
-        if (delta) return delta;
-        const a = position.get(left.recordId);
-        const b = position.get(right.recordId);
-        if (a === undefined || b === undefined) {
-            throw new ValidationError('journal', null, localizedErrorText`题目 ${left.pid} 缺少同秒提交的原始计分顺序，无法生成完整答卷。`);
-        }
-        return a - b;
-    });
+    return codeScoreBreakdown(settings, attempts, journal ? legacyJournalOrder(journal, 'first') : undefined);
 }
 
 /** Judge completion controls eligibility; the accepted submission controls ordering and lateness. */
@@ -67,10 +92,16 @@ export function judgedSetAttempts(rows: readonly unknown[]): CodeAttempt[] {
                 subtasks[key] = { score: subtask.score, status: subtask.status };
             }
         }
-        attempts.push({
+        const attempt: CodeAttempt = {
             pid: row.pid, acceptedAt, score: row.score, status: row.status,
             recordId: row._id.toHexString(), ...(row.subtasks == null ? {} : { subtasks }),
-        });
+        };
+        const order = row.setLegacyAcmOrder;
+        if (order !== undefined) {
+            if (typeof order !== 'number' || !Number.isSafeInteger(order) || order < 0) throw new TypeError('set_record_legacy_acm_order_invalid');
+            attempt.legacyAcmOrder = order;
+        }
+        attempts.push(attempt);
     }
     return attempts;
 }

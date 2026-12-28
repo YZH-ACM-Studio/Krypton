@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { after, beforeEach, describe, it } from 'node:test';
 import { ObjectId, type Document } from 'mongodb';
 import { createDraftConfig, STATUS, type TeachStudentExport } from '@hydrooj/common';
@@ -309,18 +308,80 @@ describe('teacher student export', () => {
         await assert.rejects(workspaceEdition(doc, 8, null, { ...round, issuedStatements: null }, [2]), ValidationError);
         assert.deepEqual(await workspaceEdition(doc, 8, null, { paperPids: [2] }, [2]), { pids: [2] });
     });
-    it('checks old Word-only editions before using live descriptors', async () => {
-        const { captureIssuedStatements, loadIssuedViews } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
-        const doc = tdoc as import('../src/interface').Tdoc;
-        await captureIssuedStatements(doc, [2]);
-        const archived = tables['contest.issuedStatements'][0];
-        delete archived.view;
-        const { pid, kind, title, displayPid, statement, options } = archived;
-        archived._id = createHash('sha256').update(JSON.stringify([domainId, tid, pid, kind, title, displayPid, statement, options])).digest('hex');
-        const versions = { 2: archived._id };
-        assert.equal((await loadIssuedViews(doc, versions, [2])).get(2).view.content, '图片 file://x.png');
-        changed = true;
-        await assert.rejects(loadIssuedViews(doc, versions, [2]), ValidationError);
+    // Captured by 1e2330011 with the original Word renderer and catalog-only attachment versions.
+    const oldTid = new ObjectId('676d0a000000000000001119');
+    const oldFile = `/teach/exam/${oldTid}/paper/2/edition/a4ffd30bf55b94e5314cf2b074adf346d0427ed081307e49e1eb5ab7d70d23b2/file/x.png`;
+    const multilingual = ' {\n  "zh-CN": "原题", "en": "Original"\n} ';
+    [
+        {
+            name: 'language map without questions', id: 'cf9784dfefe7b01fcfbb0fcc61f9bec0df82c8cae2e043c2c40bfd0c5885471c',
+            content: multilingual, statement: multilingual, options: null,
+        },
+        {
+            name: 'inline file literal', id: '1cad7bd23b2e2c66ef6056a7b23cf8072ccbc58433fd5476f960b78747c49228',
+            content: '请阅读 `file://literal`。', statement: '请阅读 `/teach/exam/676d0a000000000000001119/paper/2/edition/unverified/file/literal`。',
+            options: ['一', '二'],
+        },
+        {
+            name: 'display PID in statement and option', id: '46cf232b68a840c4d7410fe534e88bed35999aace81f7af0daad79d18fb50fa0',
+            content: '![图](/p/P5019/file/x.png)', prompt: '看图', statement: '![图](/p/P5019/file/x.png)\n\n看图',
+            options: ['![一](/d/course/p/P5019/file/x.png)', '二'],
+        },
+        {
+            name: 'path domain', id: '8c85546a182967adb93ab2ac2db5ed6cb87159eae8672803e672f23918ea4e9a',
+            content: '![图](/d/course/p/2/file/x.png)', statement: '![图](/d/course/p/2/file/x.png)', options: ['一', '二'],
+        },
+        {
+            name: 'copied file with different storage ETag', id: 'a66264495ef4f3900d7c3bf494a86f5d43f3525f4732817c41a813e498851c3c',
+            content: '![图](file://x.png)', choices: ['![一](./2/file/x.png)', '二'],
+            statement: `![图](${oldFile})`, options: [`![一](${oldFile})`, '二'],
+        },
+    ].forEach((sample) => {
+        it(`checks old Word-only editions before using live descriptors for ${sample.name}`, async () => {
+            const { workspaceEdition } = require('../src/lib/issued-workspace') as typeof import('../src/lib/issued-workspace');
+            const { content, options, statement, id } = sample;
+            const pid = options ? 2 : 1;
+            const kind = options ? 'single' : 'programming';
+            const archived = { _id: id, domainId, tid: oldTid, pid, kind, title: '旧题', displayPid: 'P5019', statement, options };
+            tables['contest.issuedStatements'] = [archived];
+            const choices = sample.choices ?? options?.slice();
+            const file = { name: 'x.png', etag: 'source-image' };
+            const current = {
+                domainId, docId: pid, pid: 'P5019', title: '已重命名', problemKind: kind, content, additional_file: [file],
+                config: { maxScore: 100, ...(choices ? { questions: [{ key: 'main', choices, prompt: sample.prompt }] } : {}) },
+            };
+            tables.document = [current];
+            const doc = { ...tdoc, docId: oldTid } as import('../src/interface').Tdoc;
+            const round = { paperPids: [pid], issuedStatements: { [pid]: id } };
+            const resume = () => workspaceEdition(doc, 8, null, round, [pid]);
+            const restored = (await resume()).views?.get(pid);
+            assert.equal(restored?.title, '旧题');
+            assert.equal(restored?.displayPid, 'P5019');
+            assert.equal(restored?.statement, statement);
+            assert.deepEqual(restored?.options, options);
+            assert.equal(restored?.view.content, content);
+            assert.deepEqual(restored?.view.questions?.[0].choices, choices);
+            assert.equal('view' in archived, false);
+            assert.equal(tables['contest.issuedStatements'].length, 1);
+            current.content += '有修改';
+            await assert.rejects(resume(), ValidationError);
+            current.content = content;
+            current.problemKind = kind === 'single' ? 'programming' : 'single';
+            await assert.rejects(resume(), ValidationError);
+            current.problemKind = kind;
+            if (choices) {
+                choices.reverse();
+                await assert.rejects(resume(), ValidationError);
+                choices.reverse();
+            }
+            if (statement.includes(oldFile)) {
+                file.etag = 'replaced';
+                await assert.rejects(resume(), ValidationError);
+                file.etag = 'source-image';
+            }
+            archived.title = '归档损坏';
+            await assert.rejects(resume(), ValidationError);
+        });
     });
     it('retains issued text and option order, marks older papers and rejects incomplete or damaged editions', async () => {
         const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');

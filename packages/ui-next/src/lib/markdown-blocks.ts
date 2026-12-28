@@ -1,6 +1,8 @@
+import { paperLinkAt } from '@hydrooj/common';
+
 // Small markdown splitter for paper export. Not a full CommonMark parser:
 // ATX headings 1–3, blank-line paragraphs, `-` / `*` / `1.` lists, fenced code,
-// `$$` math kept as source, standalone images, and `**` / `*` / `` ` `` marks.
+// `$$` math kept as source, Markdown and HTML images, and `**` / `*` / `` ` `` marks.
 // Anything else stays as text. Inline `$...$` and `$$...$$` stay literal so
 // marks inside math are not eaten. `$` / `$$` and backtick closers stay on
 // the same line; an unmatched run is ordinary text.
@@ -133,12 +135,13 @@ function parseInlines(source: string): MdInline[] {
   return inlines;
 }
 
-function isOpeningFence(line: string): boolean {
-  return /^[ \t]*```/.test(line);
+function openingFence(line: string): string | undefined {
+  return /^[ \t]*(`{3,}|~{3,})/.exec(line)?.[1];
 }
 
-function isClosingFence(line: string): boolean {
-  return /^[ \t]*`{3,}[ \t]*$/.test(line);
+function isClosingFence(line: string, open: string): boolean {
+  const mark = openingFence(line);
+  return !!mark && mark.startsWith(open) && line.trim() === mark;
 }
 
 function isMathFence(line: string): boolean {
@@ -151,55 +154,11 @@ function oneLineMath(line: string): string | null {
   return match[1] ?? '';
 }
 
-function closingDestination(line: string, open: number): number {
-  let depth = 0;
-  for (let index = open; index < line.length; index += 1) {
-    const char = line[index];
-    if (char === '(') depth += 1;
-    else if (char === ')') {
-      depth -= 1;
-      if (depth === 0) return index;
-    }
-  }
-  return -1;
-}
-
-function isDestinationTitle(rest: string): boolean {
-  if (rest.length < 2) return false;
-  const open = rest[0];
-  let close = '';
-  if (open === '"' || open === "'") close = open;
-  else if (open === '(') close = ')';
-  return close !== '' && rest.endsWith(close);
-}
-
-function destinationUrl(inside: string): string | null {
-  const body = inside.trim();
-  let depth = 0;
-  for (let index = 0; index < body.length; index += 1) {
-    const char = body[index];
-    if (char === '(') depth += 1;
-    else if (char === ')') {
-      if (depth === 0) return null;
-      depth -= 1;
-    } else if (depth === 0 && (char === ' ' || char === '\t')) {
-      const rest = body.slice(index).trim();
-      if (isDestinationTitle(rest)) return body.slice(0, index).trim();
-    }
-  }
-  if (depth !== 0) return null;
-  return body;
-}
-
 function imageAt(source: string, index: number): { url: string; alt: string; next: number } | null {
-  if (!source.startsWith('![', index)) return null;
-  const altEnd = source.indexOf(']', index + 2);
-  if (altEnd < 0 || source[altEnd + 1] !== '(') return null;
-  const close = closingDestination(source, altEnd + 1);
-  if (close < 0) return null;
-  const url = destinationUrl(source.slice(altEnd + 2, close));
-  if (url === null) return null;
-  return { alt: source.slice(index + 2, altEnd), url, next: close + 1 };
+  if (source[index] !== '!' && source[index] !== '<') return null;
+  const link = paperLinkAt(source, index);
+  if (!link?.image) return null;
+  return { url: link.url, alt: link.alt, next: link.next };
 }
 
 function imageOf(line: string): { url: string; alt: string } | null {
@@ -311,7 +270,7 @@ function listItemOf(line: string): { ordered: boolean; content: string } | null 
 
 function isBlockBoundary(line: string): boolean {
   return line.trim() === ''
-    || isOpeningFence(line)
+    || openingFence(line) !== undefined
     || isMathFence(line)
     || oneLineMath(line) !== null
     || imageOf(line) !== null
@@ -319,10 +278,10 @@ function isBlockBoundary(line: string): boolean {
     || listItemOf(line) !== null;
 }
 
-function pushCode(lines: readonly string[], start: number, blocks: MdBlock[]): number {
+function pushCode(lines: readonly string[], start: number, blocks: MdBlock[], open: string): number {
   const collected: string[] = [];
   let index = start + 1;
-  while (index < lines.length && !isClosingFence(lines[index] ?? '')) {
+  while (index < lines.length && !isClosingFence(lines[index] ?? '', open)) {
     collected.push(lines[index] ?? '');
     index += 1;
   }
@@ -384,7 +343,8 @@ function pushParagraph(lines: readonly string[], start: number, blocks: MdBlock[
 function consume(lines: readonly string[], index: number, blocks: MdBlock[]): number {
   const line = lines[index] ?? '';
   if (line.trim() === '') return index + 1;
-  if (isOpeningFence(line)) return pushCode(lines, index, blocks);
+  const fence = openingFence(line);
+  if (fence) return pushCode(lines, index, blocks, fence);
   if (isMathFence(line)) return pushMath(lines, index, blocks);
   const math = oneLineMath(line);
   if (math !== null) {

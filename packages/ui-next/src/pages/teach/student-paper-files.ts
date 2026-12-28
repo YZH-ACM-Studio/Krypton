@@ -1,7 +1,7 @@
 import type { TeachExportProblem, TeachExportStudent, TeachStudentExport } from '@hydrooj/common';
 import { buildDocx, type DocxBlock } from '@/lib/docx';
 import type { ZipDownloadTarget } from '@/lib/download-zip';
-import { paperOptionLine, paperStatementDocxBlocks } from './paper-export-model';
+import { paperStatementDocxBlocks, type PaperBody } from './paper-export-model';
 
 const UNGROUPED = '未分组';
 const STATUS = {
@@ -52,11 +52,16 @@ function paperDetails(problem: TeachExportProblem) {
   return problem.paper;
 }
 
+function bodyKey({ statement, options }: PaperBody): string {
+  return JSON.stringify([statement, options]);
+}
+
 function problemBlocks(
   problem: TeachExportProblem, index: number, latest: boolean, statements: ReadonlyMap<string, DocxBlock[]>,
 ): DocxBlock[] {
-  const { statement, options, answer, submissions } = paperDetails(problem);
-  const body = statements.get(statement);
+  const details = paperDetails(problem);
+  const { answer, submissions } = details;
+  const body = statements.get(bodyKey(details));
   if (!body) throw new Error(`题目 ${problem.pid} 缺少题面。`);
   const blocks: DocxBlock[] = [
     { kind: 'blankLines', count: 1 },
@@ -64,7 +69,6 @@ function problemBlocks(
     paragraph(`${problem.withdrawn ? '已剔除，不计分' : `本题得分 ${points(problem.score, problem.maxScore)}`}\u3000${STATUS[problem.status]}`, true),
     ...body,
   ];
-  options?.forEach((option, i) => blocks.push(paragraph(paperOptionLine(i, option))));
   // Student text is literal, including Markdown syntax and URLs.
   if (answer !== null) blocks.push(paragraph('学生作答', true), paragraph(answer));
   const seen = new Set<string>();
@@ -116,19 +120,21 @@ export async function buildStudentPaperFiles(
   const directories = groupDirectories(data.groups, selectedGroupIds);
   const known = new Set(data.groups.map(({ id }) => id));
   const students = data.students.filter(({ state }) => state !== 'unstarted');
-  const texts = new Set<string>();
+  const texts = new Map<string, PaperBody>();
   const seen = new Set<number>();
   for (const student of students) {
     if (seen.has(student.uid)) throw new Error(`答卷名单中 UID ${student.uid} 重复。`);
     seen.add(student.uid);
     if (student.groupIds.some((id) => !known.has(id))) throw new Error(`UID ${student.uid} 的用户组信息不完整。`);
-    for (const problem of student.problems) texts.add(paperDetails(problem).statement);
+    for (const problem of student.problems) {
+      const { statement, options } = paperDetails(problem);
+      texts.set(bodyKey({ statement, options }), { statement, options });
+    }
   }
 
   // Resolve shared statements and images once for the class, then build one document at a time.
-  const distinct = [...texts];
-  const bodies = await paperStatementDocxBlocks(distinct);
-  const statements = new Map(distinct.map((text, i) => [text, bodies[i]]));
+  const bodies = await paperStatementDocxBlocks([...texts.values()]);
+  const statements = new Map([...texts.keys()].map((key, i) => [key, bodies[i]]));
   const files: ZipDownloadTarget[] = [];
   for (const student of students) {
     const base = [student.studentId, student.realName || student.uname].filter(Boolean).join('-');

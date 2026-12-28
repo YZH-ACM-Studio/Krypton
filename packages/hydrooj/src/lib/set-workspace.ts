@@ -26,13 +26,14 @@ import {
 } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
 import type ProblemModel from '../model/problem';
+import { isExamDraftsClearing } from './exam-paper';
 import { homeworkShowsObjectiveVerdict } from './homework-objective-verdict';
 import { getSetResultVisibility } from './set-result-visibility';
 
 export type WsKind = 'homework' | 'paper' | 'contest';
 export type WsFlavor = 'homework' | 'paper' | 'acm' | 'ioi' | 'oi';
 export type WsPhase = 'upcoming' | 'ready' | 'answering' | 'submitted' | 'ended';
-export type WsLockReason = 'not_started' | 'not_open' | 'need_start' | 'need_attend' | 'client_only' | 'view_closed';
+export type WsLockReason = 'not_started' | 'not_open' | 'need_start' | 'retry_retake' | 'need_attend' | 'client_only' | 'view_closed';
 export type CellState = 'empty' | 'draft' | 'submitted' | 'correct' | 'wrong' | 'partial';
 
 export interface WsItem {
@@ -569,7 +570,7 @@ function rewriteDescription(kind: WsKind, mode: SetWorkspace['mode'], docId: Obj
 }
 
 function workspaceLock(
-    { kind, mode, tdoc }: SetWorkspaceInput,
+    { kind, mode, tdoc, tsdoc }: SetWorkspaceInput,
     phase: WsPhase,
     clock: ClockFacts,
     postContestViewClosed: boolean,
@@ -578,6 +579,7 @@ function workspaceLock(
     if (tdoc.entryMode === 'client_required' && mode === 'browser' && phase !== 'ended') {
         return { reason: 'client_only' };
     }
+    if (kind === 'paper' && !clock.config && isExamDraftsClearing(tsdoc)) return { reason: 'retry_retake' };
     if (phase === 'upcoming') return { reason: kind === 'homework' ? 'not_open' : 'not_started' };
     if (phase === 'ready') {
         const timedHomework = kind === 'homework' && clock.duration.minutes !== null;
@@ -825,9 +827,11 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         info: infoRows(input.tdoc, flavor, clock),
         student: input.student,
         action: {
-            canStart: input.permissions?.problems !== 'hidden' && phase === 'ready' && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true && input.team?.role !== 'member'
+            canStart: input.permissions?.problems !== 'hidden' && (phase === 'ready' || locked?.reason === 'retry_retake')
+                && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true && input.team?.role !== 'member'
                 && (!config?.settings.personalLimit.requireFullWindow || input.now.getTime() + (config.settings.personalLimit.hours ?? 0) * EXAM_PAPER_HOUR_MS <= input.tdoc.endAt.getTime()),
-            canFinalize: (!input.permissions || input.permissions.problems === 'answer') && (config ? config.settings.earlyHandIn && !!input.urls.finalize : kind === 'paper') && phase === 'answering' && mode !== 'preview' && input.team?.role !== 'member',
+            canFinalize: (!input.permissions || input.permissions.problems === 'answer') && (config ? config.settings.earlyHandIn && !!input.urls.finalize : kind === 'paper')
+                && phase === 'answering' && locked?.reason !== 'retry_retake' && mode !== 'preview' && input.team?.role !== 'member',
             canAttend: input.invitationRequired === true ? mode !== 'preview' : input.canAttend,
             canUnrank: input.canUnrank,
             canSubmit: input.practice ? input.practice.submitPids.length > 0 : (!input.permissions || input.permissions.problems === 'answer') && mode !== 'preview' && input.team?.role !== 'member' && (

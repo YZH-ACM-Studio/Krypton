@@ -4,6 +4,7 @@ import { localizeError, NotFoundError, ProblemStructureConflictError } from '../
 import * as oplog from '../model/oplog';
 import storage, { encodeRFC5987ValueChars } from '../model/storage';
 import type { Handler } from '../service/server';
+import type { FileSource } from './issued-paper-files';
 
 function destroyStreamSafely(stream: unknown) {
     if (stream instanceof Readable && !stream.destroyed) {
@@ -60,7 +61,33 @@ export function isActiveScriptAttachment(filename: string, contentType: string):
 }
 
 export function attachmentVersionConflict(pid: number) {
-    return localizeError(new ProblemStructureConflictError(pid), '题目 {0} 的原卷图片已变更或缺少版本信息，无法导出完整答卷。', pid);
+    return localizeError(new ProblemStructureConflictError(pid), '题目 {0} 的原卷图片已变更或缺少版本信息，无法读取。', pid);
+}
+
+/** Both the student's paper and Word resolve the version against the authorized source, then open that exact object. */
+export async function sendPaperAttachment(
+    handler: Handler, source: FileSource, pid: number, filename: string, edition?: string, noDisposition = false,
+) {
+    const { paperFileEdition, paperFilePath } = require('./issued-paper-files') as typeof import('./issued-paper-files');
+    const file = source.additional_file?.find((item) => item.name === filename);
+    if (!file) {
+        if (edition !== undefined) throw attachmentVersionConflict(pid);
+        throw localizeError(new NotFoundError(filename), 'File {0} not found.', filename);
+    }
+    const path = paperFilePath(source, filename);
+    let version: { pid: number; etag: string } | undefined;
+    if (edition !== undefined) {
+        if (!file.etag?.trim() || !/^[a-f0-9]{64}$/.test(edition)) throw attachmentVersionConflict(pid);
+        let etag = file.etag;
+        if (paperFileEdition(source, filename, etag) !== edition) {
+            const stored = await storage.getMeta(path);
+            if (!stored?.etag || paperFileEdition(source, filename, etag, stored.etag) !== edition) throw attachmentVersionConflict(pid);
+            etag = stored.etag;
+        }
+        version = { pid, etag };
+    }
+    await sendProblemAttachment(handler, path, filename, noDisposition, version);
+    handler.response.addHeader('Cache-Control', 'private, no-store');
 }
 
 export async function sendProblemAttachment(

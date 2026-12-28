@@ -49,6 +49,7 @@ interface HandlerRequest {
     method: string;
     body?: Record<string, unknown>;
     params?: Record<string, string>;
+    query?: Record<string, string>;
     querystring?: string;
 }
 
@@ -59,6 +60,9 @@ interface StatusDoc {
     startAt?: Date | null;
     clientFinishedAt?: Date;
     paperFinalizedAt?: Date;
+    examJournalAfter?: ObjectId;
+    examAttemptsUsed?: number;
+    examDraftsClearing?: true;
     examPaperPids?: number[];
     journal?: Array<{ pid: number; status: number; score: number }>;
 }
@@ -158,7 +162,7 @@ interface PaperHandler {
     url: UrlFn;
     _prepare: (domainId: string, tid: ObjectId) => Promise<void>;
     get: (args: { domainId: string }) => Promise<void>;
-    post: (args: { domainId: string }, pid?: number) => Promise<void>;
+    post: (args: { domainId: string }, pidOrKind?: number | string, answers?: string) => Promise<void>;
 }
 
 interface ExamModeHandler {
@@ -401,14 +405,15 @@ function acmClientUrls(tid: string): Record<string, string | null> {
     };
 }
 
-function paperClientUrls(tid: string, lockKind: boolean): Record<string, string | null> {
+function paperClientUrls(tid: string, lockKind: boolean, startAt: Date): Record<string, string | null> {
+    const attempt = `?examAttempt=${startAt.getTime()}.0`;
     return {
         back: null,
         manage: null,
         overview: `/paper/${tid}`,
         problem: null,
         submit: null,
-        submitCode: `/paper/${tid}/submit-code/__PID__`,
+        submitCode: `/paper/${tid}/submit-code/__PID__${attempt}`,
         recordDetail: `/exam-mode/${tid}/record/__RID__`,
         records: `/exam-mode/${tid}/record`,
         // A running exam inherits OI: the scoreboard stays hidden until endAt.
@@ -419,10 +424,10 @@ function paperClientUrls(tid: string, lockKind: boolean): Record<string, string 
         attend: null,
         draftList: `/paper/${tid}/draft`,
         saveAnswers: null,
-        draftUpsert: `/paper/${tid}/draft/__PID__`,
+        draftUpsert: `/paper/${tid}/draft/__PID__${attempt}`,
         submitKind: null,
-        lockKind: lockKind ? `/paper/${tid}/lock-kind` : null,
-        finalize: `/paper/${tid}/finalize`,
+        lockKind: lockKind ? `/paper/${tid}/lock-kind${attempt}` : null,
+        finalize: `/paper/${tid}/finalize${attempt}`,
         virtual: null,
         practice: null,
         teamProblem: null,
@@ -639,9 +644,22 @@ const documentStub = {
     __esModule: true as const,
     TYPE_PROBLEM: 10,
     TYPE_CONTEST: 30,
+    async setStatusIfCondition(_domainId: string, _type: number, _tid: ObjectId, _uid: number, _filter: unknown, update: StatusDoc) {
+        return { ...currentStatus, ...update };
+    },
     collStatus: {
-        async findOneAndUpdate(_filter: unknown, update: { $set: StatusDoc }) {
-            return update.$set;
+        async findOneAndUpdate(_filter: unknown, update: { $set: StatusDoc; $unset?: Record<string, 1> }) {
+            currentStatus = { ...currentStatus, ...update.$set };
+            for (const field of Object.keys(update.$unset ?? {})) Reflect.deleteProperty(currentStatus, field);
+            return currentStatus;
+        },
+        async updateOne(filter: StatusDoc & { domainId: string; uid: number; docId: ObjectId }, update: { $unset: Record<string, 1> }) {
+            expect(filter).to.deep.include({ domainId: DOMAIN, uid: CLIENT_UID, docId: currentDoc?.docId, examDraftsClearing: true });
+            if (!currentStatus?.examDraftsClearing || !currentStatus.examJournalAfter?.equals(filter.examJournalAfter)
+                || currentStatus.startAt?.getTime() !== filter.startAt?.getTime()) return { matchedCount: 0 };
+            currentStatus = { ...currentStatus };
+            for (const field of Object.keys(update.$unset)) Reflect.deleteProperty(currentStatus, field);
+            return { matchedCount: 1 };
         },
     },
     async set() {
@@ -745,9 +763,16 @@ const paperHydroojStub = {
         },
     },
     PaperDraftModel: {
-        async clearDrafts() {
-            return undefined;
+        async upsertDraft(_domainId: string, _tid: ObjectId, pid: number, uid: number,
+            payload: { problemFingerprint: string; answers?: Record<string, string> }, contentAcceptedAt: Date) {
+            const draft = { pid, uid, ...payload, contentAcceptedAt };
+            paperDrafts.push(draft);
+            return draft;
         },
+        async clearDrafts() {
+            paperDrafts = [];
+        },
+        async lockKindForUser() { return undefined; },
         async getDraftsForUser(_domainId: string, _tid: ObjectId, uid: number) {
             draftOwners.add(uid);
             return paperDrafts;
@@ -871,6 +896,13 @@ const trainingStub = {
     },
 };
 
+const statementArchive = {
+    async captureIssuedStatements(doc: ContestDoc, pids: number[]) {
+        expect(doc.domainId).to.equal(DOMAIN);
+        return Object.fromEntries(pids.map((pid) => [pid, `version-${pid}`]));
+    },
+};
+
 const originalLoad = Module._load;
 const cacheBefore = new Set(Object.keys(requireFromTest.cache));
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
@@ -884,10 +916,11 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         } };
     }
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts') && request === './issued-paper') {
-        return { captureIssuedStatements: async (doc: ContestDoc, pids: number[]) => {
-            expect(doc.domainId).to.equal(DOMAIN);
-            return Object.fromEntries(pids.map((pid) => [pid, `version-${pid}`]));
-        } };
+        return statementArchive;
+    }
+    if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === '../model/record') return { default: { coll: { findOne: async () => null } } };
+        if (request === '../model/paper-draft') return { coll: { findOne: async () => null } };
     }
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts') && request === '../model/document') {
         return {
@@ -1084,6 +1117,33 @@ function attendedStatus(): StatusDoc {
     return { attend: 1, startAt: at(-30 * 60 * 1000) };
 }
 
+function bindAttemptChange(t: TestContext) {
+    const exam = {
+        ...makeContest({ docId: new ObjectId(), rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID], allowSubmitByKind: true }),
+        examPassScore: 60, examAttemptLimit: 2,
+    };
+    const user = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+    const first = { attend: 1, startAt: at(-HOUR / 2), examJournalAfter: new ObjectId() };
+    const failed = { ...first, paperFinalizedAt: at(-1000), examAttemptsUsed: 1, score: 40 };
+    const retake = bindPaperRoute('paper_start', user, exam, failed);
+    const issued = t.mock.method(documentStub.collStatus, 'findOneAndUpdate');
+    return { exam, user, first, failed, retake, issued };
+}
+
+async function pauseRetakeClear(t: TestContext) {
+    const { exam, user, retake } = bindAttemptChange(t);
+    const clearing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    t.mock.method(paperHydroojStub.PaperDraftModel, 'clearDrafts', async () => {
+        clearing.resolve();
+        await resume.promise;
+        paperDrafts = [];
+    });
+    const starting = retake.post({ domainId: DOMAIN });
+    await clearing.promise;
+    return { exam, user, starting, resume };
+}
+
 function bindRetake(t: TestContext, liveLimit: number) {
     const exam = {
         ...makeContest({ docId: new ObjectId(), rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID] }),
@@ -1160,6 +1220,37 @@ async function checkWeightedClientPaper(configured: boolean) {
     expect(workspace?.groups?.[0]?.items?.[0]?.title).to.equal('Original sum');
     expect(JSON.stringify(page.response.body)).not.to.include('issuedStatements');
 }
+
+describe('legacy exam issue deadline', () => {
+    for (const path of ['fixed', 'drawn', 'retake', 'personal limit']) {
+        it(`checks the remaining window after capturing the ${path} paper`, async (t) => {
+            t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+            const doc = {
+                ...makeContest({ docId: new ObjectId(), rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID] }),
+                ...(path === 'drawn' || path === 'retake' ? { examPaperQuotas: { programming: 1 } } : {}),
+                ...(path === 'personal limit' ? { duration: 1 } : {}),
+                examPassScore: 60, examAttemptLimit: 2,
+            };
+            const status = path === 'retake'
+                ? { ...attendedStatus(), paperFinalizedAt: at(-1000), examPaperPids: [PROBLEM_PID], examAttemptsUsed: 1, score: 40 }
+                : { attend: 1 };
+            const handler = bindPaperRoute('paper_start', makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), doc, status);
+            const start = t.mock.method(documentStub, 'setStatusIfCondition');
+            const retake = t.mock.method(documentStub.collStatus, 'findOneAndUpdate');
+            const clear = t.mock.method(paperHydroojStub.PaperDraftModel, 'clearDrafts');
+            const capture = t.mock.method(statementArchive, 'captureIssuedStatements', async () => {
+                t.mock.timers.tick(path === 'personal limit' ? HOUR + 1 : 2 * HOUR);
+                return { [PROBLEM_PID]: 'version' };
+            });
+            const error = await settle(handler.post({ domainId: DOMAIN }));
+            expect(capture.mock.callCount()).to.equal(1);
+            expect(error).to.be.instanceOf(StubValidationError);
+            expect(start.mock.callCount()).to.equal(0);
+            expect(retake.mock.callCount()).to.equal(0);
+            expect(clear.mock.callCount()).to.equal(0);
+        });
+    }
+});
 
 before(async () => {
     await paperReady;
@@ -1360,6 +1451,221 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(write.mock.callCount()).to.equal(1);
         expect(clear.mock.callCount()).to.equal(1);
         expect(log.mock.callCount()).to.equal(1);
+    });
+
+    it('rejects a slow legacy draft after a retake clears the previous attempt', async (t) => {
+        const { exam, user, first, failed, retake } = bindAttemptChange(t);
+        const save = bindPaperRoute('paper_draft_upsert', user, exam, first);
+        const resume = Promise.withResolvers<void>();
+        const reading = Promise.withResolvers<void>();
+        t.mock.method(problemStub, 'get', async () => {
+            reading.resolve();
+            await resume.promise;
+            return statementProblem();
+        });
+        paperDrafts = [{ pid: PROBLEM_PID, answers: { main: 'saved' } }];
+        const pending = settle(save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"late"}'));
+        await reading.promise;
+        currentStatus = failed;
+        await retake.post({ domainId: DOMAIN });
+        expect(paperDrafts).to.deep.equal([]);
+        resume.resolve();
+        const error = await pending;
+        expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
+        const list = bindPaperRoute('paper_draft_list', user, exam, currentStatus);
+        await list.get({ domainId: DOMAIN });
+        expect(list.response.body.drafts).to.deep.equal([]);
+    });
+
+    ([
+        ['draftUpsert', 'paper_draft_upsert', PROBLEM_PID], ['submitCode', 'paper_submit_code', PROBLEM_PID],
+        ['lockKind', 'paper_lock_kind', 'single'], ['finalize', 'paper_finalize', undefined],
+    ] as const).forEach(([field, route, arg]) => {
+        it(`discards a legacy ${field} first sent by an old tab after the retake has opened`, async (t) => {
+            const { exam, user, first, failed, retake, issued } = bindAttemptChange(t);
+            const prior = bindPaper(user, exam, first);
+            await prior.get({ domainId: DOMAIN });
+            const url = readWorkspace(prior.response.body)?.urls?.[field];
+            if (!url) throw new Error(`Missing paper URL for ${field}`);
+            expect(url).not.to.include(first.examJournalAfter.toHexString());
+            currentStatus = failed;
+            await retake.post({ domainId: DOMAIN });
+            const writes = t.mock.method(paperHydroojStub.PaperDraftModel, 'upsertDraft');
+            const lock = t.mock.method(paperHydroojStub.PaperDraftModel, 'lockKindForUser');
+            const read = t.mock.method(paperHydroojStub.PaperDraftModel, 'getDraft');
+            const list = t.mock.method(paperHydroojStub.PaperDraftModel, 'getDraftsForUser');
+            const stale = bindPaperRoute(route, user, exam, currentStatus);
+            stale.request.method = 'post';
+            stale.request.query = Object.fromEntries(new URL(url, 'https://school.test').searchParams);
+            await stale._prepare(DOMAIN, exam.docId);
+            const error = await settle(stale.post({ domainId: DOMAIN }, arg, '{"main":"old tab"}'));
+            expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
+            expect([writes, lock, read, list].map((method) => method.mock.callCount())).to.deep.equal([0, 0, 0, 0]);
+            expect(issued.mock.callCount()).to.equal(1);
+            expect(currentStatus).not.to.have.property('paperFinalizedAt');
+        });
+    });
+
+    it('accepts the current retake URL and older untagged clients but checks both start time and count when supplied', async (t) => {
+        const { exam, user, retake } = bindAttemptChange(t);
+        await retake.post({ domainId: DOMAIN });
+        const page = bindPaper(user, exam, currentStatus);
+        await page.get({ domainId: DOMAIN });
+        const urls = readWorkspace(page.response.body)?.urls;
+        if (!urls?.draftUpsert || !currentStatus?.startAt) throw new Error('Missing retake workspace');
+        const stamp = new URL(urls.draftUpsert, 'https://school.test').searchParams.get('examAttempt');
+        const start = currentStatus.startAt.getTime();
+        expect(stamp).to.equal(`${start}.1`);
+        expect(urls.start).to.equal(`/paper/${exam.docId}/start`);
+        expect(urls.draftList).to.equal(`/paper/${exam.docId}/draft`);
+        for (const examAttempt of [`${start + 1}.1`, `${start}.0`, '']) {
+            const stale = bindPaperRoute('paper_draft_upsert', user, exam, currentStatus);
+            stale.request.query = { examAttempt };
+            expect(await settle(stale.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"late"}'))).to.be.instanceOf(StubValidationError);
+        }
+        expect(paperDrafts).to.deep.equal([]);
+        for (const query of [{ examAttempt: `${start}.1` }, undefined]) {
+            const save = bindPaperRoute('paper_draft_upsert', user, exam, currentStatus);
+            save.request.query = query;
+            await save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"new"}');
+            expect(save.response.body).to.have.nested.property('draft.answers.main', 'new');
+        }
+    });
+
+    it('keeps a new legacy draft submitted while the retake is clearing the old drafts', async (t) => {
+        const { exam, user, starting, resume } = await pauseRetakeClear(t);
+        const lock = t.mock.method(paperHydroojStub.PaperDraftModel, 'lockKindForUser');
+        const otherStatus = attendedStatus();
+        t.mock.method(contestStub, 'getStatus', async (_domainId: string, _tid: ObjectId, uid: number) =>
+            uid === CLIENT_UID + 1 ? otherStatus : currentStatus);
+        const save = bindPaperRoute('paper_draft_upsert', user, exam, currentStatus);
+        const pending = save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"new"}');
+        const other = bindPaperRoute('paper_lock_kind', makeUser(CLIENT_UID + 1, [PERM.PERM_ATTEND_CONTEST]), exam, currentStatus);
+        other.tsdoc = otherStatus;
+        const independent = other.post({ domainId: DOMAIN }, 'single');
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const otherWrites = lock.mock.callCount();
+        resume.resolve();
+        await Promise.all([starting, pending, independent]);
+        expect(otherWrites, 'another student can submit while the retake clears drafts').to.equal(1);
+        expect(paperDrafts).to.have.length(1);
+        expect(paperDrafts[0]).to.have.nested.property('answers.main', 'new');
+    });
+
+    it('waits for the retake clear before showing legacy draft answers and workspace progress', async (t) => {
+        paperDrafts = [{ pid: PROBLEM_PID, answers: { main: 'old' } }];
+        const { exam, user, starting, resume } = await pauseRetakeClear(t);
+        const page = bindPaper(user, exam, currentStatus);
+        const list = bindPaperRoute('paper_draft_list', user, exam, currentStatus);
+        const reads = Promise.all([page.get({ domainId: DOMAIN }), list.get({ domainId: DOMAIN })]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const earlyReads = draftOwners.size;
+        resume.resolve();
+        await Promise.all([starting, reads]);
+        expect(earlyReads).to.equal(0);
+        expect(list.response.body.drafts).to.deep.equal([]);
+        expect(readWorkspace(page.response.body)).to.have.nested.property('groups[0].items[0].state', 'empty');
+    });
+
+    it('rejects a legacy draft read that would mix the previous paper with a new answer', async (t) => {
+        const { exam, user, first } = bindAttemptChange(t);
+        const list = bindPaperRoute('paper_draft_list', user, exam, first);
+        currentStatus = { ...first, startAt: at(-500), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+        paperDrafts = [{ pid: PROBLEM_PID, answers: { main: 'new' } }];
+        const error = await settle(list.get({ domainId: DOMAIN }));
+        expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
+        expect(draftOwners.size).to.equal(0);
+    });
+
+    ['clear', 'acknowledge'].forEach((stage) => {
+        it(`resumes the same legacy retake after a failed draft ${stage} and blocks mixed answers`, async (t) => {
+            const { exam, user, retake, issued } = bindAttemptChange(t);
+            paperDrafts = [{ pid: PROBLEM_PID, answers: { main: 'old' } }];
+            const clear = t.mock.method(paperHydroojStub.PaperDraftModel, 'clearDrafts');
+            if (stage === 'clear') clear.mock.mockImplementationOnce(async () => { throw new Error('draft storage failed'); });
+            else t.mock.method(documentStub.collStatus, 'updateOne').mock.mockImplementationOnce(async () => ({ matchedCount: 0 }));
+            const failure = await settle(retake.post({ domainId: DOMAIN }));
+            expect(failure).to.be.instanceOf(Error);
+            const waiting = currentStatus;
+            expect(waiting).to.have.property('examDraftsClearing', true);
+            expect(waiting?.examAttemptsUsed).to.equal(1);
+            const page = bindPaper(user, exam, waiting);
+            await page.get({ domainId: DOMAIN });
+            const workspace = readWorkspace(page.response.body);
+            expect(workspace).to.have.nested.property('locked.reason', 'retry_retake');
+            expect(workspace).to.have.nested.property('window.startAt', waiting?.startAt?.toISOString());
+            expect(workspace).to.have.nested.property('action.canStart', true);
+            expect(workspace).to.have.nested.property('action.canFinalize', false);
+            expect(workspace).to.have.nested.property('action.canSubmit', false);
+            expect(workspace).to.have.nested.property('action.canRetake', false);
+            expect(page.response.body.workspaceProblems).to.deep.equal({});
+            expect(clear.mock.callCount()).to.equal(1);
+            const list = bindPaperRoute('paper_draft_list', user, exam, waiting);
+            expect(await settle(list.get({ domainId: DOMAIN }))).to.be.instanceOf(StubValidationError);
+            for (const [route, arg] of [['paper_draft_upsert', PROBLEM_PID], ['paper_submit_code', PROBLEM_PID],
+                ['paper_lock_kind', 'single'], ['paper_finalize', undefined]] as const) {
+                const stale = bindPaperRoute(route, user, exam, waiting);
+                const error = await settle(stale.post({ domainId: DOMAIN }, arg, '{"main":"unsafe"}'));
+                expect(error, route).to.be.instanceOf(StubValidationError).with.property('message').that.includes('补考');
+            }
+            expect(draftOwners.size).to.equal(0);
+            const retry = bindPaperRoute('paper_start', user, exam, waiting);
+            await retry.post({ domainId: DOMAIN });
+            expect(issued.mock.callCount()).to.equal(1);
+            expect(clear.mock.callCount()).to.equal(2);
+            expect(currentStatus).not.to.have.property('examDraftsClearing');
+            expect(currentStatus?.examJournalAfter).to.deep.equal(waiting?.examJournalAfter);
+            expect(currentStatus?.startAt).to.deep.equal(waiting?.startAt);
+            expect(paperDrafts).to.deep.equal([]);
+            const fresh = bindPaperRoute('paper_draft_upsert', user, exam, currentStatus);
+            await fresh.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"new"}');
+            await retry.post({ domainId: DOMAIN });
+            expect(paperDrafts[0]).to.have.nested.property('answers.main', 'new');
+            expect(clear.mock.callCount()).to.equal(2);
+        });
+    });
+
+    it('checks the legacy draft start, journal floor, attempt count and finalization independently', async (t) => {
+        const { exam, user, first } = bindAttemptChange(t);
+        for (const patch of [
+            { startAt: new Date(+first.startAt + 1) }, { examJournalAfter: new ObjectId() },
+            { examJournalAfter: undefined }, { examAttemptsUsed: 1 }, { paperFinalizedAt: new Date() },
+        ]) {
+            const save = bindPaperRoute('paper_draft_upsert', user, exam, first);
+            currentStatus = { ...first, ...patch };
+            const error = await settle(save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"expired"}'));
+            expect(error, Object.keys(patch)[0]).to.be.instanceOf(StubValidationError);
+        }
+        const save = bindPaperRoute('paper_draft_upsert', user, exam, first);
+        currentStatus = {
+            ...first, startAt: new Date(+first.startAt), examJournalAfter: new ObjectId(first.examJournalAfter.toHexString()),
+            journal: [{ pid: PROBLEM_PID, status: STATUS.STATUS_ACCEPTED, score: 100 }],
+        };
+        await save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"same"}');
+        expect(paperDrafts).to.have.length(1);
+        expect(paperDrafts[0]).to.have.nested.property('answers.main', 'same');
+    });
+
+    it('allows a legacy draft on an original attempt predating the journal floor', async () => {
+        const exam = makeContest({ docId: new ObjectId(), rule: 'exam', ...runningWindow(), pids: [PROBLEM_PID] });
+        const save = bindPaperRoute('paper_draft_upsert', makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]), exam, attendedStatus());
+        await save.post({ domainId: DOMAIN }, PROBLEM_PID, '{"main":"original"}');
+        expect(save.response.body).to.have.nested.property('draft.answers.main', 'original');
+    });
+
+    ([['paper_submit_code', PROBLEM_PID], ['paper_lock_kind', 'single'], ['paper_finalize', undefined]] as const).forEach(([route, arg]) => {
+        it(`rejects a legacy ${route} from an earlier attempt before touching a new draft`, async (t) => {
+            const { exam, user, first } = bindAttemptChange(t);
+            const stale = bindPaperRoute(route, user, exam, first);
+            currentStatus = { ...first, startAt: at(-500), examJournalAfter: new ObjectId(), examAttemptsUsed: 1 };
+            const lock = t.mock.method(paperHydroojStub.PaperDraftModel, 'lockKindForUser');
+            const read = t.mock.method(paperHydroojStub.PaperDraftModel, 'getDraft');
+            const error = await settle(stale.post({ domainId: DOMAIN }, arg));
+            expect(error).to.be.instanceOf(StubValidationError).with.property('message').that.includes('作答轮次');
+            expect(lock.mock.callCount()).to.equal(0);
+            expect(read.mock.callCount()).to.equal(0);
+            expect(draftOwners.size).to.equal(0);
+        });
     });
 
     it('rejects the registered legacy draft GET before reading any configured paper drafts', async () => {
@@ -1676,6 +1982,57 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(thrown, 'homework exam-mode error').to.equal(undefined);
     });
 
+    it('issues the untimed homework once when an early bound client first sees its questions', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({
+            docId: tid, rule: 'homework', entryMode: 'client_required', beginAt: at(HOUR), endAt: at(2 * HOUR), pids: [PROBLEM_PID],
+        });
+        clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
+        const student = makeUser(CLIENT_UID);
+        const early = bindExamMode(student, doc, { attend: 1 });
+        await early.get(DOMAIN, tid);
+        expect(early.response.body.workspaceProblems).to.deep.equal({});
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+        const live = { ...doc, beginAt: at(-HOUR) };
+        const first = bindExamMode(student, live, currentStatus);
+        await first.get(DOMAIN, tid);
+        const issued = currentStatus;
+        expect(issued?.issuedPaperPids).to.deep.equal([PROBLEM_PID]);
+        expect(issued?.issuedStatements).to.deep.equal({ [PROBLEM_PID]: `version-${PROBLEM_PID}` });
+        expect(issued?.startAt).to.be.instanceOf(Date);
+        expect(first.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.title`, 'Original sum');
+        expect(JSON.stringify(first.response.body)).not.to.include('issuedStatements');
+        const resumed = bindExamMode(student, live, issued);
+        await resumed.get(DOMAIN, tid);
+        expect(currentStatus).to.equal(issued);
+        expect(resumed.response.body.workspaceProblems).to.deep.equal(first.response.body.workspaceProblems);
+        expect(attendCalls).to.equal(0);
+    });
+
+    it('keeps an unstarted timed homework and a teacher preview out of bound client issuance', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'homework', entryMode: 'client_required', ...runningWindow(), pids: [PROBLEM_PID] });
+        clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
+        const timed = bindExamMode(makeUser(CLIENT_UID), { ...doc, duration: 1 }, { attend: 1 });
+        await timed.get(DOMAIN, tid);
+        expect(timed.response.body.workspaceProblems).to.deep.equal({});
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+        const preview = bindExamMode(makeUser(CLIENT_UID, [PERM.PERM_EDIT_HOMEWORK]), doc, { attend: 1 });
+        await preview.get(DOMAIN, tid);
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+    });
+
+    it('leaves the legacy problem list clock untouched for an attending teacher', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'ioi', ...runningWindow(), pids: [PROBLEM_PID] });
+        const teacher = makeUser(CLIENT_UID, [PERM.PERM_EDIT_CONTEST]);
+        const list = bindContestHandler(contestModule.ContestProblemListHandler, teacher, doc, { attend: 1 });
+        await list.__prepare(DOMAIN, tid);
+        await list.get(DOMAIN, tid);
+        expect(list.response.body.visiblePids).to.deep.equal(doc.pids);
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+    });
+
     it('renders a bound client homework exam-mode entry without leaving the whitelist', async () => {
         const tid = new ObjectId('64b00000000000000000a5f1');
         const doc = makeContest({
@@ -1886,11 +2243,12 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             allowSubmitByKind: true,
         });
         clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
-        const handler = bindPaper(makeUser(CLIENT_UID), doc, attendedStatus(), 'bound-paper');
+        const startAt = at(-HOUR / 2);
+        const handler = bindPaper(makeUser(CLIENT_UID), doc, { attend: 1, startAt }, 'bound-paper');
         await handler.get({ domainId: DOMAIN });
         const workspace = readWorkspace(handler.response.body);
         expect(workspace?.mode, 'bound paper mode').to.equal('client');
-        expect(workspace?.urls, 'bound paper urls').to.deep.equal(paperClientUrls(tid.toHexString(), true));
+        expect(workspace?.urls, 'bound paper urls').to.deep.equal(paperClientUrls(tid.toHexString(), true, startAt));
         expect(handler.response.body).not.to.have.property('pdict');
         expect(handler.response.body.workspaceProblems, 'paper workspaceProblems').to.have.property(String(PROBLEM_PID));
         expect(handler.response.template, 'paper template').to.equal('exam_paper.html');
@@ -1904,11 +2262,12 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             ...runningWindow(),
             allowSubmitByKind: true,
         });
-        const openHandler = bindPaper(makeUser(CLIENT_UID), openDoc, attendedStatus());
+        const startAt = at(-HOUR / 2);
+        const openHandler = bindPaper(makeUser(CLIENT_UID), openDoc, { attend: 1, startAt });
         await openHandler.get({ domainId: DOMAIN });
         const openWorkspace = readWorkspace(openHandler.response.body);
         expect(openWorkspace?.paper?.submitByKind, 'submit by kind enabled').to.equal(true);
-        expect(openWorkspace?.urls?.lockKind, 'lock kind url').to.equal(`/paper/${openTid.toHexString()}/lock-kind`);
+        expect(openWorkspace?.urls?.lockKind, 'lock kind url').to.equal(`/paper/${openTid}/lock-kind?examAttempt=${startAt.getTime()}.0`);
     });
 
     it('leaves lockKind empty when the paper does not submit by kind', async () => {
@@ -2018,6 +2377,47 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
 
     it('exports projectAndAbsolutizeStudentPdict for homework workspace reuse', () => {
         expect(typeof paperModule.projectAndAbsolutizeStudentPdict, 'paper export').to.equal('function');
+    });
+
+    it('routes issued reference images through the exam question and tid even when the shell has no attachments', () => {
+        const tid = new ObjectId();
+        const client = bindPaper(makeUser(CLIENT_UID), makeContest({ docId: tid, rule: 'exam', ...runningWindow() }), attendedStatus());
+        const project = paperModule.projectAndAbsolutizeStudentPdict as typeof import('../src/handler/paper').projectAndAbsolutizeStudentPdict;
+        const pdoc = { ...statementProblem(), pid: 'P5020', additional_file: [], problemKind: 'single',
+            config: { type: 'objective', answers: { main: [SECRET_ANSWER, 100] } } };
+        const url = `/p/${PROBLEM_PID}/file/figure.png?tid=${tid}&issued=1`;
+        const old = '![图](file://figure.png) ![图](/p/P5019/file/figure.png) ![图](/d/system/p/P5019/file/figure.png?tid=old#figure)';
+        const views = new Map([[PROBLEM_PID, {
+            displayPid: 'P5019', title: '原卷', kind: 'single' as const,
+            view: { content: old, questions: [{ key: 'main', kind: 'single' as const, score: 100,
+                prompt: '![图](./P5019/file/figure.png)', choices: ['![图](file://figure.png)', '无'] }] },
+        }]]);
+        const docs = project(client, { [PROBLEM_PID]: pdoc }, tid, false, views);
+        expect(docs[PROBLEM_PID].content).to.equal(`![图](${url}) ![图](${url}) ![图](${url}#figure)`);
+        expect(docs[PROBLEM_PID].config).to.have.nested.property('questions[0].prompt', `![图](${url})`);
+        expect(docs[PROBLEM_PID].config).to.have.nested.property('options.main[0]', `![图](${url})`);
+        expect(JSON.stringify(docs)).not.to.include(SECRET_ANSWER);
+        expect(views.get(PROBLEM_PID)?.view.content).to.equal(old);
+    });
+
+    it('preserves quoted and encoded file names in a bilingual issued exam statement', () => {
+        const tid = new ObjectId();
+        const client = bindPaper(makeUser(CLIENT_UID), makeContest({ docId: tid, rule: 'exam', ...runningWindow() }), attendedStatus());
+        const project = paperModule.projectAndAbsolutizeStudentPdict as typeof import('../src/handler/paper').projectAndAbsolutizeStudentPdict;
+        const file = '%E5%9B%BE%20%281%29%20%23%2520.png';
+        const content = JSON.stringify({
+            zh: `<img src="https://school.example/p/P5019/file/${file}?width=80&tid=old">`,
+            en: `![chart](file://${file} "sample")\n![other](/d/other/p/P5019/file/${file})`,
+        });
+        const views = new Map([[PROBLEM_PID, {
+            displayPid: 'P5019', title: '原卷', kind: 'programming' as const, origins: ['https://school.example'], view: { content },
+        }]]);
+        const docs = project(client, { [PROBLEM_PID]: { ...statementProblem() } }, tid, false, views);
+        const path = `/p/${PROBLEM_PID}/file/${file}`;
+        expect(JSON.parse(String(docs[PROBLEM_PID].content))).to.deep.equal({
+            zh: `<img src="${path}?width=80&tid=${tid}&issued=1">`,
+            en: `![chart](${path}?tid=${tid}&issued=1 "sample")\n![other](/d/other/p/P5019/file/${file})`,
+        });
     });
 
     it('renders a locked browser workspace for a client-required acm get', async () => {

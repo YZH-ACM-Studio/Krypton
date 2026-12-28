@@ -50,6 +50,8 @@ interface ClockDoc {
 interface StatusDoc {
     attend?: number;
     startAt?: Date | null;
+    issuedPaperPids?: number[];
+    issuedStatements?: Record<number, string>;
 }
 
 interface ProblemFixture {
@@ -357,6 +359,7 @@ const contestStub = {
     isOngoing,
     async attend(domainId: string, id: ObjectId, uid: number) {
         attendCalls.push({ domainId, tid: id, uid });
+        status = { ...status, attend: 1 };
         trace.push('attend');
     },
     async updateStatus(domainId: string, id: ObjectId, uid: number, rid: ObjectId, pid: number) {
@@ -383,6 +386,7 @@ const paperDraftStub = {
         }));
     },
     async upsertDraft(domainId: string, id: ObjectId, pid: number, uid: number, payload: unknown) {
+        trace.push('save');
         const record = asRecord(payload);
         upsertCalls.push({
             domainId,
@@ -536,6 +540,29 @@ const draftDb = {
 
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+    if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === '../model/record') return { default: { coll: { findOne: async () => null } } };
+        if (request === '../model/paper-draft') return { coll: { findOne: async () => draftRows[0] ?? null } };
+        if (request === './issued-paper') {
+            return { captureIssuedStatements: async (_doc: unknown, pids: number[]) => Object.fromEntries(pids.map((pid) => [pid, `v-${pid}`])) };
+        }
+        if (request === '../model/document') {
+            return {
+                TYPE_CONTEST: 30,
+                get: async () => current,
+                collStatus: {
+                    async findOne() { return status; },
+                    async updateOne(filter: Record<string, unknown>, { $set }: { $set: StatusDoc }) {
+                        expect(filter).to.include({ domainId: DOMAIN, docId: tid, uid: UID, attend: 1 });
+                        expect(status.attend).to.equal(1);
+                        trace.push('start');
+                        status = { ...status, ...$set };
+                        return { matchedCount: 1 };
+                    },
+                },
+            };
+        }
+    }
     if (sameFile(parent?.filename, workspacePath)) {
         const stub = workspaceStub(request);
         if (stub) return stub;
@@ -798,6 +825,42 @@ describe('homework kind submit', { concurrency: false, timeout: 60_000 }, () => 
         const error = errorView(await catchError(() => handler.post(FORGED_DOMAIN, tid, 'single')));
         expect(error).to.deep.equal({ name: 'ValidationError', field: 'tid', text: CLOSED_MESSAGE });
         expectNoWrites();
+    });
+
+    it('binds the first homework save to its issued statements before accepting the answers', async () => {
+        const save = await handlerFor('homework_draft_upsert');
+        await save.post(FORGED_DOMAIN, tid, 11, JSON.stringify({ choice: 'B' }));
+        expect(status.issuedPaperPids).to.deep.equal(current!.pids);
+        expect(status.issuedStatements).to.have.property('11', 'v-11');
+        expect(trace.indexOf('start')).to.be.lessThan(trace.indexOf('save'));
+        draftRows = [{ pid: 11, answers: { choice: 'B' }, submittedAnswers: null, updatedAt: new Date() }];
+        const submit = await handlerFor('homework_submit_kind');
+        await submit.post(FORGED_DOMAIN, tid, 'single');
+        expect(trace.filter((item) => item === 'start')).to.have.length(1);
+        expect(recordAdds).to.have.length(1);
+    });
+
+    it('starts an unclocked homework before its first formal kind submission', async () => {
+        status = { attend: 0 };
+        draftRows = [{ pid: 11, answers: { choice: 'B' }, submittedAnswers: null, updatedAt: new Date() }];
+        const handler = await handlerFor('homework_submit_kind');
+        await handler.post(FORGED_DOMAIN, tid, 'single');
+        expect(status.startAt).to.be.instanceOf(Date);
+        expect(status.issuedStatements).to.equal(undefined);
+        expect(trace.indexOf('attend')).to.be.lessThan(trace.indexOf('start'));
+        expect(trace.indexOf('start')).to.be.lessThan(trace.indexOf('record'));
+        expect(recordAdds).to.have.length(1);
+    });
+
+    it('keeps unjoined homework drafts and empty submissions from starting an attempt', async () => {
+        status = { attend: 0 };
+        const save = await handlerFor('homework_draft_upsert');
+        const failure = errorView(await catchError(() => save.post(FORGED_DOMAIN, tid, 11, JSON.stringify({ choice: 'B' }))));
+        expect(failure).to.include({ name: 'ValidationError', field: 'tid' });
+        const submit = await handlerFor('homework_submit_kind');
+        await submit.post(FORGED_DOMAIN, tid, 'single');
+        expectNoWrites();
+        expect(status).to.deep.equal({ attend: 0 });
     });
 
     it('submits only the changed single-choice draft and stores those answers', async () => {

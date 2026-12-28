@@ -150,9 +150,11 @@ installStub('../src/model/teach-collaborator.ts', {
     },
 });
 // Reference projection uses the pure self-check helpers, never its judging or storage models.
-for (const name of ['document', 'problem-access', 'record', 'setting', 'storage', 'system', 'user']) {
+for (const name of ['document', 'problem-access', 'record', 'setting', 'storage', 'user']) {
     installStub(`../src/model/${name}.ts`, {});
 }
+installStub('../src/model/system.ts', { __esModule: true, default: { get: () => 'https://oj.example/' } });
+installStub('../src/model/domain.ts', { __esModule: true, default: { get: async () => ({ _id: domainId }) } });
 installStub('../src/model/contest.ts', {
     RULES: {
         acm: {},
@@ -955,6 +957,23 @@ describe('teach paper export', { concurrency: false }, () => {
             expect(item.statement).to.equal(`![图](${base}/a.bmp?type=additional_file) ![图](${base}/b.png)\n${literals}`);
             expect(item.options).to.deep.equal(['file:///tmp/a 或 file://abc', `![图](${base}/c.png)`, `![图](${base}/d.png)`]);
         }
+    });
+
+    it('uses the path-domain paper route for trusted absolute images in a statement and its choices', async () => {
+        const tid = putContest({ rule: 'homework', pids: [singleDocId], score: { [singleDocId]: 2 } });
+        const link = `https://oj.example/d/${domainId}/p/P5019/file/`;
+        const foreign = '![图](https://foreign.example/p/P5019/file/c.png)';
+        putProblem(singleDocId, {
+            pid: 'P5019',
+            problemKind: 'single',
+            content: `<img src = "${link}a.png" alt="示意图">`,
+            config: objective({ options: [`![图](${link}b.png (标题))`, foreign], answerIndex: 0 }),
+        });
+        const paper = await openPaper(homeworkOwner(), 'homework', tid.toHexString(), true, false, {}, true);
+        const item = paper.sections[0].items[0];
+        const prefix = `/d/${domainId}/teach/homework/${tid}/paper/${singleDocId}/file/`;
+        expect(item.statement).to.equal(`<img src = "${prefix}a.png" alt="示意图">`);
+        expect(item.options).to.deep.equal([`![图](${prefix}b.png (标题))`, foreign]);
     });
 
     it('rewrites every file link in a statement', async () => {

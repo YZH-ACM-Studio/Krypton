@@ -969,6 +969,8 @@ export interface ContestStat extends Record<string, any> {
     examAttemptsUsed?: number;
     /** Exam-rule journal floor. Minted at start/retake; older Record ids must not re-enter journal. */
     examJournalAfter?: ObjectId;
+    /** Cleared only after the previous attempt's drafts have been removed. Retry through the start route. */
+    examDraftsClearing?: true;
 }
 
 export interface ScoreboardConfig {

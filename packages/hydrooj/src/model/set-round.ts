@@ -15,7 +15,7 @@ import { parseProblemConfigObject } from '../lib/problem-config';
 import { gradeSetAnswer, validateSetAnswerPrecheck } from '../lib/set-answer-grading';
 import { setValidationError } from '../lib/set-config-error';
 import { judgedSetAttempts, answersWithManualGrades, setRecordAcceptedAt } from '../lib/set-judged-attempts';
-import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { judgedProblemIds, loadPaperProblemFacts, loadSetProblemFacts } from '../lib/set-paper-facts';
 import { setProblemFact } from '../lib/set-problem-fact';
 import type { SetResultVisibility } from '../lib/set-result-visibility';
@@ -137,9 +137,7 @@ function deny(code: string): never {
     throw setValidationError('round', setRoundMessage(code));
 }
 
-export function participantKey(uid: number, contestTeamId?: ObjectId | null): string {
-    return contestTeamId ? `t:${contestTeamId.toHexString()}` : `u:${uid}`;
-}
+export { participantKey };
 
 export function scoringRoundPapers(domainId: string, tid: ObjectId, ids: ObjectId[]) {
     return rounds.find({ domainId, tid, _id: { $in: ids } })

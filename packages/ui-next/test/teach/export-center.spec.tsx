@@ -146,6 +146,56 @@ describe('unified workbench export', () => {
     expect(response.exportedAt).toBe(later);
   });
 
+  it.each([20, 52])('stops the whole legacy ZIP when student %i retakes between the Word and Excel reads', async (uid) => {
+    const p = payload();
+    p.container.rule = 'exam';
+    p.container.setCodePolicy = null;
+    const selection = result(scored, Array.from({ length: 33 }, (_, i) => i + 20));
+    serve.mockImplementation((req) => {
+      if (req.kind === 'preview') throw new Error('Unexpected preview');
+      const data = result(req, req.uids);
+      for (const row of data.students) {
+        row.roundNo = req.kind === 'grades' && row.uid === uid ? 2 : 1;
+        row.state = 'closed';
+      }
+      return Response.json({ ...data, students: data.students.reverse() });
+    });
+    await expect(downloadTeachingFiles(p, all, { kind: 'individual', data: selection }, [], vi.fn()))
+      .rejects.toThrow(/作答轮次.*变化/);
+    expect(requests.map((req) => req.kind === 'preview' ? req.kind : [req.kind, req.round, req.uids?.length])).toEqual([
+      ['papers', 'latest', 32], ['papers', 'latest', 1], ['grades', 'scored', 33],
+    ]);
+    expect(buildXlsx).not.toHaveBeenCalled();
+    expect(buildZipBlob).not.toHaveBeenCalled();
+    expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('allows a configured exam to have a newer Word round than its scoring round', async () => {
+    const p = payload();
+    p.container.rule = 'exam';
+    await downloadTeachingFiles(p, all, selected, [], vi.fn());
+    expect(requests.map((req) => req.kind)).toEqual(['papers', 'grades']);
+    expect(vi.mocked(buildXlsx).mock.calls[0][0][0].rows[1][4]).toBe(1);
+    expect(downloadBlob).toHaveBeenCalledOnce();
+  });
+
+  it('matches legacy Word and Excel rounds per student including unstarted students', async () => {
+    const p = payload();
+    p.container.rule = 'exam';
+    p.container.setCodePolicy = null;
+    serve.mockImplementation((req) => {
+      if (req.kind === 'preview') throw new Error('Unexpected preview');
+      const data = result(req, req.uids);
+      data.students[0].roundNo = 1;
+      data.students[1].roundNo = 2;
+      if (req.kind === 'grades') data.students.reverse();
+      return Response.json(data);
+    });
+    await downloadTeachingFiles(p, all, selected, [], vi.fn());
+    expect(vi.mocked(buildXlsx).mock.calls[0][0][0].rows.slice(1).map((row) => row[4])).toEqual([1, 2, null]);
+    expect(downloadBlob).toHaveBeenCalledOnce();
+  });
+
   it('checks actual participation, rule and explicit permissions', async () => {
     const p = payload();
     expect(individualScores(p)).toBe(true);

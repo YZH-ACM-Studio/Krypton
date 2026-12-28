@@ -2,9 +2,9 @@ import {
     examPaperDurationMs, hasTeachPaperScores, isExamPaperDrawEnabled, isPlainObject, normalizeExamPaperPids, resolveExamPaperPids,
     STATUS, type ExamPaperStatusClock,
 } from '@hydrooj/common';
-import type { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
-import { localizedErrorText, ValidationError } from '../error';
+import type { ObjectId } from 'mongodb';
+import { ContestNotLiveError, localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 
@@ -21,6 +21,29 @@ export function legacyOfficialRecordFilter(tid: ObjectId) {
         setPractice: { $exists: false }, setPracticePretest: { $exists: false }, input: { $exists: false },
         hackTarget: { $exists: false }, scoreCancellation: { $exists: false },
     };
+}
+
+// A zero score alone is also present on an empty status. A per-question detail, even worth zero, is evidence.
+export const legacyStatusAnswerEvidence = [
+    { paperFinalizedAt: { $exists: true } }, { 'journal.0': { $exists: true } },
+    { detail: { $exists: true, $nin: [null, {}] } },
+    { score: { $exists: true, $nin: [null, 0] } }, { penaltyScore: { $exists: true, $nin: [null, 0] } },
+];
+
+/** Saved answers and queued submissions can predate the first status journal entry. */
+export async function hasLegacyAnswer(tdoc: Tdoc, uid: number | { $nin: number[] }) {
+    const { domainId, docId: tid } = tdoc;
+    const scope = { domainId, uid, pid: { $in: tdoc.pids } };
+    const options = { projection: { _id: 1 } };
+    const { default: record } = require('../model/record') as typeof import('../model/record');
+    const [submission, draft] = await Promise.all([
+        record.coll.findOne({ ...scope, ...legacyOfficialRecordFilter(tid) }, options),
+        tdoc.rule === 'homework' || tdoc.rule === 'exam'
+            ? (require('../model/paper-draft') as typeof import('../model/paper-draft')).coll.findOne({
+                ...scope, tid, answers: { $exists: true },
+            }, options) : null,
+    ]);
+    return Boolean(submission || draft);
 }
 
 /** Direct entry can serve the full statement before the participant visits the problem list. */
@@ -90,18 +113,28 @@ async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number) {
     if (!live || !hasIndividualPaper(live) || live.rule !== tdoc.rule || live.pids.join(',') !== tdoc.pids.join(',')) {
         throw new ValidationError('pids', null, localizedErrorText`试卷已修改，请刷新后重新进入。`);
     }
-    const issued = await captureLegacyPaper(domainId, live, live.pids);
-    const startAt = new Date();
+    const checkedStart = () => {
+        const now = new Date();
+        const open = live.beginAt <= now && now < live.endAt;
+        if (!open) throw new ContestNotLiveError(domainId, tdoc.docId);
+        return now;
+    };
+    checkedStart();
     const scope = { domainId, docType: document.TYPE_CONTEST, docId: tdoc.docId, uid, attend: 1 };
     const unstarted = { ...scope, startAt: null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false } };
-    const result = await document.collStatus.updateOne(
-        { ...unstarted, 'journal.0': { $exists: false } },
-        { $set: { startAt, ...issued } },
-    );
-    if (result.matchedCount === 1) return { startAt, wroteStart: true };
-    // Some untimed attempts already have submissions before the first list visit. Their original edition is unknown.
+    const previousAnswer = await hasLegacyAnswer(live, uid);
+    if (!previousAnswer) {
+        const issued = await captureLegacyPaper(domainId, live, live.pids);
+        const startAt = checkedStart();
+        const result = await document.collStatus.updateOne(
+            { ...unstarted, $nor: legacyStatusAnswerEvidence }, { $set: { startAt, ...issued } },
+        );
+        if (result.matchedCount === 1) return { startAt, wroteStart: true };
+    }
+    // A pre-existing answer has no provable statement edition. Retain only its visit time.
+    const startAt = checkedStart();
     const resumed = await document.collStatus.updateOne(
-        { ...unstarted, 'journal.0': { $exists: true } }, { $set: { startAt } },
+        { ...unstarted, ...(previousAnswer ? {} : { $or: legacyStatusAnswerEvidence }) }, { $set: { startAt } },
     );
     if (resumed.matchedCount === 1) return { startAt, wroteStart: true };
     const current = await document.collStatus.findOne(scope, { projection: { startAt: 1 } });

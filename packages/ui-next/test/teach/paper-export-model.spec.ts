@@ -501,6 +501,35 @@ describe('paperDocxBlocks', () => {
     }
   });
 
+  it('embeds HTML and Markdown images through one issued path, including choices and excluding code', async () => {
+    const url = `/teach/exam/123/paper/21/edition/${'b'.repeat(64)}/file/figure%20(1).png`;
+    const html = `<IMG data-src="ignored" alt="A > B" SRC = '${url}' />`;
+    const paper = homeworkPaper(false);
+    const question = paper.sections[1].items[0];
+    question.statement = JSON.stringify({ zh: `看图${html}。\n\n\`<img src="literal">\`\n\n~~~html\n<img src="code">\n~~~` });
+    question.options = [`![图](${url} (示意图))`, `<img src="${url}">`, '无图'];
+    const fetch = vi.fn(async () => new Response(PNG, { headers: { 'Content-Type': 'image/png' } }));
+    vi.stubGlobal('fetch', fetch);
+    vi.stubGlobal('createImageBitmap', async () => ({ width: 1, height: 1, close() {} }));
+    const blocks = await renderBlocks(paper);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({ credentials: 'same-origin' }));
+    expect(blocks.filter((block) => block.kind === 'image')).toHaveLength(3);
+    const text = blocks.map(blockText).join('');
+    expect(text).toContain('C. 无图');
+    expect(text).toContain('<img src="literal">');
+    expect(text).toContain('<img src="code">');
+    expect(text).not.toContain('figure%20');
+  });
+
+  it('checks the issued image version for HTML src in a language map', async () => {
+    const url = '/teach/exam/123/paper/71/edition/unverified/file/diagram.png';
+    const statement = JSON.stringify({ en: 'irrelevant', zh: `<img title="图" src="${url}">` });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 409 })));
+    await expect(paperStatementDocxBlocks([statement])).rejects.toThrow('第 1 份题面的原卷图片已变更或缺少版本信息');
+    expect(globalThis.fetch).toHaveBeenCalledWith(url, expect.objectContaining({ credentials: 'same-origin' }));
+  });
+
   it.each(['image/webp', 'image/bmp'])('embeds %s once as PNG across multiple statements', async (mime) => {
     const { bitmap, canvas, drawImage, decode } = installCanvasImage(`${mime}; charset=binary`, (done) => {
       done(new Blob([PNG.slice()], { type: 'image/png' }));

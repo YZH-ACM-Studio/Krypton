@@ -318,6 +318,15 @@ function clientOnly(): ActionView {
 }
 
 function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): ActionView {
+  if (ws.locked?.reason === 'retry_retake') {
+    return {
+      tone: 'warning',
+      status: '补考',
+      headline: '补考准备未完成',
+      sentence: '本轮已开始计时，重试会保留原试卷和截止时间。',
+      buttons: [{ label: '继续准备本轮', variant: 'primary', onClick: handlers.onStartNow, disabled: !ws.action.canStart }],
+    };
+  }
   const answered = countPair(ws.totals.answered, ws.totals.problemCount);
   if (ws.phase === 'upcoming') {
     const minutes = ws.window.durationMinutes;

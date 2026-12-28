@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { after, beforeEach, describe, it } from 'node:test';
-import { PRIV } from '@hydrooj/common';
+import { PRIV, type TeachExportProblem } from '@hydrooj/common';
 import { route } from '@hydrooj/framework/decorators';
 import { Types } from '@hydrooj/framework/validator';
 import { ObjectId } from 'mongodb';
@@ -27,6 +27,7 @@ const downloads: string[] = [];
 const editions: string[] = [];
 let storedEtag = 'original';
 let active = true;
+let archived: { _id: string; statement: string; options: string[] } | undefined;
 
 const cache = new Map<string, NodeModule | undefined>();
 function stub(path: string, exports: unknown) {
@@ -60,8 +61,18 @@ stub('model/problem', { __esModule: true, default: {
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
 stub('model/oplog', { log: async () => undefined });
 stub('model/schedule', {});
-stub('model/system', {});
-stub('service/db', { __esModule: true, default: { collection: () => ({
+stub('model/system', { __esModule: true, default: { get: (key: string) => key === 'server.url' ? 'https://oj.example/' : undefined } });
+stub('model/domain', { __esModule: true, default: {
+    get: async (domain: string) => ({ _id: domain, host: ['course.example:8443'] }),
+} });
+stub('service/db', { __esModule: true, default: { collection: (name: string) => name === 'contest.issuedStatements' ? {
+    find(query: { domainId: string; tid: ObjectId; _id: { $in: string[] } }) {
+        assert.equal(query.domainId, domainId);
+        assert.equal(query.tid, id);
+        assert.deepEqual(query._id.$in, [archived?._id]);
+        return { toArray: async () => [archived] };
+    },
+} : ({
     find(query: { path: { $in: string[] }; autoDelete: null }) {
         assert.equal(query.autoDelete, null);
         return { toArray: async () => query.path.$in.map((path) => ({ path, etag: storedEtag })) };
@@ -96,6 +107,21 @@ async function capture() {
         assert.doesNotMatch(statement, /original|library/);
         return match[1];
     });
+}
+
+async function oldWordExport(statement: string, options: string[]) {
+    const { restoreIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+    const doc = { domainId, tid: id, pid: 1, kind: 'single', title: '原题', displayPid: 'P501', statement, options };
+    const version = createHash('sha256').update(JSON.stringify(Object.values(doc))).digest('hex');
+    archived = { ...doc, _id: version };
+    const problem: TeachExportProblem = {
+        pid: 1, kind: 'single', title: '现题', score: 5, maxScore: 5, status: 'answered',
+        paper: { statement: '', options: null, answer: 'A', submissions: [] },
+    };
+    await restoreIssuedStatements(container as Tdoc, [{ issuedStatements: { 1: version }, problems: [problem] }]);
+    assert.deepEqual(archived, { ...doc, _id: version });
+    assert.equal(problem.paper?.statementSource, 'issued');
+    return problem.paper!;
 }
 async function download(params: Record<string, string> = {}, domain = domainId) {
     const entry = routeNamed(params.edition ? 'teach_issued_paper_file' : 'teach_paper_file');
@@ -152,6 +178,106 @@ describe('teacher paper attachments', () => {
         const [local, ref] = await capture();
         await download({ edition: local, filename: localFile.name });
         await download({ edition: ref, pid: '2', filename: libraryFile.name });
+    });
+    it('binds a parenthesized Markdown title separately from parentheses inside the filename', async () => {
+        localFile.name = '图 (1).png';
+        statements = ['![图](file://图 (1).png (示意图))', '![图](file://figure.webp (示意图))'];
+        const [local, ref] = await capture();
+        await download({ edition: local, filename: localFile.name });
+        await download({ edition: ref, pid: '2', filename: libraryFile.name });
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
+    it('binds legacy bare attachments inside parentheses without absorbing the closing delimiter', async () => {
+        localFile.name = '图(1).png';
+        statements = ['看图 (file://图(1).png)', initialStatements[1]];
+        const [edition] = await capture();
+        await download({ edition, filename: localFile.name });
+        assert.deepEqual(downloads, ['issued-blob']);
+    });
+    it('binds quoted Markdown titles and HTML src within each language before JSON serialization', async () => {
+        statements = [
+            JSON.stringify({ zh: '![图](file://图.png "示意图")', en: '<img alt="Figure" src="file://图.png">' }),
+            JSON.stringify({ en: '![B](file://figure.webp "Figure")', zh: '<img src="file://figure.webp" alt="题图">' }),
+        ];
+        const papers = await loadExportProblems(container as Tdoc, [1, 2], true, true);
+        for (const [pid, item] of papers) {
+            const versions = [...item.statement.matchAll(/\/edition\/([a-f0-9]{64})\/file\//g)].map((match) => match[1]);
+            assert.equal(versions.length, 2, item.statement);
+            assert.equal(versions[0], versions[1]);
+            assert.deepEqual(JSON.parse(item.statement.replaceAll(`/teach/exam/${id}/paper/${pid}/edition/${versions[0]}/file/`, 'file://')),
+                JSON.parse(statements[pid - 1]));
+            await download({ edition: versions[0], pid: String(pid), filename: pid === 1 ? localFile.name : libraryFile.name });
+        }
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
+    it('routes trusted absolute bank links through issued attachments and leaves foreign URLs untouched', async () => {
+        const foreign = [
+            '![外部](https://oj.example.invalid/d/course/p/P501/file/图.png)',
+            '![其他端口](https://oj.example:8443/d/course/p/P501/file/图.png)',
+            '![其他域](https://oj.example/d/other/p/P501/file/图.png)',
+            '<img src="https://other.example/p/1/file/图.png">',
+        ].join('\n');
+        statements = [
+            `![图](https://oj.example/d/course/p/P501/file/图.png?type=additional_file#view)\n${foreign}`,
+            '<IMG alt="题图" SRC = "https://course.example:8443/p/2/file/figure.webp">',
+        ];
+        const papers = await loadExportProblems(container as Tdoc, [1, 2], true, true);
+        const [local, ref] = await capture();
+        assert.equal(papers.get(1)?.statement,
+            `![图](/teach/exam/${id}/paper/1/edition/${local}/file/图.png?type=additional_file#view)\n${foreign}`);
+        assert.equal(papers.get(2)?.statement,
+            `<IMG alt="题图" SRC = "/teach/exam/${id}/paper/2/edition/${ref}/file/figure.webp">`);
+        await download({ edition: local });
+        await download({ edition: ref, pid: '2', filename: libraryFile.name });
+        storedEtag = 'replaced';
+        await assert.rejects(download({ edition: ref, pid: '2', filename: libraryFile.name }), ProblemStructureConflictError);
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
+    it('routes protocol-relative images only for configured sites and does not reinterpret code examples', async () => {
+        const literals = [
+            '![站外](//other.example/d/course/p/P501/file/图.png)',
+            '![无关协议](ftp://oj.example/d/course/p/P501/file/图.png)',
+            '`<img src="//oj.example/p/1/file/图.png">`',
+            '~~~html\n<img src="//oj.example/p/1/file/图.png">\n~~~',
+        ].join('\n');
+        statements = [
+            `![图](//oj.example/d/course/p/P501/file/图.png)\n${literals}`,
+            '<img src=//course.example:8443/p/2/file/figure.webp?type=additional_file>',
+        ];
+        const papers = await loadExportProblems(container as Tdoc, [1, 2], true, true);
+        const [local, ref] = await capture();
+        assert.equal(papers.get(1)?.statement, `![图](/teach/exam/${id}/paper/1/edition/${local}/file/图.png)\n${literals}`);
+        assert.equal(papers.get(2)?.statement,
+            `<img src=/teach/exam/${id}/paper/2/edition/${ref}/file/figure.webp?type=additional_file>`);
+        await download({ edition: local });
+        await download({ edition: ref, pid: '2', filename: libraryFile.name });
+    });
+    it('keeps old unbound bank images off the live file route without altering the archive', async () => {
+        const absolute = 'https://oj.example/d/course/p/P501/file/图.png';
+        const other = '<img src="https://outside.example/d/course/p/P501/file/图.png">';
+        const base = `/teach/exam/${id}/paper/1/`;
+        const current = `${base}file/图.png`;
+        const statement = JSON.stringify({ zh: `<img src="${absolute}">\n${other}`, en: `![A](${current})` });
+        const paper = await oldWordExport(statement, ['![选择](/p/P501/file/图.png "题图")', '无']);
+        const denied = `${base}edition/unverified/file/图.png`;
+        assert.deepEqual(JSON.parse(paper.statement), { zh: `<img src="${denied}">\n${other}`, en: `![A](${denied})` });
+        assert.deepEqual(paper.options, [`![选择](${denied} "题图")`, '无']);
+        assert.deepEqual(reads, []);
+        await assert.rejects(download({ edition: 'unverified' }), ProblemStructureConflictError);
+        assert.deepEqual(downloads, []);
+    });
+    it('uses an existing old catalog edition for another occurrence of the same original image', async () => {
+        const version = createHash('sha256').update(JSON.stringify([domainId, 1, localFile.name, 'original'])).digest('hex');
+        const old = `/teach/exam/${id}/paper/1/edition/${version}/file/图.png`;
+        const cited = `![题图](${old} (图示))`;
+        const paper = await oldWordExport('<img src="/d/course/p/1/file/图.png#figure">', [cited, '无']);
+        assert.equal(paper.statement, `<img src="${old}#figure">`);
+        assert.deepEqual(paper.options, [cited, '无']);
+        assert.deepEqual(reads, []);
+        await download({ edition: version });
+        storedEtag = 'replaced';
+        await assert.rejects(download({ edition: version }), ProblemStructureConflictError);
+        assert.deepEqual(downloads, ['issued-blob']);
     });
     it('pins the actual storage version on a legacy clone and still rejects later replacement', async () => {
         storedEtag = 'clone-object';

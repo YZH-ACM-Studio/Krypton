@@ -48,7 +48,7 @@ import { FileInfo, type ProblemDict, ScoreboardConfig, ScoreboardRow, Tdoc } fro
 import { scoreboardLockView } from '../lib/contest-scoreboard-live';
 import { openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
 import type { IssuedViews } from '../lib/issued-paper';
-import { workspaceEdition } from '../lib/issued-workspace';
+import { issuedProblemOrder, legacyWorkspacePaper, workspaceEdition } from '../lib/issued-workspace';
 import {
     concealHomeworkObjectiveFromStudent,
     loadHomeworkProblemKinds,
@@ -65,7 +65,7 @@ import {
 import { storedSetConfigOrNull } from '../lib/set-publication';
 import { canUseSetCapability } from '../lib/set-permissions';
 import { assertSetPreviewWindow } from '../lib/set-participation-access';
-import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
+import { currentSetProblemPids, legacyProblemTitles, projectCurrentSetTdoc, projectIssuedTitles } from '../lib/set-problem-access';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
@@ -593,6 +593,11 @@ async function contestWorkspaceFields(
         }
         const edition = mode === 'preview' ? { pids: statementPids, views: undefined }
             : await workspaceEdition(handler.tdoc, handler.user._id, handler.tsdoc, official?.round, statementPids);
+        if (!configured && edition.views) {
+            handler.response.body.tdoc = { ...handler.response.body.tdoc, pids: edition.pids };
+            handler.response.body.pids = edition.pids;
+            handler.response.body.pdict = projectIssuedTitles(handler.response.body.pdict, edition.views);
+        }
         const loaded = await loadContestStatements(handler, authoritativeDomainId, handler.tdoc, edition.pids, edition.views);
         rows = loaded.problems;
         workspaceProblems = loaded.workspaceProblems;
@@ -1241,7 +1246,9 @@ export class ContestDetailBaseHandler extends Handler {
     async after(_domainId: string, tid: ObjectId) {
         if (!tid || !this.tdoc || this.tdoc.rule === 'homework') return;
         if (this.request.json || !this.response.template) return;
-        const pdoc = 'pdoc' in this ? (this as any).pdoc : {};
+        const projected = this.response.body.raw ?? this.response.body;
+        const pdoc = projected.pdoc ?? ('pdoc' in this ? (this as any).pdoc : {});
+        const navPids = projected.tdoc?.pids ?? this.tdoc.pids;
         this.response.body.overrideNav = [
             {
                 name: 'contest_main',
@@ -1275,7 +1282,7 @@ export class ContestDetailBaseHandler extends Handler {
             },
             {
                 name: 'problem_detail',
-                displayName: `${getAlphabeticId(this.tdoc.pids.indexOf(pdoc.docId))}. ${pdoc.title}`,
+                displayName: `${getAlphabeticId(navPids.indexOf(pdoc.docId))}. ${pdoc.title}`,
                 args: { query: { tid }, pid: pdoc.docId, prefix: 'contest_detail_problem' },
                 checker: () => 'pdoc' in this,
             },
@@ -1717,9 +1724,18 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
         this.response.template = 'contest_problemlist.html';
         this.response.body.showScore = Object.values(this.tdoc.score || {}).some((i) => i && i !== 100);
         if (!this.tsdoc) return;
-        if (!this.tdoc.setConfig && this.tdoc.rule !== 'exam' && this.tsdoc.attend && !this.tsdoc.startAt && contest.isOngoing(this.tdoc)) {
-            const { startAt } = await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
-            this.tsdoc.startAt = startAt;
+        if (!canManageContest && !this.staffSchoolContestView && !this.teachAccess?.canView && this.tsdoc.attend) {
+            if (!this.tdoc.setConfig && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt && contest.isOngoing(this.tdoc)) {
+                const { startAt } = await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
+                this.tsdoc.startAt = startAt;
+            }
+            const paper = await legacyWorkspacePaper(this.tdoc, this.user._id, this.tsdoc);
+            if (paper) {
+                const pids = issuedProblemOrder(paper, this.response.body.visiblePids);
+                this.response.body.visiblePids = pids;
+                this.response.body.tdoc = { ...studentTdoc, pids };
+                this.response.body.pdict = await legacyProblemTitles(this.tdoc, paper, pids, pdict);
+            }
         }
         this.response.body.tsdoc = this.tsdocAsPublic();
         const teamMode = contest.getParticipationMode(this.tdoc) === 'team';
@@ -3456,10 +3472,12 @@ export class ContestFileDownloadHandler extends ContestDetailBaseHandler {
         }
         const published = type === 'private' ? this.tdoc.privateFiles : this.tdoc.files;
         if (!(published || []).some((file) => file.name === filename)) throw localizeError(new NotFoundError(filename), 'Resource {0} not found.', filename);
-        if (type === 'private' && !this.teachAccess?.canView && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+        if (type === 'private' && !this.user.own(this.tdoc) && !this.teachAccess?.canView && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
             if (!this.tsdoc?.attend) throw new ContestNotAttendedError(authoritativeDomainId, tid);
-            if (!contest.isOngoing(this.tdoc) && !contest.isDone(this.tdoc)) throw new ContestNotLiveError(authoritativeDomainId, tid);
-            if (!storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt) {
+            const ongoing = contest.isOngoing(this.tdoc);
+            if (!ongoing && !contest.isDone(this.tdoc)) throw new ContestNotLiveError(authoritativeDomainId, tid);
+            if (ongoing && !storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt
+                && !this.staffSchoolContestView && !canManageWorkspaceContainer(this.user, this.tdoc)) {
                 await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
             }
         }

@@ -32,7 +32,8 @@ import {
     type TeachActor,
 } from '../lib/teach-permissions';
 import { studentContestProblemPids, type ExamPaperStatusClock } from '../lib/exam-paper';
-import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
+import { currentSetProblemPids, legacyProblemTitles, projectCurrentSetTdoc } from '../lib/set-problem-access';
+import { issuedProblemOrder, legacyWorkspacePaper } from '../lib/issued-workspace';
 import { assertSetParticipation } from '../lib/set-participation-access';
 import { hintOverrideFor } from '../lib/set-hint-overrides';
 import { isJudgedSetStatus } from '../lib/set-judged-attempts';
@@ -772,10 +773,13 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         else if (q.uid === this.user._id) {
             q = { $or: [{ contest: { $exists: false }, virtualAttemptId: { $exists: false } }, { virtualAttemptId: { $exists: true } }], uid: this.user._id };
         }
+        const canManageContest = !!tdoc && (Boolean(mainContestAccess?.canView) || this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST));
+        const paper = tdoc && !virtual && !canManageContest && this.tsdoc?.attend
+            ? await legacyWorkspacePaper(tdoc, this.user._id, this.tsdoc) : null;
+        const issuedPids = paper ? issuedProblemOrder(paper, studentContestProblemPids(tdoc, this.tsdoc)) : null;
         if (pid) {
             if (typeof pid === 'string' && tdoc && /^[A-Z]$/.test(pid)) {
-                const canManageContest = Boolean(mainContestAccess?.canView) || this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-                const visiblePids = virtualAttemptPids ?? await currentSetProblemPids(tdoc, this.user._id, canManageContest) ?? studentContestProblemPids(
+                const visiblePids = virtualAttemptPids ?? issuedPids ?? await currentSetProblemPids(tdoc, this.user._id, canManageContest) ?? studentContestProblemPids(
                     tdoc,
                     this.tsdoc,
                     canManageContest,
@@ -901,7 +905,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                 Object.entries(students).map(([uid, s]: [string, any]) => [uid, { studentId: s.studentId, realName: s.realName }]),
             );
         }
-        let projectedPdict = pdict;
+        let projectedPdict = paper ? await legacyProblemTitles(tdoc, paper, issuedPids, pdict) : pdict;
         if (tdoc?.setConfig) {
             const entries = Object.entries(pdict);
             if (entries.length && !isSetManager(tdoc, this.user)) {
@@ -919,9 +923,9 @@ export class RecordListHandler extends ContestDetailBaseHandler {
             rdocs,
             tdoc: tdoc
                 ? await projectCurrentSetTdoc(
-                      tdoc,
+                      issuedPids ? { ...tdoc, pids: issuedPids } : tdoc,
                       this.user._id,
-                      hasCollabFullRecordAccess || Boolean(mainContestAccess?.canView) || this.user.own(tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
+                      hasCollabFullRecordAccess || canManageContest,
                       this.tsdoc,
                   )
                 : tdoc,

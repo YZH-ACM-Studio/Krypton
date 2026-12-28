@@ -124,6 +124,16 @@ export async function loadStudentExport(target: Target, request: TeachStudentExp
   return parseStudentExport(raw, request);
 }
 
+/** Legacy exams replace the current paper on a retake. Both downloads must describe that same attempt. */
+export function assertSameLegacyExamRounds(papers: TeachStudentExport, grades: TeachStudentExport): void {
+  const rounds = new Map(papers.students.map((row) => [row.uid, row.roundNo]));
+  for (const row of grades.students) {
+    if (rounds.get(row.uid) !== row.roundNo) {
+      throw new Error(`用户 ${row.uid} 的作答轮次已变化，请重新导出。`);
+    }
+  }
+}
+
 /** A group filter selects a union of students. Memberships outside that union never enter the files. */
 export function selectExportGroups(data: TeachStudentExportRoster, groupIds: readonly string[]): TeachStudentExportRoster {
   if (!groupIds.length) return data;

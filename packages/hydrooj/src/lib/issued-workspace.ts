@@ -7,34 +7,67 @@ import { applyIssuedView } from './student-pdict';
 type Status = { startAt?: Date | null } | undefined | null;
 type Official = { issuedStatements?: Record<number, string>; paperPids: number[] } | null;
 
-/** Restore only the subset authorized by the current access check. A retake owns a new edition. */
-export async function workspaceEdition(
-    tdoc: Tdoc, uid: number, status: Status, round: Official, visible: number[],
-): Promise<{ pids: number[]; views?: IssuedViews }> {
-    if (!visible.length) return { pids: visible };
-    const source = tdoc.setConfig ? round
-        : hasIndividualPaper(tdoc) && status?.startAt instanceof Date
-            ? await readLegacyWorkspaceEdition(tdoc, uid, status.startAt) : null;
-    if (source?.issuedStatements === undefined) return { pids: visible };
+/** Only papers without a statement archive may read a current attachment without a version. */
+export async function workspaceFileEdition(tdoc: Tdoc, uid: number, status: Status, pid: number, filename: string) {
+    const views = await rawWorkspaceQuestion(tdoc, uid, status, pid);
+    if (!views) return undefined;
+    const edition = views.get(pid)?.fileEditions?.get(filename);
+    if (!edition || edition === 'unverified') {
+        const { attachmentVersionConflict } = require('./problem-attachment') as typeof import('./problem-attachment');
+        throw attachmentVersionConflict(pid);
+    }
+    return edition;
+}
+
+export async function legacyWorkspacePaper(tdoc: Tdoc, uid: number, status: Status) {
+    if (!hasIndividualPaper(tdoc) || !(status?.startAt instanceof Date)) return null;
+    return readLegacyWorkspaceEdition(tdoc, uid, status.startAt);
+}
+
+/** Preserve the order of the issued paper without adding any questions to the authorized subset. */
+export function issuedProblemOrder(source: Official, visible: number[]): number[] {
+    if (source?.issuedStatements === undefined) return visible;
     const permitted = new Set(visible);
     const pids = source.paperPids.filter((pid) => permitted.has(pid));
     if (pids.length !== visible.length || new Set(pids).size !== visible.length) {
         throw new ValidationError('pids', null, localizedErrorText`试卷题单已变化，请重新进入。`);
     }
+    return pids;
+}
+
+async function readEdition(tdoc: Tdoc, source: Official, visible: number[]): Promise<{ pids: number[]; views?: IssuedViews }> {
+    if (source?.issuedStatements === undefined) return { pids: visible };
+    const pids = issuedProblemOrder(source, visible);
     const { loadIssuedViews } = require('./issued-paper') as typeof import('./issued-paper');
     return { pids, views: await loadIssuedViews(tdoc, source.issuedStatements, pids) };
 }
 
-export async function restoreWorkspaceQuestion(
-    tdoc: Tdoc, uid: number, status: Status, pdoc: Record<string, unknown> & { docId: number },
+export async function workspaceEdition(
+    tdoc: Tdoc, uid: number, status: Status, round: Official, visible: number[],
+): Promise<{ pids: number[]; views?: IssuedViews }> {
+    if (!visible.length) return { pids: visible };
+    return readEdition(tdoc, tdoc.setConfig ? round : await legacyWorkspacePaper(tdoc, uid, status), visible);
+}
+
+export async function rawWorkspaceQuestion(
+    tdoc: Tdoc, uid: number, status: Status, pid: number, navigation?: Pick<Tdoc, 'pids'>,
 ) {
-    let round: Official = null;
+    let source: Official;
     if (tdoc.setConfig) {
         const { listRounds, participantKey } = require('../model/set-round') as typeof import('../model/set-round');
         const rounds = await listRounds(tdoc.domainId, tdoc.docId, participantKey(uid));
-        round = rounds.find((entry) => entry.state === 'open') ?? rounds.at(-1) ?? null;
-        if (round && !round.paperPids.includes(pdoc.docId)) throw new ValidationError('pid');
-    }
-    const { views } = await workspaceEdition(tdoc, uid, status, round, [pdoc.docId]);
+        source = rounds.find((entry) => entry.state === 'open') ?? rounds.at(-1) ?? null;
+        if (source && !source.paperPids.includes(pid)) throw new ValidationError('pid');
+    } else source = await legacyWorkspacePaper(tdoc, uid, status);
+    const { views } = await readEdition(tdoc, source, [pid]);
+    if (navigation && !tdoc.setConfig) navigation.pids = issuedProblemOrder(source, navigation.pids);
+    return views;
+}
+
+export async function restoreWorkspaceQuestion(
+    tdoc: Tdoc, uid: number, status: Status, pdoc: Record<string, unknown> & { docId: number }, navigation?: Pick<Tdoc, 'pids'>,
+) {
+    const views = await rawWorkspaceQuestion(tdoc, uid, status, pdoc.docId, navigation);
     applyIssuedView(pdoc, views);
+    return views;
 }

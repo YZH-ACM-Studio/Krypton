@@ -5,7 +5,7 @@ import { gradesSheet, loadGrades, type ReadyGrades } from './grades-load';
 import { selectGradeGroups } from './grades-model';
 import { usesAcmScoring, type TeachWorkbenchPayload } from './model';
 import { buildPaperWords, type PaperExportOptions } from './paper-export-actions';
-import { loadSelectedStudents, loadStudentPreview, selectExportGroups } from './student-export-client';
+import { assertSameLegacyExamRounds, loadSelectedStudents, loadStudentPreview, selectExportGroups } from './student-export-client';
 import { studentGradeSheets } from './student-grade-sheets';
 import { buildStudentPaperFiles } from './student-paper-files';
 
@@ -88,6 +88,9 @@ async function buildGradeFile(
   // A simultaneous scored paper and workbook must use exactly the same scores.
   const scored = papers?.round === 'scored' ? { ...papers, kind: 'grades' as const }
     : await loadSelectedStudents(payload.container, { kind: 'grades', round: 'scored' }, selection.data, groupIds);
+  if (papers?.round === 'latest' && payload.container.rule === 'exam' && !payload.container.setCodePolicy) {
+    assertSameLegacyExamRounds(papers, scored);
+  }
   return buildXlsx(studentGradeSheets(scored));
 }
 

@@ -7,6 +7,7 @@ import {
     ValidationError,
 } from '../error';
 import { selectKindSubmissions, type HomeworkKindDraft } from '../lib/homework-kind-submit';
+import { openLegacyPaperOnEntry } from '../lib/legacy-paper-start';
 import { parseProblemConfigObject, problemFingerprint } from '../lib/problem-config';
 import { storedSetConfigOrNull } from '../lib/set-publication';
 import { PERM, PRIV } from '../model/builtin';
@@ -82,6 +83,17 @@ class HomeworkWorkspaceHandler extends Handler {
             throw new ValidationError('tid', null, localizedErrorText`现在不能作答这份作业。`);
         }
     }
+
+    protected async ensureHomeworkStarted() {
+        if (this.tsdoc?.attend !== 1) {
+            throw new ValidationError('tid', null, localizedErrorText`请先参加这份作业，再保存或提交答案。`);
+        }
+        await openLegacyPaperOnEntry(this.domainId(), this.tdoc, this.tsdoc, this.user._id, contest);
+        if (!(this.tsdoc.startAt instanceof Date)) {
+            throw new ValidationError('tid', null, localizedErrorText`请先在作业页开始作答，再保存或提交答案。`);
+        }
+        this.assertCanAnswer();
+    }
 }
 
 class HomeworkDraftListHandler extends HomeworkWorkspaceHandler {
@@ -113,6 +125,7 @@ class HomeworkDraftUpsertHandler extends HomeworkWorkspaceHandler {
         const config = parseProblemConfigObject(pdoc);
         if (config?.type !== 'objective') throw new ValidationError('pid');
         const answers = parseAnswers(answersJson);
+        await this.ensureHomeworkStarted();
         const saved = await upsertDraft(domainId, tid, pid, this.user._id, {
             answers,
             problemFingerprint: problemFingerprint(config),
@@ -151,7 +164,13 @@ class HomeworkSubmitKindHandler extends HomeworkWorkspaceHandler {
             drafts,
             kind,
         });
-        if (this.tsdoc?.attend !== 1) await contest.attend(domainId, tid, uid);
+        if (selected.length) {
+            if (this.tsdoc?.attend !== 1) {
+                await contest.attend(domainId, tid, uid);
+                this.tsdoc = await contest.getStatus(domainId, tid, uid);
+            }
+            await this.ensureHomeworkStarted();
+        }
         const rids: string[] = [];
         for (const item of selected) {
             const rid = await record.add(domainId, item.pid, uid, '_', item.code, true, {

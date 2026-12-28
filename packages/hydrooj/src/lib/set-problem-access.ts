@@ -1,11 +1,30 @@
 import { projectSetDrawForStudent } from '@hydrooj/common';
-import type { Tdoc } from '../interface';
+import type { ProblemDict, Tdoc } from '../interface';
 import { ValidationError } from '../error';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import { storedSetConfigOrNull } from './set-publication';
 import { projectStudentContestTdoc } from './exam-paper';
 import { createSetPermissionReader } from './set-permissions';
+
+/** Update only existing rows, including PID aliases used in record lists. */
+export function projectIssuedTitles(pdict: ProblemDict, titles: ReadonlyMap<number, { title: string }>): ProblemDict {
+    const result = { ...pdict };
+    for (const [key, pdoc] of Object.entries(pdict)) {
+        const issued = titles.get(pdoc.docId);
+        if (issued) result[key] = { ...pdoc, title: issued.title };
+    }
+    return result;
+}
+
+export async function legacyProblemTitles(
+    tdoc: Tdoc, paper: { issuedStatements?: Record<number, string> }, visible: number[], pdict: ProblemDict,
+): Promise<ProblemDict> {
+    const listed = visible.filter((pid) => pdict[pid]?.docId === pid);
+    if (!listed.length || paper.issuedStatements === undefined) return pdict;
+    const { loadIssuedTitles } = require('./issued-paper') as typeof import('./issued-paper');
+    return projectIssuedTitles(pdict, await loadIssuedTitles(tdoc, paper.issuedStatements, listed));
+}
 
 /** The active/latest formal round owns its paper, including after hand-in and retries. */
 export async function currentSetProblemPids(tdoc: Tdoc, uid: number, manager: boolean): Promise<number[] | null> {

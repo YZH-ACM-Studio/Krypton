@@ -1,6 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
+    asExamPaperDate,
     drawExamPaperPids as drawExamPaperPidsWithRng,
     EXAM_ATTEMPT_PENDING_STATUSES,
     type ExamPaperQuotas,
@@ -58,6 +59,27 @@ export {
     studentContestProblemPids,
 } from '@hydrooj/common';
 export type { ExamPaperContestClock, ExamPaperQuotas, ExamPaperStatusClock } from '@hydrooj/common';
+
+interface ExamAttemptIdentity {
+    startAt?: unknown;
+    examJournalAfter?: unknown;
+    examAttemptsUsed?: unknown;
+    examDraftsClearing?: unknown;
+}
+
+export function isExamDraftsClearing(status: { examDraftsClearing?: unknown } | null | undefined): boolean {
+    return status?.examDraftsClearing !== undefined;
+}
+
+/** A judge update can change the status revision without changing the student's attempt. */
+export function isSameExamAttempt(prior: ExamAttemptIdentity | null | undefined, latest: ExamAttemptIdentity | null | undefined): boolean {
+    if (!prior || !latest || isExamDraftsClearing(latest) || prior.examAttemptsUsed !== latest.examAttemptsUsed) return false;
+    const start = asExamPaperDate(prior.startAt);
+    if (!start || start.getTime() !== asExamPaperDate(latest.startAt)?.getTime()) return false;
+    if (prior.examJournalAfter === undefined) return latest.examJournalAfter === undefined;
+    return prior.examJournalAfter instanceof ObjectId && latest.examJournalAfter instanceof ObjectId
+        && latest.examJournalAfter.equals(prior.examJournalAfter);
+}
 
 export function examStatusAcceptsJournalRid(tsdoc: { examJournalAfter?: unknown } | null | undefined, rid: ObjectId): boolean {
     const floor = tsdoc?.examJournalAfter;

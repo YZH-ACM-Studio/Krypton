@@ -716,4 +716,37 @@ describe('legacy teacher exports', () => {
         await assert.rejects(legacyStudentExports(tdoc('exam'), [student], grades, now), ValidationError);
         assert.deepEqual(codeReads, []);
     });
+
+    it('waits for the same student to finish clearing retake drafts before reading a same-millisecond answer', async () => {
+        const { withSetParticipantBoundary } = load('../src/lib/set-participant-boundary') as typeof import('../src/lib/set-participant-boundary');
+        const exam = tdoc('exam', { pids: [11] });
+        const resume = Promise.withResolvers<void>();
+        const clearing = withSetParticipantBoundary(domainId, tid, 'u:3', async () => {
+            statuses.push({ uid: 3, startAt, examJournalAfter: new ObjectId(), examAttemptsUsed: 1, examDraftsClearing: true });
+            drafts.push({ uid: 3, pid: 11, answers: { main: 'A' }, updatedAt: startAt });
+            await resume.promise;
+            drafts.length = 0;
+            delete statuses[0].examDraftsClearing;
+        });
+        const exporting = legacyStudentExports(exam, [student], latest, now);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const earlyRead = reads.some((row) => row.source === 'drafts');
+        resume.resolve();
+        await clearing;
+        const [paper] = await exporting;
+        assert.equal(earlyRead, false);
+        assert.equal(paper.roundNo, 2);
+        assert.equal(paper.problems[0].paper.answer, null);
+    });
+
+    for (const request of [latest, grades]) {
+        it(`stops a ${request.kind} export if the retake clear was interrupted`, async () => {
+            const exam = tdoc('exam', { pids: [11] });
+            statuses.push({ uid: 3, startAt, examJournalAfter: new ObjectId(), examAttemptsUsed: 1, examDraftsClearing: true });
+            drafts.push({ uid: 3, pid: 11, answers: { main: 'A' }, updatedAt: startAt });
+            await assert.rejects(legacyStudentExports(exam, [student], request, now), (error: unknown) =>
+                error instanceof ValidationError && /用户 3.*补考/.test(String(error.params[2])));
+            assert.equal(reads.some((row) => row.source === 'drafts'), false);
+        });
+    }
 });

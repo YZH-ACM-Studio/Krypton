@@ -173,7 +173,7 @@ describe('P2.12 YAGNI lifecycle contract', () => {
 
         expect(create).to.include('prepared = await prepareManagedProblemDraft(domainId, input)');
         expect(create).to.include('domain=%s actor=%d template=%o training=%o chapter=%o stage=create-validate error=%o');
-        expect(publish).to.include('prepared = await prepareManagedProblemPublication(input.domainId, pdoc)');
+        expect(publish).to.include('prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc)');
         expect(publish).to.include('domain=%s pid=%d publicPid=%s actor=%d template=%o training=%o chapter=%o stage=publish-validate error=%o');
     });
 

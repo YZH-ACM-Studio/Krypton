@@ -34,8 +34,7 @@ import {
     type SetWorkspace,
 } from '../lib/set-workspace';
 import { parseProblemConfigObject } from '../lib/problem-config';
-import { startLegacyClock } from '../lib/legacy-paper-start';
-import type { IssuedViews } from '../lib/issued-paper';
+import { openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
 import { workspaceEdition } from '../lib/issued-workspace';
 import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { loadSetStudentState, setWorkspaceState } from '../lib/set-student-state';
@@ -49,7 +48,7 @@ import { rejectSetConfigError } from '../lib/set-config-error';
 import { legacyDeadlineSettings, planLegacyDeadline } from '../lib/set-settings-edit';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import { withContestEditBoundary } from '../lib/contest-edit-boundary';
-import { projectStudentPdict } from '../lib/student-pdict';
+import { projectAndAbsolutizeStudentPdict } from '../lib/workspace-files';
 import { decideContainerVisibility } from '../lib/container-visibility';
 import { assertCourseAccessible, canManageCourse } from '../lib/course-access';
 import { contestProblemScoreWeight, examScoresForPool, parseContestProblemScores } from '../lib/exam-paper';
@@ -468,72 +467,6 @@ function homeworkLangRange(): Record<string, string> {
     return out;
 }
 
-function absolutizeProblemFileUrls(handler: HomeworkWorkspaceHost, content: string, pdoc: Record<string, unknown>, tid: ObjectId): string {
-    if (!content || pdoc.docId == null) return content;
-    const tidHex = tid.toHexString();
-    const placeholder = 'KRYPTONFILEPH';
-    const sample = handler.url('problem_file_download', { pid: pdoc.docId, filename: placeholder });
-    const absBase = sample.slice(0, sample.lastIndexOf(placeholder));
-    const withTid = (url: string) => `${url}${url.includes('?') ? '&' : '?'}tid=${tidHex}`;
-    const files = Array.isArray(pdoc.additional_file) ? pdoc.additional_file : [];
-    let out = content.replace(/file:\/\/([^ \n)\\"]+)/g, (full: string, fileinfo: string) => {
-        let filename = fileinfo.split('?')[0] ?? '';
-        try {
-            filename = decodeURIComponent(filename);
-        } catch {
-            // Keep the original filename when it is not valid percent-encoding.
-        }
-        const listed = files.some((file) => !!file && typeof file === 'object' && (file as { name?: unknown }).name === filename);
-        if (!listed) return full;
-        return withTid(`${absBase}${fileinfo}`);
-    });
-    const relPrefix = `./${String(pdoc.docId)}/file/`;
-    if (out.includes(relPrefix)) out = out.split(relPrefix).join(absBase);
-    return out;
-}
-
-function absolutizeProgrammingStatementFileUrls(handler: HomeworkWorkspaceHost, view: unknown, pdoc: Record<string, unknown>, tid: ObjectId) {
-    if (!view || typeof view !== 'object') return;
-    const statement = view as Record<string, any>;
-    for (const section of ['background', 'description', 'input', 'output', 'hints']) {
-        if (typeof statement[section]?.content === 'string') {
-            statement[section].content = absolutizeProblemFileUrls(handler, statement[section].content, pdoc, tid);
-        }
-    }
-    for (const item of statement.examples?.items || []) {
-        if (typeof item?.note === 'string') item.note = absolutizeProblemFileUrls(handler, item.note, pdoc, tid);
-    }
-}
-
-function projectHomeworkStatements(
-    handler: HomeworkWorkspaceHost,
-    pdict: Record<number, Record<string, unknown>>,
-    tid: ObjectId,
-    views?: IssuedViews,
-): Record<string, Record<string, unknown>> {
-    const bridge = loadOptionalModule<{
-        projectAndAbsolutizeStudentPdict?: (
-            host: HomeworkWorkspaceHost,
-            docs: Record<number, Record<string, unknown>>,
-            contestId: ObjectId,
-            practice?: boolean,
-            views?: IssuedViews,
-        ) => Record<string, Record<string, unknown>>;
-    }>('./paper');
-    if (bridge) {
-        if (typeof bridge.projectAndAbsolutizeStudentPdict !== 'function') {
-            throw new TypeError('projectAndAbsolutizeStudentPdict is missing');
-        }
-        return bridge.projectAndAbsolutizeStudentPdict(handler, pdict, tid, false, views);
-    }
-    const projected = projectStudentPdict(pdict, views);
-    for (const pdoc of Object.values(projected)) {
-        if (typeof pdoc.content === 'string') pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, pdoc, tid);
-        if (pdoc.programmingStatementView) absolutizeProgrammingStatementFileUrls(handler, pdoc.programmingStatementView, pdoc, tid);
-    }
-    return projected;
-}
-
 function homeworkCanManage(actor: HomeworkWorkspaceActor, tdoc: Tdoc): boolean {
     const access = loadOptionalModule<{
         canManageTeachContainer: (user: HomeworkWorkspaceActor, type: 'homework', doc: Tdoc) => boolean;
@@ -833,7 +766,7 @@ async function attachHomeworkWorkspace(
     }
     const visible = (official?.pids ?? handler.tdoc.pids).filter((pid) => raw[pid]);
     const edition = preview ? undefined : await workspaceEdition(handler.tdoc, handler.user._id, tsdoc, official?.round, visible);
-    const workspaceProblems = projectHomeworkStatements(handler, raw, tid, edition?.views);
+    const workspaceProblems = projectAndAbsolutizeStudentPdict(handler, raw, tid, false, edition?.views);
     const timed = positiveDurationHours(handler.tdoc.duration) != null;
     const canAttend = (configured ? !!handler.tdoc._code : !timed)
         && !preview && tsdoc?.attend !== 1 && !contest.isDone(handler.tdoc) && handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK);
@@ -987,9 +920,9 @@ class HomeworkDetailHandler extends Handler {
         const psdict = {};
         let rdict = {};
         if (tsdoc) {
-            if (tsdoc.attend && !tsdoc.startAt && contest.isOngoing(this.tdoc) && !this.tdoc.duration) {
-                const { startAt } = await startLegacyClock(authoritativeDomainId, this.tdoc, this.user._id, contest.setStatus);
-                tsdoc.startAt = startAt;
+            if (tsdoc.attend === 1 && !tsdoc.startAt && !homeworkCanManage(this.user, this.tdoc)
+                && !await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc)
+                && await openLegacyPaperOnEntry(authoritativeDomainId, this.tdoc, tsdoc, this.user._id, contest)) {
                 homeworkStart = homeworkStartView(this.tdoc, tsdoc);
                 this.response.body.homeworkStart = homeworkStart;
             }

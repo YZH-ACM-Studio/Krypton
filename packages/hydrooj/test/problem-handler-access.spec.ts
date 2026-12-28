@@ -1,4 +1,4 @@
-import { INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
+import { createDraftConfig, INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
 import { isProblemConfigFilename } from '@hydrooj/common/cases';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -459,6 +459,8 @@ const contestHandlerStub = { ContestDetailBaseHandler: class {} };
 let contestOngoing = true;
 const emptyModel = {
     getParticipationMode,
+    async get() { return null; },
+    async getStatus() { return null; },
     homeworkStartRequired(tdoc: { rule?: string; duration?: number }, tsdoc?: { startAt?: Date }) {
         return tdoc.rule === 'homework' && typeof tdoc.duration === 'number' && tdoc.duration > 0 && !tsdoc?.startAt;
     },
@@ -5030,6 +5032,7 @@ describe('P3.10 subjective problem HTTP boundaries', () => {
             config: { type: 'objective' },
         };
         handler.tdoc = { docId: 'homework', rule: 'homework', pids: [7] };
+        handler.tsdoc = { attend: 1, startAt: new Date() };
         await handler.post('forged', '_', 'line one\r\nline two', false, [], 'homework' as any);
         expect(calls.recordAdd.at(-1)[4]).to.equal('line one\r\nline two');
         expect(calls.recordAdd.at(-1)[6]).to.deep.include({ contest: 'homework', type: 'manual' });
@@ -5338,7 +5341,7 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
         expect(calls.recordAdd[0][3]).to.equal('_');
     });
 
-    it('uses the same exact inline region payload for direct, contest, exam, OI, and homework submissions', async () => {
+    it('uses the same exact inline region payload for direct, contest, exam, OI, and homework submissions', async (t) => {
         const regionIds = ['r_abcdefghijkl', 'r_mnopqrstuvwx', 'r_yzABCDEFGHIJ'];
         const code = JSON.stringify({
             [regionIds[0]]: 'first();',
@@ -5348,7 +5351,7 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
         const contexts = [
             { name: 'direct' },
             { name: 'contest', rule: 'acm', tid: 'contest' },
-            { name: 'exam', rule: 'exam', tid: 'exam' },
+            { name: 'exam', rule: 'exam', tid: new ObjectId() },
             { name: 'OI', rule: 'oi', tid: 'oi' },
             { name: 'homework', rule: 'homework', tid: 'homework' },
         ];
@@ -5373,7 +5376,11 @@ describe('P3.19 program-fill and function HTTP boundaries', () => {
                     beginAt: new Date(Date.now() - 60_000),
                     endAt: new Date(Date.now() + 60_000),
                 };
-                handler.tsdoc = { attend: 1 };
+                handler.tsdoc = { attend: 1, startAt: new Date() };
+                if (context.rule === 'exam') {
+                    t.mock.method(emptyModel, 'get', async () => handler.tdoc);
+                    t.mock.method(emptyModel, 'getStatus', async () => handler.tsdoc);
+                }
             }
             const before = calls.recordAdd.length;
             queuePrivateStructuredConfig(handler.pdoc);
@@ -5898,6 +5905,131 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
 
         expect(error).to.be.instanceOf(TestPermissionError);
         expect(calls.storageSign).to.deep.equal([]);
+    });
+
+    it('keeps issued reference images tied to the original source and storage version on single-question reads', async (t) => {
+        const tid = new ObjectId();
+        const startAt = new Date();
+        const tdoc = {
+            domainId: 'system', docId: tid, owner: 99, pids: [7], rule: 'oi',
+            beginAt: new Date(+startAt - 60_000), endAt: new Date(+startAt + 60_000),
+        };
+        const file = { name: 'plot.png', etag: 'registered-image' };
+        const source = { domainId: 'library', docId: 12, additional_file: [file], config: { type: 'default' } };
+        const shell = {
+            domainId: 'system', docId: 7, owner: 99, pid: 'P5019', problemKind: 'programming', title: '原题',
+            content: '![图](/p/P5019/file/plot.png)', config: { type: 'default', maxScore: 100 },
+            reference: { domainId: 'library', pid: 12 },
+        };
+        const status = { attend: 1, startAt, issuedPaperPids: [7], issuedStatements: {} as Record<number, string> };
+        let etag = 'stored-image';
+        const archive = new Map<string, object>();
+        const target = 'problem/library/12/additional_file/plot.png';
+        const storageReads: string[] = [];
+        let currentPids = [7];
+        t.mock.method(Module, '_load', (request: string, parent: NodeModule, isMain: boolean) => {
+            if (request === '../model/set-round') {
+                return {
+                    participantKey: (uid: number) => `u:${uid}`,
+                    readParticipantPaper: async () => currentPids,
+                    async listRounds(domainId: string, id: ObjectId, participant: string) {
+                        expect([domainId, id, participant]).to.deep.equal(['system', tid, 'u:42']);
+                        return [{ state: 'closed', paperPids: [9] },
+                            { state: 'open', paperPids: currentPids, issuedStatements: status.issuedStatements }];
+                    },
+                };
+            }
+            if (request === '../model/document') {
+                return { TYPE_CONTEST: 30, collStatus: {
+                    async findOne(query: { uid: number; docId: ObjectId; startAt: Date }) {
+                        expect(query).to.include({ uid: 42, docId: tid, startAt });
+                        return status;
+                    },
+                } };
+            }
+            if (request === '../model/problem') return { getList: async (domain: string) => domain === 'system' ? { 7: shell } : { 12: source } };
+            if (request === '../service/db') {
+                return { collection: (name: string) => ({
+                    find(query: { _id: { $in: string[] }; docId: number; tid: ObjectId }) {
+                        if (name === 'storage') return { toArray: async () => [{ path: target, etag }] };
+                        expect(name).to.equal('contest.issuedStatements');
+                        expect(query.tid).to.equal(tid);
+                        return { toArray: async () => query._id.$in.map((id) => archive.get(id)).filter(Boolean) };
+                    },
+                    async bulkWrite(rows: { updateOne: { filter: { _id: string }; update: { $setOnInsert: object } } }[]) {
+                        for (const { updateOne: { filter, update } } of rows) archive.set(filter._id, { ...filter, ...update.$setOnInsert });
+                        return { upsertedCount: rows.length, matchedCount: 0 };
+                    },
+                }) };
+            }
+            return originalLoad.call(Module, request, parent, isMain);
+        });
+        t.mock.method(storageStub, 'getMeta', async () => ({ etag, size: 6 }));
+        const storage = Object.assign(storageStub, {
+            async getByEtag(path: string, expected: string) {
+                expect(path).to.equal(target);
+                if (etag !== expected) return null;
+                storageReads.push(expected);
+                return { body: Buffer.from('original'), size: 8 };
+            },
+        });
+        t.after(() => { Reflect.deleteProperty(storage, 'getByEtag'); });
+        const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        status.issuedStatements = await captureIssuedStatements(tdoc as import('../src/interface').Tdoc, [7]);
+        const entry = async (download: boolean, issued = false, filename = 'plot.png', downloadTid = tid) => {
+            const handler = makeHandler(download ? ProblemFileDownloadHandler : ProblemDetailHandler, { _id: 42 });
+            handler.tdoc = tdoc;
+            handler.tsdoc = { attend: 1, startAt };
+            handler.request = { method: 'get', json: true, query: { tid: String(tid), ...(issued ? { issued: '1' } : {}) } };
+            handler.url = (_name: string, params: { pid: number; filename: string }) => `/d/system/p/${params.pid}/file/${params.filename}`;
+            const headers = new Map<string, string>();
+            handler.response.addHeader = (name: string, value: string) => headers.set(name, value);
+            getResults = [{ ...shell, pid: 'P5020', content: '已修改' }, source, source];
+            await handler._prepare('system', 7, tid);
+            if (download) await handler.get({}, 'additional_file', filename, false, downloadTid, issued);
+            else await handler.get('system', tid);
+            return { body: handler.response.body, headers };
+        };
+        etag = 'overwritten';
+        const conflict = await captureFailure(() => entry(true));
+        expect(conflict, 'same-name replacement must never be served').to.be.instanceOf(GenericError);
+        const endAt = tdoc.endAt;
+        tdoc.endAt = new Date(Date.now() - 1);
+        expect(await captureFailure(() => entry(true, true)), 'the original paper is still versioned during correction')
+            .to.be.instanceOf(GenericError);
+        tdoc.endAt = endAt;
+        expect(calls.storageGet).to.deep.equal([]);
+        etag = 'stored-image';
+        const image = await entry(true, true);
+        expect(image.body).to.deep.equal(Buffer.from('original'));
+        expect(image.headers.get('Cache-Control')).to.equal('private, no-store');
+        const page = await entry(false);
+        expect(page.body.pdoc.content).to.equal(`![图](/d/system/p/7/file/plot.png?tid=${tid}&issued=1)`);
+        expect(JSON.stringify(page.body)).not.to.match(/library|registered-image|stored-image|issuedStatements|\/edition\//);
+        file.etag = 'new-registration';
+        expect(await captureFailure(() => entry(true))).to.be.instanceOf(GenericError);
+        file.etag = 'registered-image';
+        source.docId = shell.reference.pid = 13;
+        expect(await captureFailure(() => entry(true))).to.be.instanceOf(GenericError);
+        expect(storageReads).to.deep.equal(['stored-image']);
+        source.docId = shell.reference.pid = 12;
+        Object.assign(tdoc, { rule: 'contest', setConfig: { ...createDraftConfig('contest'), publication: 'published' } });
+        status.issuedStatements = await captureIssuedStatements(tdoc as import('../src/interface').Tdoc, [7]);
+        expect((await entry(true, true)).body).to.deep.equal(Buffer.from('original'));
+        source.additional_file.push({ name: 'later.png', etag: 'stored-image' });
+        expect(await captureFailure(() => entry(true, true, 'later.png'))).to.be.instanceOf(GenericError);
+        expect(await captureFailure(() => entry(true, true, 'plot.png', new ObjectId()))).to.be.instanceOf(GenericError);
+        currentPids = [9];
+        expect(await captureFailure(() => entry(true, true))).to.be.instanceOf(GenericError);
+        expect(storageReads).to.deep.equal(['stored-image', 'stored-image']);
+        expect(calls.storageGet).to.deep.equal([]);
+        currentPids = [7];
+        Reflect.deleteProperty(tdoc, 'setConfig');
+        tdoc.rule = 'oi';
+        Reflect.deleteProperty(status, 'issuedStatements');
+        Reflect.deleteProperty(status, 'issuedPaperPids');
+        expect(await captureFailure(() => entry(true, true))).to.be.instanceOf(GenericError);
+        expect((await entry(true)).body).to.deep.equal(Buffer.from('secret'));
     });
 
     it('serves a listed statement image inline instead of redirecting to storage', async () => {

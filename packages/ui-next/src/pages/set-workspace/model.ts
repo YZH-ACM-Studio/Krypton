@@ -8,7 +8,7 @@ export type WsFlavor = 'homework' | 'paper' | 'acm' | 'ioi' | 'oi';
 export type WsPhase = 'upcoming' | 'ready' | 'answering' | 'submitted' | 'ended';
 export type WsMode = 'browser' | 'client' | 'preview';
 export type WsNumbering = 'pta' | 'letter';
-export type WsLockReason = 'not_started' | 'not_open' | 'need_start' | 'need_attend' | 'client_only' | 'view_closed';
+export type WsLockReason = 'not_started' | 'not_open' | 'need_start' | 'retry_retake' | 'need_attend' | 'client_only' | 'view_closed';
 export type CellState = 'empty' | 'draft' | 'submitted' | 'correct' | 'wrong' | 'partial';
 
 export function objectiveVerdictPending(ws: { kind: WsKind; objectiveVerdictVisible: boolean }, kind: ProblemKind): boolean {
@@ -238,7 +238,7 @@ const FLAVORS = ['homework', 'paper', 'acm', 'ioi', 'oi'] as const;
 const PHASES = ['upcoming', 'ready', 'answering', 'submitted', 'ended'] as const;
 const MODES = ['browser', 'client', 'preview'] as const;
 const NUMBERINGS = ['pta', 'letter'] as const;
-const LOCK_REASONS = ['not_started', 'not_open', 'need_start', 'need_attend', 'client_only', 'view_closed'] as const;
+const LOCK_REASONS = ['not_started', 'not_open', 'need_start', 'retry_retake', 'need_attend', 'client_only', 'view_closed'] as const;
 const CELL_STATES = ['empty', 'draft', 'submitted', 'correct', 'wrong', 'partial'] as const;
 const SECTIONS = ['overview', 'problems', 'records', 'ranking', 'notice', 'clar', 'print'] as const;
 const TEAM_ROLES = ['captain', 'member'] as const;

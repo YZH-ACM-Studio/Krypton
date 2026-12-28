@@ -1,6 +1,6 @@
 import { expect } from 'chai';
 import { beforeEach, describe, it } from 'node:test';
-import { localizeErrorParameter, localizedErrorText } from '@hydrooj/framework';
+import { localizeErrorParameter, LocalizedErrorText, localizedErrorText } from '@hydrooj/framework';
 
 (global as any).Hydro ||= { model: {} };
 
@@ -75,7 +75,7 @@ require.cache[errorPath] = {
     id: errorPath,
     filename: errorPath,
     loaded: true,
-    exports: { localizeErrorParameter, localizedErrorText, ValidationError: TestValidationError },
+    exports: { localizeErrorParameter, LocalizedErrorText, localizedErrorText, ValidationError: TestValidationError },
 } as NodeModule;
 delete require.cache[lifecyclePath];
 
@@ -90,6 +90,37 @@ beforeEach(() => {
 });
 
 describe('P2.12 minimal problem lifecycle', () => {
+    it('binds a copied question and its choices to the new paper even across domains and renumbering', () => {
+        const { cloneStatement } = require('../src/lib/problem-clone') as typeof import('../src/lib/problem-clone');
+        const { publicStatement } = require('../src/lib/teach-paper-statement') as typeof import('../src/lib/teach-paper-statement');
+        const { clientQuestions } = require('../src/lib/problem-config') as typeof import('../src/lib/problem-config');
+        const source = {
+            domainId: 'library', docId: 17, displayPid: 'P5019', origins: ['https://course.test'],
+            attachments: [{ name: 'a.png' }],
+        };
+        const body = JSON.stringify({
+            'zh-CN': '![图](/d/library/p/P5019/file/a.png)',
+            en: '![image](https://course.test/p/17/file/a.png) and `![sample](/p/17/file/a.png)`',
+        });
+        const original = lifecycle.normalizeStructuredProblemConfig('single', {
+            main: { options: ['![A](/p/17/file/a.png)', '![B](/d/other/p/17/file/a.png)'], answerIndex: 1 },
+        });
+        const input = lifecycle.structuredProblemConfigForEditor('single', original);
+        const copy = cloneStatement(source, body, input);
+        const config = lifecycle.normalizeStructuredProblemConfig('single', copy.editor);
+        const view = publicStatement(25, copy.content, { questions: clientQuestions(config) }, {
+            domainId: 'class', id: 'final', type: 'exam', displayPid: 'P6000', attachments: source.attachments,
+        });
+        const path = '/teach/exam/final/paper/25/file/a.png';
+        expect(JSON.parse(view.statement)).to.deep.equal({
+            'zh-CN': `![图](${path})`,
+            en: `![image](${path}) and \`![sample](/p/17/file/a.png)\``,
+        });
+        expect(view.options).to.deep.equal([`![A](${path})`, '![B](/d/other/p/17/file/a.png)']);
+        expect(config.main).to.deep.include({ answerIndex: 1 });
+        expect(clientQuestions(original)[0].choices[0]).to.equal('![A](/p/17/file/a.png)');
+    });
+
     for (const failureStage of ['problem/add', 'problem.create audit'] as const) {
         it(`captures the exact inserted docId before a ${failureStage} failure`, async () => {
             let persistedDocId: number | null = null;

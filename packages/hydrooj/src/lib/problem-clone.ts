@@ -1,4 +1,44 @@
+import { isRecord } from '@hydrooj/common/object-guards';
 import type { FileInfo } from '@hydrooj/common/types';
+import { mapStatementLanguages, rewriteProblemFileLinks } from './teach-paper-statement';
+
+interface SourceFiles {
+    domainId: string;
+    docId: number;
+    displayPid?: string;
+    origins: readonly string[];
+    attachments: readonly { name: string }[];
+}
+
+/** The new problem number may differ. Address copied files relative to the new problem. */
+export function cloneStatement(source: SourceFiles, content: string, editor: Record<string, unknown>) {
+    if (!source.attachments.length) return { content, editor };
+    const local = (text: string) => rewriteProblemFileLinks(text, source, 'file://');
+    const body = mapStatementLanguages(content, local);
+    // Rebuild derived choice descriptors from the editor input. Never rewrite code or answer strings.
+    const { main } = editor;
+    if (!isRecord(main)) return { content: body, editor };
+    let changed = false;
+    const publicText = (value: unknown) => {
+        if (typeof value !== 'string') return value;
+        const next = local(value);
+        changed ||= next !== value;
+        return next;
+    };
+    const next = { ...main };
+    if (Array.isArray(main.options)) next.options = main.options.map(publicText);
+    if (Array.isArray(main.regions)) {
+        next.regions = main.regions.map((region) => {
+            if (!isRecord(region)) return region;
+            const copy = { ...region };
+            for (const key of ['title', 'description', 'prompt']) {
+                if (Object.hasOwn(copy, key)) copy[key] = publicText(copy[key]);
+            }
+            return copy;
+        });
+    }
+    return { content: body, editor: changed ? { ...editor, main: next } : editor };
+}
 
 export interface ProblemCloneFile {
     name: string;

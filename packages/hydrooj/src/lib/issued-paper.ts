@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import type { ObjectId } from 'mongodb';
-import { isPlainObject, type ProblemKind, type TeachExportProblem } from '@hydrooj/common';
+import { isPlainObject, teachTypeOfContestRule, type ProblemKind, type TeachExportProblem } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { Context } from '../context';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { settleDomainCleanupOperations } from '../model/domain-lifecycle-boundary';
 import db from '../service/db';
+import { readPaperFileEditions, restorePaperFileLinks } from './issued-paper-files';
+import { hasAbsolutePaperLink, paperFileBase, paperFileOrigins } from './teach-paper-statement';
 import { loadExportProblems, type IssuedView } from './teach-student-export-content';
 
 const logger = new Logger('issued-paper');
@@ -75,35 +77,72 @@ interface IssuedPaper {
     problems: TeachExportProblem[];
 }
 
-function invalid(tdoc: Tdoc, pid: number): never {
-    logger.error('missing or inconsistent statement domain=%s tid=%s pid=%d', tdoc.domainId, tdoc.docId, pid);
+function invalid(tdoc: Tdoc, pid: number, reason = 'edition'): never {
+    logger.error('missing or inconsistent statement domain=%s tid=%s pid=%d reason=%s', tdoc.domainId, tdoc.docId, pid, reason);
     throw new ValidationError('pid', null, localizedErrorText`题目 ${pid} 的原卷题面版本缺失或不一致，请联系老师核对试卷。`);
 }
 
-export type IssuedViews = ReadonlyMap<number, { title: string; kind: ProblemKind; view: IssuedView }>;
+export type IssuedViews = ReadonlyMap<number, {
+    title: string;
+    kind: ProblemKind;
+    view: IssuedView;
+    displayPid?: string;
+    statement?: string;
+    options?: string[] | null;
+    fileEditions?: ReadonlyMap<string, string>;
+    origins?: readonly string[];
+}>;
+
+function issuedId(tdoc: Tdoc, versions: Record<number, string>, pid: number): string {
+    const id = isPlainObject(versions) && versions[pid];
+    if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) invalid(tdoc, pid);
+    return id;
+}
+
+async function issuedDocuments(tdoc: Tdoc, ids: string[], withContent: boolean) {
+    const docs = await collection().find({
+        domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: ids },
+    }, withContent ? {} : { projection: { _id: 1, pid: 1, kind: 1, title: 1, displayPid: 1 } }).toArray();
+    return new Map(docs.map((doc) => [doc._id, doc]));
+}
+
+export async function loadIssuedTitles(tdoc: Tdoc, versions: Record<number, string>, pids: number[]) {
+    const ids = pids.map((pid) => issuedId(tdoc, versions, pid));
+    const byId = await issuedDocuments(tdoc, ids, false);
+    return new Map(pids.map((pid, i) => {
+        const doc = byId.get(ids[i]);
+        if (!doc || doc.pid !== pid || typeof doc.title !== 'string') invalid(tdoc, pid, 'title');
+        return [pid, { title: doc.title }] as const;
+    }));
+}
 
 /** A workspace only restores questions already authorized for that student and round. */
 export async function loadIssuedViews(tdoc: Tdoc, versions: Record<number, string>, pids: number[]): Promise<IssuedViews> {
-    const ids = pids.map((pid) => {
-        const id = isPlainObject(versions) && versions[pid];
-        if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) invalid(tdoc, pid);
-        return id;
-    });
-    const docs = await collection().find({ domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: ids } }).toArray();
-    const byId = new Map(docs.map((doc) => [doc._id, doc]));
-    // Earlier editions only contain Word text. Reuse live descriptors only when the whole
-    // visible statement, option order and file versions still match.
-    const older = docs.filter((doc) => doc.view === undefined).map((doc) => doc.pid);
-    const live = older.length ? await loadExportProblems(tdoc, older, true, true) : null;
-    return new Map(pids.map((pid, i) => {
+    const ids = pids.map((pid) => issuedId(tdoc, versions, pid));
+    const byId = await issuedDocuments(tdoc, ids, true);
+    const editions = pids.map((pid, i) => {
         const doc = byId.get(ids[i]);
-        if (!doc || doc.pid !== pid || editionId(doc) !== ids[i]) invalid(tdoc, pid);
-        const current = live?.get(pid);
-        const view = doc.view ?? (current && current.kind === doc.kind && current.statement === doc.statement
-            && JSON.stringify(current.options) === JSON.stringify(doc.options) ? current.view : undefined);
-        if (!view || typeof view.content !== 'string') invalid(tdoc, pid);
-        return [pid, { title: doc.title, kind: doc.kind, view }];
-    }));
+        if (!doc || doc.pid !== pid || editionId(doc) !== ids[i]) invalid(tdoc, pid, 'integrity');
+        return doc;
+    });
+    // Rebuild the old projection in memory. Its formatting and attachment versions predate the interactive view.
+    const older = editions.filter((doc) => doc.view === undefined).map((doc) => doc.pid);
+    const live = older.length ? await loadExportProblems(tdoc, older, true, 'word-only') : null;
+    const restored = editions.map(({ pid, title, kind, displayPid, statement, options, view }) => {
+        if (view === undefined) {
+            const current = live?.get(pid);
+            if (!current || current.kind !== kind || current.statement !== statement) invalid(tdoc, pid, 'word-statement');
+            if (JSON.stringify(current.options) !== JSON.stringify(options)) invalid(tdoc, pid, 'word-options');
+            view = current.view;
+        }
+        if (!view || typeof view.content !== 'string') invalid(tdoc, pid, 'view');
+        const base = paperFileBase({ type: teachTypeOfContestRule(tdoc.rule), id: tdoc.docId.toHexString() }, pid);
+        const fileEditions = statement.includes(base) || options?.some((option) => option.includes(base))
+            ? readPaperFileEditions(statement, options, base) : new Map<string, string>();
+        return { pid, title, kind, displayPid, statement, options, fileEditions, view };
+    });
+    const origins = restored.some(({ view }) => hasAbsolutePaperLink(view)) ? await paperFileOrigins(tdoc.domainId) : undefined;
+    return new Map(restored.map(({ pid, ...entry }) => [pid, { ...entry, origins }]));
 }
 
 /** Both exports use issued titles. A grade-only query never reads a statement, options or code. */
@@ -116,29 +155,34 @@ export async function restoreIssuedStatements(tdoc: Tdoc, papers: IssuedPaper[])
                 if (problem.paper) problem.paper.statementSource = 'current';
                 continue;
             }
-            const id = isPlainObject(issuedStatements) && issuedStatements[problem.pid];
-            if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) invalid(tdoc, problem.pid);
+            const id = issuedId(tdoc, issuedStatements, problem.pid);
             const uses = requests.get(id) ?? [];
             uses.push(problem);
             requests.set(id, uses);
         }
     }
     if (!requests.size) return;
-    const docs = await collection().find({
-        domainId: tdoc.domainId, tid: tdoc.docId, _id: { $in: [...requests.keys()] },
-    }, withContent ? {} : { projection: { _id: 1, pid: 1, kind: 1, title: 1, displayPid: 1 } }).toArray();
-    const byId = new Map(docs.map((doc) => [doc._id, doc]));
+    const byId = await issuedDocuments(tdoc, [...requests.keys()], withContent);
+    let origins: string[] | undefined;
     for (const [id, uses] of requests) {
         const doc = byId.get(id);
         if (!doc || typeof doc.title !== 'string' || (withContent && editionId(doc) !== id)) invalid(tdoc, uses[0].pid);
+        let content: ReturnType<typeof restorePaperFileLinks> | undefined;
         for (const problem of uses) {
             if (doc.pid !== problem.pid || doc.kind !== problem.kind) invalid(tdoc, problem.pid);
             problem.title = doc.title;
             if (doc.displayPid) problem.displayPid = doc.displayPid;
             else delete problem.displayPid;
             if (!problem.paper) continue;
-            problem.paper.statement = doc.statement;
-            problem.paper.options = doc.options;
+            if (!content) {
+                if (!origins && hasAbsolutePaperLink([doc.statement, doc.options])) origins = await paperFileOrigins(tdoc.domainId);
+                content = restorePaperFileLinks({
+                    type: teachTypeOfContestRule(tdoc.rule), id: tdoc.docId.toHexString(), domainId: tdoc.domainId,
+                    displayPid: doc.displayPid, origins,
+                }, doc.pid, doc);
+            }
+            problem.paper.statement = content.statement;
+            problem.paper.options = content.options;
             problem.paper.statementSource = 'issued';
         }
     }

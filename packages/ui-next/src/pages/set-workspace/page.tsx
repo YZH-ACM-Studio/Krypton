@@ -285,14 +285,16 @@ function LockedProblems({
     case 'not_open':
       return <LockScreen icon={Lock} title="开放后才能看到题目" description={opened} />;
     case 'need_start':
+    case 'retry_retake':
       return (
         <LockScreen
           icon={Lock}
-          title={NEED_START}
+          title={reason === 'retry_retake' ? '补考准备未完成' : NEED_START}
+          description={reason === 'retry_retake' ? '本轮已开始计时，重试会保留原试卷和截止时间。' : undefined}
           error={startError}
           action={(
             <Button type="button" variant="primary" disabled={!ws.action.canStart} loading={startPending} onClick={onStart}>
-              开始作答
+              {reason === 'retry_retake' ? '继续准备本轮' : '开始作答'}
             </Button>
           )}
         />
@@ -844,7 +846,7 @@ export function SetWorkspacePage(): ReactElement {
         startPending={startPending}
         onStart={() => {
           setStartError(null);
-          if (personallyTimed(ws)) {
+          if (ws.locked?.reason !== 'retry_retake' && personallyTimed(ws)) {
             setStartOpen(true);
             return;
           }

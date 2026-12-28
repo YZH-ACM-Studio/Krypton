@@ -135,8 +135,11 @@ describe('exam paper wiring', () => {
         expect(src).to.include('studentContestProblemPids');
         expect(src).to.include('await projectCurrentSetTdoc(this.tdoc, this.user._id, this.canManageLoadedContest(), this.tsdoc)');
         expect(src).to.include('await this.projectLoadedContestForStudent()');
-        expect(src).to.include("this.tdoc.rule !== 'exam' && this.tsdoc.attend && !this.tsdoc.startAt");
-        expect(src, 'legacy contest clock writes also exclude configured sets').to.include("if (!storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt)");
+        const list = src.slice(src.indexOf('export class ContestProblemListHandler'), src.indexOf('async function assertLegacyExamPaper'));
+        expect(list).to.include('!this.teachAccess?.canView && this.tsdoc.attend');
+        expect(list).to.include("!this.tdoc.setConfig && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt && contest.isOngoing(this.tdoc)");
+        const files = src.slice(src.indexOf('export class ContestFileDownloadHandler'));
+        expect(files).to.include("ongoing && !storedSetConfigOrNull(this.tdoc) && this.tdoc.rule !== 'exam' && !this.tsdoc.startAt");
         expect(src).to.include('unset: { examPaperQuotas: 1');
         expect(src).not.to.include('document.set(authoritativeDomainId, document.TYPE_CONTEST, tid, undefined');
     });

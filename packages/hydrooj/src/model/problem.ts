@@ -10,7 +10,7 @@ import fs from 'fs-extra';
 import yaml from 'js-yaml';
 import { cloneDeep, isEqual, keyBy, pick } from 'lodash';
 import { Filter, ObjectId } from 'mongodb';
-import { effectiveProblemKind, isPureVerifierPermit, parseProblemKind, ProblemConfigFile, type ProblemKind } from '@hydrooj/common';
+import { effectiveProblemKind, isPlainObject, isPureVerifierPermit, parseProblemKind, ProblemConfigFile, type ProblemKind } from '@hydrooj/common';
 import { extractZip, Logger, size } from '@hydrooj/utils/lib/utils';
 import { Context } from '../context';
 import {
@@ -33,7 +33,8 @@ import {
 } from '../error';
 import type { Document, ProblemDataWriteConfirmation, ProblemDataWriteOperation, ProblemDict, ProblemStatusDoc, User } from '../interface';
 import { antiAiMarkerClientView, assertStoredAntiAiMarkers, canonicalAntiAiMarkers, statementSourcesForAntiAiMarkers } from '../lib/anti-ai-marker';
-import { copyProblemStorageFiles } from '../lib/problem-clone';
+import { cloneStatement, copyProblemStorageFiles } from '../lib/problem-clone';
+import { hasAbsolutePaperLink, paperFileOrigins } from '../lib/teach-paper-statement';
 import { isProblemConfigFilename, parseProblemConfigObject } from '../lib/problem-config';
 import {
     assertLegacyProgrammingStatementFingerprint,
@@ -5586,17 +5587,25 @@ export class ProblemModel {
             ? cloneStructuredProblemForLanguage(problemKind, original.config, structuredLanguage)
             : original.config;
         const cloneIsCodeEvaluation = isCodeEvaluationProblem(problemKind, cloneConfig);
-        const cloneStructuredConfig = cloneIsCodeEvaluation
-            ? (() => {
-                  const editor = structuredProblemConfigForEditor(problemKind, cloneConfig) as any;
-                  return {
-                      main: {
-                          ...editor.main,
-                          regions: (editor.main.regions || []).map((region: any) => ({ ...region, id: '' })),
-                      },
-                  };
-              })()
-            : cloneConfig;
+        const editorConfig = structuredProblemConfigForEditor(problemKind, cloneConfig);
+        if (cloneIsCodeEvaluation) {
+            const { main } = editorConfig;
+            if (!isPlainObject(main) || !Array.isArray(main.regions)) throw new ValidationError('regions');
+            editorConfig.main = {
+                ...main,
+                regions: main.regions.map((region) => {
+                    if (!isPlainObject(region)) throw new ValidationError('regions');
+                    return { ...region, id: '' };
+                }),
+            };
+        }
+        const sourceAttachments = original.additional_file ?? [];
+        const needsOrigins = sourceAttachments.length && (hasAbsolutePaperLink(original.content) || hasAbsolutePaperLink(editorConfig));
+        const copy = cloneStatement({
+            domainId, docId: _id, displayPid: original.pid, attachments: sourceAttachments,
+            origins: needsOrigins ? await paperFileOrigins(domainId) : [],
+        }, original.content, editorConfig);
+        const rebuildConfig = cloneIsCodeEvaluation || copy.editor !== editorConfig;
         const cloneOwner = attribution.owner ?? original.owner;
         const cloneActor = attribution.actor ?? cloneOwner;
         const cloneId = await ProblemModel.createProblemByKind(
@@ -5604,12 +5613,12 @@ export class ProblemModel {
             target,
             pid || '',
             original.title,
-            original.content,
+            copy.content,
             cloneOwner,
             cloneKnowledge?.tags ?? original.tag,
             {
                 difficulty: original.difficulty,
-                structuredConfig: cloneStructuredConfig,
+                structuredConfig: rebuildConfig ? copy.editor : cloneConfig,
                 knowledgeMapId: cloneKnowledge?.mapId,
                 knowledgeNodeIds: cloneKnowledge?.nodeIds,
                 ...(cloneIsCodeEvaluation ? { codeEvaluationStatus: 'draft' as const } : {}),
@@ -5626,7 +5635,7 @@ export class ProblemModel {
                 targetDomainId: target,
                 targetProblemId: cloneId,
                 targetPrefix,
-                attachments: { files: original.additional_file || [], getMeta: storage.getMeta },
+                attachments: { files: sourceAttachments, getMeta: storage.getMeta },
                 copy: async (sourcePath, targetPath) => {
                     const content = await storage.get(sourcePath);
                     await storage.put(targetPath, content);
@@ -5644,7 +5653,7 @@ export class ProblemModel {
                 },
             });
             await document.set(target, document.TYPE_PROBLEM, cloneId, {
-                ...(cloneIsCodeEvaluation ? {} : { config: cloneConfig as any }),
+                ...(rebuildConfig ? {} : { config: cloneConfig as any }),
                 data: original.data || [],
                 additional_file: attachments,
                 html: !!original.html,

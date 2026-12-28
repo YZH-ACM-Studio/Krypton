@@ -183,6 +183,32 @@ describe('student paper Word exports', () => {
     await expect(buildStudentPaperFiles(data)).rejects.toThrow();
   });
 
+  it('embeds an issued HTML choice and rejects a replacement before building student Word files', async () => {
+    const data = papers(student(11), student(12));
+    const url = `/teach/homework/123/paper/31/edition/${'d'.repeat(64)}/file/a.png`;
+    for (const row of data.students) {
+      const { paper } = row.problems[1];
+      if (!paper) throw new Error('missing fixture data');
+      paper.options = [`<img alt="图" src="${url}">`, '文字'];
+      paper.statementSource = 'issued';
+    }
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    const fetch = vi.fn(async () => new Response(image, { headers: { 'Content-Type': 'image/png' } }));
+    vi.stubGlobal('fetch', fetch);
+    vi.stubGlobal('createImageBitmap', async () => ({ width: 1, height: 1, close() {} }));
+    const files = await buildStudentPaperFiles(data);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({ credentials: 'same-origin' }));
+    for (const file of files) {
+      const xml = await documentXml(file);
+      expect(xml).toContain('<w:drawing>');
+      expect(xml).toContain('B. 文字');
+      expect(xml).not.toContain(url);
+    }
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 409 }));
+    await expect(buildStudentPaperFiles(data)).rejects.toThrow('原卷图片已变更或缺少版本信息');
+  });
+
   it('keeps reserved names, collisions and path separators inside separate safe folders', async () => {
     const names = ['A', 'a', 'A', '未分组', '..', 'con.txt', '/中文\\\\路径:', '🚀'.repeat(100)];
     const groups = names.map((name, id) => ({ id: String(id), name }));

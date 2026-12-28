@@ -1,4 +1,4 @@
-import { isRecord, letterLabel, type TeachType } from '@hydrooj/common';
+import { isRecord, letterLabel, paperLinkAt, type TeachType } from '@hydrooj/common';
 import type { ProblemConfig } from '../interface';
 
 export interface TeachPaperScope {
@@ -8,6 +8,7 @@ export interface TeachPaperScope {
     displayPid?: string;
     attachments?: readonly { name: string }[];
     pathDomain?: string;
+    origins?: readonly string[];
 }
 
 // HTML print links include their path domain. The Word renderer adds it to domain-neutral stored statements.
@@ -16,64 +17,125 @@ export function paperFileBase(scope: TeachPaperScope, pid: number) {
     return `${root}/teach/${scope.type}/${scope.id}/paper/${pid}/`;
 }
 
-/** Decode the filename once, as the download route does. Quoted and Markdown URLs can include spaces. */
-export function paperAttachmentName(text: string, offset: number, prefix: string): string | null {
-    const start = offset + prefix.length;
-    const opening = text[offset - 1];
-    const markdown = opening === '(';
-    const quoted = opening === '"' || opening === "'";
-    let depth = 0;
-    let end = start;
-    for (; end < text.length; end++) {
-        const c = text[end];
-        if (/[?#"<>\\\r\n]/.test(c) || (quoted && c === opening)) break;
-        if (c === '(') depth++;
-        if (c === ')') {
-            if (!depth) break;
-            depth--;
-        }
-        if (!quoted && /\s/.test(c) && (!markdown || /["']/.test(text[end + 1]))) break;
+/** Only configured site and domain origins can identify absolute links to a bank problem. */
+export async function paperFileOrigins(domainId: string): Promise<string[]> {
+    // The statement formatter is also loaded by the problem model. Resolve domain services only for absolute links.
+    const { default: system } = require('../model/system') as typeof import('../model/system');
+    const { default: domain } = require('../model/domain') as typeof import('../model/domain');
+    const address = system.get('server.url');
+    const site = /^https?:\/\//i.test(address) ? new URL(address) : null;
+    const origins = new Set<string>();
+    if (site) origins.add(site.origin);
+    const host = (await domain.get(domainId))?.host;
+    for (const item of (typeof host === 'string' ? [host] : host ?? [])) {
+        const bound = new URL(/^https?:\/\//i.test(item) ? item : `${site?.protocol ?? 'https:'}//${item}`);
+        origins.add(bound.origin);
     }
+    return [...origins];
+}
+
+export function hasAbsolutePaperLink(value: unknown): boolean {
+    if (typeof value === 'string') return /(?<!:)(?:https?:)?\/\/[^/\s]+\/(?:d\/[^/\s]+\/)?p\/[^/\s]+\/file\//i.test(value);
+    if (Array.isArray(value)) return value.some(hasAbsolutePaperLink);
+    return isRecord(value) && Object.values(value).some(hasAbsolutePaperLink);
+}
+
+/** Decode only the filename and do it once, as the download route does. */
+export function paperAttachmentName(url: string, prefix: string): string | null {
     try {
-        return decodeURIComponent(text.slice(start, end));
+        return decodeURIComponent(url.slice(prefix.length).split(/[?#]/, 1)[0]);
     } catch (error) {
         if (!(error instanceof URIError)) throw error;
         return null;
     }
 }
 
+function bareUrl(text: string, start: number) {
+    let depth = 0;
+    let end = start;
+    for (; end < text.length; end++) {
+        const c = text[end];
+        if (/[\s"'<>]/.test(c)) break;
+        if (c === '(') depth++;
+        if (c === ')') {
+            if (!depth) break;
+            depth--;
+        }
+    }
+    return text.slice(start, end);
+}
+
+/** Visit actual destinations, including legacy bare file references, without rewriting title text or code. */
+export function mapPaperLinks(text: string, change: (url: string, offset: number, bare: boolean) => string) {
+    const token = /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))[^\r\n]*|(`+).*?\2|\$[^$\n]+\$|!?\[|<\w|\bfile:\/\/|\/teach\//gim;
+    let fence = '';
+    let cursor = 0;
+    let output = '';
+    for (let match = token.exec(text); match; match = token.exec(text)) {
+        const [full, mark, code] = match;
+        if (mark) {
+            if (!fence) fence = mark;
+            else if (mark.startsWith(fence) && full.trim() === mark) fence = '';
+            continue;
+        }
+        if (fence || code || full.startsWith('$')) continue;
+        const link = paperLinkAt(text, match.index);
+        if (!link && full !== 'file://' && full !== '/teach/') continue;
+        const start = link?.start ?? match.index;
+        const url = link?.url ?? bareUrl(text, start);
+        if (!url) continue;
+        token.lastIndex = link?.next ?? start + url.length;
+        const changed = change(url, start, !link);
+        if (changed === url) continue;
+        output += text.slice(cursor, start) + changed;
+        cursor = start + url.length;
+    }
+    return output + text.slice(cursor);
+}
+
+interface ProblemFileSource extends Pick<TeachPaperScope, 'domainId' | 'displayPid' | 'attachments' | 'origins'> {
+    docId: number;
+}
+
+function fileLinkPrefix(url: string, source: ProblemFileSource) {
+    if (/^file:\/\/[^/\\\s]/.test(url)) return 'file://';
+    const bank = /^(?:((?:https?:)?\/\/[^/\\\s?#]+)?(?:\/d\/([^/\s]+))?\/p\/|\.\/)([^/\s]+)\/file\//i.exec(url);
+    if (!bank) return null;
+    const [prefix, authority, domain, pid] = bank;
+    if (authority) {
+        if (authority.includes('@') || !source.origins?.some((origin) =>
+            URL.canParse(authority, origin) && new URL(authority, origin).origin === origin)) return null;
+    }
+    const matches = (raw: string, expected?: string) => !!expected && (raw === expected || raw === encodeURIComponent(expected));
+    if (domain && !matches(domain, source.domainId)) return null;
+    return pid === String(source.docId) || matches(pid, source.displayPid) ? prefix : null;
+}
+
+export function rewriteProblemFileLinks(
+    text: string, source: ProblemFileSource, prefix: string | ((url: string, filename: string, offset: number) => string),
+) {
+    return mapPaperLinks(text, (url, offset, bare) => {
+        const before = fileLinkPrefix(url, source);
+        if (!before) return url;
+        const name = paperAttachmentName(url, before);
+        if (bare && !source.attachments?.some((item) => item.name === name)) return url;
+        if (typeof prefix === 'string') return prefix + url.slice(before.length);
+        return name === null ? url : prefix(url, name, offset);
+    });
+}
+
 export function paperStatementFiles(scope: TeachPaperScope, pid: number) {
     const prefix = `${paperFileBase(scope, pid)}file/`;
-    const matches = (raw: string, expected?: string) => !!expected && (raw === expected || raw === encodeURIComponent(expected));
-    // Keep inline and fenced code literal. Bank links must name this problem in this domain.
-    const link = /(`+).*?\1|\bfile:\/\/(?=[^/\\\s])|(\]\(\s*|\b(?:src|href)=["'])(?:(?:\/d\/([^/\s]+))?\/p\/|\.\/)([^/\s]+)\/file\//g;
-    return (text: string) => {
-        let fence = '';
-        return text.split('\n').map((line) => {
-            const mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
-            if (mark && !fence) fence = mark;
-            else if (fence && mark?.startsWith(fence) && line.trim() === mark) fence = '';
-            if (mark || fence) return line;
-            return line.replace(link, (full, code, lead, domain, name, offset: number) => {
-                if (code) return full;
-                if (!lead) {
-                    if (/(?:\]\(\s*|\b(?:src|href)\s*=\s*["'])$/.test(line.slice(0, offset))) return prefix;
-                    const file = paperAttachmentName(line, offset, full);
-                    return scope.attachments?.some((item) => item.name === file) ? prefix : full;
-                }
-                if (domain && !matches(domain, scope.domainId)) return full;
-                return name === String(pid) || matches(name, scope.displayPid) ? lead + prefix : full;
-            });
-        }).join('\n');
-    };
+    return (text: string) => rewriteProblemFileLinks(text, { ...scope, docId: pid }, prefix);
 }
 
 /** Render only student-visible descriptors. Keep code literals intact when resolving statement attachments. */
 export function publicStatement(
     pid: number, content: string, config: Pick<ProblemConfig, 'questions' | 'template'>, scope: TeachPaperScope, showRegionIds = true,
+    legacyFiles?: (text: string) => string,
 ) {
     if (typeof content !== 'string') throw new TypeError(`teach_export_statement_invalid:${pid}`);
-    const files = paperStatementFiles(scope, pid);
+    const files = legacyFiles ?? paperStatementFiles(scope, pid);
     const sections: string[] = [];
     const questions = config.questions ?? [];
     const options = questions.length === 1 ? questions[0].choices?.map(files) ?? null : null;
@@ -95,6 +157,12 @@ export function publicStatement(
     }
     // Content can be a language map. Keep the language selector in the Word renderer.
     const append = (text: string) => [files(text), ...sections].filter(Boolean).join('\n\n');
+    const statement = legacyFiles && !sections.length ? files(content) : mapStatementLanguages(content, append);
+    return { statement, options };
+}
+
+/** Resolve links inside the original language string, before JSON escapes quotes and line breaks. */
+export function mapStatementLanguages(content: string, transform: (text: string) => string): string {
     if (content.trim().startsWith('{') && content.trim().endsWith('}')) {
         let parsed: unknown;
         try {
@@ -104,8 +172,8 @@ export function publicStatement(
             if (!(error instanceof SyntaxError)) throw error;
         }
         if (isRecord(parsed) && Object.keys(parsed).length && Object.values(parsed).every((value) => typeof value === 'string')) {
-            return { statement: JSON.stringify(Object.fromEntries(Object.entries(parsed).map(([lang, text]) => [lang, append(String(text))]))), options };
+            return JSON.stringify(Object.fromEntries(Object.entries(parsed).map(([lang, text]) => [lang, transform(String(text))])));
         }
     }
-    return { statement: append(content), options };
+    return transform(content);
 }

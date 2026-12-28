@@ -1,13 +1,11 @@
 import { PRIV } from '@hydrooj/common';
 import type { Context } from '../context';
 import { localizeError, NotFoundError } from '../error';
-import { paperFileEdition, paperFilePath } from '../lib/issued-paper-files';
-import { attachmentVersionConflict, sendProblemAttachment } from '../lib/problem-attachment';
+import { attachmentVersionConflict, sendPaperAttachment } from '../lib/problem-attachment';
 import { assertTeachPaperCapability } from '../lib/teach-access';
 import { containerPids } from '../lib/teach-paper-export';
 import { teachDomainId, teachMissing, teachRouteId, teachRouteType } from '../lib/teach-route';
 import problem from '../model/problem';
-import storage from '../model/storage';
 import { Handler, route, Types } from '../service/server';
 
 class TeachPaperFileHandler extends Handler {
@@ -28,21 +26,11 @@ class TeachPaperFileHandler extends Handler {
         if (!pdoc || pdoc.domainId !== domainId || pdoc.docId !== pid) teachMissing();
         const ref = pdoc.reference;
         const source = ref ? await problem.get(ref.domainId, ref.pid, ['domainId', 'docId', 'additional_file'], true) : pdoc;
-        const file = source?.additional_file?.find((item) => item.name === filename);
-        if (!source || source.domainId !== (ref?.domainId ?? domainId) || source.docId !== (ref?.pid ?? pid) || !file) {
+        if (!source || source.domainId !== (ref?.domainId ?? domainId) || source.docId !== (ref?.pid ?? pid)) {
             if (edition) throw attachmentVersionConflict(pid);
             throw localizeError(new NotFoundError(filename), 'File {0} not found.', filename);
         }
-        const path = paperFilePath(source, filename);
-        let etag = file.etag;
-        if (edition && !etag) throw attachmentVersionConflict(pid);
-        if (edition && paperFileEdition(source, filename, etag) !== edition) {
-            const stored = await storage.getMeta(path);
-            if (!stored?.etag || paperFileEdition(source, filename, etag, stored.etag) !== edition) throw attachmentVersionConflict(pid);
-            etag = stored.etag;
-        }
-        await sendProblemAttachment(this, path, filename, false, edition ? { pid, etag } : undefined);
-        this.response.addHeader('Cache-Control', 'private, no-store');
+        await sendPaperAttachment(this, source, pid, filename, edition);
     }
 }
 

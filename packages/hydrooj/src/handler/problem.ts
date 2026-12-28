@@ -24,7 +24,8 @@ import {
     problemKindToSlug,
 } from '@hydrooj/common';
 import parser from '@hydrooj/utils/lib/search';
-import { sendProblemAttachment } from '../lib/problem-attachment';
+import { attachmentVersionConflict, sendPaperAttachment, sendProblemAttachment } from '../lib/problem-attachment';
+import { projectWorkspaceFileUrls } from '../lib/workspace-files';
 import { Logger, randomstring, sortFiles, streamToBuffer } from '@hydrooj/utils/lib/utils';
 import type { Context } from '../context';
 import {
@@ -91,8 +92,12 @@ import {
     PersonalPracticeRecord,
 } from '../lib/contest-problem-status';
 import { contestViewerClass, loadTeacherContainerScope, teacherContestFilter, teacherSeesContest } from '../lib/container-visibility';
-import { examShowsVerdict, isExamPaperDrawEnabled, projectStudentContestTdoc, resolveExamPaperPids } from '../lib/exam-paper';
-import { openLegacyPaperOnEntry } from '../lib/legacy-paper-start';
+import {
+    examShowsVerdict, isExamDraftsClearing, isExamPaperDrawEnabled, isExamPaperFinalized, isExamPaperStarted, isSameExamAttempt,
+    projectStudentContestTdoc, resolveExamPaperPids,
+} from '../lib/exam-paper';
+import { hasIndividualPaper, openLegacyPaperOnEntry } from '../lib/legacy-paper-start';
+import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { getProblemConfigErrorText, isProblemConfigFilename, parseProblemConfigObject, parseStructuredRegionSubmission } from '../lib/problem-config';
 import { assertDistinctFileTargets, assertProblemFileRename, testdataConfigName } from '../lib/problem-testdata-files';
 import { problemSetIdFromSubmission } from '../lib/problem-set-submit-enroll';
@@ -126,6 +131,7 @@ import { normalizeCodeEvaluationDraftCreationConfig } from '../model/code-evalua
 import { contextualCompletionService } from '../model/contextual-completion';
 import * as contest from '../model/contest';
 import * as contestTeam from '../model/contest-team';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import * as contestTeamStatus from '../model/contest-team-status';
 import * as discussion from '../model/discussion';
 import domain from '../model/domain';
@@ -2076,7 +2082,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
     psdoc: ProblemStatusDoc;
     protected canEditLoadedProblem = false;
     protected canSubmitLoadedProblem = false;
-    private studentPaper?: Tdoc;
+    protected studentPaper?: Tdoc;
     protected virtualAttempt?: import('../model/virtual-contest').VirtualContestAttemptDoc;
     protected knowledgeNodeIdsForDetail: string[] = [];
     protected practicePageContext?: {
@@ -2255,6 +2261,21 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         virtual = false,
     ) {
         const domainId = String(this.domain?._id);
+        // __prepare authorizes the merged route, query and body. A query must agree with that same contest.
+        if (tid && String(tid) !== String(this.tdoc?.docId)) throw new ValidationError('tid');
+        tid = this.tdoc?.docId;
+        const canManageContest =
+            !!tid && (this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM));
+        const studentEntry = !!tid && !virtual && !canManageContest && !this.staffSchoolContestView
+            && !this.teachAccess?.canView && !canManageHomeworkDocument(this.user, this.tdoc) && this.tsdoc?.attend === 1;
+        if (studentEntry && !this.tdoc.setConfig && this.tdoc.rule === 'exam' && contest.isOngoing(this.tdoc)) {
+            if (isExamDraftsClearing(this.tsdoc)) {
+                throw new ValidationError('round', null, localizedErrorText`补考试卷尚未准备完成，请返回考试页重试。`);
+            }
+            if (!isExamPaperStarted(this.tsdoc)) {
+                throw new ValidationError('tid', null, localizedErrorText`请先在考试页点「开始作答」，开始后才能看题和提交。`);
+            }
+        }
         // Window only. isOngoing(tdoc, tsdoc) is false while a personal start is still required.
         const homeworkDoc = this.tdoc;
         if (
@@ -2291,8 +2312,6 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         }
         if (!this.pdoc) throw new ProblemNotFoundError(domainId, pid);
         this.canSubmitLoadedProblem = tid ? this.user.hasPerm(PERM.PERM_SUBMIT_PROBLEM) : problem.canSubmitProblem(this.user, this.pdoc);
-        const canManageContest =
-            !!tid && (this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM));
         const canViewDirectly = !!tid && problem.canViewBy(this.pdoc, this.user);
         const postContestProblemMode = tid
             ? resolvePostContestProblemMode(this.tdoc, this.tsdoc, {
@@ -2340,9 +2359,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 // File management, statistics and other handlers also inherit this preparation.
                 const opensPaper = (this.constructor === ProblemDetailHandler && this.request.method === 'get')
                     || (this instanceof ProblemSubmitHandler && this.canSubmitLoadedProblem);
-                if (!canManageContest && !this.staffSchoolContestView && !this.teachAccess?.canView
-                    && !canManageHomeworkDocument(this.user, this.tdoc) && this.tsdoc?.attend === 1
-                    && postContestProblemMode !== 'correction' && contest.getParticipationMode(this.tdoc) === 'individual'
+                if (studentEntry && postContestProblemMode !== 'correction' && contest.getParticipationMode(this.tdoc) === 'individual'
                     && hasTeachPaperScores(this.tdoc.rule, this.tdoc.setConfig?.settings.codePolicy)
                     && contestMembershipUsesContainerFace(this.tdoc, this.tsdoc, false)) {
                     if (opensPaper) await openLegacyPaperOnEntry(domainId, this.tdoc, this.tsdoc, this.user._id, contest);
@@ -2651,8 +2668,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             const fields = ['attend', 'startAt'];
             if (this.tdoc.duration) fields.push('endAt');
             if (!this.tdoc.setConfig && (await contest.canShowSelfRecordForUser.call(this, this.tdoc, true))) fields.push('detail');
-            this.tsdoc = pick(this.tsdoc, fields);
-            this.response.body.tsdoc = this.tsdoc;
+            this.response.body.tsdoc = pick(this.tsdoc, fields);
         }
         this.response.template = 'problem_detail.html';
         this.UiContext.extraTitleContent = this.pdoc.title;
@@ -2738,15 +2754,15 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         if (!this.studentPaper) return;
         const { restoreWorkspaceQuestion } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
         const { pdoc } = this.response.body;
-        await restoreWorkspaceQuestion(this.studentPaper, this.user._id, this.tsdoc, pdoc);
+        const navigation = { ...this.response.body.tdoc };
+        const views = await restoreWorkspaceQuestion(this.studentPaper, this.user._id, this.tsdoc, pdoc, navigation);
+        this.response.body.tdoc = navigation;
         this.response.body.title = pdoc.title;
         this.UiContext.extraTitleContent = pdoc.title;
+        return views;
     }
 
-    @query('tid', Types.ObjectId, true)
-    @query('pjax', Types.Boolean)
-    async get(...args: any[]) {
-        await this.restoreStudentQuestion();
+    private rewriteStandaloneFiles(tid?: ObjectId, pjax?: boolean) {
         // Navigate to current additional file download
         // e.g. ![img](file://a.jpg) will navigate to ![img](./pid/file/a.jpg)
         const rewriteFileUrls = (source: string) => {
@@ -2757,7 +2773,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                     filename = decodeURIComponent(filename);
                 } catch (e) {}
                 if (!this.pdoc.additional_file?.find((i) => i.name === filename)) return str;
-                const extra = [...(args[1] ? [`tid=${args[1]}`] : []), ...(this.virtualAttempt ? ['virtual=1'] : [])];
+                const extra = [...(tid ? [`tid=${tid}`] : []), ...(this.virtualAttempt ? ['virtual=1'] : [])];
                 const replacement = extra.length
                     ? `./${this.pdoc.docId}/file/${fileinfo}${fileinfo.includes('?') ? '&' : '?'}${extra.join('&')}`
                     : `./${this.pdoc.docId}/file/${fileinfo}`;
@@ -2766,7 +2782,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             });
             return { content, replacements };
         };
-        if (!this.request.json || args[2]) {
+        if (!this.request.json || pjax) {
             this.response.body.pdoc.content = rewriteFileUrls(this.response.body.pdoc.content).content;
         }
         const statementView = this.response.body.pdoc.programmingStatementView;
@@ -2804,6 +2820,15 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 throw new ValidationError('antiAiMarkers', null, localizedErrorText`防 AI 标记数据无效，请联系题目维护者`);
             }
         }
+    }
+
+    @query('tid', Types.ObjectId, true)
+    @query('pjax', Types.Boolean)
+    async get(...args: any[]) {
+        const views = await this.restoreStudentQuestion();
+        if (this.tdoc && !this.virtualAttempt) {
+            projectWorkspaceFileUrls(this, this.response.body.pdoc, this.tdoc.docId, false, views);
+        } else this.rewriteStandaloneFiles(args[1], args[2]);
         this.response.body.page_name = this.tdoc
             ? this.tdoc.rule === 'homework'
                 ? 'homework_detail_problem'
@@ -2987,6 +3012,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
 
 export class ProblemSubmitHandler extends ProblemDetailHandler {
     private async assertContestSubmissionContext(tid?: ObjectId) {
+        if (!tid && this.tdoc) throw new ValidationError('tid');
         if (!tid) return;
         if (
             !this.tdoc ||
@@ -3002,6 +3028,27 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
         ) {
             throw new ContestNotFoundError(this.pdoc.domainId, tid);
         }
+    }
+
+    private async withSubmissionAttempt<T>(tid: ObjectId | undefined, write: () => Promise<T>): Promise<T> {
+        if (!tid || !hasIndividualPaper(this.tdoc)) return write();
+        if (this.tsdoc?.attend !== 1 || !isExamPaperStarted(this.tsdoc)) {
+            throw new ValidationError('tid', null, localizedErrorText`请先进入题目集开始作答，再提交答案。`);
+        }
+        if (this.tdoc.rule !== 'exam') return write();
+        const { domainId, docId: pid } = this.pdoc;
+        const uid = this.user._id;
+        return withContestTeamReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participantKey(uid), async () => {
+            const [current, latest] = await Promise.all([contest.get(domainId, tid), contest.getStatus(domainId, tid, uid)]);
+            if (!current || current.rule !== 'exam' || !hasIndividualPaper(current) || latest?.attend !== 1
+                || !isSameExamAttempt(this.tsdoc, latest) || isExamPaperFinalized(latest)
+                || !await canAccessExamAwareContestProblem(current, latest, pid, false, uid)) {
+                logger.warn('Exam problem submission rejected domain=%s tid=%s uid=%d pid=%d reason=attempt_changed', domainId, tid, uid, pid);
+                throw new ValidationError('round', null, localizedErrorText`本轮考试已结束或试卷已改变，请重新打开题目集。`);
+            }
+            if (!contest.isOngoing(current, latest)) throw new ContestNotLiveError(tid);
+            return write();
+        }));
     }
 
     private rejectPracticeContext(error: unknown): never {
@@ -3148,7 +3195,8 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             );
             throw new ValidationError('practiceContext', null, localizedErrorText`当前真实性训练只能使用题面内的 Krypton IDE 提交`);
         }
-        await this.restoreStudentQuestion();
+        const views = await this.restoreStudentQuestion();
+        if (this.tdoc && !this.virtualAttempt) projectWorkspaceFileUrls(this, this.response.body.pdoc, this.tdoc.docId, false, views);
         this.response.template = 'problem_submit.html';
         if (this.practicePageContext) this.response.body.practiceIntegrity = this.practicePageContext;
         if (inheritedPracticeEnforcementIsActive(this.practiceEnforcement)) this.response.body.practiceEnforcement = this.practiceEnforcement;
@@ -3304,72 +3352,75 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                 pid: this.pdoc.docId,
             });
         }
-        const rid = await record.add(
-            domainId,
-            this.pdoc.docId,
-            this.user._id,
-            lang,
-            code,
-            true,
-            pretest
-                ? {
-                      input,
-                      type: 'pretest',
-                      contestContext: submissionScope.recordContestId,
-                      vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
-                  }
-                : {
-                      contest: submissionScope.recordContestId,
-                      files,
-                      type: isSubjective ? 'manual' : 'judge',
-                      practiceContext,
-                      virtualAttemptId: this.virtualAttempt?._id,
-                      sourceContestId: this.virtualAttempt?.sourceContestId,
-                      vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
-                  },
-        );
-        if (submissionScope.postContestPractice) {
-            logger.info(
-                'Post-contest practice record created domain=%s contest=%s pid=%d uid=%d rid=%s pretest=%s stage=record-created',
+        const rid = await this.withSubmissionAttempt(pretest ? undefined : submissionScope.recordContestId, async () => {
+            const recordId = await record.add(
                 domainId,
-                tid,
                 this.pdoc.docId,
                 this.user._id,
-                rid,
-                pretest,
+                lang,
+                code,
+                true,
+                pretest
+                    ? {
+                          input,
+                          type: 'pretest',
+                          contestContext: submissionScope.recordContestId,
+                          vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
+                      }
+                    : {
+                          contest: submissionScope.recordContestId,
+                          files,
+                          type: isSubjective ? 'manual' : 'judge',
+                          practiceContext,
+                          virtualAttemptId: this.virtualAttempt?._id,
+                          sourceContestId: this.virtualAttempt?.sourceContestId,
+                          vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
+                      },
             );
-        }
-        if (!pretest) {
-            const updates: Promise<unknown>[] = [
-                problem.inc(domainId, this.pdoc.docId, 'nSubmit', 1),
-                domain.incUserInDomain(domainId, this.user._id, 'nSubmit'),
-            ];
-            if (isSubjective) {
-                updates.push(
-                    markManualPending({
-                        domainId,
-                        tid: submissionScope.recordContestId,
-                        pid: this.pdoc.docId,
-                        uid: this.user._id,
-                        rid,
-                    }),
+            if (submissionScope.postContestPractice) {
+                logger.info(
+                    'Post-contest practice record created domain=%s contest=%s pid=%d uid=%d rid=%s pretest=%s stage=record-created',
+                    domainId,
+                    tid,
+                    this.pdoc.docId,
+                    this.user._id,
+                    recordId,
+                    pretest,
                 );
-            } else if (this.virtualAttempt) {
-                updates.push(
-                    virtualContestService.updateStatus({
-                        domainId,
-                        attemptId: this.virtualAttempt._id,
-                        uid: this.user._id,
-                        rid,
-                        pid: this.pdoc.docId,
-                        result: { status: STATUS.STATUS_WAITING, score: 0 },
-                    }),
-                );
-            } else if (submissionScope.recordContestId) {
-                updates.push(contest.updateStatus(domainId, submissionScope.recordContestId, this.user._id, rid, this.pdoc.docId));
             }
-            await Promise.all(updates);
-        }
+            if (!pretest) {
+                const updates: Promise<unknown>[] = [
+                    problem.inc(domainId, this.pdoc.docId, 'nSubmit', 1),
+                    domain.incUserInDomain(domainId, this.user._id, 'nSubmit'),
+                ];
+                if (isSubjective) {
+                    updates.push(
+                        markManualPending({
+                            domainId,
+                            tid: submissionScope.recordContestId,
+                            pid: this.pdoc.docId,
+                            uid: this.user._id,
+                            rid: recordId,
+                        }),
+                    );
+                } else if (this.virtualAttempt) {
+                    updates.push(
+                        virtualContestService.updateStatus({
+                            domainId,
+                            attemptId: this.virtualAttempt._id,
+                            uid: this.user._id,
+                            rid: recordId,
+                            pid: this.pdoc.docId,
+                            result: { status: STATUS.STATUS_WAITING, score: 0 },
+                        }),
+                    );
+                } else if (submissionScope.recordContestId) {
+                    updates.push(contest.updateStatus(domainId, submissionScope.recordContestId, this.user._id, recordId, this.pdoc.docId));
+                }
+                await Promise.all(updates);
+            }
+            return recordId;
+        });
         await this.recordProblemSetEnrollment(pretest, practiceContext);
         // A Vigil client cannot open /record or /contest. The exam shell posts
         // examShell=1 so the result stays on /exam-mode/:tid/...
@@ -5250,7 +5301,30 @@ export class ProblemFileDownloadHandler extends ProblemDetailHandler {
     @param('filename', Types.Filename)
     @param('noDisposition', Types.Boolean)
     @query('tid', Types.ObjectId, true)
-    async get({}, type = 'additional_file', filename: string, noDisposition = false, _tid: ObjectId) {
+    @query('issued', Types.Boolean, true)
+    async get({}, type = 'additional_file', filename: string, noDisposition = false, tid: ObjectId, issued = false) {
+        // During correction the ordinary question uses today's files. An original workspace URL can only require a stricter read.
+        if (issued && (!this.tdoc || this.tsdoc?.attend !== 1 || this.virtualAttempt || type !== 'additional_file')) {
+            throw new ValidationError('issued');
+        }
+        const paper = issued ? this.tdoc : this.studentPaper;
+        if (type === 'additional_file' && paper) {
+            const { domainId, docId: pid, reference } = this.pdoc;
+            if (paper.domainId !== domainId || !paper.docId.equals(tid) || !paper.pids.includes(pid)) {
+                throw new ContestNotFoundError(domainId, tid);
+            }
+            const { workspaceFileEdition } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
+            const edition = await workspaceFileEdition(paper, this.user._id, this.tsdoc, pid, filename);
+            if (issued && !edition) throw attachmentVersionConflict(pid);
+            const source = reference
+                ? await problem.get(reference.domainId, reference.pid, ['domainId', 'docId', 'additional_file'], true)
+                : this.pdoc;
+            if (!source || source.domainId !== (reference?.domainId ?? domainId) || source.docId !== (reference?.pid ?? pid)) {
+                throw localizeError(new NotFoundError(filename), 'File {0} not found.', filename);
+            }
+            await sendPaperAttachment(this, source, pid, filename, edition, noDisposition);
+            return;
+        }
         if (this.pdoc.reference) {
             if (type === 'testdata') throw new ProblemIsReferencedError(localizedErrorText`download testdata`);
             const reference = this.pdoc.reference;

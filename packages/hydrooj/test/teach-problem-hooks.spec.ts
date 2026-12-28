@@ -2,6 +2,8 @@ import { beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { createDraftConfig, type SetConfig } from '@hydrooj/common';
+import { param, post, query, route } from '@hydrooj/framework/decorators';
+import { Types } from '@hydrooj/framework/validator';
 
 const Module = require('node:module') as {
     _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
@@ -54,11 +56,16 @@ interface HomeworkDoc {
     duration?: number;
     participationMode?: string;
     setConfig?: SetConfig;
+    examPaperQuotas?: { programming: number };
 }
 
 interface StatusDoc {
     attend?: number;
     startAt?: Date | null;
+    examPaperPids?: number[];
+    paperFinalizedAt?: Date;
+    examJournalAfter?: ObjectId;
+    examDraftsClearing?: true;
 }
 
 interface ProblemRow {
@@ -68,7 +75,7 @@ interface ProblemRow {
     pid: string;
     title: string;
     content: string;
-    config: string;
+    config: string | { type: 'default'; langs?: string[] };
     tag: string[];
     additional_file: unknown[];
     nAccept: number;
@@ -106,7 +113,7 @@ interface HandlerInstance {
     UiContext: Record<string, unknown>;
     staffSchoolContestView: boolean;
     teachAccess?: { canView: boolean };
-    url: (name: string) => string;
+    url: (name: string, args?: Record<string, unknown>) => string;
     __prepare?: (domainId: string, tid: ObjectId) => Promise<void>;
     _prepare: (domainId: string, pid: number, tid?: ObjectId) => Promise<void>;
     prepare?: (domainId: string, tid?: ObjectId) => Promise<void>;
@@ -151,7 +158,9 @@ let currentProblem: ProblemRow | null = null;
 let mineDocs: ProblemRow[] = [];
 let schoolBankResult: number[] = [];
 let contestForIssue: HomeworkDoc | null = null;
+let latestExamStatus: StatusDoc | null = null;
 const paperWrites: Array<{ startAt: Date; issuedPaperPids: number[]; issuedStatements: Record<number, string> }> = [];
+const formalWrites: Array<{ contest?: ObjectId; issued: number }> = [];
 const restoredQuestions: Array<{ tid: ObjectId; uid: number; pid: number; startAt?: Date | null }> = [];
 let issuedPids: number[] = [];
 
@@ -261,6 +270,9 @@ const contestStub = {
     isOngoing,
     isNotStarted,
     isDone,
+    async get() { return contestForIssue; },
+    async getStatus() { return latestExamStatus; },
+    updateStatus: async () => undefined,
     async canShowSelfRecordForUser() {
         return false;
     },
@@ -274,6 +286,10 @@ const problemStub = {
     default: undefined as unknown,
     PROJECTION_PUBLIC: ['docId', 'title'],
     PROJECTION_MANAGED_BANK: ['docId', 'pid', 'title'],
+    inc: async () => undefined,
+    async getViewableAuthorized() {
+        expect.fail('Contest problem was read from the public problem bank.');
+    },
     async get(domainId: string, pid: number | string) {
         problemReads.push(`${domainId}:${String(pid)}`);
         return currentProblem ? { ...currentProblem, tag: [...currentProblem.tag] } : null;
@@ -364,6 +380,10 @@ const userStub = {
     getById: userApi.getById,
 };
 const recordApi = {
+    async add(_domain: string, _pid: number, _uid: number, _lang: string, _code: string, _judge: boolean, options: { contest?: ObjectId }) {
+        formalWrites.push({ contest: options.contest, issued: paperWrites.length });
+        return new ObjectId();
+    },
     getMulti: () => cursor([]),
     STAT_QUERY: {} as Record<string, unknown>,
     RECORD_GENERATE: 'generate',
@@ -378,12 +398,8 @@ const recordStub = {
 const serverStub = {
     __esModule: true as const,
     Handler: class HandlerStub {},
-    param: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
-    post: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
-    query: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
-    route: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
+    param, post, query, route, Types,
     Query: (_schema: unknown, resolver: unknown) => resolver,
-    Types: new Proxy({}, { get: () => () => ({}) }),
 };
 
 function throwingModule(label: string): Record<string, unknown> {
@@ -431,6 +447,10 @@ function problemHandlerStub(request: string): unknown {
     }
     if (request === '../service/server') return serverStub;
     if (request === '../model/contest') return contestStub;
+    if (request === '../model/contest-team-gate') return null;
+    if (request === '../model/domain') return { incUserInDomain: async () => undefined };
+    if (request === '../model/setting') return { langs: { cc: {} } };
+    if (request === '../model/system') return { get: () => 128 * 1024 };
     if (request === '../model/problem') return problemStub;
     if (request === '../model/problem-access') return { canViewProblemData: () => false };
     if (request === '../model/problem-school-bank') return schoolBankStub;
@@ -450,6 +470,8 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         return { readParticipantPaper: async () => issuedPids };
     }
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === '../model/record') return { default: { coll: { findOne: async () => null } } };
+        if (request === '../model/paper-draft') return { coll: { findOne: async () => null } };
         if (request === './issued-paper') {
             return { captureIssuedStatements: async () => ({ [PID]: 'test-edition' }) };
         }
@@ -509,7 +531,10 @@ function bindHandler(handler: HandlerInstance, role: Role, allowSubmit = false):
     };
     handler.UiContext = {};
     handler.staffSchoolContestView = false;
-    handler.url = (name: string) => (name === 'training_main' ? '/problem-sets' : `/${name}`);
+    handler.url = (name, args) => {
+        if (name === 'problem_file_download') return `/p/${args?.pid}/file/${args?.filename}`;
+        return name === 'training_main' ? '/problem-sets' : `/${name}`;
+    };
     return handler;
 }
 
@@ -594,7 +619,9 @@ beforeEach(() => {
     restoredQuestions.length = 0;
     issuedPids = [PID];
     contestForIssue = null;
+    latestExamStatus = null;
     paperWrites.length = 0;
+    formalWrites.length = 0;
     problemReads.length = 0;
     schoolBankCalls.length = 0;
     currentProblem = problemDoc();
@@ -607,6 +634,10 @@ describe('homework problem gate and mine school bank ids', { concurrency: false 
         it(`restores the authorized ${configured ? 'configured' : 'legacy'} question before rewriting its file URLs`, async () => {
             const handler = bindHandler(new problemHooks.ProblemDetailHandler(), 'student');
             handler.request = { method: 'get', json: false };
+            handler.url = (name, args?: Record<string, unknown>) => {
+                expect(name).to.equal('problem_file_download');
+                return `/p/${args?.pid}/file/${args?.filename}`;
+            };
             handler.tdoc = configured
                 ? homework({ rule: 'contest', setConfig: { ...createDraftConfig('contest'), publication: 'published' } })
                 : homework({ rule: 'ioi' });
@@ -619,7 +650,7 @@ describe('homework problem gate and mine school bank ids', { concurrency: false 
             await handler.get(DOMAIN, homeworkId);
             expect(restoredQuestions).to.deep.equal([{ tid: homeworkId, uid: 42, pid: PID, startAt }]);
             expect(handler.response.body.pdoc).to.include({
-                title: '原卷题名', content: `![原题](./${PID}/file/original.png?tid=${homeworkId})`,
+                title: '原卷题名', content: `![原题](/p/${PID}/file/original.png?tid=${homeworkId})`,
             });
             expect(handler.response.body.title).to.equal('原卷题名');
             expect(handler.UiContext.extraTitleContent).to.equal('原卷题名');
@@ -671,6 +702,141 @@ describe('homework problem gate and mine school bank ids', { concurrency: false 
             expect(handler.tsdoc.startAt).to.equal(paperWrites[0].startAt);
             expect(JSON.stringify(handler.response.body)).not.to.include('test-edition');
         });
+    });
+
+    it('uses the body-only contest id through question loading, issuance and the first formal record', async () => {
+        const handler = bindHandler(new problemHooks.ProblemSubmitHandler(), 'student', true);
+        contestForIssue = homework({ rule: 'oi' });
+        handler.tdoc = contestForIssue;
+        handler.tsdoc = { attend: 1 };
+        currentProblem = { ...problemDoc(), config: { type: 'default' } };
+        const body = { tid: homeworkId.toHexString(), lang: 'cc', code: 'int main(){}' };
+        const params = { pid: String(PID) };
+        const args = { domainId: DOMAIN, ...params, ...body };
+        Object.assign(handler, { args, limitRate: async () => undefined, request: { params, query: {}, body, method: 'post', json: true } });
+        for (const operation of [handler._prepare, handler.prepare!, handler.post!]) {
+            await Reflect.apply(operation, handler, [args]);
+        }
+        expect(formalWrites).to.deep.equal([{ contest: homeworkId, issued: 1 }]);
+        expect(paperWrites[0].issuedPaperPids).to.deep.equal([PID]);
+        expect(handler.tsdoc.startAt).to.equal(paperWrites[0].startAt);
+    });
+
+    it('rejects conflicting contest ids before issuing or loading a question', async () => {
+        const handler = bindHandler(new problemHooks.ProblemSubmitHandler(), 'student', true);
+        contestForIssue = homework({ rule: 'oi' });
+        handler.tdoc = contestForIssue;
+        handler.tsdoc = { attend: 1 };
+        const params = { pid: String(PID) };
+        const body = { tid: homeworkId.toHexString() };
+        const args = { domainId: DOMAIN, ...params, ...body };
+        Object.assign(handler, { args, request: { params, query: { tid: new ObjectId().toHexString() }, body, method: 'post', json: true } });
+        const error = await capture(() => Reflect.apply(handler._prepare, handler, [args]));
+        expect(error).to.include({ name: 'ValidationError', field: 'tid' });
+        expect(problemReads).to.deep.equal([]);
+        expect(paperWrites).to.deep.equal([]);
+    });
+
+    it('requires the explicit start before reading or submitting a fixed legacy exam', async () => {
+        for (const name of ['ProblemDetailHandler', 'ProblemSubmitHandler'] as const) {
+            const handler = bindHandler(new problemHooks[name](), 'student', true);
+            handler.request.method = name === 'ProblemDetailHandler' ? 'get' : 'post';
+            handler.tdoc = homework({ rule: 'exam', duration: undefined });
+            handler.tsdoc = { attend: 1 };
+            const error = await capture(() => handler._prepare(DOMAIN, PID, homeworkId));
+            expect(error, name).to.include({ name: 'ValidationError', field: 'tid' });
+            expect(error.text).to.include('开始');
+        }
+        expect(problemReads).to.deep.equal([]);
+        expect(paperWrites).to.deep.equal([]);
+    });
+
+    it('keeps explicit exam start separate from previews and post-exam access', async () => {
+        for (const [role, status, extra] of [
+            ['owner', { attend: 1 }, {}],
+            ['admin', { attend: 1 }, {}],
+            ['student', { attend: 1 }, { endAt: at(-1000) }],
+            ['student', { attend: 1, startAt: at(-1000) }, {}],
+        ] as const) {
+            const view = await openDetail(role, status, { rule: 'exam', ...extra }, 'contest_detail_problem');
+            expect(view.name, view.text).to.equal('');
+        }
+        expect(paperWrites).to.deep.equal([]);
+    });
+
+    it('allows the exam owner to pretest without opening a student paper', async (t) => {
+        const handler = bindHandler(new problemHooks.ProblemSubmitHandler(), 'owner', true);
+        handler.tdoc = homework({ rule: 'exam', duration: undefined });
+        handler.tsdoc = { attend: 1 };
+        handler.request.method = 'post';
+        currentProblem = { ...problemDoc(), config: { type: 'default' } };
+        Object.assign(handler, { limitRate: async () => undefined });
+        const insert = t.mock.method(recordApi, 'add', async () => new ObjectId());
+        await handler._prepare(DOMAIN, PID, homeworkId);
+        await handler.prepare!(DOMAIN, homeworkId);
+        await handler.post!(DOMAIN, 'cc', 'int main(){}', true, ['1'], homeworkId);
+        expect(insert.mock.calls).to.have.length(1);
+        const options = insert.mock.calls[0].arguments[6];
+        expect(options).to.include({ type: 'pretest', contestContext: homeworkId });
+        expect(options).not.to.have.property('contest');
+        expect(paperWrites).to.deep.equal([]);
+    });
+
+    it('keeps the drawn exam membership for submission checks without exposing its journal floor', async () => {
+        const handler = bindHandler(new problemHooks.ProblemSubmitHandler(), 'student', true);
+        contestForIssue = homework({ rule: 'exam', pids: [PID, 8], examPaperQuotas: { programming: 1 } });
+        latestExamStatus = { attend: 1, startAt: at(-hour), examPaperPids: [PID], examJournalAfter: new ObjectId() };
+        handler.tdoc = contestForIssue;
+        handler.tsdoc = latestExamStatus;
+        handler.request.method = 'post';
+        currentProblem = { ...problemDoc(), config: { type: 'default' } };
+        Object.assign(handler, { limitRate: async () => undefined });
+        await handler._prepare(DOMAIN, PID, homeworkId);
+        expect(handler.response.body.tsdoc).not.to.have.property('examJournalAfter');
+        await handler.prepare!(DOMAIN, homeworkId);
+        await handler.post!(DOMAIN, 'cc', 'int main(){}', false, [], homeworkId);
+        expect(formalWrites).to.deep.equal([{ contest: homeworkId, issued: 0 }]);
+    });
+
+    it('blocks single-question access until the retake has finished clearing the previous answers', async () => {
+        const handler = bindHandler(new problemHooks.ProblemDetailHandler(), 'student', true);
+        handler.tdoc = homework({ rule: 'exam' });
+        handler.tsdoc = { attend: 1, startAt: at(-hour), examDraftsClearing: true };
+        const error = await capture(() => handler._prepare(DOMAIN, PID, homeworkId));
+        expect(error).to.include({ name: 'ValidationError', field: 'round' });
+        expect(problemReads).to.deep.equal([]);
+        expect(paperWrites).to.deep.equal([]);
+    });
+
+    it('rejects a single-question exam submission if the student handed in or retook it since entering', async () => {
+        const prior = { attend: 1, startAt: at(-hour), examJournalAfter: new ObjectId() };
+        for (const change of [{ paperFinalizedAt: new Date() }, { examJournalAfter: new ObjectId() }, { examDraftsClearing: true as const }]) {
+            const handler = bindHandler(new problemHooks.ProblemSubmitHandler(), 'student', true);
+            contestForIssue = homework({ rule: 'exam' });
+            handler.tdoc = contestForIssue;
+            handler.tsdoc = prior;
+            handler.request.method = 'post';
+            currentProblem = { ...problemDoc(), config: { type: 'default' } };
+            Object.assign(handler, { limitRate: async () => undefined });
+            await handler._prepare(DOMAIN, PID, homeworkId);
+            await handler.prepare!(DOMAIN, homeworkId);
+            latestExamStatus = { ...prior, ...change };
+            const error = await capture(() => handler.post!(DOMAIN, 'cc', 'int main(){}', false, [], homeworkId));
+            expect(error.name).to.equal('ValidationError');
+        }
+        expect(formalWrites).to.deep.equal([]);
+    });
+
+    it('rechecks the legacy student start immediately before a formal record can be accepted', async () => {
+        for (const rule of ['oi', 'homework', 'exam']) {
+            const handler = bindHandler(new problemHooks.ProblemSubmitHandler(), 'student', true);
+            handler.tdoc = homework({ rule, duration: undefined });
+            handler.tsdoc = { attend: 1 };
+            Object.assign(handler, { pdoc: { ...problemDoc(), config: { type: 'default' } }, limitRate: async () => undefined });
+            const error = await capture(() => handler.post!(DOMAIN, 'cc', 'int main(){}', false, [], homeworkId));
+            expect(error, rule).to.include({ name: 'ValidationError', field: 'tid' });
+        }
+        expect(formalWrites).to.deep.equal([]);
     });
 
     it('keeps legacy contest clocks unchanged for staff, non-entry routes and existing submissions', async () => {

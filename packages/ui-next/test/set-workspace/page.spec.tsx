@@ -524,6 +524,22 @@ describe('set workspace page', () => {
     expect(within(dialog).getByRole('button', { name: '开始作答' })).toBeInTheDocument();
   });
 
+  it.each(['overview', 'problems'])('resumes an interrupted retake from %s without restarting the clock or loading drafts', async (section) => {
+    const user = userEvent.setup();
+    await openAt(`?section=${section}`, {
+      kind: 'paper', phase: 'answering', groups: [], locked: { reason: 'retry_retake' },
+      durationMinutes: 120, startAt: STARTED_AT, draftList: PAPER_DRAFT, start: PAPER_START, canSubmit: false,
+    });
+    expect(await findCopy('本轮已开始计时')).toBeInTheDocument();
+    expect(transport.postForm).not.toHaveBeenCalled();
+    expect(transport.getJson).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '继续准备本轮' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(formCall().path).toBe(PAPER_START);
+    expect(formCall().body.toString()).toBe('');
+    await waitFor(() => expect(locationAssign()).toHaveBeenCalledWith(`/paper/${TID}?section=problems`));
+  });
+
   it('opens the short-window start dialog when the limit does not fit', async () => {
     const user = userEvent.setup();
     await openAt('?section=problems', {

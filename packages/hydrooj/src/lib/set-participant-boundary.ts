@@ -9,14 +9,18 @@ interface Ownership {
 }
 const owned = new AsyncLocalStorage<ReadonlyMap<string, Ownership>>();
 
+export function participantKey(uid: number, contestTeamId?: ObjectId | null): string {
+    return contestTeamId ? `t:${contestTeamId.toHexString()}` : `u:${uid}`;
+}
+
 /** Serialize answer, score and correction writes for one formal participant. */
 export async function withSetParticipantBoundary<T>(
     domainId: string,
     tid: ObjectId | string,
-    participantKey: string,
+    participant: string,
     work: () => Promise<T>,
 ): Promise<T> {
-    const key = JSON.stringify([domainId, tid.toString(), participantKey]);
+    const key = JSON.stringify([domainId, tid.toString(), participant]);
     const inherited = owned.getStore()?.get(key);
     if (inherited?.active) {
         inherited.nested++;

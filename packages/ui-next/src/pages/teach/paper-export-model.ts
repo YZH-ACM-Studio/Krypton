@@ -527,8 +527,23 @@ function statementBlocks(
   return blocks;
 }
 
+export type PaperBody = Pick<TeachPaperItem, 'statement' | 'options'>;
+
+function paperMarkdown(body: string | PaperBody): MdBlock[] {
+  const { statement, options } = typeof body === 'string' ? { statement: body, options: null } : body;
+  const blocks = markdownBlocks(statementMarkdown(statement));
+  options?.forEach((option, index) => {
+    const line = paperOptionLine(index, option);
+    const choice = markdownBlocks(line);
+    // Plain choices can contain literal operators such as * and **.
+    if (choice.some((block) => block.kind === 'image')) blocks.push(...choice);
+    else blocks.push({ kind: 'paragraph', inlines: [{ text: line }] });
+  });
+  return blocks;
+}
+
 export async function paperStatementDocxBlocks(
-  statements: readonly string[],
+  statements: readonly (string | PaperBody)[],
   images: ReadonlyMap<string, PaperExportImage> = new Map(),
   options?: PaperDocxOptions,
 ): Promise<DocxBlock[][]> {
@@ -546,7 +561,7 @@ export async function paperStatementDocxBlocks(
   const seenUrls = new Set<string>();
   const requests: { url: string; statementNumber: number }[] = [];
   const parsedStatements = statements.map((statement, index) => {
-    const mdBlocks = markdownBlocks(statementMarkdown(statement));
+    const mdBlocks = paperMarkdown(statement);
     for (const block of mdBlocks) {
       if (block.kind !== 'image' || seenUrls.has(block.url)) continue;
       seenUrls.add(block.url);
@@ -579,7 +594,9 @@ export async function preparePaperDocx(
   images: ReadonlyMap<string, PaperExportImage>,
   options?: PaperDocxOptions,
 ): Promise<(answers: boolean) => DocxBlock[]> {
-  const statements = paper.sections.flatMap((section) => section.items.map((item) => item.statement));
+  const statements = paper.sections.flatMap((section) => section.items.map((item) => (
+    paperShowsOptions(item.kind) ? { statement: item.statement, options: item.options } : item.statement
+  )));
   const rendered = await paperStatementDocxBlocks(statements, images, { requireImages: false, ...options });
   return (answers) => renderPaperDocx(paper, rendered, answers);
 }
@@ -597,11 +614,6 @@ function renderPaperDocx(paper: TeachPaperExport, rendered: DocxBlock[][], answe
       const statement = rendered[position++];
       if (statement === undefined) invalid('paper.statement');
       blocks.push(...statement);
-      if (paperShowsOptions(item.kind) && item.options !== null) {
-        item.options.forEach((option, index) => {
-          blocks.push({ kind: 'paragraph', inlines: [{ text: paperOptionLine(index, option) }] });
-        });
-      }
       if (paperShowsJudgeBlank(item.kind)) {
         blocks.push({ kind: 'paragraph', inlines: [{ text: PAPER_JUDGE_BLANK }] });
       }

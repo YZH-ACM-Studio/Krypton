@@ -11,11 +11,12 @@ import { RULES } from '../model/contest';
 import * as document from '../model/document';
 import { coll as draftCollection, type PaperDraft } from '../model/paper-draft';
 import record from '../model/record';
-import { examStatusAcceptsJournalRid } from './exam-paper';
+import { examStatusAcceptsJournalRid, isExamDraftsClearing } from './exam-paper';
 import { restoreIssuedStatements } from './issued-paper';
 import { legacyOfficialRecordFilter, legacyPaperOrder } from './legacy-paper-start';
 import { canonicalJson } from './homework-kind-submit';
 import { legacyCodeScoreBreakdown, setRecordAcceptedAt } from './set-judged-attempts';
+import { participantKey, withSetParticipantBoundary } from './set-participant-boundary';
 import type { TeachParticipant } from './teach-participants';
 import {
     exportAnswerPresence, exportIdentity, formatExportAnswer, loadExportProblems, submittedCode, unstartedStudent, type ExportProblemInfo,
@@ -38,6 +39,7 @@ interface AttemptIdentity {
     paperFinalizedAt?: Date;
     examJournalAfter?: ObjectId;
     examAttemptsUsed?: number;
+    examDraftsClearing?: true;
 }
 
 interface LegacyStatus extends AttemptIdentity {
@@ -308,7 +310,7 @@ async function assertSameExamAttempts(tdoc: Tdoc, rows: AttemptIdentity[]) {
     const latest = await document.getMultiStatus(tdoc.domainId, document.TYPE_CONTEST, {
         docId: tdoc.docId, uid: { $in: rows.map(({ uid }) => uid) }, attend: 1,
     }).project<AttemptIdentity>({
-        uid: 1, startAt: 1, examJournalAfter: 1, examAttemptsUsed: 1, paperFinalizedAt: 1,
+        uid: 1, startAt: 1, examJournalAfter: 1, examAttemptsUsed: 1, paperFinalizedAt: 1, examDraftsClearing: 1,
     }).toArray();
     const current = new Map(latest.map((row) => [row.uid, row]));
     if (current.size !== latest.length) throw new ValidationError('participants');
@@ -316,6 +318,11 @@ async function assertSameExamAttempts(tdoc: Tdoc, rows: AttemptIdentity[]) {
         ? next === undefined : prior instanceof Date && next instanceof Date && +prior === +next;
     for (const prior of rows) {
         const next = current.get(prior.uid);
+        if (isExamDraftsClearing(next)) {
+            logger.warn('legacy export domain=%s tid=%s uid=%d stage=read-answers reason=retake_pending',
+                tdoc.domainId, tdoc.docId, prior.uid);
+            throw new ValidationError('round', null, localizedErrorText`用户 ${prior.uid} 的补考准备尚未完成，请在该学生重新开始本轮后导出。`);
+        }
         if (next && sameTime(prior.startAt, next.startAt) && sameTime(prior.paperFinalizedAt, next.paperFinalizedAt)
             && next.examAttemptsUsed === prior.examAttemptsUsed
             && (prior.examJournalAfter === undefined ? next.examJournalAfter === undefined
@@ -340,13 +347,19 @@ async function readLegacyPapers(
     const rows = await document.getMultiStatus(domainId, document.TYPE_CONTEST, {
         docId: tid, uid: { $in: students.map((student) => student.uid) }, attend: 1,
     }).project<LegacyStatus>({
-        uid: 1, startAt: 1, paperFinalizedAt: 1, examJournalAfter: 1, examAttemptsUsed: 1,
+        uid: 1, startAt: 1, paperFinalizedAt: 1, examJournalAfter: 1, examAttemptsUsed: 1, examDraftsClearing: 1,
         examPaperPids: 1, detail: 1, score: 1, penaltyScore: 1, issuedPaperPids: 1, issuedStatements: 1,
         ...(includePaper ? { 'journal.pid': 1, 'journal.status': 1, 'journal.rid': 1, 'journal.setAcceptedAt': 1 } : {}),
     }).toArray();
     const statuses = new Map(rows.map((row) => [row.uid, row]));
     if (statuses.size !== rows.length) throw new ValidationError('participants');
     if (!rows.length) return null;
+    if (rule === 'exam') {
+        // A pending retake already has the new start time but may still have the old answers.
+        for (const row of rows.filter(isExamDraftsClearing)) {
+            await withSetParticipantBoundary(domainId, tid, participantKey(row.uid), () => assertSameExamAttempts(tdoc, [row]));
+        }
+    }
     const scope = { uid: { $in: [...statuses.keys()] }, pid: { $in: tdoc.pids } };
     const official = { ...scope, ...legacyOfficialRecordFilter(tid) };
     // Immediate submissions can be queued before the journal is updated. Query official records including pending ones,

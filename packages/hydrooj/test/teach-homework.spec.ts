@@ -511,6 +511,8 @@ function homeworkLoadStub(request: string): unknown {
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === '../model/record') return { default: { coll: { findOne: async () => null } } };
+        if (request === '../model/paper-draft') return { coll: { findOne: async () => null } };
         if (request === './issued-paper') {
             return { captureIssuedStatements: async (doc: HomeworkDoc, pids: number[]) => {
                 expect(doc.domainId).to.equal(DOMAIN);
@@ -526,11 +528,11 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
                     async updateOne(filter: Record<string, unknown>, { $set }: {
                         $set: Pick<StatusWrite, 'startAt' | 'issuedStatements' | 'issuedPaperPids'>;
                     }) {
-                        expect(filter).to.deep.equal({
+                        expect(filter).to.deep.include({
                             domainId: DOMAIN, docType: 30, docId: homeworkId, uid: UID, attend: 1,
                             startAt: null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false },
-                            'journal.0': { $exists: !$set.issuedStatements },
                         });
+                        expect(filter[$set.issuedStatements ? '$nor' : '$or']).to.deep.include({ 'journal.0': { $exists: true } });
                         if (!status.attend || status.startAt || Boolean(status.journal?.length) === Boolean($set.issuedStatements)) {
                             return { matchedCount: 0 };
                         }

@@ -155,15 +155,6 @@ interface StatementView {
     config?: StatementConfig;
 }
 
-interface UrlHandler {
-    url: (name: string, args?: Record<string, unknown>) => string;
-}
-
-interface FileCarrier {
-    docId?: number;
-    additional_file?: Array<{ name?: string }>;
-}
-
 let currentHomework: HomeworkDoc;
 let status: StatusDoc = { attend: 1, journal: [] };
 let storedRounds: RoundDoc[] = [];
@@ -367,59 +358,6 @@ function handlerUrl(name: string, args: Record<string, unknown> = {}): string {
     return path;
 }
 
-function fileCarrier(pdoc: Record<string, unknown>): FileCarrier {
-    const docId = typeof pdoc.docId === 'number' ? pdoc.docId : undefined;
-    const rawFiles = Array.isArray(pdoc.additional_file) ? pdoc.additional_file : [];
-    const additional_file = rawFiles.flatMap((item) => {
-        if (!item || typeof item !== 'object') return [];
-        const name = (item as { name?: unknown }).name;
-        return typeof name === 'string' ? [{ name }] : [];
-    });
-    return { additional_file, docId };
-}
-
-function absolutizeProblemFileUrls(handler: UrlHandler, content: string, pdoc: FileCarrier, tid: ObjectId | string): string {
-    if (!content || pdoc.docId == null) return content;
-    const tidHex = typeof tid === 'string' ? tid : tid.toHexString();
-    const placeholder = 'KRYPTONFILEPH';
-    const sample = handler.url('problem_file_download', { filename: placeholder, pid: pdoc.docId });
-    const absBase = sample.slice(0, sample.lastIndexOf(placeholder));
-    const withTid = (url: string) => `${url}${url.includes('?') ? '&' : '?'}tid=${tidHex}`;
-    return content.replace(/file:\/\/([^ \n)\\"]+)/g, (full: string, fileinfo: string) => {
-        let filename = fileinfo.split('?')[0] ?? '';
-        try {
-            filename = decodeURIComponent(filename);
-        } catch {
-            // Keep the original filename when it is not valid percent-encoding.
-        }
-        const listed = pdoc.additional_file?.some((file) => file.name === filename) === true;
-        if (!listed) return full;
-        return withTid(`${absBase}${fileinfo}`);
-    });
-}
-
-function projectAndAbsolutizeStudentPdict(
-    handler: UrlHandler,
-    pdict: Record<string | number, Record<string, unknown>>,
-    tid: ObjectId | string,
-    _practice = false,
-    views?: import('../src/lib/issued-paper').IssuedViews,
-): Record<string, Record<string, unknown>> {
-    const studentPdict = require('../src/lib/student-pdict') as typeof import('../src/lib/student-pdict');
-    const projected = studentPdict.projectStudentPdict(pdict, views);
-    for (const pdoc of Object.values(projected)) {
-        if (typeof pdoc.content === 'string') pdoc.content = absolutizeProblemFileUrls(handler, pdoc.content, fileCarrier(pdoc), tid);
-    }
-    return projected;
-}
-
-function workspaceCodeLangRange(): Record<string, string> {
-    const codeLang = setting.SETTINGS_BY_KEY.codeLang as { range?: Record<string, string> } | undefined;
-    const range = codeLang?.range;
-    if (!range || typeof range !== 'object') throw new Error('codeLang.range is missing from settings');
-    return range;
-}
-
 function canManageHomework(
     actor: { own: (doc: { owner?: number; maintainer?: number[] }) => boolean; hasPerm: (...perm: bigint[]) => boolean; hasPriv: (...priv: number[]) => boolean },
     doc: { owner?: number; maintainer?: number[] },
@@ -527,10 +465,15 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         return { loadIssuedViews: async (_doc: unknown, versions: Record<number, string>, pids: number[]) => {
             expect(pids).to.deep.equal([FILL_PID]);
             expect(versions[FILL_PID]).to.equal('fill-edition');
-            return new Map([[FILL_PID, { title: '原程序填空题', kind: 'program_fill', view: { content: '原内容' } }]]);
+            return new Map([[FILL_PID, { title: '原程序填空题', kind: 'program_fill', view: {
+                content: '原内容 ![图](file://original.png)',
+                surface: [{ type: 'region', id: FILL_REGION, prompt: '<img src="file://original.png">' }],
+            } }]]);
         } };
     }
     if (parent?.filename.endsWith('/lib/legacy-paper-start.ts')) {
+        if (request === '../model/record') return { default: { coll: { findOne: async () => null } } };
+        if (request === '../model/paper-draft') return { coll: { findOne: async () => null } };
         if (request === './issued-paper') {
             return {
                 captureIssuedStatements: async (_doc: unknown, pids: number[]) =>
@@ -673,12 +616,9 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (request === '../model/paper-draft' || request === '../model/paper-draft.ts') {
         return { async getDraftsForUser() { return []; } };
     }
-    // Same observable contract as handler/paper.ts: student config, file:// rewritten with ?tid=.
-    if (request === './paper' || request === './paper.ts') {
-        return { projectAndAbsolutizeStudentPdict, workspaceCodeLangRange };
-    }
     if (request === '../lib/teach-access' || request === '../lib/teach-access.ts') {
         return {
+            async isActiveTeachCollaboratorForContestDoc() { return false; },
             canManageTeachContainer(
                 actor: Actor,
                 type: string,
@@ -800,7 +740,9 @@ describe('homework workspace route', { concurrency: false }, () => {
             state: 'open', startedAt: at(-HOUR / 2), closedAt: null, paperPids: [FILL_PID], total: 0, passed: false,
             issuedStatements: { [FILL_PID]: 'fill-edition' }, detail: {}, scoreRevision: config.revision }];
         const { body } = await readBody(student());
-        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.content`, '原内容');
+        const image = `/p/${FILL_PID}/file/original.png?tid=${homeworkId}&issued=1`;
+        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.content`, `原内容 ![图](${image})`);
+        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.config.template.surface[0].prompt`, `<img src="${image}">`);
         expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.title`, '原程序填空题');
         expect(JSON.stringify(body)).not.to.include('fill-edition');
     });
@@ -959,6 +901,15 @@ describe('homework workspace route', { concurrency: false }, () => {
         const item = workspace?.groups?.[0]?.items?.[0];
         expect(item?.lastScore, 'late score').to.equal(16);
         expect(workspace?.totals?.score, 'late total').to.equal(16);
+    });
+
+    it('does not issue untimed homework when an attending teacher previews it', async () => {
+        currentHomework = openHomework({ pids: [OBJECTIVE_PID] });
+        status = { attend: 1, journal: [] };
+        const page = await readBody(makeActor(STUDENT_UID, [PERM.PERM_EDIT_HOMEWORK]));
+        expect(workspaceOf(page.body)?.mode).to.equal('preview');
+        expect(statementAt(page.body, OBJECTIVE_PID)).to.have.property('title', '单选');
+        expect(status).to.deep.equal({ attend: 1, journal: [] });
     });
 
     it('does not reveal titles while a manager previews an unstarted timed homework', async () => {

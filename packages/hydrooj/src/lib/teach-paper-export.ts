@@ -29,7 +29,7 @@ import problem, { type ProblemDoc } from '../model/problem';
 import { loadPaperProblemFacts } from './set-paper-facts';
 import { storedSetConfigOrNull } from './set-publication';
 import { clientProblemConfig, parsePracticeConfigObject, parseProblemConfigObject } from './problem-config';
-import { paperStatementFiles, publicStatement, type TeachPaperScope } from './teach-paper-statement';
+import { hasAbsolutePaperLink, paperFileOrigins, paperStatementFiles, publicStatement, type TeachPaperScope } from './teach-paper-statement';
 
 const logger = new Logger('teach-paper-export');
 const SECTION_ORDINALS = ['一', '二', '三', '四', '五', '六', '七', '八'] as const;
@@ -472,9 +472,11 @@ export async function buildTeachPaperExport(
     const facts = scored && !doc.setPoints
         ? await loadPaperProblemFacts(problem, domainId, pids.filter((pid) => loaded.get(pid))) : null;
     const containerId = containerKey(doc);
+    const origins = [...loaded.values()].some((item) => hasAbsolutePaperLink([item?.content, item?.config]))
+        ? await paperFileOrigins(domainId) : undefined;
     const prepared = pids.map((docId) => prepareProblem(
         domainId,
-        { type, id: containerId, pathDomain: options.pathDomain ? domainId : undefined },
+        { type, id: containerId, pathDomain: options.pathDomain ? domainId : undefined, origins },
         docId,
         loaded.get(docId) ?? null,
         scored && (doc.setPoints || facts?.has(docId)) ? paperProblemMaximum(doc, docId, facts?.get(docId)?.rawMax ?? 0) : null,

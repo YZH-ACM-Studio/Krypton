@@ -33,7 +33,7 @@ import avatar from '../lib/avatar';
 import { getPostContestPracticeState } from '../lib/contest-correction';
 import { postContestPracticeCells } from '../lib/contest-problem-status';
 import { contestScoreboardRankValue, isContestUnofficial } from '../lib/contest-unrank';
-import { hasIndividualPaper, resolveLegacyIssuedPids } from '../lib/legacy-paper-start';
+import { hasIndividualPaper, hasLegacyAnswer, legacyStatusAnswerEvidence, resolveLegacyIssuedPids } from '../lib/legacy-paper-start';
 import { practicePurpose, requirePublishedForStudent, storedSetConfigOrNull } from '../lib/set-publication';
 import { projectCurrentSetTdoc } from '../lib/set-problem-access';
 import { parseProblemConfigObject } from '../lib/problem-config';
@@ -1325,25 +1325,38 @@ export async function addDraft(domainId: string, owner: number, purpose: SetPurp
     return docId;
 }
 
-/** A fixed paper may be reordered or restored only if the issued questions remain intact. */
-async function checkLegacyFixedPaper(current: Tdoc, pids: number[]) {
-    if (!hasIndividualPaper(current) || (current.rule === 'exam' && current.examPaperQuotas != null)
-        || current.pids.join(',') === pids.join(',')) return;
+/** Preserve personal starts on reschedule and the original questions on fixed-paper edits. */
+async function checkLegacyPaperEdit(current: Tdoc, patch: Partial<Tdoc>) {
+    if (!hasIndividualPaper(current)) return;
     const { domainId, docId } = current;
-    // A visit alone used to start the clock for an untimed contest.
+    const scope = { domainId, docType: document.TYPE_CONTEST, docId };
+    const editions = [{ issuedPaperPids: { $exists: true } }, { issuedStatements: { $exists: true } }];
+    // Untimed visits used to write startAt even without issuing a paper.
     const personalClock = current.rule === 'exam' || current.duration > 0;
+    const started = personalClock ? scope : { ...scope, $or: editions };
+    const projection = { _id: 1 };
+    if (patch.beginAt && patch.beginAt > current.beginAt && await document.collStatus.findOne({
+        ...started, startAt: { $lt: patch.beginAt },
+    }, { projection })) {
+        throw new ValidationError('beginAt', null, localizedErrorText`已有学生开卷，开始时间不能晚于学生的开卷时间。`);
+    }
+    if (patch.endAt && patch.endAt < current.endAt && await document.collStatus.findOne({
+        ...started, startAt: { $gte: patch.endAt },
+    }, { projection })) {
+        throw new ValidationError('endAt', null, localizedErrorText`已有学生开卷，截止时间必须晚于学生的开卷时间。`);
+    }
+    const { pids } = patch;
+    if (!pids || (current.rule === 'exam' && current.examPaperQuotas != null) || current.pids.join(',') === pids.join(',')) return;
     const issued = await document.collStatus.find({
-        domainId, docType: document.TYPE_CONTEST, docId,
+        ...scope,
         $or: [
-            { issuedPaperPids: { $exists: true } }, { issuedStatements: { $exists: true } },
-            { paperFinalizedAt: { $exists: true } }, { 'journal.0': { $exists: true } },
+            ...editions, ...legacyStatusAnswerEvidence,
             ...(personalClock ? [{ startAt: { $type: 'date' as const } }] : []),
         ],
-    }, { projection: { issuedPaperPids: 1, issuedStatements: 1 } }).toArray();
+    }, { projection: { uid: 1, issuedPaperPids: 1, issuedStatements: 1 } }).toArray();
+    const missingOrder = () => new ValidationError('pids', null, localizedErrorText`已有学生开卷，旧试卷未保存原始题单，不能修改题目或顺序。`);
     for (const status of issued) {
-        if (status.issuedPaperPids === undefined && status.issuedStatements === undefined) {
-            throw new ValidationError('pids', null, localizedErrorText`已有学生开卷，旧试卷未保存原始题单，不能修改题目或顺序。`);
-        }
+        if (status.issuedPaperPids === undefined && status.issuedStatements === undefined) throw missingOrder();
         try {
             resolveLegacyIssuedPids(pids, status, false);
         } catch (error) {
@@ -1352,10 +1365,11 @@ async function checkLegacyFixedPaper(current: Tdoc, pids: number[]) {
             throw new ValidationError('pids', null, localizedErrorText`已有学生开卷，请保留原卷的全部题目，不能增删或替换。`);
         }
     }
+    if (await hasLegacyAnswer(current, { $nin: issued.map((status) => status.uid) })) throw missingOrder();
 }
 
 async function rejectStartedStructureChange(domainId: string, tid: ObjectId, current: Tdoc, $set: Partial<Tdoc>, confirmedCorrection: boolean) {
-    if ($set.pids) await checkLegacyFixedPaper(current, $set.pids);
+    if ($set.pids || $set.beginAt || $set.endAt) await checkLegacyPaperEdit(current, $set);
     const started = await db.collection('contest.rounds').countDocuments({ domainId, tid });
     if (started === 0) return;
     if ($set.beginAt && $set.beginAt.getTime() !== current.beginAt.getTime()) {
@@ -1390,7 +1404,7 @@ async function rejectStartedStructureChange(domainId: string, tid: ObjectId, cur
 
 export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions = {}) {
     const write = () => applyContestEdit(domainId, tid, $set, options);
-    return $set.pids ? withContestTeamBoundary(domainId, tid, write) : write();
+    return $set.pids || $set.beginAt || $set.endAt ? withContestTeamBoundary(domainId, tid, write) : write();
 }
 
 async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions) {

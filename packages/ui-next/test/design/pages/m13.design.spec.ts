@@ -116,7 +116,7 @@ describe('m13 problem files, solutions, statistics and uploads', () => {
       "form.append('type', 'testdata');",
       "form.append('filename', filename);",
       "form.append('activeContainerConfirmation', confirmation);",
-      "form.append('file', new Blob([content], { type: 'text/plain' }), filename);",
+      "form.append('file', new Blob([submitted], { type: 'text/plain' }), filename);",
       SAVE_ENDPOINT,
       "method: 'POST',",
       "credentials: 'same-origin',",

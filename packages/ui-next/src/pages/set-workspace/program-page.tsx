@@ -16,7 +16,7 @@ import type { DraftMap, WsDraft } from './model';
 import type { ObjectiveAnswerActions } from './objective-page';
 import { homeworkKindRevealsVerdict, type ClientStructuredCodeSegment, type ProblemKind } from '@hydrooj/common';
 import { History, Send, X } from 'lucide-react';
-import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { KryptonIDE, getLangEntry } from '@/components/krypton-ide';
 import { readRecordTestHints, TestPointHints, type RecordTestHints } from '@/components/record-test-hints';
 import { isPendingJudgeStatus } from '@/lib/pretest-results';
@@ -289,7 +289,7 @@ interface HistoryRow {
   formalTid: string | null;
   roundId: string | null;
   acceptedAt: number;
-  status: number;
+  status: number | null;
   lang: string | null;
   score: number | null;
   time: number | null;
@@ -341,15 +341,21 @@ function parseHistory(body: unknown, page: number) {
     if (!isRecord(item)) throw new TypeError(`提交记录 ${index} 不是对象`);
     const id = historyId(item._id, `rdocs[${index}]._id`);
     if (typeof item.pid !== 'number' || !Number.isSafeInteger(item.pid)) throw new TypeError(`rdocs[${index}].pid 必须是整数`);
-    let status = 0;
+    let status: number | null = null;
     if (item.status !== undefined && item.status !== null) {
       if (typeof item.status !== 'number' || !Number.isInteger(item.status)) throw new TypeError(`rdocs[${index}].status 必须是整数`);
       status = item.status;
     }
-    const at = historyInstant(id);
-    const acceptedAt = Date.parse(optionalText(item.setAcceptedAt, `rdocs[${index}].setAcceptedAt`) ?? at);
+    const idTime = historyInstant(id);
+    const at = optionalText(item.setAcceptedAt, `rdocs[${index}].setAcceptedAt`) ?? idTime;
+    const acceptedAt = Date.parse(at);
     if (!Number.isFinite(acceptedAt)) throw new TypeError(`rdocs[${index}].setAcceptedAt 必须是时间`);
-    const formal = item.contest != null && item.status != null && !item.virtualAttemptId && !item.hackTarget
+    if (item.workspaceExcluded !== undefined && typeof item.workspaceExcluded !== 'boolean') {
+      throw new TypeError(`rdocs[${index}].workspaceExcluded 必须是布尔值`);
+    }
+    // When only scores are open the server returns judging instead of the verdict.
+    const eligible = !item.workspaceExcluded && (status !== null || typeof item.judging === 'boolean');
+    const formal = item.contest != null && eligible && !item.virtualAttemptId && !item.hackTarget
       && !item.setPractice && !item.setPracticePretest && status !== STATUS.STATUS_CANCELED && status !== STATUS.STATUS_IGNORED;
     return {
       id,
@@ -368,8 +374,9 @@ function parseHistory(body: unknown, page: number) {
   return { rows, full: rows.length === pageSize };
 }
 
-function historyUrl(template: string, pid: number, page: number): string {
+function historyUrl(template: string, pid: number, page: number, restore: boolean): string {
   const url = new URL(template, window.location.origin);
+  if (restore) url.searchParams.set('workspaceHistory', '1');
   url.searchParams.set('pid', String(pid));
   if (page > 1) url.searchParams.set('page', String(page));
   return `${url.pathname}${url.search}`;
@@ -420,8 +427,24 @@ function StatementHistorySplit({ statement, history }: { statement: ReactNode; h
   );
 }
 
-function useSubmissionHistory(url: string | null, pid: number, submittedRid: string | null, refreshKey: string | null, restore: SetWorkspace | null) {
-  const [history, setHistory] = useState<{ rows: HistoryRow[]; olderReceipt: string | null } | null>(null);
+function compareSubmissions(a: HistoryRow, b: HistoryRow, order: ReadonlyMap<string, number>) {
+  return a.acceptedAt - b.acceptedAt || (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0) || a.id.localeCompare(b.id);
+}
+
+interface HistoryRequest {
+  url: string | null;
+  pid: number;
+  submittedRid: string | null;
+  refreshKey: string | null;
+  visibility: string;
+  restore: SetWorkspace | null;
+  requestOrder: RefObject<ReadonlyMap<string, number>>;
+}
+
+function useSubmissionHistory({ url, pid, submittedRid, refreshKey, visibility, restore, requestOrder }: HistoryRequest) {
+  const [history, setHistory] = useState<{
+    rows: HistoryRow[]; comparedRid: string | null; latestRid: string | null; visibility: string;
+  } | null>(null);
   const [error, setError] = useState('');
   const tid = restore?.tid;
   const roundId = restore?.officialRound?.id ?? null;
@@ -433,45 +456,41 @@ function useSubmissionHistory(url: string | null, pid: number, submittedRid: str
     setError('');
     async function load(template: string) {
       const found = new Map<string, HistoryRow>();
-      let previousLastId: string | undefined;
-      let olderReceipt: string | null = null;
+      const boundaries = new Set<string>();
+      let latest: HistoryRow | undefined;
+      let reachedOlder = false;
       for (let page = 1; ; page++) {
-        const body = await getJson(historyUrl(template, pid, page), RECORD_LIST_FAILURE, { signal });
+        const body = await getJson(historyUrl(template, pid, page, !!tid), RECORD_LIST_FAILURE, { signal });
         if (signal.aborted) return;
         const batch = parseHistory(body, page);
         const last = batch.rows.at(-1);
-        if (last && previousLastId && last.id >= previousLastId) throw new Error('提交记录已变化，请刷新重试。');
-        for (const row of batch.rows) if (row.pid === pid) found.set(row.id, row);
-        if (!tid || !batch.full || !last || (floor && last.id <= floor)) break;
-        // The list is sorted by record ID. Include the rest of the same second
-        // before choosing the most recently accepted submission.
-        const latest = latestFormalRecord(tid, roundId, floor, found.values());
-        if (latest && Date.parse(last.at) + 1000 <= latest.acceptedAt) {
-          // Only compare this boundary with the receipt already known when the read began.
-          if (submittedRid && submittedRid < last.id) olderReceipt = submittedRid;
-          break;
+        if (last && boundaries.has(last.id)) throw new Error('提交记录已变化，请刷新重试。');
+        for (const row of batch.rows) {
+          if (row.pid !== pid) continue;
+          found.set(row.id, row);
+          if (!tid || row.formalTid !== tid || row.roundId !== roundId || (floor && row.id <= floor)) continue;
+          if (!latest || compareSubmissions(row, latest, requestOrder.current) > 0) latest = row;
         }
-        previousLastId = last.id;
+        if (!tid || !batch.full || !last) break;
+        // Pages are ordered by acceptance. Only a tied local request can still
+        // outrank a result at the page boundary.
+        reachedOlder = !!latest && last.acceptedAt < latest.acceptedAt;
+        if (latest && (reachedOlder || !submittedRid || latest.id === submittedRid)) break;
+        boundaries.add(last.id);
       }
-      setHistory({ rows: [...found.values()], olderReceipt });
+      const comparedRid = submittedRid && (found.has(submittedRid) || reachedOlder) ? submittedRid : null;
+      const rows = [...found.values()];
+      if (tid && requestOrder.current.size) rows.sort((a, b) => compareSubmissions(b, a, requestOrder.current));
+      setHistory({ rows, comparedRid, latestRid: latest?.id ?? null, visibility });
     }
     load(url).catch((cause: unknown) => {
       if (signal.aborted) return;
       setError(failureText(cause, RECORD_LIST_FAILURE));
     });
     return () => controller.abort();
-  }, [url, pid, submittedRid, refreshKey, tid, roundId, floor]);
-  return { rows: history?.rows ?? null, olderReceipt: history?.olderReceipt, error };
-}
-
-function latestFormalRecord(tid: string, roundId: string | null, floor: SetWorkspace['examJournalAfter'], rows: Iterable<HistoryRow>) {
-  let latest: HistoryRow | undefined;
-  for (const row of rows) {
-    if (row.formalTid !== tid || row.roundId !== roundId) continue;
-    if (floor && row.id <= floor) continue;
-    if (!latest || row.acceptedAt > latest.acceptedAt || (row.acceptedAt === latest.acceptedAt && row.id > latest.id)) latest = row;
-  }
-  return latest;
+  }, [url, pid, submittedRid, refreshKey, visibility, tid, roundId, floor, requestOrder]);
+  const rid = restore && history && (!submittedRid || history.comparedRid === submittedRid) ? history.latestRid : submittedRid;
+  return { rows: history?.visibility === visibility ? history.rows : null, rid, error };
 }
 
 function SubmissionHistoryImpl({
@@ -519,7 +538,7 @@ function SubmissionHistoryImpl({
             <tbody>
               {rows.map((row) => (
                 <tr key={row.id} className="border-b border-line-subtle last:border-0 hover:bg-surface-hover">
-                  <td className="whitespace-nowrap px-3 py-1.5"><Verdict status={row.status} compact /></td>
+                  <td className="whitespace-nowrap px-3 py-1.5">{row.status === null ? '—' : <Verdict status={row.status} compact />}</td>
                   <td className="whitespace-nowrap px-3 py-1.5 text-fg">
                     {row.lang === '_' ? '文本比对' : row.lang ? getLangEntry(row.lang).label : '—'}
                   </td>
@@ -928,7 +947,7 @@ function ProgramProblemPageImpl({
   const limits = useMemo(() => resolvedLimits(config, problem?.raw.programmingStatementView), [config, problem?.raw.programmingStatementView]);
   const optionsRef = useRef(options);
   optionsRef.current = options;
-  const countedRids = useRef(new Set<string>());
+  const requestOrder = useRef(new Map<string, number>());
   const latestRequest = useRef(0);
   const settledRid = useRef<string | null>(null);
   const practiceOperation = useRef<{ payload: string; id: string } | null>(null);
@@ -952,18 +971,21 @@ function ProgramProblemPageImpl({
   const [submitting, setSubmitting] = useState(false);
   const reveal = showVerdict(ws, item);
   const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
-  const canRestore = hasHistory && !ws.practice && !contestPostPractice && ws.mode !== 'preview'
+  const canRestore = !textFill && face !== null && (reveal || item.feedback?.score === true)
+    && !ws.practice && !contestPostPractice && ws.mode !== 'preview'
     && ws.locked === null && ws.officialRound !== null;
   const submittedDone = received?.rid === submittedRid && !received.judging;
-  const history = useSubmissionHistory(hasHistory ? historyRecordsUrl : null, item.pid, submittedRid,
-    submittedRid ? `${seenSubmits}:${submittedDone}` : null, canRestore ? ws : null);
+  const history = useSubmissionHistory({
+    url: hasHistory || canRestore ? historyRecordsUrl : null,
+    pid: item.pid,
+    submittedRid,
+    refreshKey: submittedRid ? `${seenSubmits}:${submittedDone}` : null,
+    visibility: [reveal, item.feedback?.score, item.feedback?.details].join(':'),
+    restore: canRestore ? ws : null,
+    requestOrder,
+  });
   const recordsCount = history.rows?.length ?? item.submits;
-  const restoredRid = useMemo(() => {
-    if (!canRestore || !history.rows) return null;
-    if (submittedRid && submittedRid !== history.olderReceipt && !history.rows.some((row) => row.id === submittedRid)) return null;
-    return latestFormalRecord(ws.tid, ws.officialRound?.id ?? null, ws.examJournalAfter, history.rows)?.id ?? null;
-  }, [canRestore, ws, history.rows, history.olderReceipt, submittedRid]);
-  const rid = deferred && !submittedRid ? null : restoredRid ?? submittedRid;
+  const rid = deferred && !submittedRid ? null : history.rid;
   const result = received?.rid === rid ? received : null;
   const [verifyAttempts, setVerifyAttempts] = useState<VerifyAttempt[]>([]);
   const [regionGrades, setRegionGrades] = useState<Record<string, RegionGrade>>({});
@@ -974,8 +996,8 @@ function ProgramProblemPageImpl({
   const submittingRef = useRef(false);
 
   const showSubmission = useCallback((nextRid: string, immediate: JudgeResult | null, sequence: number) => {
-    if (countedRids.current.has(nextRid)) return;
-    countedRids.current.add(nextRid);
+    if (requestOrder.current.has(nextRid)) return;
+    requestOrder.current.set(nextRid, sequence);
     // Every distinct receipt refreshes history. Only a newer request can change the
     // selection before the server's acceptance times have been compared.
     setSeenSubmits((count) => count + 1);
@@ -1078,7 +1100,7 @@ function ProgramProblemPageImpl({
 
   useLayoutEffect(() => {
     flushLocalCodeDraft();
-    countedRids.current.clear();
+    requestOrder.current.clear();
     latestRequest.current = 0;
     settledRid.current = null;
     savedTextRef.current = null;
@@ -1439,7 +1461,7 @@ function ProgramProblemPageImpl({
     : null;
   const practice = contestPostPractice ? PRACTICE_NOTE : null;
   const practiceHref = !canEdit && !item.excluded ? postDeadlinePracticeHref(ws, item.pid) : null;
-  const paperHint = ws.kind === 'paper' && !reveal ? PAPER_NOTE : null;
+  const paperHint = ws.kind === 'paper' && !reveal && !item.feedback?.score ? PAPER_NOTE : null;
   const applyVerifyResult = useCallback((target: string, patch: VerifyPollPatch) => {
     if (!mounted.current) return;
     setVerifyAttempts((current) => current.map((row) => (row.rid === target ? { ...row, ...patch } : row)));
@@ -1475,7 +1497,7 @@ function ProgramProblemPageImpl({
     {feedback.refresh ? <Button variant="ghost" size="sm" loading={feedback.checking} onClick={feedback.refresh}>刷新反馈</Button> : null}
     {formalText ? <span>{textUnsaved ? '还有 1 道题的修改未保存' : '本题答案已保存'}</span> : null}
     {deferred ? <span>{DEFERRED_RESULT}</span> : null}
-    {!reveal && !deferred && item.state !== 'empty' ? <span>待评测</span> : null}
+    {!reveal && !deferred && !scoreText && item.state !== 'empty' ? <span>待评测</span> : null}
     {scoreText ? <span className="tabular">{scoreText}</span> : null}
     {attemptText ? <span>{attemptText}</span> : null}
     {timeText ? <span className="font-mono tabular">{timeText}</span> : null}
@@ -1653,6 +1675,7 @@ function ProgramProblemPageImpl({
             ) : null}
             {cacheWarning ? <div className="shrink-0 px-3 py-2"><Alert tone="warning">{cacheWarning}</Alert></div> : null}
             {feedback.error ? <div className="shrink-0 px-3 py-2"><Alert tone="danger">{feedback.error}</Alert></div> : null}
+            {canRestore && !hasHistory && history.error ? <div className="shrink-0 px-3 py-2"><Alert tone="danger">{history.error}</Alert></div> : null}
             {error ? <div className="shrink-0 px-3 py-2"><Alert tone="danger">{error}</Alert></div> : null}
             {practice ? <p className="shrink-0 px-3 py-2 text-sm text-fg-muted">{practice}</p> : null}
             {paperHint ? <p className="shrink-0 px-3 py-2 text-sm text-fg-muted">{paperHint}</p> : null}

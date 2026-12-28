@@ -1076,6 +1076,37 @@ describe('p0-07: end-of-round save resilience', () => {
     expect(readEndCodeDrafts(ws, owner).map((row) => row.pid)).toEqual([3, 1]);
   });
 
+  it('freezes code at the deadline trigger even while objective answers are still saving', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const now = '2099-01-01T10:59:29.000Z';
+    vi.setSystemTime(new Date(now));
+    const ws = makeWorkspace();
+    const initial = rememberEndCode(ws, owner, 1, 'code at trigger', 'cc');
+    const objective = Promise.withResolvers<boolean>();
+    objectiveMock.hasUnsaved.mockReturnValue(true);
+    objectiveMock.save.mockReturnValue(objective.promise);
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => jsonResponse({ rid: 'rid-saved' }));
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', '/paper/set-wave0?section=problems');
+    const bs = makeBootstrap('set_workspace.html', { workspace: ws, langRange: { cc: 'C++' } }, { generatedAt: now });
+    render(<BootstrapProvider bootstrap={bs}><SetWorkspacePage /></BootstrapProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.getByText('objective-mock')).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(objectiveMock.save).toHaveBeenCalledOnce();
+    rememberEndCode(ws, owner, 1, 'edited later', 'py');
+    rememberEndCode(ws, owner, 2, 'newly written', 'cc');
+    await act(async () => {
+      objective.resolve(true);
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/paper/set-wave0/submit/1');
+    expect(JSON.parse(String(init.body))).toEqual({ code: 'code at trigger', lang: 'cc', autoSaveId: initial, roundId: 'round-1' });
+    expect(readEndCodeDrafts(ws, owner).map(({ code }) => code)).toEqual(['edited later', 'newly written']);
+  });
+
   it('still executes saveEndCodeDrafts when objective save throws, merging both errors', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     vi.setSystemTime(new Date('2099-01-01T10:59:29.000Z'));

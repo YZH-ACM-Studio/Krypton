@@ -786,6 +786,7 @@ export function RecordsPage() {
       all: filterParams.all === '1' || undefined,
       allDomain: filterParams.allDomain === '1' || undefined,
     },
+    visibleRecordIds: () => rdocs.map((row) => normalizeId(row._id)),
     onRdoc: (rdoc) => {
       const id = normalizeId(rdoc._id);
       if (!id) throw new TypeError('提交记录推送缺少记录 ID');
@@ -1269,6 +1270,7 @@ export function RecordDetailPage() {
     hasContestContext: !!data.tdoc,
     postContestPractice: postContestPracticeRecordAccess,
   });
+  const showCaseHints = !data.tdoc || postContestPracticeRecordAccess || virtualRecords || isTerminalJudgeStatus(rdoc.status);
   const practiceTid = postContestPracticeRecordAccess || virtualRecords ? normalizeId(data.practiceTid || data.tdoc?.docId) : '';
   const recordUrlBase = examUrls.record
     ? String(examUrls.record).replace('__RID__', String(rdoc._id))
@@ -1614,7 +1616,7 @@ export function RecordDetailPage() {
                             const caseId = c.id ?? absoluteIndex + 1;
                             // Key by the case identity emitted by the judge. Flat
                             // problems are judged as subtask 1.
-                            const hint = testHints[subtaskId != null ? `${subtaskId}-${caseId}` : `1-${caseId}`];
+                            const hint = showCaseHints ? testHints[subtaskId != null ? `${subtaskId}-${caseId}` : `1-${caseId}`] : undefined;
                             const hasOutput = !!(message || hint?.videoUrl);
                             return (
                               <TableRow key={`${subtaskId ?? 'case'}-${caseId}-${absoluteIndex}`}>

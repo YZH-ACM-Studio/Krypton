@@ -393,6 +393,15 @@ async function assertSetRecordAccess(handler: Parameters<typeof assertSetPartici
     if (tdoc._code && !status?.attend && !isSetManager(tdoc, handler.user)) throw new PermissionError(PERM.PERM_VIEW_RECORD);
 }
 
+/** Viewing the grades list alone does not grant unfiltered record feedback. */
+function hasFullRecordAccess(access?: ResolvedTeachAccess | null) {
+    return Boolean(access?.canViewCode || access?.canGrade || access?.canRejudgeRecords);
+}
+
+function shouldProjectRecord(actor: TeachActor, tdoc: Tdoc, access: ResolvedTeachAccess | null, scope: 'list' | 'details') {
+    return !hasFullRecordAccess(access) && !actor.own(tdoc, scope === 'details') && !actor.hasPerm(PERM.PERM_EDIT_CONTEST);
+}
+
 function sameRecordPolicy(previous: Tdoc, latest: Tdoc) {
     // Joining changes the counter. Each viewer's attendance is checked separately.
     return isEqual(omit(previous, 'attend'), omit(latest, 'attend'));
@@ -694,6 +703,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
     @param('stat', Types.Boolean)
     @param('from', Types.String, true)
     @param('to', Types.String, true)
+    @param('workspaceHistory', Types.Boolean)
     async get(
         domainId: string,
         page = 1,
@@ -710,6 +720,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         stat = false,
         from = '',
         to = '',
+        workspaceHistory = false,
     ) {
         const notification = [];
         let tdoc = null;
@@ -770,12 +781,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                     } else this.checkPerm(PERM.PERM_VIEW_RECORD);
                 }
                 if (!postContestPracticeActive) {
-                    const hasCollabRecordList = Boolean(
-                        mainContestAccess?.canViewGrades ||
-                            mainContestAccess?.canViewCode ||
-                            mainContestAccess?.canGrade ||
-                            mainContestAccess?.canRejudgeRecords,
-                    );
+                    const hasCollabRecordList = mainContestAccess?.canViewGrades || hasFullRecordAccess(mainContestAccess);
                     if (!teamRecordAccess && q.uid !== this.user._id && !hasCollabRecordList && (!tdoc.setConfig || !await contest.canShowRecordForUser.call(this, tdoc, true, 'list'))) this.checkPerm(PERM.PERM_VIEW_RECORD);
                     const ownRecords = teamRecordAccess || q.uid === this.user._id;
                     // An open exam keeps the scoreboard hidden. That must not block a student from reading their own submissions.
@@ -858,15 +864,33 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         if (dateRange) q.$and = [...(q.$and || []), { _id: dateRange }];
         q.setPractice = { $exists: false };
         q.setPracticePretest = { $exists: false };
-        let cursor = record.getMulti(allDomain ? '' : domainId, q).sort('_id', -1);
-        if (!full) cursor = cursor.project(buildProjection(record.PROJECTION_LIST));
         const limit = full ? 10 : system.get('pagination.record');
-        let rdocs = invalid
-            ? ([] as RecordDoc[])
-            : await cursor
-                  .skip((page - 1) * limit)
-                  .limit(limit)
-                  .toArray();
+        const offset = (page - 1) * limit;
+        let rdocs: RecordDoc[] = [];
+        if (workspaceHistory) {
+            if (!tid || !pid || practice || virtual || full || all || allDomain || (!teamRecordAccess && q.uid !== this.user._id)) {
+                throw new ValidationError('workspaceHistory');
+            }
+            // A record ID is allocated before the submission is accepted. Order the
+            // participant's own problem records by acceptance before applying the page limit.
+            if (!invalid) {
+                rdocs = await record.coll.aggregate<RecordDoc>([
+                    { $match: { domainId, ...q } },
+                    { $project: { ...buildProjection(record.PROJECTION_LIST), acceptedAt: { $ifNull: ['$setAcceptedAt', { $toDate: '$_id' }] } } },
+                    { $sort: { acceptedAt: -1, _id: -1 } },
+                    { $skip: offset },
+                    { $limit: limit },
+                    { $unset: 'acceptedAt' },
+                ]).toArray();
+            }
+        } else if (!invalid) {
+            let cursor = record.getMulti(allDomain ? '' : domainId, q).sort('_id', -1);
+            if (!full) cursor = cursor.project(buildProjection(record.PROJECTION_LIST));
+            rdocs = await cursor.skip(offset).limit(limit).toArray();
+        }
+        const excluded = workspaceHistory
+            ? new Set(rdocs.filter((row) => row.status === STATUS.STATUS_CANCELED || row.status === STATUS.STATUS_IGNORED).map((row) => row._id.toHexString()))
+            : null;
         const recordScoreActions = await resolveRecordListScoreActionsForActor(domainId, this.user, rdocs);
         rdocs = rdocs.map((rdoc) => omit(rdoc, INTERNAL_RECORD_FIELDS)) as RecordDoc[];
         if (tdoc && concealHomeworkObjectiveFromStudent(tdoc, Boolean(mainContestAccess?.canViewGrades || mainContestAccess?.canViewCode || canManageTeachContainer(this.user, 'homework', tdoc)))) {
@@ -898,17 +922,11 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                             problem.PROJECTION_LIST,
                         ),
               ]);
-        const hasCollabFullRecordAccess = Boolean(
-            mainContestAccess &&
-                (mainContestAccess.canViewCode || mainContestAccess.canGrade || mainContestAccess.canRejudgeRecords),
-        );
         if (
             this.tdoc &&
             !postContestPracticeActive &&
             !virtual &&
-            !hasCollabFullRecordAccess &&
-            !this.user.own(this.tdoc) &&
-            !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)
+            shouldProjectRecord(this.user, this.tdoc, mainContestAccess, 'list')
         ) {
             if (rdocs.length) {
                 rdocs = typeof contest.applyProjectionBatch === 'function'
@@ -919,6 +937,12 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                 const kinds = await loadHomeworkProblemKinds(this.tdoc.domainId, rdocs.map((item) => item.pid));
                 rdocs = rdocs.map((item) => projectLiveExamRecord(this.tdoc, item, kinds.get(item.pid) ?? null));
             }
+        }
+        // Score-only projections withhold status. Keep a canceled or ignored
+        // submission out of restoration without returning the hidden verdict.
+        if (excluded?.size) {
+            rdocs = rdocs.map((row) => typeof row.judging === 'boolean' && excluded.has(row._id.toHexString())
+                ? { ...row, workspaceExcluded: true } : row);
         }
         // Canonical student identity is available to system admins and this container
         // manager / view_roster collaborator; ordinary viewers retain the public account projection.
@@ -951,7 +975,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                 ? await projectCurrentSetTdoc(
                       issuedPids ? { ...tdoc, pids: issuedPids } : tdoc,
                       this.user._id,
-                      hasCollabFullRecordAccess || canManageContest,
+                      hasFullRecordAccess(mainContestAccess) || canManageContest,
                       this.tsdoc,
                   )
                 : tdoc,
@@ -1128,24 +1152,14 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
                 await assertSetRecordAccess(this, this.tdoc);
                 this.authorizedSetRecord = true;
             }
-            const hasCollabRecordView =
-                prepareContestAccess.canViewCode ||
-                prepareContestAccess.canGrade ||
-                prepareContestAccess.canRejudgeRecords;
             if (contest.getParticipationMode(this.tdoc) === 'team') {
                 if (!(this.rdoc.contestTeamId instanceof ObjectId)) throw new PermissionError(rid);
                 this.teamRecordAccess = await canAccessCurrentTeamRecord(domainId, this.rdoc, this.user._id);
-                if (!this.teamRecordAccess && !hasCollabRecordView && (!this.tdoc.setConfig || !await contest.canShowRecordForUser.call(this, this.tdoc))) this.checkPerm(PERM.PERM_VIEW_RECORD);
+                if (!this.teamRecordAccess && !hasFullRecordAccess(prepareContestAccess) && (!this.tdoc.setConfig || !await contest.canShowRecordForUser.call(this, this.tdoc))) this.checkPerm(PERM.PERM_VIEW_RECORD);
                 return;
             }
         }
-        const hasPrepareCollabRecordView = Boolean(
-            prepareContestAccess &&
-                (prepareContestAccess.canViewCode ||
-                    prepareContestAccess.canGrade ||
-                    prepareContestAccess.canRejudgeRecords),
-        );
-        if (this.rdoc.uid !== this.user._id && !hasPrepareCollabRecordView && (!this.tdoc?.setConfig || !await contest.canShowRecordForUser.call(this, this.tdoc))) this.checkPerm(PERM.PERM_VIEW_RECORD);
+        if (this.rdoc.uid !== this.user._id && !hasFullRecordAccess(prepareContestAccess) && (!this.tdoc?.setConfig || !await contest.canShowRecordForUser.call(this, this.tdoc))) this.checkPerm(PERM.PERM_VIEW_RECORD);
         this.tdoc = undefined;
         this.tsdoc = undefined;
     }
@@ -1222,17 +1236,13 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
                 currentRecordTeam = await getCurrentTeamForRecord(domainId, rdoc, this.user._id);
                 this.teamRecordAccess = !!currentRecordTeam;
             }
-            const hasDetailCollabAccess =
-                detailContestAccess.canViewCode ||
-                detailContestAccess.canGrade ||
-                detailContestAccess.canRejudgeRecords;
-            let canView = hasDetailCollabAccess || this.user.own(this.tdoc, true);
+            let canView = hasFullRecordAccess(detailContestAccess) || this.user.own(this.tdoc, true);
             canView ||= (await contest.canShowRecordForUser.call(this, this.tdoc));
             canView ||=
                 (await contest.canShowSelfRecordForUser.call(this, this.tdoc, true)) && (teamContestRecord ? this.teamRecordAccess : rdoc.uid === this.user._id);
             if (!canView) throw new PermissionError(rid);
             this.args.tid = this.tdoc.docId;
-            if (!hasDetailCollabAccess && !this.user.own(this.tdoc, true) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
+            if (shouldProjectRecord(this.user, this.tdoc, detailContestAccess, 'details')) {
                 rdoc = await contest.applyProjection(this.tdoc, rdoc, this.user);
                 this.rdoc = rdoc;
             }
@@ -1247,12 +1257,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             shouldUseLiveClientRecordCodeOnly({
                 clientRequired: contest.isClientRequired(this.tdoc),
                 ongoing: contest.isOngoing(this.tdoc),
-                contestOwner: Boolean(
-                    detailContestAccess?.canViewCode ||
-                        detailContestAccess?.canGrade ||
-                        detailContestAccess?.canRejudgeRecords ||
-                        this.user.own(this.tdoc, true),
-                ),
+                contestOwner: hasFullRecordAccess(detailContestAccess) || this.user.own(this.tdoc, true),
                 canEditContest: this.user.hasPerm(PERM.PERM_EDIT_CONTEST),
                 systemAdmin: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
                 contextualRecordAccess: this.postContestPracticeRecordAccess || this.contestPretestRecordAccess,
@@ -1507,6 +1512,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
     applyProjection = false;
     noTemplate = false;
     queue: Map<string, RecordDoc> = new Map();
+    private readonly pendingReads = new Map<string, symbol>();
     private sending = false;
     private disposed = false;
     throttleQueueClear: ((() => void) & { cancel?: () => void }) | undefined;
@@ -1565,12 +1571,6 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             if (this.practice) this.practiceTid = tid.toHexString();
             else if (pretest || (await contest.canShowScoreboardForUser.call(this, this.tdoc, true)) || this.tdoc.setConfig || this.tdoc.rule === 'exam') this.tid = tid.toHexString();
             else throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
-            const mainConnAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
-            const hasCollabMainConnRecordAccess =
-                mainConnAccess.canViewCode || mainConnAccess.canGrade || mainConnAccess.canRejudgeRecords;
-            if (!this.practice && !hasCollabMainConnRecordAccess && !this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)) {
-                this.applyProjection = true;
-            }
         }
         if (pretest) {
             this.pretest = true;
@@ -1596,12 +1596,8 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         const mainConnAccess = this.tdoc
             ? await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc)
             : null;
-        const hasMainConnCollabList = Boolean(
-            mainConnAccess?.canViewGrades ||
-                mainConnAccess?.canViewCode ||
-                mainConnAccess?.canGrade ||
-                mainConnAccess?.canRejudgeRecords,
-        );
+        this.applyProjection = !!this.tdoc && !virtual && !this.practice && shouldProjectRecord(this.user, this.tdoc, mainConnAccess, 'list');
+        const hasMainConnCollabList = mainConnAccess?.canViewGrades || hasFullRecordAccess(mainConnAccess);
         if (!this.teamId && this.uid !== this.user._id && !hasMainConnCollabList && (!this.tdoc?.setConfig || !await contest.canShowRecordForUser.call(this, this.tdoc, true, 'list'))) this.checkPerm(PERM.PERM_VIEW_RECORD);
         if (
             (this.tdoc?.setConfig || this.tdoc?.rule === 'exam')
@@ -1676,6 +1672,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         this.active = false;
         this.throttleQueueClear?.cancel?.();
         this.queue.clear();
+        this.pendingReads.clear();
     }
 
     async message(msg: { rids: unknown[] }) {
@@ -1690,19 +1687,29 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             rids.push(new ObjectId(normalized));
         }
         if (!rids.length) return;
-        const rdocs = await record
-            .getMulti(this.args.domainId, { _id: { $in: rids }, setPractice: { $exists: false }, setPracticePretest: { $exists: false } })
-            .project<RecordDoc>({ ...buildProjection(record.PROJECTION_LIST), input: 1 })
-            .toArray();
-        for (const rdoc of rdocs) {
-            if (this.disposed) return;
-            await this.onRecordChange(rdoc);
+        // A later request or a concurrent live event supersedes only its own row.
+        const request = Symbol('record-list-read');
+        for (const id of seen) this.pendingReads.set(id, request);
+        try {
+            const rdocs = await record
+                .getMulti(this.args.domainId, { _id: { $in: rids }, setPractice: { $exists: false }, setPracticePretest: { $exists: false } })
+                .project<RecordDoc>({ ...buildProjection(record.PROJECTION_LIST), input: 1 })
+                .toArray();
+            for (const rdoc of rdocs) {
+                if (this.disposed) return;
+                if (this.pendingReads.get(rdoc._id.toHexString()) === request) await this.onRecordChange(rdoc);
+            }
+        } finally {
+            for (const id of seen) {
+                if (this.pendingReads.get(id) === request) this.pendingReads.delete(id);
+            }
         }
     }
 
     @subscribe('record/change')
     async onRecordChange(rdoc: RecordDoc) {
         if (this.disposed) return;
+        if (this.pendingReads.size) this.pendingReads.delete(rdoc._id.toHexString());
         if (rdoc.setPractice || rdoc.setPracticePretest) return;
         if (typeof this.pid === 'number' && rdoc.pid !== this.pid) return;
         if (typeof this.uid === 'number' && rdoc.uid !== this.uid) return;
@@ -1816,10 +1823,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         if (this.disposed) return;
         const access = activeTdoc ? await resolveTeachCapabilitiesForContestDoc(activeTdoc.domainId, this.user, activeTdoc) : null;
         if (this.disposed) return;
-        const project = live
-            ? !access.canViewCode && !access.canGrade && !access.canRejudgeRecords
-                && !this.user.own(activeTdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)
-            : this.applyProjection;
+        const project = live ? shouldProjectRecord(this.user, activeTdoc, access, 'list') : this.applyProjection;
         const isSetConfigLive = !!activeTdoc?.setConfig && live;
         let eligible = batch;
         if (typeof this.status === 'number' && isSetConfigLive) {
@@ -1934,7 +1938,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             const visibleFields = record.PROJECTION_LIST.filter((field) => field !== 'scoreCancellation' && field !== 'files');
             const sourceRecords = eligible.map((rdoc) => pick(rdoc, visibleFields) as RecordDoc);
             let projectedRecords = sourceRecords;
-            if (isSetConfigLive) {
+            if (project && isSetConfigLive) {
                 projectedRecords = await this.projectSetRecords(activeTdoc, sourceRecords);
                 if (this.disposed) return;
             } else if (project && activeTdoc) {
@@ -2005,7 +2009,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             if (this.disposed) return;
             if (live) {
                 // Hold the entire batch while templates render. Membership is not part of the contest document.
-                const checkRound = sourceRecords.some((rdoc) => rdoc.setRoundId) && hasRoundFeedback(activeTdoc);
+                const checkRound = project && sourceRecords.some((rdoc) => rdoc.setRoundId) && hasRoundFeedback(activeTdoc);
                 const roundChanged = checkRound && !isEqual(projectedRecords, await this.projectSetRecords(activeTdoc, sourceRecords));
                 if (this.disposed) return;
                 const latest = await this.readListPolicy(batch, live);
@@ -2056,7 +2060,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         const team = contest.getParticipationMode(tdoc) === 'team';
         if (team && !(rdoc.contestTeamId instanceof ObjectId)) throw new PermissionError(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
         const ownRecord = team ? teamAccess : this.user._id === rdoc.uid;
-        const collaborator = access.canViewCode || access.canGrade || access.canRejudgeRecords;
+        const collaborator = hasFullRecordAccess(access);
         const details = await contest.canShowRecordForUser.call(this, tdoc);
         if (!ownRecord && !collaborator && (!tdoc.setConfig || !details)) this.checkPerm(PERM.PERM_VIEW_RECORD);
         const managesRecords = collaborator || this.user.own(tdoc, true);
@@ -2067,7 +2071,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         return {
             access,
             details,
-            project: !!tdoc.setConfig || (!managesRecords && !canEditContest),
+            project: shouldProjectRecord(this.user, tdoc, access, 'details'),
             codeOnly: shouldUseLiveClientRecordCodeOnly({
                 clientRequired: contest.isClientRequired(tdoc),
                 ongoing: contest.isOngoing(tdoc),
@@ -2370,7 +2374,8 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         let current = await this.readDetailPolicy(source, live, superseded);
         for (let attempt = 0; current; attempt++) {
             const { tdoc, policy } = current;
-            const projected = policy.project ? await contest.applyProjection(tdoc, source, this.user) : source;
+            // Legacy ACM and OI remove fields in place. Keep the event intact for deadline retries.
+            const projected = policy.project ? await contest.applyProjection(tdoc, { ...source }, this.user) : source;
             if (superseded()) return;
             const payload = await this.detailPayload(projected, tdoc, policy, superseded);
             if (!payload || superseded()) return;
@@ -2382,7 +2387,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             // Group membership, client state and personal deadlines change independently of the set.
             // A retry may have no test cases left, but its verdict still needs the same final check.
             const checkRound = policy.project && source.setRoundId && hasRoundFeedback(tdoc);
-            const roundChanged = checkRound && !isEqual(projected, await contest.applyProjection(tdoc, source, this.user));
+            const roundChanged = checkRound && !isEqual(projected, await contest.applyProjection(tdoc, { ...source }, this.user));
             if (superseded()) return;
             const latest = await this.readDetailPolicy(source, live, superseded);
             if (!latest) return;

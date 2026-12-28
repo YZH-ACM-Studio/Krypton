@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as YAML from 'yaml';
 import type { FileUploaderProps } from '../src/components/uploader';
 import { ProblemConfigEditor } from '../src/pages/problem-config-editor';
+import { readUploadedFile } from './read-uploaded-file';
 
 vi.mock('../src/components/krypton-ide', () => ({
   KryptonIDE: ({ value, onValueChange }: { value: string; onValueChange: (text: string) => void }) => (
@@ -57,15 +58,7 @@ const source = { time: '1s', judge_extra_files: ['helper.h'], subtasks: [{ type:
 const serverYaml: { load(source: string): unknown } = createRequire(resolvePath(import.meta.dirname, '../../hydrooj/package.json'))('js-yaml');
 
 function readUploadedConfig(form: FormData) {
-  expect(form.get('filename')).toBe('config.yaml');
-  const file = form.get('file');
-  if (!(file instanceof File)) throw new Error('缺少上传的配置文件');
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = reject;
-    reader.readAsText(file);
-  });
+  return readUploadedFile(form, 'config.yaml');
 }
 
 describe('评测配置编辑', () => {
@@ -199,6 +192,16 @@ describe('评测配置编辑', () => {
     fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
     const text = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'YAML' }).value;
     expect(YAML.parse(text)).toEqual({ cases: [cases[0], { input: '2.in', output: '2.out' }] });
+  });
+
+  it('可视化重建用例会移除其他字段使用的锚点时，保留原文并提示修正引用', async () => {
+    const raw = 'cases: [&row {input: 1.in, output: 1.out, hint: "2026-12-27"}]\nother: *row\n';
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={raw} />);
+    fireEvent.click(screen.getByRole('tab', { name: '用例' }));
+    fireEvent.click(screen.getByRole('button', { name: '自动配对' }));
+    expect(await screen.findByRole('textbox', { name: 'YAML' })).toHaveValue(raw);
+    expect(screen.getByText(/锚点.*row/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
   });
 
   it('修改相邻用例的时限保留数值单位和原有可见性', () => {

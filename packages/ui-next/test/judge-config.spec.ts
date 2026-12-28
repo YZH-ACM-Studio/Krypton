@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createRequire } from 'node:module';
+import { parseTimeMS as parseServerTimeMS } from '@hydrooj/utils/lib/common';
 import { describe, expect, it } from 'vitest';
 import * as YAML from 'yaml';
 import type { JudgeCase, JudgeConfig } from '../src/lib/judge-config';
@@ -363,6 +364,71 @@ describe('parseJudgeConfig', () => {
 });
 
 describe('prepareJudgeConfigUpload', () => {
+  it('preserves a server numeric limit shared with an anchored hint through raw and visual edits', () => {
+    const source = 'cases: [{input: 1.in, output: 1.out, hint: &n 1_000}]\ntime: *n # ms\n';
+    const { config, error } = parseJudgeConfig(source);
+    expect(error).toBeUndefined();
+    expect(config.time).toBe(1000);
+    for (const text of [
+      prepareJudgeConfigUpload(source),
+      serializeJudgeConfig({ ...config, memory: '64m' }, { preserveSource: source }),
+    ]) {
+      const parsed = serverYaml.load(text);
+      if (!parsed || typeof parsed !== 'object' || !('time' in parsed) || (typeof parsed.time !== 'string' && typeof parsed.time !== 'number')) {
+        throw new Error('缺少评测时限');
+      }
+      expect(parseServerTimeMS(parsed.time)).toBe(1000);
+      expect(parsed).toMatchObject({ time: 1000, cases: [{ ...CASE_1, hint: '1_000' }] });
+      expect(text).toContain('# ms');
+      expect(prepareJudgeConfigUpload(text)).toBe(text);
+    }
+  });
+
+  it('keeps aliases between cases and distinguishes two anchors with the same spelling', () => {
+    const source = [
+      'cases:',
+      '  - &row {hint: &v 2026-12-27}',
+      '  - *row',
+      '  - {hint: *v}',
+      '  - {hint: &v 1_000}',
+      '  - {hint: *v}',
+      'time: *v',
+    ].join('\n');
+    const text = prepareJudgeConfigUpload(source);
+    expect(text).toContain('- *row');
+    expect(serverYaml.load(text)).toEqual({
+      cases: ['2026-12-27', '2026-12-27', '2026-12-27', '1_000', '1_000'].map((hint) => ({ hint })),
+      time: 1000,
+    });
+  });
+
+  it.each([
+    'other: &row {hint: 2026-12-27}\nsubtasks: [{cases: [*row]}]',
+    'subtasks: [{cases: [&row {hint: 2026-12-27}]}]\nother: *row',
+    'other: &row {hint: 2026-12-27}\nsubtasks: [{cases: [{<<: *row}]}]',
+  ])('locates an ambiguous hint in a collection shared outside the cases (%s)', (source) => {
+    const location = /subtasks\[0\]\.cases\[0\]\.hint.*\*row/;
+    expect(() => prepareJudgeConfigUpload(source)).toThrow(location);
+    expect(parseJudgeConfig(source).error).toMatch(location);
+    const quoted = source.replace('2026-12-27', '"2026-12-27"');
+    expect(prepareJudgeConfigUpload(quoted)).toBe(quoted);
+  });
+
+  it('quotes an aliased subtask hint without changing its date source or other references', () => {
+    const source = 'label: &h 2026-12-27\ncreated: *h\nsubtasks: [{id: 7, cases: [{hint: *h}]}]\n';
+    const { config, error } = parseJudgeConfig(source);
+    expect(error).toBeUndefined();
+    for (const text of [
+      prepareJudgeConfigUpload(source),
+      serializeJudgeConfig({ ...config, time: '2s' }, { preserveSource: source }),
+    ]) {
+      const date = new Date('2026-12-27T00:00:00Z');
+      expect(serverYaml.load(text)).toMatchObject({
+        label: date, created: date, subtasks: [{ id: 7, cases: [{ hint: '2026-12-27' }] }],
+      });
+    }
+  });
+
   it('preserves scalar styles, line endings and invalid types when quoting hand-written hints', () => {
     const raw = [
       'cases:',
@@ -382,6 +448,27 @@ describe('prepareJudgeConfigUpload', () => {
 });
 
 describe('serializeJudgeConfig', () => {
+  it('keeps quoted date and number-like filenames when a visual case edit rebuilds subtasks', () => {
+    const row = { input: '2026-12-27', output: '1_000', hint: 'old' };
+    const source = JSON.stringify({ subtasks: [{ id: 1, cases: [row] }] });
+    const { config } = parseJudgeConfig(source);
+    config.subtasks![0].cases[0].hint = 'new';
+    for (const text of [serializeJudgeConfig(config, { preserveSource: source }), serializeJudgeConfig(config)]) {
+      expect(serverYaml.load(text)).toEqual({ subtasks: [{ id: 1, cases: [{ ...row, hint: 'new' }] }] });
+    }
+  });
+
+  it('quotes ambiguous program filenames when switching checker language or selecting a new file', () => {
+    const source = 'checker: {file: "1_000", lang: cc}\n';
+    const config = parseJudgeConfig(source).config;
+    config.checker = { file: '1_000', lang: 'py' };
+    config.filename = '2026-12-27';
+    config.interactor = '0b101';
+    expect(serverYaml.load(serializeJudgeConfig(config, { preserveSource: source }))).toEqual({
+      checker: config.checker, filename: config.filename, interactor: config.interactor,
+    });
+  });
+
   it('keeps plain subtask hints as text for the server when only the global time changes', () => {
     const hints = ['2026-12-27', '2026-12-27T15:00:00.Z', '1_000', '-1_000.5', '0b101', '0xCA_FE', '0o7_7'];
     const source = [

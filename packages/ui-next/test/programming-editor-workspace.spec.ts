@@ -249,8 +249,10 @@ describe('p3.15 programming editor workspace correction', () => {
     expect(config).to.include('const dirty = currentYaml !== savedYaml');
     expect(config).to.include('useUnsavedChangesGuard(dirty || saving)');
     expect(config).to.include('const editVersion = useRef(0)');
-    expect(config).to.include('const submittedYaml = currentYaml');
-    expect(config).to.include('setSavedYaml(submittedYaml)');
+    expect(config).to.include('const submittedYaml = prepareJudgeConfigUpload(currentYaml)');
+    expect(config).to.include("formData.append('file', new Blob([submittedYaml],");
+    expect(config).to.match(/await readProblemConfigUploadSuccess\(res\);\s*setSavedYaml\(submittedYaml\);/);
+    expect(config).to.include('editVersion.current === savedVersion && submittedYaml !== currentYaml');
     expect(config).to.include("editVersion.current === savedVersion ? '已保存' : '提交时版本已保存，当前修改尚未保存'");
     expect(config).to.include("readHydroResponseError(res, '保存失败')");
     expect(config).to.include('role="alert"');

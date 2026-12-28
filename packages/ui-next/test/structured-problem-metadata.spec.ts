@@ -94,8 +94,9 @@ describe('p3.16 structured metadata and unsaved-navigation contracts', () => {
     expect(guard).to.include('baselineRef.current = current');
     expect(guard).to.include('hasChanges: () => snapshot() !== baselineRef.current');
     expect(config).to.include('const dirty = currentYaml !== savedYaml');
-    expect(config).to.include('const submittedYaml = currentYaml');
-    expect(config).to.include('setSavedYaml(submittedYaml)');
+    expect(config).to.include('const submittedYaml = prepareJudgeConfigUpload(currentYaml)');
+    expect(config).to.match(/setSavedYaml\(submittedYaml\);\s*if \(editVersion\.current === savedVersion && submittedYaml !== currentYaml\)/);
+    expect(config).to.include('setDraft((draft) => ({ ...draft, yaml: submittedYaml }))');
     expect(config).not.to.include('if (editVersion.current === savedVersion) setSavedYaml');
     expect(config).not.to.include('setDirty(true)');
     expect(config).not.to.include('localStorage');

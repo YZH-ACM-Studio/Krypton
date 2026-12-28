@@ -507,24 +507,18 @@ function EndSaveBanner({
     try {
       const errors: string[] = [];
       const causes: unknown[] = [];
-      const actions = objectiveAnswers.current;
-      if (actions?.hasUnsaved()) {
-        try {
-          if (!await actions.save()) {
-            const err = new Error(SAVE_HAS_NEW_EDITS);
-            causes.push(err);
-            errors.push(err.message);
-          }
-        } catch (cause) {
-          causes.push(cause);
-          errors.push(cause instanceof Error && cause.message !== '' ? cause.message : '结束前保存客观题失败。');
-        }
-      }
-      try {
-        await saveEndCodeDrafts(ws, owner, postJson);
-      } catch (cause) {
+      const saveObjective = async () => {
+        const actions = objectiveAnswers.current;
+        if (actions?.hasUnsaved() && !await actions.save()) throw new Error(SAVE_HAS_NEW_EDITS);
+      };
+      // Both snapshots belong to the trigger instant, even if one request takes time.
+      const results = await Promise.allSettled([saveObjective(), saveEndCodeDrafts(ws, owner, postJson)]);
+      for (const [index, result] of results.entries()) {
+        if (result.status === 'fulfilled') continue;
+        const cause: unknown = result.reason;
         causes.push(cause);
-        errors.push(cause instanceof Error && cause.message !== '' ? cause.message : '结束前保存代码失败。');
+        const message = index === 0 ? '结束前保存客观题失败。' : '结束前保存代码失败。';
+        errors.push(cause instanceof Error && cause.message !== '' ? cause.message : message);
       }
       if (errors.length > 0) {
         const joined = errors.join('；');

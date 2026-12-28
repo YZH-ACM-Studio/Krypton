@@ -1,12 +1,14 @@
 import { expect } from 'chai';
-import { ObjectId } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
-import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS, type SetConfig } from '@hydrooj/common';
+import { capabilitiesForTeachPreset, createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS, type SetConfig } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
 import type { RecordDoc, Tdoc } from '../src/interface';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
+import { setTeachCollaboratorCollectionForTest, type TeachCollaboratorDoc } from '../src/model/teach-collaborator';
 import { registerStudentDirectory } from '../src/service/student-directory';
 
 const Module = require('module');
@@ -37,6 +39,8 @@ const PRIV = {
 };
 const STATUS = {
     STATUS_ACCEPTED: 1,
+    STATUS_CANCELED: 9,
+    STATUS_IGNORED: 30,
     STATUS_WAITING: 20,
     STATUS_JUDGING: 21,
     STATUS_COMPILING: 22,
@@ -124,7 +128,7 @@ function delayNextProjection() {
     return { started: started.promise, resume: resume.resolve };
 }
 
-function cursor(rows: any[]) {
+function cursor(rows: any[], beforeRead?: () => Promise<void>) {
     const value: any = {
         sort() {
             return value;
@@ -139,6 +143,7 @@ function cursor(rows: any[]) {
             return value;
         },
         async toArray() {
+            await beforeRead?.();
             return rows;
         },
     };
@@ -149,10 +154,11 @@ const recordStub: any = {
     RECORD_PRETEST: new ObjectId('000000000000000000000000'),
     RECORD_GENERATE: new ObjectId('000000000000000000000001'),
     RECORD_VERIFY: new ObjectId('000000000000000000000002'),
-    PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'contestTeamId', 'setRoundId', 'hackTarget', 'status', 'files', 'scoreCancellation'],
+    PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'contestTeamId', 'setRoundId', 'setAcceptedAt', 'hackTarget', 'status', 'score', 'files', 'scoreCancellation'],
     getMulti(_domainId: string, query: any) {
         calls.recordQueries.push(query);
-        return cursor([currentRecord]);
+        if (recordStub.coll) return recordStub.coll.find({ domainId: _domainId, ...query });
+        return cursor([currentRecord], beforeRecordRead);
     },
     async get() {
         const snapshot = currentRecord;
@@ -368,6 +374,9 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (fromRecordHandler && request === 'js-yaml') return { load: (value: unknown) => value };
     if (fromRecordHandler && request === '../error') return errors;
+    if (fromRecordHandler && request === '../lib/issued-workspace') {
+        return { ...originalLoad.call(this, request, parent, isMain), legacyWorkspacePaper: async () => null };
+    }
     if (fromRecordHandler && request === '../lib/teach-access') return { canManageTeachContainer: (actor: ReturnType<typeof makeUser>) => actor.hasPerm() };
     if (fromRecordHandler && request === '../lib/set-problem-access') {
  return {
@@ -420,7 +429,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             },
         };
     }
-    if (fromRecordHandler && request === '../model/record') return { default: recordStub, ...recordStub };
+    if (fromRecordHandler && request === '../model/record') return { __esModule: true, default: recordStub, ...recordStub };
     if (fromRecordHandler && request === '../model/setting') return { langs: { 'cc.cc17': { display: 'C++ 17' } } };
     if (fromRecordHandler && request === '../model/storage') return { default: {} };
     if (fromRecordHandler && request === '../model/system') return { get: () => 20, default: { get: () => 20 } };
@@ -590,6 +599,67 @@ describe('configured record socket permissions', () => {
         };
     }
 
+    it('orders the workspace history before paging and keeps score-only feedback projected', async () => {
+        const mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
+        const client = await new MongoClient(mongo.getUri()).connect();
+        try {
+            const coll = client.db('workspace').collection('record');
+            recordStub.coll = coll;
+            const read = async (page: number) => {
+                const handler = makeHandler(recordHandlerModule.RecordListHandler);
+                handler.tsdoc = { attend: 1 };
+                await handler.get('d', page, 7, tid, false, false, '42', undefined, undefined, false, false, false, false, '', '', true);
+                return handler.response.body.rdocs as Array<Partial<RecordDoc> & { judging?: boolean; workspaceExcluded?: boolean }>;
+            };
+            const record = { ...ordinaryRecord, contest: tid };
+            const rows = Array.from({ length: 21 }, (_, index) => ({
+                ...record, _id: ObjectId.createFromTime(100 + index),
+                ...(index === 1 ? {} : { setAcceptedAt: new Date(index ? 100_000 + index * 1000 + 100 : 121_300) }),
+            }));
+            await coll.insertMany([
+                ...rows, { ...record, _id: new ObjectId(), uid: 43 }, { ...record, _id: new ObjectId(), domainId: 'other' },
+                { ...record, _id: new ObjectId(), pid: 8 }, { ...record, _id: new ObjectId(), setPractice: { tid } },
+            ]);
+            tdoc.rule = 'homework';
+            const first = await read(1);
+            assert.equal(first.length, 20);
+            assert.deepEqual(first[0]._id, rows[0]._id);
+            assert.deepEqual(first[0].setAcceptedAt, rows[0].setAcceptedAt);
+            assert.equal(first[0].code, undefined);
+            assert.deepEqual((await read(2)).map((row) => row._id), [rows[1]._id]);
+
+            configureHints();
+            tdoc.setConfig!.settings.feedback.programFillChannel = 'objective';
+            tdoc.setConfig!.settings.feedback.objective = { when: 'immediate', reveal: 'score' };
+            await coll.updateMany({ contest: tid }, { $set: { setRoundId: round._id } });
+            await coll.updateOne({ _id: rows[0]._id }, { $set: { status: STATUS.STATUS_CANCELED } });
+            const [canceled, accepted] = await read(1);
+            assert.equal(canceled.workspaceExcluded, true);
+            assert.equal(canceled.status, undefined);
+            assert.equal(accepted.status, undefined);
+            assert.equal(accepted.judging, false);
+            assert.equal(accepted.score, 100);
+            assert.equal(accepted.workspaceExcluded, undefined);
+            assert.equal(accepted.code, undefined);
+        } finally {
+            delete recordStub.coll;
+            await client.close();
+            await mongo.stop();
+        }
+    });
+
+    it('limits workspace history ordering to the signed-in participant and a single problem', async () => {
+        const read = async (pid: number | undefined, uid: string) => {
+            const handler = makeHandler(recordHandlerModule.RecordListHandler);
+            handler.user = makeUser(42, PERM.PERM_VIEW_RECORD);
+            handler.tsdoc = { attend: 1 };
+            await handler.get('d', 1, pid, tid, false, false, uid, undefined, undefined, false, false, false, false, '', '', true);
+        };
+        await assert.rejects(read(undefined, '42'), ValidationError);
+        await assert.rejects(read(7, '43'), ValidationError);
+        assert.equal(calls.recordQueries.length, 0);
+    });
+
     function changeFeedback(reveal: 'full' | 'verdict' | 'none') {
         const next = structuredClone(tdoc.setConfig!);
         next.settings.feedback.code.reveal = reveal;
@@ -621,6 +691,30 @@ describe('configured record socket permissions', () => {
         await page.get('d', rid);
         return page.response.body;
     }
+
+    it('rebuilds the legacy ACM detail from the original record when the deadline passes during rendering', async (t) => {
+        configureHints();
+        delete tdoc.setConfig;
+        t.mock.timers.enable({ apis: ['Date'], now: +tdoc.endAt - 1 });
+        t.mock.method(contestStub, 'applyProjectionBatch', contestModel.applyProjectionBatch);
+        const { socket } = await detailSocket(false);
+        t.after(() => socket.cleanup());
+        const renderings: string[] = [];
+        socket.renderHTML = async (name: string, { rdoc }: { rdoc: RecordDoc }) => {
+            const details = JSON.stringify({ score: rdoc.score, cases: rdoc.testCases.length });
+            if (name === 'record_detail_status.html') {
+                renderings.push(details);
+                if (renderings.length === 1) t.mock.timers.tick(1);
+            }
+            return details;
+        };
+        await socket.sendUpdate(currentRecord);
+        const released = JSON.stringify({ score: 100, cases: 3 });
+        assert.deepEqual(renderings, [JSON.stringify({ cases: 0 }), released]);
+        assert.deepEqual(calls.sent.map((payload) => payload.status_html), [released]);
+        assert.equal(currentRecord.testCases.length, 3);
+        assert.equal(currentRecord.score, 100);
+    });
 
     it('resolves all three case hint settings by judge ID and leaves video permissions independent', async () => {
         configureHints();
@@ -909,6 +1003,70 @@ describe('configured record socket permissions', () => {
                 },
             };
         }
+
+        it(`keeps HTTP and live ${screen} feedback aligned when a TA becomes a grades-only viewer`, async (t) => {
+            configureRecord();
+            changeFeedback('none');
+            tdoc.setConfig!.settings.feedback.code.when = 'after_round';
+            currentRecord.setRoundId = round._id;
+            round.startedAt = tdoc.beginAt;
+            round.participantKey = 'u:43';
+            t.after(() => { round.participantKey = 'u:42'; });
+            const collaborator: TeachCollaboratorDoc = {
+                _id: new ObjectId(), domainId: 'd', docType: 30, docId: tid, uid: 42, active: true,
+                preset: 'ta', capabilities: capabilitiesForTeachPreset('ta'), syncProblemVerify: false,
+                source: 'direct', revision: 1, grantedBy: 1, grantedAt: beginAt, updatedBy: 1, updatedAt: beginAt,
+            };
+            type Collection = NonNullable<Parameters<typeof setTeachCollaboratorCollectionForTest>[0]>;
+            const collaborators = {
+                async findOne(query: Record<string, unknown>) {
+                    return query.domainId === 'd' && query.docType === 30 && query.docId instanceof ObjectId
+                        && query.docId.equals(tid) && query.uid === 42 && query.active === true ? collaborator : null;
+                },
+            };
+            setTeachCollaboratorCollectionForTest(collaborators as Collection);
+            t.after(() => setTeachCollaboratorCollectionForTest(null));
+            const readPage = async () => {
+                if (screen === 'detail') return (await readHintPage()).rdoc;
+                const page = makeHandler(recordHandlerModule.RecordListHandler);
+                await page.get('d', 1, undefined, tid);
+                return page.response.body.rdocs[0];
+            };
+            const initial = await readPage();
+            assert.equal(initial.score, 100);
+            assert.equal(initial.status, STATUS.STATUS_ACCEPTED);
+            const { socket, send, closed } = await updateSocket(true);
+            t.after(() => socket.cleanup());
+            await send();
+            assert.equal(calls.sent.length, 1);
+            assert.equal(calls.sent[0].rdoc.score, initial.score);
+            assert.equal(calls.sent[0].rdoc.status, initial.status);
+            if (screen === 'list') assert.equal(calls.sent[0].rdoc.code, undefined);
+            else {
+                assert.equal(calls.sent[0].rdoc.code, ordinaryRecord.code);
+                collaborator.preset = 'custom';
+                collaborator.capabilities = ['view_set', 'grade_manual'];
+                await send();
+                assert.equal(calls.sent[1].rdoc.score, initial.score);
+                assert.equal(calls.sent[1].rdoc.code, '');
+                assert.deepEqual(calls.sent[1].rdoc.files, {});
+            }
+            collaborator.preset = 'viewer';
+            collaborator.capabilities = capabilitiesForTeachPreset('viewer');
+            await send();
+            if (screen === 'detail') {
+                await assert.rejects(readPage, TestPermissionError);
+                assert.deepEqual(closed, [4003]);
+                assert.equal(calls.sent.length, 2);
+            } else {
+                const restricted = await readPage();
+                assert.equal(restricted.score, undefined);
+                assert.equal(restricted.status, undefined);
+                assert.equal(calls.sent.length, 2);
+                assert.equal(calls.sent[1].rdoc.score, undefined);
+                assert.equal(calls.sent[1].rdoc.status, undefined);
+            }
+        });
 
         (['after_deadline', 'after_round'] as const).forEach((release) => {
             it(`refreshes ${screen} feedback when ${release} opens during HTML rendering`, async (t) => {
@@ -1235,6 +1393,53 @@ describe('configured record socket permissions', () => {
         assert.equal(calls.sent[0].rdoc.score, null);
     });
 
+    it('rechecks the current page on reconnect after two list policy changes without a new judge event', async (t) => {
+        configureRecord();
+        const original = await listSocket();
+        t.after(() => original.cleanup());
+        const closed: number[] = [];
+        original.close = (code: number) => closed.push(code);
+        original.throttleQueueClear = () => undefined;
+        beforeProjection = async () => {
+            changeFeedback('verdict');
+            beforeProjection = async () => {
+                changeFeedback('none');
+                beforeProjection = undefined;
+            };
+        };
+        await original.onRecordChange(currentRecord);
+        await original.queueClear();
+        assert.deepEqual(closed, [1013]);
+        assert.deepEqual(calls.sent, []);
+
+        const reconnected = await listSocket();
+        t.after(() => reconnected.cleanup());
+        reconnected.throttleQueueClear = () => undefined;
+        await reconnected.message({ rids: [rid.toHexString()] });
+        await reconnected.queueClear();
+        assert.equal(calls.sent.length, 1);
+        assert.equal(calls.sent[0].rdoc._id, rid);
+        assert.equal(calls.sent[0].rdoc.score, undefined);
+        assert.equal(calls.sent[0].rdoc.status, undefined);
+    });
+
+    it('keeps a terminal list event that arrives while a reconnect is reading the previous snapshot', async (t) => {
+        configureRecord();
+        const socket = await listSocket();
+        t.after(() => socket.cleanup());
+        socket.throttleQueueClear = () => undefined;
+        const judged = currentRecord;
+        currentRecord = { ...judged, status: STATUS.STATUS_JUDGING, score: 0 };
+        beforeRecordRead = async () => {
+            currentRecord = judged;
+            await socket.onRecordChange(judged);
+            await socket.queueClear();
+        };
+        await socket.message({ rids: [rid.toHexString()] });
+        await socket.queueClear();
+        assert.deepEqual(calls.sent.map(({ rdoc }) => rdoc.status), [STATUS.STATUS_ACCEPTED]);
+    });
+
     it('sends the newest snapshot and other records queued while a list update is in flight', async () => {
         configureRecord();
         const socket = await listSocket();
@@ -1309,7 +1514,7 @@ describe('configured record socket permissions', () => {
         });
         await handler.queueClear();
         assert.deepEqual(calls.sent, [{ rdoc: {
-            _id: rid, domainId: 'd', uid: 43, pid: 7, contest: tid, status: STATUS.STATUS_ACCEPTED,
+            _id: rid, domainId: 'd', uid: 43, pid: 7, contest: tid, status: STATUS.STATUS_ACCEPTED, score: 100,
         }, recordScoreAction: null }]);
     });
 });

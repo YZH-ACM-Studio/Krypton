@@ -368,6 +368,7 @@ describe('P1.13 team contest status', () => {
         expect(judgeSource).to.include('contest.updateStatus(rdoc.domainId, rdoc.contest, rdoc.uid, rdoc._id, rdoc.pid, rdoc)');
         expect(contestSource).to.include('contestTeamStatus.synchronizeFromRecord(');
         expect(contestSource).to.include("getParticipationMode(tdoc) === 'team'");
-        expect(contestSource).to.include('await getTeamScoreboard.call(this, tdoc, config, pdict, visibleTdoc.pids)');
+        expect(contestSource).to.match(/getParticipationMode\(tdoc\) === 'team'\s+\? getTeamScoreboard\.call\(this, tdoc, config, pdict, visibleTdoc\.pids\)/);
+        expect(contestSource).to.include('const [rows, udict] = setConfig ? await readBoard() : await withLegacyGradeRead(tdoc, readBoard)');
     });
 });

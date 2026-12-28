@@ -268,12 +268,12 @@ function historyBody(pid: number): Record<string, unknown> {
   };
 }
 
-function seedCode(pid: number, code = CODE): void {
-  localStorage.setItem(`ws-code:${codeDraftScope(workspace(), bootstrap())}:${pid}`, code);
+function seedCode(pid: number, ws = workspace()): void {
+  localStorage.setItem(`ws-code:${codeDraftScope(ws, bootstrap())}:${pid}`, CODE);
 }
 
-function seedLang(pid: number, lang = LANG): void {
-  localStorage.setItem(`ws-lang:${codeDraftScope(workspace(), bootstrap())}:${pid}`, lang);
+function seedLang(pid: number, ws = workspace()): void {
+  localStorage.setItem(`ws-lang:${codeDraftScope(ws, bootstrap())}:${pid}`, LANG);
 }
 
 function mount(ws: SetWorkspace, current: WsItem, problems: Map<number, WorkspaceProblem>): RenderResult {
@@ -750,8 +750,6 @@ describe('program verify in the workspace', () => {
 
   it('does not save a paper draft when previewing a programming problem', async () => {
     const current = item(PID);
-    seedCode(PID);
-    seedLang(PID);
     const ws = workspace({
       kind: 'paper',
       flavor: 'paper',
@@ -766,6 +764,8 @@ describe('program verify in the workspace', () => {
         verifySubmit: `/teach/exam/${TID}/verify/submit`,
       },
     });
+    seedCode(PID, ws);
+    seedLang(PID, ws);
     mount(ws, current, programmingProblems());
     replaceEditor(EDITED);
     fireEvent.click(verifyButton());
@@ -778,6 +778,7 @@ describe('program verify in the workspace', () => {
     expect(posted[0]?.body.get('code')).toBe(EDITED);
     expect(posted[0]?.fallback).toBe(VERIFY_FALLBACK);
     expect(transport.postJson).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`ws-code:${codeDraftScope(ws, bootstrap())}:${PID}`)).toBe(CODE);
   });
 
   it('keeps polling a judging verify record past one minute and stops at 120 seconds', async () => {
@@ -895,8 +896,6 @@ describe('program verify in the workspace', () => {
   it('does not save a paper draft while the teacher edits code in verify mode', async () => {
     vi.useFakeTimers();
     const current = item(PID);
-    seedCode(PID);
-    seedLang(PID);
     const ws = workspace({
       kind: 'paper',
       flavor: 'paper',
@@ -911,6 +910,8 @@ describe('program verify in the workspace', () => {
         verifySubmit: `/teach/exam/${TID}/verify/submit`,
       },
     });
+    seedCode(PID, ws);
+    seedLang(PID, ws);
     mount(ws, current, programmingProblems());
     replaceEditor(EDITED);
     await advance(800);
@@ -918,6 +919,7 @@ describe('program verify in the workspace', () => {
 
     expect(transport.postForm).not.toHaveBeenCalled();
     expect(transport.postJson).not.toHaveBeenCalled();
+    expect(localStorage.getItem(`ws-code:${codeDraftScope(ws, bootstrap())}:${PID}`)).toBe(CODE);
     expect(editorContent().textContent).toContain('return 1');
   });
 

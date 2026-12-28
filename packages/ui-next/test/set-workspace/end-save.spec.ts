@@ -163,6 +163,37 @@ describe('optional end-of-round code saving', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('saves only the scheduled edits and skips a queued operation acknowledged while waiting for another problem', async () => {
+    const ws = workspace();
+    ws.groups[0].items.push({ ...ws.groups[0].items[0], pid: 2 }, { ...ws.groups[0].items[0], pid: 3 });
+    rememberEndCode(ws, owner, 1, 'first', 'cc');
+    const manual = rememberCodeSubmission(ws, owner, 2, 'already sent', 'cc');
+    const atTrigger = rememberEndCode(ws, owner, 3, 'scheduled', 'cc');
+    const first = Promise.withResolvers<{ rid: string }>();
+    const post = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue({ rid: 'third' });
+    const saving = saveEndCodeDrafts(ws, owner, post);
+    acknowledgeCodeSubmission(ws, owner, 2, manual);
+    const after = rememberEndCode(ws, owner, 3, 'unsaved', 'py');
+    first.resolve({ rid: 'first' });
+    await saving;
+    expect(post.mock.calls.map(([url]) => url)).toEqual(['/paper/set-1/submit/1', '/paper/set-1/submit/3']);
+    expect(post.mock.calls[1][1]).toEqual({ code: 'scheduled', lang: 'cc', autoSaveId: atTrigger, roundId: 'round-1' });
+    expect(readEndCodeDrafts(ws, owner)).toEqual([{ pid: 3, code: 'unsaved', lang: 'py', autoSaveId: after }]);
+  });
+
+  it('keeps legacy attempts distinct by their journal boundary or opening time and ignores unscoped code', () => {
+    const ws = workspace();
+    delete ws.officialRound;
+    const older = codeDraftScope(ws, owner);
+    expect(older).not.toBe(JSON.stringify([owner.domain.id, owner.user.id, ws.tid, null, false]));
+    ws.window.startAt = '2099-01-01T11:30:00Z';
+    expect(codeDraftScope(ws, owner)).not.toBe(older);
+    ws.examJournalAfter = '656f10000000000000000001';
+    const first = codeDraftScope(ws, owner);
+    ws.examJournalAfter = '656f10000000000000000002';
+    expect(codeDraftScope(ws, owner)).not.toBe(first);
+  });
+
   it('skips blank buffers, rejects foreign questions and retains drafts on malformed responses', async () => {
     const ws = workspace();
     const post = vi.fn().mockResolvedValue({ rid: 'record-1' });

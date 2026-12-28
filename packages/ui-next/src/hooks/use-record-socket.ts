@@ -39,9 +39,11 @@ export interface UseRecordSocketOptions {
   filters?: Record<string, string | number | boolean | undefined>;
   /** Called whenever a new rdoc snapshot arrives. */
   onRdoc: (rdoc: Rdoc) => void;
+  /** Read the rows still on this page when the list connects or reconnects. */
+  visibleRecordIds?: () => string[];
   /** Server-issued score-management capability paired with the rdoc snapshot. */
   onRecordScoreAction?: (action: Record<string, unknown> | null, rid: string) => void;
-  /** Detail snapshots replace the previous visibility-filtered hints. */
+  /** Only an explicit hint snapshot replaces the last one. An empty map withdraws it. */
   onTestHints?: (value: unknown) => void;
   /** Optional error callback for diagnostics. */
   onError?: (e: unknown) => void;
@@ -74,7 +76,7 @@ export function dispatchRecordSocketPayload(
   }
   if (msg?.rdoc) {
     onRdoc(msg.rdoc);
-    onTestHints?.(msg.testHints);
+    if ('testHints' in msg) onTestHints?.(msg.testHints);
     if ('recordScoreAction' in msg) onRecordScoreAction?.(msg.recordScoreAction || null, String(msg.rdoc._id || ''));
   }
 }
@@ -87,6 +89,7 @@ export function useRecordSocket({
   path = '/record-conn',
   filters,
   onRdoc,
+  visibleRecordIds,
   onRecordScoreAction,
   onTestHints,
   onError,
@@ -97,6 +100,7 @@ export function useRecordSocket({
   // Latest callbacks captured in refs so re-renders don't re-open the
   // socket merely because the closure changed.
   const onRdocRef = useRef(onRdoc);
+  const visibleRecordIdsRef = useRef(visibleRecordIds);
   const onRecordScoreActionRef = useRef(onRecordScoreAction);
   const onTestHintsRef = useRef(onTestHints);
   const onErrorRef = useRef(onError);
@@ -105,6 +109,9 @@ export function useRecordSocket({
   useEffect(() => {
     onRdocRef.current = onRdoc;
   }, [onRdoc]);
+  useEffect(() => {
+    visibleRecordIdsRef.current = visibleRecordIds;
+  }, [visibleRecordIds]);
   useEffect(() => {
     onRecordScoreActionRef.current = onRecordScoreAction;
   }, [onRecordScoreAction]);
@@ -151,11 +158,19 @@ export function useRecordSocket({
         scheduleRetry();
         return;
       }
-      ws.onopen = () => {
+      const socket = ws;
+      socket.onopen = () => {
+        if (closed || ws !== socket) return;
         retryMs = 1000;
+        if (path !== '/record-conn' || !visibleRecordIdsRef.current) return;
+        const ids = visibleRecordIdsRef.current();
+        // RecordMainConnectionHandler accepts at most 100 IDs per request.
+        for (let i = 0; i < ids.length; i += 100) {
+          socket.send(JSON.stringify({ rids: ids.slice(i, i + 100) }));
+        }
       };
-      ws.onmessage = (e) => {
-        if (closed) return;
+      socket.onmessage = (e) => {
+        if (closed || ws !== socket) return;
         let payload: RecordSocketMessage | null;
         try {
           payload = JSON.parse(e.data);
@@ -172,11 +187,12 @@ export function useRecordSocket({
           onTestHintsRef.current,
         );
       };
-      ws.onerror = (err) => {
+      socket.onerror = (err) => {
         onErrorRef.current?.(err);
       };
-      ws.onclose = (event) => {
-        if (closed) return;
+      socket.onclose = (event) => {
+        if (closed || ws !== socket) return;
+        ws = null;
         if (isTerminalRecordSocketClose(path, event.code)) {
           closed = true;
           if (path === '/exam-mode/team-role-conn' && !teamInvalidated) onTeamRoleChangeRef.current?.(null);

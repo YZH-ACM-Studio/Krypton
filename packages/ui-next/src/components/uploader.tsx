@@ -22,7 +22,7 @@ import { Input } from '@/components/ui/input';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, formatHydroErrorResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { fileUploaderAllowedMetaFields } from '@/lib/file-uploader-meta';
+import { fileUploaderAllowedMetaFields, isConfigYamlFilename } from '@/lib/file-uploader-meta';
 import { makeInitials } from '@/lib/format';
 import { readToken } from '@/lib/read-token';
 
@@ -736,7 +736,8 @@ export function FileUploader({
 }: FileUploaderProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [items, setItems] = useState<Pending[]>([]);
-  const uploading = items.some((item) => item.status === 'queued' || item.status === 'uploading');
+  const [preparingConfig, setPreparingConfig] = useState(false);
+  const uploading = preparingConfig || items.some((item) => item.status === 'queued' || item.status === 'uploading');
   useEffect(() => { onUploading?.(uploading); }, [onUploading, uploading]);
   const [dragOver, setDragOver] = useState(false);
   const [ingestError, setIngestError] = useState('');
@@ -832,19 +833,37 @@ export function FileUploader({
       uppy.cancelAll();
       uppy.destroy();
       if (uppyRef.current === uppy) uppyRef.current = null;
+      setPreparingConfig(false);
       setItems([]);
     };
   }, [acceptKey, endpoint, fieldName, maxFileSize, maxFiles, retryOnFailure, uploadConcurrency]);
 
   const ingest = useCallback(
-    (files: FileList | File[]) => {
+    async (files: FileList | File[]) => {
       const uppy = uppyRef.current;
-      if (!uppy) return;
+      if (!uppy || preparingConfig) return;
       setIngestError('');
       batchRejectedRef.current = false;
       let addedCount = 0;
       const rejectedMessages: string[] = [];
-      for (const f of Array.from(files)) {
+      for (const file of Array.from(files)) {
+        let f = file;
+        if (meta?.type === 'testdata' && isConfigYamlFilename(file.name)) {
+          setPreparingConfig(true);
+          try {
+            const { prepareJudgeConfigFile } = await import('@/lib/judge-config');
+            f = await prepareJudgeConfigFile(file);
+          } catch (error) {
+            if (uppyRef.current !== uppy) return;
+            batchRejectedRef.current = true;
+            console.error('Problem config rejected before upload', { filename: file.name, error });
+            rejectedMessages.push(`${file.name} ${error instanceof Error ? error.message : '评测配置读取失败'}`);
+            continue;
+          } finally {
+            if (uppyRef.current === uppy) setPreparingConfig(false);
+          }
+          if (uppyRef.current !== uppy) return;
+        }
         try {
           const id = uppy.addFile({
             name: f.name,
@@ -887,13 +906,13 @@ export function FileUploader({
         setIngestError(uploadErrorMessage(error, '上传批次失败'));
       });
     },
-    [meta],
+    [meta, preparingConfig],
   );
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
-    if (e.dataTransfer?.files?.length) ingest(e.dataTransfer.files);
+    if (e.dataTransfer?.files?.length) void ingest(e.dataTransfer.files);
   };
 
   return (
@@ -907,6 +926,7 @@ export function FileUploader({
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={onDrop}
+        disabled={preparingConfig}
         onClick={() => fileInputRef.current?.click()}
         className={cn(
           'flex w-full cursor-pointer flex-col items-center justify-center gap-1.5 rounded-md border border-dashed border-line',
@@ -932,7 +952,7 @@ export function FileUploader({
         accept={accept?.join(',')}
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) ingest(e.target.files);
+          if (e.target.files?.length) void ingest(e.target.files);
           e.target.value = '';
         }}
       />

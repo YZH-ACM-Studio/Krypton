@@ -2,6 +2,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FileUploader, uploadErrorMessage } from '../src/components/uploader';
+import { readUploadedFile } from './read-uploaded-file';
 
 interface XhrListenerMap {
   [event: string]: Array<(ev?: unknown) => void>;
@@ -115,6 +116,23 @@ describe('fileUploader batch rejection and localized errors (F07)', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    ['testdata', 'CONFIG.YML', '"1_000"'],
+    ['testdata', 'config.yaml', '"1_000"'],
+    ['additional_file', 'config.yaml', '1_000'],
+    ['testdata', 'input.yml', '1_000'],
+  ])('quotes hints only in testdata configurations during upload of %s/%s', async (type, name, hint) => {
+    const onUploaded = vi.fn();
+    const { container } = render(<FileUploader endpoint="/p/P1000/files" meta={{ type }} onUploaded={onUploaded} />);
+    const source = 'subtasks: [{cases: [{hint: 1_000}]}] # keep\r\n';
+    selectFiles(container, [new File([source], name, { type: 'text/yaml' })]);
+    await waitFor(() => expect(onUploaded).toHaveBeenCalledWith(name, { ok: true }));
+    const { body } = FakeXMLHttpRequest.requests[0];
+    if (!(body instanceof FormData)) throw new Error('缺少上传表单');
+    expect(body.get('type')).toBe(type);
+    expect(await readUploadedFile(body, name)).toBe(source.replace('1_000', hint));
+  });
+
   it('localizes Uppy restriction errors in uploadErrorMessage', () => {
     const typeError = Object.assign(new Error('You can only upload: .pdf'), { isRestriction: true, isUserFacing: true });
     expect(uploadErrorMessage(typeError)).toBe('仅支持上传以下类型：.pdf');
@@ -127,6 +145,16 @@ describe('fileUploader batch rejection and localized errors (F07)', () => {
 
     const hiddenRestriction = Object.assign(new Error('internal'), { isRestriction: true, isUserFacing: false });
     expect(uploadErrorMessage(hiddenRestriction, '默认错误')).toBe('默认错误');
+  });
+
+  it('stops before sending a config with an ambiguous shared row and reports its location', async () => {
+    const onBatchComplete = vi.fn();
+    const { container } = render(<FileUploader endpoint="/p/P1000/files" meta={{ type: 'testdata' }} onBatchComplete={onBatchComplete} />);
+    const source = 'cases: [&row {hint: 2026-12-27}]\nother: *row';
+    selectFiles(container, [new File([source], 'config.yaml')]);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/config\.yaml.*cases\[0\]\.hint.*\*row/);
+    expect(FakeXMLHttpRequest.requests).toHaveLength(0);
+    expect(onBatchComplete).not.toHaveBeenCalled();
   });
 
   it('does not start upload or trigger onBatchComplete on a pure-rejection batch', async () => {

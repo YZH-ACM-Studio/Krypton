@@ -118,7 +118,7 @@ export {
 export function parseJudgeConfig(yaml: string): { config: JudgeConfig; error?: string } {
   if (!yaml.trim()) return { config: emptyConfig() };
   try {
-    return { config: normalizeConfig(YAML.parse(yaml)) };
+    return { config: normalizeConfig(editableJudgeConfig(yaml).toJS()) };
   } catch (error) {
     return { config: emptyConfig(), error: error instanceof Error ? error.message : String(error) };
   }
@@ -233,22 +233,38 @@ export function emptyConfig(): JudgeConfig {
 /*  Serializing                                                       */
 /* ────────────────────────────────────────────────────────────────── */
 
+function quotedText(value: string) {
+  const text = new YAML.Scalar(value);
+  text.type = YAML.Scalar.QUOTE_DOUBLE;
+  return text;
+}
+
+function filenameField(name: string) {
+  return ambiguousText(name) ? quotedText(name) : name;
+}
+
 function caseFields(c: JudgeCase) {
-  const { hint, ...row } = c;
+  const { hint, input, output, ...row } = c;
   if (row.time === '') delete row.time;
   if (row.memory === '') delete row.memory;
   if (!row.videoUrl) delete row.videoUrl;
-  if (!hint) return row;
-  // The server parses some plain strings as dates or numbers even when the editor reads them as text.
-  const text = new YAML.Scalar(hint);
-  text.type = YAML.Scalar.QUOTE_DOUBLE;
-  return { ...row, hint: text };
+  return {
+    ...row,
+    input: filenameField(input),
+    output: filenameField(output),
+    ...(hint ? { hint: quotedText(hint) } : {}),
+  };
 }
 
 function configFields(config: JudgeConfig): Record<string, unknown> {
   const { type, cases, subtasks, langs, time_limit_rate, memory_limit_rate, ...other } = config;
   const obj: Record<string, unknown> = { ...other };
   for (const key of Object.keys(obj)) if (obj[key] === undefined) delete obj[key];
+  for (const key of ['filename', 'checker', 'interactor', 'user', 'manager'] as const) {
+    const program = config[key];
+    if (typeof program === 'string') obj[key] = filenameField(program);
+    else if (program) obj[key] = { ...program, file: filenameField(program.file) };
+  }
   if (type !== 'default') obj.type = type;
   if (langs?.length) obj.langs = langs;
   if (time_limit_rate && Object.keys(time_limit_rate).length) obj.time_limit_rate = time_limit_rate;
@@ -263,34 +279,153 @@ const timestamp = /^\d{4}-(?:\d{2}-\d{2}|\d\d?-\d\d?(?:[Tt]|[ \t]+)\d\d?:\d{2}:\
 const decimal = /^(?:[+-]?\d[\d_]*(?:\.[\d_]*)?|\.[\d_]+)(?:[eE][+-]?\d+)?$/;
 const baseInteger = /^[+-]?0(?:b[01_]+|o[0-7_]+|x[\da-fA-F_]+)$/;
 
-function ambiguousCaseHints(doc: YAML.Document) {
-  const hints: YAML.Scalar[] = [];
-  function collect(cases: unknown) {
-    if (!YAML.isSeq(cases)) return;
-    for (const row of cases.items) {
-      if (!YAML.isMap(row)) continue;
-      const hint = row.get('hint', true);
-      if (!YAML.isScalar(hint) || hint.type !== YAML.Scalar.PLAIN || hint.tag || typeof hint.value !== 'string') continue;
-      const text = hint.value;
-      if (timestamp.test(text) || (!text.endsWith('_') && (decimal.test(text) || baseInteger.test(text)))) hints.push(hint);
+function ambiguousText(text: string) {
+  return timestamp.test(text) || (!text.endsWith('_') && (decimal.test(text) || baseInteger.test(text)));
+}
+
+function plainAliasValue(text: string) {
+  if (timestamp.test(text)) return text;
+  // Use a number both YAML readers accept, including signed binary and hex limits.
+  const magnitude = Number(text.replace(/^[+-]/, '').replaceAll('_', ''));
+  return Number.isFinite(magnitude) ? String(text.startsWith('-') ? -magnitude : magnitude) : text;
+}
+
+export class JudgeConfigAliasError extends Error {}
+
+function aliasTargets(doc: YAML.Document, previous?: ReadonlyMap<YAML.Alias, YAML.Node>) {
+  const anchors = new Map<string, YAML.Node>();
+  const targets = new Map<YAML.Alias, YAML.Node>();
+  // Bind references in document order. A later anchor can reuse an earlier name.
+  YAML.visit(doc, {
+    Node(_, node) {
+      if (node.anchor) anchors.set(node.anchor, node);
+      if (!YAML.isAlias(node)) return;
+      const target = anchors.get(node.source);
+      if (!target || (previous && previous.get(node) !== target)) {
+        throw new JudgeConfigAliasError(`锚点 &${node.source} 缺失或指向发生变化，请在原始 YAML 中检查引用 *${node.source}。`);
+      }
+      targets.set(node, target);
+    },
+  });
+  return targets;
+}
+
+function hintEdits(doc: YAML.Document, targets: ReadonlyMap<YAML.Alias, YAML.Node>) {
+  const references = new Map<YAML.Node, YAML.Alias[]>();
+  for (const [alias, target] of targets) {
+    const aliases = references.get(target) ?? [];
+    aliases.push(alias);
+    references.set(target, aliases);
+  }
+  const resolve = (node: unknown) => YAML.isAlias(node) ? targets.get(node) : node;
+  const edits = new Map<YAML.Node, string>();
+  const containers = new Map<YAML.Node, string>();
+  // Hydro reads YAML merge keys. Keep the path to an inherited field so
+  // changing it cannot also change the source of a merge outside the cases.
+  function field(map: YAML.YAMLMap, key: string, parents: unknown[], seen?: Set<YAML.YAMLMap>): unknown {
+    if (map.has(key)) return map.get(key, true);
+    if (seen?.has(map) || !map.has('<<')) return;
+    const merge = map.items.find((item) => YAML.isScalar(item.key) && item.key.type === YAML.Scalar.PLAIN && item.key.value === '<<');
+    if (!merge) return;
+    const visited = seen ?? new Set<YAML.YAMLMap>();
+    visited.add(map);
+    const sources = resolve(merge.value);
+    for (const entry of YAML.isSeq(sources) ? sources.items : [merge.value]) {
+      const source = resolve(entry);
+      if (!YAML.isMap(source)) continue;
+      const value = field(source, key, parents, visited);
+      if (value === undefined) continue;
+      parents.push(merge.value, entry);
+      return value;
     }
   }
-  collect(doc.get('cases'));
-  const subtasks = doc.get('subtasks');
-  if (YAML.isSeq(subtasks)) {
-    for (const subtask of subtasks.items) if (YAML.isMap(subtask)) collect(subtask.get('cases'));
+
+  function collect(cases: unknown, path: string, parents: unknown[] = []) {
+    const rows = resolve(cases);
+    if (!YAML.isSeq(rows)) return;
+    for (const [index, entry] of rows.items.entries()) {
+      const row = resolve(entry);
+      if (!YAML.isMap(row)) continue;
+      const ancestry = [...parents, cases, entry];
+      const hint = field(row, 'hint', ancestry);
+      if (!YAML.isScalar(hint) && !YAML.isAlias(hint)) continue;
+      const value = resolve(hint);
+      if (!YAML.isScalar(value) || value.type !== YAML.Scalar.PLAIN || value.tag || typeof value.value !== 'string' || !ambiguousText(value.value)) continue;
+      for (const parent of ancestry) {
+        if (YAML.isAlias(parent) || (YAML.isNode(parent) && references.has(parent))) {
+          containers.set(parent, `${path}[${index}].hint`);
+        }
+      }
+      // A hint alias needs its own string. For a hint anchor, other consumers
+      // must retain the original plain scalar and its server-side type.
+      edits.set(hint, JSON.stringify(value.value));
+      for (const alias of references.get(hint) ?? []) {
+        if (!edits.has(alias)) edits.set(alias, plainAliasValue(value.value));
+      }
+    }
   }
-  return hints;
+  if (!YAML.isMap(doc.contents)) return edits;
+  const flatParents: unknown[] = [];
+  collect(field(doc.contents, 'cases', flatParents), 'cases', flatParents);
+  const groupParents: unknown[] = [];
+  const groups = field(doc.contents, 'subtasks', groupParents);
+  const subtasks = resolve(groups);
+  if (YAML.isSeq(subtasks)) {
+    for (const [index, group] of subtasks.items.entries()) {
+      const subtask = resolve(group);
+      if (!YAML.isMap(subtask)) continue;
+      const parents = [...groupParents, groups, group];
+      collect(field(subtask, 'cases', parents), `subtasks[${index}].cases`, parents);
+    }
+  }
+  // Reusing the same row inside cases is safe. A shared collection outside
+  // cases would implicitly change an unrelated field when its hint is quoted.
+  for (const [alias, target] of targets) {
+    if (containers.has(alias) === containers.has(target)) continue;
+    const path = containers.get(alias) ?? containers.get(target);
+    throw new TypeError(`${path} 与 *${alias.source} 共用一组配置，请展开该别名或给提示单独加引号。`);
+  }
+  return edits;
+}
+
+function readDocument(source: string) {
+  const doc = YAML.parseDocument(source);
+  if (doc.errors.length) throw doc.errors[0];
+  return doc;
 }
 
 export function prepareJudgeConfigUpload(source: string): string {
-  const doc = YAML.parseDocument(source);
-  if (doc.errors.length) throw doc.errors[0];
+  return prepareSource(source, readDocument(source));
+}
+
+export async function prepareJudgeConfigFile(file: File): Promise<File> {
+  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+      else reject(new Error('无法读取评测配置文件。'));
+    };
+    reader.readAsArrayBuffer(file);
+  });
+  const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const submitted = prepareJudgeConfigUpload(source);
+  return submitted === source ? file : new File([submitted], file.name, { type: file.type, lastModified: file.lastModified });
+}
+
+function editableJudgeConfig(source: string) {
+  const doc = readDocument(source);
+  const prepared = prepareSource(source, doc);
+  return source === prepared ? doc : readDocument(prepared);
+}
+
+function prepareSource(source: string, doc: YAML.Document) {
   // Raw YAML keeps its original spacing, comments, line endings and unedited fields.
-  const edits = ambiguousCaseHints(doc).map((hint) => {
-    if (!hint.range) throw new Error('无法定位测试点提示在评测配置中的位置。');
-    const [start, end] = hint.range;
-    return { start, end, text: JSON.stringify(hint.value) };
+  const targets = source.includes('*') ? aliasTargets(doc) : new Map<YAML.Alias, YAML.Node>();
+  const edits = Array.from(hintEdits(doc, targets), ([node, text]) => {
+    if (!node.range) throw new Error('无法定位测试点提示在评测配置中的位置。');
+    const [start, end] = node.range;
+    return { start, end, text };
   });
   let offset = 0;
   let result = '';
@@ -308,15 +443,15 @@ export function serializeJudgeConfig(config: JudgeConfig, opts?: { preserveSourc
   }
 
   // Compare the form projections so implied defaults and untouched YAML nodes keep their original representation.
-  const doc = YAML.parseDocument(opts.preserveSource);
-  if (doc.errors.length) throw doc.errors[0];
+  const doc = editableJudgeConfig(opts.preserveSource);
   const before = configFields(normalizeConfig(doc.toJS()));
+  const aliases = opts.preserveSource.includes('*') ? aliasTargets(doc) : null;
   for (const key of new Set([...Object.keys(before), ...Object.keys(fields)])) {
     if (JSON.stringify(before[key]) === JSON.stringify(fields[key])) continue;
     if (Object.hasOwn(fields, key)) doc.set(key, fields[key]);
     else doc.delete(key);
   }
-  for (const hint of ambiguousCaseHints(doc)) hint.type = YAML.Scalar.QUOTE_DOUBLE;
+  if (aliases?.size) aliasTargets(doc, aliases);
   return doc.toString();
 }
 

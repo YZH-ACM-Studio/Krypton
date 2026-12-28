@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import { examServerClock } from '@/lib/exam-server-clock';
-import { codeDraftScope, saveEndCodeDrafts } from '@/pages/set-workspace/end-save';
+import { codeDraftScope, readEndCodeDrafts, rememberEndCode, saveEndCodeDrafts } from '@/pages/set-workspace/end-save';
 import { parseSetWorkspace, sectionHref } from '@/pages/set-workspace/model';
 import { ProgramProblemPage } from '@/pages/set-workspace/program-page';
 import type {
@@ -566,6 +566,118 @@ describe('program problem page', () => {
     expect(shows('后受理的截止作答')).toBe(true);
   });
 
+  it.each(['2026-10-18T06:01:00.100Z', undefined])('breaks an acceptance tie at %s by request order despite a larger delayed deadline ID', async (setAcceptedAt) => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const ws = deadlinePaper(current);
+    const automatic = '656f10000000000000000002';
+    const manual = '656f10000000000000000001';
+    const record = { contest: TID, setRoundId: 'round-2', pid: current.pid, status: 2, setAcceptedAt };
+    const records = [{ ...record, _id: manual }];
+    transport.postJson.mockResolvedValue({ rid: manual });
+    transport.getJson.mockImplementation(async (url) => url.includes('/record?')
+      ? { rdocs: transport.postJson.mock.calls.length ? [...records] : [] }
+      : { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(manual) ? '手动作答' : '自动作答' } } });
+    const completeDeadline = await submitWhileDeadlinePending(ws, current);
+    expect(shows('手动作答')).toBe(true);
+    records.unshift({ ...record, _id: automatic });
+    await completeDeadline(automatic);
+    expect(shows('手动作答')).toBe(true);
+    expect(transport.getJson.mock.calls.some(([url]) => url.includes(automatic))).toBe(false);
+    expect(screen.getAllByRole('link', { name: '详情' })[0]).toHaveAttribute('href', ws.urls.recordDetail.replace('__RID__', manual));
+  });
+
+  it('restores the later accepted score-only compiled fill after a delayed deadline receipt and on reopening', async () => {
+    const current = item(1001, { kind: 'program_fill', feedback: { score: true, verdict: false, details: false } });
+    const ws = { ...deadlinePaper(current), groups: [groupOf('program_fill', '程序填空题', [current], 5)] };
+    const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'compile', template: {
+      lang: 'py.py3', surface: [{ type: 'region', id: 'expr', title: '表达式' }],
+    } });
+    const automatic = '656f10000000000000000001';
+    const manual = '656f10000000000000000002';
+    const record = { contest: TID, setRoundId: 'round-2', pid: current.pid, judging: false };
+    const records = [{ ...record, _id: manual, setAcceptedAt: '2026-10-18T06:01:00.100Z' }];
+    const canceled = { ...record, _id: '656f10000000000000000003', setAcceptedAt: '2026-10-18T06:01:00.300Z', workspaceExcluded: true };
+    transport.postJson.mockResolvedValue({ rid: manual });
+    transport.getJson.mockImplementation(async (url) => url.includes('/record?')
+      ? { rdocs: transport.postJson.mock.calls.length ? [canceled, ...records] : [] }
+      : { rdoc: { judging: false, score: url.includes(automatic) ? 80 : 40 } });
+    const problems = new Map([[1001, problem]]);
+    const view = mount(ws, current, problems);
+    const input = screen.getByRole('textbox', { name: '表达式' });
+    fireEvent.change(input, { target: { value: '1' } });
+    const receipt = Promise.withResolvers<{ rid: string }>();
+    const pending = saveEndCodeDrafts(ws, bootstrap(), () => receipt.promise);
+    fireEvent.change(input, { target: { value: '2' } });
+    await act(async () => clickSubmit());
+    expect(shows('得分 10 / 25')).toBe(true);
+    records.unshift({ ...record, _id: automatic, setAcceptedAt: '2026-10-18T06:01:00.200Z' });
+    await act(async () => {
+      receipt.resolve({ rid: automatic });
+      await pending;
+    });
+    expect(shows('得分 20 / 25')).toBe(true);
+    view.unmount();
+    await act(async () => { mount(ws, { ...current, state: 'submitted', submits: 2 }, problems); });
+    expect(shows('得分 20 / 25')).toBe(true);
+    expect(shows('待评测')).toBe(false);
+    expect(shows('Accepted')).toBe(false);
+    expect(screen.queryByRole('link', { name: '详情' })).toBeNull();
+    expect(transport.getJson.mock.calls.some(([url]) => url.includes(canceled._id))).toBe(false);
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes score-only history when the server opens verdicts without changing the round', async () => {
+    const scoreOnly = { score: true, verdict: false, details: false };
+    const current = item(1001, { submits: 1, state: 'submitted', feedback: scoreOnly, feedbackOnRelease: true });
+    const ws = deadlinePaper(current);
+    ws.urls.draftList = `/paper/${TID}/round/answers`;
+    const record = { _id: '656f10000000000000000001', contest: TID, setRoundId: 'round-2', pid: current.pid, score: 80 };
+    let visible = false;
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('feedbackPid=')) {
+        return {
+          pid: current.pid, roundId: record.setRoundId, feedback: visible ? { ...scoreOnly, verdict: true } : scoreOnly,
+        };
+      }
+      const rdoc = { ...record, ...(visible ? { status: 1 } : { judging: false }) };
+      return url.includes('/record?') ? { rdocs: [rdoc] } : { rdoc };
+    });
+    await act(async () => { mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]])); });
+    expect(shows('得分 20 / 25')).toBe(true);
+    expect(screen.queryByRole('link', { name: '详情' })).toBeNull();
+    visible = true;
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    const historyRow = screen.getByRole('link', { name: '详情' }).closest('tr');
+    expect(historyRow?.querySelector('[data-status="1"]')).toBeInTheDocument();
+  });
+
+  it('requests legacy homework by acceptance time when the last accepted ID falls on the next ID page', async () => {
+    const current = item(1001, { submits: 3 });
+    const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
+    const record = { contest: TID, pid: current.pid, status: 2 };
+    const latest = '656f10000000000000000001';
+    const byId = [
+      { ...record, _id: '656f10020000000000000003', setAcceptedAt: '2023-12-05T11:56:50.100Z' },
+      { ...record, _id: '656f10010000000000000002', setAcceptedAt: '2023-12-05T11:56:49.200Z' },
+      { ...record, _id: latest, setAcceptedAt: '2023-12-05T11:56:51.300Z' },
+    ];
+    transport.getJson.mockImplementation(async (url) => {
+      if (!url.includes('/record?')) {
+        return { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(latest) ? '最后受理' : '较早受理' } } };
+      }
+      const params = new URL(url, window.location.origin).searchParams;
+      const page = Number(params.get('page') ?? '1');
+      const rows = params.get('workspaceHistory') === '1'
+        ? [...byId].sort((a, b) => Date.parse(b.setAcceptedAt) - Date.parse(a.setAcceptedAt)) : byId;
+      return { page, pageSize: 2, rdocs: rows.slice((page - 1) * 2, page * 2) };
+    });
+    await act(async () => { mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]])); });
+    expect(shows('最后受理')).toBe(true);
+    expect(transport.getJson.mock.calls.map(([url]) => url)).toEqual([
+      expect.stringContaining('pid=1001'), ws.urls.recordDetail.replace('__RID__', latest),
+    ]);
+  });
+
   it('restores a newer accepted record when the last local receipt is already past the first complete page', async () => {
     const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
     const ws = workspace({
@@ -791,7 +903,7 @@ describe('program problem page', () => {
   it('shows score-only feedback without requiring or displaying a verdict', async () => {
       const current = item(1001, { feedback: { score: true, verdict: false, details: false } });
     const ws = workspace({ groups: [groupOf('programming', '编程题', [current], 7)] });
-    transport.getJson.mockResolvedValue({ rdoc: { score: 80, judging: false } });
+    transport.getJson.mockImplementation(async (url) => url.includes('/record?') ? { rdocs: [] } : { rdoc: { score: 80, judging: false } });
     seedCode(ws, 1001);
     mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
     clickSubmit();
@@ -807,7 +919,7 @@ describe('program problem page', () => {
       groups: [groupOf('program_fill', '程序填空题', [current], 5)], urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
     });
     const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'compile', template: { lang: 'py.py3', surface: [{ type: 'code', code: 'print(' }, { type: 'region', id: 'expr', title: '表达式' }, { type: 'code', code: ')' }] } });
-    transport.getJson.mockResolvedValue({ rdoc: { score: 80, judging: false } });
+    transport.getJson.mockImplementation(async (url) => url.includes('/record?') ? { rdocs: [] } : { rdoc: { score: 80, judging: false } });
     mount(ws, current, new Map([[1001, problem]]));
     fireEvent.change(screen.getByRole('textbox', { name: '表达式' }), { target: { value: '2' } });
     clickSubmit();
@@ -917,6 +1029,76 @@ describe('program problem page', () => {
     await automatic;
     await act(async () => clickSubmit());
     expect(jsonCalls()[2].body).toEqual(next);
+  });
+
+  it.each(['pending', 'confirmed'] as const)('skips a queued deadline snapshot after a newer manual submission is %s', async (state) => {
+    const current = item(1002);
+    const ws = deadlinePaper(current);
+    ws.groups[0].items.unshift(item(1001));
+    const owner = bootstrap();
+    rememberEndCode(ws, owner, 1001, 'first problem', 'cc.cc17');
+    mount(ws, current, new Map([[1002, problemOf(1002, STATEMENT)]]));
+    act(() => replaceEditor('old snapshot'));
+    const first = Promise.withResolvers<{ rid: string }>();
+    const post = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue({ rid: 'stale' });
+    const saving = saveEndCodeDrafts(ws, owner, post);
+    expect(post).toHaveBeenCalledWith(`/paper/${TID}/submit-code/1001`, expect.objectContaining({ code: 'first problem' }), expect.any(String));
+
+    const manual = Promise.withResolvers<{ rid: string }>();
+    transport.postJson.mockReturnValueOnce(manual.promise);
+    act(() => replaceEditor(CODE));
+    await act(async () => clickSubmit());
+    expect(jsonCalls().map(({ path, body }) => [path, body.code])).toEqual([[`/paper/${TID}/submit-code/1002`, CODE]]);
+    if (state === 'confirmed') {
+      await act(async () => manual.resolve({ rid: RID }));
+      act(() => replaceEditor('unsaved after confirmation'));
+    }
+    await act(async () => {
+      first.resolve({ rid: 'first' });
+      await saving;
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(readEndCodeDrafts(ws, owner)).toEqual([expect.objectContaining({
+      pid: 1002,
+      code: state === 'confirmed' ? 'unsaved after confirmation' : CODE,
+    })]);
+    if (state === 'pending') await act(async () => manual.resolve({ rid: RID }));
+  });
+
+  it('isolates local code and language across legacy paper attempts that draw the same problem', async () => {
+    const user = userEvent.setup();
+    const current = item(1001);
+    const problems = new Map([[1001, problemOf(1001, STATEMENT)]]);
+    const first = paperProgram(current);
+    first.window.startAt = '2026-10-18T06:00:00.000Z';
+    first.examJournalAfter = '656f10000000000000000001';
+    const second = {
+      ...first,
+      window: { ...first.window, startAt: '2026-10-18T08:00:00.000Z' },
+      paper: { ...paperFacts(), attemptsUsed: 1 },
+      examJournalAfter: '656f10000000000000000002',
+    };
+    const original = mount(first, current, problems);
+    await openLanguages(user);
+    await user.click(screen.getByRole('button', { name: /Python \(py3\)/ }));
+    act(() => replaceEditor('print(123)'));
+    original.unmount();
+
+    const retake = mount(second, current, problems);
+    expect(document.querySelector('.cm-content')).not.toHaveTextContent('print(123)');
+    expect(languageTrigger()).toHaveTextContent('C++17');
+    act(() => replaceEditor(CODE));
+    retake.unmount();
+
+    const restored = mount(first, current, problems);
+    expect(document.querySelector('.cm-content')).toHaveTextContent('print(123)');
+    expect(languageTrigger()).toHaveTextContent('Python');
+    restored.unmount();
+    mount(second, current, problems);
+    expect(document.querySelector('.cm-content')).toHaveTextContent(CODE);
+    expect(languageTrigger()).toHaveTextContent('C++17');
+    expect(transport.postForm).not.toHaveBeenCalled();
+    expect(transport.postJson).not.toHaveBeenCalled();
   });
 
   it('restores code only in its own domain, account, set, round and problem', async () => {

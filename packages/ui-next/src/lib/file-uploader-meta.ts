@@ -6,3 +6,7 @@
 export function fileUploaderAllowedMetaFields(meta?: Record<string, string>): string[] {
   return [...new Set(['operation', 'filename', ...Object.keys(meta || {})])];
 }
+
+export function isConfigYamlFilename(filename: string): boolean {
+  return /^config\.ya?ml$/i.test(filename.trim());
+}

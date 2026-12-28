@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import fs from 'fs-extra';
 import { ObjectId } from 'mongodb';
+import superagent from 'superagent';
 import { STATUS } from '@hydrooj/common';
 import { extractZip, pipeRequest } from '@hydrooj/utils/lib/utils';
 
@@ -937,13 +940,71 @@ describe('Wave 0 OJ infra fixes', () => {
     });
 
     describe('13. framework/utils pipeRequest and extractZip hardening', () => {
+        async function downloadFixture(t: TestContext, status = 200) {
+            const server = createServer((_request, response) => {
+                response.writeHead(status, { 'Content-Type': 'application/octet-stream', 'Content-Length': 7 });
+                response.write('abc');
+                const lateBody = setTimeout(() => response.end('defg'), 600);
+                response.once('close', () => clearTimeout(lateBody));
+            });
+            server.listen(0, '127.0.0.1');
+            await once(server, 'listening');
+            t.after(async () => {
+                server.close();
+                server.closeAllConnections();
+                await once(server, 'close');
+            });
+            const address = server.address();
+            assert.ok(address && typeof address === 'object');
+            const req = superagent.get(`http://127.0.0.1:${address.port}/data.bin`);
+            const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave0-stream-'));
+            t.after(() => fs.remove(tmpDir));
+            const target = path.join(tmpDir, 'data.bin');
+            const output = fs.createWriteStream(target);
+            return { req, server, output, target };
+        }
+
+        it('pipeRequest writes both chunks of a binary response within the deadline', async (t) => {
+            const { req, output, target } = await downloadFixture(t);
+            await pipeRequest(req, output, 2000, 'data.bin');
+            assert.equal(await fs.readFile(target, 'utf8'), 'abcdefg');
+        });
+
+        it('pipeRequest keeps the deadline after headers when a binary response stalls', async (t) => {
+            const { req, output, target } = await downloadFixture(t);
+            await assert.rejects(pipeRequest(req, output, 200, 'data.bin'), /DownloadTimedout\(data\.bin,/);
+            assert.equal(output.bytesWritten, 3);
+            assert.equal(output.closed, true);
+            assert.ok('destroyed' in req.req && req.req.destroyed);
+            assert.equal(await fs.pathExists(target), false);
+        });
+
+        it('pipeRequest handles an interrupted SuperAgent response once across both streams', async (t) => {
+            const warning = t.mock.method(console, 'warn');
+            const { req, server, output, target } = await downloadFixture(t);
+            req.once('response', (resp: superagent.Response) => resp.once('data', () => server.closeAllConnections()));
+            await assert.rejects(pipeRequest(req, output, 2000, 'data.bin'), /DownloadError\(data\.bin, aborted\)/);
+            assert.equal(warning.mock.callCount(), 0);
+            assert.equal(output.closed, true);
+            assert.equal(await fs.pathExists(target), false);
+        });
+
+        it('pipeRequest rejects an HTTP error once even when the server is still sending a body', async (t) => {
+            const warning = t.mock.method(console, 'warn');
+            const { req, output, target } = await downloadFixture(t, 403);
+            await assert.rejects(pipeRequest(req, output, 2000, 'data.bin'), /DownloadError\(data\.bin, 403\)/);
+            assert.equal(warning.mock.callCount(), 0);
+            assert.equal(output.bytesWritten, 0);
+            assert.equal(await fs.pathExists(target), false);
+        });
+
         it('pipeRequest avoids NaN timeout when omitted, handles w error, destroys streams, and cleans partial file', async () => {
             const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave0-pipe-'));
             try {
                 // Omitted timeout must not pass NaN.
                 let seenTimeout: any = null;
                 const okPath = path.join(tmpDir, 'ok.bin');
-                const okReq: any = {
+                const okReq: any = Object.assign(new EventEmitter(), {
                     buffer() {
                         return okReq;
                     },
@@ -958,7 +1019,7 @@ describe('Wave 0 OJ infra fixes', () => {
                         resp.end('hello');
                         return Promise.resolve();
                     },
-                };
+                });
                 await pipeRequest(okReq, fs.createWriteStream(okPath), undefined, 'ok.bin');
                 assert.equal(Number.isNaN(seenTimeout.response), false);
                 assert.equal(Number.isNaN(seenTimeout.deadline), false);
@@ -970,7 +1031,7 @@ describe('Wave 0 OJ infra fixes', () => {
                 let resumed = false;
                 denied.once('resume', () => { resumed = true; });
                 okReq.parse = (parse: (resp: typeof denied, cb: (err: Error) => void) => void) => {
-                    parse(denied, (err) => assert.equal(err.message, '403'));
+                    parse(denied, () => assert.fail('unbuffered HTTP errors must not call the parser callback again'));
                     return Promise.resolve();
                 };
                 await assert.rejects(() => pipeRequest(okReq, fs.createWriteStream(deniedPath), 5000, 'denied.bin'), /DownloadError\(denied\.bin, 403\)/);
@@ -980,8 +1041,8 @@ describe('Wave 0 OJ infra fixes', () => {
                 // Mid-stream error destroys both streams and removes the partial file.
                 const failPath = path.join(tmpDir, 'partial.bin');
                 let respDestroyed = false;
-                let aborted = false;
-                const failReq: any = {
+                let abortCount = 0;
+                const failReq: any = Object.assign(new EventEmitter(), {
                     buffer() {
                         return failReq;
                     },
@@ -989,7 +1050,7 @@ describe('Wave 0 OJ infra fixes', () => {
                         return failReq;
                     },
                     abort() {
-                        aborted = true;
+                        abortCount++;
                     },
                     parse(fn: Function) {
                         const resp: any = new PassThrough();
@@ -1004,17 +1065,17 @@ describe('Wave 0 OJ infra fixes', () => {
                         setImmediate(() => resp.emit('error', new Error('socket reset')));
                         return new Promise(() => {});
                     },
-                };
+                });
                 const w = fs.createWriteStream(failPath);
                 await assert.rejects(() => pipeRequest(failReq, w, 5000, 'partial.bin'), /DownloadError\(partial\.bin, socket reset\)/);
                 assert.equal(respDestroyed, true);
-                assert.equal(aborted, true);
+                assert.equal(abortCount, 1);
                 assert.equal(w.destroyed, true);
                 assert.equal(await fs.pathExists(failPath), false, 'partial file must be removed on failure');
 
                 // A write error rejects without an unhandled error event.
                 const badPath = path.join(tmpDir, 'nonexistent-dir', 'file.bin');
-                const errReq: any = {
+                const errReq: any = Object.assign(new EventEmitter(), {
                     buffer() {
                         return errReq;
                     },
@@ -1025,7 +1086,7 @@ describe('Wave 0 OJ infra fixes', () => {
                     parse() {
                         return new Promise(() => {});
                     },
-                };
+                });
                 await assert.rejects(() => pipeRequest(errReq, fs.createWriteStream(badPath), 5000, 'bad.bin'), /DownloadError/);
             } finally {
                 await fs.remove(tmpDir);

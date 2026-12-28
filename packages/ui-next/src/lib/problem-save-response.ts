@@ -82,9 +82,9 @@ export async function readStatementImageUpload(response: Response, filename: str
 }
 
 /** Validate config.yaml upload instead of treating an arbitrary same-origin 2xx as success. */
-export async function readProblemConfigUploadSuccess(response: Response): Promise<void> {
+export async function readProblemConfigUploadSuccess(response: Response, filename = 'config.yaml'): Promise<void> {
   const body = await readExplicitJsonSuccess(response);
-  if (body.operation !== 'upload_file' || body.type !== 'testdata' || body.filename !== 'config.yaml') {
+  if (body.operation !== 'upload_file' || body.type !== 'testdata' || body.filename !== filename) {
     throw new Error('评测配置保存响应与请求不一致');
   }
 }

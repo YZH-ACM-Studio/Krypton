@@ -7,7 +7,10 @@ interface DraftOwner {
 }
 
 export function codeDraftScope(ws: SetWorkspace, owner: DraftOwner): string {
-  return JSON.stringify([owner.domain.id, owner.user.id, ws.tid, ws.officialRound?.id ?? null, isContestPostPractice(ws)]);
+  const round = ws.kind === 'paper' && ws.officialRound === undefined && !ws.practice
+    ? ['exam', ws.examJournalAfter ?? null, ws.window.startAt]
+    : ws.officialRound?.id ?? null;
+  return JSON.stringify([owner.domain.id, owner.user.id, ws.tid, round, isContestPostPractice(ws)]);
 }
 
 export interface EndCodeDraft {
@@ -249,11 +252,10 @@ function writeDrafts(scope: string, rows: EndCodeDraft[], warn?: CacheWarning) {
 
 export function rememberEndCode(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string): string | undefined {
   if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.action.canSubmit) return;
-  return rememberCodeSubmission(ws, owner, pid, code, lang);
+  return storeCodeDraft(ws, owner, pid, code, lang);
 }
 
-// A manual retry and the optional deadline save share one request until its record is acknowledged.
-export function rememberCodeSubmission(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string, warn?: CacheWarning): string {
+function storeCodeDraft(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string, warn?: CacheWarning): string {
   const rows = readEndCodeDrafts(ws, owner, warn);
   const prior = rows.find((row) => row.pid === pid);
   const scope = key(ws, owner);
@@ -262,12 +264,32 @@ export function rememberCodeSubmission(ws: SetWorkspace, owner: DraftOwner, pid:
   return draft.autoSaveId;
 }
 
+// Keep the trigger-time contents fixed. Only a submission or receipt can retire a queued draft.
+const deadlineBatches = new Set<{ scope: string; queued: Map<number, EndCodeDraft> }>();
+
+function removeQueuedCode(scope: string, pid: number, matches: (operationId: string) => boolean) {
+  for (const batch of deadlineBatches) {
+    if (batch.scope !== scope) continue;
+    const row = batch.queued.get(pid);
+    if (row && matches(row.autoSaveId)) batch.queued.delete(pid);
+  }
+}
+
+// A manual retry and the optional deadline save share one request until its record is acknowledged.
+export function rememberCodeSubmission(ws: SetWorkspace, owner: DraftOwner, pid: number, code: string, lang: string, warn?: CacheWarning): string {
+  const operationId = storeCodeDraft(ws, owner, pid, code, lang, warn);
+  removeQueuedCode(key(ws, owner), pid, (queuedId) => queuedId !== operationId);
+  return operationId;
+}
+
 export function acknowledgeCodeSubmission(ws: SetWorkspace, owner: DraftOwner, pid: number, operationId: string, warn: CacheWarning = (cause) => {
   console.error('Failed to clear submitted code from session storage', { tid: ws.tid, pid, cause });
 }) {
+  const scope = key(ws, owner);
+  removeQueuedCode(scope, pid, (queuedId) => queuedId === operationId);
   const rows = readEndCodeDrafts(ws, owner, warn);
   if (!rows.some((row) => row.pid === pid && row.autoSaveId === operationId)) return;
-  writeDrafts(key(ws, owner), rows.filter((row) => row.pid !== pid), warn);
+  writeDrafts(scope, rows.filter((row) => row.pid !== pid), warn);
 }
 
 export function endSaveDue(ws: SetWorkspace, now: number): boolean {
@@ -297,33 +319,40 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
   if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !ws.urls.submitCode) return;
   const visible = new Map(ws.groups.flatMap((group) => group.items.map((item) => [item.pid, item] as const)));
   const failures: Error[] = [];
-  for (const row of readEndCodeDrafts(ws, owner)) {
-    try {
-      const item = visible.get(row.pid);
-      if (!item) throw new Error('代码草稿不属于当前试卷，请刷新核对。');
-      if (item.excluded) continue;
-      let filled = row.code.trim().length > 0;
-      if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
-        const regions: unknown = JSON.parse(row.code);
-        if (!regions || typeof regions !== 'object' || Array.isArray(regions) || Object.values(regions).some((value) => typeof value !== 'string')) { throw new Error('代码作答区格式无效。'); }
-        filled = Object.values(regions).some((value: string) => value.trim().length > 0);
-      }
-      if (!filled) {
+  const queued = new Map(readEndCodeDrafts(ws, owner).map((row) => [row.pid, row]));
+  const batch = { scope: key(ws, owner), queued };
+  deadlineBatches.add(batch);
+  try {
+    for (const row of queued.values()) {
+      try {
+        const item = visible.get(row.pid);
+        if (!item) throw new Error('代码草稿不属于当前试卷，请刷新核对。');
+        if (item.excluded) continue;
+        let filled = row.code.trim().length > 0;
+        if (filled && (item.kind === 'function' || item.kind === 'program_fill')) {
+          const regions: unknown = JSON.parse(row.code);
+          if (!regions || typeof regions !== 'object' || Array.isArray(regions) || Object.values(regions).some((value) => typeof value !== 'string')) { throw new Error('代码作答区格式无效。'); }
+          filled = Object.values(regions).some((value: string) => value.trim().length > 0);
+        }
+        if (!filled) {
+          acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
+          continue;
+        }
+        const sequence = nextCodeSubmissionSequence();
+        const result = await post(
+          ws.urls.submitCode.replace('__PID__', encodeURIComponent(String(row.pid))),
+          { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
+          '结束前保存代码失败。',
+        );
+        if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
         acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
-        continue;
+        for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid, sequence);
+      } catch (cause) {
+        failures.push(cause instanceof Error ? cause : new Error(String(cause || '结束前保存代码失败。'), { cause }));
       }
-      const sequence = nextCodeSubmissionSequence();
-      const result = await post(
-        ws.urls.submitCode.replace('__PID__', encodeURIComponent(String(row.pid))),
-        { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
-        '结束前保存代码失败。',
-      );
-      if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
-      acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
-      for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid, sequence);
-    } catch (cause) {
-      failures.push(cause instanceof Error ? cause : new Error(String(cause || '结束前保存代码失败。'), { cause }));
     }
+  } finally {
+    deadlineBatches.delete(batch);
   }
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) {

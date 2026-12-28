@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { isConfigYamlFilename } from '@/lib/file-uploader-meta';
+import { readProblemConfigUploadSuccess } from '@/lib/problem-save-response';
 
 interface ProblemFile {
   name?: string;
@@ -41,12 +43,14 @@ export function ProblemTestdataFileDialog({
   file,
   problemUrl,
   onClose,
+  onConfigSaved,
   confirmWrite,
   readOnly = false,
 }: {
   file: ProblemFile;
   problemUrl: string;
   onClose: () => void;
+  onConfigSaved?: (filename: string) => void;
   confirmWrite?: (action: string, operation: ProblemDataWriteOperation) => Promise<ProblemDataWriteConfirmationResult>;
   readOnly?: boolean;
 }) {
@@ -126,12 +130,14 @@ export function ProblemTestdataFileDialog({
     setSaving(true);
     setSaveNotice(null);
     try {
+      const configFile = isConfigYamlFilename(filename);
+      const submitted = configFile ? (await import('@/lib/judge-config')).prepareJudgeConfigUpload(content) : content;
       const form = new FormData();
       form.append('operation', 'upload_file');
       form.append('type', 'testdata');
       form.append('filename', filename);
       if (typeof confirmation === 'string') form.append('activeContainerConfirmation', confirmation);
-      form.append('file', new Blob([content], { type: 'text/plain' }), filename);
+      form.append('file', new Blob([submitted], { type: 'text/plain' }), filename);
       const response = await fetchHydroResponse(
         `${problemUrl}/files`,
         {
@@ -145,7 +151,12 @@ export function ProblemTestdataFileDialog({
       if (!response.ok && !response.redirected) {
         throw new Error(await readHydroResponseError(response, '保存失败'));
       }
-      setOriginalContent(content);
+      if (configFile) {
+        await readProblemConfigUploadSuccess(response, filename);
+        onConfigSaved?.(filename);
+      }
+      setOriginalContent(submitted);
+      setContent((draft) => draft === content ? submitted : draft);
       setSaveNotice({ text: '已保存', tone: 'success' });
       window.setTimeout(() => setSaveNotice(null), 1500);
     } catch (error) {
@@ -154,7 +165,7 @@ export function ProblemTestdataFileDialog({
     } finally {
       setSaving(false);
     }
-  }, [confirmWrite, content, filename, problemUrl, readOnly]);
+  }, [confirmWrite, content, filename, onConfigSaved, problemUrl, readOnly]);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -224,7 +235,7 @@ export function ProblemTestdataFileDialog({
             ) : null}
             {saveNotice ? (
               <p role={saveNotice.tone === 'danger' ? 'alert' : 'status'} className={saveNotice.tone === 'danger' ? 'text-xs text-danger-fg' : 'text-xs text-success-fg'}>
-                {saveNotice.text}
+                {saveNotice.tone === 'success' && dirty ? '提交时的版本已保存，当前修改尚未保存' : saveNotice.text}
               </p>
             ) : null}
           </div>

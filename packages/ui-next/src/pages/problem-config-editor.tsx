@@ -72,12 +72,14 @@ import {
 } from '@/components/problem-data-write-guard';
 import { useUnsavedChangesGuard } from '@/components/unsaved-changes-guard';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
+import { isConfigYamlFilename } from '@/lib/file-uploader-meta';
 import { COMMON_LANG_OPTIONS as PRESET_LANG_OPTIONS, type LangOption, resolveLangs } from '@/lib/multi-select-presets';
 import { readProblemConfigUploadSuccess } from '@/lib/problem-save-response';
 import '@/lib/bootstrap';
 import '@/lib/format';
 import {
   JudgeConfig,
+  JudgeConfigAliasError,
   JudgeProgram,
   JudgeCase,
   JudgeSubtask,
@@ -141,11 +143,6 @@ const CHECKER_OPTIONS: { value: CheckerType; label: string; desc: string }[] = [
 
 /** All checker types that require a `checker:` file path in the YAML. */
 const CHECKER_TYPES_NEEDING_FILE: CheckerType[] = ['lemon', 'syzoj', 'testlib', 'custom'];
-
-function isConfigYamlFilename(filename: string): boolean {
-  const lower = filename.trim().toLowerCase();
-  return lower === 'config.yaml' || lower === 'config.yml';
-}
 
 function parseUploadedTestdata(body?: Record<string, unknown>): ProblemFileEntry[] | null {
   const raw = body?.testdata;
@@ -262,7 +259,12 @@ export function ProblemConfigEditor({
     setSaveMsg(null);
     setDraft((previous) => {
       const next = mut(previous.config);
-      return { config: next, yaml: serializeJudgeConfig(next, { preserveSource: previous.yaml }) };
+      try {
+        return { config: next, yaml: serializeJudgeConfig(next, { preserveSource: previous.yaml }) };
+      } catch (error) {
+        if (!(error instanceof JudgeConfigAliasError)) throw error;
+        return { ...previous, error: error.message };
+      }
     });
   }, [readOnly]);
 
@@ -627,6 +629,7 @@ export function ProblemConfigEditor({
             file={editingFile}
             problemUrl={problemUrl}
             onClose={() => setEditingFile(null)}
+            onConfigSaved={setConfigOverwrittenFile}
             confirmWrite={dataGuard.confirm}
             readOnly={readOnly}
           />

@@ -1,5 +1,5 @@
 import { act, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import { RecordsPage } from '../src/pages/records';
 
@@ -10,15 +10,18 @@ function record(pid: number, score = 0) {
 }
 
 function showRecords(page: number, pids: number[]) {
-  let send: (data: string) => void;
-  vi.stubGlobal('WebSocket', class {
+  const sockets: ListSocket[] = [];
+  class ListSocket {
+    onopen?: () => void;
+    onclose?: (event: { code: number }) => void;
     onmessage?: (event: { data: string }) => void;
-    constructor() {
-      send = (data) => this.onmessage?.({ data });
-    }
+    send = vi.fn<(message: string) => void>();
+    constructor() { sockets.push(this); }
 
     close() {}
-  });
+  }
+  vi.stubGlobal('WebSocket', ListSocket);
+  const send = (data: string) => sockets[sockets.length - 1].onmessage?.({ data });
   const bootstrap: KryptonBootstrap = {
     appName: 'Krypton', siteName: 'Krypton OJ', locale: 'zh-CN', theme: 'light', generatedAt: '2026-11-11T01:35:00.000Z',
     user: { id: 7, name: 'student', signedIn: true } as KryptonBootstrap['user'],
@@ -32,6 +35,7 @@ function showRecords(page: number, pids: number[]) {
   };
   const { container } = render(<BootstrapProvider bootstrap={bootstrap}><RecordsPage /></BootstrapProvider>);
   return {
+    sockets,
     snapshot: (rdoc: Record<string, unknown>) => act(() => send(JSON.stringify({ rdoc, recordScoreAction: null }))),
     push: (pid: number, score = 0, manage = false) => act(() => send(JSON.stringify({
       rdoc: record(pid, score),
@@ -42,6 +46,33 @@ function showRecords(page: number, pids: number[]) {
 }
 
 describe('record list live pagination', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('recovers the current page after a policy reconnect without waiting for another judging event', () => {
+    vi.useFakeTimers();
+    const { sockets, push, snapshot, visible } = showRecords(1, [10, 9, 8]);
+    sockets[0].onopen?.();
+    expect(JSON.parse(sockets[0].send.mock.calls[0][0])).toEqual({ rids: [10, 9, 8].map((pid) => record(pid)._id) });
+    push(11, 78, true);
+    expect(visible()).toEqual([11, 10, 9]);
+    expect(screen.getByText('78')).toBeVisible();
+    act(() => sockets[0].onclose?.({ code: 1013 }));
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(sockets).toHaveLength(2);
+    sockets[1].onopen?.();
+    expect(sockets[1].send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sockets[1].send.mock.calls[0][0])).toEqual({ rids: [11, 10, 9].map((pid) => record(pid)._id) });
+    for (const pid of [11, 10, 9]) snapshot({ _id: record(pid)._id, pid, uid: 7, lang: 'c' });
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({ rdoc: record(11, 78) }) }));
+    expect(visible()).toEqual([11, 10, 9]);
+    expect(screen.queryByText('78')).toBeNull();
+    expect(screen.queryByText('管理')).toBeNull();
+    expect(screen.queryByTitle('Accepted')).toBeNull();
+  });
+
   it('removes withdrawn verdict, score and resource measurements on the next live list snapshot', () => {
     const { snapshot, visible } = showRecords(1, [10]);
     const row = record(10, 78);
@@ -85,12 +116,14 @@ describe('record list live pagination', () => {
   });
 
   it('keeps the server rows on later pages while refreshing existing results', () => {
-    const { push, visible } = showRecords(2, [8, 7]);
+    const { sockets, push, visible } = showRecords(2, [8, 7]);
     push(9, 91, true);
     push(6);
     push(7, 88);
     expect(visible()).toEqual([8, 7]);
     expect(screen.getByText('88')).toBeVisible();
     expect(screen.queryByText('管理')).toBeNull();
+    sockets[0].onopen?.();
+    expect(JSON.parse(sockets[0].send.mock.calls[0][0])).toEqual({ rids: [8, 7].map((pid) => record(pid)._id) });
   });
 });

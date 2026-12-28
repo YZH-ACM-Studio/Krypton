@@ -2365,6 +2365,9 @@ class ExamModeRecordListHandler extends RecordListHandler {
     @param('all', Types.Boolean)
     @param('allDomain', Types.Boolean)
     @param('stat', Types.Boolean)
+    @param('from', Types.String, true)
+    @param('to', Types.String, true)
+    @param('workspaceHistory', Types.Boolean)
     async get(
         _domainId: string,
         page = 1,
@@ -2379,6 +2382,9 @@ class ExamModeRecordListHandler extends RecordListHandler {
         _all = false,
         _allDomain = false,
         _stat = false,
+        _from = '',
+        _to = '',
+        workspaceHistory = false,
     ) {
         const contestId = resolveAuthoritativeRouteTid(this, tid || this.tdoc?.docId);
         const authoritativeDomainId = this.authoritativeDomainId();
@@ -2406,6 +2412,9 @@ class ExamModeRecordListHandler extends RecordListHandler {
             false,
             false,
             false,
+            '',
+            '',
+            workspaceHistory,
         );
         if (this.response.redirect || this.request.json) return;
         await decorateExamMode(this, this.tdoc, 'problems', 'record_main.html', previewMode, teamContext);

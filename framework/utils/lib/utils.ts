@@ -597,6 +597,7 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
     type DownloadResponse = superagent.Response & Partial<Pick<Readable, 'resume' | 'unpipe' | 'destroy'>>;
     let activeResp: DownloadResponse | null = null;
     let settled = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
 
     const cleanupStreams = () => {
         if (activeResp) {
@@ -630,7 +631,6 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
             const fail = (err: unknown) => {
                 if (settled) return;
                 settled = true;
-                cleanupStreams();
                 reject(err);
             };
             const succeed = () => {
@@ -642,6 +642,11 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
             w.once('finish', succeed);
             w.on('error', fail);
 
+            // Unbuffered SuperAgent completes its request at headers and forwards stream errors to a second emitter.
+            deadline = setTimeout(() => {
+                fail(Object.assign(new Error(`Timeout of ${effectiveTimeout}ms exceeded`), { timeout: effectiveTimeout }));
+            }, effectiveTimeout);
+            req.once('response', (response: superagent.Response) => response.on('error', fail));
             req.buffer(false)
                 .timeout({
                     response: Math.min(10000, effectiveTimeout),
@@ -649,26 +654,17 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
                 })
                 .parse((resp, cb) => {
                     activeResp = resp;
+                    resp.on('error', fail);
+                    resp.once('aborted', () => fail(new Error('aborted')));
                     if (resp.statusCode !== 200) {
-                        const statusErr = new Error(`${resp.statusCode}`);
                         activeResp.resume?.();
-                        cb(statusErr, undefined);
-                        fail(statusErr);
+                        fail(new Error(`${resp.statusCode}`));
                         return;
                     }
-                    resp.pipe(w);
                     resp.once('end', () => {
-                        cb(null, undefined);
+                        if (!settled) cb(null, undefined);
                     });
-                    resp.on('error', (err) => {
-                        cb(err, undefined);
-                        fail(err);
-                    });
-                    resp.once('aborted', () => {
-                        const err = new Error('aborted');
-                        cb(err, undefined);
-                        fail(err);
-                    });
+                    resp.pipe(w);
                 })
                 .catch(fail);
         });
@@ -684,6 +680,8 @@ export async function pipeRequest(req: superagent.Request, w: fs.WriteStream, ti
         await removePartialFile();
         const isTimedOut = e?.errno === 'ETIMEDOUT' || e?.timeout !== undefined;
         throw new Error(`Download${isTimedOut ? 'Timedout' : 'Error'}(${name ? `${name}, ` : ''}${e?.message ?? e})`);
+    } finally {
+        clearTimeout(deadline);
     }
 }
 

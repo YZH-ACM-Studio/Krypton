@@ -58,6 +58,29 @@ describe('exam record feedback projection', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps public problem hints and videos across omitted updates until an explicit withdrawal', () => {
+    let publish: (message: unknown) => void;
+    vi.stubGlobal('WebSocket', class {
+      onmessage?: (event: { data: string }) => void;
+      constructor() { publish = (message) => this.onmessage?.({ data: JSON.stringify(message) }); }
+      close() {}
+    });
+    const initial = makeExamBootstrap({});
+    const rdoc = { _id: RID, pid: 1001, uid: 7, status: 1, testCases: [{ subtaskId: 4, id: 8, status: 1 }] };
+    const testHints = { '4-8': { hint: '检查输入范围。', videoUrl: 'https://example.org/case-8' } };
+    initial.page.data = { pdoc: { title: '编程题' }, rdoc, testHints };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    expect(screen.getByText(/检查输入范围。/)).toBeVisible();
+    expect(screen.getByText(/讲解视频/)).toHaveAttribute('href', testHints['4-8'].videoUrl);
+    const judged = { ...rdoc, status: 2, testCases: [{ subtaskId: 4, id: 8, status: 2 }] };
+    act(() => publish({ rdoc: judged, recordScoreAction: null }));
+    expect(screen.getByText(/检查输入范围。/)).toBeVisible();
+    expect(screen.getByText(/讲解视频/)).toHaveAttribute('href', testHints['4-8'].videoUrl);
+    act(() => publish({ rdoc: judged, testHints: {} }));
+    expect(screen.queryByText(/检查输入范围。/)).toBeNull();
+    expect(screen.queryByText(/讲解视频/)).toBeNull();
+  });
+
   it('updates browser case hints by subtask and case ID, then clears them on a later projection', () => {
     class DetailSocket {
       static current: DetailSocket;

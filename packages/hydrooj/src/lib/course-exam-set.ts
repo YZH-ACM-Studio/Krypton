@@ -1,4 +1,7 @@
-import { planRoundEntry, readStoredSetConfig, roundPassed, roundPersonalEnd, type SetConfig } from '@hydrooj/common';
+import {
+    planRoundEntry, readStoredSetConfig, roundEffectiveEnd, roundPassed,
+    type RoundCloseReason, type SetConfig,
+} from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
@@ -31,6 +34,7 @@ export async function loadFormalCourseExamState(domainId: string, tid: ObjectId,
     const fullWindowRequired = current ? config.settings.retake.requireFullWindow : config.settings.personalLimit.requireFullWindow;
     const startUntil = fullWindowRequired && config.settings.personalLimit.hours !== null
         ? new Date(tdoc.endAt.getTime() - config.settings.personalLimit.hours * 3_600_000) : tdoc.endAt;
+    const hasOpenRound = current?.state === 'open';
     const windowClosed = current ? current.state === 'closed' : now >= tdoc.endAt;
     return {
         tdoc,
@@ -41,12 +45,12 @@ export async function loadFormalCourseExamState(domainId: string, tid: ObjectId,
         complete: courseRoundComplete(config, projection),
         canRetake: current?.state === 'closed' && entry.action === 'open',
         windowClosed,
-        ended: now >= tdoc.endAt || (!current && entry.action === 'deny' && entry.code === 'set_round_window_short'),
+        ended: !hasOpenRound && (now >= tdoc.endAt || (!current && entry.action === 'deny' && entry.code === 'set_round_window_short')),
         attemptsUsed: rounds.reduce((maximum, round) => Math.max(maximum, round.roundNo), 0),
         entry: {
             canEnter: entry.action !== 'deny',
             windowClosed: entry.action === 'deny' && (windowClosed || entry.code === 'set_round_window_short'),
-            closesAt: current?.state === 'open' ? roundPersonalEnd(config.settings, tdoc.endAt, current.startedAt).toISOString() : null,
+            closesAt: current?.state === 'open' ? roundEffectiveEnd(config.settings, tdoc.endAt, current).toISOString() : null,
             nextStartUntil: entry.action === 'open' ? startUntil.toISOString() : null,
         },
     };
@@ -54,7 +58,16 @@ export async function loadFormalCourseExamState(domainId: string, tid: ObjectId,
 
 /** Old privileged and student finalizers close accepted work without reading drafts. */
 export async function finalizeFormalSetForUser(
-    domainId: string, tid: ObjectId, uid: number, forced = false, now = new Date(), markClientFinished?: () => Promise<void>,
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+    forced = false,
+    now = new Date(),
+    markClientFinished?: () => Promise<void>,
+    options: {
+        closeReason?: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'>;
+        expectedControlVersion?: number;
+    } = {},
 ): Promise<void> {
     await withContestTeamReadBoundary(domainId, tid, async () => {
         const tdoc = await contest.get(domainId, tid);
@@ -82,8 +95,13 @@ export async function finalizeFormalSetForUser(
                 logger.info('formal round finalize skipped domain=%s tid=%s uid=%d stage=unstarted forced=true', domainId, tid.toHexString(), uid);
                 return;
             }
-            await handInRound(current, forced ? { ...config.settings, earlyHandIn: true } : config.settings, now, live.endAt);
-            const projection = await projectParticipantStatus(domainId, tid, uid, teamId);
+            const effectiveCloseReason = options.closeReason ?? (forced ? 'admin_force_hand_in' : 'student_hand_in');
+            await handInRound(current, forced ? { ...config.settings, earlyHandIn: true } : config.settings, now, live.endAt, {
+                closeReason: effectiveCloseReason,
+                bypassControlChecks: forced || effectiveCloseReason !== 'student_hand_in',
+                ...(options.expectedControlVersion === undefined ? {} : { expectedControlVersion: options.expectedControlVersion }),
+            });
+            const projection = await projectParticipantStatus(domainId, tid, uid, teamId, undefined, now);
             await contest.persistSetParticipantStatus(domainId, tid, uid, teamId, projection);
             await markClientFinished?.();
             logger.info('formal round finalized domain=%s tid=%s uid=%d round=%s forced=%s passed=%s',

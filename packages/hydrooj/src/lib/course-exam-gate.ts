@@ -148,7 +148,8 @@ function legacyCourseExamState(tdoc: Tdoc, tsdoc: CourseExamCompleteStatus | nul
     const attended = Boolean(tsdoc?.attend);
     const started = isExamPaperStarted(tsdoc);
     const windowClosed = isExamPaperWindowClosed(tdoc, tsdoc, now);
-    const ended = isCourseExamEnded(tdoc.endAt, now) || isExamPaperUnstartedClosed(tdoc, tsdoc, now);
+    const hasActiveAttempt = started && !isExamPaperFinalized(tsdoc) && !windowClosed;
+    const ended = !hasActiveAttempt && (isCourseExamEnded(tdoc.endAt, now) || isExamPaperUnstartedClosed(tdoc, tsdoc, now));
     const complete = isCourseExamCompleteFromStatus(tdoc, tsdoc);
     const hasPids = examPaperPidsForCompletion(tdoc, tsdoc).length > 0;
     const settle = shouldSettleCourseExam({
@@ -225,7 +226,13 @@ export async function resolveCourseExamCompletion(params: {
                 domainId, contestId, uid, sameAttempt ? 'no_longer_due' : 'attempt_changed');
             return live.resolution;
         }
-        await finalizePaperForUser(domainId, contestId, uid, { tdoc: current, requestedAt: now, expectedAttempt: latest });
+        await finalizePaperForUser(domainId, contestId, uid, {
+            tdoc: current,
+            requestedAt: now,
+            expectedAttempt: latest,
+            closeReason: 'timeout',
+            source: 'course_exam_timeout',
+        });
         const settled = await contest.getStatus(domainId, contestId, uid);
         logger.info('Course exam completion domain=%s contest=%s uid=%d stage=settle-on-read wrote=%s',
             domainId, contestId, uid, isExamPaperFinalized(settled));

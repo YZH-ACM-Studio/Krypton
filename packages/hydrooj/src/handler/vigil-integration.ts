@@ -560,6 +560,8 @@ class VigilStudentFinishHandler extends VigilApiHandler {
                 requestedAt,
                 expectedAttempt: before,
                 markClientFinished: markFinished,
+                closeReason: 'student_hand_in',
+                source: 'vigil_student_finish',
                 meta: {
                     clientFinished: true,
                     sessionId,
@@ -891,6 +893,8 @@ class VigilForceFinalizeHandler extends VigilApiHandler {
         const rids = await finalizePaperForUser(domainId, tid, ojUserId, {
             tdoc,
             requestedAt,
+            closeReason: 'admin_force_hand_in',
+            source: 'vigil_force_finalize',
             meta: { proctorForced: true, sessionId },
         });
 

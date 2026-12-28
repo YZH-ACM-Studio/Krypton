@@ -36,9 +36,9 @@ const contest = {
 };
 const roundModel = {
     participantKey: (uid: number) => `u:${uid}`,
-    openOrResumeRound: async () => { calls.push('open'); return round; },
+    openOrResumeRound: async (_req?: unknown) => { calls.push('open'); return round; },
     readParticipantRound: async (_d: string, _t: ObjectId, _u: number, _team: unknown, id?: ObjectId) => !id || id.equals(round._id) ? round : null,
-    saveOfficialKind: async () => {
+    saveOfficialKind: async (_req?: unknown) => {
         calls.push('save');
         if (saveError) throw saveError;
         return { changed: [1], unchanged: [], versions: { 1: 1 } };
@@ -207,9 +207,50 @@ describe('registered formal-round route boundaries', () => {
     });
     it('rejects a stale tab hand-in and does not return hidden scores on success', async () => {
         await denied(() => handler('set_round_hand_in_paper', { roundId: new ObjectId().toHexString() }).post());
-        const h = handler('set_round_hand_in_paper', { roundId: round._id.toHexString() });
-        await h.post();
-        expect(h.response.body).to.deep.equal({ closed: true, roundId: round._id.toHexString() });
+        const handInArgs: unknown[] = [];
+        const prevHandIn = roundModel.handInRound;
+        roundModel.handInRound = async (...args: unknown[]) => {
+            handInArgs.push(args);
+            return prevHandIn();
+        };
+        try {
+            const h = handler('set_round_hand_in_paper', { roundId: round._id.toHexString(), expectedControlVersion: 2 });
+            await h.post();
+            expect(h.response.body).to.deep.equal({ closed: true, roundId: round._id.toHexString() });
+            expect(handInArgs).to.have.length(1);
+            expect((handInArgs[0] as unknown[])[4]).to.deep.equal({ closeReason: 'student_hand_in', expectedControlVersion: 2 });
+        } finally {
+            roundModel.handInRound = prevHandIn;
+        }
+    });
+    it('forwards optional expectedControlVersion on save and start without rejecting unknown-field guard', async () => {
+        const seenSave: unknown[] = [];
+        const seenStart: unknown[] = [];
+        const prevSave = roundModel.saveOfficialKind;
+        const prevOpen = roundModel.openOrResumeRound;
+        roundModel.saveOfficialKind = async (req: unknown) => {
+            seenSave.push(req);
+            return prevSave();
+        };
+        roundModel.openOrResumeRound = async (req: unknown) => {
+            seenStart.push(req);
+            return prevOpen();
+        };
+        try {
+            await handler('set_round_start_paper', { expectedControlVersion: 3 }).post();
+            expect((seenStart[0] as { expectedControlVersion?: number }).expectedControlVersion).to.equal(3);
+            await handler('set_round_save_paper', {
+                roundId: round._id.toHexString(),
+                kind: 'single',
+                operationId: 'save-0001',
+                expectedControlVersion: 4,
+                items: [{ pid: 1, body: { q1: 'A' }, baseVersion: 0 }],
+            }).post();
+            expect((seenSave[0] as { expectedControlVersion?: number }).expectedControlVersion).to.equal(4);
+        } finally {
+            roundModel.saveOfficialKind = prevSave;
+            roundModel.openOrResumeRound = prevOpen;
+        }
     });
     it('confirms an unaccepted save rejection so local edits can be discarded or corrected', async () => {
         saveError = new Error('answer version conflict');

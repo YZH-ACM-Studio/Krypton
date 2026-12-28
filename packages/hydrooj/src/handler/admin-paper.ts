@@ -138,6 +138,8 @@ class ForceSubmitHandler extends AdminPaperHandler {
         const rids = await finalizePaperForUser(domainId, tid, uid, {
             tdoc,
             requestedAt,
+            closeReason: 'admin_force_hand_in',
+            source: 'admin_paper_force_submit',
             meta: { proctorForced: true, forcedBy: this.user._id },
         });
         await OplogModel.log(this, 'paper.force_submit', { tid, uid, count: rids.length });

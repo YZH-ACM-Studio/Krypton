@@ -1,4 +1,3 @@
-import { formalSetEnd, readStoredSetConfig, STATUS } from '@hydrooj/common';
 import { createHash } from 'node:crypto';
 /**
  * Paper-mode HTTP routes — answer-sheet save/lock/submit/finalize for
@@ -13,7 +12,17 @@ import { createHash } from 'node:crypto';
  */
 import yaml from 'js-yaml';
 import { ObjectId } from 'mongodb';
-import { effectiveProblemKind, gradeObjectiveAnswer, teachTypeOfContestRule, type ProblemKind } from '@hydrooj/common';
+import {
+    effectiveProblemKind,
+    examPaperCloseReason,
+    formalSetEnd,
+    gradeObjectiveAnswer,
+    readStoredSetConfig,
+    STATUS,
+    teachTypeOfContestRule,
+    type ProblemKind,
+    type RoundCloseReason,
+} from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import {
     localizeErrorParameter,
@@ -381,6 +390,9 @@ async function writeExamPaperRetakeStart(domainId: string, tid: ObjectId, uid: n
     const $set: Record<string, unknown> = { startAt, examJournalAfter, examAttemptsUsed: used, ...issued };
     const $unset: Record<string, 1> = {
         paperFinalizedAt: 1,
+        effectiveDeadlineAt: 1,
+        closeReason: 1,
+        reopenedAt: 1,
         journal: 1,
         score: 1,
         detail: 1,
@@ -736,6 +748,22 @@ class PaperBaseHandler extends Handler {
         assertExamPaperStartedForWrite(this);
     }
 
+    protected optionalControlVersion(): number | undefined {
+        const body = this.request.body;
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+        const raw = (body as Record<string, unknown>).expectedControlVersion;
+        if (raw === undefined || raw === null || raw === '') return undefined;
+        const parsed = typeof raw === 'number'
+            ? raw
+            : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+                ? Number(raw.trim())
+                : Number.NaN;
+        if (!Number.isSafeInteger(parsed) || parsed < 0) {
+            throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
+        }
+        return parsed;
+    }
+
     protected withOpenExamAttempt<T>(domainId: string, stage: string, write: (acceptedAt: Date) => Promise<T>) {
         return withLegacyExamParticipant(domainId, this.tid, this.user._id, async () => {
             const current = await contest.get(domainId, this.tid);
@@ -743,6 +771,18 @@ class PaperBaseHandler extends Handler {
             const latest = await contest.getStatus(domainId, this.tid, this.user._id);
             this.useCurrentExamAttempt(current, latest, stage);
             const acceptedAt = new Date();
+            if (!this.examPaperAdminPreview) {
+                const formal = formalPaperDoc(current);
+                const deadline = examPaperPersonalEnd(formal, latest);
+                const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+                await examControl.assertParticipantCanWrite(domainId, this.tid, this.user._id, {
+                    roundState: isExamPaperFinalized(latest) ? 'closed' : 'open',
+                    closeReason: examPaperCloseReason(latest),
+                    now: acceptedAt,
+                    effectiveDeadline: deadline,
+                    expectedControlVersion: this.optionalControlVersion(),
+                });
+            }
             if (!this.isInWindow(acceptedAt)) throw new ValidationError('contest', null, localizedErrorText`Contest not in active window`);
             return write(acceptedAt);
         });
@@ -750,7 +790,10 @@ class PaperBaseHandler extends Handler {
 
     isInWindow(now = new Date()): boolean {
         const formal = formalPaperDoc(this.tdoc);
-        if (formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt) return false;
+        if (formal.legacyDeadline) {
+            const personalEnd = isExamPaperStarted(this.tsdoc) ? examPaperPersonalEnd(formal, this.tsdoc) : formal.endAt;
+            if (personalEnd instanceof Date && now >= personalEnd) return false;
+        }
         return isExamPaperInWindow(formal, this.tsdoc, now);
     }
 }
@@ -1372,7 +1415,12 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
         const lang = validated?.lang || draft.lang || config?.langs?.[0] || 'cpp';
         const finalCode = validated?.code || draft.code;
 
-        const rid = await record.add(domainId, pid, this.user._id, lang, finalCode, true, { contest: this.tid, type: 'judge' });
+        const expectedControlVersion = this.optionalControlVersion();
+        const rid = await record.add(domainId, pid, this.user._id, lang, finalCode, true, {
+            contest: this.tid,
+            type: 'judge',
+            ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+        });
         this.response.body = { rid };
         await OplogModel.log(this, 'paper.submit_code', { tid: this.tid, pid, rid });
     }
@@ -1384,10 +1432,11 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
         const body: unknown = this.request.body;
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ValidationError('body');
         const values = body as Record<string, unknown>;
-        if (Object.keys(values).some((key) => !['roundId', 'code', 'lang', 'autoSaveId', 'operationId'].includes(key))
+        if (Object.keys(values).some((key) => !['roundId', 'code', 'lang', 'autoSaveId', 'operationId', 'expectedControlVersion'].includes(key))
             || typeof values.roundId !== 'string' || !/^[0-9a-f]{24}$/i.test(values.roundId)
             || typeof values.code !== 'string' || typeof values.lang !== 'string'
             || values.code.length > (system.get('limit.codelength') || 128 * 1024)) throw new ValidationError('code');
+        const expectedControlVersion = this.optionalControlVersion();
         const roundId = new ObjectId(values.roundId);
         const submittedCode = values.code;
         const submittedLang = values.lang;
@@ -1450,8 +1499,13 @@ class PaperSubmitCodeHandler extends PaperBaseHandler {
                     throw new ValidationError('lang');
                 }
                 const receipt = operation && (automatic ? { setAutoSave: operation } : { setCodeOperation: operation });
-                const rid = await record.add(domainId, pid, this.user._id, lang, validated?.code ?? submittedCode, true,
-                    { contest: this.tid, type: 'judge', vigilSessionKey: access.sessionKey, ...receipt });
+                const rid = await record.add(domainId, pid, this.user._id, lang, validated?.code ?? submittedCode, true, {
+                    contest: this.tid,
+                    type: 'judge',
+                    vigilSessionKey: access.sessionKey,
+                    ...receipt,
+                    ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+                });
                 this.response.body = { rid };
                 await OplogModel.log(this, 'paper.submit_code', { tid: this.tid, pid, rid, roundId, automatic });
             });
@@ -1494,6 +1548,11 @@ class PaperStartHandler extends PaperBaseHandler {
             if (!latest?.attend) throw new ContestNotAttendedError(this.tid);
             const startIntent = this.assertStartTarget(latest);
             const formalDoc = formalPaperDoc(current);
+            const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+            await examControl.assertParticipantCanOpenRound(domainId, this.tid, this.user._id, {
+                expectedControlVersion: this.optionalControlVersion(),
+                resumingExistingOpenRound: startIntent === 'resume',
+            });
             if (isExamDraftsClearing(latest)) {
                 if (isExamPaperDrawEnabled(current)) assertFrozenExamPaperPids(current, latest);
                 latest = await clearPreviousExamDrafts(domainId, this.tid, this.user._id, latest);
@@ -1531,14 +1590,30 @@ export async function finalizePaperForUser(
         requestedAt?: Date;
         expectedAttempt?: LegacyExamStatus | null;
         markClientFinished?: () => Promise<void>;
+        closeReason?: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'>;
+        source?: string;
+        expectedControlVersion?: number;
     } = {},
 ): Promise<ObjectId[]> {
     const requestedAt = options.requestedAt ?? new Date();
     const tdoc = options.tdoc || (await contest.get(domainId, tid));
     if (!tdoc) throw new NotFoundError(localizedErrorText`Contest`);
+    const effectiveCloseReason: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'> =
+        options.closeReason ?? (options.meta?.proctorForced === true ? 'admin_force_hand_in' : 'student_hand_in');
     if (tdoc.setConfig !== undefined) {
         const { finalizeFormalSetForUser } = require('../lib/course-exam-set') as typeof import('../lib/course-exam-set');
-        await finalizeFormalSetForUser(domainId, tid, uid, options.meta?.proctorForced === true, requestedAt, options.markClientFinished);
+        await finalizeFormalSetForUser(
+            domainId,
+            tid,
+            uid,
+            effectiveCloseReason === 'admin_force_hand_in' || options.meta?.proctorForced === true,
+            requestedAt,
+            options.markClientFinished,
+            {
+                closeReason: effectiveCloseReason,
+                expectedControlVersion: options.expectedControlVersion,
+            },
+        );
         return [];
     }
     if (tdoc.rule !== 'exam') return [];
@@ -1557,14 +1632,36 @@ export async function finalizePaperForUser(
             logger.warn('Exam paper request rejected domain=%s tid=%s uid=%d stage=finalize reason=attempt_changed', domainId, tid, uid);
             throw new ValidationError('round', null, localizedErrorText`作答轮次已改变，请重新打开题目集。`);
         }
-        const rids = await finalizeLegacyExam(domainId, tid, uid, current, existing, options.meta);
+        const formal = formalPaperDoc(current);
+        const deadline = examPaperPersonalEnd(formal, existing);
+        if (effectiveCloseReason === 'student_hand_in' && requestedAt.getTime() < deadline.getTime()) {
+            const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+            await examControl.assertParticipantCanWrite(domainId, tid, uid, {
+                roundState: isExamPaperFinalized(existing) ? 'closed' : 'open',
+                closeReason: examPaperCloseReason(existing),
+                now: requestedAt,
+                effectiveDeadline: deadline,
+                expectedControlVersion: options.expectedControlVersion,
+            });
+        }
+        const finalCloseReason: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'> =
+            effectiveCloseReason === 'student_hand_in' && requestedAt.getTime() >= deadline.getTime()
+                ? 'timeout'
+                : effectiveCloseReason;
+        const rids = await finalizeLegacyExam(domainId, tid, uid, current, existing, options.meta, finalCloseReason);
         await options.markClientFinished?.();
         return rids;
     });
 }
 
 async function finalizeLegacyExam(
-    domainId: string, tid: ObjectId, uid: number, tdoc: Tdoc, existing: LegacyExamStatus, meta?: unknown,
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+    tdoc: Tdoc,
+    existing: LegacyExamStatus,
+    meta?: unknown,
+    closeReason: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'> = 'student_hand_in',
 ): Promise<ObjectId[]> {
     if (existing?.paperFinalizedAt instanceof Date && !Number.isNaN(existing.paperFinalizedAt.getTime())) {
         return [];
@@ -1662,7 +1759,7 @@ async function finalizeLegacyExam(
             examDraftsClearing: { $exists: false },
             paperFinalizedAt: { $exists: false },
         },
-        { $set: { paperFinalizedAt, examAttemptsUsed: examAttemptsUsedNext } },
+        { $set: { paperFinalizedAt, examAttemptsUsed: examAttemptsUsedNext, closeReason } },
         { returnDocument: 'after' },
     );
     if (!written || !isExamPaperFinalized(written) || written.examAttemptsUsed !== examAttemptsUsedNext) {
@@ -1695,7 +1792,13 @@ class PaperFinalizeHandler extends PaperBaseHandler {
             if (isExamPaperWindowClosed(formal, latest, new Date())) {
                 throw new ValidationError('contest', null, localizedErrorText`Contest finalize window has closed`);
             }
-            return finalizePaperForUser(domainId, this.tid, this.user._id, { tdoc: formal, expectedAttempt: latest });
+            return finalizePaperForUser(domainId, this.tid, this.user._id, {
+                tdoc: formal,
+                expectedAttempt: latest,
+                closeReason: 'student_hand_in',
+                source: 'paper_student_finalize',
+                expectedControlVersion: this.optionalControlVersion(),
+            });
         });
         const closedVigilSession = await this.closeVigilClientSession(domainId);
         await OplogModel.log(this, 'paper.finalize', { tid: this.tid, count: rids.length });

@@ -29,6 +29,22 @@ function requestBody(handler: Handler): Record<string, unknown> {
     return handler.request.body;
 }
 
+function optionalExpectedControlVersion(raw: unknown): number | undefined {
+    if (!isRecord(raw) || raw.expectedControlVersion === undefined || raw.expectedControlVersion === null || raw.expectedControlVersion === '') {
+        return undefined;
+    }
+    const value = raw.expectedControlVersion;
+    const parsed = typeof value === 'number'
+        ? value
+        : typeof value === 'string' && /^\d+$/.test(value.trim())
+            ? Number(value.trim())
+            : Number.NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
+    }
+    return parsed;
+}
+
 function requestedRound(body: Record<string, unknown>): ObjectId {
     if (typeof body.roundId !== 'string' || !/^[0-9a-f]{24}$/i.test(body.roundId)) {
         throw new ValidationError('roundId', null, localizedErrorText`请重新打开当前作答轮次。`);
@@ -80,6 +96,7 @@ class SetRoundHandler extends Handler {
 
 class SetRoundStartHandler extends SetRoundHandler {
     async post() {
+        const expectedControlVersion = optionalExpectedControlVersion(this.request.body);
         return withContestEditReadBoundary(this.domain._id, this.routeId(), () => this.run(true, async (loaded) => {
             const { beginAt, endAt } = loaded.tdoc;
             if (!(beginAt instanceof Date) || !(endAt instanceof Date)) throw new ValidationError('time');
@@ -102,6 +119,7 @@ class SetRoundStartHandler extends SetRoundHandler {
                 domainId: loaded.domainId, tid: loaded.tid, uid: loaded.uid, contestTeamId: loaded.contestTeamId,
                 settings: loaded.config.settings, beginAt, endAt, now: new Date(), poolPids, poolKinds,
                 ...(loaded.tdoc.setPoints ? { issuedWithPaperPoints: true } : {}),
+                ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
                 randomInt: (maxExclusive) => randomInt(maxExclusive),
             });
             const status = await contest.getStatus(loaded.domainId, loaded.tid, loaded.uid);
@@ -127,13 +145,19 @@ class SetRoundStartHandler extends SetRoundHandler {
 
 class SetRoundSaveHandler extends SetRoundHandler {
     async post() {
-        const body = parseSaveBody(requestBody(this));
+        const rawBody = requestBody(this);
+        const expectedControlVersion = optionalExpectedControlVersion(rawBody);
+        const savePayload = Object.hasOwn(rawBody, 'expectedControlVersion')
+            ? Object.fromEntries(Object.entries(rawBody).filter(([key]) => key !== 'expectedControlVersion'))
+            : rawBody;
+        const body = parseSaveBody(savePayload);
         const tid = this.routeId();
         const tdoc = await contest.get(this.domain._id, tid);
         const accept = () => this.run(true, async (loaded) => {
             const request = {
                 domainId: loaded.domainId, tid: loaded.tid, uid: loaded.uid, contestTeamId: loaded.contestTeamId,
                 roundId: body.roundId, kind: body.kind, operationId: body.operationId, items: body.items,
+                ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
             };
             try {
                 const round = await readParticipantRound(loaded.domainId, loaded.tid, loaded.uid, loaded.contestTeamId, body.roundId);
@@ -196,11 +220,16 @@ class SetRoundAnswersHandler extends SetRoundHandler {
 
 class SetRoundHandInHandler extends SetRoundHandler {
     async post() {
-        const roundId = requestedRound(requestBody(this));
+        const rawBody = requestBody(this);
+        const roundId = requestedRound(rawBody);
+        const expectedControlVersion = optionalExpectedControlVersion(rawBody);
         return this.run(true, async (loaded) => {
             const round = await readParticipantRound(loaded.domainId, loaded.tid, loaded.uid, loaded.contestTeamId, roundId);
             if (!round) throw new ValidationError('roundId');
-            await handInRound(round, loaded.config.settings, new Date(), loaded.tdoc.endAt);
+            await handInRound(round, loaded.config.settings, new Date(), loaded.tdoc.endAt, {
+                closeReason: 'student_hand_in',
+                ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+            });
             await persistProjection(loaded, round._id);
             logger.info('problem set hand-in domain=%s tid=%s uid=%d round=%s', loaded.domainId, loaded.tid.toHexString(), loaded.uid, round._id.toHexString());
             this.response.body = { closed: true, roundId: round._id.toHexString() };

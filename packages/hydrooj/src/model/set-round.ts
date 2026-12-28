@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
-    formalSetEnd, pointsForIssuedRound, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
-    roundPersonalEnd, roundTotal, selectRound, SetDrawShortageError, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
+    examPaperCloseReason, examPaperPersonalEnd, formalSetEnd, isExamPaperFinalized, pointsForIssuedRound,
+    type FeedbackOpenedFacts, type RoundCloseReason, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
+    roundEffectiveEnd, roundPersonalEnd, roundTotal, selectRound, SetDrawShortageError, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
     type SavePlanItem, type SetSettings,
 } from '@hydrooj/common';
@@ -41,6 +42,17 @@ export interface RoundDoc extends ScoredSetRound {
     participantKey: string;
     openSlot?: string;
     issuedStatements?: Record<number, string>;
+    feedbackOpenedFacts?: Partial<FeedbackOpenedFacts>;
+    reopenedAt?: Date;
+    reopenHistory?: Array<{
+        at: Date;
+        by: number;
+        action: string;
+        operationId: string;
+        previousClosedAt: Date | null;
+        previousCloseReason: RoundCloseReason;
+        newDeadline: Date;
+    }>;
     legacy?: {
         sourceRule: string;
         sourceStatusId: ObjectId;
@@ -70,6 +82,7 @@ export interface OfficialSaveRequest {
     contestTeamId?: ObjectId | null;
     kind: ProblemKind;
     operationId: string;
+    expectedControlVersion?: number;
     items: readonly Pick<SavePlanItem, 'pid' | 'body' | 'baseVersion'>[];
 }
 
@@ -230,6 +243,20 @@ async function finishPending(round: RoundDoc): Promise<boolean> {
     return pending.length > 0;
 }
 
+function closeFeedbackLatch(settings: SetSettings, existing?: Partial<FeedbackOpenedFacts>): Partial<FeedbackOpenedFacts> | undefined {
+    const { objective, code, gradesReleased } = settings.feedback;
+    const objectiveNew = objective.reveal !== 'none'
+        && (objective.when === 'after_round' || (objective.when === 'after_release' && gradesReleased));
+    const codeNew = code.reveal !== 'none'
+        && (code.when === 'after_round' || (code.when === 'after_release' && gradesReleased));
+    if (!objectiveNew && !codeNew && !existing) return undefined;
+    return {
+        ...(existing ?? {}),
+        ...(objectiveNew ? { objectiveNewFeedbackOpened: true } : {}),
+        ...(codeNew ? { codeNewFeedbackOpened: true } : {}),
+    };
+}
+
 async function settleInside(domainId: string, tid: ObjectId, key: string, settings: SetSettings, endAt: Date, now: Date) {
     const existing = await listRounds(domainId, tid, key);
     let changed = false;
@@ -239,13 +266,25 @@ async function settleInside(domainId: string, tid: ObjectId, key: string, settin
             changed = true;
         }
         if (round.state !== 'open') continue;
-        const deadline = roundPersonalEnd(settings, endAt, round.startedAt);
+        const deadline = roundEffectiveEnd(settings, endAt, round);
         if (now < deadline) continue;
+        const latchedFeedback = closeFeedbackLatch(settings, round.feedbackOpenedFacts);
         const result = await rounds.updateOne({ domainId, tid, _id: round._id, state: 'open' },
-            { $set: { state: 'closed', closedAt: deadline, statusDirty: true }, $unset: { openSlot: '' } });
+            {
+                $set: {
+                    state: 'closed',
+                    closedAt: deadline,
+                    closeReason: 'timeout',
+                    statusDirty: true,
+                    ...(latchedFeedback ? { feedbackOpenedFacts: latchedFeedback } : {}),
+                },
+                $unset: { openSlot: '' },
+            });
         if (result.matchedCount !== 1) deny('set_round_conflict');
         round.state = 'closed';
         round.closedAt = deadline;
+        round.closeReason = 'timeout';
+        if (latchedFeedback) round.feedbackOpenedFacts = latchedFeedback;
         round.statusDirty = true;
         delete round.openSlot;
         changed = true;
@@ -328,6 +367,7 @@ export async function getOfficialAnswers(domainId: string, round: RoundDoc): Pro
 export async function openOrResumeRound(input: {
     domainId: string; tid: ObjectId; uid: number; contestTeamId?: ObjectId | null;
     settings: SetSettings; beginAt: Date; endAt: Date; now: Date; issuedWithPaperPoints?: true;
+    expectedControlVersion?: number;
     poolPids: number[]; poolKinds: ReadonlyMap<number, ProblemKind>; randomInt: (maxExclusive: number) => number;
 }): Promise<RoundDoc> {
     const key = participantKey(input.uid, input.contestTeamId);
@@ -335,6 +375,14 @@ export async function openOrResumeRound(input: {
         const { rounds: existing, tdoc } = await settleParticipant(input.domainId, input.tid, input.uid, {
             contestTeamId: input.contestTeamId, now: input.now,
         });
+        if (!input.contestTeamId) {
+            const examControl = require('./exam-control') as typeof import('./exam-control');
+            const hasOpen = existing.some((round) => round.state === 'open');
+            await examControl.assertParticipantCanOpenRound(input.domainId, input.tid, input.uid, {
+                expectedControlVersion: input.expectedControlVersion,
+                resumingExistingOpenRound: hasOpen,
+            });
+        }
         let decision: ReturnType<typeof planRoundStart>;
         try {
             decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: input.now }, existing,
@@ -355,6 +403,7 @@ export async function openOrResumeRound(input: {
         const doc: RoundDoc = {
             _id: new ObjectId(), domainId: input.domainId, tid: input.tid, participantKey: key,
             roundNo: decision.roundNo, state: 'open', startedAt: input.now, closedAt: null,
+            baseDeadlineAt: roundPersonalEnd(input.settings, input.endAt, input.now),
             ...(input.issuedWithPaperPoints ? { issuedWithPaperPoints: true } : {}),
             paperPids: decision.paperPids, total: 0, passed: false, detail: {}, accept: 0, penaltySeconds: 0, openSlot: key, scoreDirty: true,
         };
@@ -393,8 +442,19 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
         const config = readStoredSetConfig(tdoc);
         if (config.publication !== 'published') deny('set_round_closed');
         const finalEnd = tdoc.endAt;
-        const deadline = roundPersonalEnd(config.settings, finalEnd, round.startedAt);
-        if (input.now >= deadline) deny('set_round_closed');
+        const deadline = roundEffectiveEnd(config.settings, finalEnd, round);
+        if (!input.contestTeamId) {
+            const examControl = require('./exam-control') as typeof import('./exam-control');
+            await examControl.assertParticipantCanWrite(input.domainId, input.tid, input.uid, {
+                roundState: round.state,
+                closeReason: round.closeReason,
+                now: input.now,
+                effectiveDeadline: deadline,
+                expectedControlVersion: input.expectedControlVersion,
+            });
+        } else if (input.now >= deadline) {
+            deny('set_round_closed');
+        }
         if (!input.items.length || new Set(input.items.map((item) => item.pid)).size !== input.items.length) deny('set_round_problem');
         for (const item of input.items) {
             if (tdoc.setPoints?.[item.pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
@@ -485,20 +545,62 @@ export async function applyManualAnswerGrade(domainId: string, tid: ObjectId, ro
     });
 }
 
-export async function handInRound(round: RoundDoc, settings: SetSettings, now: Date, finalEnd: Date): Promise<void> {
+export async function handInRound(
+    round: RoundDoc,
+    settings: SetSettings,
+    now: Date,
+    finalEnd: Date,
+    options: {
+        closeReason?: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'>;
+        expectedControlVersion?: number;
+        bypassControlChecks?: boolean;
+    } = {},
+): Promise<void> {
     return withSetParticipantBoundary(round.domainId, round.tid, round.participantKey, async () => {
         const current = await rounds.findOne({ domainId: round.domainId, tid: round.tid, _id: round._id, participantKey: round.participantKey });
         if (!current) deny('set_round_closed');
         if (current.state === 'closed') return;
-        const deadline = roundPersonalEnd(settings, finalEnd, current.startedAt);
+        const deadline = roundEffectiveEnd(settings, finalEnd, current);
+        const requestedReason = options.closeReason ?? 'student_hand_in';
+        if (
+            requestedReason === 'student_hand_in'
+            && !options.bypassControlChecks
+            && current.participantKey.startsWith('u:')
+            && now.getTime() < deadline.getTime()
+        ) {
+            const uid = Number(current.participantKey.slice(2));
+            if (Number.isSafeInteger(uid) && uid > 0) {
+                const examControl = require('./exam-control') as typeof import('./exam-control');
+                await examControl.assertParticipantCanWrite(round.domainId, round.tid, uid, {
+                    roundState: current.state,
+                    closeReason: current.closeReason,
+                    now,
+                    effectiveDeadline: deadline,
+                    expectedControlVersion: options.expectedControlVersion,
+                });
+            }
+        }
         const decision = planHandIn(settings, current.state, now, deadline);
         if (decision !== 'close') deny(decision);
         await finishPending(current);
         const closedAt = new Date(Math.min(now.getTime(), deadline.getTime()));
+        const effectiveCloseReason: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'> =
+            requestedReason === 'student_hand_in' && now.getTime() >= deadline.getTime() ? 'timeout' : requestedReason;
+        const latchedFeedback = closeFeedbackLatch(settings, current.feedbackOpenedFacts);
         const updated = await rounds.updateOne({ _id: current._id, state: 'open' },
-            { $set: { state: 'closed', closedAt, statusDirty: true }, $unset: { openSlot: '' } });
+            {
+                $set: {
+                    state: 'closed',
+                    closedAt,
+                    closeReason: effectiveCloseReason,
+                    statusDirty: true,
+                    ...(latchedFeedback ? { feedbackOpenedFacts: latchedFeedback } : {}),
+                },
+                $unset: { openSlot: '' },
+            });
         if (updated.matchedCount !== 1) deny('set_round_conflict');
-        logger.info('problem set round closed domain=%s tid=%s round=%s', round.domainId, round.tid.toHexString(), round._id.toHexString());
+        logger.info('problem set round closed domain=%s tid=%s round=%s reason=%s',
+            round.domainId, round.tid.toHexString(), round._id.toHexString(), effectiveCloseReason);
     });
 }
 
@@ -507,8 +609,16 @@ export async function findOpenRound(domainId: string, tid: ObjectId, uid: number
 }
 
 /** Binding is checked at the accepted submission time, separately from judge completion. */
-export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid: number, pid: number,
-    contestTeamId?: ObjectId | null, now = new Date(), legacyDraftAcceptedAt?: Date): Promise<{ roundId: ObjectId | null; acceptedAt: Date } | null> {
+export async function bindCodeSubmitToRound(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+    pid: number,
+    contestTeamId?: ObjectId | null,
+    now = new Date(),
+    legacyDraftAcceptedAt?: Date,
+    options: { expectedControlVersion?: number; bypassPauseForAdminForce?: boolean } = {},
+): Promise<{ roundId: ObjectId | null; acceptedAt: Date } | null> {
     const key = participantKey(uid, contestTeamId);
     return withSetParticipantBoundary(domainId, tid, key, async () => {
         const tdoc = await contest.get(domainId, tid);
@@ -521,6 +631,20 @@ export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid
                 return { roundId: null, acceptedAt: legacyDraftAcceptedAt };
             }
             const acceptedAt = new Date(Math.max(Date.now(), now.getTime()));
+            if (tdoc.rule === 'exam' && !contestTeamId && !options.bypassPauseForAdminForce) {
+                const tsdoc = await contest.getStatus(domainId, tid, uid);
+                const formalEnd = tdoc.legacyDeadline ? formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt) : tdoc.endAt;
+                const deadline = examPaperPersonalEnd({ ...tdoc, endAt: formalEnd }, tsdoc);
+                const examControl = require('./exam-control') as typeof import('./exam-control');
+                await examControl.assertParticipantCanWrite(domainId, tid, uid, {
+                    roundState: isExamPaperFinalized(tsdoc) ? 'closed' : 'open',
+                    closeReason: examPaperCloseReason(tsdoc),
+                    now: acceptedAt,
+                    effectiveDeadline: deadline,
+                    expectedControlVersion: options.expectedControlVersion,
+                });
+                return { roundId: null, acceptedAt };
+            }
             if (tdoc.legacyDeadline && acceptedAt >= formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt)) deny('set_round_closed');
             return { roundId: null, acceptedAt };
         }
@@ -531,11 +655,22 @@ export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid
         if (!open) deny('set_round_not_open');
         if (tdoc.setPoints?.[pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
         if (!open.paperPids.includes(pid)) deny('set_round_problem');
-        if (now < open.startedAt || now >= roundPersonalEnd(config.settings, tdoc.endAt, open.startedAt)) deny('set_round_closed');
+        const deadline = roundEffectiveEnd(config.settings, tdoc.endAt, open);
+        if (!contestTeamId && !options.bypassPauseForAdminForce) {
+            const examControl = require('./exam-control') as typeof import('./exam-control');
+            await examControl.assertParticipantCanWrite(domainId, tid, uid, {
+                roundState: open.state,
+                closeReason: open.closeReason,
+                now,
+                effectiveDeadline: deadline,
+                expectedControlVersion: options.expectedControlVersion,
+            });
+        }
+        if (now < open.startedAt || now >= deadline) deny('set_round_closed');
         if (open.legacy?.scoreLocked) throw new Error('set_round_legacy_score_locked');
         await markRoundScoreDirty(domainId, tid, open._id);
         const acceptedAt = new Date(Math.max(Date.now(), now.getTime()));
-        if (acceptedAt >= roundPersonalEnd(config.settings, tdoc.endAt, open.startedAt)) deny('set_round_closed');
+        if (acceptedAt >= deadline) deny('set_round_closed');
         logger.info('problem set code submit bound domain=%s tid=%s uid=%d pid=%d round=%s', domainId, tid.toHexString(), uid, pid, open._id.toHexString());
         return { roundId: open._id, acceptedAt };
     });
@@ -579,12 +714,19 @@ export async function writeRoundScore(round: RoundDoc, settings: SetSettings, at
 }
 
 /** Refresh the affected round before choosing a result; late judging stays attached to its original round. */
-export async function projectParticipantStatus(domainId: string, tid: ObjectId, uid: number, contestTeamId?: ObjectId | null, changedRoundId?: ObjectId): Promise<SetParticipantProjection> {
+export async function projectParticipantStatus(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+    contestTeamId?: ObjectId | null,
+    changedRoundId?: ObjectId,
+    now = new Date(),
+): Promise<SetParticipantProjection> {
     const key = participantKey(uid, contestTeamId);
     return withSetParticipantBoundary(domainId, tid, key, async () => {
         const tdoc = await contest.get(domainId, tid);
         const config = readStoredSetConfig(tdoc);
-        const { existing } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, new Date());
+        const { existing } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
         if (changedRoundId && !existing.some((round) => round._id.equals(changedRoundId))) deny('set_round_problem');
         const refresh = existing.filter((round) => !round.legacy?.scoreLocked
             && (!changedRoundId || round._id.equals(changedRoundId) || round.scoreDirty || round.scoreRevision !== config.revision));
@@ -683,7 +825,7 @@ function prepareScoreboardRoundView(
         viewRound.state = 'open';
         viewRound.closedAt = null;
     }
-    const deadline = roundPersonalEnd(config.settings, tdoc.endAt, viewRound.startedAt);
+    const deadline = roundEffectiveEnd(config.settings, tdoc.endAt, viewRound);
     if (viewRound.state === 'open' && viewAt >= deadline) {
         viewRound.state = 'closed';
         viewRound.closedAt = deadline;

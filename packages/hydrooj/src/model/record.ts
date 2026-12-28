@@ -353,6 +353,10 @@ export default class RecordModel {
             setPracticePretest?: RecordDoc['setPracticePretest'];
             /** Content timestamp from an already persisted legacy exam answer during hand-in. */
             legacyDraftAcceptedAt?: Date;
+            /** Optional participant exam-control version captured when the write was initiated (Q30). */
+            expectedControlVersion?: number;
+            /** Optional metadata passed by legacy finalize / proctor paths. */
+            meta?: Record<string, unknown>;
         } = { type: 'judge' },
     ) {
         const data: RecordDoc = {
@@ -498,7 +502,19 @@ export default class RecordModel {
             if (isContest && args.contest && !args.virtualAttemptId && !args.practiceContext && args.type !== 'verify') {
                 const { bindCodeSubmitToRound, participantKey } = require('./set-round') as typeof import('./set-round');
                 res = await withSetParticipantBoundary(domainId, args.contest, participantKey(uid, data.contestTeamId), async () => {
-                    const binding = await bindCodeSubmitToRound(domainId, args.contest, uid, pid, data.contestTeamId, new Date(), args.legacyDraftAcceptedAt);
+                    const binding = await bindCodeSubmitToRound(
+                        domainId,
+                        args.contest,
+                        uid,
+                        pid,
+                        data.contestTeamId,
+                        new Date(),
+                        args.legacyDraftAcceptedAt,
+                        {
+                            expectedControlVersion: args.expectedControlVersion,
+                            bypassPauseForAdminForce: args.meta?.proctorForced === true,
+                        },
+                    );
                     if (binding) data.setAcceptedAt = binding.acceptedAt;
                     if (binding?.roundId) {
                         if (!setProblemFact({ ...currentProblem, config: currentConfig }).judged) {
@@ -506,6 +522,20 @@ export default class RecordModel {
                         }
                         data.setRoundId = binding.roundId;
                     }
+                    return RecordModel.coll.insertOne(data);
+                });
+            } else if (
+                args.type === 'pretest'
+                && contestContext
+                && ![RecordModel.RECORD_PRETEST, RecordModel.RECORD_GENERATE, RecordModel.RECORD_VERIFY].some((sentinel) => sentinel.equals(contestContext))
+            ) {
+                const { participantKey } = require('./set-round') as typeof import('./set-round');
+                const { assertParticipantCanPretestInContest } = require('./exam-control') as typeof import('./exam-control');
+                res = await withSetParticipantBoundary(domainId, contestContext, participantKey(uid, data.contestTeamId), async () => {
+                    await assertParticipantCanPretestInContest(domainId, contestContext, uid, data.contestTeamId, {
+                        now: new Date(),
+                        expectedControlVersion: args.expectedControlVersion,
+                    });
                     return RecordModel.coll.insertOne(data);
                 });
             } else {

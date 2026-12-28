@@ -801,3 +801,40 @@ it('parses YAML program-fill mode before scoring and keeps a proven locked legac
     await assert.rejects(model.markRoundScoreDirty(domainId, tid, closed._id), /legacy_score_locked/);
     assert.equal(closed.scoreDirty, false);
 });
+
+it('persists explicit closeReason on timeout, student hand-in, and admin force hand-in, and honors extended effectiveDeadlineAt', async () => {
+    const futureBegin = new Date(Date.now() + 60_000);
+    const futureEnd = new Date(futureBegin.getTime() + 3_600_000);
+    contestDoc.beginAt = futureBegin;
+    contestDoc.endAt = futureEnd;
+
+    // Timeout settlement writes closeReason='timeout'
+    const r1 = round(1, 'open');
+    r1.startedAt = futureBegin;
+    await model.settleParticipant(domainId, tid, 1, { now: futureEnd });
+    const settled = coll('contest.rounds').docs.find((d) => same(d._id, r1._id));
+    assert.equal(settled?.state, 'closed');
+    assert.equal(settled?.closeReason, 'timeout');
+
+    // Extended round past T stays open during settle and accepts saveOfficialKind
+    const r2 = round(2, 'open');
+    r2.startedAt = futureBegin;
+    r2.effectiveDeadlineAt = new Date(futureEnd.getTime() + 1_200_000); // T + 20m
+    const afterT = new Date(futureEnd.getTime() + 300_000); // T + 5m
+    await model.settleParticipant(domainId, tid, 1, { now: afterT });
+    assert.equal(coll('contest.rounds').docs.find((d) => same(d._id, r2._id))?.state, 'open');
+    const saved = await model.saveOfficialKind({
+        ...save(r2, 'op-after-T', afterT),
+        finalEnd: futureEnd,
+    });
+    assert.deepEqual(saved.versions, { 1: 1 });
+
+    // Explicit student_hand_in and admin_force_hand_in close reasons persist on handInRound
+    await model.handInRound(r2, config.settings, afterT, futureEnd, { closeReason: 'student_hand_in' });
+    assert.equal(coll('contest.rounds').docs.find((d) => same(d._id, r2._id))?.closeReason, 'student_hand_in');
+
+    const r3 = round(3, 'open');
+    r3.startedAt = futureBegin;
+    await model.handInRound(r3, config.settings, futureBegin, futureEnd, { closeReason: 'admin_force_hand_in', bypassControlChecks: true });
+    assert.equal(coll('contest.rounds').docs.find((d) => same(d._id, r3._id))?.closeReason, 'admin_force_hand_in');
+});

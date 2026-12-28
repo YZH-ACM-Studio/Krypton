@@ -66,6 +66,7 @@ import {
     applyMindmapToChapters,
     assertUniqueCourseMindmapSources,
     CourseChapterGenerateError,
+    projectAuthorizedCourseMindmapSubtree,
     readStoredMindmapChapterSource,
     type MindmapChapterSourceNode,
 } from '../lib/course-mindmap-chapters';
@@ -386,11 +387,13 @@ async function loadCourseAssignUsers(domainId: string, uids: number[]) {
 
 const COURSE_NODE_ID = /^[a-f0-9]{24}$/;
 
+type CourseNodeVisibility = 'public' | 'hidden' | 'private';
+
 interface CourseNodeView {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: CourseNodeVisibility;
     ownerUids: number[];
 }
 
@@ -420,13 +423,18 @@ interface CourseKnowledgeActor {
 interface CourseKnowledgeService {
     listCourseNodes(): Promise<unknown>;
     canEditCourseSubtree(actor: CourseKnowledgeActor, course: CourseNodeView): boolean;
-    listTeachKnowledgeSources(): Promise<unknown>;
+    canBindCourseNodeToCourse?(
+        actor: CourseKnowledgeActor,
+        course: CourseNodeView,
+        options?: { currentBoundCourseNodeId?: string | null },
+    ): boolean;
+    listTeachKnowledgeSources(options?: { actor?: CourseKnowledgeActor | null; includePrivate?: boolean }): Promise<unknown>;
 }
 
 interface EditorCourseNode {
     id: string;
     title: string;
-    visibility: 'public' | 'hidden';
+    visibility: CourseNodeVisibility;
     canEdit: boolean;
 }
 
@@ -462,7 +470,9 @@ function readCourseNodeView(value: unknown, index: number): CourseNodeView {
     const row = value as Record<string, unknown>;
     const id = canonicalNodeId(row.id, `courseNodes[${index}].id`);
     if (typeof row.title !== 'string' || !row.title.trim()) throw new TypeError(`courseNodes[${index}].title must be a string`);
-    if (row.visibility !== 'public' && row.visibility !== 'hidden') throw new TypeError(`courseNodes[${index}].visibility is invalid`);
+    if (row.visibility !== 'public' && row.visibility !== 'hidden' && row.visibility !== 'private') {
+        throw new TypeError(`courseNodes[${index}].visibility is invalid`);
+    }
     if (typeof row.order !== 'number' || !Number.isFinite(row.order)) throw new TypeError(`courseNodes[${index}].order is invalid`);
     if (!Array.isArray(row.ownerUids) || row.ownerUids.some((uid) => !Number.isSafeInteger(uid) || Number(uid) < 1)) {
         throw new TypeError(`courseNodes[${index}].ownerUids is invalid`);
@@ -484,14 +494,34 @@ async function loadCourseNodes(): Promise<CourseNodeView[]> {
     return nodes;
 }
 
-async function editorCourseNodes(actor: CourseKnowledgeActor): Promise<EditorCourseNode[]> {
+function canBindCourseNode(
+    service: CourseKnowledgeService,
+    actor: CourseKnowledgeActor,
+    course: CourseNodeView,
+    currentBoundCourseNodeId: string | null,
+): boolean {
+    if (typeof service.canBindCourseNodeToCourse === 'function') {
+        const allowed = service.canBindCourseNodeToCourse(actor, course, { currentBoundCourseNodeId });
+        if (typeof allowed !== 'boolean') throw new TypeError(`course node bind flag must be boolean node=${course.id}`);
+        return allowed;
+    }
+    if (course.visibility === 'public' || course.visibility === 'hidden') return true;
+    if (course.visibility !== 'private') return false;
+    const canEdit = service.canEditCourseSubtree(actor, course);
+    if (typeof canEdit !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${course.id}`);
+    return canEdit || (currentBoundCourseNodeId !== null && currentBoundCourseNodeId === course.id);
+}
+
+async function editorCourseNodes(actor: CourseKnowledgeActor, currentBoundCourseNodeId: string | null = null): Promise<EditorCourseNode[]> {
     const nodes = await loadCourseNodes();
     const service = courseKnowledgeService();
-    return nodes.map((node) => {
-        const canEdit = service.canEditCourseSubtree(actor, node);
-        if (typeof canEdit !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${node.id}`);
-        return { id: node.id, title: node.title, visibility: node.visibility, canEdit };
-    });
+    return nodes
+        .filter((node) => canBindCourseNode(service, actor, node, currentBoundCourseNodeId))
+        .map((node) => {
+            const canEdit = service.canEditCourseSubtree(actor, node);
+            if (typeof canEdit !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${node.id}`);
+            return { id: node.id, title: node.title, visibility: node.visibility, canEdit };
+        });
 }
 
 function storedCourseNodeId(value: unknown): string | null {
@@ -499,18 +529,30 @@ function storedCourseNodeId(value: unknown): string | null {
     return storedObjectIdString(value, 'course.knowledgeCourseNodeId');
 }
 
-async function resolveKnowledgeCourseNodeId(domainId: string, tid: ObjectId | null, actor: number, raw: string): Promise<ObjectId | null> {
+async function resolveKnowledgeCourseNodeId(
+    domainId: string,
+    tid: ObjectId | null,
+    actor: CourseKnowledgeActor,
+    raw: string,
+    previousCourseNodeId: string | null = null,
+): Promise<ObjectId | null> {
     const requested = raw.trim();
     if (!requested) return null;
     const canonical = requested.toLowerCase();
     const nodes = await loadCourseNodes();
-    if (!COURSE_NODE_ID.test(canonical) || new ObjectId(canonical).toHexString() !== canonical || !nodes.some((node) => node.id === canonical)) {
+    const service = courseKnowledgeService();
+    const matched =
+        COURSE_NODE_ID.test(canonical) && new ObjectId(canonical).toHexString() === canonical
+            ? nodes.find((node) => node.id === canonical)
+            : undefined;
+    if (!matched || !canBindCourseNode(service, actor, matched, previousCourseNodeId)) {
         logger.warn(
-            'Course node binding rejected domain=%s tid=%s actor=%d requested=%s reason=not-course-node',
+            'Course node binding rejected domain=%s tid=%s actor=%d requested=%s reason=%s',
             domainId,
             tid || 'new',
-            actor,
+            actor._id,
             requested,
+            matched ? 'private-course-node-forbidden' : 'not-course-node',
         );
         throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`只能绑定课程节点`);
     }
@@ -558,7 +600,7 @@ function readCourseSubtree(value: unknown, index: number): CourseSubtree {
 }
 
 async function loadCourseSubtrees(): Promise<CourseSubtree[]> {
-    const listed = await courseKnowledgeService().listTeachKnowledgeSources();
+    const listed = await courseKnowledgeService().listTeachKnowledgeSources({ includePrivate: true });
     if (!Array.isArray(listed)) throw new TypeError('teach knowledge sources must be an array');
     const sources = listed.map((source, index) => readCourseSubtree(source, index));
     if (new Set(sources.map((source) => source.courseId)).size !== sources.length) throw new TypeError('teach knowledge sources contain a duplicate course');
@@ -639,6 +681,7 @@ async function courseMindmapForView(
     pids: number[],
     currentUser: any,
     referencedPidsByChapter: Map<number, number[]>,
+    canManage: boolean,
 ) {
     const nodeId = storedCourseNodeId(tdoc.knowledgeCourseNodeId);
     if (!nodeId) return null;
@@ -673,9 +716,14 @@ async function courseMindmapForView(
             chapters,
         });
     }
+    const canViewFullPrivateTree =
+        course.visibility !== 'private' || canManage || courseKnowledgeService().canEditCourseSubtree(currentUser, course);
+    const visibleSubtreeNodes = canViewFullPrivateTree
+        ? subtree.nodes
+        : projectAuthorizedCourseMindmapSubtree(subtree.nodes, usedNodeIds);
     return {
         courseNode: { id: course.id, title: course.title, visibility: course.visibility },
-        nodes: subtree.nodes.map((node) => ({
+        nodes: visibleSubtreeNodes.map((node) => ({
             id: node.id,
             parentId: node.parentId,
             title: node.title,
@@ -1196,7 +1244,7 @@ class CourseDetailHandler extends Handler {
         const [udoc, tsdoc, courseMindmap, publishedIntegrity, [pdict, psdict, ctdocs], collectResult] = await Promise.all([
             user.getById(domainId, tdoc.owner),
             this.user.hasPriv(PRIV.PRIV_USER_PROFILE) ? training.getStatus(domainId, tdoc.docId, this.user._id) : null,
-            activeView === 'mindmap' ? courseMindmapForView(domainId, tdoc, pids, this.user, referencedPidsByChapter) : null,
+            activeView === 'mindmap' ? courseMindmapForView(domainId, tdoc, pids, this.user, referencedPidsByChapter, canManage) : null,
             practiceIntegrityService.getLatestPublished(domainId, 'course', tdoc.docId),
             overviewData,
             collectQuery,
@@ -1463,12 +1511,12 @@ class CourseEditHandler extends Handler {
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const unrestricted = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(PERM.PERM_EDIT_COURSE);
         const storedGroupIds = this.tdoc ? storedCourseGroupIds(this.tdoc.courseGroupIds) : [];
+        const boundId = this.tdoc ? storedCourseNodeId(this.tdoc.knowledgeCourseNodeId) : null;
         const [groupOptions, attachedGroups, courseNodes] = await Promise.all([
             listAttachableGroups(authoritativeDomainId, this.user, { unrestricted }),
             describeGroupRefs(authoritativeDomainId, this.user, storedGroupIds, { unrestricted }),
-            editorCourseNodes(this.user),
+            editorCourseNodes(this.user, boundId),
         ]);
-        const boundId = this.tdoc ? storedCourseNodeId(this.tdoc.knowledgeCourseNodeId) : null;
         const boundCourseNode = boundId ? courseNodes.find((node) => node.id === boundId) || null : null;
         if (boundId && !boundCourseNode) {
             throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`绑定的课程节点不存在`);
@@ -1545,11 +1593,13 @@ class CourseEditHandler extends Handler {
         const previousDag = this.tdoc?.dag || [];
         const dag = await parseChaptersJson(authoritativeDomainId, chaptersJson, previousDag, this.user);
         const courseVideoDueAt = parseCourseVideoDueAt(courseVideoDueAtRaw);
+        const previousBoundCourseNodeId = storedOptionalObjectIdString(this.tdoc?.knowledgeCourseNodeId, 'course.knowledgeCourseNodeId');
         const selectedCourseNodeId = await resolveKnowledgeCourseNodeId(
             authoritativeDomainId,
             tid || null,
-            this.user._id,
+            this.user,
             String(knowledgeCourseNodeId || ''),
+            previousBoundCourseNodeId,
         );
         const pids = training.getPids(dag);
         const existingPids = training.getPids(this.tdoc?.dag || []);

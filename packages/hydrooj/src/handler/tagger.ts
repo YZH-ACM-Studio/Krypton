@@ -794,6 +794,7 @@ class TaggerApplyHandler extends TaggerApiHandler {
                             currentKnowledgeNodeIds: currentCanonical.knowledgeNodeIds,
                             targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
                             selectedNodeIds: canonicalEdit.knowledgeNodeIds,
+                            actor: this.user as any,
                         });
                         const applied = await problem.applyProgrammingTagNormalization({
                             domainId,

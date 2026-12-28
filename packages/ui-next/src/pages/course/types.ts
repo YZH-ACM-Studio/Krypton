@@ -1,5 +1,6 @@
 import { isRecord } from '@hydrooj/common';
 import { groupRefPlainLabel, type GroupRefOption } from '@/components/teach/group-ref-picker';
+import type { CourseNodeVisibility } from '../mindmap/types';
 
 export type CourseExamGate = 'percent' | 'chapter' | 'all';
 
@@ -328,7 +329,7 @@ export interface CourseMindmapNode {
 export interface CourseMindmapCourseNode {
   id: string;
   title: string;
-  visibility: 'public' | 'hidden';
+  visibility: CourseNodeVisibility;
 }
 
 /** Student course mindmap. No map config; the course node is the subtree root. */
@@ -352,7 +353,7 @@ function readMindmapNodeId(value: unknown, field: string): string {
 function readCourseMindmapCourseNode(value: unknown): CourseMindmapCourseNode {
   if (!isRecord(value)) throw new TypeError('courseNode must be an object');
   const visibility = value.visibility;
-  if (visibility !== 'public' && visibility !== 'hidden') throw new TypeError('courseNode.visibility is invalid');
+  if (visibility !== 'public' && visibility !== 'hidden' && visibility !== 'private') throw new TypeError('courseNode.visibility is invalid');
   const title = readMindmapText(value.title, 'courseNode.title');
   if (title.trim() === '') throw new TypeError('courseNode.title must be a string');
   return {

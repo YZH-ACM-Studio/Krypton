@@ -12,6 +12,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { CourseNodeEditor } from '../node-editor/editor';
+import type { CourseNodeVisibility } from '../../mindmap/types';
 import type { ChapterDraft } from '../types';
 import { type CourseEditorPageData, initialChapterDrafts } from './model';
 
@@ -35,7 +36,7 @@ export interface CourseMindmapTabProps {
 interface EditorCourseNode {
   id: string;
   title: string;
-  visibility: 'public' | 'hidden';
+  visibility: CourseNodeVisibility;
   canEdit: boolean;
 }
 
@@ -48,6 +49,7 @@ interface BoundCourseNode {
 const PANEL_DESCRIPTION = '绑定一个课程节点后，可以用它的知识点生成章节，学生在课程页看到这门课的知识点导图。';
 const UNBOUND_LABEL = '不绑定';
 const HIDDEN_HINT = '隐藏';
+const PRIVATE_HINT = '私人';
 const GENERATE_LABEL = '从知识点生成章节';
 const BIND_HINT = '换节点随课程一起保存';
 const EMPTY_TITLE = '这门课还没绑定课程节点';
@@ -69,7 +71,7 @@ function readEditorCourseNode(value: unknown, index: number): EditorCourseNode {
   if (!isRecord(value)) throw new TypeError(`courseNodes[${index}] must be an object`);
   const field = `courseNodes[${index}]`;
   const visibility = value.visibility;
-  if (visibility !== 'public' && visibility !== 'hidden') throw new TypeError(`${field}.visibility is invalid`);
+  if (visibility !== 'public' && visibility !== 'hidden' && visibility !== 'private') throw new TypeError(`${field}.visibility is invalid`);
   if (typeof value.canEdit !== 'boolean') throw new TypeError(`${field}.canEdit must be a boolean`);
   return {
     id: readNodeId(value.id, `${field}.id`),
@@ -335,7 +337,11 @@ function CourseMindmapTabImpl({
                 ...courseNodes.map((node) => ({
                   value: node.id,
                   label: node.title,
-                  ...(node.visibility === 'hidden' ? { hint: HIDDEN_HINT } : {}),
+                  ...(node.visibility === 'hidden'
+                    ? { hint: HIDDEN_HINT }
+                    : node.visibility === 'private'
+                      ? { hint: PRIVATE_HINT }
+                      : {}),
                 })),
               ]}
               ariaLabel="课程节点"

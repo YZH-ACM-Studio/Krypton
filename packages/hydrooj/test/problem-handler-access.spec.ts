@@ -610,18 +610,29 @@ const managedAuthoringStub = {
     }),
     materializeKnowledgeMindmapTags: async (
         nodeIds: string[],
-        options: { required?: boolean; knowledgeMapId?: string; requireMap?: boolean } = {},
+        options: {
+            required?: boolean;
+            knowledgeMapId?: string;
+            requireMap?: boolean;
+            actor?: { _id?: number; hasPriv?: (...privs: number[]) => boolean } | null;
+            filterUnauthorizedPrivate?: boolean;
+        } = {},
     ) => {
         calls.knowledgeMaterializations.push([...nodeIds]);
         if (options.requireMap && options.knowledgeMapId !== knowledgeMapId) throw new GenericError('knowledge map required');
         if (options.required && !nodeIds.length) throw new GenericError('knowledge node required');
         if (nodeIds.includes('stale-node')) throw new GenericError('stale knowledge node');
+        const canSeePrivate = options.actor?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM) === true || options.actor?._id === 7;
+        const visibleIds =
+            options.filterUnauthorizedPrivate && !canSeePrivate
+                ? nodeIds.filter((nodeId) => !nodeId.startsWith('private-'))
+                : [...nodeIds];
         return {
             mapId: knowledgeMapId,
             mapTitle: knowledgeMapTitle,
-            nodeIds: [...nodeIds],
-            nodePaths: nodeIds.map((nodeId) => ({ nodeId, path: `数据结构 / ${nodeId}` })),
-            tags: nodeIds.map((nodeId) => `derived:${nodeId}`),
+            nodeIds: visibleIds,
+            nodePaths: visibleIds.map((nodeId) => ({ nodeId, path: `数据结构 / ${nodeId}` })),
+            tags: visibleIds.map((nodeId) => `derived:${nodeId}`),
         };
     },
     prepareManagedProblemPublication: async (_domainId: string, pdoc: any) => {
@@ -1894,6 +1905,84 @@ describe('P2.11 authoritative problem route domain', () => {
             nodes: [{ nodeId: 'node-1', path: '数据结构 / node-1' }],
         });
         expect(handler.response.body.pdoc).not.to.have.property('managedAuthoring');
+    });
+
+    it('preserves independent problem access while redacting unauthorized private mindmap nodes on detail (X06)', async () => {
+        // Mixed public + private nodes: unrelated user keeps problem access and sees only public node
+        const mixedHandler = makeHandler(ProblemDetailHandler, { _id: 99 });
+        getResults = [
+            {
+                domainId: 'system',
+                docId: 7,
+                owner: 42,
+                hidden: false,
+                title: 'P7',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                tag: [],
+                knowledgeMapId,
+                knowledgeNodeIds: ['node-1', 'private-1'],
+            },
+        ];
+        await mixedHandler._prepare('forged', 7);
+        expect(mixedHandler.response.body.pdoc.title).to.equal('P7');
+        expect(mixedHandler.response.body.pdoc.knowledgeNodeIds).to.deep.equal(['node-1']);
+        expect(mixedHandler.response.body.knowledgeMapView).to.deep.equal({
+            id: knowledgeMapId,
+            title: knowledgeMapTitle,
+            nodes: [{ nodeId: 'node-1', path: '数据结构 / node-1' }],
+        });
+
+        // Private-only node: unrelated user keeps problem access, knowledgeMapView is null and affiliation redacted
+        const privateOnlyHandler = makeHandler(ProblemDetailHandler, { _id: 99 });
+        getResults = [
+            {
+                domainId: 'system',
+                docId: 7,
+                owner: 42,
+                hidden: false,
+                title: 'P7',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                tag: [],
+                knowledgeMapId,
+                knowledgeNodeIds: ['private-1'],
+            },
+        ];
+        await privateOnlyHandler._prepare('forged', 7);
+        expect(privateOnlyHandler.response.body.pdoc.title).to.equal('P7');
+        expect(privateOnlyHandler.response.body.pdoc).not.to.have.keys('knowledgeMapId', 'knowledgeNodeIds');
+        expect(privateOnlyHandler.response.body.knowledgeMapView).to.equal(null);
+
+        // Authorized owner (_id 7) sees both public and private nodes
+        const ownerHandler = makeHandler(ProblemDetailHandler, { _id: 7 });
+        getResults = [
+            {
+                domainId: 'system',
+                docId: 7,
+                owner: 42,
+                hidden: false,
+                title: 'P7',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                tag: [],
+                knowledgeMapId,
+                knowledgeNodeIds: ['node-1', 'private-1'],
+            },
+        ];
+        await ownerHandler._prepare('forged', 7);
+        expect(ownerHandler.response.body.pdoc.knowledgeNodeIds).to.deep.equal(['node-1', 'private-1']);
+        expect(ownerHandler.response.body.knowledgeMapView).to.deep.equal({
+            id: knowledgeMapId,
+            title: knowledgeMapTitle,
+            nodes: [
+                { nodeId: 'node-1', path: '数据结构 / node-1' },
+                { nodeId: 'private-1', path: '数据结构 / private-1' },
+            ],
+        });
     });
 
     it('carries the stable managed draft content capability into the files preflight', async () => {

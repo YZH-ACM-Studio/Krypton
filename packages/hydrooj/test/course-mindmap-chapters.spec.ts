@@ -300,4 +300,24 @@ describe('course chapters generated from the owned mindmap', () => {
         expect(handler).to.include('applyMindmapToChapters');
         expect(handler).to.include('请先创建本课导图，再生成章节');
     });
+
+    it('prunes a private course mindmap subtree to authorized nodes and their ancestors only (A69)', () => {
+        const mod = require('../src/lib/course-mindmap-chapters') as {
+            projectAuthorizedCourseMindmapSubtree?: (
+                nodes: Array<{ id: string; parentId: string | null; title: string; order: number; description?: string }>,
+                usedNodeIds: Iterable<string>,
+            ) => Array<{ id: string; parentId: string | null; title: string; order: number; description?: string }>;
+        };
+        expect(typeof mod.projectAuthorizedCourseMindmapSubtree).to.equal('function');
+        const allNodes = [
+            { id: hex('a'), parentId: null, title: '第一门课分支', order: 0 },
+            { id: hex('1'), parentId: hex('a'), title: '已授权节点', order: 0 },
+            { id: hex('2'), parentId: hex('a'), title: '未授权同级节点', order: 1 },
+            { id: hex('b'), parentId: null, title: '第二门课专属分支', order: 1 },
+            { id: hex('3'), parentId: hex('b'), title: '第二门课叶子', order: 0 },
+        ];
+        const projected = mod.projectAuthorizedCourseMindmapSubtree!(allNodes, [hex('1')]);
+        expect(projected.map((item) => item.id)).to.deep.equal([hex('a'), hex('1')]);
+        expect(mod.projectAuthorizedCourseMindmapSubtree!(allNodes, [])).to.deep.equal([]);
+    });
 });

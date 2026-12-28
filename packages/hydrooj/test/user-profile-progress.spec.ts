@@ -186,7 +186,7 @@ describe('user profile completion histograms', () => {
         expect(source).to.match(/subtitle:\s*maps\.length > 1/);
         expect(source).not.to.match(/title:\s*maps\.length > 1 && mapTitle \?/);
         expect(source).to.include('profileCourseNodeId(node, nodesById, rootId)');
-        expect(source).to.include("if (course.courseVisibility === 'hidden') continue");
+        expect(source).to.include("if (course.courseVisibility !== 'public') continue");
         expect(source).to.match(/href:\s*`\/mindmap\?course=\$\{courseId\}`/);
         expect(source).to.include("'knowledgeMapId'");
         expect(source).to.include('knowledgeMapId: mapId');

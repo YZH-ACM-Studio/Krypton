@@ -17,18 +17,19 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { loadNodeProblems, mindmapProblemHref, MindmapApiError } from './api';
 import { initialCollapsedNodes, MindmapCanvas } from './canvas';
-import { readMindmapSnapshot, type KnowledgeMap, type MindmapNode, type PanelProblem } from './types';
+import { readMindmapSnapshot, type CourseNodeVisibility, type KnowledgeMap, type MindmapNode, type PanelProblem } from './types';
 
 /** Complement of the `lg` sidebar (`min-width: 1024px`), including fractional widths in between. */
 const PUBLIC_DESKTOP_QUERY = '(min-width: 1024px)';
 const HIDDEN_COURSE_HINT = '仅你可见';
+const PRIVATE_COURSE_HINT = '私人';
 const MINE_COURSE_HINT = '我的';
 
 interface PublicCourseNode {
   id: string;
   title: string;
   order: number;
-  visibility: 'public' | 'hidden';
+  visibility: CourseNodeVisibility;
   ownerUids: number[];
   mine: boolean;
   canEdit: boolean;
@@ -48,7 +49,7 @@ function readPublicCourse(value: unknown): PublicCourseNode {
   if (typeof id !== 'string' || id.length === 0) throw new Error('课程节点格式无效');
   if (typeof title !== 'string' || title.length === 0) throw new Error('课程节点格式无效');
   if (typeof order !== 'number' || !Number.isFinite(order)) throw new Error('课程节点格式无效');
-  if (visibility !== 'public' && visibility !== 'hidden') throw new Error('课程节点格式无效');
+  if (visibility !== 'public' && visibility !== 'hidden' && visibility !== 'private') throw new Error('课程节点格式无效');
   if (!Array.isArray(ownerUids)) throw new Error('课程节点格式无效');
   if (typeof mine !== 'boolean' || typeof canEdit !== 'boolean') throw new Error('课程节点格式无效');
   const owners: number[] = [];
@@ -65,11 +66,15 @@ function coursesForMenu(courses: readonly PublicCourseNode[]): PublicCourseNode[
 }
 
 function courseOptionHint(course: PublicCourseNode): string | undefined {
-  const hidden = course.visibility === 'hidden';
-  if (course.mine && hidden) return `${MINE_COURSE_HINT} · ${HIDDEN_COURSE_HINT}`;
+  const visibilityHint =
+    course.visibility === 'private'
+      ? PRIVATE_COURSE_HINT
+      : course.visibility === 'hidden'
+        ? HIDDEN_COURSE_HINT
+        : undefined;
+  if (course.mine && visibilityHint) return `${MINE_COURSE_HINT} · ${visibilityHint}`;
   if (course.mine) return MINE_COURSE_HINT;
-  if (hidden) return HIDDEN_COURSE_HINT;
-  return undefined;
+  return visibilityHint;
 }
 
 /** G5 public page: one map, the visible course nodes, and the selected subtree. */

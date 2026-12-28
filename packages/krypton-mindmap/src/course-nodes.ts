@@ -2,18 +2,30 @@ import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ObjectId, PRIV, PrivilegeError } from 'hydrooj';
 import { getMergedMap, nodesColl } from './db';
 import { MindmapConflictError, MindmapRequestError } from './error';
-import type { MindmapNode } from './types';
+import type { CourseNodeVisibility, MindmapNode } from './types';
 
 export { getMergedMap };
+export type { CourseNodeVisibility };
 
 const logger = new Logger('krypton-mindmap.course-nodes');
 const MAX_OWNER_UIDS = 50;
+
+export const COURSE_NODE_VISIBILITIES = ['public', 'hidden', 'private'] as const;
+
+export type CourseNodeAccessScenario =
+    | 'public_browse'
+    | 'teach_compose'
+    | 'problem_authoring'
+    | 'course_bind'
+    | 'course_editor_read'
+    | 'course_editor_write'
+    | 'profile_public';
 
 export interface CourseNodeView {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: CourseNodeVisibility;
     ownerUids: number[];
 }
 
@@ -26,8 +38,14 @@ interface CourseNodeSettings {
     actor: MindmapActor;
     nodeId: string;
     expectedUpdatedAt: Date;
-    visibility: 'public' | 'hidden';
+    visibility: CourseNodeVisibility;
     ownerUids: number[];
+}
+
+export interface CourseNodeAccessOptions {
+    boundCourseNodeIds?: ReadonlySet<string>;
+    currentBoundCourseNodeId?: string | null;
+    includeHidden?: boolean;
 }
 
 function sameId(left: ObjectId | null | undefined, right: ObjectId | null | undefined): boolean {
@@ -58,13 +76,17 @@ function canonicalOwnerUids(values: unknown): number[] {
     return owners;
 }
 
-function assertVisibility(value: unknown): 'public' | 'hidden' {
-    if (value !== 'public' && value !== 'hidden') throw new MindmapRequestError(localizedErrorText`课程公开状态无效`);
+export function isCourseNodeVisibility(value: unknown): value is CourseNodeVisibility {
+    return value === 'public' || value === 'hidden' || value === 'private';
+}
+
+export function assertCourseVisibility(value: unknown): CourseNodeVisibility {
+    if (!isCourseNodeVisibility(value)) throw new MindmapRequestError(localizedErrorText`课程公开状态无效`);
     return value;
 }
 
-function toCourseView(node: MindmapNode): CourseNodeView {
-    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden') {
+export function toCourseView(node: MindmapNode): CourseNodeView {
+    if (!isCourseNodeVisibility(node.courseVisibility)) {
         throw new MindmapRequestError(localizedErrorText`课程节点缺少公开状态或负责教师`);
     }
     if (!Array.isArray(node.ownerUids) || node.ownerUids.some((uid) => typeof uid !== 'number')) {
@@ -113,20 +135,116 @@ export function courseNodeInTree(rootNodeId: ObjectId, node: MindmapNode, byId: 
     throw new MindmapRequestError(localizedErrorText`知识图谱节点不在总根下面`);
 }
 
-export function canEditCourseSubtree(actor: MindmapActor, course: CourseNodeView): boolean {
-    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || course.ownerUids.includes(actor._id);
+function hasValidActorId(actor: MindmapActor | null | undefined): actor is MindmapActor {
+    return Boolean(actor && typeof actor._id === 'number' && Number.isSafeInteger(actor._id) && actor._id > 0);
 }
 
-export function canSeeCourseNode(actor: MindmapActor | null, course: CourseNodeView): boolean {
+export function canEditCourseSubtree(actor: MindmapActor | null | undefined, course: CourseNodeView): boolean {
+    if (!isCourseNodeVisibility(course.visibility) || !actor) return false;
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
+    return hasValidActorId(actor) && course.ownerUids.includes(actor._id);
+}
+
+/** Public mindmap browsing, course dropdown, direct /mindmap?course=, and read-only path visibility. */
+export function canSeeCourseNode(actor: MindmapActor | null | undefined, course: CourseNodeView): boolean {
+    if (!isCourseNodeVisibility(course.visibility)) return false;
     if (course.visibility === 'public') return true;
-    if (!actor) return false;
     return canEditCourseSubtree(actor, course);
+}
+
+/** Teach compose knowledge tree, bank filter, placement, and preview. Hidden courses stay usable (A70). */
+export function canUseCourseNodeInTeach(actor: MindmapActor | null | undefined, course: CourseNodeView): boolean {
+    if (!isCourseNodeVisibility(course.visibility)) return false;
+    if (course.visibility === 'public' || course.visibility === 'hidden') return true;
+    return canEditCourseSubtree(actor, course);
+}
+
+/** Problem authoring selector & tag directory. Public-only mode excludes hidden and private; authoring mode gates private by owner/admin. */
+export function canSelectCourseNodeForProblem(
+    actor: MindmapActor | null | undefined,
+    course: CourseNodeView,
+    options: { includeHidden?: boolean } = {},
+): boolean {
+    if (!isCourseNodeVisibility(course.visibility)) return false;
+    const includeHidden = options.includeHidden !== false;
+    if (course.visibility === 'public') return true;
+    if (!includeHidden) return false;
+    if (course.visibility === 'hidden') return true;
+    return canEditCourseSubtree(actor, course);
+}
+
+/** Course binding selector & save validation. Existing bound courses keep their current private binding without opening new bindings. */
+export function canBindCourseNodeToCourse(
+    actor: MindmapActor | null | undefined,
+    course: CourseNodeView,
+    options: { currentBoundCourseNodeId?: string | null } = {},
+): boolean {
+    if (!isCourseNodeVisibility(course.visibility)) return false;
+    if (course.visibility === 'public' || course.visibility === 'hidden') return true;
+    if (canEditCourseSubtree(actor, course)) return true;
+    return Boolean(options.currentBoundCourseNodeId && options.currentBoundCourseNodeId === course.id);
+}
+
+/** Read access to GET /mindmap/:nodeId/edit: admin/owners (editable) or same-domain bound course owner/maintainer (read-only). */
+export function canReadCourseNodeEditor(
+    actor: MindmapActor | null | undefined,
+    course: CourseNodeView,
+    boundCourseNodeIds: ReadonlySet<string>,
+): boolean {
+    if (!isCourseNodeVisibility(course.visibility) || !actor) return false;
+    if (canEditCourseSubtree(actor, course)) return true;
+    return hasValidActorId(actor) && boundCourseNodeIds.has(course.id);
+}
+
+/** Read access to /api/mindmap/problems: anyone who can browse the course node, or same-domain bound course owner/maintainer. */
+export function canReadCourseNodeProblems(
+    actor: MindmapActor | null | undefined,
+    course: CourseNodeView,
+    boundCourseNodeIds: ReadonlySet<string>,
+): boolean {
+    if (!isCourseNodeVisibility(course.visibility)) return false;
+    if (canSeeCourseNode(actor, course)) return true;
+    return hasValidActorId(actor) && boundCourseNodeIds.has(course.id);
+}
+
+/** Public user profile completion histograms strictly expose only public course nodes. */
+export function isPublicProfileCourseNode(course: Pick<CourseNodeView, 'visibility'> | { courseVisibility?: unknown }): boolean {
+    const visibility = 'visibility' in course ? course.visibility : course.courseVisibility;
+    return visibility === 'public';
+}
+
+export function canAccessCourseNode(
+    scenario: CourseNodeAccessScenario,
+    actor: MindmapActor | null | undefined,
+    course: CourseNodeView,
+    options: CourseNodeAccessOptions = {},
+): boolean {
+    switch (scenario) {
+        case 'public_browse':
+            return canSeeCourseNode(actor, course);
+        case 'teach_compose':
+            return canUseCourseNodeInTeach(actor, course);
+        case 'problem_authoring':
+            return canSelectCourseNodeForProblem(actor, course, { includeHidden: options.includeHidden });
+        case 'course_bind':
+            return canBindCourseNodeToCourse(actor, course, { currentBoundCourseNodeId: options.currentBoundCourseNodeId });
+        case 'course_editor_read':
+            return canReadCourseNodeEditor(actor, course, options.boundCourseNodeIds ?? new Set());
+        case 'course_editor_write':
+            return canEditCourseSubtree(actor, course);
+        case 'profile_public':
+            return isPublicProfileCourseNode(course);
+        default: {
+            const exhaustive: never = scenario;
+            throw new TypeError(`unknown course node access scenario ${String(exhaustive)}`);
+        }
+    }
 }
 
 export async function setCourseNodeSettings(input: CourseNodeSettings): Promise<CourseNodeView> {
     const map = await getMergedMap();
     if (!input.actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
-    const visibility = assertVisibility(input.visibility);
+    const visibility = assertCourseVisibility(input.visibility);
     const ownerUids = canonicalOwnerUids(input.ownerUids);
     if (!(input.expectedUpdatedAt instanceof Date) || Number.isNaN(input.expectedUpdatedAt.getTime())) {
         throw new MindmapRequestError(localizedErrorText`节点版本无效`);

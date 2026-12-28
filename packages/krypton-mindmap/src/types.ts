@@ -1,5 +1,7 @@
 import type { ObjectId } from 'mongodb';
 
+export type CourseNodeVisibility = 'public' | 'hidden' | 'private';
+
 /** A node belongs to exactly one knowledge map. */
 export interface MindmapNode {
     _id: ObjectId;
@@ -16,7 +18,7 @@ export interface MindmapNode {
     /** Shared included problems (docId decimal strings). Union with knowledge membership. */
     problemIds: string[];
     /** Course nodes only (direct children of the merged root). Required there. */
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: CourseNodeVisibility;
     /** Course nodes only. Responsible teachers, ascending and deduped. Required there. */
     ownerUids?: number[];
     /** Sibling ordering within the same parent (smaller = first). */
@@ -41,6 +43,10 @@ export interface MindmapMaterializeOptions {
     requirePublicMap?: boolean;
     field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
     includePathVersion?: boolean;
+    /** Optional caller for private course-node gating. Pass `null` for anonymous viewers. */
+    actor?: { _id: number; hasPriv(...privileges: number[]): boolean } | null;
+    /** Read-only projections (e.g. problem detail) omit unauthorized private nodes instead of throwing. */
+    filterUnauthorizedPrivate?: boolean;
 }
 
 export interface MindmapPathVersion {

@@ -31,7 +31,7 @@ interface StudentMindmapProblem {
 
 /** Shape returned by courseMindmapForView: no map config, nodes use id and title. */
 interface StudentMindmapPayload {
-  courseNode: { id: string; title: string; visibility: 'public' | 'hidden' };
+  courseNode: { id: string; title: string; visibility: 'public' | 'hidden' | 'private' };
   nodes: StudentMindmapNode[];
   problems: StudentMindmapProblem[];
   usedNodeIds: string[];
@@ -82,6 +82,27 @@ describe('course student mindmap', () => {
   it('renders no payload nodes when the course mindmap is absent', () => {
     renderStudent(null);
     expect(screen.queryByText(ARRAY_TITLE)).toBeNull();
+    expect(screen.queryByText(LOOP_TITLE)).toBeNull();
+  });
+
+  it('renders pruned authorized nodes for a private course mindmap and rejects unknown visibility (A69)', async () => {
+    const payload: StudentMindmapPayload = {
+      courseNode: { id: COURSE_NODE_ID, title: COURSE_TITLE, visibility: 'private' },
+      nodes: [{ id: ARRAY_ID, parentId: null, title: ARRAY_TITLE, order: 0 }],
+      problems: [
+        {
+          domainId: 'system',
+          docId: 12,
+          pid: 'P12',
+          title: '数组求和题',
+          nodeIds: [ARRAY_ID],
+          chapters: [{ id: 1, title: '第一章' }],
+        },
+      ],
+      usedNodeIds: [ARRAY_ID],
+    };
+    renderStudent(payload);
+    expect(await screen.findByText(ARRAY_TITLE)).toBeInTheDocument();
     expect(screen.queryByText(LOOP_TITLE)).toBeNull();
   });
 });

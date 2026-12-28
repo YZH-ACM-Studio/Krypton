@@ -1,4 +1,11 @@
 import { ObjectId } from 'hydrooj';
+import {
+    canUseCourseNodeInTeach,
+    isCourseNodeVisibility,
+    type CourseNodeView,
+    type CourseNodeVisibility,
+    type MindmapActor,
+} from './course-nodes';
 import { getMergedMap, nodesColl } from './db';
 import type { MindmapNode } from './types';
 
@@ -15,8 +22,12 @@ export interface TeachKnowledgeSource {
     /** Course node id. */
     courseId: string;
     title: string;
-    /** `courseVisibility === 'hidden'`. */
+    /** `courseVisibility !== 'public'`. */
     hidden: boolean;
+    /** Canonical course visibility (`'public' | 'hidden' | 'private'`). */
+    visibility: CourseNodeVisibility;
+    /** Responsible teacher uids (ascending, deduped). */
+    ownerUids: number[];
     /** Merged knowledge map id. */
     mapId: string;
     /** Course node id. Its direct children use `parentId: null`. Siblings are ordered by `order`, then id. */
@@ -24,6 +35,12 @@ export interface TeachKnowledgeSource {
     pinnedDocIds: number[];
     /** Course node omitted. */
     nodes: TeachKnowledgeSourceNode[];
+}
+
+export interface ListTeachKnowledgeSourcesOptions {
+    actor?: MindmapActor | null;
+    /** Internal bound-course projection only (e.g. student course mindmap / chapter generation). */
+    includePrivate?: boolean;
 }
 
 function idHex(value: unknown, label: string): string {
@@ -61,10 +78,16 @@ function nodeTitle(node: MindmapNode, nodeId: string): string {
     return node.topic;
 }
 
-function courseHidden(node: MindmapNode, nodeId: string): boolean {
-    if (node.courseVisibility === 'hidden') return true;
-    if (node.courseVisibility === 'public') return false;
+function courseVisibilityOf(node: MindmapNode, nodeId: string): CourseNodeVisibility {
+    if (isCourseNodeVisibility(node.courseVisibility)) return node.courseVisibility;
     throw new TypeError(`teach knowledge course visibility is invalid node=${nodeId}`);
+}
+
+function courseOwnerUidsOf(node: MindmapNode, nodeId: string): number[] {
+    if (!Array.isArray(node.ownerUids) || node.ownerUids.some((uid) => typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid < 1)) {
+        throw new TypeError(`teach knowledge course owners are invalid node=${nodeId}`);
+    }
+    return [...node.ownerUids];
 }
 
 function compareSourceNodes(left: TeachKnowledgeSourceNode, right: TeachKnowledgeSourceNode): number {
@@ -185,8 +208,8 @@ function subtreeDocuments(byId: Map<string, MindmapNode>, rootId: string, mapId:
     return documents;
 }
 
-/** One source per course node on the merged graph. Hidden courses stay in the list. */
-export async function listTeachKnowledgeSources(): Promise<TeachKnowledgeSource[]> {
+/** One source per course node on the merged graph. Hidden courses stay usable; private courses require owner/admin (or explicit bound-course read). */
+export async function listTeachKnowledgeSources(options: ListTeachKnowledgeSourcesOptions = {}): Promise<TeachKnowledgeSource[]> {
     const map = await getMergedMap();
     const mapId = idHex(map._id, 'map');
     const rootId = idHex(map.rootNodeId, 'root');
@@ -211,10 +234,23 @@ export async function listTeachKnowledgeSources(): Promise<TeachKnowledgeSource[
             if (claimed.has(id)) throw new Error(`teach knowledge node in two courses map=${mapId} node=${id}`);
             claimed.add(id);
         }
+        const visibility = courseVisibilityOf(course, courseId);
+        const ownerUids = courseOwnerUidsOf(course, courseId);
+        const title = nodeTitle(course, courseId);
+        const courseView: CourseNodeView = {
+            id: courseId,
+            title,
+            order: nodeOrder(course, courseId),
+            visibility,
+            ownerUids,
+        };
+        if (!options.includePrivate && !canUseCourseNodeInTeach(options.actor ?? null, courseView)) continue;
         sources.push({
             courseId,
-            title: nodeTitle(course, courseId),
-            hidden: courseHidden(course, courseId),
+            title,
+            hidden: visibility !== 'public',
+            visibility,
+            ownerUids,
             mapId,
             rootNodeId: courseId,
             pinnedDocIds: pinnedDocIds(course, courseId),

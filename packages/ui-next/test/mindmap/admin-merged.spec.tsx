@@ -5,12 +5,13 @@ import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstra
 import { AdminMindmapPage } from '../../src/pages/mindmap/admin.tsx';
 
 const VERSION = '2026-10-16T00:00:00.000Z';
-const PUBLIC_DESCRIPTION = '出现在公开导图页';
-const HIDDEN_DESCRIPTION = '只有管理员和负责教师能在导图页看到；老师组卷时仍能用';
+const PUBLIC_DESCRIPTION = '出现在公开导图页，所有人可见，教师可用于组卷';
+const HIDDEN_DESCRIPTION = '只有管理员和负责教师能在导图页看到；其他教师组卷时仍能用';
+const PRIVATE_DESCRIPTION = '仅管理员和负责教师可见、管理并用于组卷；绑定课程维护者只读，学生仅在课内查看已授权内容';
 const TEACHER_HINT = '负责教师可以编辑这门课下面的知识点，不能改课程节点本身';
 const COLLECTED_HINT = '收录题：把不是挂在这个知识点上的题也算进来';
 const SAVE_LABEL = '保存课程节点设置';
-const PUBLIC_SWITCH = '对学生公开';
+const VISIBILITY_GROUP = '可见性';
 
 function makeBootstrap(data: Record<string, unknown>): KryptonBootstrap {
   return {
@@ -215,10 +216,10 @@ function numericIds(value: unknown): number[] {
   return ids;
 }
 
-function checkedSwitch(name: string): HTMLInputElement {
-  const toggle = screen.getByRole('switch', { name });
-  if (!(toggle instanceof HTMLInputElement)) throw new Error(`${name} is not an input`);
-  return toggle;
+function visibilityRadio(name: string): HTMLInputElement {
+  const radio = screen.getByRole('radio', { name });
+  if (!(radio instanceof HTMLInputElement)) throw new Error(`${name} is not a radio input`);
+  return radio;
 }
 
 afterEach(() => {
@@ -262,12 +263,16 @@ describe('admin mindmap page on the merged tree', () => {
     expect(outlineItem('知识图谱').textContent).to.include('知识图谱');
     expect(outlineItem('程序设计基础(I)').textContent).to.include('程序设计基础(I)');
     expect(outlineItem('实验室安全与防护').textContent).to.include('实验室安全与防护');
-    expect(screen.queryByRole('switch', { name: PUBLIC_SWITCH })).to.equal(null);
+    expect(screen.queryByRole('radiogroup', { name: VISIBILITY_GROUP })).to.equal(null);
 
     await user.click(outlineItem('程序设计基础(I)'));
-    const publicToggle = checkedSwitch(PUBLIC_SWITCH);
-    expect(publicToggle.checked).to.equal(true);
+    expect(screen.getByRole('radiogroup', { name: VISIBILITY_GROUP })).not.to.equal(null);
+    expect(visibilityRadio('公开').checked).to.equal(true);
+    expect(visibilityRadio('隐藏').checked).to.equal(false);
+    expect(visibilityRadio('私人').checked).to.equal(false);
     expect(screen.getByText(PUBLIC_DESCRIPTION)).not.to.equal(null);
+    expect(screen.getByText(HIDDEN_DESCRIPTION)).not.to.equal(null);
+    expect(screen.getByText(PRIVATE_DESCRIPTION)).not.to.equal(null);
     expect(screen.getByText('负责教师')).not.to.equal(null);
     expect(screen.getByText(TEACHER_HINT)).not.to.equal(null);
     expect(screen.getByText('课程节点')).not.to.equal(null);
@@ -275,31 +280,30 @@ describe('admin mindmap page on the merged tree', () => {
     expect(save.getAttribute('data-variant')).to.equal('secondary');
     expect(save.getAttribute('data-size')).to.equal('sm');
 
-    await user.click(publicToggle);
-    expect(publicToggle.checked).to.equal(false);
-    expect(screen.getByText(HIDDEN_DESCRIPTION)).not.to.equal(null);
-    expect(screen.queryByText(PUBLIC_DESCRIPTION)).to.equal(null);
+    await user.click(visibilityRadio('隐藏'));
+    expect(visibilityRadio('隐藏').checked).to.equal(true);
+    await user.click(visibilityRadio('私人'));
+    expect(visibilityRadio('私人').checked).to.equal(true);
 
     await user.click(outlineItem('实验室安全与防护'));
-    const hiddenToggle = checkedSwitch(PUBLIC_SWITCH);
-    expect(hiddenToggle.checked).to.equal(false);
+    expect(visibilityRadio('隐藏').checked).to.equal(true);
     expect(screen.getByText(HIDDEN_DESCRIPTION)).not.to.equal(null);
     expect(screen.getByText(TEACHER_HINT)).not.to.equal(null);
 
     await user.click(within(outlineItem('程序设计基础(I)')).getByRole('button', { name: '展开节点' }));
     await user.click(outlineItem('一维数组'));
     expect(screen.getByRole('heading', { name: '一维数组' })).not.to.equal(null);
-    expect(screen.queryByRole('switch', { name: PUBLIC_SWITCH })).to.equal(null);
+    expect(screen.queryByRole('radiogroup', { name: VISIBILITY_GROUP })).to.equal(null);
     expect(screen.queryByText('负责教师')).to.equal(null);
     expect(screen.queryByText(TEACHER_HINT)).to.equal(null);
     expect(screen.queryByRole('button', { name: SAVE_LABEL })).to.equal(null);
   });
 
-  it('posts visibility and owner uids when saving course-node settings', async () => {
+  it('posts visibility (including private) and owner uids when saving course-node settings', async () => {
     const user = userEvent.setup();
     const calls = renderPage();
     await user.click(outlineItem('程序设计基础(I)'));
-    await user.click(checkedSwitch(PUBLIC_SWITCH));
+    await user.click(visibilityRadio('私人'));
     await user.click(screen.getByRole('button', { name: SAVE_LABEL }));
 
     await waitFor(() => {
@@ -310,8 +314,19 @@ describe('admin mindmap page on the merged tree', () => {
     expect(posted?.init?.method).to.equal('POST');
     const fields = postedFields(posted?.init);
     expect(findField(fields, 'operation')).to.equal('settings');
-    expect(findField(fields, 'visibility')).to.equal('hidden');
+    expect(findField(fields, 'visibility')).to.equal('private');
     expect(numericIds(findField(fields, 'ownerUids')).slice().sort((left, right) => left - right)).to.deep.equal([3, 7]);
+  });
+
+  it('fails closed when a course node carries an unknown courseVisibility value', () => {
+    const data = pageData();
+    (data.nodes as Array<Record<string, unknown>>)[1].courseVisibility = 'internal';
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => renderPage(data)).to.throw('课程公开状态无效');
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it('saves a collected problem as its docId and shows the title', async () => {

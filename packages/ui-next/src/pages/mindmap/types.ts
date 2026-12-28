@@ -1,5 +1,7 @@
 import { isRecord } from '@hydrooj/common';
 
+export type CourseNodeVisibility = 'public' | 'hidden' | 'private';
+
 export interface MindmapNode {
   _id: string;
   mapId: string;
@@ -11,7 +13,7 @@ export interface MindmapNode {
   tags: string[];
   problemIds: string[];
   /** Present only on a course node (direct child of the merged root). */
-  courseVisibility?: 'public' | 'hidden';
+  courseVisibility?: CourseNodeVisibility;
   /** Present only on a course node. Positive user ids. */
   ownerUids?: number[];
   order: number;
@@ -81,10 +83,10 @@ function textList(record: Record<string, unknown>, key: string, invalid: string)
   return items;
 }
 
-function readCourseVisibility(record: Record<string, unknown>): 'public' | 'hidden' | undefined {
+function readCourseVisibility(record: Record<string, unknown>): CourseNodeVisibility | undefined {
   if (!Object.hasOwn(record, 'courseVisibility') || record.courseVisibility == null) return undefined;
   const value = record.courseVisibility;
-  if (value !== 'public' && value !== 'hidden') throw new Error('课程公开状态无效');
+  if (value !== 'public' && value !== 'hidden' && value !== 'private') throw new Error('课程公开状态无效');
   return value;
 }
 

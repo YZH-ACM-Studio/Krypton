@@ -34,7 +34,7 @@ interface CourseNodeFixture {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: 'public' | 'hidden' | 'private';
     ownerUids: number[];
     problemIds?: string[];
 }
@@ -53,7 +53,7 @@ interface CourseNodeView {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: 'public' | 'hidden' | 'private';
     ownerUids: number[];
 }
 
@@ -205,7 +205,9 @@ async function listTeachKnowledgeSources(): Promise<Array<Record<string, unknown
         return {
             courseId: course.id,
             title: course.title,
-            hidden: course.visibility === 'hidden',
+            hidden: course.visibility !== 'public',
+            visibility: course.visibility,
+            ownerUids: [...course.ownerUids],
             mapId: MERGED_MAP,
             rootNodeId: course.id,
             pinnedDocIds: course.problemIds?.map(Number) ?? [],
@@ -1073,5 +1075,150 @@ describe('course chapter references', () => {
         }
         expect(savedEdits).to.deep.equal([]);
         expect(savedAdds).to.deep.equal([]);
+    });
+});
+
+describe('private course node binding and A69 student projection', () => {
+    const HIDDEN_NODE = '64b000000000000000000098';
+    const PRIVATE_NODE = '64b000000000000000000099';
+    const PRIV_BRANCH_1 = '64b0000000000000000000a1';
+    const PRIV_LEAF_AUTH = '64b0000000000000000000a2';
+    const PRIV_LEAF_HIDDEN = '64b0000000000000000000a3';
+    const PRIV_BRANCH_2 = '64b0000000000000000000a4';
+    const PRIV_LEAF_COURSE2 = '64b0000000000000000000a5';
+
+    beforeEach(() => {
+        courseNodeRows.push(
+            {
+                id: COURSE_NODE,
+                title: '数据结构',
+                order: 1,
+                visibility: 'public',
+                ownerUids: [7],
+            },
+            {
+                id: HIDDEN_NODE,
+                title: '隐藏课程导图',
+                order: 2,
+                visibility: 'hidden',
+                ownerUids: [7],
+            },
+            {
+                id: PRIVATE_NODE,
+                title: '私人课程导图',
+                order: 3,
+                visibility: 'private',
+                ownerUids: [7],
+            },
+        );
+        subtreeRows.push(
+            { id: PRIV_BRANCH_1, courseId: PRIVATE_NODE, parentId: PRIVATE_NODE, title: '课程一分支', order: 0, problemIds: [] },
+            { id: PRIV_LEAF_AUTH, courseId: PRIVATE_NODE, parentId: PRIV_BRANCH_1, title: '已授权考点', order: 0, problemIds: [] },
+            { id: PRIV_LEAF_HIDDEN, courseId: PRIVATE_NODE, parentId: PRIV_BRANCH_1, title: '未授权考点', order: 1, problemIds: [] },
+            { id: PRIV_BRANCH_2, courseId: PRIVATE_NODE, parentId: PRIVATE_NODE, title: '课程二专属分支', order: 1, problemIds: [] },
+            { id: PRIV_LEAF_COURSE2, courseId: PRIVATE_NODE, parentId: PRIV_BRANCH_2, title: '课程二考点', order: 0, problemIds: [] },
+        );
+    });
+
+    it('hides private course nodes from unrelated teachers in course editor and rejects unauthorized binding, while allowing existing bound maintainer to preserve binding (A68)', async () => {
+        // Unrelated teacher (uid 42, not in ownerUids [7]) creating or editing an unbound course
+        const unboundCourse = makeCourse({ owner: 42 });
+        currentCourse = unboundCourse;
+        const editor = makeHandler('course_edit', false);
+        editor.tdoc = unboundCourse;
+        await editor.get('forged-domain');
+        const listedIds = ((editor.response.body.courseNodes as Array<{ id: string }>) || []).map((item) => item.id);
+        expect(listedIds).not.to.include(PRIVATE_NODE);
+        expect(listedIds).to.include(COURSE_NODE);
+
+        // Unrelated teacher cannot bind someone else's private course node
+        const bindErr = await captureFailure(() =>
+            editor.post('forged-domain', unboundCourse.docId, '课程', '', chaptersJson(), '', '', [], PRIVATE_NODE),
+        );
+        expect(bindErr?.name).to.equal('ValidationError');
+
+        // Existing maintainer (uid 42) of a course ALREADY bound to PRIVATE_NODE sees it as boundCourseNode (canEdit: false) and can save keeping binding
+        const boundCourse = makeCourse({ owner: 42, knowledgeCourseNodeId: new ObjectId(PRIVATE_NODE) });
+        currentCourse = boundCourse;
+        const boundEditor = makeHandler('course_edit', false);
+        boundEditor.tdoc = boundCourse;
+        await boundEditor.get('forged-domain');
+        expect((boundEditor.response.body.boundCourseNode as { id: string; canEdit: boolean } | null)?.id).to.equal(PRIVATE_NODE);
+        expect((boundEditor.response.body.boundCourseNode as { id: string; canEdit: boolean } | null)?.canEdit).to.equal(false);
+        await boundEditor.post('forged-domain', boundCourse.docId, '课程改名', '', chaptersJson(), '', '', [], PRIVATE_NODE);
+        expect(String(lastEdit().set.knowledgeCourseNodeId)).to.equal(PRIVATE_NODE);
+
+        // Owner (uid 7) and admin CAN see and bind PRIVATE_NODE
+        const adminEditor = makeHandler('course_edit', true);
+        adminEditor.tdoc = unboundCourse;
+        await adminEditor.get('forged-domain');
+        expect(((adminEditor.response.body.courseNodes as Array<{ id: string }>) || []).map((item) => item.id)).to.include(PRIVATE_NODE);
+    });
+
+    it('projects only authorized visible nodes and ancestors for a student in course 1 when two courses bind the same private node (A69)', async () => {
+        problemDocs.set(101, {
+            domainId: 'system',
+            docId: 101,
+            pid: 'P101',
+            owner: 7,
+            title: '可见题',
+            hidden: false,
+            knowledgeNodeIds: [new ObjectId(PRIV_LEAF_AUTH)],
+        });
+        problemDocs.set(102, {
+            domainId: 'system',
+            docId: 102,
+            pid: 'P102',
+            owner: 7,
+            title: '隐藏题',
+            hidden: true,
+            knowledgeNodeIds: [new ObjectId(PRIV_LEAF_HIDDEN)],
+        });
+        problemDocs.set(201, {
+            domainId: 'system',
+            docId: 201,
+            pid: 'P201',
+            owner: 7,
+            title: '第二门课题',
+            hidden: false,
+            knowledgeNodeIds: [new ObjectId(PRIV_LEAF_COURSE2)],
+        });
+
+        const course1 = makeCourse({
+            owner: 7,
+            knowledgeCourseNodeId: new ObjectId(PRIVATE_NODE),
+            dag: [{ _id: 1, title: '第一章', requireNids: [], pids: [101, 102], tids: [] }],
+        });
+        currentCourse = course1;
+
+        // Student (uid 99, no PERM_EDIT_COURSE, not owner) views course1?view=mindmap
+        const studentDetail = makeHandler('course_detail', false);
+        (studentDetail as unknown as { user: TestUser }).user = {
+            _id: 99,
+            _problemAclLoaded: true,
+            _problemAclDomainId: 'system',
+            hasPerm: (...wanted: bigint[]) => wanted.includes(PERM.PERM_VIEW_PROBLEM),
+            hasPriv: (...wanted: number[]) => wanted.includes(PRIV.PRIV_USER_PROFILE),
+            own: () => false,
+        };
+        await studentDetail.get('forged-domain', course1.docId, 'mindmap');
+        const studentMindmap = studentDetail.response.body.courseMindmap as {
+            courseNode: { id: string; visibility: string };
+            nodes: Array<{ id: string }>;
+            problems: Array<{ docId: number }>;
+            usedNodeIds: string[];
+        };
+        expect(studentMindmap.courseNode.visibility).to.equal('private');
+        expect(studentMindmap.problems.map((p) => p.docId)).to.deep.equal([101]);
+        expect(studentMindmap.usedNodeIds).to.deep.equal([PRIV_LEAF_AUTH]);
+        // Must ONLY include PRIV_BRANCH_1 and PRIV_LEAF_AUTH — NOT PRIV_LEAF_HIDDEN and NOT PRIV_BRANCH_2 / PRIV_LEAF_COURSE2!
+        expect(studentMindmap.nodes.map((n) => n.id)).to.deep.equal([PRIV_BRANCH_1, PRIV_LEAF_AUTH]);
+
+        // Manager / owner still sees the full bound private tree
+        const adminDetail = makeHandler('course_detail', true);
+        await adminDetail.get('forged-domain', course1.docId, 'mindmap');
+        const adminMindmap = adminDetail.response.body.courseMindmap as { nodes: Array<{ id: string }> };
+        expect(adminMindmap.nodes.map((n) => n.id)).to.include(PRIV_BRANCH_2);
+        expect(adminMindmap.nodes.map((n) => n.id)).to.include(PRIV_LEAF_HIDDEN);
     });
 });

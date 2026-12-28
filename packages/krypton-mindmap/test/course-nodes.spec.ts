@@ -23,7 +23,7 @@ interface NodeDocument {
     order: number;
     createdAt: Date;
     updatedAt: Date;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
     coursePins?: number[];
 }
@@ -309,7 +309,7 @@ function makeNode(input: {
     topic: string;
     order: number;
     second: number;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
 }): NodeDocument {
     const now = atSecond(input.second);
@@ -415,7 +415,7 @@ function snapshot(node: NodeDocument) {
 }
 
 function courseView(node: NodeDocument): CourseNodeView {
-    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden') {
+    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden' && node.courseVisibility !== 'private') {
         throw new Error(`fixture ${node.topic} is missing courseVisibility`);
     }
     return {
@@ -728,5 +728,114 @@ describe('merged knowledge graph course nodes', () => {
         expect(api.canEditCourseSubtree(teacher, visible)).to.equal(false);
         expect(api.canEditCourseSubtree(stranger, hidden)).to.equal(false);
         expect(api.canEditCourseSubtree(admin, visible)).to.equal(true);
+    });
+
+    it('saves private visibility with CAS, rejects unknown visibility, and enforces unified scenario access rules (Q35/A68/A70)', async () => {
+        const admin = actor(1, true);
+        const owner = actor(7, false);
+        const maintainer = actor(8, false);
+        const stranger = actor(9, false);
+        const guest = actor(0, false);
+        const nodeId = fixture.courseLate._id.toHexString();
+        const saved = await api.setCourseNodeSettings({
+            actor: admin,
+            nodeId,
+            expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+            visibility: 'private' as any,
+            ownerUids: [7],
+        });
+        expect(saved.visibility).to.equal('private');
+        expect(saved.ownerUids).to.deep.equal([7]);
+        expect(fixture.courseLate.courseVisibility).to.equal('private');
+
+        const badVis = await rejected(() =>
+            api.setCourseNodeSettings({
+                actor: admin,
+                nodeId,
+                expectedUpdatedAt: new Date(fixture.courseLate.updatedAt.getTime()),
+                visibility: 'internal' as any,
+                ownerUids: [7],
+            }),
+        );
+        expect(badVis.name).to.equal('MindmapRequestError');
+        expect(fixture.courseLate.courseVisibility).to.equal('private');
+
+        const listed = await api.listCourseNodes();
+        expect(listed.find((entry) => entry.id === nodeId)?.visibility).to.equal('private');
+        expect((await api.courseNodeOf(fixture.courseLate._id))?.visibility).to.equal('private');
+
+        const hiddenView = courseView(fixture.courseEarly);
+        const privateView = courseView(fixture.courseLate);
+        const publicView: CourseNodeView = {
+            id: fixture.tieLow._id.toHexString(),
+            title: fixture.tieLow.topic,
+            order: fixture.tieLow.order,
+            visibility: 'public',
+            ownerUids: [],
+        };
+        const corruptView = { ...privateView, visibility: 'bogus' as any };
+        const boundToPrivate = new Set<string>([privateView.id]);
+        const boundToOther = new Set<string>([publicView.id]);
+
+        // Public browse: public -> all; hidden & private -> admin & owner only
+        expect(api.canSeeCourseNode(null, privateView)).to.equal(false);
+        expect(api.canSeeCourseNode(guest, privateView)).to.equal(false);
+        expect(api.canSeeCourseNode(stranger, privateView)).to.equal(false);
+        expect(api.canSeeCourseNode(maintainer, privateView)).to.equal(false);
+        expect(api.canSeeCourseNode(owner, privateView)).to.equal(true);
+        expect(api.canSeeCourseNode(admin, privateView)).to.equal(true);
+        expect(api.canSeeCourseNode(admin, corruptView)).to.equal(false);
+
+        // Teach compose: public & hidden -> all teachers (A70); private -> admin & owner only (A68)
+        const helpers = api as unknown as Record<string, (...args: any[]) => boolean>;
+        expect(typeof helpers.canUseCourseNodeInTeach).to.equal('function');
+        expect(helpers.canUseCourseNodeInTeach(stranger, publicView)).to.equal(true);
+        expect(helpers.canUseCourseNodeInTeach(stranger, hiddenView)).to.equal(true);
+        expect(helpers.canUseCourseNodeInTeach(maintainer, hiddenView)).to.equal(true);
+        expect(helpers.canUseCourseNodeInTeach(null, privateView)).to.equal(false);
+        expect(helpers.canUseCourseNodeInTeach(stranger, privateView)).to.equal(false);
+        expect(helpers.canUseCourseNodeInTeach(maintainer, privateView)).to.equal(false);
+        expect(helpers.canUseCourseNodeInTeach(owner, privateView)).to.equal(true);
+        expect(helpers.canUseCourseNodeInTeach(admin, privateView)).to.equal(true);
+        expect(helpers.canUseCourseNodeInTeach(admin, corruptView)).to.equal(false);
+
+        // Problem authoring selector: includeHidden=false -> public only; includeHidden=true -> public/hidden + own private
+        expect(typeof helpers.canSelectCourseNodeForProblem).to.equal('function');
+        expect(helpers.canSelectCourseNodeForProblem(null, publicView, { includeHidden: false })).to.equal(true);
+        expect(helpers.canSelectCourseNodeForProblem(admin, hiddenView, { includeHidden: false })).to.equal(false);
+        expect(helpers.canSelectCourseNodeForProblem(admin, privateView, { includeHidden: false })).to.equal(false);
+        expect(helpers.canSelectCourseNodeForProblem(stranger, hiddenView, { includeHidden: true })).to.equal(true);
+        expect(helpers.canSelectCourseNodeForProblem(null, privateView, { includeHidden: true })).to.equal(false);
+        expect(helpers.canSelectCourseNodeForProblem(stranger, privateView, { includeHidden: true })).to.equal(false);
+        expect(helpers.canSelectCourseNodeForProblem(maintainer, privateView, { includeHidden: true })).to.equal(false);
+        expect(helpers.canSelectCourseNodeForProblem(owner, privateView, { includeHidden: true })).to.equal(true);
+        expect(helpers.canSelectCourseNodeForProblem(admin, privateView, { includeHidden: true })).to.equal(true);
+
+        // Course binding: public/hidden -> any teacher; private -> admin/owner or preserving existing bound id on same course
+        expect(typeof helpers.canBindCourseNodeToCourse).to.equal('function');
+        expect(helpers.canBindCourseNodeToCourse(stranger, publicView)).to.equal(true);
+        expect(helpers.canBindCourseNodeToCourse(stranger, hiddenView)).to.equal(true);
+        expect(helpers.canBindCourseNodeToCourse(stranger, privateView)).to.equal(false);
+        expect(helpers.canBindCourseNodeToCourse(maintainer, privateView, { currentBoundCourseNodeId: null })).to.equal(false);
+        expect(helpers.canBindCourseNodeToCourse(maintainer, privateView, { currentBoundCourseNodeId: privateView.id })).to.equal(true);
+        expect(helpers.canBindCourseNodeToCourse(owner, privateView)).to.equal(true);
+        expect(helpers.canBindCourseNodeToCourse(admin, privateView)).to.equal(true);
+
+        // Course editor read & problems read: admin/owner or bound-course maintainer only
+        expect(typeof helpers.canReadCourseNodeEditor).to.equal('function');
+        expect(typeof helpers.canReadCourseNodeProblems).to.equal('function');
+        expect(helpers.canReadCourseNodeEditor(maintainer, privateView, boundToPrivate)).to.equal(true);
+        expect(helpers.canReadCourseNodeEditor(maintainer, privateView, boundToOther)).to.equal(false);
+        expect(helpers.canReadCourseNodeEditor(stranger, privateView, boundToOther)).to.equal(false);
+        expect(helpers.canReadCourseNodeProblems(maintainer, privateView, boundToPrivate)).to.equal(true);
+        expect(helpers.canReadCourseNodeProblems(stranger, privateView, boundToOther)).to.equal(false);
+        expect(helpers.canReadCourseNodeProblems(null, privateView, boundToPrivate)).to.equal(false);
+
+        // Public profile: strictly public only
+        expect(typeof helpers.isPublicProfileCourseNode).to.equal('function');
+        expect(helpers.isPublicProfileCourseNode(publicView)).to.equal(true);
+        expect(helpers.isPublicProfileCourseNode(hiddenView)).to.equal(false);
+        expect(helpers.isPublicProfileCourseNode(privateView)).to.equal(false);
+        expect(helpers.isPublicProfileCourseNode(corruptView)).to.equal(false);
     });
 });

@@ -1245,4 +1245,86 @@ describe('P2.14 managed problem training placement', () => {
         trainingDocs[0].dag.push({ _id: 2, title: '历史章节', requireNids: [], pids: ['101'] });
         await expectReject(authoring.prepareManagedProblemPublication('system', pdoc), TestMetadataConflictError);
     });
+
+    it('gates private course nodes by actor in mindmap options, canonical tag options, tag preview, and filtered materialization (X06/A68/A70)', async () => {
+        const mergedRoot = new ObjectId('64b000000000000000000100');
+        const publicCourse = new ObjectId('64b000000000000000000101');
+        const hiddenCourse = new ObjectId('64b000000000000000000102');
+        const privateCourse = new ObjectId('64b000000000000000000103');
+        const publicLeaf = new ObjectId('64b000000000000000000111');
+        const hiddenLeaf = new ObjectId('64b000000000000000000112');
+        const privateLeaf = new ObjectId('64b000000000000000000113');
+        const stamp = new Date('2026-10-16T00:00:00.000Z');
+        mindmapMaps = [
+            { _id: primaryMapId, title: '知识图谱', rootNodeId: mergedRoot, visibility: 'public', layoutDirection: 'RIGHT', createdAt: stamp, updatedAt: stamp },
+        ];
+        mindmapDocs = [
+            { _id: mergedRoot, mapId: primaryMapId, parentId: null, topic: '知识图谱', tags: [], problemIds: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: publicCourse, mapId: primaryMapId, parentId: mergedRoot, topic: '公开课', tags: [], problemIds: [], courseVisibility: 'public', ownerUids: [], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: hiddenCourse, mapId: primaryMapId, parentId: mergedRoot, topic: '隐藏课', tags: [], problemIds: [], courseVisibility: 'hidden', ownerUids: [7], order: 2, createdAt: stamp, updatedAt: stamp },
+            { _id: privateCourse, mapId: primaryMapId, parentId: mergedRoot, topic: '私人课', tags: [], problemIds: [], courseVisibility: 'private', ownerUids: [7], order: 3, createdAt: stamp, updatedAt: stamp },
+            { _id: publicLeaf, mapId: primaryMapId, parentId: publicCourse, topic: '公开知识点', tags: ['公开标签'], problemIds: [], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: hiddenLeaf, mapId: primaryMapId, parentId: hiddenCourse, topic: '隐藏知识点', tags: ['隐藏标签'], problemIds: [], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: privateLeaf, mapId: primaryMapId, parentId: privateCourse, topic: '私人知识点', tags: ['私人标签'], problemIds: [], order: 1, createdAt: stamp, updatedAt: stamp },
+        ];
+        const makeActor = (uid: number, isAdmin = false) => ({
+            _id: uid,
+            hasPriv: (...privs: number[]) => isAdmin && privs.includes(1),
+        });
+        const owner = makeActor(7, false);
+        const stranger = makeActor(99, false);
+        const admin = makeActor(1, true);
+
+        // No actor & unrelated teacher: public + hidden (A70), NEVER private (A68)
+        const noActorOpts = await authoring.listKnowledgeMindmapOptions();
+        expect(noActorOpts.map((o: any) => o.id)).to.deep.equal([publicLeaf.toHexString(), hiddenLeaf.toHexString()]);
+        const strangerOpts = await authoring.listKnowledgeMindmapOptions({ actor: stranger } as any);
+        expect(strangerOpts.map((o: any) => o.id)).to.deep.equal([publicLeaf.toHexString(), hiddenLeaf.toHexString()]);
+
+        // Public-only options (includeHidden: false): public ONLY
+        const publicOnlyOpts = await authoring.listKnowledgeMindmapOptions({ includeHidden: false, actor: admin } as any);
+        expect(publicOnlyOpts.map((o: any) => o.id)).to.deep.equal([publicLeaf.toHexString()]);
+
+        // Owner and admin see private node too
+        const ownerOpts = await authoring.listKnowledgeMindmapOptions({ actor: owner } as any);
+        expect(ownerOpts.map((o: any) => o.id)).to.include(privateLeaf.toHexString());
+        const adminOpts = await authoring.listKnowledgeMindmapOptions({ actor: admin } as any);
+        expect(adminOpts.map((o: any) => o.id)).to.include(privateLeaf.toHexString());
+
+        // Tag preview with actor rejects unauthorized private node, accepts owner
+        await expectReject(
+            authoring.previewProgrammingTagNormalization({
+                domainId: 'system',
+                docId: 500,
+                currentTags: [],
+                currentKnowledgeMapId: primaryMapId,
+                currentKnowledgeNodeIds: [],
+                targetKnowledgeMapId: primaryMapId,
+                selectedNodeIds: [privateLeaf.toHexString()],
+                actor: stranger,
+            } as any),
+            TestMetadataConflictError,
+        );
+        const ownerPreview = await authoring.previewProgrammingTagNormalization({
+            domainId: 'system',
+            docId: 500,
+            currentTags: [],
+            currentKnowledgeMapId: primaryMapId,
+            currentKnowledgeNodeIds: [],
+            targetKnowledgeMapId: primaryMapId,
+            selectedNodeIds: [privateLeaf.toHexString()],
+            actor: owner,
+        } as any);
+        expect(ownerPreview.nextTags).to.include('私人标签');
+
+        // X06: filterUnauthorizedPrivate keeps public path and drops private path on the same problem
+        const filtered = await authoring.materializeKnowledgeMindmapTags([publicLeaf, privateLeaf], {
+            knowledgeMapId: primaryMapId,
+            requireMap: true,
+            actor: stranger,
+            filterUnauthorizedPrivate: true,
+        } as any);
+        expect(filtered.nodePaths.map((p: any) => p.id)).to.deep.equal([publicLeaf.toHexString()]);
+        expect(filtered.nodeIds.map((id: any) => id.toHexString())).to.deep.equal([publicLeaf.toHexString()]);
+    });
 });

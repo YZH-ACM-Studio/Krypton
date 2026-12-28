@@ -39,7 +39,7 @@ const REMOVED_BUTTONS = ['新建专属导图', '创建本课导图', '删除本�
 interface EditorCourseNode {
   id: string;
   title: string;
-  visibility: 'public' | 'hidden';
+  visibility: 'public' | 'hidden' | 'private';
   canEdit: boolean;
 }
 
@@ -645,5 +645,45 @@ describe('course mindmap tab', () => {
     await user.click(screen.getByRole('tab', { name: '导图' }));
     expect(await screen.findByRole('button', { name: GENERATE_LABEL })).toBeDisabled();
     expect(formDataSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders a private course node option with a private hint in the mindmap tab', async () => {
+    const user = userEvent.setup();
+    const privateId = '64b8000000000000000000d9';
+    const privLeafId = '64b8000000000000000000da';
+    vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
+      const url = requestUrl(input);
+      if (url.pathname === `/mindmap/${privateId}/edit`) {
+        return jsonResponse({
+          canEdit: false,
+          courseNode: { id: privateId, title: '私人实验课', order: 3, visibility: 'private', ownerUids: [7] },
+          nodes: [
+            mindNode(privateId, ROOT_ID, 3, '私人实验课', { courseVisibility: 'private', ownerUids: [7] }),
+            mindNode(privLeafId, privateId, 1, '私有考点'),
+          ],
+          referenceCounts: { [privateId]: 0, [privLeafId]: 0 },
+          config: {
+            _id: MAP_ID,
+            title: '知识图谱',
+            rootNodeId: ROOT_ID,
+            visibility: 'public',
+            layoutDirection: 'RIGHT',
+            createdAt: VERSION,
+            updatedAt: VERSION,
+          },
+        });
+      }
+      if (url.pathname === '/api/mindmap/problems') return jsonResponse({ problems: [] });
+      return jsonResponse({});
+    }));
+    const data: MindmapTabPageData = {
+      ...parsedEditorData(),
+      courseNodes: [...COURSE_NODES, { id: privateId, title: '私人实验课', visibility: 'private', canEdit: false }],
+      boundCourseNode: boundNode(privateId, '私人实验课', false),
+    };
+    renderTab(data, true);
+    expect(await screen.findByText('私有考点')).toBeInTheDocument();
+    await user.click(courseNodeChoice());
+    expect(screen.getByRole('option', { name: '私人实验课' })).toHaveTextContent('私人');
   });
 });

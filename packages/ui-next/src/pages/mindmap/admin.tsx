@@ -22,7 +22,7 @@ import { initialCollapsedNodes, MindmapCanvas } from './canvas';
 import { MindmapInspector } from './inspector';
 import { MindmapOutline } from './outline';
 import { childrenByParent, nodePath, siblingIndex, type PlannedMove } from './tree';
-import { readMindmapSnapshot, type MindmapNode, type MindmapSnapshot, type ProblemOption } from './types';
+import { readMindmapSnapshot, type CourseNodeVisibility, type MindmapNode, type MindmapSnapshot, type ProblemOption } from './types';
 
 type SaveState = 'saved' | 'saving' | 'failed';
 type MobilePane = 'outline' | 'preview' | 'inspector';
@@ -172,7 +172,7 @@ export function AdminMindmapPage() {
 
   const saveCourseSettings = async (
     node: MindmapNode,
-    settings: { visibility: 'public' | 'hidden'; ownerUids: number[] },
+    settings: { visibility: CourseNodeVisibility; ownerUids: number[] },
   ) => {
     if (mutationInFlight.current) throw new MindmapApiError('正在保存，请稍候', 409);
     mutationInFlight.current = true;

@@ -7,6 +7,7 @@ import {
     isTeachType,
     judgePointMaximum,
     parseProblemKind,
+    PRIV,
     TEACH_ALLOWED_KINDS,
     type ProblemKind,
     type TeachType,
@@ -111,10 +112,14 @@ interface SourceNode {
     pinnedDocIds: number[];
 }
 
+type CourseVisibility = 'public' | 'hidden' | 'private';
+
 interface Source {
     courseId: string;
     title: string;
     hidden: boolean;
+    visibility: CourseVisibility;
+    ownerUids: number[];
     mapId: string;
     rootNodeId: string;
     pinnedDocIds: number[];
@@ -204,6 +209,32 @@ function readSourceNode(value: unknown): SourceNode {
     return { id, parentId, title: value.title, order: value.order, pinnedDocIds };
 }
 
+function readSourceVisibility(value: Record<string, unknown>, hidden: boolean): CourseVisibility {
+    if (!Object.hasOwn(value, 'visibility') || value.visibility === undefined) {
+        return hidden ? 'hidden' : 'public';
+    }
+    if (value.visibility === 'public' || value.visibility === 'hidden' || value.visibility === 'private') {
+        return value.visibility;
+    }
+    throw new TypeError('teach knowledge source visibility is invalid');
+}
+
+function readSourceOwnerUids(value: Record<string, unknown>, visibility: CourseVisibility): number[] {
+    if (!Object.hasOwn(value, 'ownerUids') || value.ownerUids === undefined) {
+        if (visibility === 'private') throw new TypeError('teach knowledge source ownerUids is invalid');
+        return [];
+    }
+    if (!Array.isArray(value.ownerUids)) throw new TypeError('teach knowledge source ownerUids is invalid');
+    const owners: number[] = [];
+    for (const uid of value.ownerUids) {
+        if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid < 1) {
+            throw new TypeError('teach knowledge source ownerUids is invalid');
+        }
+        owners.push(uid);
+    }
+    return owners;
+}
+
 function readSource(value: unknown): Source {
     if (!isRecord(value)) throw new TypeError('teach knowledge source is invalid');
     const courseId = hexId(value.courseId, 'course');
@@ -211,6 +242,8 @@ function readSource(value: unknown): Source {
     const rootNodeId = hexId(value.rootNodeId, 'root');
     if (typeof value.title !== 'string') throw new TypeError('teach knowledge source title is invalid');
     if (typeof value.hidden !== 'boolean') throw new TypeError('teach knowledge source hidden is invalid');
+    const visibility = readSourceVisibility(value, value.hidden);
+    const ownerUids = readSourceOwnerUids(value, visibility);
     if (!Array.isArray(value.nodes)) throw new TypeError('teach knowledge source nodes are invalid');
     const nodes = value.nodes.map((node) => readSourceNode(node));
     for (const node of nodes) {
@@ -218,16 +251,44 @@ function readSource(value: unknown): Source {
         if (node.parentId === rootNodeId) node.parentId = null;
     }
     const pinnedDocIds = readPinnedDocIds(value.pinnedDocIds, `teach knowledge course ${courseId} pins`);
-    return { courseId, title: value.title, hidden: value.hidden, mapId, rootNodeId, pinnedDocIds, nodes };
+    return { courseId, title: value.title, hidden: value.hidden, visibility, ownerUids, mapId, rootNodeId, pinnedDocIds, nodes };
 }
 
-async function loadSources(): Promise<Source[]> {
-    const mindmap = (global.Hydro?.model as { mindmap?: { listTeachKnowledgeSources?: unknown } } | undefined)?.mindmap;
+function canUseTeachSource(
+    actor: ProblemAclUser,
+    source: Source,
+    checker: unknown,
+): boolean {
+    if (typeof checker === 'function') {
+        const allowed: unknown = checker(actor, {
+            id: source.courseId,
+            title: source.title,
+            order: 0,
+            visibility: source.visibility,
+            ownerUids: source.ownerUids,
+        });
+        if (typeof allowed !== 'boolean') throw new TypeError('krypton-mindmap canUseCourseNodeInTeach returned a non-boolean');
+        return allowed;
+    }
+    if (source.visibility === 'public' || source.visibility === 'hidden') return true;
+    if (source.visibility !== 'private') return false;
+    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || (actor._id > 0 && source.ownerUids.includes(actor._id));
+}
+
+async function loadSources(actor: ProblemAclUser): Promise<Source[]> {
+    const mindmap = (global.Hydro?.model as {
+        mindmap?: {
+            listTeachKnowledgeSources?: unknown;
+            canUseCourseNodeInTeach?: unknown;
+        };
+    } | undefined)?.mindmap;
     const list = mindmap?.listTeachKnowledgeSources;
     if (typeof list !== 'function') throw new TypeError(UNREGISTERED);
-    const value: unknown = await list();
+    const value: unknown = await list({ actor });
     if (!Array.isArray(value)) throw new TypeError('krypton-mindmap listTeachKnowledgeSources returned a non-array');
-    return value.map((item) => readSource(item));
+    return value
+        .map((item) => readSource(item))
+        .filter((source) => canUseTeachSource(actor, source, mindmap?.canUseCourseNodeInTeach));
 }
 
 function compareNodes(left: SourceNode, right: SourceNode): number {
@@ -754,7 +815,7 @@ function treeQueryFilter(actor: ProblemAclUser, type: TeachType, index: GlobalTr
 
 export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachKnowledgeTree> {
     const type = teachType(args.type);
-    const validated = (await loadSources()).map((source) => validateSource(source));
+    const validated = (await loadSources(actor)).map((source) => validateSource(source));
     const index = buildGlobalTreeIndex(validated);
     const docs = await problem.getMulti(domainId, treeQueryFilter(actor, type, index), TREE_PROJECTION).toArray();
     const courseCounts = new Int32Array(index.courses.length);
@@ -850,7 +911,7 @@ async function bankPage(
 
 export async function teachBankPage(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPage> {
     const query = parseBankQuery(args);
-    const validated = (await loadSources()).map((source) => validateSource(source));
+    const validated = (await loadSources(actor)).map((source) => validateSource(source));
     const course = query.course === 'all' ? null : findCourse(validated, query.course);
     const filter = listFilter(actor, query, course);
     const skip = (query.page - 1) * PAGE_SIZE;
@@ -873,7 +934,7 @@ export async function teachBankPreview(domainId: string, actor: ProblemAclUser, 
     const doc = await problem.getMulti(domainId, withAnd(baseFilter(actor, type, 'all'), { docId }), PREVIEW_PROJECTION).limit(1).next();
     if (!doc) missingProblem(docId);
     const [validated, names] = await Promise.all([
-        loadSources().then((list) => list.map((source) => validateSource(source))),
+        loadSources(actor).then((list) => list.map((source) => validateSource(source))),
         ownerNames(domainId, [doc]),
     ]);
     const placements = resolvePlacements([doc], validated);

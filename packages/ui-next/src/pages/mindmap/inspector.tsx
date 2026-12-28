@@ -9,6 +9,7 @@ import { Spinner } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
 import { FormField } from '@/components/ui/form';
 import { Input, SearchInput } from '@/components/ui/input';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { SimpleSelect } from '@/components/ui/select';
 import { toast } from '@/components/ui/toast';
@@ -16,17 +17,26 @@ import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { loadNodeProblems, mindmapProblemHref, searchMindmapProblems } from './api';
 import { resolveRootBranchSides } from './layout';
-import { SwitchRow } from '../teach/settings-kit';
 import { mergeMindmapTagDraft } from './tree';
-import type { MindmapNode, PanelProblem, ProblemOption } from './types';
+import type { CourseNodeVisibility, MindmapNode, PanelProblem, ProblemOption } from './types';
 
 const TEACHER_HINT = '负责教师可以编辑这门课下面的知识点，不能改课程节点本身';
 const COLLECTED_HINT = '收录题：把不是挂在这个知识点上的题也算进来';
-const PUBLIC_DESCRIPTION = '出现在公开导图页';
-const HIDDEN_DESCRIPTION = '只有管理员和负责教师能在导图页看到；老师组卷时仍能用';
+const PUBLIC_DESCRIPTION = '出现在公开导图页，所有人可见，教师可用于组卷';
+const HIDDEN_DESCRIPTION = '只有管理员和负责教师能在导图页看到；其他教师组卷时仍能用';
+const PRIVATE_DESCRIPTION = '仅管理员和负责教师可见、管理并用于组卷；绑定课程维护者只读，学生仅在课内查看已授权内容';
+const VISIBILITY_OPTIONS: ReadonlyArray<{
+  value: CourseNodeVisibility;
+  label: string;
+  description: string;
+}> = [
+  { value: 'public', label: '公开', description: PUBLIC_DESCRIPTION },
+  { value: 'hidden', label: '隐藏', description: HIDDEN_DESCRIPTION },
+  { value: 'private', label: '私人', description: PRIVATE_DESCRIPTION },
+];
 
 export interface CourseNodeSettingsDraft {
-  visibility: 'public' | 'hidden';
+  visibility: CourseNodeVisibility;
   ownerUids: number[];
 }
 
@@ -173,11 +183,11 @@ function CourseNodeSettings({
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const domainId = useBootstrap().domain.id;
-  const serverPublic = node.courseVisibility !== 'hidden';
+  const serverVisibility: CourseNodeVisibility = node.courseVisibility ?? 'public';
   const serverOwners = node.ownerUids ?? [];
-  const [coursePublic, setCoursePublic] = useState(serverPublic);
+  const [visibility, setVisibility] = useState<CourseNodeVisibility>(serverVisibility);
   const [ownerUids, setOwnerUids] = useState<number[]>(() => [...serverOwners]);
-  const courseDirty = coursePublic !== serverPublic || !sameNumbers(ownerUids, serverOwners);
+  const courseDirty = visibility !== serverVisibility || !sameNumbers(ownerUids, serverOwners);
   const courseDirtyRef = useRef(courseDirty);
   courseDirtyRef.current = courseDirty;
   const seenCourseVersion = useRef(node.updatedAt);
@@ -214,7 +224,7 @@ function CourseNodeSettings({
     if (seenCourseVersion.current === node.updatedAt) return;
     seenCourseVersion.current = node.updatedAt;
     if (courseDirtyRef.current) return;
-    setCoursePublic(node.courseVisibility !== 'hidden');
+    setVisibility(node.courseVisibility ?? 'public');
     setOwnerUids(node.ownerUids ? [...node.ownerUids] : []);
   }, [node.courseVisibility, node.ownerUids, node.updatedAt]);
 
@@ -229,7 +239,7 @@ function CourseNodeSettings({
     try {
       const nextOwners = canonicalOwnerUids(ownerUids);
       await onSave(node, {
-        visibility: coursePublic ? 'public' : 'hidden',
+        visibility,
         ownerUids: nextOwners,
       });
       toast.success('已保存课程节点设置');
@@ -241,17 +251,45 @@ function CourseNodeSettings({
     }
   };
 
+  const visibilityGroupLabelId = `course-visibility-label-${node._id}`;
+  const visibilityRadioName = `course-visibility-${node._id}`;
+
   return (
     <section className="flex flex-col gap-3">
       <h3 className="text-sm font-semibold text-fg">课程节点</h3>
-      <SwitchRow
-        id={`course-public-${node._id}`}
-        label="对学生公开"
-        description={coursePublic ? PUBLIC_DESCRIPTION : HIDDEN_DESCRIPTION}
-        checked={coursePublic}
-        disabled={busy || saving}
-        onCheckedChange={setCoursePublic}
-      />
+      <div className="flex flex-col gap-2">
+        <span id={visibilityGroupLabelId} className="text-sm font-medium text-fg">
+          可见性
+        </span>
+        <RadioGroup aria-labelledby={visibilityGroupLabelId}>
+          {VISIBILITY_OPTIONS.map((option) => {
+            const checked = visibility === option.value;
+            const inputId = `course-visibility-${node._id}-${option.value}`;
+            const labelId = `${inputId}-label`;
+            const descId = `${inputId}-desc`;
+            return (
+              <RadioGroupItem
+                key={option.value}
+                id={inputId}
+                name={visibilityRadioName}
+                value={option.value}
+                checked={checked}
+                disabled={busy || saving}
+                aria-labelledby={labelId}
+                aria-describedby={descId}
+                onChange={() => setVisibility(option.value)}
+                label={<span id={labelId} className="font-medium">{option.label}</span>}
+                description={<span id={descId}>{option.description}</span>}
+                wrapperClassName={
+                  checked
+                    ? 'w-full rounded-md border border-brand bg-brand-soft p-2.5 transition-colors'
+                    : 'w-full rounded-md border border-line bg-surface p-2.5 transition-colors hover:bg-surface-hover'
+                }
+              />
+            );
+          })}
+        </RadioGroup>
+      </div>
       <FormField label="负责教师" hint={TEACHER_HINT}>
         <DomainUserMultiSelect
           domainId={domainId}

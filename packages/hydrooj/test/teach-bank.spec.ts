@@ -80,6 +80,8 @@ interface Source {
     courseId: string;
     title: string;
     hidden: boolean;
+    visibility?: 'public' | 'hidden' | 'private';
+    ownerUids?: number[];
     mapId: string;
     rootNodeId: string;
     pinnedDocIds: number[];
@@ -1510,5 +1512,118 @@ describe('teach bank', () => {
         const error = await rejectionOf(() => invoke('teach_knowledge_tree', teacher(), { type: 'exam' }));
         expect(error instanceof TypeError).to.equal(true);
         expect(error instanceof Error ? error.message : '').to.equal(UNREGISTERED);
+    });
+
+    it('enforces private course visibility in teach knowledge tree, search, placement, preview, and revocation while keeping hidden courses usable (X06/A68/A70)', async () => {
+        const mergedMapId = new ObjectId('66b900000000000000000090').toHexString();
+        const privateCourseId = new ObjectId('66b900000000000000000091').toHexString();
+        const hiddenCourseId = new ObjectId('66b900000000000000000092').toHexString();
+        const publicCourseId = new ObjectId('66b900000000000000000093').toHexString();
+        const privateNodeId = new ObjectId('66b900000000000000000094').toHexString();
+        const hiddenNodeId = new ObjectId('66b900000000000000000095').toHexString();
+        const publicNodeId = new ObjectId('66b900000000000000000096').toHexString();
+
+        // Private course appears FIRST in source order so placement leakage would surface immediately if unfiltered.
+        const privateSource: Source = {
+            courseId: privateCourseId,
+            title: '甲私人导图',
+            hidden: true,
+            visibility: 'private',
+            ownerUids: [TEACHER],
+            mapId: mergedMapId,
+            rootNodeId: privateCourseId,
+            pinnedDocIds: [],
+            nodes: [node(privateNodeId, '机密知识点', 0, null)],
+        };
+        const hiddenSource: Source = {
+            courseId: hiddenCourseId,
+            title: '历史隐藏导图',
+            hidden: true,
+            visibility: 'hidden',
+            ownerUids: [TEACHER],
+            mapId: mergedMapId,
+            rootNodeId: hiddenCourseId,
+            pinnedDocIds: [],
+            nodes: [node(hiddenNodeId, '隐藏知识点', 0, null)],
+        };
+        const publicSource: Source = {
+            courseId: publicCourseId,
+            title: '公开导图',
+            hidden: false,
+            visibility: 'public',
+            ownerUids: [],
+            mapId: mergedMapId,
+            rootNodeId: publicCourseId,
+            pinnedDocIds: [],
+            nodes: [node(publicNodeId, '公开知识点', 0, null)],
+        };
+        sources.push(privateSource, hiddenSource, publicSource);
+
+        // Problem 101 hits BOTH privateNode and publicNode (X06); Problem 102 hits ONLY privateNode; Problem 103 hits hiddenNode (A70)
+        problems.push(
+            problem(101, {
+                title: '双挂题目',
+                knowledgeMapId: new ObjectId(mergedMapId),
+                knowledgeNodeIds: [new ObjectId(privateNodeId), new ObjectId(publicNodeId)],
+            }),
+            problem(102, {
+                title: '仅私人节点公开题',
+                knowledgeMapId: new ObjectId(mergedMapId),
+                knowledgeNodeIds: [new ObjectId(privateNodeId)],
+            }),
+            problem(103, {
+                title: '隐藏导图题目',
+                knowledgeMapId: new ObjectId(mergedMapId),
+                knowledgeNodeIds: [new ObjectId(hiddenNodeId)],
+            }),
+        );
+
+        const otherTeacher = actor(OTHER, [PERM.PERM_VIEW, PERM.PERM_CREATE_PROBLEM, PERM.PERM_VIEW_PROBLEM_BANK], [PRIV.PRIV_USER_PROFILE]);
+        const ownerTeacher = teacher();
+        const sysAdmin = admin();
+
+        // Other teacher (and course-only maintainer): sees hidden (A70) and public, NEVER private (A68)
+        const otherTree = await tree(otherTeacher, 'exam');
+        expect(otherTree.map((c) => c.id)).to.deep.equal([hiddenCourseId, publicCourseId]);
+        expect(otherTree.find((c) => c.id === hiddenCourseId)?.total).to.equal(1);
+        expect(otherTree.find((c) => c.id === publicCourseId)?.total).to.equal(1);
+
+        // Direct course filter to private course is rejected for other teacher
+        const directDenied = await rejectionOf(() => bank(otherTeacher, { type: 'exam', course: privateCourseId }));
+        expect(directDenied instanceof ValidationError).to.equal(true);
+
+        // Unrelated teacher searching/browsing retains independent access to problems 101 & 102, without leaking private course/nodePath
+        const otherBank = await bank(otherTeacher, { type: 'exam' });
+        const otherById = new Map(otherBank.items.map((item) => [item.docId, item]));
+        expect(otherById.get(101)?.courseId).to.equal(publicCourseId);
+        expect(otherById.get(101)?.nodePath).to.deep.equal(['公开知识点']);
+        expect(otherById.get(102)?.courseId).to.equal(null);
+        expect(otherById.get(102)?.nodePath).to.deep.equal([]);
+        const otherPreview101 = await preview(otherTeacher, 101, 'exam');
+        expect(otherPreview101.item.courseId).to.equal(publicCourseId);
+        expect(otherPreview101.item.nodePath).to.deep.equal(['公开知识点']);
+        const otherPreview102 = await preview(otherTeacher, 102, 'exam');
+        expect(otherPreview102.item.courseId).to.equal(null);
+        expect(otherPreview102.item.nodePath).to.deep.equal([]);
+
+        // Hidden course remains usable by other teacher (A70)
+        const otherHiddenBank = await bank(otherTeacher, { type: 'exam', course: hiddenCourseId });
+        expect(docIds(otherHiddenBank)).to.deep.equal([103]);
+
+        // Owner and admin see private course, counts, filtering, and placements
+        const ownerTree = await tree(ownerTeacher, 'exam');
+        expect(ownerTree.map((c) => c.id)).to.deep.equal([privateCourseId, hiddenCourseId, publicCourseId]);
+        expect(ownerTree.find((c) => c.id === privateCourseId)?.total).to.equal(2);
+        const ownerPrivateBank = await bank(ownerTeacher, { type: 'exam', course: privateCourseId });
+        expect(docIds(ownerPrivateBank)).to.deep.equal([102, 101]);
+        const adminTree = await tree(sysAdmin, 'exam');
+        expect(adminTree.map((c) => c.id)).to.deep.equal([privateCourseId, hiddenCourseId, publicCourseId]);
+
+        // Revoking owner takes effect immediately on next read
+        privateSource.ownerUids = [];
+        const afterRevokeTree = await tree(ownerTeacher, 'exam');
+        expect(afterRevokeTree.map((c) => c.id)).to.deep.equal([hiddenCourseId, publicCourseId]);
+        const afterRevokeDirect = await rejectionOf(() => bank(ownerTeacher, { type: 'exam', course: privateCourseId }));
+        expect(afterRevokeDirect instanceof ValidationError).to.equal(true);
     });
 });

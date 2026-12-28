@@ -1516,7 +1516,10 @@ export class ProblemModel {
             }
             let prepared: Awaited<ReturnType<typeof prepareManagedProblemDraft>>;
             try {
-                prepared = await prepareManagedProblemDraft(domainId, input);
+                prepared = await prepareManagedProblemDraft(domainId, {
+                    ...input,
+                    ...(actorUser ? { actor: actorUser } : {}),
+                });
             } catch (error) {
                 const validation = managedValidationContext(input.sourceMeta, input.pendingTrainingPlacement);
                 logger.warn(
@@ -2538,7 +2541,7 @@ export class ProblemModel {
                                       },
                                   }
                                 : pdoc;
-                        prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc);
+                        prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc, input.user);
                     } catch (error) {
                         const validation = managedValidationContext(pdoc.sourceMeta, pdoc.managedAuthoring?.pendingTrainingPlacement);
                         logger.warn(
@@ -2978,6 +2981,7 @@ export class ProblemModel {
                     currentKnowledgeNodeIds: resolveProblemKnowledgeNodeIds(current, `problem ${input.domainId}/${input.pid}`),
                     targetKnowledgeMapId: input.targetKnowledgeMapId,
                     selectedNodeIds: input.selectedNodeIds,
+                    actor: input.user,
                 });
                 if (preview.fingerprint !== input.previewFingerprint) {
                     logger.warn(
@@ -4955,7 +4959,7 @@ export class ProblemModel {
                 await auditManagedClaimPatchDenied(claim, managedGuard, 'request');
                 throw new ValidationError('hidden', null, localizedErrorText`托管草稿必须从统一题库审核入口发布`);
             }
-            confirmedManagedMindmapNodeIds = await canonicalizeManagedDraftMindmapPatch(current, $set);
+            confirmedManagedMindmapNodeIds = await canonicalizeManagedDraftMindmapPatch(current, $set, options.user);
             managedGuard = managedProblemPatchCapability(current, $set, $unset);
             if (managedGuard.immutableFields.length || !problemWriteCapabilityAllows(claim.capability, managedGuard.capability)) {
                 await auditManagedClaimPatchDenied(claim, managedGuard, 'request');

@@ -28,7 +28,7 @@ interface NodeDocument {
     order: number;
     createdAt: Date;
     updatedAt: Date;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
     coursePins?: number[];
 }
@@ -389,7 +389,7 @@ function makeNode(input: {
     order: number;
     second: number;
     tags?: string[];
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
 }): NodeDocument {
     const now = atSecond(input.second);
@@ -1022,5 +1022,96 @@ describe('merged knowledge graph model', () => {
             topic: '单次扫表新节点',
         });
         expect(nodeFinds.mock.callCount()).to.equal(1);
+    });
+
+    it('filters private courses in snapshots, enforces actor checks in materialize, and preserves sibling ordering (X06/A73)', async () => {
+        const api = modelApi() as ModelApi & {
+            getPublicKnowledgeMapSnapshot(
+                id: MindmapObjectId | string,
+                options?: {
+                    actor?: MindmapActor | null;
+                    includeHiddenCourses?: boolean;
+                    includePrivateCourses?: boolean;
+                    withStamp?: boolean;
+                    cachedSnapshot?: { config: MapDocument; nodes: NodeDocument[]; stamp: unknown };
+                },
+            ): Promise<{ config: MapDocument; nodes: NodeDocument[]; stamp?: unknown; reused?: boolean } | null>;
+            materialize(
+                mapId: MindmapObjectId | string,
+                nodeIds: Array<MindmapObjectId | string>,
+                options?: { requirePublicMap?: boolean; actor?: MindmapActor | null; filterUnauthorizedPrivate?: boolean },
+            ): Promise<{ nodeIds: MindmapObjectId[]; nodePaths: Array<{ id: string; label: string }>; tags: string[] }>;
+        };
+        const admin = actor(1, true);
+        const owner = actor(8, false);
+        const stranger = actor(99, false);
+        const guest = actor(0, false);
+
+        // Switch hiddenCourse (ownerUids: [8]) to private
+        fixture.hiddenCourse.courseVisibility = 'private';
+
+        // Snapshot without actor / stranger excludes private even when includeHiddenCourses: true
+        const guestSnap = await api.getPublicKnowledgeMapSnapshot(fixture.mapId);
+        expect(guestSnap?.nodes.some((n) => n._id.equals(fixture.hiddenCourse._id))).to.equal(false);
+        const strangerAuthorSnap = await api.getPublicKnowledgeMapSnapshot(fixture.mapId, {
+            actor: stranger,
+            includeHiddenCourses: true,
+        });
+        expect(strangerAuthorSnap?.nodes.some((n) => n._id.equals(fixture.hiddenCourse._id))).to.equal(false);
+        expect(strangerAuthorSnap?.nodes.some((n) => n._id.equals(fixture.publicCourse._id))).to.equal(true);
+
+        // Owner and admin see private course in snapshot
+        const ownerSnap = await api.getPublicKnowledgeMapSnapshot(fixture.mapId, {
+            actor: owner,
+            includeHiddenCourses: true,
+        });
+        expect(ownerSnap?.nodes.some((n) => n._id.equals(fixture.hiddenCourse._id))).to.equal(true);
+        const adminSnap = await api.getPublicKnowledgeMapSnapshot(fixture.mapId, {
+            actor: admin,
+            includeHiddenCourses: true,
+        });
+        expect(adminSnap?.nodes.some((n) => n._id.equals(fixture.hiddenCourse._id))).to.equal(true);
+
+        // X06: Problem hitting BOTH publicChild and hiddenChild (now under private course)
+        const bothIds = [fixture.publicChild._id, fixture.hiddenChild._id];
+        const filteredGuest = await api.materialize(fixture.mapId, bothIds, {
+            actor: guest,
+            filterUnauthorizedPrivate: true,
+        });
+        expect(filteredGuest.nodeIds.map((id) => id.toHexString())).to.deep.equal([fixture.publicChild._id.toHexString()]);
+        expect(filteredGuest.nodePaths.map((p) => p.id)).to.deep.equal([fixture.publicChild._id.toHexString()]);
+        expect(JSON.stringify(filteredGuest.nodePaths)).not.to.include(fixture.hiddenChild.topic);
+
+        const filteredStranger = await api.materialize(fixture.mapId, bothIds, {
+            actor: stranger,
+            filterUnauthorizedPrivate: true,
+        });
+        expect(filteredStranger.nodePaths.map((p) => p.id)).to.deep.equal([fixture.publicChild._id.toHexString()]);
+
+        // Owner & admin see both paths
+        const ownerMat = await api.materialize(fixture.mapId, bothIds, {
+            actor: owner,
+            filterUnauthorizedPrivate: true,
+        });
+        expect(ownerMat.nodePaths.map((p) => p.id).sort()).to.deep.equal(
+            [fixture.publicChild._id.toHexString(), fixture.hiddenChild._id.toHexString()].sort(),
+        );
+
+        // Write/preview without filterUnauthorizedPrivate rejects unauthorized private node
+        const writeDenied = await callError(() =>
+            api.materialize(fixture.mapId, [fixture.hiddenChild._id], { actor: stranger }),
+        );
+        expect(writeDenied?.name).to.equal('MindmapConflictError');
+
+        // A73 / Q37: existing sibling ordering (moveNode) still works inside private course subtree for owner
+        const moved = await api.moveNode({
+            ...context(owner),
+            id: fixture.hiddenGrand._id,
+            newParentId: fixture.hiddenCourse._id,
+            targetIndex: 0,
+            expectedUpdatedAt: liveDate(fixture.hiddenGrand.updatedAt),
+            expectedParentUpdatedAt: liveDate(fixture.hiddenCourse.updatedAt),
+        });
+        expect(moved.parentId?.equals(fixture.hiddenCourse._id)).to.equal(true);
     });
 });

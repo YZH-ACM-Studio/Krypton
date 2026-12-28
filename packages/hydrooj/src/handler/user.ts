@@ -719,7 +719,7 @@ class UserDetailHandler extends Handler {
                     if (!courseId) continue;
                     const course = nodesById.get(courseId);
                     if (!course) throw new TypeError(`mindmap course node ${courseId} missing map=${mapId}`);
-                    if (course.courseVisibility === 'hidden') continue;
+                    if (course.courseVisibility !== 'public') continue;
                     publicNodes.push({
                         id,
                         title: topic,

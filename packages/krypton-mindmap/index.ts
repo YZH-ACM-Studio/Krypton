@@ -4,7 +4,21 @@
  * Loaded as a built-in addon — see packages/hydrooj/src/loader.ts.
  */
 import { Context } from 'hydrooj';
-import { canEditCourseSubtree, courseNodeOf, getMergedMap, listCourseNodes } from './src/course-nodes';
+import {
+    canAccessCourseNode,
+    canBindCourseNodeToCourse,
+    canEditCourseSubtree,
+    canReadCourseNodeEditor,
+    canReadCourseNodeProblems,
+    canSeeCourseNode,
+    canSelectCourseNodeForProblem,
+    canUseCourseNodeInTeach,
+    courseNodeOf,
+    getMergedMap,
+    isCourseNodeVisibility,
+    isPublicProfileCourseNode,
+    listCourseNodes,
+} from './src/course-nodes';
 import { ensureIndexes } from './src/db';
 import { applyHandlers } from './src/handler';
 import { migrationScripts } from './src/migration';
@@ -22,6 +36,15 @@ export const mindmapModel = {
     listCourseNodes,
     courseNodeOf,
     canEditCourseSubtree,
+    canSeeCourseNode,
+    canUseCourseNodeInTeach,
+    canSelectCourseNodeForProblem,
+    canBindCourseNodeToCourse,
+    canReadCourseNodeEditor,
+    canReadCourseNodeProblems,
+    isCourseNodeVisibility,
+    isPublicProfileCourseNode,
+    canAccessCourseNode,
     getMergedMap,
     listTeachKnowledgeSources,
 };

@@ -18,10 +18,14 @@ import {
     Types,
 } from 'hydrooj';
 import {
+    assertCourseVisibility,
     canEditCourseSubtree,
+    canReadCourseNodeEditor,
+    canReadCourseNodeProblems,
     canSeeCourseNode,
     getMergedMap,
     setCourseNodeSettings,
+    toCourseView,
     type CourseNodeView,
     type MindmapActor,
 } from './course-nodes';
@@ -174,22 +178,6 @@ async function mineCourseNodeIds(domainId: string, uid: number, courses: CourseN
     return ids;
 }
 
-function courseViewOfNode(node: MindmapNode): CourseNodeView {
-    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden') {
-        throw new MindmapRequestError(localizedErrorText`课程节点缺少公开状态或负责教师`);
-    }
-    if (!Array.isArray(node.ownerUids) || node.ownerUids.some((uid) => typeof uid !== 'number')) {
-        throw new MindmapRequestError(localizedErrorText`课程节点缺少公开状态或负责教师`);
-    }
-    return {
-        id: node._id.toHexString(),
-        title: node.topic,
-        order: node.order,
-        visibility: node.courseVisibility,
-        ownerUids: [...node.ownerUids],
-    };
-}
-
 function courseViewsFromNodes(map: KnowledgeMapDoc, nodes: MindmapNode[]): CourseNodeView[] {
     return nodes
         .filter((node) => node.parentId?.equals(map.rootNodeId))
@@ -197,7 +185,7 @@ function courseViewsFromNodes(map: KnowledgeMapDoc, nodes: MindmapNode[]): Cours
             const order = Number(left.order || 0) - Number(right.order || 0);
             return order || left._id.toHexString().localeCompare(right._id.toHexString());
         })
-        .map(courseViewOfNode);
+        .map(toCourseView);
 }
 
 function compareNodesByDbOrder(left: MindmapNode, right: MindmapNode): number {
@@ -293,7 +281,7 @@ function requireCourseEditor(
 /** D11 read-only: whoever may read a course editor snapshot may also list the problems under its nodes. */
 async function canReadCourseProblems(actor: MindmapActor, course: CourseNodeView, domainId: string): Promise<boolean> {
     if (canSeeCourseNode(actor, course)) return true;
-    return (await boundCourseNodeIds(domainId, actor._id)).has(course.id);
+    return canReadCourseNodeProblems(actor, course, await boundCourseNodeIds(domainId, actor._id));
 }
 
 /** Editors keep canEdit true. Course-binding owners and maintainers get the same snapshot read-only. */
@@ -306,7 +294,7 @@ async function courseEditorAccess(
 ): Promise<{ course: CourseNodeView; canEdit: boolean }> {
     const course = courseNodeForEditor(nodeId, map, nodes);
     if (canEditCourseSubtree(actor, course)) return { course, canEdit: true };
-    if ((await boundCourseNodeIds(domainId, actor._id)).has(course.id)) return { course, canEdit: false };
+    if (canReadCourseNodeEditor(actor, course, await boundCourseNodeIds(domainId, actor._id))) return { course, canEdit: false };
     denyCourseEditor(domainId, actor._id, course.id);
 }
 
@@ -721,15 +709,13 @@ class AdminCourseNodeSettings extends AdminBase {
             if (legacyFields.length) throw new MindmapRequestError(localizedErrorText`旧版课程节点写入字段已停用：${legacyFields.join('、')}`);
             payload = parsePayload(payloadJson);
             assertOnlyKeys(payload, ['nodeId', 'expectedUpdatedAt', 'visibility', 'ownerUids'], '课程节点设置');
-            if (payload.visibility !== 'public' && payload.visibility !== 'hidden') {
-                throw new MindmapRequestError(localizedErrorText`课程公开状态无效`);
-            }
+            const visibility = assertCourseVisibility(payload.visibility);
             if (!Array.isArray(payload.ownerUids)) throw new MindmapRequestError(localizedErrorText`负责教师必须是数组`);
             const saved = await setCourseNodeSettings({
                 actor,
                 nodeId: requiredString(payload, 'nodeId'),
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
-                visibility: payload.visibility,
+                visibility,
                 ownerUids: payload.ownerUids as number[],
             });
             this.response.body = { ok: true, courseNode: saved, ...(await adminSnapshot(domainId)) };

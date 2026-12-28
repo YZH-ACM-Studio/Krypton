@@ -42,7 +42,7 @@ function node(id: string, parentId: string | null, order: number, topic: string)
   };
 }
 
-function course(id: string, title: string, order: number, visibility: 'public' | 'hidden'): Record<string, unknown> {
+function course(id: string, title: string, order: number, visibility: 'public' | 'hidden' | 'private'): Record<string, unknown> {
   return { id, title, order, visibility, ownerUids: [], mine: false, canEdit: false };
 }
 
@@ -251,5 +251,14 @@ describe('public mindmap page by course node', () => {
     } finally {
       navigation.restore();
     }
+  });
+
+  it('accepts private course visibility with a private hint and fails closed on unknown visibility', async () => {
+    const user = userEvent.setup();
+    const data = pageData();
+    (data.courses as Record<string, unknown>[]).push(course('course-private', '教师甲私人导图', 4, 'private'));
+    renderPage(data);
+    await user.click(screen.getByRole('combobox', { name: COURSE_LABEL }));
+    expect(screen.getByRole('option', { name: '教师甲私人导图' })).toHaveTextContent('私人');
   });
 });

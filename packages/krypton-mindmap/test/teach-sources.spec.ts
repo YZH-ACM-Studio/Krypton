@@ -57,7 +57,7 @@ interface NodeDocument {
     problemIds: string[];
     description?: string;
     coursePins?: number[];
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
     order: number;
     createdAt: Date;
@@ -375,7 +375,7 @@ function makeNode(
     };
 }
 
-function makeCourse(hex: string, topic: string, order: number, visibility: 'public' | 'hidden', ownerUids: number[]): NodeDocument {
+function makeCourse(hex: string, topic: string, order: number, visibility: 'public' | 'hidden' | 'private', ownerUids: number[]): NodeDocument {
     return {
         ...makeNode(hex, id.map, id.root, topic, order),
         courseVisibility: visibility,
@@ -639,5 +639,44 @@ describe('teach knowledge sources', { concurrency: 1 }, () => {
             thrown = errorText(error);
         }
         expect(thrown).to.include(NOT_MERGED);
+    });
+
+    it('restricts private course nodes in teach sources to admin and owners while keeping hidden courses usable (A68/A70)', async () => {
+        seed();
+        const privateCourseId = '64f0a10000000000000000a3';
+        const privateChildId = '64f0a1000000000000000093';
+        nodes.push(
+            makeCourse(privateCourseId, '私人专属导图', 3, 'private', [7]),
+            makeNode(privateChildId, id.map, privateCourseId, '私人章节', 1, ['55']),
+        );
+        const list = teachList() as (options?: { actor?: { _id: number; hasPriv: (...p: number[]) => boolean } | null; includePrivate?: boolean }) => Promise<TeachKnowledgeSource[]>;
+        const actor = (uid: number, admin = false) => ({ _id: uid, hasPriv: (...p: number[]) => admin && p.includes(1) });
+
+        // Default (no actor) & unrelated teacher & course-only maintainer: public + hidden only, private excluded
+        const anonymous = await list();
+        expect(anonymous.map((s) => s.courseId)).to.deep.equal([id.courseHidden, id.coursePublic]);
+        const otherTeacher = await list({ actor: actor(99) });
+        expect(otherTeacher.map((s) => s.courseId)).to.deep.equal([id.courseHidden, id.coursePublic]);
+
+        // Responsible teacher & admin see private course alongside public & hidden
+        const ownerSources = await list({ actor: actor(7) });
+        expect(ownerSources.map((s) => s.courseId)).to.deep.equal([id.courseHidden, id.coursePublic, privateCourseId]);
+        expect(ownerSources.find((s) => s.courseId === privateCourseId)?.nodes.map((n) => n.id)).to.deep.equal([privateChildId]);
+        const adminSources = await list({ actor: actor(1, true) });
+        expect(adminSources.map((s) => s.courseId)).to.deep.equal([id.courseHidden, id.coursePublic, privateCourseId]);
+
+        // Bound-course internal projection can explicitly request includePrivate
+        const boundInternal = await list({ includePrivate: true });
+        expect(boundInternal.map((s) => s.courseId)).to.deep.equal([id.courseHidden, id.coursePublic, privateCourseId]);
+
+        // Revoking owner takes effect immediately on next read
+        requireNode(privateCourseId).ownerUids = [];
+        const afterRevoke = await list({ actor: actor(7) });
+        expect(afterRevoke.map((s) => s.courseId)).to.deep.equal([id.courseHidden, id.coursePublic]);
+
+        // Switching hidden -> private hides it immediately from unrelated teacher
+        requireNode(id.courseHidden).courseVisibility = 'private';
+        const afterSwitch = await list({ actor: actor(99) });
+        expect(afterSwitch.map((s) => s.courseId)).to.deep.equal([id.coursePublic]);
     });
 });

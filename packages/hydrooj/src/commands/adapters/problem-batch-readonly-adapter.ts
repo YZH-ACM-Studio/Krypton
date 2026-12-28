@@ -44,7 +44,7 @@ interface MindmapNodeRecord {
     parentId: ObjectId | null;
     topic: string;
     tags: string[];
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
 }
 
 interface AnyMongoDocument {
@@ -182,11 +182,11 @@ export class MongoProblemBatchFactsRepository implements ProblemBatchFactsReposi
             const usesCourseNodes = nodes.some(
                 (candidate) => candidate.mapId instanceof ObjectId && candidate.mapId.equals(node.mapId) &&
                     candidate.parentId instanceof ObjectId && candidate.parentId.equals(map.rootNodeId) &&
-                    (candidate.courseVisibility === 'public' || candidate.courseVisibility === 'hidden'),
+                    (candidate.courseVisibility === 'public' || candidate.courseVisibility === 'hidden' || candidate.courseVisibility === 'private'),
             );
             // Match listManagedMindmapOptions: merged labels start at the course,
             // while inherited tags still include every node on the canonical path.
-            if (usesCourseNodes && (path.length < 2 || !['public', 'hidden'].includes(path[1].courseVisibility || ''))) {
+            if (usesCourseNodes && (path.length < 2 || !['public', 'hidden', 'private'].includes(path[1].courseVisibility || ''))) {
                 fail(`mindmap path has no valid course node: ${id}`, 'BATCH_IMPORT_MINDMAP_CONFLICT');
             }
             const labelPath = usesCourseNodes ? path.slice(1) : path;

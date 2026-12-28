@@ -2,7 +2,16 @@ import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, NotFoundError, ObjectId, PRIV, PrivilegeError, db } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
 import type { ClientSession } from 'mongodb';
-import { canEditCourseSubtree, canSeeCourseNode, courseNodeInTree, type CourseNodeView, type MindmapActor } from './course-nodes';
+import {
+    canEditCourseSubtree,
+    canSeeCourseNode,
+    canSelectCourseNodeForProblem,
+    courseNodeInTree,
+    isCourseNodeVisibility,
+    toCourseView,
+    type CourseNodeView,
+    type MindmapActor,
+} from './course-nodes';
 import { getMergedMap, mapsColl, nodesColl } from './db';
 import { MindmapConflictError, MindmapRequestError } from './error';
 import type { KnowledgeMapDoc, MindmapMaterializeOptions, MindmapMaterializeResult, MindmapNode, MindmapPathVersion } from './types';
@@ -547,6 +556,8 @@ export interface MindmapSnapshotStamp {
 export interface MindmapSnapshotOptions {
     actor?: MindmapActor | null;
     includeHiddenCourses?: boolean;
+    /** Internal/admin-only full snapshot bypass (e.g. batch normalization cache validated per-call with actor). */
+    includePrivateCourses?: boolean;
     withStamp?: boolean;
     cachedSnapshot?: {
         config: KnowledgeMapDoc;
@@ -625,7 +636,7 @@ function assertCourseNodeInvariants(map: KnowledgeMapDoc, nodes: MindmapNode[]):
     const courses = new Map<string, CourseNodeView>();
     for (const node of nodes) {
         if (sameId(node.parentId, map.rootNodeId)) {
-            if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden') {
+            if (!isCourseNodeVisibility(node.courseVisibility)) {
                 conflict(localizedErrorText`课程节点缺少公开状态`, 'course-visibility-missing');
             }
             if (
@@ -653,7 +664,8 @@ export async function getPublicKnowledgeMapSnapshot(
     options: MindmapSnapshotOptions = {},
 ): Promise<{ config: KnowledgeMapDoc; nodes: MindmapNode[]; stamp?: MindmapSnapshotStamp; reused?: boolean } | null> {
     let map: KnowledgeMapDoc;
-    if (options.cachedSnapshot && options.includeHiddenCourses) {
+    const allowFullRaw = options.includeHiddenCourses === true && options.includePrivateCourses === true;
+    if (options.cachedSnapshot && allowFullRaw) {
         const live = await getLiveMindmapStamp();
         map = live.map;
         if (id !== undefined && id !== null && id !== '') {
@@ -679,13 +691,16 @@ export async function getPublicKnowledgeMapSnapshot(
     const { children } = indexMapTree(map, nodes);
     const courses = assertCourseNodeInvariants(map, nodes);
     const stamp = options.withStamp || options.cachedSnapshot ? computeSnapshotStamp(map, nodes) : undefined;
-    if (options.includeHiddenCourses) {
+    if (allowFullRaw) {
         return { config: map, nodes, ...(stamp ? { stamp, reused: false } : {}) };
     }
     const actor = options.actor ?? null;
     const hidden = new Set<string>();
     for (const course of courses.values()) {
-        if (canSeeCourseNode(actor, course)) continue;
+        const allowed = options.includeHiddenCourses
+            ? canSelectCourseNodeForProblem(actor, course, { includeHidden: true })
+            : canSeeCourseNode(actor, course);
+        if (allowed) continue;
         for (const descendant of descendantsOf(course.id, children)) hidden.add(descendant);
     }
     return {
@@ -871,6 +886,7 @@ export async function materialize(
         conflict(localizedErrorText`所属导图当前不可用于题目归类`, 'map-not-public');
     }
     const tags: string[] = [];
+    const keptNodeIds: string[] = [];
     const nodePaths: Array<{ id: string; label: string }> = [];
     const pathVersion = new Map<string, MindmapPathVersion>();
     for (const id of nodeIds) {
@@ -879,6 +895,19 @@ export async function materialize(
             conflict(localizedErrorText`导图节点 ${id} 已删除或不可选`, 'node-not-selectable');
         }
         const nodePath = buildMaterializePath(node, byId, map.rootNodeId);
+        if (nodePath.length >= 2 && Object.hasOwn(nodePath[1], 'courseVisibility') && nodePath[1].courseVisibility !== undefined) {
+            if (!isCourseNodeVisibility(nodePath[1].courseVisibility)) {
+                conflict(localizedErrorText`课程节点缺少公开状态`, 'course-visibility-missing');
+            }
+            if (nodePath[1].courseVisibility === 'private' && options.actor !== undefined) {
+                const course = toCourseView(nodePath[1]);
+                if (!canSeeCourseNode(options.actor, course)) {
+                    if (options.filterUnauthorizedPrivate === true) continue;
+                    conflict(localizedErrorText`导图节点 ${id} 已删除或不可选`, 'node-not-selectable');
+                }
+            }
+        }
+        keptNodeIds.push(id);
         const labeled = nodePath.filter((part, index) => index !== 0 || !sameId(part._id, map.rootNodeId));
         nodePaths.push({ id, label: labeled.map((part) => part.topic).join(' / ') });
         for (const pathNode of nodePath) {
@@ -903,7 +932,7 @@ export async function materialize(
     return {
         mapId,
         mapTitle: map.title,
-        nodeIds: nodeIds.map((id) => new ObjectId(id)),
+        nodeIds: keptNodeIds.map((id) => new ObjectId(id)),
         nodePaths,
         tags,
         ...(options.includePathVersion ? { pathVersion: [...pathVersion.values()].sort((left, right) => left.id.localeCompare(right.id)) } : {}),

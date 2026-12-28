@@ -1,5 +1,5 @@
 import { fetchHydroResponse, presentHydroResponseError } from '@/lib/error-presenter';
-import { readMindmapSnapshot, type MindmapSnapshot, type PanelProblem, type ProblemOption } from './types';
+import { readMindmapSnapshot, type CourseNodeVisibility, type MindmapSnapshot, type PanelProblem, type ProblemOption } from './types';
 
 export interface MindmapApiErrorDetails {
   reason?: string;
@@ -9,7 +9,7 @@ export interface MindmapApiErrorDetails {
 export interface CourseNodeSettingsInput {
   nodeId: string;
   expectedUpdatedAt: string;
-  visibility: 'public' | 'hidden';
+  visibility: CourseNodeVisibility;
   ownerUids: number[];
 }
 

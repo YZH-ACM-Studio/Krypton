@@ -1277,4 +1277,17 @@ describe('course node editor page', () => {
     expect(screen.queryByRole('button', { name: '保存导图' })).toBeNull();
     expect(screen.queryByRole('heading', { name: PAGE_TITLE })).toBeNull();
   });
+
+  it('accepts a private course node snapshot in read-only mode and fails closed on unknown visibility', () => {
+    const priv = courseSnapshot(false);
+    (priv.courseNode as Record<string, unknown>).visibility = 'private';
+    ((priv.nodes as Array<Record<string, unknown>>)[0]).courseVisibility = 'private';
+    const parsed = parseCourseNodeEditorSnapshot(priv);
+    expect(parsed.courseNode.visibility).toBe('private');
+    expect(parsed.canEdit).toBe(false);
+
+    const bad = courseSnapshot(false);
+    (bad.courseNode as Record<string, unknown>).visibility = 'internal';
+    expect(() => parseCourseNodeEditorSnapshot(bad)).toThrow();
+  });
 });

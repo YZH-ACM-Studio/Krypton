@@ -35,7 +35,7 @@ interface FixtureNode {
     order: number;
     createdAt: Date;
     updatedAt: Date;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
 }
 
@@ -53,7 +53,7 @@ interface CoursePayload {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: 'public' | 'hidden' | 'private';
     ownerUids: number[];
 }
 
@@ -66,7 +66,7 @@ interface NodePayload {
     tags?: string[];
     problemIds?: string[];
     parentId?: string | null;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
 }
 
@@ -219,24 +219,58 @@ function nodeStamp(topic: string, parent: MindmapObjectId | null, order: number,
 }
 
 function courseViewOf(node: FixtureNode): CoursePayload {
+    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden' && node.courseVisibility !== 'private') {
+        throw Object.assign(new Error('课程节点缺少公开状态或负责教师'), { code: 400, name: 'MindmapRequestError' });
+    }
     return {
         id: node._id.toHexString(),
         title: node.topic,
         order: node.order,
-        visibility: node.courseVisibility === 'hidden' ? 'hidden' : 'public',
+        visibility: node.courseVisibility,
         ownerUids: [...(node.ownerUids ?? [])],
     };
 }
 
-function canEditCourseSubtree(actor: ActorLike | null, course: { ownerUids?: number[] }): boolean {
-    if (!actor) return false;
+function assertCourseVisibility(value: unknown): 'public' | 'hidden' | 'private' {
+    if (value !== 'public' && value !== 'hidden' && value !== 'private') {
+        throw Object.assign(new Error('课程公开状态无效'), { code: 400, name: 'MindmapRequestError' });
+    }
+    return value;
+}
+
+function canEditCourseSubtree(actor: ActorLike | null, course: { visibility?: string; ownerUids?: number[] }): boolean {
+    if (!actor || (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private')) return false;
     if (actor.hasPriv?.(PRIV_EDIT_SYSTEM)) return true;
-    return (course.ownerUids ?? []).includes(actor._id ?? -1);
+    const id = actor._id ?? 0;
+    return id > 0 && (course.ownerUids ?? []).includes(id);
 }
 
 function canSeeCourseNode(actor: ActorLike | null, course: { visibility?: string; ownerUids?: number[] }): boolean {
+    if (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private') return false;
     if (course.visibility === 'public') return true;
     return canEditCourseSubtree(actor, course);
+}
+
+function canReadCourseNodeEditor(
+    actor: ActorLike | null,
+    course: { id: string; visibility?: string; ownerUids?: number[] },
+    boundIds: ReadonlySet<string>,
+): boolean {
+    if (!actor || (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private')) return false;
+    if (canEditCourseSubtree(actor, course)) return true;
+    const id = actor._id ?? 0;
+    return id > 0 && boundIds.has(course.id);
+}
+
+function canReadCourseNodeProblems(
+    actor: ActorLike | null,
+    course: { id: string; visibility?: string; ownerUids?: number[] },
+    boundIds: ReadonlySet<string>,
+): boolean {
+    if (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private') return false;
+    if (canSeeCourseNode(actor, course)) return true;
+    const id = actor._id ?? 0;
+    return id > 0 && boundIds.has(course.id);
 }
 
 async function courseNodeOf(nodeId: MindmapObjectId | string): Promise<CoursePayload | null> {
@@ -274,18 +308,22 @@ async function setCourseNodeSettings(input: Record<string, unknown>): Promise<Co
         id: String(input.nodeId),
         title: TOPIC.hidden,
         order: 0,
-        visibility: input.visibility === 'public' ? 'public' : 'hidden',
+        visibility: assertCourseVisibility(input.visibility),
         ownerUids: Array.isArray(input.ownerUids) ? input.ownerUids.filter((uid): uid is number => typeof uid === 'number') : [],
     };
 }
 
 const courseApi = {
+    assertCourseVisibility,
     canEditCourseSubtree,
+    canReadCourseNodeEditor,
+    canReadCourseNodeProblems,
     canSeeCourseNode,
     courseNodeOf,
     getMergedMap,
     listCourseNodes,
     setCourseNodeSettings,
+    toCourseView: courseViewOf,
 };
 
 const modelStub = {
@@ -441,8 +479,8 @@ class FixtureUser {
     }
 }
 
-function makeUser() {
-    return new FixtureUser(42, 0, () => false);
+function makeUser(uid = 42) {
+    return new FixtureUser(uid, 0, () => false);
 }
 
 function makeTeacher() {
@@ -1241,5 +1279,91 @@ describe('mindmap administrator HTTP boundary', () => {
         expect(calls.loggerWarn[0]).to.include('2');
         expect(calls.loggerWarn[0]).to.include('0');
         expect(calls.loggerWarn[0]).to.include(2);
+    });
+
+    it('accepts private visibility in admin course settings, rejects unknown values, and hides private courses on /mindmap (A68/X06)', async () => {
+        const savePrivate = await dispatchHttp({
+            route: 'admin_mindmap_course_nodes',
+            routePath: '/admin/mindmap/course-nodes',
+            method: 'POST',
+            path: '/admin/mindmap/course-nodes',
+            user: makeAdminUser(),
+            args: {
+                operation: 'settings',
+                payload: JSON.stringify({
+                    nodeId: hiddenCourseId.toHexString(),
+                    expectedUpdatedAt: STAMP.toISOString(),
+                    visibility: 'private',
+                    ownerUids: [9],
+                }),
+            },
+            body: {
+                operation: 'settings',
+                payload: JSON.stringify({
+                    nodeId: hiddenCourseId.toHexString(),
+                    expectedUpdatedAt: STAMP.toISOString(),
+                    visibility: 'private',
+                    ownerUids: [9],
+                }),
+            },
+        });
+        expect(savePrivate.status, JSON.stringify(savePrivate.body)).to.equal(200);
+        expect((calls.setCourseNodeSettings[0]?.[0] as { visibility?: string } | undefined)?.visibility).to.equal('private');
+
+        const saveInvalid = await dispatchHttp({
+            route: 'admin_mindmap_course_nodes',
+            routePath: '/admin/mindmap/course-nodes',
+            method: 'POST',
+            path: '/admin/mindmap/course-nodes',
+            user: makeAdminUser(),
+            args: {
+                operation: 'settings',
+                payload: JSON.stringify({
+                    nodeId: hiddenCourseId.toHexString(),
+                    expectedUpdatedAt: STAMP.toISOString(),
+                    visibility: 'team-only',
+                    ownerUids: [9],
+                }),
+            },
+            body: {
+                operation: 'settings',
+                payload: JSON.stringify({
+                    nodeId: hiddenCourseId.toHexString(),
+                    expectedUpdatedAt: STAMP.toISOString(),
+                    visibility: 'team-only',
+                    ownerUids: [9],
+                }),
+            },
+        });
+        expect(saveInvalid.status).to.equal(400);
+
+        const target = bootstrapNodes.find((entry) => entry._id.equals(hiddenCourseId));
+        if (!target) expect.fail('missing hiddenCourseId');
+        target.courseVisibility = 'private';
+        target.ownerUids = [9];
+
+        // Anonymous & unrelated teacher cannot list or directly open the private course or its problems API
+        const guestList = await dispatchMindmapPage(makeUser(0));
+        expect(guestList.response.status).to.equal(200);
+        expect(guestList.response.body.courses?.some((c) => c.id === hiddenCourseId.toHexString())).to.equal(false);
+        const guestDirect = await dispatchMindmapPage(makeUser(0), 'system', { course: hiddenCourseId.toHexString() });
+        expect(guestDirect.response.status).to.equal(404);
+        const otherTeacherDirect = await dispatchMindmapPage(makeUser(77), 'system', { course: hiddenCourseId.toHexString() });
+        expect(otherTeacherDirect.response.status).to.equal(404);
+        const otherProblems = await dispatchProblemsApi(makeUser(77), 'system', 'system', hiddenChildId);
+        expect(otherProblems.response.status).to.equal(404);
+
+        // Responsible teacher can list, open directly, and read problems API
+        const ownerDirect = await dispatchMindmapPage(makeUser(9), 'system', { course: hiddenCourseId.toHexString() });
+        expect(ownerDirect.response.status).to.equal(200);
+        expect(ownerDirect.response.body.course).to.equal(hiddenCourseId.toHexString());
+        expect(ownerDirect.response.body.courses?.find((c) => c.id === hiddenCourseId.toHexString())?.visibility).to.equal('private');
+        const ownerProblems = await dispatchProblemsApi(makeUser(9), 'system', 'system', hiddenChildId);
+        expect(ownerProblems.response.status).to.equal(200);
+
+        // Revoking owner immediately blocks direct access and problems API
+        target.ownerUids = [];
+        expect((await dispatchMindmapPage(makeUser(9), 'system', { course: hiddenCourseId.toHexString() })).response.status).to.equal(404);
+        expect((await dispatchProblemsApi(makeUser(9), 'system', 'system', hiddenChildId)).response.status).to.equal(404);
     });
 });

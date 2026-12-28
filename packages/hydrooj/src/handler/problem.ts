@@ -522,7 +522,7 @@ function programmingTagPreviewResponse(preview: Awaited<ReturnType<typeof previe
     return { ...preview, knowledgeMapId: String(preview.knowledgeMapId), selectedNodeIds: preview.selectedNodeIds.map(String) };
 }
 
-async function managedProblemReviewPreview(pdoc: ProblemDoc) {
+async function managedProblemReviewPreview(pdoc: ProblemDoc, actor?: Parameters<typeof prepareManagedProblemPublication>[2]) {
     const revision = pdoc.structureRevision;
     if (pdoc.managedAuthoring?.metadataStatus !== 'draft') {
         return {
@@ -533,7 +533,7 @@ async function managedProblemReviewPreview(pdoc: ProblemDoc) {
         };
     }
     try {
-        const prepared = await prepareManagedProblemPublication(pdoc.domainId, pdoc);
+        const prepared = await prepareManagedProblemPublication(pdoc.domainId, pdoc, actor);
         return {
             state: 'ready' as const,
             structureRevision: revision,
@@ -1752,7 +1752,7 @@ export class ProblemReviewHandler extends Handler {
             : [];
         const [knowledgeMaps, knowledgeMindmapOptions, selfCheckSummaryByDocId] = await Promise.all([
             listKnowledgeMapsForProblemSelection(),
-            listKnowledgeMindmapOptions(),
+            listKnowledgeMindmapOptions({ actor: this.user }),
             loadProblemSelfCheckSummariesByDocId(
                 domainId,
                 pdocs.map((pdoc) => pdoc.docId),
@@ -2480,7 +2480,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             problem.getStatus(this.pdoc.domainId, this.pdoc.docId, this.user._id),
             user.getById(this.pdoc.domainId, this.pdoc.owner),
         ]);
-        const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeMapView] = await Promise.all([
+        const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeDetail] = await Promise.all([
             solution.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             discussion.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             tid ? Promise.resolve(this.udoc ? [this.udoc] : []) : problemAuthorUsers(this.pdoc, this.udoc),
@@ -2489,11 +2489,19 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 ? materializeKnowledgeMindmapTags(this.knowledgeNodeIdsForDetail, {
                       knowledgeMapId: this.pdoc.knowledgeMapId,
                       requireMap: true,
+                      actor: this.user,
+                      filterUnauthorizedPrivate: true,
                   })
                       .then((knowledge) => ({
-                          id: String(knowledge.mapId),
-                          title: knowledge.mapTitle,
-                          nodes: knowledge.nodePaths,
+                          view:
+                              knowledge.nodePaths.length || !this.knowledgeNodeIdsForDetail.length
+                                  ? {
+                                        id: String(knowledge.mapId),
+                                        title: knowledge.mapTitle,
+                                        nodes: knowledge.nodePaths,
+                                    }
+                                  : null,
+                          visibleNodeIds: knowledge.nodeIds,
                       }))
                       .catch((error) => {
                           if (!isStaleKnowledgeMapError(error)) throw error;
@@ -2509,6 +2517,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                       })
                 : Promise.resolve(null),
         ]);
+        const knowledgeMapView = knowledgeDetail?.view ?? null;
         const responsePdoc: ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> } = { ...this.pdoc };
         delete responsePdoc.antiAiMarkers;
         delete responsePdoc.referenceSolution;
@@ -2565,6 +2574,13 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         if (!knowledgeMapVisible) {
             delete responsePdoc.knowledgeMapId;
             delete responsePdoc.knowledgeNodeIds;
+        } else if (knowledgeDetail && this.knowledgeNodeIdsForDetail.length) {
+            if (knowledgeDetail.visibleNodeIds.length) {
+                responsePdoc.knowledgeNodeIds = knowledgeDetail.visibleNodeIds;
+            } else {
+                delete responsePdoc.knowledgeMapId;
+                delete responsePdoc.knowledgeNodeIds;
+            }
         }
         const postContestPracticeActive = !this.virtualAttempt && postContestProblemMode === 'correction';
         let contestSelfStatus: { rid: string; status: number } | null | undefined;
@@ -3636,10 +3652,10 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 pidNamespaces,
             ] = await Promise.all([
                 capabilities.canEditTags ? listKnowledgeMapsForProblemSelection() : Promise.resolve([]),
-                capabilities.canEditTags ? listKnowledgeMindmapOptions() : Promise.resolve([]),
+                capabilities.canEditTags ? listKnowledgeMindmapOptions({ actor: this.user }) : Promise.resolve([]),
                 canLoadManagedWorkflow || canAssignManagedTraining ? listManagedTrainingOptions(this.pdoc.domainId) : Promise.resolve([]),
                 canLoadManagedWorkflow ? listManagedProblemTrainingPlacements(this.pdoc.domainId, this.pdoc.docId) : Promise.resolve([]),
-                canReviewManaged ? managedProblemReviewPreview(this.pdoc) : Promise.resolve(undefined),
+                canReviewManaged ? managedProblemReviewPreview(this.pdoc, this.user) : Promise.resolve(undefined),
                 canReviewManaged ? pendingProblemContributionReviewFacts(this.pdoc.domainId, [this.pdoc.docId]) : Promise.resolve(undefined),
                 canCorrectManagedPidNamespace
                     ? listCreatablePidNamespaces(this.pdoc.domainId, this.user).then((namespaces) => namespaces.map(pidNamespaceClientOption))
@@ -3676,7 +3692,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
         } else if (capabilities.canEditTags) {
             const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([
                 listKnowledgeMapsForProblemSelection(),
-                listKnowledgeMindmapOptions(),
+                listKnowledgeMindmapOptions({ actor: this.user }),
             ]);
             Object.assign(this.response.body, {
                 knowledgeMaps,
@@ -3755,7 +3771,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
             if (!this.response.body.knowledgeMaps || !this.response.body.knowledgeMindmapOptions) {
                 const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([
                     listKnowledgeMapsForProblemSelection(),
-                    listKnowledgeMindmapOptions(),
+                    listKnowledgeMindmapOptions({ actor: this.user }),
                 ]);
                 this.response.body.knowledgeMaps = knowledgeMaps;
                 this.response.body.knowledgeMindmapOptions = knowledgeMindmapOptions;
@@ -4060,6 +4076,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                         requirePublicMap: true,
                         knowledgeMapId: this.pdoc.knowledgeMapId,
                         field: 'knowledgeNodeIds',
+                        actor: this.user,
                     });
                 } catch (error) {
                     logger.warn(
@@ -4122,6 +4139,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                         knowledgeMapId,
                         requireMap: true,
                         requirePublicMap: true,
+                        actor: this.user,
                     });
                 } catch (error) {
                     logger.warn(
@@ -4425,6 +4443,7 @@ export class ProblemProgrammingTagPreviewHandler extends ProblemManageHandler {
                 currentKnowledgeNodeIds: resolveProblemKnowledgeNodeIds(live, `problem ${live.domainId}/${live.docId}`),
                 targetKnowledgeMapId: knowledgeMapId,
                 selectedNodeIds: knowledgeNodeIds,
+                actor: this.user,
             });
             logger.info(
                 'Programming tag normalization previewed domain=%s pid=%s docId=%d actor=%d stage=preview result=success oldTagCount=%d sourceTemplate=%s selectedNodeCount=%d addedTagCount=%d removedTagCount=%d revision=%s addedTags=%o removedTags=%o',
@@ -4507,7 +4526,10 @@ abstract class DedicatedStructuredCreateHandler extends Handler {
 
     async get() {
         if (!problem.canCreateAllProblemKinds(this.user)) throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
-        const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([listKnowledgeMapsForProblemSelection(), listKnowledgeMindmapOptions()]);
+        const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([
+            listKnowledgeMapsForProblemSelection(),
+            listKnowledgeMindmapOptions({ actor: this.user }),
+        ]);
         const defaultMapId = knowledgeMaps.length === 1 ? knowledgeMaps[0].id : '';
         this.response.template = structuredEditorTemplate(this.problemKind);
         this.response.body = {
@@ -4602,6 +4624,7 @@ abstract class DedicatedStructuredCreateHandler extends Handler {
                 requireMap: true,
                 requirePublicMap: true,
                 knowledgeMapId,
+                actor: this.user,
             });
         } catch (error) {
             logger.warn(
@@ -5696,7 +5719,7 @@ export class ProblemCreateProgrammingHandler extends Handler {
         const allowedSourceTemplates = new Set(pidNamespaces.flatMap((namespace) => namespace.sourceTemplates));
         const [knowledgeMaps, managedMindmapOptions, managedTrainingOptions] = await Promise.all([
             listKnowledgeMapsForProblemSelection(),
-            listManagedMindmapOptions(),
+            listManagedMindmapOptions({ actor: this.user }),
             canAssignManagedAuthor ? listManagedTrainingOptions(domainId) : Promise.resolve([]),
         ]);
         this.response.template = 'problem_edit.html';

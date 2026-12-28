@@ -50,7 +50,7 @@ function course(input: {
   id: string;
   title: string;
   order: number;
-  visibility: 'public' | 'hidden';
+  visibility: 'public' | 'hidden' | 'private';
   mine: boolean;
   canEdit: boolean;
 }): Record<string, unknown> {
@@ -187,5 +187,17 @@ describe('public mindmap page shows my courses first', () => {
 
   it('throws when canEdit is not a boolean', () => {
     expectClosed(pageData(COURSE_A, coursesReplacing('canEdit', 1)));
+  });
+
+  it('shows my private course with a combined mine and private hint and edit button', async () => {
+    const user = userEvent.setup();
+    const courses = [
+      course({ id: COURSE_A, title: TITLE_A, order: 1, visibility: 'public', mine: false, canEdit: false }),
+      course({ id: COURSE_B, title: TITLE_B, order: 2, visibility: 'private', mine: true, canEdit: true }),
+    ];
+    renderPage(pageData(COURSE_B, courses));
+    expect(screen.getByRole('link', { name: EDIT_LABEL })).toHaveAttribute('href', `/mindmap/${COURSE_B}/edit`);
+    await user.click(screen.getByRole('combobox', { name: COURSE_LABEL }));
+    expect(screen.getByRole('option', { name: TITLE_B })).toHaveTextContent('我的 · 私人');
   });
 });

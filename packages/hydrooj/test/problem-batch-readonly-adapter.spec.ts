@@ -265,13 +265,15 @@ describe('P2.23 read-only production preflight adapter', () => {
             },
         };
         const repository = new MongoProblemBatchFactsRepository(db as any);
-        for (const visibility of ['public', 'hidden']) {
+        for (const visibility of ['public', 'hidden', 'private']) {
             course.courseVisibility = visibility;
             assert.deepEqual(await repository.getMindmapFacts([selectedNodeId.toHexString()]), [{
                 id: selectedNodeId.toHexString(), mapId: mapId.toHexString(), mapTitle: '知识图谱',
                 topic: '算法 / 模拟', tags: ['共享', '基础', '模拟'],
             }]);
         }
+        course.courseVisibility = 'internal';
+        await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /no valid course node/);
         await assert.rejects(repository.getMindmapFacts([rootNodeId.toHexString()]), /no valid course node/);
         course.courseVisibility = undefined;
         await assert.rejects(repository.getMindmapFacts([selectedNodeId.toHexString()]), /no valid course node/);

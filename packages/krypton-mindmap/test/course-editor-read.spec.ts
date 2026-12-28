@@ -34,7 +34,7 @@ interface FixtureNode {
     order: number;
     createdAt: Date;
     updatedAt: Date;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
 }
 
@@ -52,7 +52,7 @@ interface CoursePayload {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: 'public' | 'hidden' | 'private';
     ownerUids: number[];
 }
 
@@ -191,24 +191,58 @@ function nodeStamp(topic: string, parent: MindmapObjectId | null, order: number,
 }
 
 function courseViewOf(node: FixtureNode): CoursePayload {
+    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden' && node.courseVisibility !== 'private') {
+        throw Object.assign(new Error('课程节点缺少公开状态或负责教师'), { code: 400 });
+    }
     return {
         id: node._id.toHexString(),
         title: node.topic,
         order: node.order,
-        visibility: node.courseVisibility === 'hidden' ? 'hidden' : 'public',
+        visibility: node.courseVisibility,
         ownerUids: [...(node.ownerUids ?? [])],
     };
 }
 
-function canEditCourseSubtree(actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null, course: { ownerUids?: number[] }): boolean {
-    if (!actor) return false;
+function assertCourseVisibility(value: unknown): 'public' | 'hidden' | 'private' {
+    if (value !== 'public' && value !== 'hidden' && value !== 'private') {
+        throw Object.assign(new Error('课程公开状态无效'), { code: 400, name: 'MindmapRequestError' });
+    }
+    return value;
+}
+
+function canEditCourseSubtree(actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null, course: { visibility?: string; ownerUids?: number[] }): boolean {
+    if (!actor || (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private')) return false;
     if (actor.hasPriv?.(PRIV_EDIT_SYSTEM)) return true;
-    return (course.ownerUids ?? []).includes(actor._id ?? -1);
+    const id = actor._id ?? 0;
+    return id > 0 && (course.ownerUids ?? []).includes(id);
 }
 
 function canSeeCourseNode(actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null, course: { visibility?: string; ownerUids?: number[] }): boolean {
+    if (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private') return false;
     if (course.visibility === 'public') return true;
     return canEditCourseSubtree(actor, course);
+}
+
+function canReadCourseNodeEditor(
+    actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null,
+    course: { id: string; visibility?: string; ownerUids?: number[] },
+    boundIds: ReadonlySet<string>,
+): boolean {
+    if (!actor || (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private')) return false;
+    if (canEditCourseSubtree(actor, course)) return true;
+    const id = actor._id ?? 0;
+    return id > 0 && boundIds.has(course.id);
+}
+
+function canReadCourseNodeProblems(
+    actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null,
+    course: { id: string; visibility?: string; ownerUids?: number[] },
+    boundIds: ReadonlySet<string>,
+): boolean {
+    if (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private') return false;
+    if (canSeeCourseNode(actor, course)) return true;
+    const id = actor._id ?? 0;
+    return id > 0 && boundIds.has(course.id);
 }
 
 async function listCourseNodes(): Promise<CoursePayload[]> {
@@ -324,10 +358,14 @@ const TrainingModel = {
 };
 
 const courseApi = {
+    assertCourseVisibility,
     canEditCourseSubtree,
+    canReadCourseNodeEditor,
+    canReadCourseNodeProblems,
     canSeeCourseNode,
     courseNodeOf,
     getMergedMap,
+    toCourseView: courseViewOf,
     listCourseNodes,
     setCourseNodeSettings,
 };
@@ -834,5 +872,65 @@ describe('course node editor read access', () => {
         expect(response.body.nodes).to.equal(undefined);
         expect(response.body.canEdit).to.equal(undefined);
         expect(calls.loggerWarn).to.deep.equal([]);
+    });
+
+    it('enforces A68 read-only course-maintainer access, write denial, cross-course denial, and revocation on private course nodes', async () => {
+        const course = graphNodes.find((node) => node._id.equals(courseId));
+        if (!course) expect.fail('missing course node');
+        course.courseVisibility = 'private';
+
+        // Admin and responsible teacher get canEdit: true
+        const adminRead = await openEditor(makeAdmin());
+        expect(adminRead.status).to.equal(200);
+        expect(adminRead.body.canEdit).to.equal(true);
+        expect(adminRead.body.courseNode?.visibility).to.equal('private');
+        const ownerRead = await openEditor(makeUser(RESPONSIBLE));
+        expect(ownerRead.status).to.equal(200);
+        expect(ownerRead.body.canEdit).to.equal(true);
+        expect(ownerRead.body.courseNode?.visibility).to.equal('private');
+
+        // Course-only maintainer gets read-only snapshot & problems, but is denied mutations
+        const maintainerRead = await openEditor(makeUser(MAINTAINER));
+        expect(maintainerRead.status).to.equal(200);
+        expect(maintainerRead.body.canEdit).to.equal(false);
+        expect(maintainerRead.body.courseNode?.visibility).to.equal('private');
+        expectSameSnapshot(maintainerRead.body, ownerRead.body);
+        const maintainerProblems = await dispatchEditor({ user: makeUser(MAINTAINER), node: childId, problems: true });
+        expect(maintainerProblems.status).to.equal(200);
+        const maintainerWrite = await dispatchEditor({
+            user: makeUser(MAINTAINER),
+            node: courseId,
+            method: 'POST',
+            operation: 'update',
+            payload: writePayload('update'),
+        });
+        expectDenied(maintainerWrite, MAINTAINER, courseId);
+
+        // Unrelated teacher (even if maintaining a DIFFERENT course bound to otherCourse) cannot read editor or problems
+        const otherMaintainer = 77;
+        documents.push({
+            domainId: DOMAIN_ID,
+            docType: TYPE_TRAINING,
+            kind: 'course',
+            owner: 88,
+            maintainer: [otherMaintainer],
+            knowledgeCourseNodeId: otherCourseId,
+        });
+        const crossCourseRead = await openEditor(makeUser(otherMaintainer));
+        expectDenied(crossCourseRead, otherMaintainer, courseId);
+        const crossCourseProblems = await dispatchEditor({ user: makeUser(otherMaintainer), node: childId, problems: true });
+        expect(crossCourseProblems.status).to.equal(404);
+        const guestProblems = await dispatchEditor({ user: makeUser(0), node: childId, problems: true });
+        expect(guestProblems.status).to.equal(404);
+
+        // Revoking responsible teacher and removing course maintainer take effect immediately
+        course.ownerUids = [];
+        for (const row of documents) {
+            row.maintainer = row.maintainer.filter((uid) => uid !== MAINTAINER);
+        }
+        expectDenied(await openEditor(makeUser(RESPONSIBLE)), RESPONSIBLE, courseId);
+        expectDenied(await openEditor(makeUser(MAINTAINER)), MAINTAINER, courseId);
+        expect((await dispatchEditor({ user: makeUser(RESPONSIBLE), node: childId, problems: true })).status).to.equal(404);
+        expect((await dispatchEditor({ user: makeUser(MAINTAINER), node: childId, problems: true })).status).to.equal(404);
     });
 });

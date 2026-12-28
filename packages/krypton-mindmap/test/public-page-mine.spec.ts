@@ -32,7 +32,7 @@ interface FixtureNode {
     order: number;
     createdAt: Date;
     updatedAt: Date;
-    courseVisibility?: 'public' | 'hidden';
+    courseVisibility?: 'public' | 'hidden' | 'private';
     ownerUids?: number[];
 }
 
@@ -50,7 +50,7 @@ interface CoursePayload {
     id: string;
     title: string;
     order: number;
-    visibility: 'public' | 'hidden';
+    visibility: 'public' | 'hidden' | 'private';
     ownerUids: number[];
     mine?: boolean;
     canEdit?: boolean;
@@ -180,24 +180,58 @@ function nodeStamp(topic: string, parent: MindmapObjectId | null, order: number,
 }
 
 function courseViewOf(node: FixtureNode): CoursePayload {
+    if (node.courseVisibility !== 'public' && node.courseVisibility !== 'hidden' && node.courseVisibility !== 'private') {
+        throw Object.assign(new Error('课程节点缺少公开状态或负责教师'), { code: 400, name: 'MindmapRequestError' });
+    }
     return {
         id: node._id.toHexString(),
         title: node.topic,
         order: node.order,
-        visibility: node.courseVisibility === 'hidden' ? 'hidden' : 'public',
+        visibility: node.courseVisibility,
         ownerUids: [...(node.ownerUids ?? [])],
     };
 }
 
-function canEditCourseSubtree(actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null, course: { ownerUids?: number[] }): boolean {
-    if (!actor) return false;
+function assertCourseVisibility(value: unknown): 'public' | 'hidden' | 'private' {
+    if (value !== 'public' && value !== 'hidden' && value !== 'private') {
+        throw Object.assign(new Error('课程公开状态无效'), { code: 400, name: 'MindmapRequestError' });
+    }
+    return value;
+}
+
+function canEditCourseSubtree(actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null, course: { visibility?: string; ownerUids?: number[] }): boolean {
+    if (!actor || (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private')) return false;
     if (actor.hasPriv?.(PRIV_EDIT_SYSTEM)) return true;
-    return (course.ownerUids ?? []).includes(actor._id ?? -1);
+    const id = actor._id ?? 0;
+    return id > 0 && (course.ownerUids ?? []).includes(id);
 }
 
 function canSeeCourseNode(actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null, course: { visibility?: string; ownerUids?: number[] }): boolean {
+    if (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private') return false;
     if (course.visibility === 'public') return true;
     return canEditCourseSubtree(actor, course);
+}
+
+function canReadCourseNodeEditor(
+    actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null,
+    course: { id: string; visibility?: string; ownerUids?: number[] },
+    boundIds: ReadonlySet<string>,
+): boolean {
+    if (!actor || (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private')) return false;
+    if (canEditCourseSubtree(actor, course)) return true;
+    const id = actor._id ?? 0;
+    return id > 0 && boundIds.has(course.id);
+}
+
+function canReadCourseNodeProblems(
+    actor: { _id?: number; hasPriv?: (priv: number) => boolean } | null,
+    course: { id: string; visibility?: string; ownerUids?: number[] },
+    boundIds: ReadonlySet<string>,
+): boolean {
+    if (course.visibility !== 'public' && course.visibility !== 'hidden' && course.visibility !== 'private') return false;
+    if (canSeeCourseNode(actor, course)) return true;
+    const id = actor._id ?? 0;
+    return id > 0 && boundIds.has(course.id);
 }
 
 async function listCourseNodes(): Promise<CoursePayload[]> {
@@ -346,10 +380,14 @@ const ProblemModel = {
 };
 
 const courseApi = {
+    assertCourseVisibility,
     canEditCourseSubtree,
+    canReadCourseNodeEditor,
+    canReadCourseNodeProblems,
     canSeeCourseNode,
     getMergedMap,
     listCourseNodes,
+    toCourseView: courseViewOf,
 };
 
 const modelStub = {
@@ -809,5 +847,34 @@ describe('mindmap public page mine courses', () => {
         expect(response.body?.course).to.equal(undefined);
         expect(courseById(response.body, courseA)?.mine).to.equal(undefined);
         expect(courseById(response.body, courseC)?.mine).to.equal(undefined);
+    });
+
+    it('shows private course as mine/canEdit only to owner and admin, hiding it from bound-course maintainer and strangers on /mindmap (A68)', async () => {
+        const priv = nodes.find((node) => node._id.equals(courseB));
+        if (!priv) expect.fail('missing course B');
+        priv.courseVisibility = 'private';
+        priv.ownerUids = [TEACHER_B];
+        documents = [binding({ owner: TEACHER_OWNER, maintainer: [TEACHER_MAINTAINER], node: courseB })];
+
+        // Owner sees private course with mine=true, canEdit=true, visibility='private' and default-selects it
+        const ownerRes = await dispatchMindmapPage(makeTeacher(TEACHER_B));
+        expect(ownerRes.status).to.equal(200);
+        const ownerCourse = courseById(ownerRes.body, courseB);
+        expect(ownerCourse?.visibility).to.equal('private');
+        expect(ownerCourse?.mine).to.equal(true);
+        expect(ownerCourse?.canEdit).to.equal(true);
+        expect(ownerRes.body.course).to.equal(courseB.toHexString());
+
+        // Course-only maintainer does NOT see private course on /mindmap (must use bound course editor path)
+        const maintainerRes = await dispatchMindmapPage(makeTeacher(TEACHER_MAINTAINER));
+        expect(maintainerRes.status).to.equal(200);
+        expect(courseById(maintainerRes.body, courseB)).to.equal(undefined);
+        expect(maintainerRes.body.course).to.equal(courseA.toHexString());
+        const maintainerDirect = await dispatchMindmapPage(makeTeacher(TEACHER_MAINTAINER), { course: courseB.toHexString() });
+        expect(maintainerDirect.status).to.equal(404);
+
+        // Anonymous & unrelated teacher do NOT see private course
+        const guestRes = await dispatchMindmapPage(makeGuest());
+        expect(courseById(guestRes.body, courseB)).to.equal(undefined);
     });
 });

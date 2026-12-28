@@ -467,3 +467,26 @@ export function applyMindmapToChapters(input: {
         notices,
     };
 }
+
+/**
+ * Project a private course node's subtree for a student course view so only nodes
+ * hit by authorized visible problems in this course (plus their ancestor chain up
+ * to the course root) are exposed (A69).
+ */
+export function projectAuthorizedCourseMindmapSubtree<T extends { id: string; parentId: string | null }>(
+    nodes: readonly T[],
+    usedNodeIds: Iterable<string>,
+): T[] {
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    const kept = new Set<string>();
+    for (const id of usedNodeIds) {
+        let current = byId.get(id);
+        const visited = new Set<string>();
+        while (current && !visited.has(current.id)) {
+            visited.add(current.id);
+            kept.add(current.id);
+            current = current.parentId === null ? undefined : byId.get(current.parentId);
+        }
+    }
+    return nodes.filter((node) => kept.has(node.id));
+}

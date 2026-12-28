@@ -1,13 +1,13 @@
 import { isRecord } from '@hydrooj/common';
 import type { ChapterDraft } from '../types';
-import { readMindmapSnapshot, type KnowledgeMap, type MindmapNode } from '../../mindmap/types';
+import { readMindmapSnapshot, type CourseNodeVisibility, type KnowledgeMap, type MindmapNode } from '../../mindmap/types';
 import type { PlannedMove } from '../../mindmap/tree';
 
 export interface CourseNodeView {
   id: string;
   title: string;
   order: number;
-  visibility: 'public' | 'hidden';
+  visibility: CourseNodeVisibility;
   ownerUids: number[];
 }
 
@@ -50,7 +50,7 @@ function readCourseNode(value: unknown): CourseNodeView {
   if (typeof id !== 'string' || id.length === 0) throw new Error(INVALID_SNAPSHOT);
   if (typeof title !== 'string' || title.length === 0) throw new Error(INVALID_SNAPSHOT);
   if (typeof order !== 'number' || !Number.isFinite(order)) throw new Error(INVALID_SNAPSHOT);
-  if (visibility !== 'public' && visibility !== 'hidden') throw new Error(INVALID_SNAPSHOT);
+  if (visibility !== 'public' && visibility !== 'hidden' && visibility !== 'private') throw new Error(INVALID_SNAPSHOT);
   if (!Array.isArray(ownerUids)) throw new Error(INVALID_SNAPSHOT);
   const owners: number[] = [];
   for (const uid of ownerUids) {

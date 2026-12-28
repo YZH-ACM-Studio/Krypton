@@ -727,3 +727,388 @@ describe('the SendMessageDialog', () => {
     expect(screen.getByRole('button', { name: '知道了' })).toBeEnabled();
   });
 });
+
+describe('studentCard control badges and StudentDetailSheet shared exam control (ROOM.3)', () => {
+  it('renders pause, seat, personal extension, and sync warning badges on StudentCard without claiming clientConfirmed', () => {
+    render(
+      <StudentCard
+        student={makeStudent({
+          seatLabel: 'A12',
+          answerPaused: true,
+          baseEndAt: '2026-12-25T03:00:00.000Z',
+          personalEndAt: '2026-12-25T03:20:00.000Z',
+          deadlineSyncStatus: 'failed',
+          clientConfirmed: false,
+        })}
+        onClick={vi.fn()}
+        onDoubleClick={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('已暂停')).toBeInTheDocument();
+    expect(screen.getByText(/A12/)).toBeInTheDocument();
+    expect(screen.getByText('已延时')).toBeInTheDocument();
+    expect(screen.getByText('同步失败')).toBeInTheDocument();
+  });
+
+  it('mounts shared StudentAnswerControlPanel in StudentDetailSheet with locked expectedSessionId and blocks on same-machine session swap (A41)', async () => {
+    const { BootstrapProvider } = await import('@/lib/bootstrap');
+    const { StudentDetailSheet } = await import('../src/pages/vigil/student-detail-sheet.tsx');
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const snapshot = {
+      domainId: 'system',
+      tid: '64b7c3a2e4b0f96d1a2c3d88',
+      uid: 42,
+      firstEnteredAt: '2026-12-25T02:00:00.000Z',
+      paused: false,
+      pausedAt: null,
+      pausedBy: null,
+      controlVersion: 1,
+      networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+      vigilSync: {
+        syncStatus: 'synced',
+        stage: 'synced',
+        expectedControlVersion: 1,
+        sessionId: 'sess-1',
+        machineId: 'a1b2c3d4e5f6',
+        clientConfirmed: false,
+        deliveryState: 'session_updated',
+        conflictDetail: null,
+        errorReason: null,
+        httpStatus: 200,
+        updatedAt: '2026-12-25T02:05:00.000Z',
+      },
+      entryStage: 'answering',
+      roundNo: 1,
+      roundState: 'open',
+      closeReason: null,
+      timeSnapshot: {
+        serverNow: '2026-12-25T02:10:00.000Z',
+        contestEndAt: '2026-12-25T03:00:00.000Z',
+        postExamBufferMs: 1_800_000,
+        contestBufferEndAt: '2026-12-25T03:30:00.000Z',
+        baseDeadline: '2026-12-25T03:00:00.000Z',
+        effectiveDeadline: '2026-12-25T03:00:00.000Z',
+        browserUnlockAt: '2026-12-25T03:30:00.000Z',
+        remainingMs: 3_000_000,
+      },
+      allowedActions: ['pause', 'extend_deadline'],
+      feedbackFacts: {
+        afterDeadlineFeedbackOpened: false,
+        freePracticeOpened: false,
+        answersOpened: false,
+        objectiveNewFeedbackOpened: false,
+        codeNewFeedbackOpened: false,
+      },
+      recentOps: [],
+    };
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/admin/vigil/dashboard-token')) {
+        return new Response(JSON.stringify({
+          token: 'tk',
+          vigilBaseUrl: 'http://vigil.example',
+          vigilWsUrl: 'ws://vigil.example/ws',
+          expiresAt: Date.now() + 3_600_000,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/events')) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        postedBodies.push(body);
+        return new Response(JSON.stringify({
+          ok: true,
+          result: {
+            ok: true,
+            action: 'pause',
+            operationId: body.operationId,
+            appliedAt: '2026-12-25T02:11:00.000Z',
+            controlVersion: 2,
+            entryStage: 'answering',
+            paused: true,
+            roundNo: 1,
+            closeReason: null,
+            timeSnapshot: snapshot.timeSnapshot,
+            allowedActions: ['resume', 'extend_deadline'],
+          },
+          vigilSync: snapshot.vigilSync,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(snapshot), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const bootstrap = {
+      appName: 'Krypton',
+      siteName: 'Krypton OJ',
+      locale: 'zh_CN',
+      theme: 'light' as const,
+      generatedAt: '2026-12-25T02:10:00.000Z',
+      user: {
+        id: 2, name: 'admin', mail: 'a@example.com', signedIn: true, theme: 'light' as const,
+        viewLang: 'zh', unreadMessages: 0, rp: 0, bio: '', priv: -1, role: 'root',
+        tfa: false, authn: false, pinnedDomains: [], canBrowseProblemBank: true,
+      },
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: {} as never,
+      udict: {},
+      page: { templateName: 'admin_vigil_exam_detail.html', data: {} },
+    };
+
+    const user = userEvent.setup();
+    const view = render(
+      <BootstrapProvider bootstrap={bootstrap}>
+        <StudentDetailSheet
+          open
+          onOpenChange={vi.fn()}
+          contestId="64b7c3a2e4b0f96d1a2c3d88"
+          student={makeStudent({ examSessionId: 'sess-1', uid: 42 })}
+          recordEnabled={false}
+          examControlContext={{
+            contestType: 'exam',
+            contestDomainId: 'system',
+            contestTitle: '期末机考',
+            canManageExamAnswers: true,
+          }}
+        />
+      </BootstrapProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: '暂停作答' }));
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+    expect(postedBodies[0]?.expectedSessionId).toBe('sess-1');
+
+    // Same machine switches to another student/session -> blocks actions and warns proctor (A41)
+    view.rerender(
+      <BootstrapProvider bootstrap={bootstrap}>
+        <StudentDetailSheet
+          open
+          onOpenChange={vi.fn()}
+          contestId="64b7c3a2e4b0f96d1a2c3d88"
+          student={makeStudent({ examSessionId: 'sess-2', uid: 99, name: '换机后考生' })}
+          recordEnabled={false}
+          examControlContext={{
+            contestType: 'exam',
+            contestDomainId: 'system',
+            contestTitle: '期末机考',
+            canManageExamAnswers: true,
+          }}
+        />
+      </BootstrapProvider>,
+    );
+
+    expect(await screen.findByText(/目标考生或机位会话已变更/)).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves newer OJ /student-controls projection when a slower Vigil listContestStudents response resolves in AdminVigilExamDetailPage (P0 #113)', async () => {
+    const { BootstrapProvider } = await import('@/lib/bootstrap');
+    const { AdminVigilExamDetailPage } = await import('../src/pages/vigil/index.tsx');
+    const { invalidateVigilTokenCache } = await import('../src/lib/vigil-api.ts');
+    invalidateVigilTokenCache();
+
+    let studentsFetchCount = 0;
+    let resolveSecondStudentsList!: (res: Response) => void;
+    let controlsCalls = 0;
+
+    // Stub WebSocket so useVigilSocket connects cleanly without network errors
+    class FakeWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+
+      send() {}
+
+      close() {}
+    }
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/admin/vigil/dashboard-token')) {
+        return new Response(JSON.stringify({
+          token: 'tk',
+          vigilBaseUrl: 'http://vigil.example',
+          vigilWsUrl: 'ws://vigil.example/ws',
+          expiresAt: Date.now() + 3_600_000,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/approvals')) {
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/admin/vigil/media-node/status')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/admin/vigil/exams/exam-p0/student-controls')) {
+        controlsCalls += 1;
+        return new Response(JSON.stringify({
+          examId: 'exam-p0',
+          contestDomainId: 'system',
+          contestType: 'exam',
+          contestRule: 'exam',
+          contestEndAt: '2026-12-25T03:00:00.000Z',
+          entryMode: 'client_required',
+          clientLoginBlockAfterMinutes: 30,
+          canManageExamAnswers: true,
+          seatRosterStatus: 'published',
+          byUid: {
+            42: {
+              contestId: 'exam-p0',
+              domainId: 'system',
+              uid: 42,
+              effectiveDeadlineAt: '2026-12-25T03:30:00.000Z',
+              baseDeadlineAt: '2026-12-25T03:00:00.000Z',
+              contestEndAt: '2026-12-25T03:00:00.000Z',
+              browserUnlockAt: '2026-12-25T04:00:00.000Z',
+              paused: true,
+              controlVersion: 3,
+              roundNo: 1,
+              roundState: 'open',
+              closeReason: null,
+              entryStage: 'answering',
+              clientFinished: false,
+              seatLabel: 'A05',
+              classroomName: '东楼 301',
+              sourceSeatId: 's5',
+              canEnterAfterContestEnd: true,
+              vigilSync: {
+                syncStatus: 'failed',
+                stage: 'vigil_sync_failed',
+                expectedControlVersion: 3,
+                sessionId: 'sess-1',
+                machineId: 'm1',
+                clientConfirmed: false,
+                deliveryState: null,
+                conflictDetail: null,
+                errorReason: 'vigil_offline',
+                httpStatus: 503,
+                updatedAt: '2026-12-25T02:10:00.000Z',
+              },
+            },
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/proctor/contests/exam-p0/students')) {
+        studentsFetchCount += 1;
+        const stalePage = {
+          page: 1,
+          pageSize: 30,
+          total: 1,
+          counters: { online: 1, anomaly: 0, offline: 0, disconnected: 0, locked: 0, ended: 0, total: 1 },
+          audienceCounts: { all: 1, online: 1, anomaly: 0 },
+          items: [
+            {
+              machineId: 'm1',
+              examSessionId: 'sess-1',
+              uid: 42,
+              name: '张三',
+              studentId: '2026001',
+              status: 'online',
+              eventCount: 0,
+              examSeconds: 300,
+              controlVersion: 2,
+              answerPaused: false,
+              personalEndAt: '2026-12-25T03:00:00.000Z',
+              baseEndAt: '2026-12-25T03:00:00.000Z',
+            },
+          ],
+        };
+        if (studentsFetchCount === 1) {
+          return new Response(JSON.stringify(stalePage), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecondStudentsList = resolve;
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    const bootstrap = {
+      appName: 'Krypton',
+      siteName: 'Krypton OJ',
+      locale: 'zh_CN',
+      theme: 'light' as const,
+      generatedAt: '2026-12-25T02:10:00.000Z',
+      user: {
+        id: 2, name: 'admin', mail: 'a@example.com', signedIn: true, theme: 'light' as const,
+        viewLang: 'zh', unreadMessages: 0, rp: 0, bio: '', priv: -1, role: 'root',
+        tfa: false, authn: false, pinnedDomains: [], canBrowseProblemBank: true,
+      },
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: {
+        home: '/', problems: '/p', contests: '/contest', homework: '/homework', training: '/training',
+        ranking: '/ranking', discussions: '/discuss', domains: '/domains', messages: '/messages',
+        login: '/login', register: '/register', logout: '/logout', settings: '/settings',
+        security: '/security', files: '/files', records: '/records', domainDashboard: '/domain',
+        domainPermission: '/domain/perm', manage: '/manage', status: '/status',
+        problemDetail: '/p/:pid', contestDetail: '/contest/:tid', homeworkDetail: '/homework/:tid',
+        trainingDetail: '/training/:tid', discussionDetail: '/discuss/:did',
+        discussionNode: '/discuss/node/:node', userDetail: '/user/:uid', recordDetail: '/record/:rid',
+      },
+      udict: {},
+      page: { templateName: 'admin_vigil_exam_detail.html', data: { examId: 'exam-p0', examTitle: '期末机考' } },
+    };
+
+    try {
+      window.history.replaceState(null, '', '/admin/vigil/exams/exam-p0');
+      render(
+        <BootstrapProvider bootstrap={bootstrap}>
+          <AdminVigilExamDetailPage />
+        </BootstrapProvider>,
+      );
+
+      // Initial load merges OJ v3 projection onto Vigil card
+      expect(await screen.findByText('已暂停')).toBeInTheDocument();
+      expect(screen.getByText('已延时')).toBeInTheDocument();
+      expect(screen.getByText('同步失败')).toBeInTheDocument();
+      expect(controlsCalls).toBeGreaterThanOrEqual(1);
+
+      // Trigger a reload (e.g. changing sort key triggers listContestStudents while OJ v3 is already cached)
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('checkbox', { name: '在线' }));
+      await waitFor(() => expect(studentsFetchCount).toBeGreaterThanOrEqual(2));
+
+      // Resolve slower Vigil response with stale v2 (answerPaused: false, no vigilSync)
+      resolveSecondStudentsList(new Response(JSON.stringify({
+        page: 1,
+        pageSize: 30,
+        total: 1,
+        counters: { online: 1, anomaly: 0, offline: 0, disconnected: 0, locked: 0, ended: 0, total: 1 },
+        audienceCounts: { all: 1, online: 1, anomaly: 0 },
+        items: [
+          {
+            machineId: 'm1',
+            examSessionId: 'sess-1',
+            uid: 42,
+            name: '张三',
+            studentId: '2026001',
+            status: 'online',
+            eventCount: 0,
+            examSeconds: 360,
+            controlVersion: 2,
+            answerPaused: false,
+            personalEndAt: '2026-12-25T03:00:00.000Z',
+            baseEndAt: '2026-12-25T03:00:00.000Z',
+          },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+      // Wait for fresh examSeconds (6min vs 5min) to land on DOM, proving 2nd response was processed
+      expect(await screen.findByText('6min')).toBeInTheDocument();
+      // Newer OJ v3 control badges MUST NOT be wiped or rolled back to v2!
+      expect(screen.getByText('已暂停')).toBeInTheDocument();
+      expect(screen.getByText('已延时')).toBeInTheDocument();
+      expect(screen.getByText('同步失败')).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateVigilTokenCache();
+    }
+  });
+});

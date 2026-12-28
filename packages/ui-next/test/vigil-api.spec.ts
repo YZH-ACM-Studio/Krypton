@@ -580,3 +580,287 @@ describe('browser download helpers', () => {
     open.mockRestore();
   });
 });
+
+describe('student_control_update WS parsing and monotonic card updates', () => {
+  it('parses valid student_control_update payloads and rejects unrelated or malformed messages', () => {
+    expect(vigilApi.parseVigilStudentControlUpdate({ type: 'student_status_update' })).to.equal(null);
+    expect(vigilApi.parseVigilStudentControlUpdate({ type: 'student_control_update', contestId: 'c1', uid: -1 })).to.equal(null);
+
+    const parsed = vigilApi.parseVigilStudentControlUpdate({
+      type: 'student_control_update',
+      contestId: 'c1',
+      machineId: 'm1',
+      examSessionId: 's1',
+      uid: 42,
+      personalEndAt: '2026-12-25T03:30:00.000Z',
+      baseEndAt: '2026-12-25T03:00:00.000Z',
+      answerPaused: true,
+      controlVersion: 4,
+      roundNo: 1,
+      roundCloseReason: null,
+      seatLabel: 'A01',
+      deadlineSyncStatus: 'synced',
+      deadlineSyncError: null,
+      expectedControlVersion: 4,
+      finishPending: false,
+      clientConfirmed: false,
+    });
+    expect(parsed).to.not.equal(null);
+    expect(parsed?.controlVersion).to.equal(4);
+    expect(parsed?.answerPaused).to.equal(true);
+    expect(parsed?.clientConfirmed).to.equal(false);
+  });
+
+  it('updates matching student card monotonically by controlVersion and respects examSessionId binding', () => {
+    const baseCard: VigilStudentCard = {
+      machineId: 'm1',
+      examSessionId: 's1',
+      uid: 42,
+      name: '张三',
+      studentId: '2026001',
+      status: 'online',
+      eventCount: 0,
+      controlVersion: 3,
+      answerPaused: false,
+      personalEndAt: '2026-12-25T03:20:00.000Z',
+      baseEndAt: '2026-12-25T03:00:00.000Z',
+      clientConfirmed: false,
+    };
+
+    // Stale controlVersion (2 < 3) must be ignored
+    const stale = vigilApi.parseVigilStudentControlUpdate({
+      type: 'student_control_update',
+      contestId: 'c1',
+      machineId: 'm1',
+      examSessionId: 's1',
+      uid: 42,
+      personalEndAt: '2026-12-25T03:05:00.000Z',
+      answerPaused: true,
+      controlVersion: 2,
+      deadlineSyncStatus: 'synced',
+      clientConfirmed: false,
+    })!;
+    expect(vigilApi.applyStudentControlUpdateToCard(baseCard, stale)).to.equal(baseCard);
+
+    // Mismatched examSessionId must not overwrite the card
+    const wrongSession = vigilApi.parseVigilStudentControlUpdate({
+      type: 'student_control_update',
+      contestId: 'c1',
+      machineId: 'm1',
+      examSessionId: 's-other',
+      uid: 42,
+      personalEndAt: '2026-12-25T04:00:00.000Z',
+      answerPaused: true,
+      controlVersion: 5,
+      deadlineSyncStatus: 'synced',
+      clientConfirmed: false,
+    })!;
+    expect(vigilApi.applyStudentControlUpdateToCard(baseCard, wrongSession)).to.equal(baseCard);
+
+    // Newer matching update applies cleanly and keeps clientConfirmed=false
+    const fresh = vigilApi.parseVigilStudentControlUpdate({
+      type: 'student_control_update',
+      contestId: 'c1',
+      machineId: 'm1',
+      examSessionId: 's1',
+      uid: 42,
+      personalEndAt: '2026-12-25T03:45:00.000Z',
+      baseEndAt: '2026-12-25T03:00:00.000Z',
+      answerPaused: true,
+      controlVersion: 4,
+      roundNo: 1,
+      seatLabel: 'B02',
+      deadlineSyncStatus: 'pending',
+      clientConfirmed: false,
+    })!;
+    const updated = vigilApi.applyStudentControlUpdateToCard(baseCard, fresh);
+    expect(updated.controlVersion).to.equal(4);
+    expect(updated.answerPaused).to.equal(true);
+    expect(updated.personalEndAt).to.equal('2026-12-25T03:45:00.000Z');
+    expect(updated.seatLabel).to.equal('B02');
+    expect(updated.deadlineSyncStatus).to.equal('pending');
+    expect(updated.clientConfirmed).to.equal(false);
+  });
+
+  it('merges OJ student-controls projection monotonically with vigilSync and preserves clientConfirmed=false', () => {
+    const baseCard: VigilStudentCard = {
+      machineId: 'm1',
+      examSessionId: 's1',
+      uid: 42,
+      name: '张三',
+      studentId: '2026001',
+      status: 'online',
+      eventCount: 0,
+      controlVersion: 2,
+      answerPaused: false,
+    };
+
+    // Older projection (v1 < v2) ignored
+    expect(vigilApi.applyStudentControlProjectionToCard(baseCard, {
+      uid: 42,
+      effectiveDeadlineAt: '2026-12-25T03:00:00.000Z',
+      baseDeadlineAt: '2026-12-25T03:00:00.000Z',
+      paused: true,
+      controlVersion: 1,
+      roundNo: 1,
+      closeReason: null,
+    })).to.equal(baseCard);
+
+    // Newer projection (v3 >= v2) updates card + vigilSync
+    const merged = vigilApi.applyStudentControlProjectionToCard(baseCard, {
+      uid: 42,
+      effectiveDeadlineAt: '2026-12-25T03:30:00.000Z',
+      baseDeadlineAt: '2026-12-25T03:00:00.000Z',
+      paused: true,
+      controlVersion: 3,
+      roundNo: 1,
+      closeReason: null,
+      seatLabel: 'A05',
+      classroomName: '东楼 301',
+      vigilSync: {
+        syncStatus: 'synced',
+        stage: 'synced',
+        expectedControlVersion: 3,
+        clientConfirmed: false,
+        errorReason: null,
+      },
+    });
+    expect(merged.controlVersion).to.equal(3);
+    expect(merged.answerPaused).to.equal(true);
+    expect(merged.seatLabel).to.equal('A05');
+    expect(merged.classroomName).to.equal('东楼 301');
+    expect(merged.vigilSync?.syncStatus).to.equal('synced');
+    expect(merged.vigilSync?.clientConfirmed).to.equal(false);
+    expect(merged.clientConfirmed).to.equal(false);
+  });
+
+  it('merges Vigil listContestStudents response monotonically without clobbering newer OJ projections or WS updates (P0 #113)', () => {
+    const prevResp = {
+      page: 1,
+      pageSize: 30,
+      total: 2,
+      audienceCounts: { all: 2, online: 2, anomaly: 0 },
+      counters: { online: 2, anomaly: 0, offline: 0, disconnected: 0, locked: 0, ended: 0, total: 2 },
+      items: [
+        {
+          machineId: 'm1',
+          examSessionId: 's1',
+          uid: 42,
+          name: '张三',
+          studentId: '2026001',
+          status: 'online' as const,
+          eventCount: 0,
+          examSeconds: 600,
+          controlVersion: 3,
+          answerPaused: true,
+          personalEndAt: '2026-12-25T03:30:00.000Z',
+          baseEndAt: '2026-12-25T03:00:00.000Z',
+          classroomName: '东楼 301',
+          seatLabel: 'A05',
+          deadlineSyncStatus: 'failed' as const,
+          deadlineSyncError: 'vigil_offline',
+          expectedControlVersion: 3,
+          clientConfirmed: false,
+          vigilSync: {
+            syncStatus: 'failed' as const,
+            stage: 'vigil_sync_failed' as const,
+            expectedControlVersion: 3,
+            clientConfirmed: false,
+            errorReason: 'vigil_offline',
+          },
+        },
+        {
+          machineId: 'm2',
+          examSessionId: 's-old',
+          uid: 50,
+          name: '旧机学生',
+          studentId: '2026050',
+          status: 'online' as const,
+          eventCount: 0,
+          controlVersion: 5,
+          answerPaused: true,
+          personalEndAt: '2026-12-25T04:00:00.000Z',
+        },
+      ],
+    };
+
+    const cachedProjections = {
+      42: {
+        uid: 42,
+        effectiveDeadlineAt: '2026-12-25T03:30:00.000Z',
+        baseDeadlineAt: '2026-12-25T03:00:00.000Z',
+        paused: true,
+        controlVersion: 3,
+        roundNo: 1,
+        closeReason: null,
+        seatLabel: 'A05',
+        classroomName: '东楼 301',
+        vigilSync: {
+          syncStatus: 'failed' as const,
+          stage: 'vigil_sync_failed' as const,
+          expectedControlVersion: 3,
+          clientConfirmed: false,
+          errorReason: 'vigil_offline',
+        },
+      },
+    };
+
+    // Slower Vigil list response returns stale v2 for m1 (without vigilSync/classroomName) and new student on m2
+    const incomingResp = {
+      page: 1,
+      pageSize: 30,
+      total: 2,
+      audienceCounts: { all: 2, online: 2, anomaly: 1 },
+      counters: { online: 2, anomaly: 1, offline: 0, disconnected: 0, locked: 0, ended: 0, total: 2 },
+      items: [
+        {
+          machineId: 'm1',
+          examSessionId: 's1',
+          uid: 42,
+          name: '张三',
+          studentId: '2026001',
+          status: 'anomaly' as const,
+          eventCount: 1,
+          examSeconds: 660,
+          controlVersion: 2,
+          answerPaused: false,
+          personalEndAt: '2026-12-25T03:00:00.000Z',
+          baseEndAt: '2026-12-25T03:00:00.000Z',
+        },
+        {
+          machineId: 'm2',
+          examSessionId: 's-new',
+          uid: 99,
+          name: '换人后新考生',
+          studentId: '2026099',
+          status: 'online' as const,
+          eventCount: 0,
+          controlVersion: 0,
+          answerPaused: false,
+        },
+      ],
+    };
+
+    const merged = vigilApi.mergeMonotonicStudentListResponse(incomingResp, prevResp, cachedProjections);
+    const card1 = merged.items[0];
+    const card2 = merged.items[1];
+
+    // Card 1 takes fresh Vigil telemetry (status/eventCount/examSeconds) but preserves newer v3 OJ control & vigilSync!
+    expect(card1.status).to.equal('anomaly');
+    expect(card1.eventCount).to.equal(1);
+    expect(card1.examSeconds).to.equal(660);
+    expect(card1.controlVersion).to.equal(3);
+    expect(card1.answerPaused).to.equal(true);
+    expect(card1.personalEndAt).to.equal('2026-12-25T03:30:00.000Z');
+    expect(card1.classroomName).to.equal('东楼 301');
+    expect(card1.seatLabel).to.equal('A05');
+    expect(card1.deadlineSyncStatus).to.equal('failed');
+    expect(card1.vigilSync?.syncStatus).to.equal('failed');
+
+    // Card 2 switched to a new student/session on the same machine -> MUST NOT inherit uid 50's old controlVersion/paused!
+    expect(card2.uid).to.equal(99);
+    expect(card2.controlVersion).to.equal(0);
+    expect(card2.answerPaused).to.equal(false);
+    expect(card2.personalEndAt).to.equal(undefined);
+  });
+});

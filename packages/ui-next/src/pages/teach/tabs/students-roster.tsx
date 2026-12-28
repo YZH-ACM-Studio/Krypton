@@ -581,7 +581,16 @@ export function StudentsRosterView({
 
   const isTeamMode = (data?.participationMode ?? container.participationMode) === 'team' && effectiveProblemFilter !== null;
   const unitNoun = isTeamMode ? '队' : '人';
-  const showManageAction = Boolean(!isTeamMode && onManageStudent && (data ? data.canManageExamAnswers : caps.canManageExamAnswers));
+  const supportsExamAnswerControl = (
+    container.type !== 'practice'
+    && container.setPublication !== 'draft'
+    && (data?.participationMode ?? container.participationMode) !== 'team'
+  );
+  const showManageAction = Boolean(
+    supportsExamAnswerControl
+    && onManageStudent
+    && (data ? data.canManageExamAnswers : caps.canManageExamAnswers),
+  );
 
   const columns = useMemo<Column<TeachExamRosterItem>[]>(() => {
     const cols: Column<TeachExamRosterItem>[] = [

@@ -125,3 +125,33 @@ export function getVigilSeverityPresentation(severity: string | null | undefined
   const base = SEVERITY_PRESENTATION[key] ?? DEFAULT_SEVERITY_PRESENTATION;
   return { ...base, label: translateSeverity(severity) };
 }
+
+const ROUND_CLOSE_REASON_ZH: Record<string, string> = {
+  timeout: '自然超时',
+  student_hand_in: '学生主动交卷',
+  admin_force_hand_in: '管理员强制交卷',
+  legacy_unknown: '原因未知',
+};
+
+export function translateRoundCloseReason(token: string | null | undefined): string {
+  if (!token) return '—';
+  return ROUND_CLOSE_REASON_ZH[token] ?? '已结束';
+}
+
+export interface VigilCardSyncBadgePresentation {
+  label: string;
+  tone: BadgeTone;
+}
+
+export function describeVigilCardSyncBadge(
+  syncStatus: string | null | undefined,
+  clientConfirmed: boolean | undefined,
+): VigilCardSyncBadgePresentation | null {
+  if (!syncStatus || syncStatus === 'not_required') return null;
+  if (syncStatus === 'failed') return { label: '同步失败', tone: 'danger' };
+  if (syncStatus === 'pending') return { label: '待同步', tone: 'warning' };
+  if (syncStatus === 'synced' && clientConfirmed === false) {
+    return { label: '待终端确认', tone: 'info' };
+  }
+  return null;
+}

@@ -21,8 +21,10 @@ import { Input } from '@/components/ui/input';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
+import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
+import { StudentAnswerControlPanel } from '@/components/exam/student-answer-control-panel';
 import { getJson, postJson } from '../api';
 import {
   contestFormBody,
@@ -86,6 +88,7 @@ interface TeachTabProps {
   onReturnToOverview?: () => void;
   initialGroupId?: string;
   onGroupIdChange?: (groupId: string) => void;
+  actorUid?: number | null;
 }
 
 interface StudentsDraft {
@@ -1287,6 +1290,7 @@ export function StudentsTab(props: TeachTabProps) {
     onReturnToOverview,
     initialGroupId,
     onGroupIdChange,
+    actorUid = null,
   } = props;
   const caps = effectiveTeachCapabilities(payload.capabilities);
   const { dirtyTabs } = useWorkbenchDirty();
@@ -1297,6 +1301,12 @@ export function StudentsTab(props: TeachTabProps) {
     if (initialSection === 'roster' || problemFilter != null) return 'roster';
     return 'config';
   });
+  const [activeControlStudent, setActiveControlStudent] = useState<TeachExamRosterItem | null>(null);
+  const [internalRefreshSignal, setInternalRefreshSignal] = useState(0);
+
+  useEffect(() => {
+    setActiveControlStudent(null);
+  }, [payload.container.id, payload.container.type]);
 
   useEffect(() => {
     if (!canEdit) {
@@ -1310,23 +1320,82 @@ export function StudentsTab(props: TeachTabProps) {
     }
   }, [canEdit, initialSection, problemFilter]);
 
+  const supportsExamAnswerControl = (
+    payload.container.type !== 'practice'
+    && payload.container.setPublication !== 'draft'
+    && payload.container.participationMode !== 'team'
+  );
+  const handleManageStudent = onManageStudent
+    ?? (caps.canManageExamAnswers && supportsExamAnswerControl
+      ? (student: TeachExamRosterItem) => { setActiveControlStudent(student); }
+      : undefined);
+  const effectiveSelectedUid = selectedUid !== undefined ? selectedUid : (activeControlStudent?.uid ?? null);
+  const effectiveRefreshSignal = (rosterRefreshSignal ?? 0) + internalRefreshSignal;
+
+  const controlSheet = !onManageStudent && activeControlStudent ? (
+    <Sheet
+      open
+      onOpenChange={(open) => {
+        if (!open) setActiveControlStudent(null);
+      }}
+    >
+      <SheetContent side="right" className="md:max-w-lg">
+        <SheetHeader>
+          <SheetTitle>考生作答控制</SheetTitle>
+          <p className="text-xs text-fg-subtle">
+            {`${activeControlStudent.realName || activeControlStudent.uname}${activeControlStudent.studentId ? ` · ${activeControlStudent.studentId}` : ''}`}
+          </p>
+        </SheetHeader>
+        <SheetBody viewportLayout="block">
+          <div className="px-5 py-4">
+            <StudentAnswerControlPanel
+              surface="workbench"
+              contestId={payload.container.id}
+              contestType={payload.container.type}
+              contestTitle={payload.container.title}
+              participationMode={payload.container.participationMode}
+              setPublication={payload.container.setPublication ?? null}
+              actorUid={actorUid}
+              student={{
+                uid: activeControlStudent.uid,
+                name: activeControlStudent.realName || activeControlStudent.uname,
+                studentId: activeControlStudent.studentId,
+                uname: activeControlStudent.uname,
+                seatLabel: activeControlStudent.seat?.seatLabel ?? null,
+                classroomName: activeControlStudent.seat?.classroomName ?? null,
+              }}
+              canManageExamAnswers={caps.canManageExamAnswers}
+              onRequestClose={() => setActiveControlStudent(null)}
+              onStateSynced={() => {
+                setInternalRefreshSignal((count) => count + 1);
+              }}
+            />
+          </div>
+        </SheetBody>
+      </SheetContent>
+    </Sheet>
+  ) : null;
+
   if (isPractice) {
     return <LegacyStudentsTab {...props} />;
   }
 
   if (!canEdit) {
     return (
-      <StudentsRosterView
-        payload={payload}
-        onManageStudent={onManageStudent}
-        selectedUid={selectedUid}
-        refreshSignal={rosterRefreshSignal}
-        problemFilter={problemFilter}
-        onClearProblemFilter={onClearProblemFilter}
-        onReturnToOverview={onReturnToOverview}
-        initialGroupId={initialGroupId}
-        onGroupIdChange={onGroupIdChange}
-      />
+      <>
+        <StudentsRosterView
+          payload={payload}
+          onManageStudent={handleManageStudent}
+          selectedUid={effectiveSelectedUid}
+          refreshSignal={effectiveRefreshSignal}
+          problemFilter={problemFilter}
+          onClearProblemFilter={onClearProblemFilter}
+          onReturnToOverview={onReturnToOverview}
+          initialGroupId={initialGroupId}
+          onGroupIdChange={onGroupIdChange}
+        />
+        {controlSheet}
+      </>
     );
   }
 
@@ -1362,9 +1431,9 @@ export function StudentsTab(props: TeachTabProps) {
       {section === 'roster' ? (
         <StudentsRosterView
           payload={payload}
-          onManageStudent={onManageStudent}
-          selectedUid={selectedUid}
-          refreshSignal={rosterRefreshSignal}
+          onManageStudent={handleManageStudent}
+          selectedUid={effectiveSelectedUid}
+          refreshSignal={effectiveRefreshSignal}
           problemFilter={problemFilter}
           onClearProblemFilter={onClearProblemFilter}
           onReturnToOverview={onReturnToOverview}
@@ -1376,6 +1445,7 @@ export function StudentsTab(props: TeachTabProps) {
       ) : (
         <LegacyStudentsTab {...props} />
       )}
+      {controlSheet}
     </div>
   );
 }

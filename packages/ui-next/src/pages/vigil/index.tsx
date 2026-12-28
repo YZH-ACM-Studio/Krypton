@@ -54,9 +54,19 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { SimpleSelect } from '@/components/ui/select';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Textarea } from '@/components/ui/textarea';
+import { toast } from '@/components/ui/toast';
 import { useBootstrap } from '@/lib/bootstrap';
 import {
+  fetchVigilExamStudentControls,
+  type StudentControlSnapshot,
+  type VigilExamStudentControlsResponse,
+} from '@/lib/exam-control-api';
+import {
+  applyStudentControlProjectionToCard,
+  applyStudentControlUpdateToCard,
   approveRequest,
+  mergeMonotonicStudentListResponse,
+  type StudentControlProjectionPatch,
   fetchApprovals,
   fetchClients,
   fetchEvents,
@@ -81,6 +91,7 @@ import {
   type VigilStudentListResponse,
   type VigilStudentStatus,
   isVigilAnomalySeverity,
+  parseVigilStudentControlUpdate,
 } from '@/lib/vigil-api';
 import { useVigilSocket, type VigilEventMessage } from '@/hooks/use-vigil-socket';
 import { useProctorCommands, notifyCommandResult } from '@/hooks/use-proctor-commands';
@@ -967,6 +978,16 @@ export function AdminVigilExamDetailPage() {
   const [studentErr, setStudentErr] = useState<string | null>(null);
   const [offlineErr, setOfflineErr] = useState<VigilOfflineError | null>(null);
   const [reloadVer, setReloadVer] = useState(0);
+  const [controlMeta, setControlMeta] = useState<Pick<
+    VigilExamStudentControlsResponse,
+    'contestDomainId' | 'contestType' | 'canManageExamAnswers'
+  > | null>(null);
+  const [controlMetaError, setControlMetaError] = useState<string | null>(null);
+  const cachedProjectionsRef = useRef<Record<string, StudentControlProjectionPatch>>({});
+
+  useEffect(() => {
+    cachedProjectionsRef.current = {};
+  }, [examId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -987,7 +1008,7 @@ export function AdminVigilExamDetailPage() {
     )
       .then((resp) => {
         if (signal.aborted) return;
-        setStudentResp(resp);
+        setStudentResp((prev) => mergeMonotonicStudentListResponse(resp, prev, cachedProjectionsRef.current));
         setSelection((current) => current && resp.items.some((s) => s.examSessionId === current.sessionId) ? current : null);
         setStudentsLoading(false);
       })
@@ -1031,6 +1052,92 @@ export function AdminVigilExamDetailPage() {
   // studentResp.items in-place don't thrash the subscription effect.
   const machineIdsKey = students.map((s) => s.machineId).join(',');
   const machineIdsOnPage = useMemo(() => (machineIdsKey ? machineIdsKey.split(',') : []), [machineIdsKey]);
+  const studentUidsKey = useMemo(() => {
+    const uids = new Set<number>();
+    for (const item of students) {
+      if (typeof item.uid === 'number' && Number.isSafeInteger(item.uid) && item.uid > 0) {
+        uids.add(item.uid);
+      }
+    }
+    return Array.from(uids).sort((a, b) => a - b).join(',');
+  }, [students]);
+
+  // Fetch OJ-authoritative student control projections for visible UIDs and merge monotonically.
+  useEffect(() => {
+    if (!studentUidsKey) return undefined;
+    const uids = studentUidsKey.split(',').map((raw) => Number(raw)).filter((n) => Number.isSafeInteger(n) && n > 0);
+    if (uids.length === 0) return undefined;
+    const controller = new AbortController();
+    void fetchVigilExamStudentControls(examId, uids, { signal: controller.signal })
+      .then((resp) => {
+        if (controller.signal.aborted) return;
+        setControlMeta({
+          contestDomainId: resp.contestDomainId,
+          contestType: resp.contestType,
+          canManageExamAnswers: resp.canManageExamAnswers,
+        });
+        setControlMetaError(null);
+        for (const uidKey of Object.keys(resp.byUid)) {
+          const proj = resp.byUid[uidKey];
+          if (!proj) continue;
+          const prevProj = cachedProjectionsRef.current[uidKey];
+          if (!prevProj || proj.controlVersion >= prevProj.controlVersion) {
+            cachedProjectionsRef.current[uidKey] = proj;
+          }
+        }
+        setStudentResp((prev) => {
+          if (!prev) return prev;
+          let changed = false;
+          const items = prev.items.map((card) => {
+            if (card.uid == null) return card;
+            const proj = resp.byUid[String(card.uid)];
+            if (!proj) return card;
+            const next = applyStudentControlProjectionToCard(card, proj);
+            if (next !== card) changed = true;
+            return next;
+          });
+          return changed ? { ...prev, items } : prev;
+        });
+      })
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted || isAbortError(cause)) return;
+        setControlMetaError(cause instanceof Error && cause.message ? cause.message : '无法加载 OJ 作答控制信息，请刷新后重试。');
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [examId, reloadVer, studentUidsKey]);
+
+  const handleControlStateSynced = useCallback((snapshot: StudentControlSnapshot) => {
+    const key = String(snapshot.uid);
+    const prevCached = cachedProjectionsRef.current[key];
+    const patch: StudentControlProjectionPatch = {
+      uid: snapshot.uid,
+      effectiveDeadlineAt: snapshot.timeSnapshot.effectiveDeadline,
+      baseDeadlineAt: snapshot.timeSnapshot.baseDeadline,
+      paused: snapshot.paused,
+      controlVersion: snapshot.controlVersion,
+      roundNo: snapshot.roundNo,
+      closeReason: snapshot.closeReason,
+      seatLabel: prevCached?.seatLabel ?? null,
+      classroomName: prevCached?.classroomName ?? null,
+      vigilSync: snapshot.vigilSync,
+    };
+    if (!prevCached || patch.controlVersion >= prevCached.controlVersion) {
+      cachedProjectionsRef.current[key] = patch;
+    }
+    setStudentResp((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      const items = prev.items.map((card) => {
+        if (card.uid !== snapshot.uid) return card;
+        const next = applyStudentControlProjectionToCard(card, patch);
+        if (next !== card) changed = true;
+        return next;
+      });
+      return changed ? { ...prev, items } : prev;
+    });
+  }, []);
 
   // Coalesce a burst into one trailing refresh so its last event is included.
   const lastReloadAtRef = useRef(0);
@@ -1071,6 +1178,21 @@ export function AdminVigilExamDetailPage() {
   }
 
   function handleWsMessage(msg: VigilEventMessage) {
+    const controlUpdate = parseVigilStudentControlUpdate(msg);
+    if (controlUpdate) {
+      if (controlUpdate.contestId !== examId) return;
+      setStudentResp((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const items = prev.items.map((card) => {
+          const next = applyStudentControlUpdateToCard(card, controlUpdate);
+          if (next !== card) changed = true;
+          return next;
+        });
+        return changed ? { ...prev, items } : prev;
+      });
+      return;
+    }
     if (msg.type === 'command_result') {
       notifyCommandResult(msg);
       return;
@@ -1084,8 +1206,13 @@ export function AdminVigilExamDetailPage() {
     }
     if (msg.type === 'session_opened' || msg.type === 'session_closed' || msg.type === 'session_transferred') {
       if (msg.payload.oj_contest_id !== examId) return;
-      if (msg.type === 'session_opened' && selectedStudent?.machineId === msg.payload.machine_id && selection?.sessionId !== msg.sessionId) {
+      if (
+        (msg.type === 'session_opened' || msg.type === 'session_transferred')
+        && selectedStudent?.machineId === msg.payload.machine_id
+        && selection?.sessionId !== msg.sessionId
+      ) {
         setSelection(null);
+        toast.error('目标机位会话已变更，已关闭原考生详情，请重新核对目标考生与机位。');
       }
       queueStudentsReload();
       return;
@@ -1473,6 +1600,14 @@ export function AdminVigilExamDetailPage() {
           student={selectedStudent}
           recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
           newEventVersion={newEventVersion}
+          examControlContext={controlMeta || controlMetaError ? {
+            contestType: controlMeta?.contestType ?? null,
+            contestDomainId: controlMeta?.contestDomainId ?? null,
+            contestTitle: examTitle ?? null,
+            canManageExamAnswers: controlMeta?.canManageExamAnswers ?? false,
+            loadError: controlMeta ? null : controlMetaError,
+          } : null}
+          onControlStateSynced={handleControlStateSynced}
         />
       ) : null}
 

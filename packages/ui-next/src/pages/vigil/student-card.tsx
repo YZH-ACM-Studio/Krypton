@@ -23,6 +23,7 @@ import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { VigilStudentCard as StudentData, VigilStudentStatus } from '@/lib/vigil-api';
 import { getCachedVigilBaseUrl } from '@/lib/vigil-api';
+import { describeVigilCardSyncBadge } from '@/pages/vigil/i18n';
 import { cn } from '@/lib/cn';
 
 /**
@@ -81,9 +82,19 @@ interface StudentCardProps {
   onDoubleClick: () => void;
 }
 
+function isCardDeadlineExtended(student: StudentData): boolean {
+  if (!student.personalEndAt || !student.baseEndAt) return false;
+  const personalMs = Date.parse(student.personalEndAt);
+  const baseMs = Date.parse(student.baseEndAt);
+  return Number.isFinite(personalMs) && Number.isFinite(baseMs) && personalMs > baseMs;
+}
+
 export function StudentCard({ student, onClick, onDoubleClick }: StudentCardProps) {
   const machineShortHash = student.machineId.slice(0, 6).toUpperCase();
   const thumb = absoluteThumb(student.recentScreenshotUrl);
+  const hasExtended = isCardDeadlineExtended(student);
+  const syncBadge = describeVigilCardSyncBadge(student.deadlineSyncStatus, student.clientConfirmed);
+  const showControlBadges = Boolean(student.answerPaused || hasExtended || syncBadge || student.finishPending);
 
   return (
     <Button
@@ -124,8 +135,25 @@ export function StudentCard({ student, onClick, onDoubleClick }: StudentCardProp
           <p className="min-w-0 truncate text-sm font-medium text-fg">{student.name}</p>
           <p className="min-w-0 truncate font-mono text-2xs text-fg-subtle">
             {student.studentId || '—'} · #{machineShortHash}
+            {student.seatLabel ? ` · ${student.seatLabel}` : ''}
           </p>
         </div>
+        {showControlBadges ? (
+          <div className="flex flex-wrap items-center gap-1">
+            {student.answerPaused ? (
+              <Badge variant="soft" tone="danger" size="sm">已暂停</Badge>
+            ) : null}
+            {hasExtended ? (
+              <Badge variant="soft" tone="info" size="sm">已延时</Badge>
+            ) : null}
+            {student.finishPending ? (
+              <Badge variant="soft" tone="warning" size="sm">交卷确认中</Badge>
+            ) : null}
+            {syncBadge ? (
+              <Badge variant="outline" tone={syncBadge.tone} size="sm">{syncBadge.label}</Badge>
+            ) : null}
+          </div>
+        ) : null}
         <div className="flex items-center justify-between gap-2 text-2xs">
           {student.examSeconds != null ? (
             <span className="inline-flex min-w-0 items-center gap-1 text-fg-subtle tabular">

@@ -17,6 +17,7 @@
  *   │  · 11:18  🟡 ...                    │
  *   └─────────────────────────────────────┘
  */
+import type { TeachType } from '@hydrooj/common';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, ChevronRight, Download, FileText, Film, Lock, MessageSquare, Monitor, type LucideIcon } from 'lucide-react';
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
@@ -25,6 +26,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
+import { StudentAnswerControlPanel } from '@/components/exam/student-answer-control-panel';
+import type { StudentControlSnapshot } from '@/lib/exam-control-api';
 // Vigil server returns naive UTC strings (no Z suffix). Use VigilDateTime
 // — a thin wrapper that normalises to UTC before handing to <DateTime/> —
 // so heartbeat + event log timestamps render in the proctor's local zone.
@@ -54,6 +57,14 @@ const LivePlayerDialog = lazy(() =>
   import('@/pages/vigil/live-player-dialog').then((m) => ({ default: m.LivePlayerDialog })),
 );
 
+export interface VigilStudentDetailControlContext {
+  contestType: TeachType | null;
+  contestDomainId?: string | null;
+  contestTitle?: string | null;
+  canManageExamAnswers: boolean;
+  loadError?: string | null;
+}
+
 interface StudentDetailSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -63,14 +74,51 @@ interface StudentDetailSheetProps {
   recordEnabled: boolean;
   /** Latest delta-applied event added via WS — bumps the events list. */
   newEventVersion?: number;
+  /** OJ exam-control context resolved for this contest on the Vigil detail page. */
+  examControlContext?: VigilStudentDetailControlContext | null;
+  /** Called whenever StudentAnswerControlPanel syncs a newer OJ snapshot. */
+  onControlStateSynced?: (snapshot: StudentControlSnapshot) => void;
 }
 
-export function StudentDetailSheet({ open, onOpenChange, contestId, student, recordEnabled, newEventVersion }: StudentDetailSheetProps) {
+export function StudentDetailSheet({
+  open,
+  onOpenChange,
+  contestId,
+  student,
+  recordEnabled,
+  newEventVersion,
+  examControlContext = null,
+  onControlStateSynced,
+}: StudentDetailSheetProps) {
   const bs = useBootstrap();
   const { sendCommand } = useProctorCommands({ contestId });
   const [events, setEvents] = useState<VigilStudentEvent[]>([]);
   const [eventsErr, setEventsErr] = useState<string | null>(null);
   const [eventsLoading, setEventsLoading] = useState(false);
+
+  // Lock expectedSessionId & uid per opened machine so a same-machine session/student swap
+  // immediately blocks exam control actions (A41), while allowing the drawer to navigate
+  // cleanly across different machines.
+  const lockedTargetRef = useRef<{ machineId: string; examSessionId: string; uid: number | null } | null>(null);
+  if (!open || !student) {
+    lockedTargetRef.current = null;
+  } else if (lockedTargetRef.current === null || lockedTargetRef.current.machineId !== student.machineId) {
+    lockedTargetRef.current = {
+      machineId: student.machineId,
+      examSessionId: student.examSessionId,
+      uid: student.uid ?? null,
+    };
+  }
+  const lockedTarget = lockedTargetRef.current;
+  const sameMachineSessionChanged = Boolean(
+    student
+    && lockedTarget
+    && lockedTarget.machineId === student.machineId
+    && (
+      student.examSessionId !== lockedTarget.examSessionId
+      || (lockedTarget.uid !== null && (student.uid ?? null) !== lockedTarget.uid)
+    ),
+  );
 
   const [confirmLock, setConfirmLock] = useState(false);
   const [confirmFlush, setConfirmFlush] = useState(false);
@@ -310,6 +358,52 @@ export function StudentDetailSheet({ open, onOpenChange, contestId, student, rec
                   {downloadError && stopRecordingError ? ' ' : null}
                   {stopRecordingError}
                 </Alert>
+              ) : null}
+
+              {/* Shared OJ Exam Answer Control Panel (ROOM.3) */}
+              {examControlContext ? (
+                <div className="space-y-2 border-t border-line-subtle pt-4">
+                  <p className="text-xs font-medium text-fg-subtle">作答控制（OJ 与监考共用）</p>
+                  {examControlContext.loadError ? (
+                    <Alert tone="warning">{examControlContext.loadError}</Alert>
+                  ) : student.uid != null && student.uid > 0 ? (
+                    <StudentAnswerControlPanel
+                      surface="vigil"
+                      contestId={contestId}
+                      contestType={examControlContext.contestType}
+                      contestTitle={examControlContext.contestTitle}
+                      contestDomainId={examControlContext.contestDomainId}
+                      actorUid={bs.user.id}
+                      student={{
+                        uid: student.uid,
+                        name: student.name,
+                        studentId: student.studentId,
+                        seatLabel: student.seatLabel,
+                        classroomName: student.classroomName,
+                        machineId: student.machineId,
+                      }}
+                      canManageExamAnswers={examControlContext.canManageExamAnswers}
+                      expectedSessionId={lockedTarget?.examSessionId ?? student.examSessionId}
+                      sessionChanged={sameMachineSessionChanged}
+                      externalControlVersion={student.controlVersion ?? null}
+                      readonlyHint={{
+                        paused: student.answerPaused,
+                        personalEndAt: student.personalEndAt,
+                        baseEndAt: student.baseEndAt,
+                        controlVersion: student.controlVersion,
+                        roundNo: student.roundNo,
+                        roundCloseReason: student.roundCloseReason,
+                        deadlineSyncStatus: student.deadlineSyncStatus,
+                        deadlineSyncError: student.deadlineSyncError,
+                        clientConfirmed: student.clientConfirmed,
+                      }}
+                      onRequestClose={() => onOpenChange(false)}
+                      onStateSynced={onControlStateSynced}
+                    />
+                  ) : (
+                    <Alert tone="info">当前机位会话未绑定 OJ 账号，暂不可执行单人作答控制。</Alert>
+                  )}
+                </div>
               ) : null}
 
               <div>

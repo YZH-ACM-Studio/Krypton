@@ -728,4 +728,177 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.getByText('单选题 · 专项题池 · 8 抽 2')).toBeVisible();
     expect(screen.getByText('7–8 / 8 道题')).toBeVisible();
   });
+
+  it('lets manage_exam_answers-only collaborator operate StudentAnswerControlPanel from workbench without touching grades/code/config (A38/X15)', async () => {
+    const user = userEvent.setup();
+    const seenUrls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      seenUrls.push(`${method} ${url}`);
+      if (url.startsWith(`/teach/exam/${CONTEST_ID}/exam-roster`)) {
+        return Response.json({
+          participationMode: 'individual',
+          rosterSource: 'seat_plan',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-12-25T10:00:00.000Z',
+          contestEndAt: '2026-12-25T14:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: true,
+          canEditContent: false,
+          problemSummary: null,
+          teamItems: [],
+          items: [
+            {
+              uid: 301,
+              uname: 'stu_301',
+              studentId: '2026301',
+              realName: '作答控制考生',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: { classroomId: 'c1', classroomName: '北楼 102', sourceSeatId: 's1', seatLabel: 'A01' },
+              entered: true,
+              firstEnteredAt: '2026-12-25T09:50:00.000Z',
+              entryStage: 'answering',
+              stage: 'answering',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'open',
+              closeReason: null,
+              startedAt: '2026-12-25T09:51:00.000Z',
+              baseDeadlineAt: '2026-12-25T14:00:00.000Z',
+              effectiveDeadlineAt: '2026-12-25T14:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (url === `/teach/exam/${CONTEST_ID}/exam-control/301`) {
+        return Response.json({
+          domainId: 'system',
+          tid: CONTEST_ID,
+          uid: 301,
+          firstEnteredAt: '2026-12-25T09:50:00.000Z',
+          paused: false,
+          pausedAt: null,
+          pausedBy: null,
+          controlVersion: 0,
+          networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+          vigilSync: null,
+          entryStage: 'answering',
+          roundNo: 1,
+          roundState: 'open',
+          closeReason: null,
+          timeSnapshot: {
+            serverNow: '2026-12-25T10:00:00.000Z',
+            contestEndAt: '2026-12-25T14:00:00.000Z',
+            postExamBufferMs: 0,
+            contestBufferEndAt: '2026-12-25T14:00:00.000Z',
+            baseDeadline: '2026-12-25T14:00:00.000Z',
+            effectiveDeadline: '2026-12-25T14:00:00.000Z',
+            browserUnlockAt: null,
+            remainingMs: 14_400_000,
+          },
+          allowedActions: ['pause', 'extend_deadline'],
+          feedbackFacts: {
+            afterDeadlineFeedbackOpened: false,
+            freePracticeOpened: false,
+            answersOpened: false,
+            objectiveNewFeedbackOpened: false,
+            codeNewFeedbackOpened: false,
+          },
+          recentOps: [],
+        });
+      }
+      if (method === 'POST' && url === `/teach/exam/${CONTEST_ID}/exam-control`) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          ok: true,
+          result: {
+            ok: true,
+            action: body.action,
+            operationId: body.operationId,
+            appliedAt: '2026-12-25T10:01:00.000Z',
+            controlVersion: 1,
+            entryStage: 'answering',
+            paused: true,
+            roundNo: 1,
+            closeReason: null,
+            timeSnapshot: {
+              serverNow: '2026-12-25T10:01:00.000Z',
+              contestEndAt: '2026-12-25T14:00:00.000Z',
+              postExamBufferMs: 0,
+              contestBufferEndAt: '2026-12-25T14:00:00.000Z',
+              baseDeadline: '2026-12-25T14:00:00.000Z',
+              effectiveDeadline: '2026-12-25T14:00:00.000Z',
+              browserUnlockAt: null,
+              remainingMs: 14_340_000,
+            },
+            allowedActions: ['resume', 'extend_deadline'],
+          },
+        });
+      }
+      return Response.json({ error: { message: '不允许访问此接口。' } }, { status: 403 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/teach/exam/${CONTEST_ID}?tab=students`);
+
+    const proctorPayload: TeachWorkbenchPayload = {
+      ...readonlyViewerPayload({
+        preset: 'custom',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: false,
+        canGrade: false,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: true,
+        canEditContent: false,
+        canManageCollaborators: false,
+      }),
+      container: {
+        ...readonlyViewerPayload().container,
+        type: 'exam',
+        rule: 'exam',
+        setPublication: 'published',
+        setPurpose: 'exam',
+      },
+    };
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(proctorPayload)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: '管理作答' }));
+    await user.click(await screen.findByRole('button', { name: '暂停作答' }));
+
+    await waitFor(() => {
+      expect(seenUrls.includes(`POST /teach/exam/${CONTEST_ID}/exam-control`)).toBe(true);
+    });
+    expect(
+      seenUrls.some((u) =>
+        u.includes('/set-settings')
+        || u.includes('/edit')
+        || u.includes('/participants')
+        || u.includes('/rapid-passes')
+        || u.includes('/code'),
+      ),
+    ).toBe(false);
+  });
 });

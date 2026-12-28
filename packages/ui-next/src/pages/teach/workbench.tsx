@@ -145,6 +145,7 @@ interface TeachTabProps {
   onReturnToOverview?: () => void;
   rosterGroupId?: string;
   onRosterGroupIdChange?: (groupId: string) => void;
+  actorUid?: number | null;
 }
 
 function namedList(names: readonly string[], empty: string): string {
@@ -252,6 +253,7 @@ function StudentsEntryTab(props: TeachTabProps) {
       initialSection={initialSection}
       initialGroupId={props.rosterGroupId}
       onGroupIdChange={props.onRosterGroupIdChange}
+      actorUid={props.actorUid}
     />
   );
 }
@@ -296,7 +298,15 @@ function WorkbenchWindowLabel({
   return <span className="tabular">{windowLabel}</span>;
 }
 
-function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: TeachWorkbenchPayload; generatedAt: string }) {
+function WorkbenchView({
+  payload: initialPayload,
+  generatedAt,
+  actorUid,
+}: {
+  payload: TeachWorkbenchPayload;
+  generatedAt: string;
+  actorUid: number;
+}) {
   const clock = useExamClock(generatedAt);
   const [saved, setPayload] = useState(initialPayload);
   const legacy = useLegacySnapshot();
@@ -647,6 +657,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
             onReturnToOverview={handleReturnToOverview}
             rosterGroupId={rosterGroupId}
             onRosterGroupIdChange={setRosterGroupId}
+            actorUid={actorUid}
           />
         </WorkbenchSaveContext.Provider>
       )}
@@ -661,7 +672,7 @@ export function TeachWorkbenchPage() {
   return (
     <WorkbenchDirtyProvider>
       <LegacySnapshotProvider type={payload.container.type} id={payload.container.id} enabled={caps.canEditContent}>
-        <WorkbenchView payload={payload} generatedAt={bootstrap.generatedAt} />
+        <WorkbenchView payload={payload} generatedAt={bootstrap.generatedAt} actorUid={bootstrap.user.id} />
       </LegacySnapshotProvider>
     </WorkbenchDirtyProvider>
   );

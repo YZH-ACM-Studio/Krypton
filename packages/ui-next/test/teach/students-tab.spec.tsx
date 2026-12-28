@@ -1201,4 +1201,299 @@ describe('students tab', () => {
     expect(requestedUrls[0]).not.toContain('pid=');
     expect(requestedUrls[0]).not.toContain('problemStatus=');
   });
+
+  it('opens shared StudentAnswerControlPanel sheet when clicking 管理作答 on a roster row and refreshes roster on write (ROOM.3)', async () => {
+    const user = userEvent.setup();
+    let paused = false;
+    let controlVersion = 0;
+    const requestedUrls: string[] = [];
+
+    installFetch(({ method, url, body }) => {
+      requestedUrls.push(`${method} ${url.pathname}`);
+      if (method === 'GET' && url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
+        return jsonResponse({
+          participationMode: 'individual',
+          rosterSource: 'seat_plan',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-10-16T06:10:00.000Z',
+          contestEndAt: '2026-10-16T08:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: paused ? 1 : 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: true,
+          canEditContent: false,
+          problemSummary: null,
+          teamItems: [],
+          items: [
+            {
+              uid: 501,
+              uname: 'stu_501',
+              studentId: '2026501',
+              realName: '王同学',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: { classroomId: 'c1', classroomName: '南楼 101', sourceSeatId: 's1', seatLabel: 'C03' },
+              entered: true,
+              firstEnteredAt: '2026-10-16T06:01:00.000Z',
+              entryStage: 'answering',
+              stage: 'answering',
+              paused,
+              pausedAt: paused ? '2026-10-16T06:11:00.000Z' : null,
+              controlVersion,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'open',
+              closeReason: null,
+              startedAt: '2026-10-16T06:01:00.000Z',
+              baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+              effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (method === 'GET' && url.pathname === `/teach/exam/${EXAM_ID}/exam-control/501`) {
+        return jsonResponse({
+          domainId: 'system',
+          tid: EXAM_ID,
+          uid: 501,
+          firstEnteredAt: '2026-10-16T06:01:00.000Z',
+          paused,
+          pausedAt: paused ? '2026-10-16T06:11:00.000Z' : null,
+          pausedBy: paused ? 4 : null,
+          controlVersion,
+          networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+          vigilSync: null,
+          entryStage: 'answering',
+          roundNo: 1,
+          roundState: 'open',
+          closeReason: null,
+          timeSnapshot: {
+            serverNow: '2026-10-16T06:10:00.000Z',
+            contestEndAt: '2026-10-16T08:00:00.000Z',
+            postExamBufferMs: 0,
+            contestBufferEndAt: '2026-10-16T08:00:00.000Z',
+            baseDeadline: '2026-10-16T08:00:00.000Z',
+            effectiveDeadline: '2026-10-16T08:00:00.000Z',
+            browserUnlockAt: null,
+            remainingMs: 6_600_000,
+          },
+          allowedActions: paused ? ['resume', 'extend_deadline'] : ['pause', 'extend_deadline'],
+          feedbackFacts: {
+            afterDeadlineFeedbackOpened: false,
+            freePracticeOpened: false,
+            answersOpened: false,
+            objectiveNewFeedbackOpened: false,
+            codeNewFeedbackOpened: false,
+          },
+          recentOps: [],
+        });
+      }
+      if (method === 'POST' && url.pathname === `/teach/exam/${EXAM_ID}/exam-control`) {
+        const parsed = JSON.parse(body) as Record<string, unknown>;
+        paused = parsed.action === 'pause';
+        controlVersion += 1;
+        return jsonResponse({
+          ok: true,
+          result: {
+            ok: true,
+            action: parsed.action,
+            operationId: parsed.operationId,
+            appliedAt: '2026-10-16T06:11:00.000Z',
+            controlVersion,
+            entryStage: 'answering',
+            paused,
+            roundNo: 1,
+            closeReason: null,
+            timeSnapshot: {
+              serverNow: '2026-10-16T06:11:00.000Z',
+              contestEndAt: '2026-10-16T08:00:00.000Z',
+              postExamBufferMs: 0,
+              contestBufferEndAt: '2026-10-16T08:00:00.000Z',
+              baseDeadline: '2026-10-16T08:00:00.000Z',
+              effectiveDeadline: '2026-10-16T08:00:00.000Z',
+              browserUnlockAt: null,
+              remainingMs: 6_540_000,
+            },
+            allowedActions: paused ? ['resume', 'extend_deadline'] : ['pause', 'extend_deadline'],
+          },
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const proctorPayload: TeachWorkbenchPayload = {
+      ...workbench('exam', EXAM_ID, 'exam', 'individual'),
+      capabilities: {
+        canDelete: false,
+        canShare: false,
+        canGrade: false,
+        canManageTeamBatches: false,
+        isSystemAdmin: false,
+        canPin: false,
+        role: 'collaborator',
+        preset: 'custom',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: false,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: true,
+        canEditContent: false,
+        canManageCollaborators: false,
+        canTransferOwner: false,
+        canGenerateCopyShareCode: false,
+        canGenerateCollabShareCode: false,
+        canSelfRevoke: true,
+      },
+    };
+
+    render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={EXAM_ID} enabled={false}>
+          <StudentsTab payload={proctorPayload} onNavigateTab={() => undefined} />
+        </LegacySnapshotProvider>
+        <DialogHost />
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('王同学')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '管理作答' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('王同学')).toBeVisible();
+    await user.click(await within(dialog).findByRole('button', { name: '暂停作答' }));
+
+    await waitFor(() => {
+      expect(requestedUrls.filter((u) => u === `GET /teach/exam/${EXAM_ID}/exam-roster`).length).toBeGreaterThanOrEqual(2);
+    });
+    expect(requestedUrls.some((u) => u.includes('/set-settings') || u.includes('/edit'))).toBe(false);
+  });
+
+  it('hides 管理作答 button for team contests (even without problemFilter) and draft sets so no invalid 400 GET fires (P2 #113)', async () => {
+    const requestedUrls: string[] = [];
+    installFetch(({ method, url }) => {
+      requestedUrls.push(`${method} ${url.pathname}`);
+      if (method === 'GET' && url.pathname.endsWith('/exam-roster')) {
+        const isTeam = url.pathname.includes(ACM_ID);
+        return jsonResponse({
+          participationMode: isTeam ? 'team' : 'individual',
+          rosterSource: 'groups',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-10-16T06:10:00.000Z',
+          contestEndAt: '2026-10-16T08:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: true,
+          canEditContent: false,
+          problemSummary: null,
+          teamItems: [],
+          items: [
+            {
+              uid: 601,
+              uname: 'stu_601',
+              studentId: '2026601',
+              realName: isTeam ? '团队赛考生' : '草稿考试考生',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: null,
+              entered: true,
+              firstEnteredAt: '2026-10-16T06:01:00.000Z',
+              entryStage: 'answering',
+              stage: 'answering',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'open',
+              closeReason: null,
+              startedAt: '2026-10-16T06:01:00.000Z',
+              baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+              effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
+            },
+          ],
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const teamProctorPayload: TeachWorkbenchPayload = {
+      ...workbench('acm', ACM_ID, 'acm', 'team'),
+      capabilities: {
+        canDelete: false,
+        canShare: false,
+        canGrade: false,
+        canManageTeamBatches: false,
+        isSystemAdmin: false,
+        canPin: false,
+        role: 'collaborator',
+        preset: 'custom',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: false,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: true,
+        canEditContent: false,
+        canManageCollaborators: false,
+        canTransferOwner: false,
+        canGenerateCopyShareCode: false,
+        canGenerateCollabShareCode: false,
+        canSelfRevoke: true,
+      },
+    };
+
+    const view = render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="acm" id={ACM_ID} enabled={false}>
+          <StudentsTab payload={teamProctorPayload} onNavigateTab={() => undefined} />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('团队赛考生')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '管理作答' })).toBeNull();
+
+    // Draft published-model exam also hides 管理作答
+    const draftExamPayload: TeachWorkbenchPayload = {
+      ...teamProctorPayload,
+      container: {
+        ...workbench('exam', EXAM_ID, 'exam', 'individual').container,
+        setPublication: 'draft',
+        setPurpose: 'exam',
+      },
+    };
+    view.rerender(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={EXAM_ID} enabled={false}>
+          <StudentsTab payload={draftExamPayload} onNavigateTab={() => undefined} />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('草稿考试考生')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '管理作答' })).toBeNull();
+    expect(requestedUrls.some((u) => u.includes('/exam-control'))).toBe(false);
+  });
 });

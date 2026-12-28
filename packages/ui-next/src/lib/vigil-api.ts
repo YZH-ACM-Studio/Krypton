@@ -453,6 +453,273 @@ export interface VigilStudentCard {
   /** Locked metadata, when status = "locked". */
   lockedAt?: string | null;
   lockedBy?: number | null;
+  /** LINK.1 / ROOM.3 single-student deadline, pause, seat, finish-pending & sync projection. */
+  personalEndAt?: string | null;
+  baseEndAt?: string | null;
+  answerPaused?: boolean;
+  controlVersion?: number | null;
+  roundNo?: number | null;
+  roundCloseReason?: string | null;
+  seatLabel?: string | null;
+  classroomName?: string | null;
+  finishPending?: boolean;
+  closeReason?: string | null;
+  deadlineSyncStatus?: 'synced' | 'pending' | 'failed' | 'not_required' | null;
+  deadlineSyncError?: string | null;
+  expectedControlVersion?: number | null;
+  /** Never assume true unless real client execution confirmation arrived. */
+  clientConfirmed?: boolean;
+  /** Latest OJ vigilSync projection if fetched from /student-controls or synced from control panel. */
+  vigilSync?: StudentControlProjectionVigilSync | null;
+}
+
+export interface StudentControlProjectionVigilSync {
+  syncStatus: 'synced' | 'pending' | 'failed' | 'not_required';
+  stage?: 'not_required' | 'synced' | 'session_mismatch' | 'vigil_sync_failed';
+  expectedControlVersion: number;
+  sessionId?: string | null;
+  machineId?: string | null;
+  clientConfirmed: boolean;
+  deliveryState?: 'session_updated' | 'no_active_session_cached' | 'stale_ignored' | null;
+  conflictDetail?: string | null;
+  errorReason: string | null;
+  httpStatus?: number | null;
+  updatedAt?: string;
+}
+
+export interface VigilStudentControlUpdateMsg {
+  type: 'student_control_update';
+  contestId: string;
+  machineId: string | null;
+  examSessionId: string | null;
+  uid: number;
+  personalEndAt: string | null;
+  baseEndAt: string | null;
+  answerPaused: boolean;
+  controlVersion: number;
+  roundNo: number | null;
+  roundCloseReason: string | null;
+  seatLabel: string | null;
+  deadlineSyncStatus: 'synced' | 'pending' | 'failed' | 'not_required' | null;
+  deadlineSyncError: string | null;
+  expectedControlVersion: number | null;
+  finishPending: boolean;
+  clientConfirmed: boolean;
+}
+
+function parseOptionalDeadlineSyncStatus(
+  value: unknown,
+): 'synced' | 'pending' | 'failed' | 'not_required' | null {
+  if (value === 'synced' || value === 'pending' || value === 'failed' || value === 'not_required') {
+    return value;
+  }
+  return null;
+}
+
+/** Narrow a raw WS message to VigilStudentControlUpdateMsg without mutating use-vigil-socket.ts. */
+export function parseVigilStudentControlUpdate(raw: unknown): VigilStudentControlUpdateMsg | null {
+  if (!isRecord(raw) || raw.type !== 'student_control_update') return null;
+  if (typeof raw.contestId !== 'string' || !raw.contestId.trim()) return null;
+  if (typeof raw.uid !== 'number' || !Number.isSafeInteger(raw.uid) || raw.uid <= 0) return null;
+  if (typeof raw.controlVersion !== 'number' || !Number.isSafeInteger(raw.controlVersion) || raw.controlVersion < 0) {
+    return null;
+  }
+  const roundNo = typeof raw.roundNo === 'number' && Number.isSafeInteger(raw.roundNo) && raw.roundNo >= 1
+    ? raw.roundNo
+    : null;
+  const expectedControlVersion = (
+    typeof raw.expectedControlVersion === 'number'
+    && Number.isSafeInteger(raw.expectedControlVersion)
+    && raw.expectedControlVersion >= 0
+  )
+    ? raw.expectedControlVersion
+    : null;
+  return {
+    type: 'student_control_update',
+    contestId: raw.contestId,
+    machineId: typeof raw.machineId === 'string' && raw.machineId.trim() ? raw.machineId : null,
+    examSessionId: typeof raw.examSessionId === 'string' && raw.examSessionId.trim() ? raw.examSessionId : null,
+    uid: raw.uid,
+    personalEndAt: typeof raw.personalEndAt === 'string' ? raw.personalEndAt : null,
+    baseEndAt: typeof raw.baseEndAt === 'string' ? raw.baseEndAt : null,
+    answerPaused: raw.answerPaused === true,
+    controlVersion: raw.controlVersion,
+    roundNo,
+    roundCloseReason: typeof raw.roundCloseReason === 'string' ? raw.roundCloseReason : null,
+    seatLabel: typeof raw.seatLabel === 'string' ? raw.seatLabel : null,
+    deadlineSyncStatus: parseOptionalDeadlineSyncStatus(raw.deadlineSyncStatus),
+    deadlineSyncError: typeof raw.deadlineSyncError === 'string' ? raw.deadlineSyncError : null,
+    expectedControlVersion,
+    finishPending: raw.finishPending === true,
+    clientConfirmed: raw.clientConfirmed === true,
+  };
+}
+
+/**
+ * Apply a WS student_control_update monotonically by controlVersion while
+ * strictly respecting examSessionId / machineId binding.
+ */
+export function applyStudentControlUpdateToCard(
+  card: VigilStudentCard,
+  msg: VigilStudentControlUpdateMsg,
+): VigilStudentCard {
+  if (card.uid !== msg.uid) return card;
+  if (msg.examSessionId !== null && card.examSessionId !== msg.examSessionId) return card;
+  if (msg.examSessionId === null && msg.machineId !== null && card.machineId !== msg.machineId) return card;
+  if (typeof card.controlVersion === 'number' && msg.controlVersion < card.controlVersion) return card;
+  return {
+    ...card,
+    personalEndAt: msg.personalEndAt,
+    baseEndAt: msg.baseEndAt ?? card.baseEndAt ?? null,
+    answerPaused: msg.answerPaused,
+    controlVersion: msg.controlVersion,
+    roundNo: msg.roundNo !== null ? msg.roundNo : card.roundNo ?? null,
+    roundCloseReason: msg.roundCloseReason,
+    seatLabel: msg.seatLabel ?? card.seatLabel ?? null,
+    deadlineSyncStatus: msg.deadlineSyncStatus ?? card.deadlineSyncStatus ?? null,
+    deadlineSyncError: msg.deadlineSyncError,
+    expectedControlVersion: msg.expectedControlVersion ?? msg.controlVersion,
+    finishPending: msg.finishPending,
+    clientConfirmed: msg.clientConfirmed === true,
+  };
+}
+
+export interface StudentControlProjectionPatch {
+  uid: number;
+  effectiveDeadlineAt: string | null;
+  baseDeadlineAt: string | null;
+  paused: boolean;
+  controlVersion: number;
+  roundNo: number | null;
+  closeReason: string | null;
+  seatLabel?: string | null;
+  classroomName?: string | null;
+  vigilSync?: StudentControlProjectionVigilSync | null;
+}
+
+/** Monotonically merge OJ /student-controls projection or latest snapshot onto a Vigil card. */
+export function applyStudentControlProjectionToCard(
+  card: VigilStudentCard,
+  projection: StudentControlProjectionPatch,
+): VigilStudentCard {
+  if (card.uid !== projection.uid) return card;
+  if (typeof card.controlVersion === 'number' && projection.controlVersion < card.controlVersion) return card;
+  const sameVersion = typeof card.controlVersion === 'number' && projection.controlVersion === card.controlVersion;
+  const nextVigilSync = projection.vigilSync
+    ? {
+      ...projection.vigilSync,
+      clientConfirmed: projection.vigilSync.clientConfirmed === true || (sameVersion && card.clientConfirmed === true),
+    }
+    : (sameVersion ? (card.vigilSync ?? null) : null);
+  return {
+    ...card,
+    personalEndAt: projection.effectiveDeadlineAt,
+    baseEndAt: projection.baseDeadlineAt ?? card.baseEndAt ?? null,
+    answerPaused: projection.paused,
+    controlVersion: projection.controlVersion,
+    roundNo: projection.roundNo,
+    roundCloseReason: projection.closeReason,
+    seatLabel: projection.seatLabel ?? card.seatLabel ?? null,
+    classroomName: projection.classroomName ?? card.classroomName ?? null,
+    ...(nextVigilSync
+      ? {
+        vigilSync: nextVigilSync,
+        deadlineSyncStatus: nextVigilSync.syncStatus,
+        deadlineSyncError: nextVigilSync.errorReason,
+        expectedControlVersion: nextVigilSync.expectedControlVersion,
+        clientConfirmed: nextVigilSync.clientConfirmed === true,
+      }
+      : sameVersion
+        ? {
+          deadlineSyncStatus: card.deadlineSyncStatus ?? null,
+          deadlineSyncError: card.deadlineSyncError ?? null,
+          expectedControlVersion: card.expectedControlVersion ?? projection.controlVersion,
+          clientConfirmed: card.clientConfirmed === true,
+        }
+        : {}),
+  };
+}
+
+/**
+ * Merge a freshly polled Vigil StudentCard against the previously rendered card
+ * for the SAME (examSessionId, uid) and any cached OJ /student-controls projection.
+ * Fresh Vigil telemetry (status/heartbeat/examSeconds/events/streamState) always wins,
+ * while control fields advance strictly monotonically by controlVersion and preserve
+ * OJ-authoritative fields (vigilSync, classroomName, seatLabel) omitted by Vigil.
+ */
+export function mergeMonotonicStudentListCard(
+  incoming: VigilStudentCard,
+  existing: VigilStudentCard | undefined,
+  cachedProjection?: StudentControlProjectionPatch | null,
+): VigilStudentCard {
+  let merged: VigilStudentCard = incoming;
+  const sameStudentSession = Boolean(
+    existing
+    && existing.examSessionId === incoming.examSessionId
+    && existing.uid === incoming.uid,
+  );
+  if (sameStudentSession && existing) {
+    const existingVer = typeof existing.controlVersion === 'number' ? existing.controlVersion : null;
+    const incomingVer = typeof incoming.controlVersion === 'number' ? incoming.controlVersion : null;
+    if (existingVer !== null && (incomingVer === null || existingVer > incomingVer)) {
+      merged = {
+        ...incoming,
+        personalEndAt: existing.personalEndAt,
+        baseEndAt: existing.baseEndAt,
+        answerPaused: existing.answerPaused,
+        controlVersion: existing.controlVersion,
+        roundNo: existing.roundNo,
+        roundCloseReason: existing.roundCloseReason,
+        seatLabel: existing.seatLabel ?? incoming.seatLabel ?? null,
+        classroomName: existing.classroomName ?? incoming.classroomName ?? null,
+        deadlineSyncStatus: existing.deadlineSyncStatus,
+        deadlineSyncError: existing.deadlineSyncError,
+        expectedControlVersion: existing.expectedControlVersion,
+        clientConfirmed: existing.clientConfirmed === true,
+        vigilSync: existing.vigilSync ?? null,
+      };
+    } else if (existingVer !== null && incomingVer === existingVer) {
+      merged = {
+        ...incoming,
+        personalEndAt: incoming.personalEndAt ?? existing.personalEndAt,
+        baseEndAt: incoming.baseEndAt ?? existing.baseEndAt,
+        answerPaused: incoming.answerPaused ?? existing.answerPaused,
+        seatLabel: incoming.seatLabel ?? existing.seatLabel ?? null,
+        classroomName: incoming.classroomName ?? existing.classroomName ?? null,
+        deadlineSyncStatus: incoming.deadlineSyncStatus ?? existing.deadlineSyncStatus ?? null,
+        deadlineSyncError: incoming.deadlineSyncError ?? existing.deadlineSyncError ?? null,
+        expectedControlVersion: incoming.expectedControlVersion ?? existing.expectedControlVersion ?? incomingVer,
+        clientConfirmed: incoming.clientConfirmed === true || existing.clientConfirmed === true,
+        vigilSync: incoming.vigilSync ?? existing.vigilSync ?? null,
+      };
+    } else if (existing.classroomName && !incoming.classroomName) {
+      merged = { ...incoming, classroomName: existing.classroomName };
+    }
+  }
+  if (cachedProjection && merged.uid != null && cachedProjection.uid === merged.uid) {
+    merged = applyStudentControlProjectionToCard(merged, cachedProjection);
+  }
+  return merged;
+}
+
+/** Monotonically merge a freshly fetched Vigil listContestStudents page with previous items & OJ cache. */
+export function mergeMonotonicStudentListResponse(
+  incoming: VigilStudentListResponse,
+  previous: VigilStudentListResponse | null,
+  cachedProjectionsByUid: Readonly<Record<string, StudentControlProjectionPatch>> = {},
+): VigilStudentListResponse {
+  const prevBySession = new Map<string, VigilStudentCard>();
+  if (previous) {
+    for (const item of previous.items) {
+      prevBySession.set(item.examSessionId, item);
+    }
+  }
+  const items = incoming.items.map((card) => {
+    const existing = prevBySession.get(card.examSessionId);
+    const cachedProjection = card.uid != null ? cachedProjectionsByUid[String(card.uid)] : undefined;
+    return mergeMonotonicStudentListCard(card, existing, cachedProjection);
+  });
+  return { ...incoming, items };
 }
 
 export interface VigilStudentListResponse {

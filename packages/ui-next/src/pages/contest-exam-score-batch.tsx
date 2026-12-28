@@ -33,6 +33,14 @@ export interface ExamScoreRow {
   score: number;
 }
 
+export function readLegacyScoreVersion(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+}
+
+export function MissingScoreVersion() {
+  return <p role="alert" className="p-3 text-sm text-danger">无法读取试卷版本，请刷新页面后再修改分值。</p>;
+}
+
 export function examScoreWeight(scores: Record<string, number> | undefined, pid: number): number {
   const raw = scores?.[String(pid)] ?? scores?.[pid as unknown as string];
   return Number.isInteger(raw) && Number(raw) >= 1 ? Number(raw) : 100;
@@ -64,10 +72,12 @@ export function ContestExamScoreBatch({
   pids,
   pdict,
   scores,
+  legacyPaperVersion,
 }: {
   pids: number[];
   pdict: Record<string, ExamScorePdictRow>;
   scores?: Record<string, number>;
+  legacyPaperVersion: string | undefined;
 }) {
   const [kind, setKind] = useState<ProblemKind | ''>('');
   const [query, setQuery] = useState('');
@@ -92,7 +102,7 @@ export function ContestExamScoreBatch({
   return (
     <Panel title="题目分值" description="只改这场考试里的分数，不改题库。按题型筛选后多选，再批量设分。">
       <div className="space-y-3">
-        {pids.length ? (
+        {pids.length && !legacyPaperVersion ? <MissingScoreVersion /> : pids.length ? (
           <>
             <div className="flex flex-wrap gap-1.5">
               <KindChip label="全部" count={pids.length} active={kind === ''} onClick={() => setKind('')} />
@@ -125,6 +135,7 @@ export function ContestExamScoreBatch({
               </Button>
               <form method="post" className="flex flex-wrap items-center gap-2">
                 <input type="hidden" name="operation" value="set_scores" />
+                <input type="hidden" name="legacyPaperVersion" value={legacyPaperVersion} />
                 <input type="hidden" name="pids" value={selected.join(',')} />
                 <Input
                   name="score"
@@ -184,6 +195,7 @@ export function ContestExamScoreBatch({
                       <TableCell className="text-right">
                         <form method="post" className="flex items-center justify-end gap-1">
                           <input type="hidden" name="operation" value="set_score" />
+                          <input type="hidden" name="legacyPaperVersion" value={legacyPaperVersion} />
                           <input type="hidden" name="pid" value={row.pid} />
                           <Input name="score" type="number" min={1} size="sm" defaultValue={row.score} className="w-20 text-right" />
                           <Button type="submit" size="sm" variant="ghost">

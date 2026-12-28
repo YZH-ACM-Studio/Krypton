@@ -43,9 +43,12 @@ import {
   type LateTier,
   draftOf,
   localDate,
+  matchesWorkbenchSettings,
   parseResponse,
+  parseSavedSettings,
   readCurrentWorkbench,
   settingsRequest,
+  type SavedSettings,
   type SettingsDraft,
   type SettingsResponse,
 } from './set-settings-model';
@@ -510,7 +513,7 @@ export function SetSettingsTab({
   onNavigateTab,
 }: {
   payload: TeachWorkbenchPayload;
-  onSaved?: (result: SettingsResponse) => void;
+  onSaved?: (result: SavedSettings) => void;
   onRefresh?: (payload: TeachWorkbenchPayload) => void;
   onNavigateTab?: (tab: TeachTab) => void;
 }) {
@@ -543,7 +546,7 @@ export function SetAdvancedSettings({
   workbench?: TeachWorkbenchPayload;
   onRefresh?: (payload: TeachWorkbenchPayload) => void;
   onDirtyChange?: (dirty: boolean) => void;
-  onSaved?: (result: SettingsResponse) => void;
+  onSaved?: (result: SavedSettings) => void;
   onNavigateTab?: (tab: TeachTab) => void;
 }) {
   const locale = useBootstrap().user.viewLang;
@@ -592,7 +595,7 @@ export function SetAdvancedSettings({
       .then(async (raw) => {
         const result = parseResponse(raw);
         if (cancelled) return;
-        if (workbench && result.settings.codePolicy !== 'acm' && workbench.paper.revision !== result.revision) {
+        if (workbench && !matchesWorkbenchSettings(workbench, result)) {
           const current = await readCurrentWorkbench(type, id, result);
           if (cancelled) return;
           onRefresh?.(current);
@@ -661,12 +664,12 @@ export function SetAdvancedSettings({
         : settingsRequest(candidate, initial);
       const confirmClearPointsRevision = initial.settings.codePolicy !== 'acm' && candidate.settings.codePolicy === 'acm'
         ? clearPointsRevision.current : null;
-      const response = parseResponse(await postJson(`/teach/${type}/${id}/set-settings`, {
+      const response = parseSavedSettings(await postJson(`/teach/${type}/${id}/set-settings`, {
         ...request,
         ...(confirmClearPointsRevision !== null ? { confirmClearPointsRevision } : {}),
-      }, '保存失败'));
+      }, '保存失败'), request.expectedRevision);
       if (!mounted.current) return;
-      if (action === 'repairDraw' && (response.revision <= initial.revision || response.settings.codePolicy !== 'acm' || response.settings.draw.enabled)) {
+      if (action === 'repairDraw' && (response.settings.codePolicy !== 'acm' || response.settings.draw.enabled)) {
         throw new Error('服务器未确认关闭随机抽题，请重新读取设置。');
       }
       const result = { ...response, languageOptions: initial.languageOptions, groups: initial.groups, schools: initial.schools };
@@ -793,7 +796,7 @@ export function SetAdvancedSettings({
     clearPointsRevision.current = null;
     if (codePolicy === 'acm' && initial.settings.codePolicy !== 'acm') {
       try {
-        const source = workbench?.paper.revision === initial.revision ? workbench : await readCurrentWorkbench(type, id, initial);
+        const source = workbench && matchesWorkbenchSettings(workbench, initial) ? workbench : await readCurrentWorkbench(type, id, initial);
         if (!mounted.current || loadedRef.current !== initial) return;
         if (source !== workbench) onRefresh?.(source);
         const { problems, target } = source.paper;

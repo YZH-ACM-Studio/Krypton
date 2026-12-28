@@ -18,6 +18,20 @@ export function legacyPaperVersion(doc: LegacyPaper): string {
     return createHash('sha256').update(JSON.stringify([doc.rule, rows, quotas])).digest('hex');
 }
 
+/** Score forms only carry a selection. Bind a retry to the original request and its entire saved paper. */
+export function planLegacyScoreEdit(doc: Tdoc, expected: string | undefined, pids: number[], score: Record<number, number>) {
+    const before = legacyPaperVersion(doc);
+    const version = legacyPaperVersion({ ...doc, score });
+    const changed = before !== version;
+    const request = createHash('sha256').update(JSON.stringify([expected, pids, version])).digest('hex');
+    const retry = !changed && doc.statusRecalcToken?.endsWith(`.${request}`);
+    if (!expected || (expected !== before && !retry)) {
+        throw new ValidationError('legacyPaperVersion', null, localizedErrorText`试卷已被修改，请刷新后再保存分值。`);
+    }
+    const patch = changed ? { score, statusRecalcToken: `${randomUUID()}.${request}` } : null;
+    return { version, patch, recalcToken: patch?.statusRecalcToken ?? doc.statusRecalcToken };
+}
+
 /** Older settings forms may still save unrelated fields when they leave the current paper intact. */
 export function assertLegacySettingsPaper(doc: Tdoc, expected: string | undefined, next: Omit<LegacyPaper, 'hintOverrides'>) {
     if (expected === undefined && (doc.setConfig || (doc.rule !== 'exam' && doc.rule !== 'homework'))) return;

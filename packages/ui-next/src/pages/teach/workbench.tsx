@@ -27,7 +27,7 @@ import { SettingsContestTab } from './tabs/settings-contest';
 import { SettingsHomeworkTab } from './tabs/settings-homework';
 import { SettingsPracticeTab } from './tabs/settings-practice';
 import { SetSettingsTab } from './tabs/set-advanced-settings';
-import { readCurrentWorkbench, type SettingsResponse } from './tabs/set-settings-model';
+import { readCurrentWorkbench, type SavedSettings } from './tabs/set-settings-model';
 import { StudentsTab } from './tabs/students';
 import { postJson } from './api';
 import { teachSetTypeLabel } from './shared-preview-dialog';
@@ -128,7 +128,8 @@ function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload;
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
-  onSettingsSaved?: (result: SettingsResponse) => void;
+  onSettingsSaved?: (result: SavedSettings) => void;
+  onLegacyAssignCleared?: () => void;
   onRefresh?: (payload: TeachWorkbenchPayload) => void;
   exportFilter?: { current: GradeFilter | null };
 }
@@ -282,16 +283,32 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     paperStale.current = false;
     setPayload(refreshed);
   };
-  const onSettingsSaved = (result: SettingsResponse) => {
+  const onLegacyAssignCleared = () => {
+    legacyStale.current = true;
+    setPayload((current) => ({ ...current, legacyAssign: [] }));
+  };
+  const onSettingsSaved = (result: SavedSettings) => {
     legacyStale.current = true;
     const nowAcm = result.settings.codePolicy === 'acm';
     // A policy switch changes the meaning of each displayed score. Only advance a matching paper in place.
     const needsPaper = nowAcm !== (payload.container.setCodePolicy === 'acm')
-      || (!nowAcm && payload.paper.revision !== result.revision - 1);
+      || (nowAcm
+        ? payload.paper.hintRevision !== undefined && payload.paper.hintRevision !== result.expectedRevision
+        : payload.paper.revision !== result.expectedRevision);
     if (needsPaper) paperStale.current = true;
     const now = clock.now();
     setPayload((current) => {
       const nextCodePolicy = result.settings.codePolicy;
+      const paper = { ...current.paper };
+      if (!result.settings.draw.enabled) {
+        delete paper.drawPools;
+        paper.examPaperQuotas = null;
+      }
+      if (!needsPaper && !nowAcm) {
+        paper.revision = result.revision;
+        paper.drawRounds = setDrawRounds(result.settings);
+      }
+      if (!needsPaper && nowAcm && paper.hintRevision !== undefined) paper.hintRevision = result.revision;
       const nextParticipation = result.audience?.participationMode ?? current.container.participationMode;
       const nextAudience = result.audience
         ? result.audience.participantScopeMode === 'groups'
@@ -324,12 +341,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       return {
         ...current,
         legacyAssign: result.legacyAssign,
-        paper: needsPaper || nowAcm ? current.paper : {
-          ...current.paper,
-          revision: result.revision,
-          drawRounds: setDrawRounds(result.settings),
-          ...(result.settings.draw.enabled ? {} : { drawPools: undefined, examPaperQuotas: null }),
-        },
+        paper,
         container: {
           ...current.container,
           ...(result.basic ? { title: result.basic.title, beginAt: result.basic.beginAt, endAt: result.basic.endAt, status: result.basic.beginAt && result.basic.endAt ? teachStatusOf({ type: current.container.type, beginAt: result.basic.beginAt, endAt: result.basic.endAt }, new Date(now)) : 'upcoming' } : {}),
@@ -371,7 +383,8 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     if (!allowedTabs.includes(next)) return;
     const current = tabRef.current;
     if (next === current || switching.current) return;
-    if (dirtyRef.current.has(current)) {
+    const editsAtClick = dirtyRef.current;
+    if (editsAtClick.has(current)) {
       switching.current = true;
       let discard = false;
       try {
@@ -385,9 +398,9 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       }
       if (!discard || tabRef.current !== current) return;
     }
+    setNavigationError('');
     if ((next === 'advanced' || (next === 'students' && !container.setPurpose)) && legacyStale.current && caps.canEditContent) {
       switching.current = true;
-      setNavigationError('');
       try {
         await legacy.reload();
         legacyStale.current = false;
@@ -398,11 +411,16 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         switching.current = false;
       }
     }
-    if (paperStale.current) {
+    // The composition page can change the pool in a separate tab after the most recent settings save.
+    if (paperStale.current || (next === 'problems' && container.setPurpose)) {
       switching.current = true;
-      setNavigationError('');
       try {
-        refreshWorkbench(await readCurrentWorkbench(container.type, container.id));
+        const refreshed = await readCurrentWorkbench(container.type, container.id);
+        if (dirtyRef.current !== editsAtClick) {
+          setNavigationError('读取题单期间本页有改动，请核对后再切换页签。');
+          return;
+        }
+        refreshWorkbench(refreshed);
       } catch (cause) {
         setNavigationError(cause instanceof Error ? cause.message : '无法读取最新题单。');
         return;
@@ -529,7 +547,15 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         )
       ) : null}
       {navigationError ? <Alert tone="danger">{navigationError}</Alert> : null}
-      <WorkbenchTab tab={activeTab} payload={payload} onNavigateTab={onNavigateTab} onSettingsSaved={onSettingsSaved} onRefresh={refreshWorkbench} exportFilter={exportFilter} />
+      <WorkbenchTab
+        tab={activeTab}
+        payload={payload}
+        onNavigateTab={onNavigateTab}
+        onSettingsSaved={onSettingsSaved}
+        onLegacyAssignCleared={onLegacyAssignCleared}
+        onRefresh={refreshWorkbench}
+        exportFilter={exportFilter}
+      />
     </Page>
   );
 }

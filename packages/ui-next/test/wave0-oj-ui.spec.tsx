@@ -896,15 +896,20 @@ describe('p0-04: personalLimit integer minutes & workbench shared clock', () => 
 
     const id = '66b800000000000000000021';
     window.history.replaceState(null, '', `/teach/exam/${id}?tab=settings`);
+    const config = createDraftConfig('exam');
     const payload = makeTeachPayload({
+      rule: 'exam',
+      participationMode: 'individual',
+      setCodePolicy: config.settings.codePolicy,
       status: 'upcoming',
       beginAt: '2026-10-01T08:30:00.000Z',
       endAt: '2026-10-01T10:30:00.000Z',
     });
-    const baseSettings = createDraftConfig('exam').settings;
+    payload.container.links.teams = null;
+    payload.paper = { ...payload.paper, revision: config.revision, target: null, drawRounds: 1 };
     let savedResponse: Record<string, unknown> = {
-      settings: baseSettings,
-      revision: 1,
+      settings: config.settings,
+      revision: config.revision,
       lockAt: null,
       basic: {
         title: '测试题目集',

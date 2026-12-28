@@ -946,7 +946,7 @@ async function loadTeachBase(
         problems,
         stages,
         ...(hintDoc && config?.settings.codePolicy === 'acm' ? { hintRevision: config.revision } : {}),
-        ...(hintDoc && !config ? { legacyPaperVersion: legacyPaperVersion(hintDoc), legacyPaperPending: legacyPaperPending(hintDoc) } : {}),
+        ...(type !== 'practice' && !config ? { legacyPaperVersion: legacyPaperVersion(contestDoc), legacyPaperPending: legacyPaperPending(contestDoc) } : {}),
         ...(config && config.settings.codePolicy !== 'acm' ? {
             revision: config.revision,
             target: contestDoc.setTargetScore ?? null,

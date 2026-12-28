@@ -87,6 +87,15 @@ describe('named random pools in the paper editor', () => {
     expect(JSON.parse(api.postForm.mock.calls[1]![1].get('paperEdit')!)).toMatchObject({ pools: null, quotas: null });
   });
 
+  it('binds the displayed draw count to the save and refuses an unrelated revision', async () => {
+    const current = edit(paper(), { type: 'setTarget', target: 20 });
+    const save = () => saveComposition({ type: 'homework', current, id: 'abc' });
+    await expect(save()).resolves.toBe(6);
+    expect(JSON.parse(api.postForm.mock.calls[0]![1].get('paperEdit')!)).toMatchObject({ revision: 5, drawRounds: 3 });
+    api.postForm.mockResolvedValueOnce({ revision: 7 });
+    await expect(save()).rejects.toThrow('试卷已被修改');
+  });
+
   it('uses the visible drop position in each pool and never duplicates membership on removal', () => {
     const next = edit(paper(),
       { type: 'move', docId: 4, target: { ...target, poolId: 'loop', beforeDocId: 8 } },
@@ -101,6 +110,23 @@ describe('named random pools in the paper editor', () => {
     expect(removed.items.length).toBe(8);
     expect(removed.items.map((entry) => entry.docId)).toEqual([2, 1, 7, 9, 4, 8, 5, 6]);
     expect(paperFullScore(removed)).toBe(33);
+  });
+
+  it('inherits only a uniform destination score when moving or adding to a draft pool', async () => {
+    const initial = paper();
+    initial.items = initial.items.map((row) => row.docId === 3 ? { ...row, score: 50 } : row);
+    const mixed = edit(initial,
+      { type: 'move', docId: 7, target: { ...target, poolId: 'array', beforeDocId: 3 } },
+      { type: 'assignPool', id: 'array', docId: 1 },
+      { type: 'add', items: [item(9, 7)], target: { ...target, poolId: 'array' } },
+    );
+    expect(mixed.pools?.[0]?.pids).toEqual([2, 7, 3, 4, 5, 6, 1, 9]);
+    expect(paperScores(mixed)).toMatchObject({ 1: 4, 2: 3, 3: 50, 7: 5, 9: 7 });
+    expect(paperIssues(mixed)).toMatchObject([{ issue: 'mixed_scores_in_draw' }]);
+    await expect(saveComposition({ type: 'homework', current: mixed, id: 'abc' })).rejects.toThrow('不能保存');
+    expect(api.postForm).not.toHaveBeenCalled();
+    const moved = edit(mixed, { type: 'move', docId: 3, target: { ...target, poolId: 'loop' } });
+    expect(paperScores(moved)).toMatchObject({ 3: 5, 8: 5 });
   });
 
   it('rejects malformed pool assignments returned by the workbench', () => {

@@ -27,6 +27,7 @@ const ROUTE_ID = 'route-id';
 const SNAPSHOT_ID = 'snapshot-doc';
 const BLOCKED = '试卷还有问题没解决，不能保存';
 const SERVER_ERROR = '标题不能为空';
+const COMPETITION_VERSION = 'b'.repeat(64);
 
 type PaperIssueCode = 'quota_exceeds_pool' | 'mixed_scores_in_draw' | 'quota_invalid';
 
@@ -300,16 +301,17 @@ describe('compose save', () => {
   });
 
   it('posts an acm paper in the new order without exam scores', async () => {
-    const payload = contestPayload('acm', null);
+    const payload = { ...contestPayload('acm', null), legacyPaperVersion: COMPETITION_VERSION };
     const parsed = parseContestSnapshot(payload);
     expect(parsed.state.pids).toEqual([8, 9]);
     expect(parsed.state.scores).toEqual({ 8: 10, 9: 20 });
-    const current = paperState('acm', 'acm', [
+    const current = { ...paperState('acm', 'acm', [
       item(21, 'programming', null),
       item(8, 'function', null),
-    ]);
+    ]), legacyPaperVersion: COMPETITION_VERSION };
     expect(paperIssues(current)).toEqual([]);
     allowSave(payload);
+    transport.postForm.mockResolvedValueOnce({ legacyPaperVersion: 'c'.repeat(64) });
 
     await saveComposition({ type: 'acm', id: ROUTE_ID, current });
 
@@ -320,20 +322,23 @@ describe('compose save', () => {
     expect(body.get('title')).toBe('期末卷');
     expect(body.get('code')).toBe('invite-1');
     expect(body.get('rule')).toBe('acm');
+    expect(body.get('legacyPaperVersion')).toBe(COMPETITION_VERSION);
   });
 
   it('posts oi exam scores as json from the paper', async () => {
-    const payload = contestPayload('oi', null);
+    const payload = { ...contestPayload('oi', null), legacyPaperVersion: COMPETITION_VERSION };
     expect(parseContestSnapshot(payload).state.scores).toEqual({ 8: 10, 9: 20 });
-    const current = paperState('oi', 'oi', [
+    const current = { ...paperState('oi', 'oi', [
       item(21, 'programming', 30),
       item(8, 'programming', 70),
-    ]);
+    ]), legacyPaperVersion: COMPETITION_VERSION };
     expect(paperScores(current)).toEqual({ 21: 30, 8: 70 });
     expect(paperIssues(current)).toEqual([]);
     allowSave(payload);
+    const saved = 'c'.repeat(64);
+    transport.postForm.mockResolvedValueOnce({ legacyPaperVersion: saved });
 
-    await saveComposition({ type: 'oi', id: ROUTE_ID, current });
+    await expect(saveComposition({ type: 'oi', id: ROUTE_ID, current })).resolves.toEqual({ version: saved, pending: false });
 
     const { path, body } = postedForm();
     expect(path).toBe(`/contest/${ROUTE_ID}/edit`);
@@ -341,6 +346,29 @@ describe('compose save', () => {
     expect(JSON.parse(requiredParam(body, 'examScores'))).toEqual({ 21: 30, 8: 70 });
     expect(body.get('title')).toBe('期末卷');
     expect(body.get('rule')).toBe('oi');
+    expect(body.get('legacyPaperVersion')).toBe(COMPETITION_VERSION);
+    transport.getJson.mockResolvedValueOnce({ ...payload, legacyPaperVersion: saved });
+    transport.postForm.mockResolvedValueOnce({ legacyPaperVersion: 'd'.repeat(64) });
+    await saveComposition({ type: 'oi', id: ROUTE_ID, current: { ...setItemScore(current, 21, 40), legacyPaperVersion: saved } });
+    expect(transport.postForm.mock.calls[1]?.[1].get('legacyPaperVersion')).toBe(saved);
+  });
+
+  it('blocks stale OI composition after a score changed under the same rule', async () => {
+    const current = paperState('oi', 'oi', [item(8, 'programming', 30), item(9, 'programming', 70)]);
+    allowSave({ ...contestPayload('oi', null), legacyPaperVersion: 'a'.repeat(64) });
+    for (const legacyPaperVersion of [COMPETITION_VERSION, undefined]) {
+      await expect(saveComposition({ type: 'oi', id: ROUTE_ID, current: { ...current, legacyPaperVersion } })).rejects.toThrow('刷新');
+    }
+    expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('blocks stale OI composition after another teacher switches to a drawn legacy exam', async () => {
+    const current = paperState('oi', 'oi', [item(8, 'programming', 30), item(21, 'function', 70)]);
+    allowSave({ ...contestPayload('exam', { programming: 1 }), legacyPaperVersion: 'a'.repeat(64) });
+    await expect(saveComposition({ type: 'oi', id: ROUTE_ID, current: { ...current, legacyPaperVersion: COMPETITION_VERSION } }))
+      .rejects.toThrow('请刷新后重新组卷');
+    expect(transport.getJson).toHaveBeenCalledOnce();
+    expect(transport.postForm).not.toHaveBeenCalled();
   });
 
   it('sends only the legacy exam paper and carries the confirmed version into a second save', async () => {
@@ -487,8 +515,8 @@ describe('compose save', () => {
   });
 
   it('throws the server message when the post fails', async () => {
-    const payload = contestPayload('acm', null);
-    const current = paperState('acm', 'acm', [item(21, 'programming', null)]);
+    const payload = { ...contestPayload('acm', null), legacyPaperVersion: COMPETITION_VERSION };
+    const current = { ...paperState('acm', 'acm', [item(21, 'programming', null)]), legacyPaperVersion: COMPETITION_VERSION };
     expect(paperIssues(current)).toEqual([]);
     transport.getJson.mockResolvedValue(payload);
     transport.postForm.mockRejectedValue(new Error(SERVER_ERROR));

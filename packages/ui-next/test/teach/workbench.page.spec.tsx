@@ -1,6 +1,6 @@
 import type { TeachTab, TeachType } from '@hydrooj/common';
-import { createDraftConfig, teachTabsFor } from '@hydrooj/common';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createDraftConfig, parseSetSettings, setDrawRounds, teachTabsFor } from '@hydrooj/common';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
 import {
@@ -16,12 +16,10 @@ import {
   type TeachWorkbenchPayload,
 } from '@/pages/teach/model';
 import { useWorkbenchDirty } from '@/pages/teach/settings-kit';
-import { paperFromPayload } from '@/pages/teach/paper';
-import { poolShortages } from '@/pages/teach/paper-pools';
 import { TeachWorkbenchPage } from '@/pages/teach/workbench';
 
-// Tab bodies stay out of this shell test. OverviewTab marks itself dirty
-// through the real workbench context so a tab click can show the confirm.
+// The settings, students, problems and export views use their real workbench state.
+// OverviewTab marks itself dirty so a tab click can show the confirm.
 vi.mock('@/pages/teach/tabs/overview', () => {
   function OverviewTab() {
     const { setTabDirty } = useWorkbenchDirty();
@@ -35,16 +33,6 @@ vi.mock('@/pages/teach/tabs/overview', () => {
   }
   return { OverviewTab };
 });
-
-vi.mock('@/pages/teach/tabs/problems', () => ({
-  ProblemsTab: ({ payload }: { payload: TeachWorkbenchPayload }) => (
-    <div>
-      页签-题目
-      <p>{`题单 ${payload.paper.problems.map((row) => row.docId).join(',')}`}</p>
-      {poolShortages(paperFromPayload(payload.paper, payload.container)).map((message) => <p key={message}>{message}</p>)}
-    </div>
-  ),
-}));
 
 vi.mock('@/pages/teach/tabs/settings-contest', () => ({
   SettingsContestTab: () => <div>设置-比赛</div>,
@@ -343,6 +331,7 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
     get(_target, key) { return key === 'reload' ? reload : Reflect.get(originalLocation, key, originalLocation); },
   }));
   const writes: Record<string, unknown>[] = [];
+  const clearAssign = vi.fn();
   const audienceWrites: URLSearchParams[] = [];
   const visibilityReads: boolean[] = [];
   let saved: Record<string, unknown> = {
@@ -365,17 +354,24 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
     legacyAssign: [],
   };
   let fail = false;
+  let failRead = false;
   let freshPaper: TeachWorkbenchPayload['paper'] | undefined;
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
     let body: unknown = {};
     let status = 200;
-    if (path.endsWith('/set-settings')) {
+    if (path.endsWith('/clear-legacy-assign') && init?.method === 'POST') {
+      clearAssign();
+      const clearedCount = Array.isArray(saved.legacyAssign) ? saved.legacyAssign.length : 0;
+      saved = { ...saved, legacyAssign: [] };
+      body = { legacyAssign: [], clearedCount };
+    } else if (path.endsWith('/set-settings')) {
       if (init?.method === 'POST') {
         const posted: unknown = JSON.parse(String(init.body));
         if (!posted || typeof posted !== 'object' || !('expectedRevision' in posted) || typeof posted.expectedRevision !== 'number') throw new Error('bad settings request');
         writes.push({ ...posted });
         if (fail) throw new Error('保存失败');
+        if (posted.expectedRevision !== saved.revision) throw new Error('版本冲突。');
         const nextAudience = 'audience' in posted && posted.audience && typeof posted.audience === 'object'
           ? { ...(saved.audience as Record<string, unknown>), ...(posted.audience as Record<string, unknown>) }
           : saved.audience;
@@ -385,10 +381,28 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
           audience: nextAudience,
           revision: posted.expectedRevision + 1,
         };
+        const next = parseSetSettings(saved.settings);
+        const paper = freshPaper ?? data.paper;
+        freshPaper = next.codePolicy === 'acm'
+          ? {
+              problems: paper.problems.map((problem) => ({ ...problem, score: null })),
+              stages: null, examPaperQuotas: null,
+              ...(purpose !== 'contest' ? { hintRevision: posted.expectedRevision + 1 } : {}),
+            }
+          : {
+              ...paper, revision: posted.expectedRevision + 1, drawRounds: setDrawRounds(next),
+              drawPools: next.draw.pools, examPaperQuotas: next.draw.quotas,
+            };
       }
       body = saved;
     } else if (path === `/teach/${data.container.type}/${EXAM_ID}`) {
-      body = { ...data, paper: freshPaper ?? data.paper };
+      if (failRead) throw new Error('无法读取最新题单。');
+      body = {
+        ...data,
+        container: { ...data.container, setCodePolicy: parseSetSettings(saved.settings).codePolicy },
+        paper: freshPaper ?? data.paper,
+        legacyAssign: saved.legacyAssign,
+      };
     } else if (path === `/contest/${EXAM_ID}/edit` && purpose !== 'homework') {
       if (init?.method === 'POST') {
         audienceWrites.push(new URLSearchParams(String(init.body)));
@@ -420,7 +434,9 @@ function unifiedFixture(purpose: 'homework' | 'exam' | 'contest', unscheduled = 
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   });
   vi.stubGlobal('fetch', fetchMock);
-  return { data, basic, settings, writes, reload, visibilityReads, audienceWrites, failSave: (value: boolean) => { fail = value; },
+  return { data, basic, settings, writes, clearAssign, reload, visibilityReads, audienceWrites, failSave: (value: boolean) => { fail = value; },
+    failRead: (value: boolean) => { failRead = value; },
+    setLegacyAssign: (groups: string[]) => { data.legacyAssign = groups; saved.legacyAssign = groups; },
     setFreshPaper: (paper: TeachWorkbenchPayload['paper']) => { freshPaper = paper; } };
 }
 
@@ -641,6 +657,77 @@ describe('teach workbench page', () => {
     expect(fixture.writes[0]).toMatchObject({ settings: { codePolicy: 'acm' }, expectedRevision: 3, confirmClearPointsRevision: 3 });
   });
 
+  it('keeps the paper revision separate from clearing a legacy assignment before switching to ACM', async () => {
+    const fixture = unifiedFixture('contest', true);
+    fixture.setLegacyAssign(['旧班级']);
+    fixture.setFreshPaper({ ...fixture.data.paper, target: 40 });
+    fixture.data.paper = { ...fixture.data.paper, problems: fixture.data.paper.problems.slice(0, 1), target: 20, revision: 2 };
+    const { user } = renderWorkbench(fixture.data, 'students');
+    await user.click(await screen.findByRole('button', { name: '一键清空旧分配' }));
+    await user.click(within(await screen.findByRole('dialog', { name: '清空历史旧分配？' })).getByRole('button', { name: '确认清空' }));
+    await waitFor(() => expect(screen.queryByText(/检测到历史旧分配/)).toBeNull());
+    expect(fixture.clearAssign).toHaveBeenCalledTimes(1);
+    expect(fixture.writes).toHaveLength(0);
+    await user.click(tabNamed('设置'));
+    await user.click(await screen.findByRole('tab', { name: '成绩与反馈' }));
+    await user.click(screen.getByRole('combobox', { name: '代码题计分' }));
+    await user.click(await screen.findByRole('option', { name: 'ACM' }));
+    const dialog = await screen.findByRole('dialog', { name: '切换到 ACM 计分？' });
+    expect(dialog).toHaveTextContent('2 道题的卷面配分和目标总分 40 分');
+    await user.click(within(dialog).getByRole('button', { name: '切换到 ACM' }));
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    expect(fixture.writes).toEqual([expect.objectContaining({ expectedRevision: 3, confirmClearPointsRevision: 3 })]);
+  });
+
+  it('keeps unsaved student visibility edits when only the legacy assignment is cleared', async () => {
+    const fixture = unifiedFixture('exam', true);
+    fixture.setLegacyAssign(['旧班级']);
+    const { user } = renderWorkbench(fixture.data, 'students');
+    const difficulty = await screen.findByRole<HTMLInputElement>('switch', { name: '显示题目难度' });
+    const wasVisible = difficulty.checked;
+    await user.click(difficulty);
+    await user.click(screen.getByRole('button', { name: '一键清空旧分配' }));
+    await user.click(within(await screen.findByRole('dialog', { name: '清空历史旧分配？' })).getByRole('button', { name: '确认清空' }));
+    await waitFor(() => expect(screen.queryByText(/检测到历史旧分配/)).toBeNull());
+    expect(fixture.writes).toHaveLength(0);
+    expect(difficulty.checked).toBe(!wasVisible);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(fixture.writes[0]).toMatchObject({
+      expectedRevision: 3, settings: { experience: { showDifficulty: !wasVisible } },
+    }));
+  });
+
+  it('removes legacy ACM quotas from exports and the problems tab as soon as repair is confirmed', async () => {
+    const fixture = unifiedFixture('contest', true);
+    const quotas = { programming: 1 };
+    fixture.settings.codePolicy = 'acm';
+    fixture.settings.draw = { enabled: true, quotas, redrawEachRound: true, allowRepeatAcrossRounds: false };
+    fixture.data.container.setCodePolicy = 'acm';
+    fixture.data.paper = {
+      problems: fixture.data.paper.problems.map((problem) => ({ ...problem, score: null })),
+      stages: null, examPaperQuotas: quotas,
+    };
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('button', { name: '关闭随机抽题' }));
+    const dialog = await screen.findByRole('dialog', { name: '关闭草稿中的随机抽题？' });
+    await user.click(within(dialog).getByRole('button', { name: '关闭随机抽题' }));
+    await screen.findByText('所有更改已保存');
+    expect(fixture.writes).toEqual([expect.objectContaining({ expectedRevision: 3, settings: expect.objectContaining({
+      codePolicy: 'acm', draw: expect.objectContaining({ enabled: false }),
+    }) })]);
+    await user.click(screen.getByRole('button', { name: '导出' }));
+    const options = within(await screen.findByRole('dialog', { name: '导出题目集资料' }));
+    const blank = options.getByRole('checkbox', { name: /空白卷/ });
+    await user.click(blank);
+    expect(blank).toBeChecked();
+    expect(options.queryByRole('tab', { name: '正式规则样卷' })).toBeNull();
+    await user.keyboard('{Escape}');
+    await user.click(tabNamed('题目'));
+    expect(await screen.findByText('P101')).toBeVisible();
+    expect(screen.getByText('P102')).toBeVisible();
+    expect(screen.queryByText(/每人抽/)).toBeNull();
+  });
+
   it('refuses ACM while a fixed paper has a withdrawn question', async () => {
     const fixture = unifiedFixture('contest', true);
     fixture.data.paper.problems[0]!.excluded = true;
@@ -665,9 +752,62 @@ describe('teach workbench page', () => {
     fireEvent.change(screen.getByLabelText('允许重新作答次数'), { target: { value: '2' } });
     await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
     await user.click(screen.getByRole('button', { name: '前往题目' }));
-    expect(await screen.findByText('题单 101,102,103')).toBeVisible();
+    expect(await screen.findByText('P103')).toBeVisible();
     expect(screen.queryByText(/还缺/)).toBeNull();
     expect(fixture.reload).not.toHaveBeenCalled();
+  });
+
+  it('rechecks pool capacity on the problems tab after another teacher adds questions following a retake save', async () => {
+    const fixture = unifiedFixture('exam', true);
+    const pool = { id: 'p1', kind: 'programming' as const, name: '数组', count: 1, pids: [101, 102] };
+    fixture.data.paper = { ...fixture.data.paper, drawPools: [pool], drawRounds: 1 };
+    fixture.settings.draw = { enabled: true, pools: [pool], quotas: null, redrawEachRound: true, allowRepeatAcrossRounds: false };
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await user.click(await screen.findByRole('tab', { name: '高级规则' }));
+    fireEvent.change(screen.getByLabelText('允许重新作答次数'), { target: { value: '2' } });
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    expect(fixture.writes[0]).toMatchObject({ expectedRevision: 3, settings: { retake: { extra: 2 } } });
+    fixture.setFreshPaper({
+      ...fixture.data.paper, revision: 5, drawRounds: 3,
+      problems: [...fixture.data.paper.problems, { ...fixture.data.paper.problems[0]!, docId: 103, pid: 'P103', title: '题目 103' }],
+      drawPools: [{ ...pool, pids: [101, 102, 103] }],
+    });
+    await user.click(screen.getByRole('button', { name: '前往题目' }));
+    expect(await screen.findByText('候选 3 道，每人抽 1 道')).toBeVisible();
+    expect(screen.getByText('P103')).toBeVisible();
+    expect(screen.queryByText(/还缺/)).toBeNull();
+    expect(fixture.writes).toHaveLength(1);
+  });
+
+  it('keeps the current tab on a failed paper read and retries without replaying settings', async () => {
+    const fixture = unifiedFixture('exam', true);
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    await screen.findByText('所有更改已保存');
+    fixture.failRead(true);
+    await user.click(tabNamed('题目'));
+    expect(await screen.findByText(/无法读取最新题单/)).toBeVisible();
+    expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
+    fixture.failRead(false);
+    await user.click(tabNamed('题目'));
+    expect(await screen.findByText('P101')).toBeVisible();
+    expect(screen.queryByText(/无法读取最新题单/)).toBeNull();
+    expect(fixture.writes).toHaveLength(0);
+  });
+
+  it('stays on settings if the teacher edits while the problems tab is loading', async () => {
+    const fixture = unifiedFixture('exam', true);
+    const { user } = renderWorkbench(fixture.data, 'settings');
+    const title = await screen.findByRole('textbox', { name: '题目集名称' });
+    let finish!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    await user.click(tabNamed('题目'));
+    fireEvent.change(title, { target: { value: '读取期间的修改' } });
+    await act(async () => finish(new Response(JSON.stringify(fixture.data), { headers: { 'Content-Type': 'application/json' } })));
+    expect(tabNamed('设置')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText(/读取题单期间本页有改动/)).toBeVisible();
+    expect(screen.getByRole('textbox', { name: '题目集名称' })).toHaveValue('读取期间的修改');
+    await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
+    expect(fixture.writes[0]).toMatchObject({ expectedRevision: 3, basic: { title: '读取期间的修改' } });
   });
 
   it('requires a new read when the paper changes again while settings are loading', async () => {
@@ -697,7 +837,7 @@ describe('teach workbench page', () => {
     await user.click(screen.getByRole('switch', { name: '每轮重新抽题' }));
     await screen.findByText('所有更改已保存', {}, { timeout: 2500 });
     await user.click(screen.getByRole('button', { name: '前往题目' }));
-    expect(await screen.findByText('页签-题目')).toBeVisible();
+    expect(await screen.findByText('候选 2 道，每人抽 1 道')).toBeVisible();
     expect(screen.queryByText(/还缺/)).toBeNull();
     expect(fixture.reload).not.toHaveBeenCalled();
   });

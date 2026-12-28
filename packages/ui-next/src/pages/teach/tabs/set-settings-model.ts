@@ -1,7 +1,7 @@
-import { currentDeadlineTerms, parseSetSettings, type SetDeadlineTerms, type SetSettings } from '@hydrooj/common';
+import { currentDeadlineTerms, examPaperQuotasEqual, parseSetSettings, type SetDeadlineTerms, type SetSettings } from '@hydrooj/common';
 import { parseGroupRefOptions, type GroupRefOption } from '@/components/teach/group-ref-picker';
 import { getJson } from '../api';
-import { parseTeachWorkbenchPayload } from '../model';
+import { parseTeachWorkbenchPayload, type TeachWorkbenchPayload } from '../model';
 
 export const CONTEST_DEFAULTS = {
   allowVirtual: true,
@@ -62,10 +62,35 @@ export interface SettingsResponse {
   legacyAssign: string[];
 }
 
+export interface SavedSettings extends SettingsResponse {
+  expectedRevision: number;
+}
+
+export function parseSavedSettings(raw: unknown, expectedRevision: number): SavedSettings {
+  const result = parseResponse(raw);
+  if (result.revision !== expectedRevision + 1) throw new Error('服务器返回的设置版本与本次保存不符，请重新读取设置。');
+  return { ...result, expectedRevision };
+}
+
+export function matchesWorkbenchSettings({ container, paper }: TeachWorkbenchPayload, { revision, settings }: SettingsResponse) {
+  if (container.setCodePolicy !== settings.codePolicy) return false;
+  if (settings.codePolicy !== 'acm') return paper.revision === revision;
+  // ACM has no points revision. Exams and homework carry the settings revision for hint edits.
+  return (paper.hintRevision === undefined || paper.hintRevision === revision)
+    && examPaperQuotasEqual(paper.examPaperQuotas, settings.draw.quotas);
+}
+
 export async function readCurrentWorkbench(type: string, id: string, settings?: SettingsResponse) {
-  const latest = parseTeachWorkbenchPayload(await getJson(`/teach/${type}/${id}`, '无法读取最新题单。'));
+  const raw = await getJson(`/teach/${type}/${id}`, '无法读取最新题单。');
+  let latest: TeachWorkbenchPayload;
+  try {
+    latest = parseTeachWorkbenchPayload(raw);
+  } catch (cause) {
+    console.error('Invalid teach workbench response', { type, id, cause });
+    throw new Error('最新题单数据无效，请重新读取。', { cause });
+  }
   if (latest.container.type !== type || latest.container.id !== id) throw new Error('题目集已变化，请重新打开工作台。');
-  if (settings && (latest.paper.revision !== settings.revision || latest.container.setCodePolicy !== settings.settings.codePolicy)) {
+  if (settings && !matchesWorkbenchSettings(latest, settings)) {
     throw new Error('读取期间题单再次变化，请重新读取设置。');
   }
   return latest;

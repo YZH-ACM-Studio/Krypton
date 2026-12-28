@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, it } from 'node:test';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, projectStudentContestTdoc } from '@hydrooj/common';
+import { createDraftConfig, projectStudentContestTdoc, setDrawRounds, setDrawShortages } from '@hydrooj/common';
 import { ValidationError } from '../src/error';
 import type { Tdoc } from '../src/interface';
 import { copiedHintOverrides, hintOverrideFor, planFormHintOverrides, planHintOverrides } from '../src/lib/set-hint-overrides';
@@ -110,6 +110,52 @@ it('allows a withdrawal and replacement or lower draw quota in the same edit', a
 });
 
 const arrayPool = { id: 'arrays', name: '数组', kind: 'programming' as const, pids: [2, 3], count: 1 };
+
+it('refuses to acknowledge a stale paper after settings alone change the draw shortage', async () => {
+    doc.setConfig.publication = 'draft';
+    doc.setConfig.settings.draw = { ...doc.setConfig.settings.draw, enabled: true, pools: [arrayPool], allowRepeatAcrossRounds: false };
+    const settings = doc.setConfig.settings;
+    const request = { ...edit, points: { ...edit.points, 3: 60 }, pools: [arrayPool] };
+    doc.setPoints = { 1: { rawMax: 10, points: 2 }, 2: { rawMax: 100, points: 60 }, 3: { rawMax: 100, points: 60 } };
+    const kinds = new Map(doc.pids.map((pid) => [pid, 'programming' as const]));
+    assert.deepEqual(setDrawShortages(settings, doc.pids, kinds), []);
+    doc.setConfig = planSetSettingsUpdate(doc.setConfig, { ...settings, retake: { ...settings.retake, extra: 2 } }, 0, edit.revision).setConfig;
+    assert.equal(setDrawShortages(doc.setConfig.settings, doc.pids, kinds)[0]?.missing, 1);
+    const submit = (fields: object) => planForm(doc, doc.pids, undefined, JSON.stringify({ ...request, ...fields }), 17);
+    const stale = (error: unknown) => error instanceof ValidationError && /试卷已被修改/.test(error.params[2]);
+    await assert.rejects(submit({}), stale);
+    await assert.rejects(submit({ drawRounds: setDrawRounds(doc.setConfig.settings) }), stale);
+    doc.statusRecalcToken = 'settings-recalc';
+    await assert.rejects(submit({ drawRounds: setDrawRounds(settings) }), stale);
+    await assert.rejects(submit({}), stale);
+    const fresh = await submit({ revision: doc.setConfig.revision, drawRounds: setDrawRounds(doc.setConfig.settings) });
+    assert.equal(fresh.revision, doc.setConfig.revision);
+});
+
+it('allows only the exact preceding paper to retry unfinished recalculation at the same draw count', async () => {
+    doc = { ...doc, rule: 'contest', setConfig: { ...createDraftConfig('exam'), revision: 5 } };
+    edit.revision = doc.setConfig.revision;
+    doc.setConfig.settings.draw = { ...doc.setConfig.settings.draw, enabled: true, pools: [arrayPool], allowRepeatAcrossRounds: false };
+    doc.setConfig.settings.retake.extra = 2;
+    const request = { ...edit, points: { ...edit.points, 3: 60 }, pools: [arrayPool], drawRounds: setDrawRounds(doc.setConfig.settings) };
+    const submit = (fields: object = {}) => planForm(doc, doc.pids, undefined, JSON.stringify({ ...request, ...fields }), 17);
+    const committed = await submit();
+    assert.ok(committed.patch?.statusRecalcToken);
+    doc = { ...doc, ...committed.patch };
+    const retry = await submit();
+    assert.equal(retry.revision, edit.revision + 1);
+    assert.deepEqual(retry.changedPids, doc.pids);
+    assert.equal(retry.needsRecalc, true);
+    await assert.rejects(submit({ target: 100 }), ValidationError);
+    await assert.rejects(submit({ revision: edit.revision - 1 }), ValidationError);
+    await assert.rejects(submit({ drawRounds: 1 }), ValidationError);
+    delete doc.statusRecalcToken;
+    await assert.rejects(submit(), ValidationError);
+    doc.autoHidePendingPids = [2];
+    const visibility = await submit();
+    assert.equal(visibility.revision, retry.revision);
+    assert.equal(visibility.needsRecalc, false);
+});
 
 it('lets the composer repair a mixed-score draft after a historical policy change removed its marks', async () => {
     doc.setConfig.publication = 'draft';

@@ -497,11 +497,12 @@ export function assignPool(state: PaperState, ids: readonly number[], poolId: st
     const pids = pool.pids.filter((pid) => !moving.has(pid));
     return { ...pool, pids: pool === target ? [...pids, ...moving] : pids };
   });
-  const first = target?.pids.find((pid) => state.items.some((item) => item.docId === pid));
-  const score = first !== undefined ? requireItem(state, first).score : items[0]?.score;
+  // 只有目标池原有候选题同分时，移入的题目才能沿用该分值。
+  const members = new Set(target?.pids);
+  const score = target ? uniformNumericScore(state.items.filter((item) => members.has(item.docId))) : null;
   const remaining = state.items.filter((item) => !moving.has(item.docId));
   const index = remaining.findIndex((item) => item.docId === beforeDocId);
-  const placed = items.map((item) => target && score != null ? { ...item, score } : item);
+  const placed = items.map((item) => score !== null && !members.has(item.docId) ? { ...item, score } : item);
   remaining.splice(index < 0 ? remaining.length : index, 0, ...placed);
   return finish({ ...state, pools }, remaining);
 }

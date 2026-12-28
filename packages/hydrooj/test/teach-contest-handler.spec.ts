@@ -23,6 +23,8 @@ interface ProblemRow {
     pid: string;
     title: string;
     problemKind?: string;
+    lockHidden?: boolean;
+    publishDenied?: boolean;
 }
 
 interface ErrorView {
@@ -54,6 +56,7 @@ interface Editor {
         score: Record<string, number>;
         hintOverrides?: Record<number, 'on' | 'off'>;
         examPassScore?: number;
+        examPaperQuotas?: { programming?: number };
         _code?: string;
         setConfig?: SetConfig;
         setPoints?: Record<number, { points: number; rawMax: number }>;
@@ -81,14 +84,18 @@ const adds: unknown[][] = [];
 const clearedTeamBatches: Array<[string, string]> = [];
 let contestModule: {
     ContestEditHandler: new () => Editor;
+    runContestScheduleTask: (task: unknown) => Promise<void>;
     contestCanUnrank: (doc: Editor['tdoc'], status: { attend?: number } | null, mode: 'browser' | 'client' | 'preview') => boolean;
 };
-let ContestManagementHandler: new () => Editor & { postSetScores: (domainId: string, pids: number[], score: number) => Promise<void> };
+let ContestManagementHandler: new () => Editor & {
+    postSetScore: (domainId: string, pid: number, score: number, version?: string) => Promise<void>;
+    postSetScores: (domainId: string, pids: number[], score: number, version?: string) => Promise<void>;
+};
 let currentEditorDoc: Editor['tdoc'] | null = null;
 const recalcCalls: Array<{ kind: 'legacy' | 'configured'; pids?: readonly number[]; revision?: number }> = [];
 let failRecalc = false;
-let failHide = false;
-let failUnhide = false;
+let failHide: boolean | number = false;
+let failUnhide: boolean | number = false;
 const visibilityWrites: Array<{ pid: number; hidden: boolean }> = [];
 
 function errorView(error: unknown): ErrorView {
@@ -153,12 +160,35 @@ const documentStub = {
     TYPE_PROBLEM: 10,
     TYPE_CONTEST: 30,
     getMulti,
-    async set() {
-        return undefined;
+    async set(_domainId: string, _docType: number, _tid: string, patch: Partial<Editor['tdoc']>) {
+        if (currentEditorDoc) Object.assign(currentEditorDoc, patch);
     },
     coll: {
-        async findOneAndUpdate() {
-            return { docId: 'contest' };
+        async findOne() {
+            return null;
+        },
+        async updateOne(
+            query: { domainId: string; docType: number; docId: string; autoHidePendingPids: number[]; autoHideProblemPids: number[] },
+            update: { $set: Partial<Editor['tdoc']> },
+        ) {
+            if (!currentEditorDoc || query.domainId !== currentEditorDoc.domainId || query.docType !== documentStub.TYPE_CONTEST
+                || query.docId !== currentEditorDoc.docId || query.autoHidePendingPids.join() !== currentEditorDoc.autoHidePendingPids?.join()
+                || query.autoHideProblemPids.join() !== currentEditorDoc.autoHideProblemPids?.join()) {
+                return { matchedCount: 0 };
+            }
+            Object.assign(currentEditorDoc, update.$set);
+            return { matchedCount: 1 };
+        },
+        async findOneAndUpdate(
+            query: { domainId: string; docType: number; docId: string; statusRecalcToken: string },
+            update: { $unset: { statusRecalcToken: string } },
+        ) {
+            if (!currentEditorDoc || query.domainId !== currentEditorDoc.domainId || query.docType !== documentStub.TYPE_CONTEST
+                || query.docId !== currentEditorDoc.docId || !query.statusRecalcToken || query.statusRecalcToken !== currentEditorDoc.statusRecalcToken) {
+                return null;
+            }
+            if (update.$unset.statusRecalcToken === '') delete currentEditorDoc.statusRecalcToken;
+            return currentEditorDoc;
         },
     },
     default: undefined as unknown,
@@ -195,6 +225,7 @@ const contestStub = {
     async edit(...args: unknown[]) {
         edits.push(args.map((arg, index) => (index === 2 ? copyPayload(arg) : arg)));
         if (currentEditorDoc) Object.assign(currentEditorDoc, args[2]);
+        return currentEditorDoc;
     },
     async add(...args: unknown[]) {
         adds.push(args.map((arg, index) => (index === 9 ? copyPayload(arg) : arg)));
@@ -206,7 +237,6 @@ const contestStub = {
     async recalcStatus() {
         recalcCalls.push({ kind: 'legacy' });
         if (failRecalc) throw new Error('recalc fixture failure');
-        if (currentEditorDoc) delete currentEditorDoc.statusRecalcToken;
     },
     async recalcConfiguredSet(doc: Editor['tdoc'], pids: readonly number[] = doc.pids) {
         recalcCalls.push({ kind: 'configured', pids: [...pids], revision: doc.setConfig?.revision });
@@ -235,18 +265,18 @@ const problemStub = {
         return Object.fromEntries(pids.flatMap((pid) => problemRows.has(pid) ? [[pid, { ...problemRows.get(pid), config: { maxScore: 100 } }]] : []));
     },
     async editAuthorized(_domainId: string, pid: number, patch: { hidden: boolean }) {
-        if (failHide) throw new Error('fixture hide failure');
+        if (failHide === true || failHide === pid) throw new Error('fixture hide failure');
         visibilityWrites.push({ pid, hidden: patch.hidden });
     },
     async edit(_domainId: string, pid: number, patch: { hidden: boolean }) {
-        if (failUnhide) throw new Error('fixture unhide failure');
+        if (failUnhide === true || failUnhide === pid) throw new Error('fixture unhide failure');
         visibilityWrites.push({ pid, hidden: patch.hidden });
     },
     async get(_domainId: string, pid: number) {
         return problemRows.get(pid) ?? null;
     },
-    canPublishProblem() {
-        return true;
+    canPublishProblem(_user: unknown, problem: ProblemRow) {
+        return !problem.publishDenied;
     },
     default: undefined as unknown,
 };
@@ -325,7 +355,8 @@ scheduleStub.default = scheduleStub;
 
 const recordStub = {
     __esModule: true as const,
-    coll: { countDocuments: async () => 0 },
+    stat: async () => ({ total: 0, accepted: 0, participants: 0 }),
+    coll: { countDocuments: async () => 0, aggregate: () => ({ toArray: async () => [] }) },
     updateMulti: async () => undefined,
     default: undefined as unknown,
 };
@@ -342,6 +373,9 @@ storageStub.default = storageStub;
 
 const userStub = {
     __esModule: true as const,
+    async getById(_domainId: string, uid: number) {
+        return { _id: uid };
+    },
     async getList() {
         return {};
     },
@@ -380,6 +414,10 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     const fromContest = isFile(parent, contestPath);
     const fromKind = isFile(parent, kindGuardPath);
     if ((fromContest || fromKind) && (request === '../model/document' || request === './document')) return documentStub;
+    if (request === '../service/student-directory'
+        && (fromContest || parent?.filename.endsWith('/lib/user-group-attach.ts') || parent?.filename.endsWith('/lib/staff-school-scope.ts'))) {
+        return { studentDirectory: () => ({ listUserGroups: async () => [], listSchools: async () => [], findStudentByUserId: async () => null }) };
+    }
     if (!fromContest) return originalLoad.call(this, request, parent, isMain);
     if (request === '../model/builtin') return originalLoad.call(this, request, parent, isMain);
     if (request === '../context') return { Context: class ContextStub {}, Service: class ServiceStub {} };
@@ -448,6 +486,17 @@ function makeEditor(rule: string, pids: number[]): Editor {
         }
     };
     return handler;
+}
+
+function manageScores(editor: Editor) {
+    const response: Editor['response'] = { body: {} };
+    return Object.assign(new ContestManagementHandler(), editor, {
+        tdoc: { ...editor.tdoc },
+        response,
+        back(body?: Record<string, unknown>) {
+            if (body) response.body = body;
+        },
+    });
 }
 
 function savePaper(handler: Editor, pids: number[], points = Object.fromEntries(pids.map((pid) => [pid, 100]))) {
@@ -871,11 +920,149 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
     });
 
     it('recalculates legacy scores through the legacy status path', async () => {
-        const handler = Object.assign(new ContestManagementHandler(), makeEditor('exam', [5]), { back() {} });
-        await handler.postSetScores('forged-domain', [5], 30);
+        const handler = manageScores(makeEditor('exam', [5]));
+        await handler.postSetScores('forged-domain', [5], 30, legacyPaperVersion(handler.tdoc));
         expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
         expect(currentEditorDoc?.score[5]).to.equal(30);
         expect(currentEditorDoc).not.to.have.property('setConfig');
+    });
+
+    it('binds legacy management scores to the displayed paper and returns a new version after each save', async () => {
+        const editor = makeEditor('oi', [5, 6]);
+        const manage = manageScores(editor);
+        await manage.get('system', 'contest');
+        const version = legacyPaperVersion(editor.tdoc);
+        expect(manage.response.body.legacyPaperVersion).to.equal(version);
+        await manage.postSetScore('system', 5, 10, version);
+        const saved = legacyPaperVersion(editor.tdoc);
+        expect(manage.response.body.legacyPaperVersion).to.equal(saved).and.not.equal(version);
+        await manage.postSetScore('system', 6, 25, saved);
+        expect(currentEditorDoc?.score).to.deep.equal({ 5: 10, 6: 25 });
+        expect(manage.response.body.legacyPaperVersion).to.equal(legacyPaperVersion(editor.tdoc)).and.not.equal(saved);
+    });
+
+    it('returns the legacy OI version for edits and resumes the next save from the committed paper', async () => {
+        const editor = makeEditor('oi', [5]);
+        editor.user.hasPerm = () => true;
+        await editor.get('system', 'contest');
+        const original = legacyPaperVersion(editor.tdoc);
+        expect(editor.response.body.legacyPaperVersion).to.equal(original);
+        const submit = (expected: unknown, points: number) => editor.postUpdate(
+            ...postUpdateArgs('oi', '5', JSON.stringify({ 5: points })), false, undefined, expected,
+        );
+        await submit(original, 30);
+        const first = editor.response.body.legacyPaperVersion;
+        expect(first).to.equal(legacyPaperVersion(editor.tdoc)).and.not.equal(original);
+        await submit(first, 40);
+        expect(editor.response.body.legacyPaperVersion).to.equal(legacyPaperVersion(editor.tdoc)).and.not.equal(first);
+        expect(currentEditorDoc?.score).to.deep.equal({ 5: 40 });
+    });
+
+    it('rechecks a prepared legacy OI form after management changed a score before the write boundary', async () => {
+        const editor = makeEditor('oi', [5]);
+        const prepared = { ...editor.tdoc };
+        const version = legacyPaperVersion(prepared);
+        await manageScores(editor).postSetScore('system', 5, 45, version);
+        Object.assign(editor, { tdoc: prepared, args: { legacyPaperVersion: version } });
+        const failure = await editor.postUpdate(...postUpdateArgs('oi', '5', '{"5":30}'), false, undefined, version).then(() => null, errorView);
+        expect(failure?.field).to.equal('legacyPaperVersion');
+        expect(currentEditorDoc?.score).to.deep.equal({ 5: 45 });
+        expect(edits).to.have.length(1);
+    });
+
+    it('does not confirm a legacy OI version after the recalculation token has changed', async (t) => {
+        const editor = makeEditor('oi', [5]);
+        const version = legacyPaperVersion(editor.tdoc);
+        t.mock.method(documentStub.coll, 'findOneAndUpdate', async () => {
+            editor.tdoc.statusRecalcToken = 'newer-save';
+            return null;
+        });
+        const failure = await editor.postUpdate(...postUpdateArgs('oi', '5', '{"5":30}'), false, undefined, version).then(() => null, errorView);
+        expect(failure?.text).to.include('刷新');
+        expect(editor.response.body.legacyPaperVersion).to.equal(undefined);
+        expect(editor.tdoc.statusRecalcToken).to.equal('newer-save');
+        expect(editor.tdoc.score).to.deep.equal({ 5: 30 });
+    });
+
+    for (const batch of [false, true]) {
+        it(`rejects stale and unversioned legacy management ${batch ? 'batch' : 'single'} scores after a composer save`, async () => {
+            const editor = makeEditor('exam', [5, 6]);
+            const manage = manageScores(editor);
+            const version = legacyPaperVersion(manage.tdoc);
+            for (const pid of [5, 6]) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Code', problemKind: 'programming' });
+            await editor.postUpdateProblems('system', 'contest', '5,6', undefined,
+                JSON.stringify({ version, scores: { 5: 35, 6: 65 }, quotas: null }), '{}');
+            const submit = (expected?: string) => batch
+                ? manage.postSetScores('system', [5, 6], 20, expected)
+                : manage.postSetScore('system', 5, 20, expected);
+            for (const expected of [version, undefined]) {
+                const failure = await submit(expected).then(() => null, errorView);
+                expect(failure?.field).to.equal('legacyPaperVersion');
+                expect(failure?.text).to.include('刷新');
+            }
+            expect(editor.tdoc.score).to.deep.equal({ 5: 35, 6: 65 });
+            expect(edits).to.have.length(1);
+            expect(recalcCalls).to.have.length(1);
+            await submit(legacyPaperVersion(editor.tdoc));
+            expect(editor.tdoc.score).to.deep.equal({ 5: 20, 6: batch ? 20 : 65 });
+        });
+    }
+
+    it('checks uniform drawn scores and the pass line in legacy management and the composer', async () => {
+        const editor = makeEditor('exam', [5, 6, 7]);
+        editor.tdoc.examPaperQuotas = { programming: 1 };
+        for (const pid of [5, 6, 7]) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Q', problemKind: pid === 7 ? 'single' : 'programming' });
+        const manage = manageScores(editor);
+        const version = legacyPaperVersion(editor.tdoc);
+        const single = await manage.postSetScore('system', 5, 40, version).then(() => null, errorView);
+        expect(single?.field).to.equal('problemScores');
+        const mixed = await editor.postUpdateProblems('system', 'contest', '5,6,7', undefined,
+            JSON.stringify({ version, scores: { 5: 40, 6: 50, 7: 5 }, quotas: { programming: 1 } }), '{}').then(() => null, errorView);
+        expect(mixed?.field).to.equal('problemScores');
+        editor.tdoc.examPassScore = 50;
+        const batch = await manage.postSetScores('system', [5, 6], 40, version).then(() => null, errorView);
+        expect(batch?.field).to.equal('examPassScore');
+        expect(edits).to.have.length(0);
+        await manage.postSetScores('system', [5, 6], 50, version);
+        expect(editor.tdoc.score).to.deep.equal({ 5: 50, 6: 50, 7: 100 });
+    });
+
+    it('retries legacy management recalculation only for the already saved scores without rewriting the paper', async () => {
+        const editor = makeEditor('exam', [5]);
+        const manage = manageScores(editor);
+        const version = legacyPaperVersion(manage.tdoc);
+        failRecalc = true;
+        const failure = await manage.postSetScore('system', 5, 40, version).then(() => null, (error: Error) => error);
+        expect(failure?.message).to.equal('recalc fixture failure');
+        expect(editor.tdoc.statusRecalcToken).to.be.a('string');
+        failRecalc = false;
+        expect((await manage.postSetScore('system', 5, 30, version).then(() => null, errorView))?.field).to.equal('legacyPaperVersion');
+        await manage.postSetScore('system', 5, 40, version);
+        expect(edits).to.have.length(1);
+        expect(recalcCalls).to.have.length(2);
+        expect(editor.tdoc.statusRecalcToken).to.equal(undefined);
+        expect(manage.response.body.legacyPaperVersion).to.equal(legacyPaperVersion(editor.tdoc));
+    });
+
+    it('rejects a pending legacy management replay when another teacher changed only the hints', async () => {
+        const editor = makeEditor('exam', [5]);
+        const manage = manageScores(editor);
+        const version = legacyPaperVersion(editor.tdoc);
+        problemRows.set(5, { docId: 5, pid: 'P5', title: 'Code', problemKind: 'programming' });
+        failRecalc = true;
+        const failure = await manage.postSetScore('system', 5, 40, version).then(() => null, (error: Error) => error);
+        expect(failure?.message).to.equal('recalc fixture failure');
+        failRecalc = false;
+        await editor.postUpdateProblems('system', 'contest', '5', undefined,
+            JSON.stringify({ version: legacyPaperVersion(editor.tdoc), scores: { 5: 40 }, quotas: null }), '{"5":"off"}');
+        const replay = await manage.postSetScore('system', 5, 40, version).then(() => null, errorView);
+        expect(replay?.field).to.equal('legacyPaperVersion');
+        expect(recalcCalls).to.have.length(1);
+        expect(editor.tdoc.statusRecalcToken).to.be.a('string');
+        await manage.postSetScore('system', 5, 40, legacyPaperVersion(editor.tdoc));
+        expect(editor.tdoc.statusRecalcToken).to.equal(undefined);
+        expect(editor.tdoc.hintOverrides).to.deep.equal({ 5: 'off' });
+        expect(edits).to.have.length(2);
     });
 
     it('rejects invalid audience before persisting scores or advancing revision', async () => {
@@ -1071,6 +1258,133 @@ describe('contest handler scores and kind guard', { concurrency: false }, () => 
 });
 
 describe('legacy paper retry', { concurrency: false }, () => {
+    function prepareAutoHidePaper(from: number[], to: number[]) {
+        const handler = makeEditor('exam', from);
+        handler.tdoc.autoHide = true;
+        handler.tdoc.autoHideProblemPids = [...from];
+        for (const pid of [...from, ...to]) problemRows.set(pid, { docId: pid, pid: `P${pid}`, title: 'Code', problemKind: 'programming' });
+        const version = legacyPaperVersion(handler.tdoc);
+        const saveAgain = () => handler.postUpdateProblems('system', 'contest', to.join(','), undefined,
+            JSON.stringify({ version, scores: Object.fromEntries(to.map((pid) => [pid, 100])), quotas: null }), '{}');
+        return { handler, saveAgain };
+    }
+
+    it('resumes a mixed paper edit after each failure without requiring rights to completed problems', async (t) => {
+        const { handler, saveAgain } = prepareAutoHidePaper([5, 6, 9], [9, 7, 8]);
+        const scheduled: number[][] = [];
+        t.mock.method(scheduleStub, 'add', async (task: { pids: number[] }) => {
+            scheduled.push(task.pids);
+            return 'schedule-id';
+        });
+        failUnhide = 6;
+        expect((await saveAgain().then(() => null, errorView))?.text).to.equal('fixture unhide failure');
+        expect(visibilityWrites).to.deep.equal([{ pid: 5, hidden: false }]);
+        problemRows.get(5)!.publishDenied = true;
+        failUnhide = false;
+        failHide = 8;
+        expect((await saveAgain().then(() => null, errorView))?.text).to.equal('fixture hide failure');
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([9, 7, 8]);
+        expect(handler.tdoc.autoHidePendingPids).to.deep.equal([8]);
+        expect(recalcCalls).to.have.length(0);
+        problemRows.get(6)!.publishDenied = true;
+        problemRows.get(7)!.publishDenied = true;
+        failHide = false;
+        await saveAgain();
+        expect(visibilityWrites).to.deep.equal([
+            { pid: 5, hidden: false }, { pid: 6, hidden: false }, { pid: 7, hidden: true }, { pid: 8, hidden: true },
+        ]);
+        expect(scheduled.length).to.be.greaterThan(0);
+        for (const targets of scheduled) expect(targets).to.deep.equal([9, 7, 8]);
+        expect(handler.tdoc.autoHidePendingPids).to.deep.equal([]);
+        expect(handler.tdoc.statusRecalcToken).to.equal(undefined);
+        expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
+    });
+
+    it('excludes released problems from a stale worker task even when the next removal failed', async () => {
+        const { handler, saveAgain } = prepareAutoHidePaper([5, 6, 9], [9]);
+        failUnhide = 6;
+        expect((await saveAgain().then(() => null, errorView))?.text).to.equal('fixture unhide failure');
+        failUnhide = false;
+        handler.tdoc.endAt = new Date(0);
+        await contestModule.runContestScheduleTask({ domainId: 'system', tid: 'contest', operation: ['unhide'], pids: [5, 6, 9] });
+        expect(visibilityWrites.map(({ pid }) => pid)).to.deep.equal([5, 6, 9]);
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([]);
+        await saveAgain();
+        expect(visibilityWrites).to.have.length(3);
+        expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
+    });
+
+    it('resumes older paper removals recorded only in the tracked set', async () => {
+        const { handler, saveAgain } = prepareAutoHidePaper([6, 9], [9]);
+        handler.tdoc.pids = [9];
+        handler.tdoc.autoHidePendingPids = [];
+        handler.tdoc.statusRecalcToken = 'pending-recalculation';
+        await saveAgain();
+        expect(visibilityWrites).to.deep.equal([{ pid: 6, hidden: false }]);
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([9]);
+        expect(handler.tdoc.autoHidePendingPids).to.deep.equal([]);
+        expect(edits.some((edit) => Object.hasOwn(edit[2] as object, 'pids'))).to.equal(false);
+        expect(recalcCalls).to.deep.equal([{ kind: 'legacy' }]);
+    });
+
+    it('retries only unfinished releases after expiry and respects a newly locked problem', async () => {
+        const { handler, saveAgain } = prepareAutoHidePaper([5, 6, 9], [9]);
+        handler.tdoc.endAt = new Date(0);
+        failUnhide = 6;
+        expect((await saveAgain().then(() => null, errorView))?.text).to.equal('fixture unhide failure');
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([6, 9]);
+        expect(handler.tdoc.autoHidePendingPids).to.deep.equal([6, 9]);
+        failUnhide = false;
+        problemRows.get(6)!.lockHidden = true;
+        await saveAgain();
+        expect(visibilityWrites.map(({ pid }) => pid)).to.deep.equal([5, 9]);
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([]);
+        expect(handler.tdoc.autoHidePendingPids).to.deep.equal([]);
+    });
+
+    it('leaves a removed problem hidden when another exam claims it before the retry', async (t) => {
+        const { handler, saveAgain } = prepareAutoHidePaper([5, 6, 9], [9]);
+        failUnhide = 6;
+        expect((await saveAgain().then(() => null, errorView))?.text).to.equal('fixture unhide failure');
+        failUnhide = false;
+        t.mock.method(documentStub.coll, 'findOne', async (query: {
+            domainId: string; docType: number; docId: { $ne: string }; pids: number; autoHide: boolean; endAt: { $gt: Date };
+        }) => {
+            expect(query.domainId).to.equal('system');
+            expect(query.docType).to.equal(documentStub.TYPE_CONTEST);
+            expect(query.docId.$ne).to.equal('contest');
+            expect(query.autoHide).to.equal(true);
+            expect(query.endAt.$gt).to.be.instanceOf(Date);
+            return query.pids === 6 ? { docId: 'other-exam' } : null;
+        });
+        await saveAgain();
+        expect(visibilityWrites).to.deep.equal([{ pid: 5, hidden: false }]);
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([9]);
+        expect(handler.tdoc.autoHidePendingPids).to.deep.equal([]);
+    });
+
+    it('stops paper recovery when the acknowledgement of one release no longer matches', async (t) => {
+        const { handler, saveAgain } = prepareAutoHidePaper([5, 6, 9], [9]);
+        t.mock.method(documentStub.coll, 'updateOne', async () => ({ matchedCount: 0 }));
+        expect((await saveAgain().then(() => null, errorView))?.field).to.equal('autoHide');
+        expect(visibilityWrites).to.deep.equal([{ pid: 5, hidden: false }]);
+        expect(recalcCalls).to.have.length(0);
+        expect(handler.response.body.legacyPaperVersion).to.equal(undefined);
+    });
+
+    it('keeps an untracked retained problem outside the automatic release scope', async () => {
+        const { handler, saveAgain } = prepareAutoHidePaper([5, 9], [9, 7]);
+        handler.tdoc.autoHideProblemPids = [5];
+        problemRows.get(9)!.publishDenied = true;
+        await saveAgain();
+        expect(handler.tdoc.autoHideProblemPids).to.deep.equal([7]);
+        handler.tdoc.endAt = new Date(0);
+        await contestModule.runContestScheduleTask({ domainId: 'system', tid: 'contest', operation: ['unhide'], pids: [5, 9] });
+        expect(visibilityWrites).to.deep.equal([
+            { pid: 5, hidden: false }, { pid: 7, hidden: true }, { pid: 7, hidden: false },
+        ]);
+    });
+
     it('requires acknowledgement of the same recalculation before reporting success', async (t) => {
         const handler = makeEditor('exam', [5]);
         const version = legacyPaperVersion(handler.tdoc);

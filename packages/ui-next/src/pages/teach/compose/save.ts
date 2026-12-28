@@ -27,7 +27,12 @@ const PAPER_BLOCKED = '试卷还有问题没解决，不能保存';
 
 function contestState(state: ContestFormState, current: PaperState): ContestFormState {
   const { rule } = state;
-  if (state.setCodePolicy !== current.setCodePolicy) throw new Error('题目集设置已变更，请刷新后重新组卷。');
+  if (state.setCodePolicy !== current.setCodePolicy || (state.setCodePolicy === undefined && rule !== current.rule)) {
+    throw new Error('题目集设置已变更，请刷新后重新组卷。');
+  }
+  if (state.setCodePolicy === undefined && (!current.legacyPaperVersion || state.legacyPaperVersion !== current.legacyPaperVersion)) {
+    throw new Error('试卷已被修改，请刷新后重新组卷。');
+  }
   return {
     ...state,
     pids: paperPids(current),
@@ -77,6 +82,7 @@ async function savePaperPoints(path: string, paper: PaperState): Promise<number>
   const syncRawMax = paper.items.filter((item) => item.syncRawMax).map((item) => item.docId);
   const edit = {
     revision: paper.revision, target: paper.target ?? null, points: paperScores(paper),
+    ...(paper.draw ? { drawRounds: paper.drawRounds ?? 1 } : {}),
     ...(paper.hintEditor ? { hintOverrides: paperHintOverrides(paper) } : {}),
     excluded: paper.items.filter((item) => item.excluded).map((item) => item.docId), quotas: paperQuotas(paper),
     ...(paper.pools !== undefined ? { pools: paper.draw ? paper.pools : null } : {}),
@@ -88,6 +94,7 @@ async function savePaperPoints(path: string, paper: PaperState): Promise<number>
     const preview = result.confirmation;
     if (preview === undefined) {
       if (typeof result.revision !== 'number' || !Number.isSafeInteger(result.revision)) throw new Error('服务器没有返回试卷版本。');
+      if (result.revision !== paper.revision && result.revision !== paper.revision + 1) throw new Error('试卷已被修改，请刷新后再保存。');
       return result.revision;
     }
     if (!preview || typeof preview !== 'object' || !('fingerprint' in preview) || typeof preview.fingerprint !== 'string'
@@ -118,7 +125,10 @@ async function saveLegacyPaper(path: string, paper: PaperState): Promise<LegacyP
     paperEdit: JSON.stringify({ version: paper.legacyPaperVersion, scores: paperScores(paper), quotas: paperQuotas(paper) }),
     hintOverrides: JSON.stringify(paperHintOverrides(paper)),
   });
-  const result = await postForm(path, body, SAVE_FAILED);
+  return readLegacyPaperSave(await postForm(path, body, SAVE_FAILED));
+}
+
+function readLegacyPaperSave(result: Record<string, unknown>): LegacyPaperSave {
   if (typeof result.legacyPaperVersion !== 'string' || !result.legacyPaperVersion) throw new Error('服务器没有返回试卷版本。');
   if (result.legacyPaperPending !== undefined && typeof result.legacyPaperPending !== 'boolean') throw new Error('服务器返回的保存状态无效。');
   return { version: result.legacyPaperVersion, pending: result.legacyPaperPending === true };
@@ -141,6 +151,7 @@ export async function saveComposition(args: { type: TeachType; id: string; curre
     }
   }
   const result = await postForm(path, body, SAVE_FAILED);
+  if (current.setCodePolicy === undefined && (type === 'oi' || type === 'acm')) return readLegacyPaperSave(result);
   if (current.hintEditor && current.setCodePolicy === 'acm') {
     if (typeof result.revision !== 'number' || !Number.isSafeInteger(result.revision)) throw new Error('服务器没有返回试卷版本。');
     return result.revision;

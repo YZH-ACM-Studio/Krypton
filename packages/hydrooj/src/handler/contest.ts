@@ -71,7 +71,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
-import { assertLegacySettingsPaper, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit } from '../lib/legacy-paper-edit';
+import { assertLegacySettingsPaper, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit, planLegacyScoreEdit } from '../lib/legacy-paper-edit';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
@@ -795,7 +795,9 @@ function serializedContestEdit(_target: unknown, _key: string, descriptor: Prope
         if (!tid) return original.apply(this, args);
         const domainId = String(this.domain?._id);
         return await withContestEditBoundary(domainId, tid, (waited) => withContestTeamBoundary(domainId, tid, async () => {
-            if (waited || this.tdoc.rule === 'exam' || storedSetConfigOrNull(this.tdoc)) this.tdoc = await contest.get(domainId, tid);
+            if (waited || this.args?.legacyPaperVersion !== undefined || this.tdoc.rule === 'exam' || storedSetConfigOrNull(this.tdoc)) {
+                this.tdoc = await contest.get(domainId, tid);
+            }
             if (!this.tdoc) throw new ContestNotFoundError(domainId, tid);
             const editAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
             if (!editAccess.canEditContent) {
@@ -888,28 +890,48 @@ async function preparePaperAutoHide(domainId: string, tdoc: Tdoc, pids: number[]
     if (!(tdoc.endAt instanceof Date) || !Number.isFinite(tdoc.endAt.getTime())) throw new ValidationError('endAt');
     const active = Boolean(tdoc.autoHide) && Date.now() <= tdoc.endAt.getTime();
     const hideTargets = active ? pids.filter((pid) => !previous.has(pid) || pending.has(pid)) : [];
-    const unhideTargets = tracked.filter((pid) => !active || !pids.includes(pid));
+    const selected = new Set(pids);
+    const unhideTargets = tracked.filter((pid) => !active || !selected.has(pid));
     if (!hideTargets.length && !unhideTargets.length && !pending.size) return null;
     if (!actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !actor.hasPerm(PERM.PERM_EDIT_PROBLEM)) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
     await assertCanPublishAutoHiddenProblems(domainId, [...hideTargets, ...unhideTargets], actor);
-    const trackedBefore = active ? [...new Set([...tracked, ...pids])] : tracked;
+    const owned = new Set([...tracked, ...hideTargets]);
+    const scheduled = active ? pids.filter((pid) => owned.has(pid)) : [];
+    let progress = {
+        autoHidePendingPids: [...unhideTargets, ...hideTargets],
+        autoHideProblemPids: [...unhideTargets, ...scheduled],
+    };
+    // A stale schedule also reads these markers. Release each completed problem before touching the next one.
+    const acknowledge = async (pid: number) => {
+        const next = {
+            autoHidePendingPids: progress.autoHidePendingPids.filter((id) => id !== pid),
+            autoHideProblemPids: active && selected.has(pid)
+                ? progress.autoHideProblemPids
+                : progress.autoHideProblemPids.filter((id) => id !== pid),
+        };
+        const result = await document.coll.updateOne(
+            { domainId, docType: document.TYPE_CONTEST, docId: tdoc.docId, ...progress },
+            { $set: next },
+        );
+        if (result.matchedCount !== 1) {
+            throw new ValidationError('autoHide', null, localizedErrorText`题目 ${pid} 的隐藏或公开状态已变化，请刷新后核对。`);
+        }
+        progress = next;
+    };
     return {
-        pendingPatch: {
-            autoHidePendingPids: active ? hideTargets : unhideTargets,
-            autoHideProblemPids: trackedBefore,
-        },
+        pendingPatch: progress,
         async finish() {
             try {
-                if (active) await scheduleContestUnhide(domainId, tdoc.docId, tdoc.endAt, trackedBefore);
-                await unhideContestProblems(domainId, tdoc.docId, unhideTargets, 'paper-edit-unhide', actor._id);
-                for (const pid of hideTargets) await problem.editAuthorized(domainId, pid, { hidden: true }, actor);
+                if (active) await scheduleContestUnhide(domainId, tdoc.docId, tdoc.endAt, scheduled);
+                await unhideContestProblems(domainId, tdoc.docId, unhideTargets, 'paper-edit-unhide', actor._id, undefined, acknowledge);
+                for (const pid of hideTargets) {
+                    await problem.editAuthorized(domainId, pid, { hidden: true }, actor);
+                    await acknowledge(pid);
+                }
                 if (!active) await ScheduleModel.deleteMany(contestUnhideTask(domainId, tdoc.docId));
-                await contest.edit(domainId, tdoc.docId, {
-                    autoHidePendingPids: [], autoHideProblemPids: active ? pids : [],
-                });
             } catch (error) {
-                logger.error('Problem set paper visibility update failed domain=%s contest=%s actor=%d hide=%j unhide=%j error=%o',
-                    domainId, tdoc.docId, actor._id, hideTargets, unhideTargets, error);
+                logger.error('Problem set paper visibility update failed domain=%s contest=%s actor=%d hide=%j unhide=%j pending=%j error=%o',
+                    domainId, tdoc.docId, actor._id, hideTargets, unhideTargets, progress.autoHidePendingPids, error);
                 throw error;
             }
         },
@@ -948,11 +970,21 @@ async function unhideContestProblems(
     stage: string,
     actor?: number,
     onFailure?: (remainingPids: number[], error: unknown) => Promise<void>,
+    onReleased?: (pid: number) => Promise<void>,
 ): Promise<void> {
     const acknowledgedPids: number[] = [];
     try {
         for (const pid of pids) {
-            await autoUnhideContestProblem(domainId, tid, pid);
+            const other = await document.coll.findOne({
+                domainId, docType: document.TYPE_CONTEST, docId: { $ne: tid }, autoHide: true, pids: pid, endAt: { $gt: new Date() },
+            }, { projection: { docId: 1 } });
+            if (other) {
+                logger.info('Contest auto-unhide retained shared problem domain=%s contest=%s pid=%d other=%s stage=%s',
+                    domainId, tid, pid, other.docId, stage);
+            } else {
+                await autoUnhideContestProblem(domainId, tid, pid);
+            }
+            if (onReleased) await onReleased(pid);
             acknowledgedPids.push(pid);
         }
     } catch (error) {
@@ -1341,7 +1373,6 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         }
         const authoritativeDomainId = this.authoritativeDomainId();
         this.response.template = 'contest_detail.html';
-        // Detail manage is own or PERM_EDIT_CONTEST; system admin is not implied.
         const canManageContest = this.canManageLoadedContest();
         const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc);
         // Load contest problem dict so the new UI can render the problem table
@@ -1876,16 +1907,15 @@ async function assertLegacyExamPaper(
             throw error;
         }
     }
+    const maximum = examDefinitePaperMax(
+        { score: nextExamScores ?? current?.score, examPaperQuotas: nextExamPaperQuotas }, poolPids, examPaperKinds,
+    );
+    if (maximum === null) {
+        throw new ValidationError('problemScores', null, localizedErrorText`抽题时，同一题型的候选题分值必须一致。请选中该题型的全部候选题一起改分。`);
+    }
     if (nextExamPassScore !== null) {
         try {
-            assertExamPassScoreFitsPaper(
-                nextExamPassScore,
-                examDefinitePaperMax(
-                    { score: nextExamScores || current?.score, examPaperQuotas: nextExamPaperQuotas },
-                    poolPids,
-                    examPaperKinds,
-                ),
-            );
+            assertExamPassScoreFitsPaper(nextExamPassScore, maximum);
         } catch (error) {
             if (error instanceof TypeError && error.message === 'exam_pass_score_above_max') {
                 throw new ValidationError('examPassScore', null, localizedErrorText`及格分高于卷面满分`);
@@ -2001,7 +2031,7 @@ export class ContestEditHandler extends Handler {
         this.response.body = {
             rules,
             tdoc: this.tdoc,
-            ...(tid && this.tdoc.rule === 'exam' && !this.tdoc.setConfig ? { legacyPaperVersion: legacyPaperVersion(this.tdoc) } : {}),
+            ...(tid && !this.tdoc.setConfig ? { legacyPaperVersion: legacyPaperVersion(this.tdoc) } : {}),
             inviteCode: tid ? (this.tdoc._code ?? '') : '',
             pdict,
             duration: tid && this.tdoc.beginAt instanceof Date && this.tdoc.endAt instanceof Date
@@ -2053,7 +2083,7 @@ export class ContestEditHandler extends Handler {
                 await assertLegacyExamPaper(domainId, this.tdoc, pids, poolChanged, patch.score, quotas, parseExamPassScore(this.tdoc.examPassScore));
             }
             const visibility = updateVisibility ? await preparePaperAutoHide(domainId, this.tdoc, pids, this.user) : null;
-            if (Object.keys(patch).length || unsetQuotas) {
+            if (Object.keys(patch).length || unsetQuotas || visibility) {
                 await contest.edit(domainId, tid, { ...patch, ...visibility?.pendingPatch },
                     unsetQuotas ? { unset: { examPaperQuotas: 1 } } : {});
             }
@@ -2628,7 +2658,7 @@ export class ContestEditHandler extends Handler {
         const effectiveAllowPostContestSubmit = !creatingContest && !setConfig && rule === 'exam'
             && this.tdoc?.legacyDeadline && deadlineMode(this.tdoc.legacyDeadline.late) === 'practice'
             ? true : allowPostContestSubmit;
-        await contest.edit(authoritativeDomainId, tid, {
+        const savedContest = await contest.edit(authoritativeDomainId, tid, {
             ...(creatingContest ? { assign: assign ?? [] } : assign !== undefined ? { assign } : {}),
             ...audience,
             autoHide,
@@ -2705,6 +2735,9 @@ export class ContestEditHandler extends Handler {
                     { $unset: { statusRecalcToken: '' } },
                     { returnDocument: 'after' },
                 );
+                if (!cleared && expectedPaperVersion !== undefined && !setConfig) {
+                    throw new ValidationError('legacyPaperVersion', null, localizedErrorText`成绩重算状态已变化，请刷新后核对。`);
+                }
             } catch (error) {
                 logger.error(
                     'Contest status recalculation token clear failed domain=%s contest=%s actor=%s token=%s reasons=%j stage=clear-token error=%o',
@@ -2729,7 +2762,10 @@ export class ContestEditHandler extends Handler {
                 cleared ? 'complete' : 'superseded',
             );
         }
-        this.response.body = { tid };
+        this.response.body = {
+            tid,
+            ...(expectedPaperVersion !== undefined && !setConfig ? { legacyPaperVersion: legacyPaperVersion(savedContest) } : {}),
+        };
         this.response.redirect = this.url(creatingContest ? 'contest_edit' : 'contest_detail', { tid });
     }
 
@@ -3245,6 +3281,7 @@ export class ContestManagementHandler extends ContestManagementBaseHandler {
                 : [];
         this.response.body = {
             tdoc: this.tdoc,
+            ...(!this.tdoc.setConfig ? { legacyPaperVersion: legacyPaperVersion(this.tdoc) } : {}),
             tsdoc: this.tsdoc,
             owner_udoc: await user.getById(authoritativeDomainId, this.tdoc.owner),
             pdict: await problem.getList(authoritativeDomainId, this.tdoc.pids, true, true, [...problem.PROJECTION_CONTEST_LIST, 'tag', 'problemKind']),
@@ -3326,17 +3363,19 @@ export class ContestManagementHandler extends ContestManagementBaseHandler {
 
     @param('pid', Types.PositiveInt)
     @param('score', Types.Float)
-    async postSetScore(_domainId: string, pid: number, score: number) {
-        await this.writeContestProblemScores([pid], score);
+    @param('legacyPaperVersion', Types.String, true)
+    async postSetScore(_domainId: string, pid: number, score: number, expectedPaperVersion?: string) {
+        await this.writeContestProblemScores([pid], score, expectedPaperVersion);
     }
 
     @param('pids', Types.NumericArray)
     @param('score', Types.Float)
-    async postSetScores(_domainId: string, pids: number[], score: number) {
-        await this.writeContestProblemScores(pids, score);
+    @param('legacyPaperVersion', Types.String, true)
+    async postSetScores(_domainId: string, pids: number[], score: number, expectedPaperVersion?: string) {
+        await this.writeContestProblemScores(pids, score, expectedPaperVersion);
     }
 
-    private async writeContestProblemScores(pids: number[], score: number) {
+    private async writeContestProblemScores(pids: number[], score: number, expectedPaperVersion?: string) {
         const domainId = this.authoritativeDomainId();
         return withContestEditBoundary(domainId, this.tdoc.docId, async () => {
             const tid = this.tdoc.docId;
@@ -3347,11 +3386,11 @@ export class ContestManagementHandler extends ContestManagementBaseHandler {
                 if (!this.user.own(this.tdoc)) this.checkPerm(PERM.PERM_EDIT_CONTEST);
                 else this.checkPerm(PERM.PERM_EDIT_CONTEST_SELF);
             }
-            return this.persistContestProblemScores(pids, score);
+            return this.persistContestProblemScores(pids, score, expectedPaperVersion);
         });
     }
 
-    private async persistContestProblemScores(pids: number[], score: number) {
+    private async persistContestProblemScores(pids: number[], score: number, expectedPaperVersion?: string) {
         const authoritativeDomainId = this.authoritativeDomainId();
         let next: Record<number, number>;
         try {
@@ -3365,29 +3404,37 @@ export class ContestManagementHandler extends ContestManagementBaseHandler {
             }
             throw error;
         }
+        const config = storedSetConfigOrNull(this.tdoc);
+        if (!config) {
+            const { version, patch, recalcToken } = planLegacyScoreEdit(this.tdoc, expectedPaperVersion, pids, next);
+            if (patch) {
+                if (this.tdoc.rule === 'exam') {
+                    await assertLegacyExamPaper(authoritativeDomainId, this.tdoc, this.tdoc.pids, false, next,
+                        readExamPaperQuotas(this.tdoc.examPaperQuotas), parseExamPassScore(this.tdoc.examPassScore));
+                }
+                await contest.edit(authoritativeDomainId, this.tdoc.docId, patch);
+            }
+            if (recalcToken) await finishLegacyPaperRecalc(contest, document, this.tdoc, this.user._id, recalcToken);
+            logger.info('Legacy contest scores saved domain=%s contest=%s actor=%d selected=%d changed=%s recalc=%s',
+                authoritativeDomainId, this.tdoc.docId, this.user._id, pids.length, Boolean(patch), Boolean(recalcToken));
+            this.back({ legacyPaperVersion: version });
+            return;
+        }
+        if (expectedPaperVersion !== undefined) {
+            throw new ValidationError('legacyPaperVersion', null, localizedErrorText`题目集设置已变更，请刷新后再保存分值。`);
+        }
         const changedPids = this.tdoc.pids.filter((pid) => contestProblemScoreWeight(this.tdoc, pid) !== next[pid]);
         await assertSetBasicEdit(this.tdoc, { score: next });
-        const config = storedSetConfigOrNull(this.tdoc);
         const pending = Boolean(this.tdoc.statusRecalcToken);
         const statusRecalcToken = changedPids.length || pending ? randomstring(24) : null;
         const patch = {
             score: next,
-            ...(config && changedPids.length ? { setConfig: { ...config, revision: config.revision + 1 } } : {}),
+            ...(changedPids.length ? { setConfig: { ...config, revision: config.revision + 1 } } : {}),
             ...(statusRecalcToken ? { statusRecalcToken } : {}),
         };
         await contest.edit(authoritativeDomainId, this.tdoc.docId, patch);
         this.tdoc = { ...this.tdoc, ...patch };
-        if (statusRecalcToken) {
-            if (config) {
-                await contest.recalcConfiguredSet(this.tdoc, pending ? this.tdoc.pids : changedPids);
-            } else {
-                await contest.recalcStatus(authoritativeDomainId, this.tdoc.docId);
-                await document.coll.findOneAndUpdate(
-                    { domainId: authoritativeDomainId, docType: document.TYPE_CONTEST, docId: this.tdoc.docId, statusRecalcToken },
-                    { $unset: { statusRecalcToken: '' } },
-                );
-            }
-        }
+        if (statusRecalcToken) await contest.recalcConfiguredSet(this.tdoc, pending ? this.tdoc.pids : changedPids);
         this.back();
     }
 }

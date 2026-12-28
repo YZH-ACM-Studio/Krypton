@@ -7,7 +7,7 @@
   <div class="medium-9 columns">
     <div class="section">
       <div class="section__body no-padding">
-        <table class="data-table">
+        <table class="data-table"{% if legacyPaperVersion %} data-legacy-paper-version="{{ legacyPaperVersion }}"{% endif %}>
           <colgroup>
             <col class="col--id">
             <col class="col--problem">

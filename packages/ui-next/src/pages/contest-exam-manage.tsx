@@ -33,7 +33,7 @@ import { cn } from '@/lib/cn';
 import { examContestId, isExamRule, readContestId } from '@/lib/contest-exam-display';
 import { replaceRouteTokens } from '@/lib/format';
 import { isSystemAdmin } from '@/lib/perms';
-import { ContestExamScoreBatch, type ExamScorePdictRow } from './contest-exam-score-batch';
+import { ContestExamScoreBatch, readLegacyScoreVersion, type ExamScorePdictRow } from './contest-exam-score-batch';
 
 export { examContestId, isExamRule };
 
@@ -54,6 +54,7 @@ interface ExamManageFile {
 }
 
 interface ExamManageData {
+  legacyPaperVersion?: string;
   tdoc: ExamManageTdoc & {
     pids: number[];
     score?: Record<string, number>;
@@ -118,6 +119,7 @@ export function readExamManageData(raw: unknown): ExamManageData {
   const tdocRaw = isRecord(page.tdoc) ? page.tdoc : {};
   const pids = readPids(tdocRaw.pids);
   return {
+    legacyPaperVersion: readLegacyScoreVersion(page.legacyPaperVersion),
     tdoc: {
       docId: readContestId(tdocRaw.docId),
       _id: readContestId(tdocRaw._id),
@@ -306,7 +308,7 @@ export function ExamContestManagePage({ seat }: { seat?: ReactNode }) {
           </p>
           {seat}
           {tdoc.configured ? <Button asChild variant="secondary"><a href={teachComposePath('exam', examContestId(tdoc))}>编辑试卷与配分</a></Button>
-            : <ContestExamScoreBatch pids={tdoc.pids} pdict={data.pdict} scores={tdoc.score} />}
+            : <ContestExamScoreBatch pids={tdoc.pids} pdict={data.pdict} scores={tdoc.score} legacyPaperVersion={data.legacyPaperVersion} />}
           <div className="space-y-3">
             <div>
               <h2 className="text-lg font-semibold">考试材料</h2>

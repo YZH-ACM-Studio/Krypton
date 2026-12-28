@@ -33,6 +33,7 @@ describe('exam contest score batch UI', () => {
     const user = userEvent.setup();
     render(
       <ContestExamScoreBatch
+        legacyPaperVersion={'c'.repeat(64)}
         pids={[11, 12]}
         pdict={{
           11: { pid: 'P11', title: '判断题', problemKind: 'true_false' },

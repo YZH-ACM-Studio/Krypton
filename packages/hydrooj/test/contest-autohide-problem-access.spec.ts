@@ -10,7 +10,7 @@ const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: {} };
 const { PermissionError: RealPermissionError } = require('../src/error');
 const { classifyPermissionErrorRoute } = require('../src/lib/permission-error-routing');
-const { PRIV: RealPriv } = require('../src/model/builtin');
+const { PERM: RealPerm, PRIV: RealPriv } = require('../src/model/builtin');
 
 const PERM = {
     PERM_EDIT_PROBLEM: 1n,
@@ -288,6 +288,9 @@ const documentStub = {
         Object.assign(currentContest, args[3]);
     },
     coll: {
+        async findOne() {
+            return null;
+        },
         async findOneAndUpdate(...args: any[]) {
             calls.recalcClears.push(args);
             return { docId: 'contest' };
@@ -1392,6 +1395,8 @@ describe('contest autoHide canonical maintenance', () => {
         handler.tdoc.autoHide = true;
         handler.tdoc.autoHideProblemPids = [11, 22];
 
+        // canDeleteTeachContainer reads the real permission catalog outside the handler fixture.
+        handler.user.hasPerm = (perm: bigint) => perm === RealPerm.PERM_EDIT_CONTEST_SELF || perm === PERM.PERM_EDIT_PROBLEM;
         await handler.postDelete('forged-domain', 'contest');
 
         expect(calls.events).to.deep.equal(['publish:11', 'publish:22', 'problem.edit:11', 'problem.edit:22', 'contest.del']);
@@ -1534,10 +1539,13 @@ describe('contest detail authoritative domain', () => {
     it('keeps detail owner/problem reads in the handler domain when the method domain is forged', async () => {
         problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, allowed: true });
         const handler = makeDetailHandler((contestModule as any).ContestDetailHandler);
+        handler.user.hasPerm = (perm: bigint) => perm === RealPerm.PERM_EDIT_CONTEST_SELF;
 
         await handler.__prepare('forged-domain', tid);
         await handler.get('forged-domain', tid);
 
+        expect(handler.teachAccess.role).to.equal('owner');
+        expect(handler.response.body.canManageContest).to.equal(true);
         expect(calls.modelDomains.map((call) => call.model)).to.include.members([
             'contest.get',
             'contest.getStatus',
@@ -1629,20 +1637,32 @@ describe('contest hidden problem table reads', () => {
         expect(listBody).not.to.match(/async GET\(/);
     });
 
-    it('keeps ContestDetailHandler peek gate and manage without PRIV_EDIT_SYSTEM', () => {
-        const detailBody = contestSourceSection('export class ContestDetailHandler', 'export class ContestPrintHandler');
-        expect(detailBody).to.include('canPeekProblems');
-        expect(detailBody).to.include('canManageContest = this.canManageLoadedContest()');
-        const baseBody = contestSourceSection('export class ContestDetailBaseHandler', 'export class ContestDetailHandler');
-        expect(baseBody).to.include('return !!(this.tdoc && (this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST)))');
-        expect(detailBody).to.include('contestProblemTableUsesContainerFace(');
-        const managerGate = baseBody.slice(baseBody.indexOf('protected canManageLoadedContest'), baseBody.indexOf('protected async studentVisibleProblemPids'));
-        expect(managerGate).not.to.include('PRIV.PRIV_EDIT_SYSTEM');
-        expect(detailBody).not.to.include('problemViewReadFace(');
-        expect(detailBody).not.to.include('canViewAllContestProblems(');
+    it('keeps the detail table closed for an attendee until the contest starts', async (t) => {
+        problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, hidden: true, title: 'Hidden' });
+        currentStatus = { attend: 1 };
+        t.mock.method(contestStub, 'isDone', () => false);
+        t.mock.method(contestStub, 'isNotStarted', () => currentContest.beginAt > new Date());
+        const detail = makeDetailHandler(contestModule.ContestDetailHandler);
+        detail.user = { ...makeSystemAdminViewer(), hasPriv: () => false };
+        await detail.__prepare('system', tid);
+        await detail.get('system', tid);
+        expect(detail.response.body.canManageContest).to.equal(false);
+        expect(detail.response.body.pids).to.deep.equal([]);
+        expect(detail.response.body.pdict).to.deep.equal({});
+        expect(calls.getLists).to.have.length(0);
+        expect(calls.getListViewableAuthorized).to.have.length(0);
+
+        currentContest.beginAt = new Date(Date.now() - 1000);
+        await detail.__prepare('system', tid);
+        await detail.get('system', tid);
+        expect(detail.response.body.canManageContest).to.equal(false);
+        expect(detail.response.body.pids).to.deep.equal([11]);
+        expect(detail.response.body.pdict[11]?.title).to.equal('Hidden');
+        expect(calls.getLists).to.have.length(1);
+        expect(calls.problemViewReadFaces).to.deep.equal([]);
     });
 
-    it('lets a system admin see hidden contest problems on the list but not on detail', async () => {
+    it('uses the resolved system admin role for hidden problems on both list and detail', async () => {
         problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, allowed: true, hidden: true, title: 'Hidden' });
         currentStatus = null;
 
@@ -1668,12 +1688,13 @@ describe('contest hidden problem table reads', () => {
         await detailHandler.__prepare('forged-domain', tid);
         await detailHandler.get('forged-domain', tid);
 
+        expect(detailHandler.teachAccess.role).to.equal('admin');
         expect(calls.problemViewReadFaces).to.deep.equal([]);
-        expect(calls.getLists).to.have.length(0);
-        expect(calls.getListViewableAuthorized).to.have.length(1);
-        expect(detailHandler.response.body.canManageContest).to.equal(false);
-        expect(detailHandler.response.body.pdict).to.deep.equal({});
-        expect(detailHandler.response.body.pids).to.deep.equal([]);
+        expect(calls.getLists).to.have.length(1);
+        expect(calls.getListViewableAuthorized).to.have.length(0);
+        expect(detailHandler.response.body.canManageContest).to.equal(true);
+        expect(detailHandler.response.body.pdict[11]?.title).to.equal('Hidden');
+        expect(detailHandler.response.body.pids).to.deep.equal([11]);
     });
 
     it('still hides hidden contest problems from an ordinary outsider on both faces', async () => {

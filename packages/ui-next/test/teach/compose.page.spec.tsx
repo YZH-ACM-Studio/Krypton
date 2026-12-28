@@ -907,6 +907,36 @@ describe('teach compose page', () => {
     expect(paperPids()).toEqual([SECOND_PID, FIRST_PID]);
   });
 
+  it('keeps each original mark and the mixed-score warning when dragging within a draft pool', async () => {
+    const base = container({ type: 'homework', id: HOMEWORK_ID, rule: 'homework', title: UPCOMING_TITLE, status: 'upcoming' });
+    renderCompose({
+      ...upcomingHomework(),
+      container: { ...base, setPublication: 'draft', setCodePolicy: 'highest', setPurpose: 'homework' },
+      paper: {
+        problems: [
+          paperProblem(FIRST_DOC, FIRST_PID, FIRST_TITLE, 'programming', 100),
+          paperProblem(SECOND_DOC, SECOND_PID, SECOND_TITLE, 'programming', 50),
+        ],
+        stages: null, revision: 5, target: null, examPaperQuotas: null, drawRounds: 1,
+        drawPools: [{ id: 'graph', name: '图论', kind: 'programming', count: 1, pids: [FIRST_DOC, SECOND_DOC] }],
+      },
+    });
+    expect(await screen.findByText(/「图论」.*分值不一致/)).toBeVisible();
+    const handles = dragHandles();
+    placeDragLayout(handles.map(rowOfHandle));
+    dragElement(requireHandle(handles, 1), { clientX: 420, clientY: 212 }, { clientX: 580, clientY: 116 }, SECOND_PID);
+
+    expect(paperPids()).toEqual([SECOND_PID, FIRST_PID]);
+    expect(screen.getByLabelText(`${SECOND_PID} 分值`)).toHaveValue(50);
+    expect(screen.getByLabelText(`${FIRST_PID} 分值`)).toHaveValue(100);
+    expect(screen.getByText(/「图论」.*分值不一致/)).toBeVisible();
+    expect(screen.getByLabelText('图论每题分值')).toHaveValue(null);
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('图论每题分值'), { target: { value: '75' } });
+    expect(screen.queryByText(/「图论」.*分值不一致/)).toBeNull();
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+
   it('appends a bank problem dropped on the blank below the paper cards', async () => {
     bankItems = [programmingBankItem()];
     const { user } = renderCompose(twoProblemHomework());

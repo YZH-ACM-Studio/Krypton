@@ -73,6 +73,16 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson.mock.calls[1][1]).toMatchObject({ expectedRevision: 4, basic: { title: '第二版' } });
   });
+  it('keeps the draft if the response skips the revision following the submitted snapshot', async () => {
+    const onSaved = vi.fn();
+    transport.postJson.mockResolvedValueOnce({ ...response(), revision: 5 });
+    render(<SetAdvancedSettings type="homework" id="abc" onSaved={onSaved} />);
+    const title = await screen.findByLabelText('题目集名称');
+    fireEvent.change(title, { target: { value: '保留这次输入' } });
+    expect(await screen.findByRole('alert', {}, { timeout: 2500 })).toHaveTextContent(/版本.*重新读取/);
+    expect(title).toHaveValue('保留这次输入');
+    expect(onSaved).not.toHaveBeenCalled();
+  });
   it('keeps failed edits, exposes retry, and never announces a failed save as success', async () => {
     transport.postJson.mockRejectedValueOnce(new Error('网络中断'));
     const user = await open();
@@ -373,7 +383,7 @@ describe('problem set settings autosave', () => {
     await saved();
     expect(transport.postJson).toHaveBeenCalledTimes(1);
     expect(transport.postJson.mock.calls[0][1]).toEqual({ expectedRevision: 3, settings: repaired });
-    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ revision: 4, settings: repaired }));
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ expectedRevision: 3, revision: 4, settings: repaired }));
     expect(screen.queryByRole('button', { name: '关闭随机抽题' })).toBeNull();
   });
 });

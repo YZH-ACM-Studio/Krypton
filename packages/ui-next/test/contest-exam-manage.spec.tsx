@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import { PRIV } from '../src/lib/perms';
 import {
@@ -46,6 +47,7 @@ function bootstrap(pageData: Record<string, unknown>, templateName = 'contest_ma
 
 function examManagePage(overrides: Record<string, unknown> = {}) {
   return {
+    legacyPaperVersion: 'a'.repeat(64),
     tdoc: {
       docId: '6aacef7ef6e8b68176be808b',
       title: '实验室安全准入考试',
@@ -68,6 +70,7 @@ function examManagePage(overrides: Record<string, unknown> = {}) {
 
 function acmManagePage(overrides: Record<string, unknown> = {}) {
   return {
+    legacyPaperVersion: 'b'.repeat(64),
     tdoc: {
       docId: 'acm1',
       title: '校赛',
@@ -98,6 +101,56 @@ afterEach(() => {
 });
 
 describe('exam contest management', () => {
+  it('submits the displayed legacy paper version with each single and batch score form', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ events: [], schools: [] })));
+    const user = userEvent.setup();
+    for (const data of [examManagePage(), acmManagePage({ tdoc: { ...acmManagePage().tdoc, rule: 'oi' } })]) {
+      const { container, unmount } = render(
+        <BootstrapProvider bootstrap={bootstrap(data)}>
+          <ContestManagePage />
+        </BootstrapProvider>,
+      );
+      const exam = data.tdoc.rule === 'exam';
+      if (exam) await user.click(screen.getByRole('button', { name: '全选当前筛选' }));
+      const forms = Array.from(container.querySelectorAll('form')).filter((form) => form.elements.namedItem('score'));
+      expect(forms).toHaveLength(exam ? 3 : 1);
+      for (const form of forms) {
+        const body = new FormData(form);
+        expect(body.get('legacyPaperVersion')).toBe(data.legacyPaperVersion);
+        if (body.get('operation') === 'set_scores') expect(body.get('pids')).toBe('11,12');
+        else expect(body.has('pid')).toBe(true);
+      }
+      unmount();
+    }
+  });
+
+  it('asks for a refresh when a legacy score form lacks the displayed paper version', () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ events: [], schools: [] })));
+    for (const data of [examManagePage({ legacyPaperVersion: undefined }), acmManagePage({ legacyPaperVersion: ['bad'] })]) {
+      const { container, unmount } = render(
+        <BootstrapProvider bootstrap={bootstrap(data)}>
+          <ContestManagePage />
+        </BootstrapProvider>,
+      );
+      expect(container.querySelector('form input[name="score"]')).toBeNull();
+      expect(screen.getByText(/试卷版本.*刷新/)).toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it('scopes the native quota field to the exam rule while retaining the version across rule changes', () => {
+    const template = new DOMParser().parseFromString(source('../ui-default/templates/contest_edit.html'), 'text/html');
+    const quota = template.querySelector('input[name="examPaperQuotas"]');
+    expect(quota?.closest('.contest-rule-settings.contest-rule--exam')).toBeTruthy();
+    expect(template.querySelector('input[name="legacyPaperVersion"]')?.closest('.contest-rule-settings')).toBeNull();
+  });
+
+  it('keeps the native legacy score version on the table shared by all its edit links', () => {
+    const template = new DOMParser().parseFromString(source('../ui-default/templates/contest_manage.html'), 'text/html');
+    const link = template.querySelector('[name="set_score"]');
+    expect(link?.closest('table')?.dataset.legacyPaperVersion).toBe('{{ legacyPaperVersion }}');
+  });
+
   it('keeps ACM management copy and submission stats on the shared page', () => {
     const page = source('src/pages/contest-manage.tsx');
     expect(page).to.include('比赛管理');

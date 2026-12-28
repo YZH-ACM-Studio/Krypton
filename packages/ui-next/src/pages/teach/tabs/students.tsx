@@ -40,7 +40,10 @@ import {
   type AnyLegacySnapshot,
 } from '../settings-kit';
 import { SetGroupPermissions } from './set-group-permissions';
-import { localDate, parseResponse, type SetAudienceState, type SettingsResponse } from './set-settings-model';
+import {
+  localDate, matchesWorkbenchSettings, parseResponse, parseSavedSettings, readCurrentWorkbench,
+  type SavedSettings, type SetAudienceState, type SettingsResponse,
+} from './set-settings-model';
 
 const PRACTICE_AUDIENCE = '看到并能开始这个练习的人。';
 const HIDDEN_DESCRIPTION = '学生在列表和首页看不到；拿到链接、或通过课程结业入口仍然能进。';
@@ -63,7 +66,9 @@ const BOARD_LABELS: Record<SetSettings['scoreboard'], string> = {
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
-  onSettingsSaved?: (result: SettingsResponse) => void;
+  onSettingsSaved?: (result: SavedSettings) => void;
+  onLegacyAssignCleared?: () => void;
+  onRefresh?: (payload: TeachWorkbenchPayload) => void;
 }
 
 interface StudentsDraft {
@@ -329,7 +334,10 @@ function LegacyAssignWarning({
     setClearing(true);
     setClearError(null);
     try {
-      await postJson(`/teach/${type}/${id}/clear-legacy-assign`, {}, CLEAR_ASSIGN_FAILED);
+      const result = await postJson(`/teach/${type}/${id}/clear-legacy-assign`, {}, CLEAR_ASSIGN_FAILED);
+      if (!Array.isArray(result.legacyAssign) || result.legacyAssign.length !== 0) {
+        throw new Error('服务器未确认清空旧分配，请重新读取后核对。');
+      }
       toast.success('已清空历史旧分配');
       onCleared();
     } catch (caught) {
@@ -395,7 +403,7 @@ function VisibilityTile({
   );
 }
 
-function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
+function ConfiguredStudentsTab({ payload, onSettingsSaved, onLegacyAssignCleared, onRefresh }: TeachTabProps) {
   const type = payload.container.type;
   const id = payload.container.id;
   const contest = isContestFamily(type);
@@ -407,7 +415,6 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
   const lockTimeId = useId();
   const [loaded, setLoaded] = useState<SettingsResponse | null>(null);
   const [draft, setDraft] = useState<ConfiguredStudentsDraft | null>(null);
-  const [clearedAssign, setClearedAssign] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [permissionsExpanded, setPermissionsExpanded] = useState(true);
@@ -423,9 +430,14 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
     let cancelled = false;
     setLoadError(null);
     getJson(`/teach/${type}/${id}/set-settings`, LOAD_FAILED)
-      .then((raw) => {
+      .then(async (raw) => {
         const parsed = parseResponse(raw);
         if (cancelled) return;
+        if (onRefresh && !matchesWorkbenchSettings(payload, parsed)) {
+          const current = await readCurrentWorkbench(type, id, parsed);
+          if (cancelled) return;
+          onRefresh(current);
+        }
         setLoaded(parsed);
         setDraft(configuredDraftFrom(type, parsed));
         setAudienceError(null);
@@ -610,7 +622,7 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
     setSaving(true);
     setSaveError(null);
     try {
-      const response = parseResponse(
+      const response = parseSavedSettings(
         await postJson(
           `/teach/${type}/${id}/set-settings`,
           {
@@ -621,8 +633,9 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
           },
           SAVE_FAILED,
         ),
+        loaded.revision,
       );
-      const merged: SettingsResponse = {
+      const merged: SavedSettings = {
         ...response,
         basic: response.basic ?? loaded.basic,
         languageOptions: loaded.languageOptions,
@@ -659,11 +672,6 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
     return <p className="text-sm text-fg-subtle">正在加载。</p>;
   }
 
-  const effectiveLegacyAssign = clearedAssign
-    ? []
-    : loaded.legacyAssign.length > 0
-      ? loaded.legacyAssign
-      : (payload.legacyAssign ?? []);
   const schoolsForPicker = loaded.schools.map((school) => ({ id: school.id, name: school.name }));
   const enabledDisplayCount = Number(draft.showDifficulty) + Number(draft.hideTestCases) + Number(draft.hideTotalScore);
 
@@ -685,13 +693,10 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved }: TeachTabProps) {
       <LegacyAssignWarning
         type={type}
         id={id}
-        legacyAssign={effectiveLegacyAssign}
+        legacyAssign={loaded.legacyAssign}
         onCleared={() => {
-          setClearedAssign(true);
-          const nextLoaded: SettingsResponse = { ...loaded, legacyAssign: [] };
-          setLoaded(nextLoaded);
-          onSettingsSaved?.(nextLoaded);
-          setLoadAttempt((count) => count + 1);
+          setLoaded((current) => current && { ...current, legacyAssign: [] });
+          onLegacyAssignCleared?.();
         }}
       />
       <div className="grid min-w-0 gap-5 lg:grid-cols-2 xl:grid-cols-3">

@@ -60,6 +60,7 @@ import { fetchHydroResponse, presentHydroResponseError, readHydroResponseError, 
 import { formatDateTime, formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { isSystemAdmin } from '@/lib/perms';
 import { ExamContestManagePage, ExamManagementChrome, isExamRule } from './contest-exam-manage';
+import { MissingScoreVersion, readLegacyScoreVersion } from './contest-exam-score-batch';
 import { examEventPath } from './exam-event/paths';
 
 /**
@@ -290,6 +291,7 @@ interface ContestExamModePageData {
 }
 
 interface ContestManagePageData {
+  legacyPaperVersion?: unknown;
   files?: ContestFileInfo[];
   pdict?: Record<string, ProblemBrief>;
   privateFiles?: ContestFileInfo[];
@@ -1047,6 +1049,7 @@ function ContestAcmManagePage() {
   const management = useContestManagement();
   const bs = useBootstrap();
   const data = bs.page.data as ContestManagePageData;
+  const legacyPaperVersion = readLegacyScoreVersion(data.legacyPaperVersion);
   const tdoc: ContestDoc = data.tdoc || {};
   const files: ContestFileInfo[] = data.files || [];
   const privateFiles: ContestFileInfo[] = data.privateFiles || [];
@@ -1105,7 +1108,7 @@ function ContestAcmManagePage() {
               <CardContent className="p-0">
                 {tdoc.setConfig ? (
                   <Button asChild variant="secondary" className="m-3"><a href={teachComposePath(teachTypeOfContestRule(tdoc.rule), String(tid))}>编辑试卷</a></Button>
-                ) : pids.length > 0 ? (
+                ) : pids.length && !legacyPaperVersion ? <MissingScoreVersion /> : pids.length > 0 ? (
                   <Table>
                     <TableHeader>
                       <TableRow>
@@ -1124,6 +1127,7 @@ function ContestAcmManagePage() {
                             <TableCell className="text-right">
                               <form method="post" className="flex items-center justify-end gap-1">
                                 <input type="hidden" name="operation" value="set_score" />
+                                <input type="hidden" name="legacyPaperVersion" value={legacyPaperVersion} />
                                 <input type="hidden" name="pid" value={pid} />
                                 <Input name="score" type="number" min="1" defaultValue={tdoc.score?.[pid] || 100} className="w-20 text-right" />
                                 <Button type="submit" size="icon" variant="ghost" aria-label="保存分值">

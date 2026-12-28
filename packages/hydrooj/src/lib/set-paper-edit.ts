@@ -3,7 +3,7 @@ import {
     isRecord,
     assertSetDrawPools, assertSetPublishable, examPaperQuotasEqual,
     paperMaximum, paperProblemMaximum, parseExamPaperQuotas, parseSetDrawPools, presetSettings, readStoredSetConfig, roundPaperPoints,
-    setConfigMessage, validPaperPoints, type SetDraw, type SetPaperPoints, type SetPurpose,
+    setConfigMessage, setDrawRounds, validPaperPoints, type SetDraw, type SetPaperPoints, type SetPurpose,
 } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
@@ -82,9 +82,10 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
     }
     const config = readStoredSetConfig(doc);
     if (config.settings.codePolicy === 'acm') reject('ACM 按通过题数和罚时排名。');
-    if (!isRecord(input) || !isRecord(input.points) || !Array.isArray(input.excluded) || !Number.isSafeInteger(input.revision)
+    if (!isRecord(input) || !isRecord(input.points) || !Array.isArray(input.excluded)
+        || typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 1
         || (input.syncRawMax !== undefined && !Array.isArray(input.syncRawMax))
-        || Object.keys(input).some((k) => !['revision', 'points', 'excluded', 'target', 'quotas', 'pools', 'confirm', 'reason', 'syncRawMax', 'hintOverrides'].includes(k))) reject('试卷配分格式无效。');
+        || Object.keys(input).some((k) => !['revision', 'points', 'excluded', 'target', 'quotas', 'pools', 'drawRounds', 'confirm', 'reason', 'syncRawMax', 'hintOverrides'].includes(k))) reject('试卷配分格式无效。');
     const target = input.target;
     if (target !== null && (typeof target !== 'number' || target <= 0 || !Number.isSafeInteger(Math.round(target * 100))
         || roundPaperPoints(target) !== target)) reject('目标总分须为正数，最多两位小数。');
@@ -138,7 +139,13 @@ export async function planPaperPointsEdit(doc: Tdoc, pids: number[], json: strin
         || previous[pid]?.excluded !== next[pid]?.excluded
         || previous[pid]?.rawMax !== next[pid]?.rawMax));
     const edited = hints !== undefined || changed.size > 0 || drawChanged || orderChanged || (doc.setTargetScore ?? null) !== target;
-    if (edited && input.revision !== config.revision) reject('试卷已被修改，请刷新后再保存。');
+    // 重做设置可以单独推进版本。仅允许上一版重试已写入且仍有后续工作的同一份试卷。
+    const retry = !edited && input.revision === config.revision - 1 && (doc.statusRecalcToken || doc.autoHidePendingPids?.length)
+        && (!draw.enabled || input.drawRounds !== undefined);
+    if ((input.revision !== config.revision && !retry)
+        || (input.drawRounds !== undefined && input.drawRounds !== setDrawRounds(config.settings))) {
+        reject('试卷已被修改，请刷新后再保存。');
+    }
     const settings = drawChanged ? { ...config.settings, draw: nextDraw } : config.settings;
     const revision = config.revision + Number(edited);
     const candidate = { ...doc, pids, setPoints: next, setConfig: { ...config, settings, revision } };

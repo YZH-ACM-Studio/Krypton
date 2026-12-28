@@ -8,6 +8,7 @@ import { expect } from 'chai';
 import { isRecord } from '@hydrooj/common/object-guards';
 import { ObjectId } from 'mongodb';
 import { ContestNotFoundError, getLocalizedErrorMetadata, TrainingNotFoundError, type HydroError } from '../src/error';
+import { legacyPaperVersion } from '../src/lib/legacy-paper-edit';
 import * as teachCollaborator from '../src/model/teach-collaborator';
 import { registerStudentDirectory, type StudentDirectory, type StudentDirectoryStudent } from '../src/service/student-directory';
 import { teachRoutes } from './helpers/teach-routes';
@@ -1375,6 +1376,18 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
 });
 
 describe('legacy paper retry', { concurrency: false }, () => {
+    it('opens legacy competition composition with the original problem order and score version', async () => {
+        putProblem(5);
+        putProblem(6);
+        for (const rule of ['oi', 'ioi', 'strictioi', 'ledo', 'acm']) {
+            const paper = { rule, pids: [6, 5], score: { 5: 40, 6: 60 } };
+            const id = putContest(paper);
+            const type = rule === 'acm' ? 'acm' : 'oi';
+            const response = await readResponse('teach_compose', contestOwner(), type, id.toHexString());
+            expect(paperOf(response).legacyPaperVersion, rule).to.equal(legacyPaperVersion(paper));
+        }
+    });
+
     it('indicates unfinished work after reload without disclosing the recalculation token', async () => {
         putProblem(5);
         for (const pending of [

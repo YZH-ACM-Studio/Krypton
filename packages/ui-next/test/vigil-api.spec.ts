@@ -863,4 +863,199 @@ describe('student_control_update WS parsing and monotonic card updates', () => {
     expect(card2.answerPaused).to.equal(false);
     expect(card2.personalEndAt).to.equal(undefined);
   });
+
+  it('parses network_window_update and applies terminal confirmation + oldEndpointReleasePending monotonically (LINK.3)', () => {
+    const parsed = vigilApi.parseVigilNetworkWindowUpdate({
+      type: 'network_window_update',
+      contestId: '64b000000000000000000099',
+      machineId: 'ep-18',
+      endpointId: 'ep-18',
+      activityId: 'exam-event:64b000000000000000000088',
+      desiredOperation: 'adjust',
+      executionStatus: 'applied',
+      clientConfirmed: true,
+      desiredWindowRevision: 2,
+      confirmedWindowRevision: 2,
+      baseHardEndAt: '2026-12-28T02:00:00.000Z',
+      desiredHardEndAt: '2026-12-28T02:20:00.000Z',
+      confirmedLockUntil: '2026-12-28T02:20:00.000Z',
+      failureReason: null,
+      retryCount: 1,
+      alertSuppressedCount: 0,
+      isAlert: false,
+      affectedUids: [42],
+    });
+    expect(parsed).to.not.equal(null);
+    expect(parsed!.executionStatus).to.equal('applied');
+    expect(parsed!.clientConfirmed).to.equal(true);
+    expect(parsed!.desiredWindowRevision).to.equal(2);
+    expect(parsed!.affectedUids).to.deep.equal([42]);
+
+    // Reject malformed messages
+    expect(vigilApi.parseVigilNetworkWindowUpdate({ type: 'network_window_update', contestId: '' })).to.equal(null);
+    expect(vigilApi.parseVigilNetworkWindowUpdate({ type: 'other' })).to.equal(null);
+
+    const cardEp18: VigilStudentCard = {
+      machineId: 'ep-18',
+      examSessionId: 'sess-18',
+      uid: 42,
+      name: '甲同学',
+      studentId: 'S001',
+      status: 'online',
+      eventCount: 0,
+      networkWindowStatus: 'sent',
+      networkWindowRevision: 2,
+      networkClientConfirmed: false,
+      oldEndpointReleasePending: false,
+    };
+
+    const appliedCard = vigilApi.applyNetworkWindowUpdateToCard(cardEp18, parsed!);
+    expect(appliedCard.networkWindowStatus).to.equal('applied');
+    expect(appliedCard.networkClientConfirmed).to.equal(true);
+    expect(appliedCard.networkConfirmedLockUntil).to.equal('2026-12-28T02:20:00.000Z');
+    expect(appliedCard.networkFailureReason).to.equal(null);
+
+    // Older desiredWindowRevision (1 < 2) MUST NOT overwrite newer revision 2!
+    const staleUpdate = vigilApi.parseVigilNetworkWindowUpdate({
+      type: 'network_window_update',
+      contestId: '64b000000000000000000099',
+      machineId: 'ep-18',
+      endpointId: 'ep-18',
+      activityId: 'exam-event:64b000000000000000000088',
+      desiredOperation: 'adjust',
+      executionStatus: 'failed',
+      clientConfirmed: false,
+      desiredWindowRevision: 1,
+      confirmedWindowRevision: 0,
+      desiredHardEndAt: '2026-12-28T02:20:00.000Z',
+      confirmedLockUntil: null,
+      failureReason: 'endpoint_offline',
+      affectedUids: [42],
+    })!;
+    const afterStale = vigilApi.applyNetworkWindowUpdateToCard(appliedCard, staleUpdate);
+    expect(afterStale.networkWindowStatus).to.equal('applied');
+    expect(afterStale.networkClientConfirmed).to.equal(true);
+
+    // A14: Old machine ep-12 broadcasts awaiting_release with affectedUids=[42] -> sets oldEndpointReleasePending on ep-18!
+    const oldPendingUpdate = vigilApi.parseVigilNetworkWindowUpdate({
+      type: 'network_window_update',
+      contestId: '64b000000000000000000099',
+      machineId: 'ep-12',
+      endpointId: 'ep-12',
+      activityId: 'exam-event:64b000000000000000000088',
+      desiredOperation: 'release',
+      executionStatus: 'awaiting_release',
+      clientConfirmed: false,
+      desiredWindowRevision: 2,
+      confirmedWindowRevision: 1,
+      desiredHardEndAt: '2026-12-28T02:00:00.000Z',
+      confirmedLockUntil: '2026-12-28T02:20:00.000Z',
+      failureReason: 'endpoint_offline',
+      affectedUids: [42],
+    })!;
+    const withOldPending = vigilApi.applyNetworkWindowUpdateToCard(appliedCard, oldPendingUpdate);
+    expect(withOldPending.networkWindowStatus).to.equal('applied');
+    expect(withOldPending.networkClientConfirmed).to.equal(true);
+    expect(withOldPending.oldEndpointReleasePending).to.equal(true);
+    expect(withOldPending.oldEndpointPendingMachines).to.deep.equal(['ep-12']);
+
+    // When ep-12 later confirms released -> clears oldEndpointReleasePending without touching ep-18's applied status!
+    const oldReleasedUpdate = vigilApi.parseVigilNetworkWindowUpdate({
+      type: 'network_window_update',
+      contestId: '64b000000000000000000099',
+      machineId: 'ep-12',
+      endpointId: 'ep-12',
+      activityId: 'exam-event:64b000000000000000000088',
+      desiredOperation: 'release',
+      executionStatus: 'released',
+      clientConfirmed: true,
+      desiredWindowRevision: 2,
+      confirmedWindowRevision: 2,
+      desiredHardEndAt: '2026-12-28T02:00:00.000Z',
+      confirmedLockUntil: '2026-12-28T02:00:00.000Z',
+      failureReason: null,
+      affectedUids: [42],
+    })!;
+    const afterOldCleared = vigilApi.applyNetworkWindowUpdateToCard(withOldPending, oldReleasedUpdate);
+    expect(afterOldCleared.networkWindowStatus).to.equal('applied');
+    expect(afterOldCleared.networkClientConfirmed).to.equal(true);
+    expect(afterOldCleared.oldEndpointReleasePending).to.equal(false);
+    expect(afterOldCleared.oldEndpointPendingMachines).to.deep.equal([]);
+  });
+
+  it('merges network window atomically by networkProjectionRevision so online drift degrades applied/true to failed/false without tearing (P1 #3)', () => {
+    const confirmedCard: vigilApi.VigilStudentCard = {
+      machineId: 'ep-18',
+      examSessionId: 'ses-ep18',
+      uid: 42,
+      name: '甲同学',
+      studentId: 'S0042',
+      status: 'online',
+      examSeconds: 300,
+      eventCount: 0,
+      networkWindowStatus: 'applied',
+      networkDesiredLockUntil: '2026-12-28T02:20:00.000Z',
+      networkConfirmedLockUntil: '2026-12-28T02:20:00.000Z',
+      networkWindowRevision: 2,
+      networkProjectionRevision: 2,
+      networkClientConfirmed: true,
+      networkFailureReason: null,
+    };
+
+    // Online policy drift at the SAME desiredWindowRevision=2 bumps networkProjectionRevision 2 -> 3
+    // and degrades status='failed', clientConfirmed=false: MUST replace atomically!
+    const driftedHttpCard: vigilApi.VigilStudentCard = {
+      ...confirmedCard,
+      networkWindowStatus: 'failed',
+      networkConfirmedLockUntil: null,
+      networkProjectionRevision: 3,
+      networkClientConfirmed: false,
+      networkFailureReason: 'endpoint_window_state_drifted',
+    };
+    const mergedAfterDrift = vigilApi.mergeMonotonicStudentListCard(driftedHttpCard, confirmedCard);
+    expect(mergedAfterDrift.networkWindowStatus).to.equal('failed');
+    expect(mergedAfterDrift.networkClientConfirmed).to.equal(false);
+    expect(mergedAfterDrift.networkFailureReason).to.equal('endpoint_window_state_drifted');
+    expect(mergedAfterDrift.networkProjectionRevision).to.equal(3);
+
+    // Reverse: stale HTTP (desiredWindowRevision=2, networkProjectionRevision=1, sent/false)
+    // racing behind confirmed WS (desiredWindowRevision=2, networkProjectionRevision=2, applied/true)
+    // MUST keep applied/true atomically and NEVER produce torn status='sent' + clientConfirmed=true!
+    const staleHttpCard: vigilApi.VigilStudentCard = {
+      ...confirmedCard,
+      networkWindowStatus: 'sent',
+      networkConfirmedLockUntil: null,
+      networkProjectionRevision: 1,
+      networkClientConfirmed: false,
+      networkFailureReason: null,
+    };
+    const mergedAfterStale = vigilApi.mergeMonotonicStudentListCard(staleHttpCard, confirmedCard);
+    expect(mergedAfterStale.networkWindowStatus).to.equal('applied');
+    expect(mergedAfterStale.networkClientConfirmed).to.equal(true);
+    expect(mergedAfterStale.networkProjectionRevision).to.equal(2);
+
+    // WS network_window_update also checks projectionRevision at equal desiredWindowRevision!
+    const staleWs = vigilApi.parseVigilNetworkWindowUpdate({
+      type: 'network_window_update',
+      contestId: '64b000000000000000000099',
+      machineId: 'ep-18',
+      endpointId: 'ep-18',
+      activityId: 'exam-event:64b000000000000000000088',
+      desiredOperation: 'adjust',
+      executionStatus: 'sent',
+      clientConfirmed: false,
+      desiredWindowRevision: 2,
+      confirmedWindowRevision: 0,
+      projectionRevision: 1,
+      desiredHardEndAt: '2026-12-28T02:20:00.000Z',
+      confirmedLockUntil: null,
+      failureReason: null,
+      affectedUids: [42],
+    })!;
+    expect(staleWs.projectionRevision).to.equal(1);
+    const afterStaleWs = vigilApi.applyNetworkWindowUpdateToCard(confirmedCard, staleWs);
+    expect(afterStaleWs.networkWindowStatus).to.equal('applied');
+    expect(afterStaleWs.networkClientConfirmed).to.equal(true);
+    expect(afterStaleWs.networkProjectionRevision).to.equal(2);
+  });
 });

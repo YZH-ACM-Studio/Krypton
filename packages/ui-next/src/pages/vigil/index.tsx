@@ -62,10 +62,12 @@ import {
   type VigilExamStudentControlsResponse,
 } from '@/lib/exam-control-api';
 import {
+  applyNetworkWindowUpdateToCard,
   applyStudentControlProjectionToCard,
   applyStudentControlUpdateToCard,
   approveRequest,
   mergeMonotonicStudentListResponse,
+  parseVigilNetworkWindowUpdate,
   type StudentControlProjectionPatch,
   fetchApprovals,
   fetchClients,
@@ -100,7 +102,7 @@ import { StudentDetailSheet } from '@/pages/vigil/student-detail-sheet';
 import { MediaNodeBadge } from '@/pages/vigil/media-node-badge';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
 import { VigilDateTime, parseVigilTimestamp } from '@/pages/vigil/timestamp';
-import { getVigilSeverityPresentation } from '@/pages/vigil/i18n';
+import { getVigilSeverityPresentation, translateApprovalActionError } from '@/pages/vigil/i18n';
 import { hasRecordingTiming } from '@/pages/vigil/recording-timeline';
 import { cn } from '@/lib/cn';
 import { parseVigilSortKey, type VigilSortKey as SortKey } from '@/pages/vigil/sort';
@@ -1178,6 +1180,31 @@ export function AdminVigilExamDetailPage() {
   }
 
   function handleWsMessage(msg: VigilEventMessage) {
+    const networkUpdate = parseVigilNetworkWindowUpdate(msg);
+    if (networkUpdate) {
+      if (networkUpdate.contestId !== examId) return;
+      setStudentResp((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const items = prev.items.map((card) => {
+          const next = applyNetworkWindowUpdateToCard(card, networkUpdate);
+          if (next !== card) changed = true;
+          return next;
+        });
+        return changed ? { ...prev, items } : prev;
+      });
+      if (networkUpdate.isAlert) {
+        const machineShort = networkUpdate.endpointId.slice(0, 8);
+        if (networkUpdate.executionStatus === 'capability_not_supported') {
+          toast.error(`终端 ${machineShort} 客户端版本不支持单机网络锁调整，请及时核查。`);
+        } else if (networkUpdate.executionStatus === 'awaiting_release') {
+          toast.info(`旧终端 ${machineShort} 当前离线，已标记为等待解除。`);
+        } else {
+          toast.error(`终端 ${machineShort} 单机网络锁执行未确认，系统将自动重试。`);
+        }
+      }
+      return;
+    }
     const controlUpdate = parseVigilStudentControlUpdate(msg);
     if (controlUpdate) {
       if (controlUpdate.contestId !== examId) return;
@@ -1939,7 +1966,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
       setApproveTarget(null);
       onChanged();
     } catch (e) {
-      setActionError(e instanceof Error && e.message ? e.message : '操作失败');
+      setActionError(translateApprovalActionError(e));
     } finally {
       setBusy(false);
     }
@@ -1971,7 +1998,7 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
       setRejectTarget(null);
       onChanged();
     } catch (e) {
-      setActionError(e instanceof Error && e.message ? e.message : '操作失败');
+      setActionError(translateApprovalActionError(e));
     } finally {
       setBusy(false);
     }

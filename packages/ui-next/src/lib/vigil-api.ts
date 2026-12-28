@@ -471,6 +471,48 @@ export interface VigilStudentCard {
   clientConfirmed?: boolean;
   /** Latest OJ vigilSync projection if fetched from /student-controls or synced from control panel. */
   vigilSync?: StudentControlProjectionVigilSync | null;
+  /** LINK.2 / LINK.3 single-machine network window execution & terminal confirmation projection. */
+  networkWindowStatus?: VigilNetworkWindowStatus | null;
+  networkDesiredLockUntil?: string | null;
+  networkConfirmedLockUntil?: string | null;
+  networkWindowRevision?: number | null;
+  networkProjectionRevision?: number | null;
+  networkClientConfirmed?: boolean;
+  networkFailureReason?: string | null;
+  oldEndpointReleasePending?: boolean;
+  oldEndpointPendingMachines?: string[];
+}
+
+export type VigilNetworkWindowStatus =
+  | 'not_sent'
+  | 'sent'
+  | 'unknown'
+  | 'failed'
+  | 'applied'
+  | 'awaiting_release'
+  | 'released'
+  | 'capability_not_supported';
+
+export interface VigilNetworkWindowUpdateMsg {
+  type: 'network_window_update';
+  contestId: string;
+  machineId: string;
+  endpointId: string;
+  activityId: string;
+  desiredOperation: 'adjust' | 'release' | null;
+  executionStatus: VigilNetworkWindowStatus;
+  clientConfirmed: boolean;
+  desiredWindowRevision: number;
+  confirmedWindowRevision: number;
+  projectionRevision: number | null;
+  baseHardEndAt: string | null;
+  desiredHardEndAt: string | null;
+  confirmedLockUntil: string | null;
+  failureReason: string | null;
+  retryCount: number;
+  alertSuppressedCount: number;
+  affectedUids: number[];
+  isAlert: boolean;
 }
 
 export interface StudentControlProjectionVigilSync {
@@ -514,6 +556,194 @@ function parseOptionalDeadlineSyncStatus(
     return value;
   }
   return null;
+}
+
+function parseOptionalNetworkWindowStatus(value: unknown): VigilNetworkWindowStatus | null {
+  if (
+    value === 'not_sent'
+    || value === 'sent'
+    || value === 'unknown'
+    || value === 'failed'
+    || value === 'applied'
+    || value === 'awaiting_release'
+    || value === 'released'
+    || value === 'capability_not_supported'
+  ) {
+    return value;
+  }
+  return null;
+}
+
+/** Narrow a raw WS message to VigilNetworkWindowUpdateMsg without mutating use-vigil-socket.ts. */
+export function parseVigilNetworkWindowUpdate(raw: unknown): VigilNetworkWindowUpdateMsg | null {
+  if (!isRecord(raw) || raw.type !== 'network_window_update') return null;
+  if (typeof raw.contestId !== 'string' || !raw.contestId.trim()) return null;
+  const endpointId =
+    typeof raw.endpointId === 'string' && raw.endpointId.trim()
+      ? raw.endpointId.trim()
+      : (typeof raw.machineId === 'string' && raw.machineId.trim() ? raw.machineId.trim() : '');
+  if (!endpointId) return null;
+  const executionStatus = parseOptionalNetworkWindowStatus(raw.executionStatus);
+  if (!executionStatus) return null;
+  if (
+    typeof raw.desiredWindowRevision !== 'number'
+    || !Number.isSafeInteger(raw.desiredWindowRevision)
+    || raw.desiredWindowRevision < 0
+  ) {
+    return null;
+  }
+  const confirmedWindowRevision =
+    typeof raw.confirmedWindowRevision === 'number'
+    && Number.isSafeInteger(raw.confirmedWindowRevision)
+    && raw.confirmedWindowRevision >= 0
+      ? raw.confirmedWindowRevision
+      : 0;
+  const rawProjRev = raw.projectionRevision ?? raw.networkProjectionRevision;
+  const projectionRevision =
+    typeof rawProjRev === 'number'
+    && Number.isSafeInteger(rawProjRev)
+    && rawProjRev >= 0
+      ? rawProjRev
+      : null;
+  const desiredOperation =
+    raw.desiredOperation === 'adjust' || raw.desiredOperation === 'release'
+      ? raw.desiredOperation
+      : null;
+  const affectedUids: number[] = [];
+  if (Array.isArray(raw.affectedUids)) {
+    for (const item of raw.affectedUids) {
+      if (typeof item === 'number' && Number.isSafeInteger(item) && item > 0 && !affectedUids.includes(item)) {
+        affectedUids.push(item);
+      }
+    }
+  }
+  return {
+    type: 'network_window_update',
+    contestId: raw.contestId.trim(),
+    machineId: endpointId,
+    endpointId,
+    activityId: typeof raw.activityId === 'string' ? raw.activityId : '',
+    desiredOperation,
+    executionStatus,
+    clientConfirmed: raw.clientConfirmed === true,
+    desiredWindowRevision: raw.desiredWindowRevision,
+    confirmedWindowRevision,
+    projectionRevision,
+    baseHardEndAt: typeof raw.baseHardEndAt === 'string' ? raw.baseHardEndAt : null,
+    desiredHardEndAt: typeof raw.desiredHardEndAt === 'string' ? raw.desiredHardEndAt : null,
+    confirmedLockUntil: typeof raw.confirmedLockUntil === 'string' ? raw.confirmedLockUntil : null,
+    failureReason: typeof raw.failureReason === 'string' ? raw.failureReason : null,
+    retryCount:
+      typeof raw.retryCount === 'number' && Number.isSafeInteger(raw.retryCount) && raw.retryCount >= 0
+        ? raw.retryCount
+        : 0,
+    alertSuppressedCount:
+      typeof raw.alertSuppressedCount === 'number'
+      && Number.isSafeInteger(raw.alertSuppressedCount)
+      && raw.alertSuppressedCount >= 0
+        ? raw.alertSuppressedCount
+        : 0,
+    affectedUids,
+    isAlert: raw.isAlert === true,
+  };
+}
+
+function shouldKeepExistingNetworkWindow(
+  existingWindowRev: number | null,
+  existingProjRev: number | null,
+  incomingWindowRev: number | null,
+  incomingProjRev: number | null,
+): boolean {
+  if (existingWindowRev === null) return false;
+  if (incomingWindowRev === null) return true;
+  if (existingWindowRev !== incomingWindowRev) {
+    return existingWindowRev > incomingWindowRev;
+  }
+  if (existingProjRev !== null && incomingProjRev !== null) {
+    return existingProjRev > incomingProjRev;
+  }
+  if (existingProjRev !== null && incomingProjRev === null) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Apply a WS network_window_update monotonically to a student card:
+ * - Matching machineId updates its own terminal lock status atomically using
+ *   (desiredWindowRevision, projectionRevision) ordering (so online drift degrades cleanly).
+ * - Another machine releasing this student's lease updates oldEndpointReleasePending cleanly
+ *   without touching the current active machine's own lock status (A14).
+ */
+export function applyNetworkWindowUpdateToCard(
+  card: VigilStudentCard,
+  msg: VigilNetworkWindowUpdateMsg,
+): VigilStudentCard {
+  if (card.machineId === msg.endpointId) {
+    const existingWindowRev =
+      typeof card.networkWindowRevision === 'number' ? card.networkWindowRevision : null;
+    const existingProjRev =
+      typeof card.networkProjectionRevision === 'number' ? card.networkProjectionRevision : null;
+    if (
+      shouldKeepExistingNetworkWindow(
+        existingWindowRev,
+        existingProjRev,
+        msg.desiredWindowRevision,
+        msg.projectionRevision,
+      )
+    ) {
+      return card;
+    }
+    return {
+      ...card,
+      networkWindowStatus: msg.executionStatus,
+      networkDesiredLockUntil: msg.desiredHardEndAt ?? card.networkDesiredLockUntil ?? null,
+      networkConfirmedLockUntil: msg.confirmedLockUntil,
+      networkWindowRevision: msg.desiredWindowRevision,
+      networkProjectionRevision: msg.projectionRevision,
+      networkClientConfirmed: msg.clientConfirmed === true,
+      networkFailureReason: msg.failureReason,
+    };
+  }
+  if (
+    msg.desiredOperation === 'release'
+    && card.uid != null
+    && msg.affectedUids.includes(card.uid)
+  ) {
+    const existingMachines = Array.isArray(card.oldEndpointPendingMachines)
+      ? [...card.oldEndpointPendingMachines]
+      : [];
+    const hasEndpoint = existingMachines.includes(msg.endpointId);
+    let nextMachines = existingMachines;
+    if (msg.executionStatus === 'released' && msg.clientConfirmed) {
+      if (hasEndpoint) {
+        nextMachines = existingMachines.filter((ep) => ep !== msg.endpointId);
+      }
+    } else if (
+      msg.executionStatus === 'awaiting_release'
+      || msg.executionStatus === 'sent'
+      || msg.executionStatus === 'failed'
+      || msg.executionStatus === 'unknown'
+      || msg.executionStatus === 'not_sent'
+    ) {
+      if (!hasEndpoint) {
+        nextMachines = [...existingMachines, msg.endpointId].sort();
+      }
+    }
+    const nextPending = nextMachines.length > 0;
+    if (
+      nextPending === (card.oldEndpointReleasePending === true)
+      && nextMachines.length === existingMachines.length
+    ) {
+      return card;
+    }
+    return {
+      ...card,
+      oldEndpointReleasePending: nextPending,
+      oldEndpointPendingMachines: nextMachines,
+    };
+  }
+  return card;
 }
 
 /** Narrow a raw WS message to VigilStudentControlUpdateMsg without mutating use-vigil-socket.ts. */
@@ -694,6 +924,44 @@ export function mergeMonotonicStudentListCard(
       };
     } else if (existing.classroomName && !incoming.classroomName) {
       merged = { ...incoming, classroomName: existing.classroomName };
+    }
+    const existingNetRev =
+      typeof existing.networkWindowRevision === 'number' ? existing.networkWindowRevision : null;
+    const existingNetProjRev =
+      typeof existing.networkProjectionRevision === 'number' ? existing.networkProjectionRevision : null;
+    const incomingNetRev =
+      typeof incoming.networkWindowRevision === 'number' ? incoming.networkWindowRevision : null;
+    const incomingNetProjRev =
+      typeof incoming.networkProjectionRevision === 'number' ? incoming.networkProjectionRevision : null;
+    if (
+      shouldKeepExistingNetworkWindow(
+        existingNetRev,
+        existingNetProjRev,
+        incomingNetRev,
+        incomingNetProjRev,
+      )
+    ) {
+      merged = {
+        ...merged,
+        networkWindowStatus: existing.networkWindowStatus ?? null,
+        networkDesiredLockUntil: existing.networkDesiredLockUntil ?? null,
+        networkConfirmedLockUntil: existing.networkConfirmedLockUntil ?? null,
+        networkWindowRevision: existingNetRev,
+        networkProjectionRevision: existingNetProjRev,
+        networkClientConfirmed: existing.networkClientConfirmed === true,
+        networkFailureReason: existing.networkFailureReason ?? null,
+      };
+    } else if (incomingNetRev !== null) {
+      merged = {
+        ...merged,
+        networkWindowStatus: incoming.networkWindowStatus ?? null,
+        networkDesiredLockUntil: incoming.networkDesiredLockUntil ?? null,
+        networkConfirmedLockUntil: incoming.networkConfirmedLockUntil ?? null,
+        networkWindowRevision: incomingNetRev,
+        networkProjectionRevision: incomingNetProjRev,
+        networkClientConfirmed: incoming.networkClientConfirmed === true,
+        networkFailureReason: incoming.networkFailureReason ?? null,
+      };
     }
   }
   if (cachedProjection && merged.uid != null && cachedProjection.uid === merged.uid) {

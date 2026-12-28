@@ -23,7 +23,7 @@ import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { VigilStudentCard as StudentData, VigilStudentStatus } from '@/lib/vigil-api';
 import { getCachedVigilBaseUrl } from '@/lib/vigil-api';
-import { describeVigilCardSyncBadge } from '@/pages/vigil/i18n';
+import { describeNetworkWindowBadge, describeVigilCardSyncBadge } from '@/pages/vigil/i18n';
 import { cn } from '@/lib/cn';
 
 /**
@@ -94,7 +94,21 @@ export function StudentCard({ student, onClick, onDoubleClick }: StudentCardProp
   const thumb = absoluteThumb(student.recentScreenshotUrl);
   const hasExtended = isCardDeadlineExtended(student);
   const syncBadge = describeVigilCardSyncBadge(student.deadlineSyncStatus, student.clientConfirmed);
-  const showControlBadges = Boolean(student.answerPaused || hasExtended || syncBadge || student.finishPending);
+  const networkBadge = describeNetworkWindowBadge({
+    status: student.networkWindowStatus,
+    clientConfirmed: student.networkClientConfirmed,
+    confirmedLockUntil: student.networkConfirmedLockUntil,
+    failureReason: student.networkFailureReason,
+  });
+  const showOldReleasePending = student.oldEndpointReleasePending === true && student.networkWindowStatus !== 'awaiting_release';
+  const showControlBadges = Boolean(
+    student.answerPaused
+    || hasExtended
+    || syncBadge
+    || student.finishPending
+    || networkBadge
+    || showOldReleasePending,
+  );
 
   return (
     <Button
@@ -151,6 +165,12 @@ export function StudentCard({ student, onClick, onDoubleClick }: StudentCardProp
             ) : null}
             {syncBadge ? (
               <Badge variant="outline" tone={syncBadge.tone} size="sm">{syncBadge.label}</Badge>
+            ) : null}
+            {networkBadge ? (
+              <Badge variant="soft" tone={networkBadge.tone} size="sm">{networkBadge.label}</Badge>
+            ) : null}
+            {showOldReleasePending ? (
+              <Badge variant="outline" tone="warning" size="sm">旧机等待解除</Badge>
             ) : null}
           </div>
         ) : null}

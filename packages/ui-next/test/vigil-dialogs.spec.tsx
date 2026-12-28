@@ -1111,4 +1111,132 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
       invalidateVigilTokenCache();
     }
   });
+
+  it('renders Chinese single-machine network lock badges on StudentCard with zero raw snake_case (LINK.3)', () => {
+    const cases: Array<{ card: VigilStudentCard; expectedText: string; forbiddenRaw: string }> = [
+      {
+        card: makeStudent({
+          networkWindowStatus: 'sent',
+          networkClientConfirmed: false,
+          networkWindowRevision: 1,
+        }),
+        expectedText: '等锁中',
+        forbiddenRaw: 'not_sent',
+      },
+      {
+        card: makeStudent({
+          networkWindowStatus: 'failed',
+          networkClientConfirmed: false,
+          networkFailureReason: 'endpoint_offline',
+        }),
+        expectedText: '网络锁执行失败',
+        forbiddenRaw: 'endpoint_offline',
+      },
+      {
+        card: makeStudent({
+          networkWindowStatus: 'applied',
+          networkClientConfirmed: true,
+          networkConfirmedLockUntil: '2026-12-28T02:20:00.000Z',
+          oldEndpointReleasePending: true,
+          oldEndpointPendingMachines: ['ep-12'],
+        }),
+        expectedText: '旧机等待解除',
+        forbiddenRaw: 'awaiting_release',
+      },
+      {
+        card: makeStudent({
+          networkWindowStatus: 'capability_not_supported',
+          networkClientConfirmed: false,
+          networkFailureReason: 'capability_not_supported',
+        }),
+        expectedText: '旧客户端不支持',
+        forbiddenRaw: 'capability_not_supported',
+      },
+    ];
+
+    for (const item of cases) {
+      const { container, unmount } = render(
+        <StudentCard student={item.card} onClick={() => undefined} onDoubleClick={() => undefined} />,
+      );
+      expect(container.textContent).toContain(item.expectedText);
+      expect(container.textContent).not.toContain(item.forbiddenRaw);
+      unmount();
+    }
+
+    // Q11: Distinguish awaiting_release whose local hard cutoff already passed (still unconfirmed!)
+    // from confirmed released state — never claim clientConfirmed when cutoff passed offline.
+    const { container: cutoffContainer, unmount: unmountCutoff } = render(
+      <StudentCard
+        student={makeStudent({
+          status: 'ended',
+          endedReason: '已换机',
+          networkWindowStatus: 'awaiting_release',
+          networkClientConfirmed: false,
+          networkConfirmedLockUntil: '2020-01-01T00:00:00.000Z',
+        })}
+        onClick={() => undefined}
+        onDoubleClick={() => undefined}
+      />,
+    );
+    expect(cutoffContainer.textContent).toContain('本机硬截止已到，未确认');
+    expect(cutoffContainer.textContent).not.toContain('网络锁已解除');
+    unmountCutoff();
+  });
+
+  it('translates LINK.3 approval endpoint errors to clean Chinese copy without raw JSON or snake_case (P2 #5)', async () => {
+    const i18nMod = await import('../src/pages/vigil/i18n');
+    const vigilApiMod = await import('../src/lib/vigil-api');
+    const translate = (i18nMod as unknown as { translateApprovalActionError?: (err: unknown) => string }).translateApprovalActionError;
+    expect(typeof translate).toBe('function');
+
+    const samples: Array<{ err: unknown; expectContains: string; forbid: string }> = [
+      {
+        err: new vigilApiMod.VigilHttpError('POST', '/api/approvals/a1/approve', 403, '{"detail":"endpoint_school_mismatch"}'),
+        expectContains: '学校',
+        forbid: 'endpoint_school_mismatch',
+      },
+      {
+        err: new vigilApiMod.VigilHttpError(
+          'POST',
+          '/api/approvals/a2/approve',
+          403,
+          JSON.stringify({ detail: { reason: 'endpoint_seat_binding_required', message: '该备用机未绑定有效座位，不能作为本场考试的换机终端。' } }),
+        ),
+        expectContains: '未绑定有效座位',
+        forbid: '{"detail"',
+      },
+      {
+        err: new vigilApiMod.VigilHttpError('POST', '/api/approvals/a3/approve', 403, '{"detail":"endpoint_not_registered"}'),
+        expectContains: '登记',
+        forbid: 'endpoint_not_registered',
+      },
+      {
+        err: new vigilApiMod.VigilHttpError('POST', '/api/approvals/a4/approve', 503, '{"detail":"endpoint_eligibility_unavailable"}'),
+        expectContains: '核验',
+        forbid: 'endpoint_eligibility_unavailable',
+      },
+      {
+        err: new vigilApiMod.VigilHttpError('POST', '/api/approvals/a5/approve', 403, '{"detail":"exam_network_execution_ambiguous"}'),
+        expectContains: '冲突',
+        forbid: 'exam_network_execution_ambiguous',
+      },
+      {
+        err: new vigilApiMod.VigilHttpError('POST', '/api/approvals/a6/approve', 409, '{"detail":"contest_ended"}'),
+        expectContains: '已过',
+        forbid: 'contest_ended',
+      },
+      {
+        err: new vigilApiMod.VigilHttpError('POST', '/api/approvals/a7/approve', 409, '{"detail":"takeover_target_changed"}'),
+        expectContains: '会话',
+        forbid: 'takeover_target_changed',
+      },
+    ];
+
+    for (const sample of samples) {
+      const text = translate!(sample.err);
+      expect(text).toContain(sample.expectContains);
+      expect(text).not.toContain(sample.forbid);
+      expect(text).not.toContain('{');
+    }
+  });
 });

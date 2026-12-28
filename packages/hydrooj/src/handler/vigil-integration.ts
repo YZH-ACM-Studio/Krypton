@@ -62,7 +62,10 @@ import * as document from '../model/document';
 import {
     computeEffectiveNetworkWait,
     getParticipantControl,
+    latchMachineSwitchLockApplyFailed,
     reconcileParticipantNetworkWindowProjection,
+    reconcileStudentMachineSwitchNetworkLock,
+    verifyContestSwitchEndpointEligibility,
     type ExamControlNetworkWindowRecord,
     type ExamControlVigilSyncRecord,
 } from '../model/exam-control';
@@ -170,6 +173,7 @@ export interface VigilStudentControlProjection {
         obscurePaper: boolean;
         confirmedLockUntil: string | null;
         endpointId: string | null;
+        oldEndpointReleasePending: boolean;
     };
     networkWindow: VigilStudentNetworkWindowProjection | null;
 }
@@ -256,17 +260,19 @@ async function resolveSeatInfoForStudent(
     }
     const machineId = options.machineId?.trim();
     if (machineId) {
-        const bindingsColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('endpoint.seatBindings') as {
-            findOne?: (query: Record<string, unknown>) => Promise<{ sourceSeatId?: string } | null>;
-        } | undefined;
-        if (bindingsColl && typeof bindingsColl.findOne === 'function') {
-            const binding = await bindingsColl.findOne({ domainId, endpointId: machineId, status: 'active' });
-            if (binding && typeof binding.sourceSeatId === 'string' && binding.sourceSeatId.trim()) {
-                return {
-                    seatLabel: binding.sourceSeatId.trim(),
-                    classroomName: null,
-                    sourceSeatId: binding.sourceSeatId.trim(),
-                };
+        for (const collName of ['exam.endpointSeatBindings', 'endpoint.seatBindings'] as const) {
+            const bindingsColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.(collName) as {
+                findOne?: (query: Record<string, unknown>) => Promise<{ sourceSeatId?: string } | null>;
+            } | undefined;
+            if (bindingsColl && typeof bindingsColl.findOne === 'function') {
+                const binding = await bindingsColl.findOne({ domainId, endpointId: machineId, status: 'active' });
+                if (binding && typeof binding.sourceSeatId === 'string' && binding.sourceSeatId.trim()) {
+                    return {
+                        seatLabel: binding.sourceSeatId.trim(),
+                        classroomName: null,
+                        sourceSeatId: binding.sourceSeatId.trim(),
+                    };
+                }
             }
         }
     }
@@ -283,6 +289,7 @@ async function loadOptionalParticipantControl(
         firstEnteredAt: ctrl.firstEnteredAt,
         paused: ctrl.paused,
         controlVersion: ctrl.controlVersion,
+        pendingReleaseEndpoints: ctrl.pendingReleaseEndpoints ?? [],
         networkWait: ctrl.networkWait ?? { ...NO_NETWORK_WAIT },
         networkWindow: ctrl.networkWindow ?? null,
         vigilSync: ctrl.vigilSync ?? null,
@@ -477,6 +484,7 @@ export async function resolveVigilStudentControlProjection(
                 ? dynamicNetworkWait.confirmedLockUntil.toISOString()
                 : null,
             endpointId: dynamicNetworkWait.endpointId ?? null,
+            oldEndpointReleasePending: dynamicNetworkWait.oldEndpointReleasePending === true,
         },
         networkWindow: serializeNetworkWindow(control.networkWindow),
     };
@@ -766,6 +774,30 @@ class VigilResolveContestRoleHandler extends VigilApiHandler {
     ) {
         const resolvedDomainId = resolveVigilTargetDomain(this, domainId, targetDomainId, _args?.domainId);
         const role = await resolveVigilContestRole(resolvedDomainId, contestId, uid);
+        const trimmedMachineId = machineId.trim();
+        if (trimmedMachineId && ObjectId.isValid(contestId) && typeof verifyContestSwitchEndpointEligibility === 'function') {
+            const elig = await verifyContestSwitchEndpointEligibility({
+                domainId: resolvedDomainId,
+                tid: new ObjectId(contestId),
+                endpointId: trimmedMachineId,
+            });
+            if (!elig.eligible) {
+                await OplogModel.log(this as any, 'vigil.contest_role_resolved', {
+                    domainId: resolvedDomainId,
+                    contestId,
+                    uid,
+                    machineId: trimmedMachineId,
+                    sessionId,
+                    participationMode: role.participationMode,
+                    eligible: false,
+                    stage: 'resolve_role_endpoint_gate',
+                    reason: elig.reason,
+                });
+                this.response.status = 403;
+                this.response.body = { error: elig.reason, message: elig.message };
+                return;
+            }
+        }
         await OplogModel.log(this as any, 'vigil.contest_role_resolved', {
             domainId: resolvedDomainId,
             contestId,
@@ -911,6 +943,58 @@ class VigilLookupStudentHandler extends VigilApiHandler {
     }
 }
 
+// ─── POST /api/vigil/verify-switch-endpoint ──────────────────────────────
+
+class VigilVerifySwitchEndpointHandler extends VigilApiHandler {
+    @post('domainId', Types.String, true)
+    @param('contestId', Types.String)
+    @param('uid', Types.Int)
+    @param('machineId', Types.String)
+    @param('stage', Types.String, true)
+    @post('targetDomainId', Types.String, true)
+    async post(
+        _args: any,
+        domainId: string | undefined,
+        contestId: string,
+        uid: number,
+        machineId: string,
+        stage = 'approval',
+        targetDomainId?: string,
+    ) {
+        if (!ObjectId.isValid(contestId) || !Number.isSafeInteger(uid) || uid <= 0 || !machineId.trim()) {
+            this.response.status = 400;
+            this.response.body = { ok: false, error: 'invalid_switch_endpoint_query' };
+            return;
+        }
+        const resolvedDomainId = resolveVigilTargetDomain(this, domainId, targetDomainId, _args?.domainId || 'system');
+        const tid = new ObjectId(contestId);
+        const elig = await verifyContestSwitchEndpointEligibility({
+            domainId: resolvedDomainId,
+            tid,
+            endpointId: machineId.trim(),
+        });
+        await OplogModel.log(this as any, 'vigil.switch_endpoint_verified', {
+            domainId: resolvedDomainId,
+            contestId,
+            uid,
+            machineId: machineId.trim(),
+            stage: stage === 'activation' ? 'activation' : 'approval',
+            networkLockActive: elig.networkLockActive,
+            isSpare: elig.isSpare,
+            eligible: elig.eligible,
+            reason: elig.reason,
+        });
+        this.response.body = {
+            ok: true,
+            eligible: elig.eligible,
+            networkLockActive: elig.networkLockActive,
+            isSpare: elig.isSpare,
+            reason: elig.reason,
+            message: elig.message,
+        };
+    }
+}
+
 // ─── POST /api/vigil/notify-session-opened ────────────────────────────────
 
 class VigilNotifySessionOpenedHandler extends VigilApiHandler {
@@ -941,6 +1025,88 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
             this.response.body = denied;
             return;
         }
+        const tidObj = new ObjectId(tid);
+        let switchElig: Awaited<ReturnType<typeof verifyContestSwitchEndpointEligibility>> | null = null;
+        if (typeof verifyContestSwitchEndpointEligibility === 'function') {
+            switchElig = await verifyContestSwitchEndpointEligibility({
+                domainId: resolvedDomainId,
+                tid: tidObj,
+                endpointId: machineId,
+            });
+            if (!switchElig.eligible) {
+                await OplogModel.log(this as any, 'vigil.session_opened_rejected', {
+                    sessionId,
+                    ojUserId,
+                    domainId: resolvedDomainId,
+                    tid,
+                    machineId,
+                    stage: 'activation_endpoint_gate',
+                    reason: switchElig.reason,
+                });
+                this.response.status = 403;
+                this.response.body = { error: switchElig.reason, message: switchElig.message };
+                return;
+            }
+        }
+        const hasActiveNetworkLock = Boolean(switchElig?.networkLockActive);
+        let tdocForProjection: Tdoc | null = null;
+        if (hasActiveNetworkLock) {
+            try {
+                tdocForProjection = await contestModel.get(resolvedDomainId, tidObj);
+            } catch (contestLoadErr) {
+                await OplogModel.log(this as any, 'vigil.session_opened_rejected', {
+                    sessionId,
+                    ojUserId,
+                    domainId: resolvedDomainId,
+                    tid,
+                    machineId,
+                    stage: 'active_network_lock_contest_load_failed',
+                    reason: contestLoadErr instanceof Error ? contestLoadErr.message : String(contestLoadErr),
+                });
+                this.response.status = 503;
+                this.response.body = {
+                    error: 'exam_network_lock_unavailable',
+                    message: '无法读取本场网络锁考试配置，已阻断入场。',
+                };
+                return;
+            }
+            if (!tdocForProjection) {
+                await OplogModel.log(this as any, 'vigil.session_opened_rejected', {
+                    sessionId,
+                    ojUserId,
+                    domainId: resolvedDomainId,
+                    tid,
+                    machineId,
+                    stage: 'active_network_lock_contest_missing',
+                    reason: 'contest_not_found',
+                });
+                this.response.status = 503;
+                this.response.body = {
+                    error: 'exam_network_lock_unavailable',
+                    message: '未找到本场网络锁考试配置，已阻断入场。',
+                };
+                return;
+            }
+        } else {
+            tdocForProjection = await contestModel.get(resolvedDomainId, tidObj).catch(() => null);
+        }
+        // Snapshot prior machineIds before activation updates vigil.client_sessions.
+        let previousMachineIds: string[] = [];
+        try {
+            const priorSessions = await db
+                .collection('vigil.client_sessions')
+                .find({ domainId: resolvedDomainId, contestId: tidObj, uid: ojUserId })
+                .toArray();
+            previousMachineIds = Array.from(
+                new Set(
+                    priorSessions
+                        .map((row: any) => (typeof row?.machineId === 'string' ? row.machineId.trim() : ''))
+                        .filter((mid: string) => Boolean(mid) && mid !== machineId.trim()),
+                ),
+            );
+        } catch {
+            previousMachineIds = [];
+        }
         await activateVigilClientSession(sessionId, resolvedDomainId, tid, ojUserId, machineId, clientProtocolVersion, clientVersion, role);
         await OplogModel.log(this as any, 'vigil.session_opened', {
             sessionId,
@@ -961,7 +1127,60 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
         } catch {
             /* best-effort */
         }
-        const tdocForProjection = await contestModel.get(resolvedDomainId, new ObjectId(tid)).catch(() => null);
+        if (tdocForProjection && typeof reconcileStudentMachineSwitchNetworkLock === 'function') {
+            try {
+                await reconcileStudentMachineSwitchNetworkLock({
+                    domainId: resolvedDomainId,
+                    tid: tidObj,
+                    tdoc: tdocForProjection,
+                    uid: ojUserId,
+                    sessionId,
+                    newMachineId: machineId,
+                    previousMachineIds,
+                });
+            } catch (switchError) {
+                const reason = switchError instanceof Error ? switchError.message : String(switchError);
+                if (hasActiveNetworkLock) {
+                    if (typeof latchMachineSwitchLockApplyFailed === 'function') {
+                        await latchMachineSwitchLockApplyFailed({
+                            domainId: resolvedDomainId,
+                            tid: tidObj,
+                            uid: ojUserId,
+                            endpointId: machineId,
+                            failureReason: reason,
+                            activityId: switchElig?.execution?.activityId,
+                            eventId: switchElig?.event?._id?.toHexString(),
+                            executionId: switchElig?.execution?._id?.toHexString(),
+                            networkPolicyRevision: switchElig?.execution?.networkPolicyRevision,
+                            baseHardEndAt: switchElig?.execution?.hardEndAt,
+                        }).catch(() => undefined);
+                    }
+                    await OplogModel.log(this as any, 'vigil.session_opened_network_switch_failed', {
+                        sessionId,
+                        ojUserId,
+                        domainId: resolvedDomainId,
+                        tid,
+                        machineId,
+                        stage: 'switch_network_reconcile_failed',
+                        reason,
+                    });
+                    this.response.status = 503;
+                    this.response.body = {
+                        error: 'exam_network_lock_reconcile_failed',
+                        message: '单机网络锁同步前置失败，已阻断入场并遮蔽试卷。',
+                    };
+                    return;
+                }
+                void OplogModel.log(this as any, 'vigil.session_opened_network_switch_warn', {
+                    sessionId,
+                    ojUserId,
+                    domainId: resolvedDomainId,
+                    tid,
+                    machineId,
+                    reason,
+                });
+            }
+        }
         const studentControl = tdocForProjection
             ? await resolveVigilStudentControlProjection(resolvedDomainId, tdocForProjection, ojUserId, { machineId })
             : null;
@@ -1845,6 +2064,7 @@ export async function apply(ctx: Context) {
     ctx.Route('admin_vigil_resolve_contests', '/api/admin/vigil/resolve-contests', VigilResolveContestsHandler, PRIV.PRIV_EDIT_SYSTEM);
     ctx.Route('vigil_lookup_student', '/api/vigil/lookup-student', VigilLookupStudentHandler);
     ctx.Route('vigil_resolve_contest_role', '/api/vigil/resolve-contest-role', VigilResolveContestRoleHandler);
+    ctx.Route('vigil_verify_switch_endpoint', '/api/vigil/verify-switch-endpoint', VigilVerifySwitchEndpointHandler);
     ctx.Route('vigil_notify_session_opened', '/api/vigil/notify-session-opened', VigilNotifySessionOpenedHandler);
     ctx.Route('vigil_notify_session_closed', '/api/vigil/notify-session-closed', VigilNotifySessionClosedHandler);
     ctx.Route('vigil_student_control_state', '/api/vigil/student-control-state', VigilStudentControlStateHandler);

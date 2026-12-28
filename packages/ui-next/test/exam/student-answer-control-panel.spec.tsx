@@ -1130,4 +1130,57 @@ describe('studentAnswerControlPanel (shared across Workbench & Vigil)', () => {
     expect(screen.getByText(/当前活动不支持单人作答控制/)).toBeVisible();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('renders single-machine network lock status, unsupported old client, and oldEndpointReleasePending in Chinese (LINK.3)', async () => {
+    const snap = makeSnapshot({
+      networkWait: {
+        waiting: false,
+        reason: 'none',
+        obscurePaper: false,
+        confirmedLockUntil: '2026-12-25T03:30:00.000Z',
+        endpointId: 'ep-18',
+        oldEndpointReleasePending: true,
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => jsonRes(snap)));
+
+    const { rerender } = render(
+      <StudentAnswerControlPanel
+        surface="vigil"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        student={DEFAULT_STUDENT}
+        canManageExamAnswers
+        expectedSessionId="sess-locked-1"
+        readonlyHint={{
+          networkWindowStatus: 'applied',
+          networkClientConfirmed: true,
+          networkConfirmedLockUntil: '2026-12-25T03:30:00.000Z',
+          networkDesiredLockUntil: '2026-12-25T03:30:00.000Z',
+          oldEndpointReleasePending: true,
+        }}
+      />,
+    );
+
+    expect(await screen.findByText('本机网络锁已生效')).toBeVisible();
+    expect(screen.getByText(/旧机当前离线/)).toBeVisible();
+
+    rerender(
+      <StudentAnswerControlPanel
+        surface="vigil"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        student={DEFAULT_STUDENT}
+        canManageExamAnswers={false}
+        readonlyHint={{
+          networkWindowStatus: 'capability_not_supported',
+          networkClientConfirmed: false,
+          networkFailureReason: 'capability_not_supported',
+        }}
+      />,
+    );
+
+    expect(screen.getByText('旧客户端不支持')).toBeVisible();
+    expect(screen.queryByText('capability_not_supported')).toBeNull();
+  });
 });

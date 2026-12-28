@@ -32,7 +32,11 @@ import type { StudentControlSnapshot } from '@/lib/exam-control-api';
 // — a thin wrapper that normalises to UTC before handing to <DateTime/> —
 // so heartbeat + event log timestamps render in the proctor's local zone.
 import { VigilDateTime as DateTime } from '@/pages/vigil/timestamp';
-import { getVigilSeverityPresentation, translateEventType } from '@/pages/vigil/i18n';
+import {
+  describeNetworkWindowBadge,
+  getVigilSeverityPresentation,
+  translateEventType,
+} from '@/pages/vigil/i18n';
 import {
   listStudentEvents,
   prepareBrowserDownload,
@@ -276,6 +280,12 @@ export function StudentDetailSheet({
   }
 
   const ended = student.status === 'ended';
+  const networkBadge = describeNetworkWindowBadge({
+    status: student.networkWindowStatus,
+    clientConfirmed: student.networkClientConfirmed,
+    confirmedLockUntil: student.networkConfirmedLockUntil,
+    failureReason: student.networkFailureReason,
+  });
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -315,6 +325,26 @@ export function StudentDetailSheet({
                     最近心跳 <DateTime value={student.lastHeartbeat} mode="datetime" />
                   </p>
                 )}
+                {networkBadge || student.oldEndpointReleasePending ? (
+                  <div className="space-y-1 border-t border-line-subtle pt-2 text-2xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {networkBadge ? (
+                        <Badge variant="soft" tone={networkBadge.tone} size="sm">{networkBadge.label}</Badge>
+                      ) : null}
+                      {student.oldEndpointReleasePending ? (
+                        <Badge variant="outline" tone="warning" size="sm">旧机等待解除</Badge>
+                      ) : null}
+                    </div>
+                    {networkBadge?.detail ? (
+                      <p className="text-fg-subtle">{networkBadge.detail}</p>
+                    ) : null}
+                    {student.networkConfirmedLockUntil ? (
+                      <p className="font-mono text-fg-subtle tabular">
+                        本机已确认锁止至 <DateTime value={student.networkConfirmedLockUntil} mode="datetime" />
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
 
               {/* Quick actions grid */}
@@ -396,6 +426,12 @@ export function StudentDetailSheet({
                         deadlineSyncStatus: student.deadlineSyncStatus,
                         deadlineSyncError: student.deadlineSyncError,
                         clientConfirmed: student.clientConfirmed,
+                        networkWindowStatus: student.networkWindowStatus,
+                        networkDesiredLockUntil: student.networkDesiredLockUntil,
+                        networkConfirmedLockUntil: student.networkConfirmedLockUntil,
+                        networkClientConfirmed: student.networkClientConfirmed,
+                        networkFailureReason: student.networkFailureReason,
+                        oldEndpointReleasePending: student.oldEndpointReleasePending,
                       }}
                       onRequestClose={() => onOpenChange(false)}
                       onStateSynced={onControlStateSynced}

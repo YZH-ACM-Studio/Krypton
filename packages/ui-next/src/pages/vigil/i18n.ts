@@ -155,3 +155,188 @@ export function describeVigilCardSyncBadge(
   }
   return null;
 }
+
+const NETWORK_WINDOW_FAILURE_REASON_ZH: Record<string, string> = {
+  endpoint_offline: '终端当前离线，等待重新上线后重试。',
+  endpoint_offline_before_send: '下发前终端已离线，等待重新上线后重试。',
+  endpoint_connection_changed_before_send: '终端连接状态变化，等待重试确认。',
+  dispatch_cancelled_before_transport: '命令发送已中断，等待重试。',
+  transport_send_failed_delivery_unknown: '投递结果未知，正在核对终端实际状态。',
+  capability_not_supported: '终端客户端版本不支持单机网络锁调整，请升级客户端。',
+  endpoint_capability_missing: '终端未上报单机网络锁调整能力，请升级客户端。',
+  endpoint_capability_version_mismatch: '终端单机网络锁协议版本不匹配，请升级客户端。',
+  window_intent_expired: '已超过该生有效截止时间，不再补发续锁命令。',
+  endpoint_window_state_drifted: '终端实际锁状态与预期不一致，系统将自动重发。',
+  release_blocked_endpoint_occupied: '旧机当前仍有其他考生或活动占用，已保留锁定未误解除。',
+  endpoint_rpc_timeout: '终端执行超时，正在等待自动重试。',
+};
+
+export function translateNetworkWindowFailureReason(reason: string | null | undefined): string {
+  if (!reason) return '终端网络锁执行异常，请核对终端连接状态。';
+  const mapped = NETWORK_WINDOW_FAILURE_REASON_ZH[reason];
+  if (mapped) return mapped;
+  return '终端网络锁执行异常，请核对终端连接状态。';
+}
+
+export interface NetworkWindowBadgePresentation {
+  label: string;
+  detail: string | null;
+  tone: BadgeTone;
+}
+
+export function describeNetworkWindowBadge(input: {
+  status?: string | null;
+  clientConfirmed?: boolean;
+  confirmedLockUntil?: string | null;
+  failureReason?: string | null;
+  nowMs?: number;
+}): NetworkWindowBadgePresentation | null {
+  const status = input.status ?? null;
+  if (!status) return null;
+  if (status === 'capability_not_supported') {
+    return {
+      label: '旧客户端不支持',
+      detail: translateNetworkWindowFailureReason('capability_not_supported'),
+      tone: 'danger',
+    };
+  }
+  if (status === 'applied' && input.clientConfirmed === true) {
+    return {
+      label: '本机网络锁已生效',
+      detail: '终端已返回网络锁生效回执。',
+      tone: 'success',
+    };
+  }
+  if (status === 'released' && input.clientConfirmed === true) {
+    return {
+      label: '网络锁已解除',
+      detail: '终端已确认解除该生额外网络锁。',
+      tone: 'neutral',
+    };
+  }
+  if (status === 'awaiting_release') {
+    const nowMs = input.nowMs ?? Date.now();
+    const cutoffMs = input.confirmedLockUntil ? Date.parse(input.confirmedLockUntil) : Number.NaN;
+    if (Number.isFinite(cutoffMs) && cutoffMs <= nowMs && input.clientConfirmed !== true) {
+      return {
+        label: '旧机等待解除（本机硬截止已到，未确认）',
+        detail: '本机最后确认的硬截止时间已到，但尚未收到终端解除回执。',
+        tone: 'warning',
+      };
+    }
+    return {
+      label: '旧机等待解除',
+      detail: '旧机当前离线，重新上线并核对占用情况后将自动解除。',
+      tone: 'warning',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      label: '网络锁执行失败',
+      detail: translateNetworkWindowFailureReason(input.failureReason),
+      tone: 'danger',
+    };
+  }
+  if (status === 'unknown') {
+    return {
+      label: '等锁中（投递未知）',
+      detail: translateNetworkWindowFailureReason('transport_send_failed_delivery_unknown'),
+      tone: 'warning',
+    };
+  }
+  if (status === 'sent' || status === 'not_sent') {
+    return {
+      label: status === 'sent' ? '已发送 · 等锁中' : '未发送 · 等锁中',
+      detail: '已下发单机网络锁策略，等待终端返回本机生效回执。',
+      tone: 'warning',
+    };
+  }
+  return null;
+}
+
+const APPROVAL_ERROR_REASON_ZH: Record<string, string> = {
+  endpoint_school_mismatch: '该终端不属于本场考试所属学校，禁止跨校换机。',
+  endpoint_not_registered: '该终端未在本域完成有效登记或凭据已吊销，不能作为本场考试终端。',
+  endpoint_seat_binding_required: '该终端未绑定有效座位，请先完成机房座位绑定后再审批。',
+  endpoint_seat_binding_unavailable: '当前无法核验终端座位绑定状态，请稍后重试。',
+  endpoint_eligibility_unavailable: '当前无法向 OJ 核验该终端的换机资格，请稍后重试。',
+  endpoint_ineligible: '该终端不符合本场考试的换机准入条件。',
+  exam_network_execution_ambiguous: '本场考试存在冲突的网络锁执行计划，已阻断换机，请联系管理员核查。',
+  exam_network_lock_unavailable: '无法读取本场网络锁考试配置，已阻断入场，请稍后重试。',
+  exam_network_lock_reconcile_failed: '单机网络锁同步前置失败，已阻断入场并遮蔽试卷。',
+  contest_ended: '本场考试及该生有效截止时间已过，该审批申请已失效。',
+  takeover_target_changed: '原终端会话状态已变化或已结束，请刷新名单后重新确认换机。',
+  student_finished: '该考生已主动结束本场考试，请先重置主动结束状态后再审批。',
+  student_finish_pending: '该考生正在主动结束考试，等待交卷确认期间不能审批进入。',
+  active_team_required: '该考生不在本场团队赛的有效队伍中，无法审批入场。',
+  already_approved: '该审批已被其他监考员通过，请刷新列表。',
+  already_rejected: '该审批已被其他监考员驳回，请刷新列表。',
+  already_claimed: '该审批正在由其他监考员处理，请稍后刷新。',
+  not_found: '未找到该审批申请，可能已被处理或刷新。',
+  invalid_as_temporary: '临时账号审批参数无效，请刷新页面后重试。',
+  oj_unreachable: '暂时无法连接 OJ 完成核验，请稍后重试。',
+  oj_not_configured: '监考服务端尚未配置 OJ 连接，请联系管理员检查。',
+};
+
+function hasCjk(text: string): boolean {
+  return /[\u4E00-\u9FFF]/.test(text);
+}
+
+function tryExtractApprovalReasonAndMessage(raw: string): { reason: string | null; message: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { reason: null, message: null };
+  // FastAPI JSON error body: {"detail": "code"} or {"detail": {"reason": "code", "message": "..."}}
+  const jsonStart = trimmed.indexOf('{');
+  const candidateJson = jsonStart >= 0 ? trimmed.slice(jsonStart) : '';
+  if (candidateJson.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(candidateJson) as unknown;
+      if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        const detail = obj.detail;
+        if (typeof detail === 'string' && detail.trim()) {
+          return { reason: detail.trim(), message: null };
+        }
+        if (detail && typeof detail === 'object') {
+          const d = detail as Record<string, unknown>;
+          return {
+            reason: typeof d.reason === 'string' && d.reason.trim()
+              ? d.reason.trim()
+              : (typeof d.error === 'string' && d.error.trim() ? d.error.trim() : null),
+            message: typeof d.message === 'string' && d.message.trim() ? d.message.trim() : null,
+          };
+        }
+        const reason = typeof obj.reason === 'string' && obj.reason.trim()
+          ? obj.reason.trim()
+          : (typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : null);
+        const message = typeof obj.message === 'string' && obj.message.trim() ? obj.message.trim() : null;
+        if (reason || message) return { reason, message };
+      }
+    } catch {
+      // Fall through to plain-code lookup below.
+    }
+  }
+  return { reason: trimmed, message: null };
+}
+
+export function translateApprovalActionError(err: unknown): string {
+  const rawDetail =
+    err && typeof err === 'object' && 'detail' in err && typeof (err as { detail?: unknown }).detail === 'string'
+      ? (err as { detail: string }).detail
+      : (err instanceof Error ? err.message : (typeof err === 'string' ? err : ''));
+  const { reason, message } = tryExtractApprovalReasonAndMessage(rawDetail);
+  if (message && hasCjk(message) && !message.includes('{')) {
+    return message;
+  }
+  if (reason) {
+    const direct = APPROVAL_ERROR_REASON_ZH[reason];
+    if (direct) return direct;
+    for (const [code, zh] of Object.entries(APPROVAL_ERROR_REASON_ZH)) {
+      if (reason.includes(code)) return zh;
+    }
+    if (hasCjk(reason) && !reason.includes('{') && !/\b[a-z]+_[a-z_]+\b/.test(reason)) {
+      return reason;
+    }
+  }
+  return '审批操作失败，请刷新状态后重试。';
+}

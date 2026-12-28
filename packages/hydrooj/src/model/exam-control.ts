@@ -170,6 +170,7 @@ export interface ExamControlNetworkWindowRecord {
     retryCount: number;
     alertSuppressedCount: number;
     projectionRevision: number;
+    switchPending?: boolean;
     updatedAt: Date;
 }
 
@@ -188,6 +189,8 @@ export interface ExamParticipantControlDoc {
     pausedAt: Date | null;
     pausedBy: number | null;
     controlVersion: number;
+    lastMachineId?: string | null;
+    pendingReleaseEndpoints?: string[];
     networkWait: NetworkWaitState;
     networkWindow?: ExamControlNetworkWindowRecord | null;
     vigilSync?: ExamControlVigilSyncRecord | null;
@@ -239,6 +242,8 @@ export interface ParticipantControlView {
     pausedAt: Date | null;
     pausedBy: number | null;
     controlVersion: number;
+    lastMachineId?: string | null;
+    pendingReleaseEndpoints?: string[];
     networkWait: NetworkWaitState;
     networkWindow?: ExamControlNetworkWindowRecord | null;
     vigilSync?: ExamControlVigilSyncRecord | null;
@@ -306,6 +311,8 @@ function defaultControlView(): ParticipantControlView {
         pausedAt: null,
         pausedBy: null,
         controlVersion: 0,
+        lastMachineId: null,
+        pendingReleaseEndpoints: [],
         networkWait: { ...NO_NETWORK_WAIT },
         networkWindow: null,
         vigilSync: null,
@@ -345,6 +352,7 @@ function cloneNetworkWindowRecord(
         retryCount: raw.retryCount ?? 0,
         alertSuppressedCount: raw.alertSuppressedCount ?? 0,
         projectionRevision: raw.projectionRevision ?? 0,
+        ...(raw.switchPending === true ? { switchPending: true } : {}),
         updatedAt: cloneDateSafe(raw.updatedAt) ?? new Date(0),
     };
 }
@@ -359,11 +367,13 @@ export function networkSyncStateFromWindowStatus(
 }
 
 export function computeEffectiveNetworkWait(
-    control: Pick<ParticipantControlView, 'networkWait' | 'networkWindow'>,
+    control: Pick<ParticipantControlView, 'networkWait' | 'networkWindow' | 'pendingReleaseEndpoints'>,
     effectiveDeadline: Date | null,
     now: Date,
 ): NetworkWaitState {
-    const oldPending = control.networkWait.oldEndpointReleasePending === true;
+    const oldPending =
+        control.networkWait.oldEndpointReleasePending === true
+        || (Array.isArray(control.pendingReleaseEndpoints) && control.pendingReleaseEndpoints.length > 0);
     const win = control.networkWindow;
     if (effectiveDeadline && now.getTime() >= effectiveDeadline.getTime()) {
         return {
@@ -383,22 +393,42 @@ export function computeEffectiveNetworkWait(
         control.networkWait.waiting
         && control.networkWait.reason === 'switch_machine_lock_pending';
     if (!win || !effectiveDeadline) {
-        return { ...control.networkWait };
+        return {
+            ...control.networkWait,
+            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
+        };
     }
     if (
         isSwitchPending
         && control.networkWait.endpointId
         && win.endpointId !== control.networkWait.endpointId
     ) {
-        return { ...control.networkWait };
+        return {
+            ...control.networkWait,
+            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
+        };
     }
     const lastApplyFailed =
         win.executionStatus === 'failed' || win.executionStatus === 'capability_not_supported';
+    // Q10: After machine switch (roster or qualified spare), student MUST wait & obscure paper
+    // until the new machine genuinely confirms network lock enforcement (clientConfirmed === true),
+    // even if now < baseHardEndAt!
+    const requiresSwitchConfirm = isSwitchPending || win.switchPending === true;
+    if (requiresSwitchConfirm && !win.clientConfirmed) {
+        return {
+            waiting: true,
+            reason: lastApplyFailed ? 'lock_apply_failed' : 'switch_machine_lock_pending',
+            obscurePaper: true,
+            confirmedLockUntil: win.confirmedLockUntil ? new Date(win.confirmedLockUntil.getTime()) : null,
+            endpointId: win.endpointId,
+            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
+        };
+    }
     if (win.confirmedLockUntil === null) {
         if (!win.clientConfirmed) {
             return {
                 waiting: true,
-                reason: isSwitchPending
+                reason: requiresSwitchConfirm
                     ? (lastApplyFailed ? 'lock_apply_failed' : 'switch_machine_lock_pending')
                     : (lastApplyFailed ? 'lock_apply_failed' : 'extend_lock_expired_pending'),
                 obscurePaper: true,
@@ -425,7 +455,7 @@ export function computeEffectiveNetworkWait(
         endpointId: win.endpointId,
         oldEndpointReleasePending: oldPending,
     });
-    if (resolved.waiting && isSwitchPending && !lastApplyFailed) {
+    if (resolved.waiting && requiresSwitchConfirm && !lastApplyFailed) {
         return {
             ...resolved,
             reason: 'switch_machine_lock_pending',
@@ -463,6 +493,10 @@ function toControlView(doc: ExamParticipantControlDoc | null): ParticipantContro
         pausedBy: typeof doc.pausedBy === 'number' ? doc.pausedBy : null,
         controlVersion: typeof doc.controlVersion === 'number' && Number.isSafeInteger(doc.controlVersion) && doc.controlVersion >= 0
             ? doc.controlVersion : 0,
+        lastMachineId: typeof doc.lastMachineId === 'string' && doc.lastMachineId.trim() ? doc.lastMachineId.trim() : null,
+        pendingReleaseEndpoints: Array.isArray(doc.pendingReleaseEndpoints)
+            ? doc.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            : [],
         networkWait: doc.networkWait ? { ...doc.networkWait } : { ...NO_NETWORK_WAIT },
         networkWindow: cloneNetworkWindowRecord(doc.networkWindow),
         vigilSync: cloneVigilSyncRecord(doc.vigilSync),
@@ -860,6 +894,71 @@ export async function reconcileParticipantNetworkWindowProjection(
             await withSetParticipantBoundary(projection.domainId, tid, participantKey(uid), async () => {
                 const existing = await ctrlColl.findOne({ domainId: projection.domainId, tid, uid });
                 const priorWindow = existing?.networkWindow;
+                const existingPending = new Set<string>(
+                    Array.isArray(existing?.pendingReleaseEndpoints)
+                        ? existing.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                        : [],
+                );
+                const isOtherEndpoint = Boolean(
+                    (priorWindow && priorWindow.endpointId !== record.endpointId)
+                    || (
+                        existing?.lastMachineId
+                        && existing.lastMachineId !== record.endpointId
+                        && record.desiredOperation === 'release'
+                    ),
+                );
+                if (isOtherEndpoint && existing) {
+                    // A14 / X19: A projection arriving for a PREVIOUS machine (e.g. old machine
+                    // reconnecting and releasing) MUST NEVER overwrite the student's current
+                    // active machine's networkWindow or clear/re-trigger its wait state!
+                    if (record.desiredOperation !== 'release' && !existingPending.has(record.endpointId)) {
+                        return;
+                    }
+                    const hadEndpoint = existingPending.has(record.endpointId);
+                    if (record.executionStatus === 'released' && record.clientConfirmed) {
+                        existingPending.delete(record.endpointId);
+                    } else if (
+                        record.desiredOperation === 'release'
+                        && (
+                            record.executionStatus === 'awaiting_release'
+                            || record.executionStatus === 'sent'
+                            || record.executionStatus === 'failed'
+                            || record.executionStatus === 'unknown'
+                            || record.executionStatus === 'not_sent'
+                        )
+                    ) {
+                        existingPending.add(record.endpointId);
+                    }
+                    const nextPending = Array.from(existingPending).sort();
+                    const prevOldFlag = existing.networkWait?.oldEndpointReleasePending === true;
+                    const nextOldFlag = nextPending.length > 0;
+                    if (
+                        hadEndpoint === existingPending.has(record.endpointId)
+                        && prevOldFlag === nextOldFlag
+                    ) {
+                        return;
+                    }
+                    const nextWait: NetworkWaitState = {
+                        ...(existing.networkWait ?? { ...NO_NETWORK_WAIT }),
+                    };
+                    if (nextOldFlag) {
+                        nextWait.oldEndpointReleasePending = true;
+                    } else {
+                        delete nextWait.oldEndpointReleasePending;
+                    }
+                    await ctrlColl.updateOne(
+                        { _id: existing._id, domainId: projection.domainId, tid, uid },
+                        {
+                            $set: {
+                                pendingReleaseEndpoints: nextPending,
+                                networkWait: nextWait,
+                                updatedAt: at,
+                            },
+                        },
+                    );
+                    updatedUids.push(uid);
+                    return;
+                }
                 if (
                     priorWindow
                     && priorWindow.activityId === record.activityId
@@ -878,14 +977,24 @@ export async function reconcileParticipantNetworkWindowProjection(
                     return;
                 }
                 const nextView = toControlView(existing);
-                nextView.networkWindow = record;
-                const effectiveWait = computeEffectiveNetworkWait(nextView, record.desiredHardEndAt, at);
+                const preserveSwitchPending = Boolean(
+                    priorWindow
+                    && priorWindow.endpointId === record.endpointId
+                    && priorWindow.switchPending === true
+                    && !record.clientConfirmed,
+                );
+                const nextRecord: ExamControlNetworkWindowRecord = {
+                    ...record,
+                    ...(preserveSwitchPending ? { switchPending: true } : {}),
+                };
+                nextView.networkWindow = nextRecord;
+                const effectiveWait = computeEffectiveNetworkWait(nextView, nextRecord.desiredHardEndAt, at);
                 if (existing) {
                     await ctrlColl.updateOne(
                         { _id: existing._id, domainId: projection.domainId, tid, uid },
                         {
                             $set: {
-                                networkWindow: record,
+                                networkWindow: nextRecord,
                                 networkWait: effectiveWait,
                                 updatedAt: at,
                             },
@@ -903,7 +1012,7 @@ export async function reconcileParticipantNetworkWindowProjection(
                         pausedBy: null,
                         controlVersion: 0,
                         networkWait: effectiveWait,
-                        networkWindow: record,
+                        networkWindow: nextRecord,
                         updatedAt: at,
                         updatedBy: null,
                     });
@@ -2875,7 +2984,11 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                                     ...windowProjection,
                                     confirmedLockUntil:
                                         windowProjection.confirmedLockUntil
-                                        ?? (baseConfirmedLockUntil ? baseConfirmedLockUntil.toISOString() : null),
+                                        ?? (
+                                            priorWindow?.endpointId === targetEndpointId && priorWindow.confirmedLockUntil
+                                                ? priorWindow.confirmedLockUntil.toISOString()
+                                                : (baseConfirmedLockUntil ? baseConfirmedLockUntil.toISOString() : null)
+                                        ),
                                     affectedUids: Array.from(new Set([...windowProjection.affectedUids, input.targetUid])),
                                 },
                                 { now },
@@ -2959,6 +3072,923 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
         ...(vigilSyncRecord ? { vigilSync: vigilSyncRecord } : {}),
         ...(networkWindowRecord ? { networkWindow: networkWindowRecord } : {}),
     };
+}
+
+export type ContestSwitchEndpointRejectionReason =
+    | 'endpoint_not_registered'
+    | 'endpoint_seat_binding_required'
+    | 'endpoint_school_mismatch'
+    | 'exam_network_execution_ambiguous';
+
+export interface ContestSwitchEndpointEventRef {
+    _id: ObjectId;
+    domainId: string;
+    schoolId: ObjectId;
+    contestId?: ObjectId;
+    lifecycle?: string;
+}
+
+export interface ContestSwitchEndpointEligibilityResult {
+    eligible: boolean;
+    networkLockActive: boolean;
+    isSpare: boolean;
+    execution: ExamNetworkExecutionDoc | null;
+    event: ContestSwitchEndpointEventRef | null;
+    reason: ContestSwitchEndpointRejectionReason | null;
+    message: string | null;
+}
+
+async function endpointHasValidRegistration(endpointId: string, now: Date): Promise<boolean> {
+    const registrationsColl = getOptionalColl<{
+        domainId?: string;
+        endpointId?: string;
+        registeredAt?: Date;
+    }>('endpoint.registrations');
+    if (registrationsColl) {
+        const reg = await registrationsColl.findOne({ endpointId });
+        if (
+            reg
+            && reg.endpointId === endpointId
+            && (!(reg.registeredAt instanceof Date) || reg.registeredAt.getTime() <= now.getTime())
+        ) {
+            return true;
+        }
+    }
+    const batchesColl = getOptionalColl<{
+        claims?: Array<{ endpointId?: string; finalizedAt?: Date }>;
+    }>('endpoint.enrollmentBatches');
+    if (batchesColl) {
+        const batches = await batchesColl.find({ 'claims.endpointId': endpointId } as never).toArray();
+        for (const batch of batches) {
+            const claims = Array.isArray(batch.claims) ? batch.claims : [];
+            if (
+                claims.some(
+                    (claim) =>
+                        claim.endpointId === endpointId
+                        && claim.finalizedAt instanceof Date
+                        && Number.isFinite(claim.finalizedAt.getTime())
+                        && claim.finalizedAt.getTime() <= now.getTime(),
+                )
+            ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * LINK.3 (Q9 / A11 / X19): Dual-stage endpoint verification invoked at BOTH
+ * approval/login time and actual session activation time.
+ *
+ * - Contests without an active lab network execution pass cleanly (`networkLockActive: false`).
+ * - Roster endpoints in the execution's immutable frozen target pass as `isSpare: false`.
+ * - Out-of-roster spare endpoints MUST pass all three fail-closed checks:
+ *   1. Valid active endpoint registration (`endpoint.registrations` or finalized enrollment batch),
+ *   2. Current active seat binding (`exam.endpointSeatBindings`, `status: 'active'`),
+ *   3. Same domain and same school (`binding.schoolId === execution.schoolId`).
+ */
+export async function verifyContestSwitchEndpointEligibility(input: {
+    domainId: string;
+    tid: ObjectId;
+    endpointId: string;
+    now?: Date;
+}): Promise<ContestSwitchEndpointEligibilityResult> {
+    const at = assertValidNow(input.now ?? new Date());
+    const endpointId = input.endpointId.trim();
+    const eventsColl = getOptionalColl<ContestSwitchEndpointEventRef>('exam.events');
+    const executionsColl = getOptionalColl<ExamNetworkExecutionDoc>('exam.networkExecutions');
+    if (!eventsColl || !executionsColl) {
+        return {
+            eligible: true,
+            networkLockActive: false,
+            isSpare: false,
+            execution: null,
+            event: null,
+            reason: null,
+            message: null,
+        };
+    }
+
+    const linkedEvents = await eventsColl.find({
+        domainId: input.domainId,
+        contestId: input.tid,
+        lifecycle: 'scheduled',
+    } as never).toArray();
+    if (!linkedEvents.length) {
+        return {
+            eligible: true,
+            networkLockActive: false,
+            isSpare: false,
+            execution: null,
+            event: null,
+            reason: null,
+            message: null,
+        };
+    }
+
+    const activeExecutions = await executionsColl.find({
+        domainId: input.domainId,
+        eventId: { $in: linkedEvents.map((ev) => ev._id) },
+        desiredState: 'active',
+    } as never).toArray();
+    if (!activeExecutions.length) {
+        return {
+            eligible: true,
+            networkLockActive: false,
+            isSpare: false,
+            execution: null,
+            event: null,
+            reason: null,
+            message: null,
+        };
+    }
+
+    if (!endpointId) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'endpoint_not_registered',
+            message: '缺少有效的终端标识，不能进入已启用机房网络锁的考试。',
+        };
+    }
+
+    const findEventForExec = (exec: ExamNetworkExecutionDoc): ContestSwitchEndpointEventRef | null =>
+        linkedEvents.find((ev) => ev._id.equals(exec.eventId)) ?? null;
+
+    // 1. Check whether endpointId is in an active execution's immutable target roster.
+    let rosterExecution: ExamNetworkExecutionDoc | null =
+        activeExecutions.find((exec) =>
+            Boolean(exec.projection?.items.some((item) => item.endpointId === endpointId)),
+        ) ?? null;
+    if (!rosterExecution) {
+        const netConfig = require('./exam-network-config') as typeof import('./exam-network-config');
+        if (typeof netConfig?.loadExamTargetRevisionByFrozenRef === 'function') {
+            for (const exec of activeExecutions) {
+                try {
+                    const targetRev = await netConfig.loadExamTargetRevisionByFrozenRef({
+                        domainId: input.domainId,
+                        eventId: exec.eventId,
+                        schoolId: exec.schoolId,
+                        reference: exec.targetRef,
+                    });
+                    if (targetRev.endpointIds.includes(endpointId)) {
+                        rosterExecution = exec;
+                        break;
+                    }
+                } catch {
+                    /* continue checking remaining active executions */
+                }
+            }
+        }
+    }
+
+    const seatBindingsColl = getOptionalColl<{
+        domainId: string;
+        schoolId: ObjectId;
+        classroomId: ObjectId;
+        sourceSeatId: string;
+        status: string;
+        endpointId?: string;
+    }>('exam.endpointSeatBindings');
+
+    if (rosterExecution) {
+        if (seatBindingsColl) {
+            const activeBinding = await seatBindingsColl.findOne({ endpointId, status: 'active' });
+            if (
+                activeBinding
+                && (
+                    activeBinding.domainId !== input.domainId
+                    || !activeBinding.schoolId.equals(rosterExecution.schoolId)
+                )
+            ) {
+                return {
+                    eligible: false,
+                    networkLockActive: true,
+                    isSpare: false,
+                    execution: null,
+                    event: null,
+                    reason: 'endpoint_school_mismatch',
+                    message: '该终端当前绑定座位不属于本场考试所属学校，禁止跨校换机。',
+                };
+            }
+        }
+        return {
+            eligible: true,
+            networkLockActive: true,
+            isSpare: false,
+            execution: rosterExecution,
+            event: findEventForExec(rosterExecution),
+            reason: null,
+            message: null,
+        };
+    }
+
+    // 2. Out-of-roster spare machine: fail-closed verification of registration, seat binding, and same school!
+    const registered = await endpointHasValidRegistration(endpointId, at);
+    if (!registered) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'endpoint_not_registered',
+            message: '该备用机尚未完成终端注册，不能作为本场考试的换机终端。',
+        };
+    }
+
+    if (!seatBindingsColl) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'endpoint_seat_binding_required',
+            message: '该备用机尚未绑定有效座位，不能作为本场考试的换机终端。',
+        };
+    }
+    const activeBinding = await seatBindingsColl.findOne({ endpointId, status: 'active' });
+    if (!activeBinding) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'endpoint_seat_binding_required',
+            message: '该备用机尚未绑定有效座位，不能作为本场考试的换机终端。',
+        };
+    }
+    if (activeBinding.domainId !== input.domainId) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'endpoint_school_mismatch',
+            message: '该备用机不属于本场考试所属学校，禁止跨校换机。',
+        };
+    }
+    const sameSchoolExecutions = activeExecutions.filter((exec) =>
+        exec.schoolId.equals(activeBinding.schoolId),
+    );
+    if (!sameSchoolExecutions.length) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'endpoint_school_mismatch',
+            message: '该备用机不属于本场考试所属学校，禁止跨校换机。',
+        };
+    }
+    if (sameSchoolExecutions.length > 1) {
+        return {
+            eligible: false,
+            networkLockActive: true,
+            isSpare: true,
+            execution: null,
+            event: null,
+            reason: 'exam_network_execution_ambiguous',
+            message: '本场考试存在多个同校网络锁执行实例，无法确定备用机归属。',
+        };
+    }
+
+    const matchedExec = sameSchoolExecutions[0];
+    return {
+        eligible: true,
+        networkLockActive: true,
+        isSpare: true,
+        execution: matchedExec,
+        event: findEventForExec(matchedExec),
+        reason: null,
+        message: null,
+    };
+}
+
+async function resolveStudentEffectiveDeadlineForSwitch(
+    domainId: string,
+    tid: ObjectId,
+    tdoc: Tdoc,
+    uid: number,
+): Promise<Date | null> {
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return null;
+    const formalEnd = contestFormalEnd(tdoc);
+    const config = storedSetConfigOrNull(tdoc);
+    if (config) {
+        const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
+        if (roundsColl) {
+            const rounds = await roundsColl.find({
+                domainId,
+                tid,
+                participantKey: participantKey(uid),
+            }).toArray();
+            const latest = findLatestOpenedRound(rounds);
+            if (latest) {
+                const base = latest.baseDeadlineAt instanceof Date && !Number.isNaN(latest.baseDeadlineAt.getTime())
+                    ? new Date(latest.baseDeadlineAt.getTime())
+                    : roundPersonalEnd(config.settings, formalEnd, latest.startedAt);
+                return effectiveRoundDeadline(base, latest.effectiveDeadlineAt);
+            }
+        }
+        return formalEnd;
+    }
+    if (tdoc.rule === 'exam') {
+        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
+        if (statusColl) {
+            const status = await statusColl.findOne({
+                domainId,
+                docType: 30,
+                docId: tid,
+                uid,
+            });
+            if (status) {
+                return examPaperPersonalEnd({ ...tdoc, endAt: formalEnd }, status as never);
+            }
+        }
+    }
+    return formalEnd;
+}
+
+/**
+ * LINK.3 (Q8–Q11 / A09–A14 / X19): Invoked ONLY AFTER real Vigil session activation proves
+ * `newMachineId` belongs to `uid` in this contest (`/api/vigil/notify-session-opened`).
+ *
+ * - Never mutates full-event immutable `ExamNetworkExecutionDoc.targetRef` or dispatches to peer machines.
+ * - Immediately puts `newMachineId` into `switch_machine_lock_pending` (`obscurePaper: true`) until
+ *   the new machine genuinely returns `clientConfirmed: true` (Q10).
+ * - Precisely releases ONLY this student's extra window on every previous machine (A09/A10/A14),
+ *   tracking offline old machines in `pendingReleaseEndpoints` (`oldEndpointReleasePending: true`)
+ *   without ever blocking the new machine!
+ */
+export async function reconcileStudentMachineSwitchNetworkLock(input: {
+    domainId: string;
+    tid: ObjectId;
+    tdoc: Tdoc;
+    uid: number;
+    sessionId: string;
+    newMachineId: string;
+    previousMachineIds?: readonly string[];
+    now?: Date;
+}): Promise<{
+    active: boolean;
+    isSpare: boolean;
+    adjusted: boolean;
+    releasedEndpoints: string[];
+    pendingReleaseEndpoints: string[];
+    networkWindow: ExamControlNetworkWindowRecord | null;
+}> {
+    const at = assertValidNow(input.now ?? new Date());
+    const newMachineId = input.newMachineId.trim();
+    const key = participantKey(input.uid);
+
+    const elig = await verifyContestSwitchEndpointEligibility({
+        domainId: input.domainId,
+        tid: input.tid,
+        endpointId: newMachineId,
+        now: at,
+    });
+    if (!elig.eligible) {
+        throw new ValidationError(
+            'machineId',
+            null,
+            localizedErrorText`${elig.message || '当前终端不符合本场换机条件。'}`,
+        );
+    }
+
+    // Always record latest bound machineId under participant boundary so Path (a)
+    // (proctor closes old session before student logs in on new machine) preserves prior identity.
+    let priorLastMachineId: string | null = null;
+    let priorWindow: ExamControlNetworkWindowRecord | null = null;
+    let priorControlVersion = 0;
+    let priorPendingReleaseEndpoints: string[] = [];
+    const ctrlColl = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
+    if (ctrlColl) {
+        await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+            const existing = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
+            if (existing) {
+                priorLastMachineId = typeof existing.lastMachineId === 'string' && existing.lastMachineId.trim()
+                    ? existing.lastMachineId.trim()
+                    : null;
+                priorWindow = cloneNetworkWindowRecord(existing.networkWindow);
+                priorControlVersion = existing.controlVersion ?? 0;
+                priorPendingReleaseEndpoints = Array.isArray(existing.pendingReleaseEndpoints)
+                    ? existing.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                    : [];
+                if (existing.lastMachineId !== newMachineId) {
+                    await ctrlColl.updateOne(
+                        { _id: existing._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
+                        { $set: { lastMachineId: newMachineId, updatedAt: at } },
+                    );
+                }
+            } else {
+                await ctrlColl.insertOne({
+                    _id: new ObjectId(),
+                    domainId: input.domainId,
+                    tid: input.tid,
+                    uid: input.uid,
+                    firstEnteredAt: null,
+                    paused: false,
+                    pausedAt: null,
+                    pausedBy: null,
+                    controlVersion: 0,
+                    lastMachineId: newMachineId,
+                    pendingReleaseEndpoints: [],
+                    networkWait: { ...NO_NETWORK_WAIT },
+                    updatedAt: at,
+                    updatedBy: null,
+                });
+            }
+        });
+    }
+
+    if (!elig.networkLockActive || !elig.execution || !elig.event) {
+        return {
+            active: false,
+            isSpare: false,
+            adjusted: false,
+            releasedEndpoints: [],
+            pendingReleaseEndpoints: priorPendingReleaseEndpoints,
+            networkWindow: priorWindow,
+        };
+    }
+
+    const activeExecution = elig.execution;
+    const linkedEvent = elig.event;
+    const effectiveDeadline = await resolveStudentEffectiveDeadlineForSwitch(
+        input.domainId,
+        input.tid,
+        input.tdoc,
+        input.uid,
+    );
+
+    // Gather all previous machines for this student in this activity/contest (excluding newMachineId).
+    const oldSet = new Set<string>();
+    for (const ep of input.previousMachineIds ?? []) {
+        const trimmed = ep.trim();
+        if (trimmed && trimmed !== newMachineId) oldSet.add(trimmed);
+    }
+    if (priorLastMachineId && priorLastMachineId !== newMachineId) {
+        oldSet.add(priorLastMachineId);
+    }
+    if (priorWindow && (priorWindow as ExamControlNetworkWindowRecord).endpointId !== newMachineId) {
+        oldSet.add((priorWindow as ExamControlNetworkWindowRecord).endpointId);
+    }
+    for (const ep of priorPendingReleaseEndpoints) {
+        if (ep !== newMachineId) oldSet.add(ep);
+    }
+    const windowsColl = getOptionalColl<ExamSingleMachineNetworkWindowDoc>('exam.networkWindows');
+    if (windowsColl) {
+        const studentWindows = await windowsColl.find({
+            domainId: input.domainId,
+            activityId: activeExecution.activityId,
+            affectedUids: input.uid,
+        } as never).toArray();
+        for (const winDoc of studentWindows) {
+            if (
+                winDoc.endpointId
+                && winDoc.endpointId !== newMachineId
+                && (
+                    winDoc.desiredOperation === 'adjust'
+                    || winDoc.executionStatus === 'awaiting_release'
+                    || winDoc.executionStatus === 'applied'
+                )
+            ) {
+                oldSet.add(winDoc.endpointId);
+            }
+        }
+    }
+    const oldEndpointIds = Array.from(oldSet).sort();
+
+    const stillBeforeEffectiveDeadline = Boolean(
+        effectiveDeadline !== null && at.getTime() < effectiveDeadline.getTime(),
+    );
+    const hasExtensionBeyondBase = Boolean(
+        effectiveDeadline !== null && effectiveDeadline.getTime() > activeExecution.hardEndAt.getTime(),
+    );
+    const baseExpired = at.getTime() >= activeExecution.hardEndAt.getTime();
+    const isMachineSwitch = oldEndpointIds.length > 0;
+    const alreadyConfirmedOnNewMachine = Boolean(
+        priorWindow
+        && (priorWindow as ExamControlNetworkWindowRecord).endpointId === newMachineId
+        && (priorWindow as ExamControlNetworkWindowRecord).clientConfirmed
+        && (priorWindow as ExamControlNetworkWindowRecord).desiredOperation === 'adjust'
+        && (priorWindow as ExamControlNetworkWindowRecord).confirmedLockUntil !== null
+        && effectiveDeadline !== null
+        && (priorWindow as ExamControlNetworkWindowRecord).confirmedLockUntil!.getTime() >= effectiveDeadline.getTime(),
+    );
+
+    const needsAdjustOnNewMachine = Boolean(
+        stillBeforeEffectiveDeadline
+        && !alreadyConfirmedOnNewMachine
+        && (isMachineSwitch || elig.isSpare || hasExtensionBeyondBase || baseExpired),
+    );
+
+    if (!needsAdjustOnNewMachine && !oldEndpointIds.length) {
+        return {
+            active: true,
+            isSpare: elig.isSpare,
+            adjusted: false,
+            releasedEndpoints: [],
+            pendingReleaseEndpoints: priorPendingReleaseEndpoints,
+            networkWindow: priorWindow,
+        };
+    }
+
+    const targetHardEndAt = effectiveDeadline
+        ? new Date(Math.max(activeExecution.hardEndAt.getTime(), effectiveDeadline.getTime()))
+        : new Date(activeExecution.hardEndAt.getTime());
+
+    // Step 1 (Q10 Fail-Closed): Immediately latch switch_machine_lock_pending + obscurePaper
+    // BEFORE reading frozen policy or dispatching any remote HTTP calls, so concurrent
+    // paper/answer reads never leak questions and any policy/dispatch error stays fail-closed.
+    const preDesiredWindowRevision =
+        priorWindow && (priorWindow as ExamControlNetworkWindowRecord).endpointId === newMachineId
+            ? (priorWindow as ExamControlNetworkWindowRecord).desiredWindowRevision + 1
+            : 1;
+    if (needsAdjustOnNewMachine && ctrlColl) {
+        const preWindow: ExamControlNetworkWindowRecord = {
+            activityId: activeExecution.activityId,
+            eventId: linkedEvent._id.toHexString(),
+            executionId: activeExecution._id.toHexString(),
+            endpointId: newMachineId,
+            networkPolicyRevision: activeExecution.networkPolicyRevision,
+            desiredOperation: 'adjust',
+            desiredWindowRevision: preDesiredWindowRevision,
+            confirmedWindowRevision: 0,
+            baseHardEndAt: new Date(activeExecution.hardEndAt.getTime()),
+            desiredHardEndAt: targetHardEndAt,
+            confirmedLockUntil: null,
+            executionStatus: 'not_sent',
+            clientConfirmed: false,
+            lastCommandId: null,
+            failureReason: null,
+            retryCount: 0,
+            alertSuppressedCount: 0,
+            projectionRevision: 0,
+            switchPending: true,
+            updatedAt: at,
+        };
+        const preWait: NetworkWaitState = {
+            waiting: true,
+            reason: 'switch_machine_lock_pending',
+            obscurePaper: true,
+            confirmedLockUntil: null,
+            endpointId: newMachineId,
+            ...(priorPendingReleaseEndpoints.length > 0 ? { oldEndpointReleasePending: true } : {}),
+        };
+        await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+            await ctrlColl.updateOne(
+                { domainId: input.domainId, tid: input.tid, uid: input.uid },
+                {
+                    $set: {
+                        lastMachineId: newMachineId,
+                        networkWindow: preWindow,
+                        networkWait: preWait,
+                        updatedAt: at,
+                    },
+                },
+            );
+        });
+    }
+
+    const netConfig = require('./exam-network-config') as typeof import('./exam-network-config');
+    const vigilBridge = require('../service/vigil-bridge') as typeof import('../service/vigil-bridge');
+    let frozenPolicy: Awaited<ReturnType<typeof netConfig.loadExamPolicyRevisionByFrozenRef>>;
+    try {
+        frozenPolicy = await netConfig.loadExamPolicyRevisionByFrozenRef({
+            domainId: input.domainId,
+            schoolId: activeExecution.schoolId,
+            reference: activeExecution.policyRef,
+        });
+    } catch (policyErr) {
+        if (needsAdjustOnNewMachine) {
+            await latchMachineSwitchLockApplyFailed({
+                domainId: input.domainId,
+                tid: input.tid,
+                uid: input.uid,
+                endpointId: newMachineId,
+                failureReason: 'policy_load_failed',
+                activityId: activeExecution.activityId,
+                eventId: linkedEvent._id.toHexString(),
+                executionId: activeExecution._id.toHexString(),
+                networkPolicyRevision: activeExecution.networkPolicyRevision,
+                desiredWindowRevision: preDesiredWindowRevision,
+                baseHardEndAt: activeExecution.hardEndAt,
+                desiredHardEndAt: targetHardEndAt,
+                oldEndpointReleasePending: priorPendingReleaseEndpoints.length > 0,
+                now: at,
+            });
+        }
+        logger.warn(
+            'machine switch policy load failed domain=%s tid=%s uid=%d endpoint=%s reason=%s',
+            input.domainId,
+            input.tid.toHexString(),
+            input.uid,
+            newMachineId,
+            policyErr instanceof Error ? policyErr.message : String(policyErr),
+        );
+        throw policyErr;
+    }
+
+    // Step 2: Release ONLY this student's lease on every previous machine (never blocks new machine — A14).
+    const pendingReleaseSet = new Set<string>(priorPendingReleaseEndpoints.filter((ep) => ep !== newMachineId));
+    const releasedEndpoints: string[] = [];
+    for (const oldEp of oldEndpointIds) {
+        const opTag = `swrel:${input.sessionId}:${oldEp}`;
+        try {
+            const relProj = await vigilBridge.dispatchSingleMachineNetworkWindowOnVigil({
+                requestId: opTag.slice(0, 128),
+                idempotencyKey: `swrel:${activeExecution._id.toHexString()}:${oldEp}:${input.sessionId}`.slice(0, 128),
+                domainId: input.domainId,
+                contestId: input.tid.toHexString(),
+                eventId: linkedEvent._id.toHexString(),
+                executionId: activeExecution._id.toHexString(),
+                activityId: activeExecution.activityId,
+                networkPolicyRevision: activeExecution.networkPolicyRevision,
+                endpointId: oldEp,
+                ojUserId: input.uid,
+                controlVersion: priorControlVersion,
+                operation: 'release',
+                startAt: activeExecution.startAt.toISOString(),
+                baseHardEndAt: activeExecution.hardEndAt.toISOString(),
+                targetHardEndAt: null,
+                policy: frozenPolicy.policy,
+                expectedSessionId: input.sessionId,
+            });
+            releasedEndpoints.push(oldEp);
+            if (relProj.executionStatus === 'released' && relProj.clientConfirmed) {
+                pendingReleaseSet.delete(oldEp);
+            } else {
+                pendingReleaseSet.add(oldEp);
+            }
+            await reconcileParticipantNetworkWindowProjection(
+                {
+                    ...relProj,
+                    affectedUids: Array.from(new Set([...relProj.affectedUids, input.uid])),
+                },
+                { now: at },
+            );
+        } catch (relError) {
+            pendingReleaseSet.add(oldEp);
+            const failure = vigilBridge.classifyVigilBridgeFailure(relError);
+            logger.warn(
+                'machine switch old-endpoint release deferred domain=%s tid=%s uid=%d oldEndpoint=%s reason=%s',
+                input.domainId,
+                input.tid.toHexString(),
+                input.uid,
+                oldEp,
+                failure.reason,
+            );
+        }
+    }
+
+    const pendingReleaseEndpoints = Array.from(pendingReleaseSet).sort();
+    if (ctrlColl) {
+        await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+            const latest = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
+            if (!latest) return;
+            const nextWait: NetworkWaitState = { ...(latest.networkWait ?? { ...NO_NETWORK_WAIT }) };
+            if (pendingReleaseEndpoints.length > 0) {
+                nextWait.oldEndpointReleasePending = true;
+            } else {
+                delete nextWait.oldEndpointReleasePending;
+            }
+            await ctrlColl.updateOne(
+                { _id: latest._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
+                { $set: { pendingReleaseEndpoints, networkWait: nextWait, updatedAt: at } },
+            );
+        });
+    }
+
+    // Step 3: Dispatch single-machine adjust to newMachineId (roster or qualified spare) without touching targetRef.
+    let finalWindow: ExamControlNetworkWindowRecord | null = priorWindow;
+    if (needsAdjustOnNewMachine) {
+        const adjTag = `swadj:${input.sessionId}:${newMachineId}`;
+        try {
+            const adjProj = await vigilBridge.dispatchSingleMachineNetworkWindowOnVigil({
+                requestId: adjTag.slice(0, 128),
+                idempotencyKey: `swadj:${activeExecution._id.toHexString()}:${newMachineId}:${input.sessionId}`.slice(0, 128),
+                domainId: input.domainId,
+                contestId: input.tid.toHexString(),
+                eventId: linkedEvent._id.toHexString(),
+                executionId: activeExecution._id.toHexString(),
+                activityId: activeExecution.activityId,
+                networkPolicyRevision: activeExecution.networkPolicyRevision,
+                endpointId: newMachineId,
+                ojUserId: input.uid,
+                controlVersion: priorControlVersion,
+                operation: 'adjust',
+                startAt: activeExecution.startAt.toISOString(),
+                baseHardEndAt: activeExecution.hardEndAt.toISOString(),
+                targetHardEndAt: targetHardEndAt.toISOString(),
+                policy: frozenPolicy.policy,
+                expectedSessionId: input.sessionId,
+            });
+            const reconciled = await reconcileParticipantNetworkWindowProjection(
+                {
+                    ...adjProj,
+                    affectedUids: Array.from(new Set([...adjProj.affectedUids, input.uid])),
+                },
+                { now: at },
+            );
+            finalWindow = reconciled.record;
+        } catch (adjError) {
+            const failure = vigilBridge.classifyVigilBridgeFailure(adjError);
+            const status: VigilSingleMachineWindowExecutionStatus = failure.deliveryUnknown ? 'unknown' : 'failed';
+            const fallbackRecord: ExamControlNetworkWindowRecord = {
+                activityId: activeExecution.activityId,
+                eventId: linkedEvent._id.toHexString(),
+                executionId: activeExecution._id.toHexString(),
+                endpointId: newMachineId,
+                networkPolicyRevision: activeExecution.networkPolicyRevision,
+                desiredOperation: 'adjust',
+                desiredWindowRevision: 1,
+                confirmedWindowRevision: 0,
+                baseHardEndAt: new Date(activeExecution.hardEndAt.getTime()),
+                desiredHardEndAt: targetHardEndAt,
+                confirmedLockUntil: null,
+                executionStatus: status,
+                clientConfirmed: false,
+                lastCommandId: null,
+                failureReason: failure.reason,
+                retryCount: 0,
+                alertSuppressedCount: 0,
+                projectionRevision: 0,
+                switchPending: true,
+                updatedAt: at,
+            };
+            if (ctrlColl) {
+                await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+                    const latest = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
+                    if (!latest) return;
+                    const view = toControlView(latest);
+                    view.networkWindow = fallbackRecord;
+                    view.pendingReleaseEndpoints = pendingReleaseEndpoints;
+                    const waitState = computeEffectiveNetworkWait(view, effectiveDeadline, at);
+                    await ctrlColl.updateOne(
+                        { _id: latest._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
+                        {
+                            $set: {
+                                networkWindow: fallbackRecord,
+                                networkWait: waitState,
+                                pendingReleaseEndpoints,
+                                updatedAt: at,
+                            },
+                        },
+                    );
+                });
+            }
+            finalWindow = fallbackRecord;
+            logger.warn(
+                'machine switch new-endpoint network lock failed domain=%s tid=%s uid=%d endpoint=%s status=%s reason=%s',
+                input.domainId,
+                input.tid.toHexString(),
+                input.uid,
+                newMachineId,
+                status,
+                failure.reason,
+            );
+        }
+    }
+
+    return {
+        active: true,
+        isSpare: elig.isSpare,
+        adjusted: needsAdjustOnNewMachine,
+        releasedEndpoints,
+        pendingReleaseEndpoints,
+        networkWindow: finalWindow,
+    };
+}
+
+export interface LatchMachineSwitchLockApplyFailedInput {
+    domainId: string;
+    tid: ObjectId;
+    uid: number;
+    endpointId: string;
+    failureReason: string;
+    activityId?: string;
+    eventId?: string;
+    executionId?: string;
+    networkPolicyRevision?: number;
+    desiredWindowRevision?: number;
+    baseHardEndAt?: Date;
+    desiredHardEndAt?: Date;
+    oldEndpointReleasePending?: boolean;
+    now?: Date;
+}
+
+/**
+ * Q10 Fail-Closed latch: if pre-dispatch policy loading or switch reconciliation fails on an
+ * active-network-lock contest, persist lock_apply_failed + obscurePaper=true so the student
+ * can NEVER view or answer problems while the new machine's lock is unconfirmed.
+ */
+export async function latchMachineSwitchLockApplyFailed(
+    input: LatchMachineSwitchLockApplyFailedInput,
+): Promise<void> {
+    const ctrlColl = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
+    if (!ctrlColl) return;
+    const at = input.now ?? new Date();
+    const key = participantKey(input.uid);
+    const endpointId = input.endpointId.trim();
+    const failedWait: NetworkWaitState = {
+        waiting: true,
+        reason: 'lock_apply_failed',
+        obscurePaper: true,
+        confirmedLockUntil: null,
+        endpointId: endpointId || null,
+        ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
+    };
+    await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+        const existing = await ctrlColl.findOne({
+            domainId: input.domainId,
+            tid: input.tid,
+            uid: input.uid,
+        });
+        const existingWin = existing?.networkWindow ?? null;
+        const failedWindow: ExamControlNetworkWindowRecord | null =
+            input.activityId || existingWin
+                ? {
+                    activityId: input.activityId ?? existingWin!.activityId,
+                    eventId: input.eventId ?? existingWin!.eventId,
+                    executionId: input.executionId ?? existingWin!.executionId,
+                    endpointId: endpointId || existingWin!.endpointId,
+                    networkPolicyRevision: input.networkPolicyRevision ?? existingWin?.networkPolicyRevision ?? 1,
+                    desiredOperation: 'adjust',
+                    desiredWindowRevision:
+                        input.desiredWindowRevision
+                        ?? (existingWin && existingWin.endpointId === endpointId
+                            ? existingWin.desiredWindowRevision
+                            : 1),
+                    confirmedWindowRevision: 0,
+                    baseHardEndAt: new Date(
+                        (input.baseHardEndAt ?? existingWin?.baseHardEndAt ?? at).getTime(),
+                    ),
+                    desiredHardEndAt: new Date(
+                        (
+                            input.desiredHardEndAt
+                            ?? input.baseHardEndAt
+                            ?? existingWin?.desiredHardEndAt
+                            ?? at
+                        ).getTime(),
+                    ),
+                    confirmedLockUntil: null,
+                    executionStatus: 'failed',
+                    clientConfirmed: false,
+                    lastCommandId: null,
+                    failureReason: input.failureReason,
+                    retryCount: existingWin && existingWin.endpointId === endpointId
+                        ? existingWin.retryCount
+                        : 0,
+                    alertSuppressedCount: 0,
+                    projectionRevision: existingWin && existingWin.endpointId === endpointId
+                        ? existingWin.projectionRevision
+                        : 0,
+                    switchPending: true,
+                    updatedAt: at,
+                }
+                : null;
+        if (existing) {
+            const setFields: Record<string, unknown> = {
+                lastMachineId: endpointId || existing.lastMachineId || null,
+                networkWait: failedWait,
+                updatedAt: at,
+            };
+            if (failedWindow) {
+                setFields.networkWindow = failedWindow;
+            }
+            await ctrlColl.updateOne(
+                { _id: existing._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
+                { $set: setFields },
+            );
+        } else {
+            await ctrlColl.insertOne({
+                _id: new ObjectId(),
+                domainId: input.domainId,
+                tid: input.tid,
+                uid: input.uid,
+                firstEnteredAt: at,
+                paused: false,
+                pausedAt: null,
+                pausedBy: null,
+                controlVersion: 0,
+                lastMachineId: endpointId || null,
+                pendingReleaseEndpoints: [],
+                networkWait: failedWait,
+                ...(failedWindow ? { networkWindow: failedWindow } : {}),
+                updatedAt: at,
+                updatedBy: null,
+            });
+        }
+    });
 }
 
 export async function apply(ctx: Context) {

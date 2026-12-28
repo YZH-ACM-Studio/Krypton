@@ -49,6 +49,7 @@ import {
   translateNetworkWaitReason,
   type StudentControlSnapshot,
 } from '@/lib/exam-control-api';
+import { describeNetworkWindowBadge } from '@/pages/vigil/i18n';
 
 export interface StudentAnswerControlTarget {
   uid: number;
@@ -70,6 +71,12 @@ export interface StudentAnswerControlReadonlyHint {
   deadlineSyncStatus?: string | null;
   deadlineSyncError?: string | null;
   clientConfirmed?: boolean;
+  networkWindowStatus?: string | null;
+  networkDesiredLockUntil?: string | null;
+  networkConfirmedLockUntil?: string | null;
+  networkClientConfirmed?: boolean;
+  networkFailureReason?: string | null;
+  oldEndpointReleasePending?: boolean;
 }
 
 export interface StudentAnswerControlPanelProps {
@@ -515,6 +522,13 @@ export function StudentAnswerControlPanel({
     </div>
   );
 
+  const networkWindowBadge = describeNetworkWindowBadge({
+    status: readonlyHint?.networkWindowStatus,
+    clientConfirmed: readonlyHint?.networkClientConfirmed,
+    confirmedLockUntil: readonlyHint?.networkConfirmedLockUntil,
+    failureReason: readonlyHint?.networkFailureReason,
+  });
+
   // Read-only mode: no manage_exam_answers authorization (A36)
   if (!canManageExamAnswers) {
     const hintSync = readonlySyncLabel(readonlyHint);
@@ -534,7 +548,16 @@ export function StudentAnswerControlPanel({
               {hintSync ? (
                 <Badge variant="soft" tone={hintSync.tone} size="sm">{hintSync.label}</Badge>
               ) : null}
+              {networkWindowBadge ? (
+                <Badge variant="soft" tone={networkWindowBadge.tone} size="sm">{networkWindowBadge.label}</Badge>
+              ) : null}
+              {readonlyHint.oldEndpointReleasePending ? (
+                <Badge variant="outline" tone="warning" size="sm">旧机等待解除</Badge>
+              ) : null}
             </div>
+            {networkWindowBadge?.detail ? (
+              <p className="text-fg-muted">{networkWindowBadge.detail}</p>
+            ) : null}
             {readonlyHint.personalEndAt ? (
               <p className="text-fg-muted tabular">{`当前有效截止：${formatExamControlDateTime(readonlyHint.personalEndAt)}`}</p>
             ) : null}
@@ -702,8 +725,25 @@ export function StudentAnswerControlPanel({
               </Alert>
             ) : null}
 
-            {snapshot.networkWait.oldEndpointReleasePending ? (
+            {snapshot.networkWait.oldEndpointReleasePending || readonlyHint?.oldEndpointReleasePending ? (
               <Alert tone="info">旧机当前离线，原终端网络锁将在重新上线后自动解除（不影响新机作答）。</Alert>
+            ) : null}
+
+            {/* Single-machine terminal network lock execution status (LINK.2 / LINK.3) */}
+            {networkWindowBadge ? (
+              <div className="space-y-1 rounded-md border border-line-subtle bg-surface-sunken p-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="soft" tone={networkWindowBadge.tone} size="sm">{networkWindowBadge.label}</Badge>
+                  {readonlyHint?.networkConfirmedLockUntil ? (
+                    <span className="font-mono text-2xs text-fg-subtle tabular">
+                      {`终端确认锁止至 ${formatExamControlDateTime(readonlyHint.networkConfirmedLockUntil)}`}
+                    </span>
+                  ) : null}
+                </div>
+                {networkWindowBadge.detail ? (
+                  <p className="text-fg-muted">{networkWindowBadge.detail}</p>
+                ) : null}
+              </div>
             ) : null}
 
             {/* Vigil Sync Status Block: explicitly separate OJ applied vs Vigil sync vs client confirmation */}

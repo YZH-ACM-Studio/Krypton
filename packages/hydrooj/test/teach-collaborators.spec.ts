@@ -9,6 +9,7 @@ import {
     canGrantTeachShareCodeCapabilities,
     parseTeachShareCodeCollabConfig,
     PERM,
+    PRIV,
     TEACH_COLLABORATOR_CAPABILITIES,
     TEACH_COLLABORATOR_PRESETS,
 } from '@hydrooj/common';
@@ -644,6 +645,471 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         const deleted = await teachCollaborator.deleteForContainer(domainId, 40, practiceId, { revokeProblemVerifiers: true });
         expect(deleted.deletedCount).to.equal(1);
         expect(revokedContainerAll.some((r) => r.containerId === practiceId.toHexString())).to.equal(true);
+    });
+
+    it('isolates manage_exam_answers from presets/legacy permissions, blocks delegation escalation, enforces immediate revocation & share-code checks (A36/A37/X03)', async () => {
+        const handlerPath = require.resolve('../src/handler/teach-collaborator.ts');
+        const accessPath = require.resolve('../src/lib/teach-access.ts');
+        const shareCodePath = require.resolve('../src/model/teach-share-code.ts');
+        const originalLoad = Module._load;
+        const contestAId = new ObjectId();
+        const contestBId = new ObjectId();
+        const examIssuerUid = 22;
+        const recipient1Uid = 61;
+        const recipient2Uid = 62;
+        const examAdminUid = 89;
+
+        const users: Record<number, { _id: number; uname: string }> = {
+            [ownerUid]: { _id: ownerUid, uname: 'owner' },
+            [managerUid]: { _id: managerUid, uname: 'mgr' },
+            [restrictedManagerUid]: { _id: restrictedManagerUid, uname: 'restricted' },
+            [examIssuerUid]: { _id: examIssuerUid, uname: 'exam_issuer' },
+            [taUid]: { _id: taUid, uname: 'ta' },
+            [viewerUid]: { _id: viewerUid, uname: 'viewer' },
+            [recipient1Uid]: { _id: recipient1Uid, uname: 'r1' },
+            [recipient2Uid]: { _id: recipient2Uid, uname: 'r2' },
+            [examAdminUid]: { _id: examAdminUid, uname: 'admin' },
+        };
+        const liveActors = new Map<number, ReturnType<typeof makeActor>>([
+            [ownerUid, makeActor(ownerUid, [PERM.PERM_VIEW, PERM.PERM_EDIT_CONTEST_SELF], [PRIV.PRIV_USER_PROFILE])],
+            [managerUid, makeActor(managerUid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [restrictedManagerUid, makeActor(restrictedManagerUid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [examIssuerUid, makeActor(examIssuerUid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [taUid, makeActor(taUid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [viewerUid, makeActor(viewerUid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [recipient1Uid, makeActor(recipient1Uid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [recipient2Uid, makeActor(recipient2Uid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE])],
+            [examAdminUid, makeActor(examAdminUid, [PERM.PERM_VIEW, PERM.PERM_EDIT_CONTEST], [PRIV.PRIV_USER_PROFILE])],
+        ]);
+        const contestADoc = {
+            _id: contestAId,
+            docId: contestAId,
+            domainId,
+            docType: 30,
+            rule: 'exam',
+            title: '甲场机考',
+            owner: ownerUid,
+            maintainer: [viewerUid],
+            pids: [101],
+            verifiers: [],
+        };
+        const contestBDoc = {
+            _id: contestBId,
+            docId: contestBId,
+            domainId,
+            docType: 30,
+            rule: 'exam',
+            title: '乙场机考',
+            owner: ownerUid,
+            maintainer: [],
+            pids: [102],
+            verifiers: [],
+        };
+
+        const mockBaseHandler = class MockHandler {
+            domain = { _id: domainId };
+            user: unknown = null;
+            request: { body?: Record<string, unknown> } = { body: {} };
+            args: Record<string, unknown> = {};
+            response: { body?: Record<string, unknown> } = {};
+        };
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === handlerPath || parent?.filename === shareCodePath) {
+                if (request === '../service/server') {
+                    return {
+                        Handler: mockBaseHandler,
+                        param: () => () => undefined,
+                        Types: { String: 'String' },
+                    };
+                }
+                if (request === '../model/message') {
+                    return { __esModule: true, default: { FLAG_UNREAD: 1, async send() { return undefined; } } };
+                }
+                if (request === '../model/oplog') {
+                    return { async log() { return undefined; } };
+                }
+                if (request === '../model/user' || request === './user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            async getById(_d: string, uid: number) {
+                                return liveActors.get(uid) ?? null;
+                            },
+                            async getList(_d: string, uids: number[]) {
+                                const out: Record<number, { _id: number; uname: string }> = {};
+                                for (const u of uids) {
+                                    if (users[u]) out[u] = users[u];
+                                }
+                                return out;
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/training' || request === './training') {
+                    return { getPids: () => [] };
+                }
+                if (request === './contest') {
+                    return {
+                        RULES: { exam: { hidden: false } },
+                        async get(_d: string, id: ObjectId) {
+                            if (id.equals(contestAId)) return contestADoc;
+                            if (id.equals(contestBId)) return contestBDoc;
+                            throw new Error('ContestNotFoundError');
+                        },
+                    };
+                }
+                if (request === './system') {
+                    return { __esModule: true, default: { get: () => undefined, set: async () => undefined } };
+                }
+                if (request === './document') {
+                    return { TYPE_PROBLEM: 10, getMulti: () => ({ toArray: async () => [] }) };
+                }
+                if (request === './problem-access') {
+                    return { assertProblemBankSelection: async () => undefined, refreshProblemAcl: async () => undefined };
+                }
+                if (request === './problem-share-grant') {
+                    return { isEligibleForShareGrant: () => false, grantProblemsFromShareCode: async () => ({ grantedPids: [], skippedPids: [] }) };
+                }
+                if (request === './teach-share') {
+                    return { classifyShareCodeProblems: async () => ({ pids: [], found: new Map(), ownGrantable: [], unshareable: [], missing: [] }) };
+                }
+                if (request === '../lib/teach-copy') {
+                    return { isProblemReadyForCopy: () => false, loadUsableDocIds: async () => new Set() };
+                }
+                if (request === '../lib/set-publication') {
+                    return {
+                        copiedDraftUpdate: () => ({}),
+                        isExcludedPointEntry: () => false,
+                        sanitizeCopiedSetDraw: (x: unknown) => x,
+                        sanitizeCopiedSetPoints: () => undefined,
+                        selectCopiedDraftFields: () => ({ pids: [], content: '' }),
+                    };
+                }
+                if (request === '../lib/set-hint-overrides') {
+                    return { copiedHintOverrides: () => ({}) };
+                }
+                if (request === '../lib/set-config-error') {
+                    return { rejectSetConfigError: (_f: string, e: unknown) => { throw e; } };
+                }
+                if (request === './domain-lifecycle-boundary') {
+                    return { settleDomainCleanupOperations: async () => undefined };
+                }
+            }
+            if (request === '../model/contest' && parent?.filename?.endsWith('teach-access.ts')) {
+                return {
+                    RULES: { exam: { hidden: false } },
+                    async get(_d: string, id: ObjectId) {
+                        if (id.equals(contestAId)) return contestADoc;
+                        if (id.equals(contestBId)) return contestBDoc;
+                        throw new Error('ContestNotFoundError');
+                    },
+                };
+            }
+            if (request === '../model/training' && parent?.filename?.endsWith('teach-access.ts')) {
+                return {
+                    async get() {
+                        throw new Error('TrainingNotFoundError');
+                    },
+                };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        let TeachCollaboratorsHandler: new () => {
+            domain: { _id: string };
+            user: unknown;
+            request: { body: Record<string, unknown> };
+            args: Record<string, unknown>;
+            response: { body?: Record<string, unknown> };
+            get(d: string, type: string, id: string): Promise<void>;
+            post(d: string, type: string, id: string): Promise<void>;
+        };
+        let TeachCollaboratorsRevokeHandler: new () => {
+            domain: { _id: string };
+            user: unknown;
+            request: { body: Record<string, unknown> };
+            args: Record<string, unknown>;
+            response: { body?: Record<string, unknown> };
+            post(d: string, type: string, id: string): Promise<void>;
+        };
+        let teachShareCode: typeof import('../src/model/teach-share-code');
+        let assertTeachCapability: typeof import('../src/lib/teach-access').assertTeachCapability;
+        let resolveTeachCapabilities: typeof import('../src/lib/teach-access').resolveTeachCapabilities;
+        try {
+            delete require.cache[accessPath];
+            delete require.cache[handlerPath];
+            delete require.cache[shareCodePath];
+            ({ TeachCollaboratorsHandler, TeachCollaboratorsRevokeHandler } = require(handlerPath));
+            ({ assertTeachCapability, resolveTeachCapabilities } = require(accessPath));
+            teachShareCode = require(shareCodePath);
+        } finally {
+            Module._load = originalLoad;
+        }
+
+        const ownerActor = liveActors.get(ownerUid)!;
+        const ownerWithoutSelfEdit = makeActor(ownerUid, [PERM.PERM_VIEW], [PRIV.PRIV_USER_PROFILE]);
+        const adminActor = liveActors.get(examAdminUid)!;
+        const legacyMaintainerActor = liveActors.get(viewerUid)!;
+
+        // 1. Only full owner and domain admin have canManageExamAnswers by default; legacy maintainer and owner without self-edit do not
+        expect((await resolveTeachCapabilities(domainId, ownerActor, 'exam', contestADoc)).canManageExamAnswers).to.equal(true);
+        expect((await resolveTeachCapabilities(domainId, adminActor, 'exam', contestADoc)).canManageExamAnswers).to.equal(true);
+        expect((await resolveTeachCapabilities(domainId, ownerWithoutSelfEdit, 'exam', contestADoc)).canManageExamAnswers).to.equal(false);
+        expect((await resolveTeachCapabilities(domainId, legacyMaintainerActor, 'exam', contestADoc)).canManageExamAnswers).to.equal(false);
+
+        // 2. Presets (ta, manager) and operate_runtime/grade_manual NEVER grant manage_exam_answers (A36)
+        const grantByOwner = new TeachCollaboratorsHandler();
+        grantByOwner.user = ownerActor;
+        grantByOwner.request = { body: { uid: taUid, preset: 'ta' } };
+        await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+        const taAccess = await resolveTeachCapabilities(domainId, liveActors.get(taUid)!, 'exam', contestADoc);
+        expect(taAccess.canOperateRuntime).to.equal(true);
+        expect(taAccess.canGrade).to.equal(true);
+        expect(taAccess.canManageExamAnswers).to.equal(false);
+        await rejects(
+            assertTeachCapability(domainId, liveActors.get(taUid)!, 'exam', contestAId, 'manage_exam_answers' as never),
+            { name: 'PermissionError' },
+        );
+
+        grantByOwner.request = {
+            body: { uid: managerUid, capabilities: [...TEACH_COLLABORATOR_PRESETS.manager, 'manage_collaborators'] },
+        };
+        await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+        const mgrAccess = await resolveTeachCapabilities(domainId, liveActors.get(managerUid)!, 'exam', contestADoc);
+        expect(mgrAccess.canOperateRuntime).to.equal(true);
+        expect(mgrAccess.canEditContent).to.equal(true);
+        expect(mgrAccess.canManageCollaborators).to.equal(true);
+        expect(mgrAccess.canManageExamAnswers).to.equal(false);
+
+        // 3. Direct grant of view_set + manage_exam_answers ONLY grants manage_exam_answers on contestA, not contestB
+        grantByOwner.request = { body: { uid: viewerUid, capabilities: ['view_set', 'manage_exam_answers'] } };
+        await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+        const viewerA = await resolveTeachCapabilities(domainId, liveActors.get(viewerUid)!, 'exam', contestADoc);
+        expect(viewerA.preset).to.equal('custom');
+        expect(viewerA.canView).to.equal(true);
+        expect(viewerA.canManageExamAnswers).to.equal(true);
+        expect(viewerA.canViewGrades).to.equal(false);
+        expect(viewerA.canViewRoster).to.equal(false);
+        expect(viewerA.canViewCode).to.equal(false);
+        expect(viewerA.canOperateRuntime).to.equal(false);
+        expect(viewerA.canGrade).to.equal(false);
+        expect(viewerA.canEditContent).to.equal(false);
+        expect(viewerA.canManageCollaborators).to.equal(false);
+        expect(await assertTeachCapability(domainId, liveActors.get(viewerUid)!, 'exam', contestAId, 'manage_exam_answers' as never)).to.equal(contestADoc);
+
+        const viewerB = await resolveTeachCapabilities(domainId, liveActors.get(viewerUid)!, 'exam', contestBDoc);
+        expect(viewerB.canManageExamAnswers).to.equal(false);
+        await rejects(
+            assertTeachCapability(domainId, liveActors.get(viewerUid)!, 'exam', contestBId, 'manage_exam_answers' as never),
+            { name: 'PermissionError' },
+        );
+
+        // 4. Manager with manage_collaborators but WITHOUT manage_exam_answers cannot delegate, edit, or revoke a manage_exam_answers holder
+        const mgrGet = new TeachCollaboratorsHandler();
+        mgrGet.user = liveActors.get(managerUid)!;
+        await mgrGet.get(domainId, 'exam', contestAId.toHexString());
+        expect(mgrGet.response.body?.grantableCapabilities).not.to.include('manage_exam_answers');
+
+        const mgrEscalate = new TeachCollaboratorsHandler();
+        mgrEscalate.user = liveActors.get(managerUid)!;
+        mgrEscalate.request = { body: { uid: restrictedManagerUid, capabilities: ['view_set', 'manage_exam_answers'] } };
+        await rejects(mgrEscalate.post(domainId, 'exam', contestAId.toHexString()), { name: 'PermissionError' });
+
+        const mgrRevokeHigher = new TeachCollaboratorsRevokeHandler();
+        mgrRevokeHigher.user = liveActors.get(managerUid)!;
+        mgrRevokeHigher.request = { body: { uid: viewerUid } };
+        await rejects(mgrRevokeHigher.post(domainId, 'exam', contestAId.toHexString()), { name: 'PermissionError' });
+
+        // 5. Partial revocation (keeping view_roster, removing manage_exam_answers) takes effect immediately (A37)
+        grantByOwner.request = { body: { uid: viewerUid, capabilities: ['view_set', 'view_roster'] } };
+        await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+        const viewerAfterStrip = await resolveTeachCapabilities(domainId, liveActors.get(viewerUid)!, 'exam', contestADoc);
+        expect(viewerAfterStrip.canViewRoster).to.equal(true);
+        expect(viewerAfterStrip.canManageExamAnswers).to.equal(false);
+        await rejects(
+            assertTeachCapability(domainId, liveActors.get(viewerUid)!, 'exam', contestAId, 'manage_exam_answers' as never),
+            { name: 'PermissionError' },
+        );
+
+        // 6. Share-code anti-escalation, old-code preservation, multi-claim & immediate issuer-revocation invalidation
+        const codesRows: Record<string, unknown>[] = [];
+        const claimRows: Record<string, unknown>[] = [];
+        const matchSimple = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+            for (const [k, v] of Object.entries(filter)) {
+                if (k === '$or' && Array.isArray(v)) {
+                    if (!v.some((b) => matchSimple(doc, b as Record<string, unknown>))) return false;
+                    continue;
+                }
+                const actual = doc[k];
+                if (v && typeof v === 'object' && !(v instanceof ObjectId) && !(v instanceof Date) && !Array.isArray(v)) {
+                    const ops = v as Record<string, unknown>;
+                    if ('$lt' in ops && (typeof actual !== 'number' || actual >= Number(ops.$lt))) return false;
+                    if ('$gt' in ops) {
+                        if (actual instanceof Date && ops.$gt instanceof Date) {
+                            if (actual.getTime() <= ops.$gt.getTime()) return false;
+                        } else if (typeof actual !== 'number' || actual <= Number(ops.$gt)) {
+                            return false;
+                        }
+                    }
+                    if ('$nin' in ops && Array.isArray(ops.$nin)) {
+                        const list = Array.isArray(actual) ? actual : [actual];
+                        if (list.some((x) => ops.$nin && (ops.$nin as unknown[]).includes(x))) return false;
+                    }
+                    if ('$in' in ops && Array.isArray(ops.$in)) {
+                        if (!(ops.$in as unknown[]).some((x) => (x instanceof ObjectId && actual instanceof ObjectId ? x.equals(actual) : x === actual))) {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                if (v instanceof ObjectId && actual instanceof ObjectId) {
+                    if (!v.equals(actual)) return false;
+                } else if (actual !== v) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const fakeCodesColl = {
+            async findOne(filter: Record<string, unknown>) {
+                return codesRows.find((r) => matchSimple(r, filter)) ?? null;
+            },
+            find(filter: Record<string, unknown>) {
+                const matched = codesRows.filter((r) => matchSimple(r, filter));
+                return {
+                    sort() { return this; },
+                    async toArray() { return [...matched]; },
+                };
+            },
+            async insertOne(doc: Record<string, unknown>) {
+                codesRows.push(doc);
+                return { insertedId: doc._id };
+            },
+            async findOneAndUpdate(filter: Record<string, unknown>, update: Record<string, Record<string, unknown>>) {
+                const found = codesRows.find((r) => matchSimple(r, filter));
+                if (!found) return null;
+                if (update.$inc) {
+                    for (const [k, v] of Object.entries(update.$inc)) found[k] = Number(found[k] ?? 0) + Number(v);
+                }
+                if (update.$addToSet) {
+                    for (const [k, v] of Object.entries(update.$addToSet)) {
+                        const list = Array.isArray(found[k]) ? (found[k] as unknown[]) : [];
+                        if (!list.includes(v)) list.push(v);
+                        found[k] = list;
+                    }
+                }
+                if (update.$set) Object.assign(found, update.$set);
+                return found;
+            },
+            async updateOne(filter: Record<string, unknown>, update: Record<string, Record<string, unknown>>) {
+                const found = codesRows.find((r) => matchSimple(r, filter));
+                if (!found) return { modifiedCount: 0 };
+                if (update.$inc) {
+                    for (const [k, v] of Object.entries(update.$inc)) found[k] = Number(found[k] ?? 0) + Number(v);
+                }
+                if (update.$pull) {
+                    for (const [k, v] of Object.entries(update.$pull)) {
+                        if (Array.isArray(found[k])) found[k] = (found[k] as unknown[]).filter((x) => x !== v);
+                    }
+                }
+                return { modifiedCount: 1 };
+            },
+        };
+        const fakeClaimsColl = {
+            find(filter: Record<string, unknown>) {
+                const matched = claimRows.filter((r) => matchSimple(r, filter));
+                return {
+                    sort() { return this; },
+                    async toArray() { return [...matched]; },
+                };
+            },
+            async insertOne(doc: Record<string, unknown>) {
+                claimRows.push(doc);
+                return { insertedId: doc._id };
+            },
+        };
+        const testNow = new Date('2026-12-28T10:00:00.000Z');
+        teachShareCode.setTeachShareCodeTestOverrides({
+            codes: fakeCodesColl as never,
+            claims: fakeClaimsColl as never,
+            hmacKeys: async () => ({ current: 1, keys: { 1: 'a'.repeat(64) } }),
+            now: () => testNow,
+        });
+        try {
+            // Manager without manage_exam_answers cannot issue a share code containing manage_exam_answers
+            await rejects(
+                teachShareCode.createShareCode({
+                    domainId,
+                    actor: liveActors.get(managerUid)!,
+                    type: 'exam',
+                    id: contestAId,
+                    mode: 'collaborate',
+                    maxUses: 2,
+                    collabConfig: { preset: 'custom', capabilities: ['view_set', 'manage_exam_answers'], syncProblemVerify: false },
+                }),
+                { name: 'PermissionError' },
+            );
+
+            // Legacy TA share code claimed by recipient2 does NOT grant manage_exam_answers
+            const legacyTaCode = await teachShareCode.createShareCode({
+                domainId,
+                actor: ownerActor,
+                type: 'exam',
+                id: contestAId,
+                mode: 'collaborate',
+                maxUses: 1,
+                collabConfig: { preset: 'ta', capabilities: [...TEACH_COLLABORATOR_PRESETS.ta], syncProblemVerify: false },
+            });
+            const claimedTa = await teachShareCode.claimShareCode(domainId, liveActors.get(recipient2Uid)! as never, legacyTaCode.code);
+            expect(claimedTa.mode === 'collaborate' && claimedTa.capabilities).not.to.include('manage_exam_answers');
+            expect((await resolveTeachCapabilities(domainId, liveActors.get(recipient2Uid)!, 'exam', contestADoc)).canManageExamAnswers).to.equal(false);
+
+            // Collaborator holding manage_collaborators + manage_exam_answers can issue share code for view_set + manage_exam_answers
+            grantByOwner.request = {
+                body: { uid: examIssuerUid, capabilities: ['view_set', 'manage_collaborators', 'manage_exam_answers'] },
+            };
+            await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+            const examCode = await teachShareCode.createShareCode({
+                domainId,
+                actor: liveActors.get(examIssuerUid)!,
+                type: 'exam',
+                id: contestAId,
+                mode: 'collaborate',
+                maxUses: 3,
+                collabConfig: { preset: 'custom', capabilities: ['view_set', 'manage_exam_answers'], syncProblemVerify: false },
+            });
+            const claimed1 = await teachShareCode.claimShareCode(domainId, liveActors.get(recipient1Uid)! as never, examCode.code);
+            expect(claimed1.mode === 'collaborate' && claimed1.capabilities).to.deep.equal(['view_set', 'manage_exam_answers']);
+            expect((await resolveTeachCapabilities(domainId, liveActors.get(recipient1Uid)!, 'exam', contestADoc)).canManageExamAnswers).to.equal(true);
+            // Recipient1 cannot re-delegate via share code
+            await rejects(
+                teachShareCode.createShareCode({
+                    domainId,
+                    actor: liveActors.get(recipient1Uid)!,
+                    type: 'exam',
+                    id: contestAId,
+                    mode: 'collaborate',
+                    maxUses: 1,
+                    collabConfig: { preset: 'custom', capabilities: ['view_set', 'manage_exam_answers'], syncProblemVerify: false },
+                }),
+                { name: 'PermissionError' },
+            );
+
+            // Stripping manage_exam_answers from issuer immediately blocks further preview/claim of the share code
+            grantByOwner.request = { body: { uid: examIssuerUid, capabilities: ['view_set', 'manage_collaborators'] } };
+            await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+            await rejects(
+                teachShareCode.previewShareCode(domainId, liveActors.get(restrictedManagerUid)! as never, examCode.code),
+                { name: 'NotFoundError' },
+            );
+            await rejects(
+                teachShareCode.claimShareCode(domainId, liveActors.get(restrictedManagerUid)! as never, examCode.code),
+                { name: 'NotFoundError' },
+            );
+        } finally {
+            teachShareCode.setTeachShareCodeTestOverrides(null);
+        }
     });
 
     it('runs stop-the-world migration CLI plan -> apply -> verify with merge, anti-escalation, and diagnostics', async () => {

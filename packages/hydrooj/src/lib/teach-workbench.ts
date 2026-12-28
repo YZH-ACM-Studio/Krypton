@@ -163,6 +163,7 @@ export interface TeachCapabilities {
     canVerify: boolean;
     canRejudgeRecords: boolean;
     canOperateRuntime: boolean;
+    canManageExamAnswers: boolean;
     canEditContent: boolean;
     canManageCollaborators: boolean;
     canTransferOwner: boolean;
@@ -386,7 +387,7 @@ function linksFor(
             : null,
         print: (configured ? configured.allowPrint : programmingContest) && access.canOperateRuntime ? `${base}/print` : null,
         code: (configured || programmingContest) && access.canViewCode ? `${base}/code` : null,
-        files,
+        files: access.canEditContent || access.canOperateRuntime ? files : '',
         redemption: type === 'practice' && access.canEditContent && canCreateRedemption(actor) ? '/manage/redemption-codes' : null,
     };
 }
@@ -647,7 +648,14 @@ async function forEachCursorRow(cursor: StreamableCursor, visit: (row: unknown) 
 function collectContestPersonRow(
     people: Map<number, PersonFacts>,
     raw: unknown,
-    options: { configured: boolean; examJournal: boolean; needStarted: boolean; needFinalized: boolean; targetPids: ReadonlySet<number> },
+    options: {
+        configured: boolean;
+        examJournal: boolean;
+        needStarted: boolean;
+        needFinalized: boolean;
+        needSubmissions: boolean;
+        targetPids: ReadonlySet<number>;
+    },
 ): void {
     if (!isRecord(raw)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
     // uid 0 is Guest's legacy progress row. It is not a participant.
@@ -661,25 +669,27 @@ function collectContestPersonRow(
         if (raw.setRoundId != null) facts.started = true;
         if (readOptionalDate(raw.setRoundClosedAt, 'setRoundClosedAt')) facts.finalized = true;
     }
-    const attempt = factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
-    if (options.configured && raw.detail != null) {
-        if (!isRecord(raw.detail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
-        for (const detail of Object.values(raw.detail)) {
-            if (!isRecord(detail) || !positiveInt(detail.pid) || typeof detail.status !== 'number') {
-                invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
-            }
-            if (detail.acceptedAt == null && detail.rid == null) continue;
-            attempt.submitted = true;
-            if (options.targetPids.has(detail.pid)) {
-                attempt.attempted.add(detail.pid);
-                if (detail.status === STATUS.STATUS_ACCEPTED) attempt.accepted.add(detail.pid);
+    if (options.needSubmissions) {
+        const attempt = factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
+        if (options.configured && raw.detail != null) {
+            if (!isRecord(raw.detail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
+            for (const detail of Object.values(raw.detail)) {
+                if (!isRecord(detail) || !positiveInt(detail.pid) || typeof detail.status !== 'number') {
+                    invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
+                }
+                if (detail.acceptedAt == null && detail.rid == null) continue;
+                attempt.submitted = true;
+                if (options.targetPids.has(detail.pid)) {
+                    attempt.attempted.add(detail.pid);
+                    if (detail.status === STATUS.STATUS_ACCEPTED) attempt.accepted.add(detail.pid);
+                }
             }
         }
-    }
-    if (attempt.submitted) {
-        facts.submitted = true;
-        for (const pid of attempt.attempted) facts.attempted.add(pid);
-        for (const pid of attempt.accepted) facts.accepted.add(pid);
+        if (attempt.submitted) {
+            facts.submitted = true;
+            for (const pid of attempt.attempted) facts.attempted.add(pid);
+            for (const pid of attempt.accepted) facts.accepted.add(pid);
+        }
     }
     people.set(raw.uid, facts);
 }
@@ -752,6 +762,7 @@ async function statsFor(
     type: TeachType,
     parsed: ReturnType<typeof parseTeachBase>,
     audienceCount: number | null,
+    access: ResolvedTeachAccess,
 ): Promise<Pick<TeachWorkbenchPayload, 'stats' | 'statsError'>> {
     const { id, pids, participationMode, durationMinutes, config, rule } = parsed;
     if (type === 'practice') {
@@ -770,18 +781,21 @@ async function statsFor(
     const examJournal = rule === 'exam';
     const needStarted = configured || type === 'exam' || (type === 'homework' && durationMinutes !== null);
     const needFinalized = configured || type === 'exam';
+    const canReadProblemStats = access.canViewGrades;
+    const canReadSubmissionCounts = access.canViewGrades || access.canViewCode || access.canGrade || access.canRejudgeRecords;
+    const needSubmissions = canReadProblemStats || canReadSubmissionCounts;
     const statusProjection: Record<string, 1> = {
         uid: 1,
         attend: 1,
-        journal: 1,
+        ...(needSubmissions ? { journal: 1 } : {}),
         ...(needStarted ? { startAt: 1 } : {}),
         ...(needFinalized ? { paperFinalizedAt: 1 } : {}),
-        ...(configured ? { setRoundId: 1, setRoundClosedAt: 1, detail: 1 } : {}),
+        ...(configured ? { setRoundId: 1, setRoundClosedAt: 1, ...(needSubmissions ? { detail: 1 } : {}) } : {}),
     };
     const targetPids = new Set(pids);
     const people = new Map<number, PersonFacts>();
     const teamFacts: AttemptFacts[] = [];
-    const options = { configured, examJournal, needStarted, needFinalized, targetPids };
+    const options = { configured, examJournal, needStarted, needFinalized, needSubmissions, targetPids };
     let statsError: string | undefined;
     // Only isolate malformed status rows. Cursor and record-count failures still reject the request.
     const readRows = (cursor: StreamableCursor, visit: (row: unknown) => void) => forEachCursorRow(cursor, (row) => {
@@ -804,11 +818,11 @@ async function statsFor(
             collectContestPersonRow(people, raw, options);
         }),
         // A team journal contributes one counter, independent of the number of members.
-        participationMode === 'team' && readRows(teamStatusColl.find({ domainId, contestId: id }).project({ journal: 1 }), (raw) => {
+        needSubmissions && participationMode === 'team' && readRows(teamStatusColl.find({ domainId, contestId: id }).project({ journal: 1 }), (raw) => {
             if (!isRecord(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
             teamFacts.push(factsFromJournal(readJournal(raw.journal), targetPids));
         }),
-        record.coll.countDocuments({ domainId, contest: id }),
+        canReadSubmissionCounts ? record.coll.countDocuments({ domainId, contest: id }) : Promise.resolve(null),
     ]);
     if (statsError) return { stats: null, statsError };
     const submittedCount = countWhere(people, (facts) => facts.submitted) + teamFacts.filter((facts) => facts.submitted).length;
@@ -816,10 +830,10 @@ async function statsFor(
         participantCount: countWhere(people, (facts) => facts.attend),
         startedCount: needStarted ? countWhere(people, (facts) => facts.started) : null,
         finalizedCount: needFinalized ? countWhere(people, (facts) => facts.finalized) : null,
-        submittedCount,
-        recordCount,
+        submittedCount: canReadSubmissionCounts ? submittedCount : null,
+        recordCount: canReadSubmissionCounts ? recordCount : null,
         audienceCount,
-        problemStats: problemStatsFor(pids, [...people.values(), ...teamFacts]),
+        problemStats: canReadProblemStats ? problemStatsFor(pids, [...people.values(), ...teamFacts]) : null,
     };
     return { stats };
 }
@@ -969,7 +983,9 @@ async function loadTeachBase(
         problems,
         stages,
         ...(hintDoc && config?.settings.codePolicy === 'acm' ? { hintRevision: config.revision } : {}),
-        ...(type !== 'practice' && !config ? { legacyPaperVersion: legacyPaperVersion(contestDoc), legacyPaperPending: legacyPaperPending(contestDoc) } : {}),
+        ...(type !== 'practice' && !config && access.canEditContent
+            ? { legacyPaperVersion: legacyPaperVersion(contestDoc), legacyPaperPending: legacyPaperPending(contestDoc) }
+            : {}),
         ...(config && config.settings.codePolicy !== 'acm' ? {
             revision: config.revision,
             target: contestDoc.setTargetScore ?? null,
@@ -995,13 +1011,19 @@ function readLegacyAssign(raw: unknown): string[] {
     return out;
 }
 
-export async function buildTeachWorkbenchPayload(domainId: string, actor: User, type: TeachType, doc: TeachDoc): Promise<TeachWorkbenchPayload> {
+export async function buildTeachWorkbenchPayload(
+    domainId: string,
+    actor: User,
+    type: TeachType,
+    doc: TeachDoc,
+    resolvedAccess?: ResolvedTeachAccess,
+): Promise<TeachWorkbenchPayload> {
     const parsed = parseTeachBase(type, doc);
-    const access = await resolveTeachCapabilities(domainId, actor, type, doc);
+    const access = resolvedAccess ?? await resolveTeachCapabilities(domainId, actor, type, doc);
     const { container, paper, links } = await loadTeachBase(domainId, actor, type, doc, parsed, access);
-    const summary = await statsFor(domainId, type, parsed, container.audience.boundStudentCount);
+    const summary = await statsFor(domainId, type, parsed, container.audience.boundStudentCount, access);
     const selfRow = parsed.ownerUid !== actor._id
-        ? await teachCollaborator.getForUser(domainId, teachCollaborator.teachCollaboratorDocTypeFor(type), parsed.id, actor._id)
+        ? (access.collaborator ?? await teachCollaborator.getForUser(domainId, teachCollaborator.teachCollaboratorDocTypeFor(type), parsed.id, actor._id))
         : null;
     const payload: TeachWorkbenchPayload = {
         container,
@@ -1024,6 +1046,7 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
             canVerify: access.canVerify,
             canRejudgeRecords: access.canRejudgeRecords,
             canOperateRuntime: access.canOperateRuntime,
+            canManageExamAnswers: access.canManageExamAnswers,
             canEditContent: access.canEditContent,
             canManageCollaborators: access.canManageCollaborators,
             canTransferOwner: access.canTransferOwner,
@@ -1031,7 +1054,7 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
             canGenerateCollabShareCode: access.canGenerateCollabShareCode,
             canSelfRevoke: selfRow !== null,
         },
-        legacyAssign: type === 'practice' ? [] : readLegacyAssign((doc as Tdoc).assign),
+        legacyAssign: type === 'practice' || !access.canEditContent ? [] : readLegacyAssign((doc as Tdoc).assign),
     };
     logger.info(
         'Teach workbench domain=%s uid=%d type=%s id=%s problems=%d participants=%s result=%s',

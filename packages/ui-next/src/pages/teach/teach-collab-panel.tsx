@@ -43,6 +43,7 @@ export const TEACH_COLLAB_CAPABILITY_LABELS: Readonly<Record<TeachCollaboratorCa
   grade_manual: '主观题批改',
   rejudge_records: '本场重测与取消成绩',
   operate_runtime: '赛中运营与管理',
+  manage_exam_answers: '管理考生作答',
   edit_content: '编辑题集与题单',
   manage_collaborators: '管理协作者',
 };
@@ -58,6 +59,7 @@ const TEACH_CAPABILITY_DESCRIPTIONS: Readonly<Record<TeachCollaboratorCapability
   grade_manual: '批改本场主观题并人工打分。',
   rejudge_records: '对本场正式提交记录执行单条重测、取消或恢复成绩。',
   operate_runtime: '管理本场公告、答疑、选手、打星、气球、打印、附件与队伍。',
+  manage_exam_answers: '在本场查看考生名单与作答状态，执行单人暂停、恢复、调时及撤销主动交卷（不包含编辑题集、看成绩、看代码、速通分析或 Vigil 监考台访问权限）。',
   edit_content: '修改题目集设置、时间、用户组、题单、分值与发布状态。',
   manage_collaborators: '添加、调整和移除权限范围内的其他协作者。',
 };
@@ -300,7 +302,7 @@ export function TeachCollaboratorsPanel({
           syncProblemVerify: canSync && syncProblemVerify,
           note: payload.note,
         },
-        '添加协作者失败',
+        '添加协作者失败，请稍后重试。',
       );
       toast.success(`已更新 ${payload.users.length} 位协作者权限`);
       await load();
@@ -318,7 +320,7 @@ export function TeachCollaboratorsPanel({
           selfRevoke: member.canSelfRevoke === true,
           ...(row ? { expectedRevision: row.revision } : {}),
         },
-        member.canSelfRevoke ? '退出协作失败' : '移除协作者失败',
+        member.canSelfRevoke ? '退出协作失败，请稍后重试。' : '移除协作者失败，请稍后重试。',
       );
       toast.success(member.canSelfRevoke ? '已退出协作' : `已移除 ${member.name}`);
       if (member.canSelfRevoke) {

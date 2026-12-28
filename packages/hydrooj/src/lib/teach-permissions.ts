@@ -1,4 +1,5 @@
 import {
+    isTeachCollaboratorCapability,
     parseTeachType,
     PERM,
     PRIV,
@@ -44,6 +45,7 @@ export interface ResolvedTeachAccess {
     canGrade: boolean;
     canRejudgeRecords: boolean;
     canOperateRuntime: boolean;
+    canManageExamAnswers: boolean;
     canEditContent: boolean;
     canManageCollaborators: boolean;
     canDelete: boolean;
@@ -134,6 +136,7 @@ function buildResolvedAccess(input: {
         canGrade: has('grade_manual'),
         canRejudgeRecords: has('rejudge_records'),
         canOperateRuntime: has('operate_runtime'),
+        canManageExamAnswers: has('view_set') && has('manage_exam_answers'),
         canEditContent,
         canManageCollaborators,
         canDelete: input.canDelete,
@@ -169,7 +172,22 @@ export function resolveTeachCapabilitiesSync(
     }
 
     if (collaborator && collaborator.active === true && collaborator.uid === actor._id) {
-        const capSet = new Set<TeachCollaboratorCapability>(collaborator.capabilities);
+        const capSet = new Set<TeachCollaboratorCapability>(
+            Array.isArray(collaborator.capabilities)
+                ? collaborator.capabilities.filter(isTeachCollaboratorCapability)
+                : [],
+        );
+        if (!capSet.has('view_set')) {
+            return buildResolvedAccess({
+                role: 'none',
+                preset: null,
+                capabilities: EMPTY_TEACH_CAPABILITIES,
+                canDelete: false,
+                canShareSchool: false,
+                canTransferOwner: false,
+                collaborator: null,
+            });
+        }
         return buildResolvedAccess({
             role: 'collaborator',
             preset: collaborator.preset,

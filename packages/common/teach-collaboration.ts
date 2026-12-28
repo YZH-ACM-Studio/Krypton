@@ -11,6 +11,7 @@ export const TEACH_COLLABORATOR_CAPABILITIES = Object.freeze([
     'grade_manual',
     'rejudge_records',
     'operate_runtime',
+    'manage_exam_answers',
     'edit_content',
     'manage_collaborators',
 ] as const);

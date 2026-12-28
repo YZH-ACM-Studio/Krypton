@@ -5,6 +5,7 @@ import {
     detectTeachCollaboratorPreset,
     effectiveProblemKind,
     isRecord,
+    isTeachCollaboratorCapability,
     legacyRuleCreateKind,
     mergeTeachCollaboratorCapabilities,
     normalizeSetTitle,
@@ -526,7 +527,9 @@ function canStillIssue(actor: TeachShareCodeActorCapabilities, code: TeachShareC
     if (!canManageTeachShareCodeMode(actor, code.mode)) return false;
     if (code.mode === 'copy') return true;
     const config = code.collabConfig;
-    if (!config || !Array.isArray(config.capabilities)) return false;
+    if (!config || !Array.isArray(config.capabilities) || !config.capabilities.every(isTeachCollaboratorCapability)) {
+        return false;
+    }
     return canGrantTeachShareCodeCapabilities(actor, config.capabilities)
         && (!config.syncProblemVerify || config.capabilities.includes('verify_set'));
 }

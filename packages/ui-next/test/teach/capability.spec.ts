@@ -239,3 +239,92 @@ describe('teach capability bootstrap wiring', () => {
         expect(prepare).to.include("'capabilities.ts'");
     });
 });
+
+describe('teach workbench capability defaults for manage_exam_answers (ROOM.1 / X03)', () => {
+    it('defaults canManageExamAnswers to false when omitted from legacy responses and validates boolean type', async () => {
+        const model = await import('../../src/pages/teach/model');
+        expect(model.effectiveTeachCapabilities(undefined).canManageExamAnswers).to.equal(false);
+
+        const legacyCaps = {
+            canDelete: true,
+            canShare: true,
+            canGrade: true,
+            canManageTeamBatches: true,
+            isSystemAdmin: true,
+            canPin: false,
+            role: 'owner' as const,
+            canOperateRuntime: true,
+            canEditContent: true,
+        };
+        expect(model.effectiveTeachCapabilities(legacyCaps).canManageExamAnswers).to.equal(false);
+        expect(model.effectiveTeachCapabilities({ ...legacyCaps, canManageExamAnswers: false }).canManageExamAnswers).to.equal(false);
+        expect(model.effectiveTeachCapabilities({ ...legacyCaps, canManageExamAnswers: true }).canManageExamAnswers).to.equal(true);
+
+        const basePayload = {
+            container: {
+                type: 'exam',
+                id: '64b7c3a2e4b0f96d1a2c3d11',
+                rule: 'exam',
+                title: '期中考试',
+                status: 'running',
+                beginAt: '2026-12-28T08:00:00.000Z',
+                endAt: '2026-12-28T10:00:00.000Z',
+                durationMinutes: null,
+                penaltySince: null,
+                lockAt: null,
+                audience: { mode: 'all', groupNames: [], schoolNames: [], boundStudentCount: null },
+                owner: { uid: 1, name: '王老师' },
+                maintainers: [],
+                createdAt: '2026-12-20T00:00:00.000Z',
+                schoolShared: null,
+                copiedFrom: null,
+                examPassScore: null,
+                examAttemptLimit: null,
+                participationMode: 'individual',
+                vigilEnabled: false,
+                entryMode: 'open',
+                links: {
+                    studentView: '/contest/64b7c3a2e4b0f96d1a2c3d11',
+                    scoreboard: null,
+                    manage: null,
+                    users: null,
+                    clarification: null,
+                    grading: null,
+                    teams: null,
+                    balloon: null,
+                    print: null,
+                    code: null,
+                    files: '',
+                    redemption: null,
+                },
+            },
+            paper: { problems: [], stages: null, examPaperQuotas: null },
+            stats: {
+                participantCount: 0,
+                startedCount: 0,
+                finalizedCount: 0,
+                submittedCount: null,
+                recordCount: null,
+                audienceCount: null,
+                problemStats: null,
+            },
+            capabilities: legacyCaps,
+        };
+
+        const parsedLegacy = model.parseTeachWorkbenchPayload(basePayload);
+        expect(parsedLegacy.capabilities.canManageExamAnswers).to.equal(undefined);
+        expect(model.effectiveTeachCapabilities(parsedLegacy.capabilities).canManageExamAnswers).to.equal(false);
+
+        const parsedEnabled = model.parseTeachWorkbenchPayload({
+            ...basePayload,
+            capabilities: { ...legacyCaps, canManageExamAnswers: true },
+        });
+        expect(parsedEnabled.capabilities.canManageExamAnswers).to.equal(true);
+        expect(model.effectiveTeachCapabilities(parsedEnabled.capabilities).canManageExamAnswers).to.equal(true);
+
+        expect(() => model.parseTeachWorkbenchPayload({
+            ...basePayload,
+            capabilities: { ...legacyCaps, canManageExamAnswers: 'yes' },
+        })).to.throw('capabilities.canManageExamAnswers');
+    });
+});

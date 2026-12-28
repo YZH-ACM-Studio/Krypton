@@ -1428,6 +1428,159 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         expect(container.maintainers).to.deep.equal([{ uid: deletedMaintainerUid, name: '已删除的用户' }]);
         expect(JSON.stringify(response.body).includes('Unknown User')).to.equal(false);
     });
+
+    it('projects canManageExamAnswers and trims grades, code, links and editable audience for manage_exam_answers-only collaborators (A36/A37/A38/X03)', async () => {
+        const examId = putContest({
+            rule: 'exam',
+            title: '裁剪测试考场',
+            pids: [5],
+            participantScopeMode: 'groups',
+            participantGroupIds: [groupId],
+            assign: ['legacy-class-a'],
+        });
+        putProblem(5, { title: '机考题' });
+        statusDocs.push(
+            {
+                domainId,
+                docType: TYPE_CONTEST,
+                docId: examId,
+                uid: 11,
+                attend: 1,
+                startAt: new Date('2026-10-16T01:00:00.000Z'),
+                paperFinalizedAt: new Date('2026-10-16T02:00:00.000Z'),
+                journal: [{ pid: 5, status: STATUS.STATUS_ACCEPTED }],
+            },
+            {
+                domainId,
+                docType: TYPE_CONTEST,
+                docId: examId,
+                uid: 12,
+                attend: 1,
+                startAt: new Date('2026-10-16T01:15:00.000Z'),
+                journal: [{ pid: 5, status: STATUS.STATUS_WRONG_ANSWER }],
+            },
+        );
+        recordCounts.set(examId.toHexString(), 9);
+
+        // Owner has canManageExamAnswers === true and full stats/legacyAssign
+        const ownerRes = await readResponse('teach_workbench', contestOwner(), 'exam', examId.toHexString());
+        expect(bodyOf(ownerRes).capabilities).to.include({ canManageExamAnswers: true, canViewGrades: true, canEditContent: true });
+        expect(statsOf(ownerRes).problemStats).to.deep.equal([{ docId: 5, accepted: 1, attempted: 2 }]);
+        expect(statsOf(ownerRes).submittedCount).to.equal(2);
+        expect(statsOf(ownerRes).recordCount).to.equal(9);
+        expect(bodyOf(ownerRes).legacyAssign).to.deep.equal(['legacy-class-a']);
+
+        let collabCaps: string[] = [...TEACH_COLLABORATOR_PRESETS.ta];
+        let collabActive = true;
+        teachCollaborator.setTeachCollaboratorCollectionForTest({
+            async findOne(filter: Record<string, unknown>) {
+                if (!collabActive && filter.active === true) return null;
+                if (filter.uid !== maintainerUid) return null;
+                if (filter.docId instanceof ObjectId && !filter.docId.equals(examId)) return null;
+                return {
+                    _id: new ObjectId(),
+                    domainId,
+                    docType: TYPE_CONTEST,
+                    docId: examId,
+                    uid: maintainerUid,
+                    active: collabActive,
+                    preset: collabCaps.includes('manage_exam_answers') ? 'custom' : 'ta',
+                    capabilities: [...collabCaps],
+                    syncProblemVerify: false,
+                    source: 'direct',
+                    revision: 1,
+                    grantedBy: ownerUid,
+                    grantedAt: new Date(),
+                    updatedBy: ownerUid,
+                    updatedAt: new Date(),
+                };
+            },
+            find() {
+                return {
+                    sort() { return this; },
+                    async toArray() { return []; },
+                };
+            },
+        } as never);
+
+        try {
+            // A36: Existing TA with operate_runtime & grade_manual gets canManageExamAnswers: false
+            const taActor = teachActor(maintainerUid);
+            const taRes = await readResponse('teach_workbench', taActor, 'exam', examId.toHexString());
+            expect(bodyOf(taRes).capabilities).to.include({
+                canOperateRuntime: true,
+                canGrade: true,
+                canManageExamAnswers: false,
+                canEditContent: false,
+            });
+            expect(bodyOf(taRes).legacyAssign).to.deep.equal([]);
+
+            // A38: Collaborator with ONLY view_set + manage_exam_answers gets server-trimmed response
+            collabCaps = ['view_set', 'manage_exam_answers'];
+            const proctorRes = await readResponse('teach_workbench', taActor, 'exam', examId.toHexString());
+            expect(bodyOf(proctorRes).capabilities).to.include({
+                role: 'collaborator',
+                preset: 'custom',
+                canManageExamAnswers: true,
+                canSelfRevoke: true,
+                canViewGrades: false,
+                canViewRoster: false,
+                canViewCode: false,
+                canExportAnswers: false,
+                canExportStudentPapers: false,
+                canVerify: false,
+                canGrade: false,
+                canRejudgeRecords: false,
+                canOperateRuntime: false,
+                canEditContent: false,
+                canManageCollaborators: false,
+                canDelete: false,
+                canShare: false,
+            });
+            const proctorStats = statsOf(proctorRes);
+            expect(proctorStats.participantCount).to.equal(2);
+            expect(proctorStats.startedCount).to.equal(2);
+            expect(proctorStats.finalizedCount).to.equal(1);
+            expect(proctorStats.audienceCount).to.equal(2);
+            expect(proctorStats.problemStats).to.equal(null);
+            expect(proctorStats.submittedCount).to.equal(null);
+            expect(proctorStats.recordCount).to.equal(null);
+            expect(containerOf(proctorRes).links).to.deep.equal({
+                studentView: `/contest/${examId.toHexString()}`,
+                scoreboard: null,
+                manage: null,
+                users: null,
+                clarification: null,
+                grading: null,
+                teams: null,
+                balloon: null,
+                print: null,
+                code: null,
+                files: '',
+                redemption: null,
+            });
+            expect(bodyOf(proctorRes).legacyAssign).to.deep.equal([]);
+            expect(paperOf(proctorRes)).not.to.have.property('legacyPaperVersion');
+            expect(paperOf(proctorRes)).not.to.have.property('legacyPaperPending');
+            expectNoStudentIdentity(proctorRes);
+
+            // Cannot access compose page without edit_content
+            const composeErr = await rejectionOf(() => readResponse('teach_compose', taActor, 'exam', examId.toHexString()));
+            expect(errorName(composeErr)).to.equal('PermissionError');
+
+            // A37: Revoking manage_exam_answers immediately clears canManageExamAnswers
+            collabCaps = ['view_set'];
+            const strippedRes = await readResponse('teach_workbench', taActor, 'exam', examId.toHexString());
+            expect(bodyOf(strippedRes).capabilities).to.include({ canManageExamAnswers: false });
+            expect(statsOf(strippedRes).problemStats).to.equal(null);
+
+            collabActive = false;
+            const revokedErr = await rejectionOf(() => readResponse('teach_workbench', taActor, 'exam', examId.toHexString()));
+            expect(errorName(revokedErr)).to.equal('PermissionError');
+        } finally {
+            teachCollaborator.setTeachCollaboratorCollectionForTest(null);
+        }
+    });
 });
 
 describe('legacy paper retry', { concurrency: false }, () => {

@@ -411,4 +411,134 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.getByRole('link', { name: /进入工作台/ })).toHaveAttribute('href', `/teach/exam/${CONTEST_ID}`);
     expect(screen.getByRole('button', { name: /退出协作/ })).toBeVisible();
   });
+
+  it('shows students entry without editable config, hides grades/code/settings tabs, and trims overview/export for manage_exam_answers-only collaborators (A38/Q25/X03)', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/teach/exam/${CONTEST_ID}?tab=students`);
+
+    const proctorPayload: TeachWorkbenchPayload = {
+      ...readonlyViewerPayload({
+        preset: 'custom',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: false,
+        canGrade: false,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: true,
+        canEditContent: false,
+        canManageCollaborators: false,
+      }),
+      container: {
+        ...readonlyViewerPayload().container,
+        type: 'exam',
+        rule: 'exam',
+        setPurpose: 'exam',
+        links: {
+          studentView: `/contest/${CONTEST_ID}`,
+          scoreboard: null,
+          manage: null,
+          users: null,
+          clarification: null,
+          grading: null,
+          teams: null,
+          balloon: null,
+          print: null,
+          code: null,
+          files: '',
+          redemption: null,
+        },
+      },
+      stats: {
+        participantCount: 12,
+        startedCount: 10,
+        finalizedCount: 4,
+        submittedCount: null,
+        recordCount: null,
+        audienceCount: 15,
+        problemStats: null,
+      },
+    };
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(proctorPayload)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+
+    // Visible tabs: 概况, 题目, 学生与权限 only
+    expect(screen.getByRole('tab', { name: '概况' })).toBeVisible();
+    expect(screen.getByRole('tab', { name: /题目/ })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '学生与权限' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByRole('tab', { name: '成绩' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '提交' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '管理' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '高级' })).toBeNull();
+
+    // Must NOT open editable audience/settings config or fetch /set-settings or /edit
+    expect(screen.getByText(/当前仅具备本场「管理考生作答」权限/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '发布题目集' })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Switching to overview shows no per-problem grades panel
+    await user.click(screen.getByRole('tab', { name: '概况' }));
+    expect(screen.queryByText('各题通过率')).toBeNull();
+
+    // Export center hides grades, answers, and student papers
+    await user.click(screen.getByRole('button', { name: '导出' }));
+    expect(await screen.findByRole('checkbox', { name: /空白卷/ })).toBeVisible();
+    expect(screen.queryByRole('checkbox', { name: /标准答案卷/ })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /成绩单/ })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /学生答卷/ })).toBeNull();
+  });
+
+  it('keeps manage_exam_answers unchecked in presets and respects grantableCapabilities in TeachCollaboratorsPanel (A36/X03)', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({
+      owner: { uid: 10, name: '张老师' },
+      canManage: true,
+      grantableCapabilities: ['view_set', 'view_grades', 'view_roster', 'view_code', 'grade_manual', 'operate_runtime', 'manage_collaborators'],
+      canGrantSyncProblemVerify: false,
+      collaborators: [],
+    })));
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap({})}>
+        <TeachCollaboratorsPanel type="exam" id={CONTEST_ID} />
+      </BootstrapProvider>,
+    );
+    await user.click(await screen.findByRole('button', { name: '添加协作者' }));
+    await user.click(screen.getByRole('button', { name: /^展开细粒度权限/, expanded: false }));
+    const manageExamBox = screen.getByRole('checkbox', { name: /管理考生作答/ });
+    expect(manageExamBox).not.toBeChecked();
+    expect(manageExamBox).toBeDisabled();
+
+    cleanup();
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({
+      owner: { uid: 10, name: '张老师' },
+      canManage: true,
+      grantableCapabilities: ['view_set', 'manage_exam_answers', 'manage_collaborators'],
+      canGrantSyncProblemVerify: false,
+      collaborators: [],
+    })));
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap({})}>
+        <TeachCollaboratorsPanel type="exam" id={CONTEST_ID} />
+      </BootstrapProvider>,
+    );
+    await user.click(await screen.findByRole('button', { name: '添加协作者' }));
+    await user.click(screen.getByRole('button', { name: /^展开细粒度权限/, expanded: false }));
+    const delegatedBox = screen.getByRole('checkbox', { name: /管理考生作答/ });
+    expect(delegatedBox).not.toBeChecked();
+    expect(delegatedBox).not.toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /查看榜单与成绩/ })).toBeDisabled();
+    await user.click(delegatedBox);
+    expect(delegatedBox).toBeChecked();
+  });
 });

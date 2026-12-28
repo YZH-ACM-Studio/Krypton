@@ -447,7 +447,7 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
         }
         invalidateVigilLockoutCacheForUsers(input.domainId, [uid]);
         logger.info(
-            'Teach collaborator granted domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s rev=1',
+            'Teach collaborator granted domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s manageExamAnswers=%s rev=1',
             input.domainId,
             input.docType,
             input.docId.toHexString(),
@@ -455,6 +455,7 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
             input.actorUid,
             preset,
             String(input.syncProblemVerify),
+            String(normalizedCapabilities.includes('manage_exam_answers')),
         );
         return { doc, previous: null };
     }
@@ -505,7 +506,7 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
 
     invalidateVigilLockoutCacheForUsers(input.domainId, [uid]);
     logger.info(
-        'Teach collaborator updated domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s rev=%d',
+        'Teach collaborator updated domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s manageExamAnswers=%s rev=%d',
         input.domainId,
         input.docType,
         input.docId.toHexString(),
@@ -513,6 +514,7 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
         input.actorUid,
         preset,
         String(input.syncProblemVerify),
+        String(normalizedCapabilities.includes('manage_exam_answers')),
         updated.revision,
     );
     return { doc: updated, previous: existing };
@@ -581,12 +583,13 @@ export async function revokeCollaborator(input: RevokeTeachCollaboratorInput): P
 
     invalidateVigilLockoutCacheForUsers(input.domainId, [uid]);
     logger.info(
-        'Teach collaborator revoked domain=%s docType=%d docId=%s uid=%d actor=%d rev=%d',
+        'Teach collaborator revoked domain=%s docType=%d docId=%s uid=%d actor=%d hadManageExamAnswers=%s rev=%d',
         input.domainId,
         input.docType,
         input.docId.toHexString(),
         uid,
         input.actorUid,
+        String(Array.isArray(existing.capabilities) && existing.capabilities.includes('manage_exam_answers')),
         updated.revision,
     );
     return { revoked: true, doc: updated, previous: existing };

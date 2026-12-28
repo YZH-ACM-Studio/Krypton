@@ -585,6 +585,24 @@ describe('teach workbench page', () => {
     expect(student).toHaveAttribute('target', '_blank');
   });
 
+  it('keeps students tab hidden when a non-editor payload omits canManageExamAnswers (X03)', async () => {
+    const data = examPayload();
+    data.capabilities = {
+      ...data.capabilities,
+      role: 'collaborator',
+      preset: 'ta',
+      canEditContent: false,
+      canOperateRuntime: true,
+      canManageCollaborators: false,
+      canGenerateCopyShareCode: false,
+    };
+    renderWorkbench(data, 'students');
+
+    expect(screen.queryByRole('tab', { name: /学生/ })).toBeNull();
+    expect(tabNamed('概况')).toHaveAttribute('aria-selected', 'true');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('copies into a new set and shows the scoreboard only when one exists', async () => {
     const exam = examPayload();
     const { user } = renderWorkbench(exam);

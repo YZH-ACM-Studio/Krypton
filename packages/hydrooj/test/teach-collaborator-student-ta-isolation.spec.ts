@@ -1338,5 +1338,160 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         codeHandler.rdoc = { ...rdoc };
         await codeHandler.get(domainId, rdoc._id, false);
         expect((codeHandler.response.body?.rdoc as Record<string, unknown> | undefined)?.code).to.equal('SECRET_STUDENT_CODE');
+
+        // Collaborator with ONLY view_set + manage_exam_answers -> MUST NOT see student's code (A38/A39)
+        const examAnswerMgrUid = 93;
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: examAnswerMgrUid,
+                capabilities: ['view_set', 'manage_exam_answers' as TeachCollaboratorCapability],
+            }),
+        );
+        const examAnswerCodeHandler = new RecordDetailHandler();
+        examAnswerCodeHandler.user = makeStudentTa(examAnswerMgrUid);
+        examAnswerCodeHandler.rdoc = { ...rdoc };
+        await examAnswerCodeHandler.get(domainId, rdoc._id, false);
+        expect((examAnswerCodeHandler.response.body?.rdoc as Record<string, unknown> | undefined)?.code).to.equal('');
+    });
+
+    it('keeps manage_exam_answers scoped to the granted contest without opening grades, roster, rapid-pass, rejudge, edit, or Vigil dashboard (A36/A37/A38/A39/X03)', async () => {
+        const examA = {
+            _id: contestA,
+            docId: contestA,
+            domainId,
+            docType: 30,
+            owner: ownerUid,
+            maintainer: [],
+            rule: 'exam',
+            title: '甲场期末考',
+            pids: [101],
+        } as unknown as Tdoc;
+        const examB = {
+            _id: contestB,
+            docId: contestB,
+            domainId,
+            docType: 30,
+            owner: ownerUid,
+            maintainer: [],
+            rule: 'exam',
+            title: '乙场期末考',
+            pids: [102],
+        } as unknown as Tdoc;
+
+        const proctorUid = 94;
+        const oldTaUid = 95;
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: proctorUid,
+                capabilities: ['view_set', 'manage_exam_answers' as TeachCollaboratorCapability],
+            }),
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: oldTaUid,
+                capabilities: [...TEACH_COLLABORATOR_PRESETS.ta],
+            }),
+        );
+
+        const proctor = makeStudentTa(proctorUid);
+        const oldTa = makeStudentTa(oldTaUid);
+
+        // A36: Existing TA with operate_runtime & grade_manual does NOT have manage_exam_answers
+        const oldTaAccess = await resolveTeachCapabilities(domainId, oldTa, 'exam', examA);
+        expect(oldTaAccess.canOperateRuntime).to.equal(true);
+        expect(oldTaAccess.canGrade).to.equal(true);
+        expect(oldTaAccess.canManageExamAnswers).to.equal(false);
+
+        // A38: view_set + manage_exam_answers on examA has ONLY canView + canManageExamAnswers
+        const accessA = await resolveTeachCapabilities(domainId, proctor, 'exam', examA);
+        expect(accessA.canView).to.equal(true);
+        expect(accessA.canManageExamAnswers).to.equal(true);
+        expect(accessA.canViewGrades).to.equal(false);
+        expect(accessA.canViewRoster).to.equal(false);
+        expect(accessA.canViewCode).to.equal(false);
+        expect(accessA.canExportAnswers).to.equal(false);
+        expect(accessA.canExportStudentPapers).to.equal(false);
+        expect(accessA.canVerify).to.equal(false);
+        expect(accessA.canGrade).to.equal(false);
+        expect(accessA.canRejudgeRecords).to.equal(false);
+        expect(accessA.canOperateRuntime).to.equal(false);
+        expect(accessA.canEditContent).to.equal(false);
+        expect(accessA.canManageCollaborators).to.equal(false);
+        expect(proctor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)).to.equal(false);
+
+        // A37/A39: Contest A grant does NOT carry over to Contest B
+        const accessB = await resolveTeachCapabilities(domainId, proctor, 'exam', examB);
+        expect(accessB.role).to.equal('none');
+        expect(accessB.canView).to.equal(false);
+        expect(accessB.canManageExamAnswers).to.equal(false);
+
+        // A39: Existing separate gates (grades/roster, rapid-pass) still reject manage_exam_answers-only collaborator
+        const { gradeRosterRequested } = require('../src/lib/teach-route') as typeof import('../src/lib/teach-route');
+        let gradesErr: unknown = null;
+        try {
+            gradeRosterRequested('roster', accessA);
+        } catch (err) {
+            gradesErr = err;
+        }
+        expect((gradesErr as { name?: string })?.name).to.equal('PermissionError');
+
+        const rapidPassPath = require.resolve('../src/handler/teach-rapid-pass.ts');
+        const accessPath = require.resolve('../src/lib/teach-access.ts');
+        const originalLoad = Module._load;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === rapidPassPath) {
+                if (request === '../service/server') {
+                    return { Handler: class { domain = { _id: domainId }; user = proctor; response = {}; request = {}; }, param: () => () => undefined, Types: { String: 'S', ObjectId: 'O' } };
+                }
+                if (request === '../context') return { Context: class {} };
+                if (request === '../logger') return { logger: { info() {}, warn() {}, error() {} } };
+                if (request === '../service/db') return { __esModule: true, default: {} };
+                if (request === '../model/document') return { TYPE_CONTEST: 30 };
+                if (request === '../lib/teach-rapid-pass') return {};
+                if (request === '../lib/contest-edit-boundary') return { withContestEditBoundary: (_d: string, _id: ObjectId, fn: () => unknown) => fn() };
+            }
+            if (request === '../model/contest' && parent?.filename === accessPath) {
+                return { RULES: { exam: { hidden: false } }, get: async () => examA };
+            }
+            if (request === '../model/training' && parent?.filename === accessPath) {
+                return { get: async () => null };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        let RapidPassCtor: new () => { domain: { _id: string }; user: unknown; get: (args: unknown, type: string, tid: ObjectId) => Promise<void> };
+        try {
+            delete require.cache[accessPath];
+            delete require.cache[rapidPassPath];
+            let captured: unknown = null;
+            const mod = require(rapidPassPath) as { apply: (ctx: { Route: (_n: string, _p: string, cls: unknown) => void; on: () => void }) => void };
+            mod.apply({ Route: (_n, _p, cls) => { captured = cls; }, on: () => undefined });
+            RapidPassCtor = captured as typeof RapidPassCtor;
+        } finally {
+            Module._load = originalLoad;
+        }
+        const rapidH = new RapidPassCtor();
+        rapidH.domain = { _id: domainId };
+        rapidH.user = proctor;
+        let rapidErr: unknown = null;
+        try {
+            await rapidH.get({}, 'exam', contestA);
+        } catch (err) {
+            rapidErr = err;
+        }
+        expect((rapidErr as { name?: string })?.name).to.equal('PermissionError');
+
+        // A37: Revoking manage_exam_answers row immediately drops access on examA
+        const row = coll.rows.find((r) => r.uid === proctorUid)!;
+        row.active = false;
+        const afterRevoke = await resolveTeachCapabilities(domainId, proctor, 'exam', examA);
+        expect(afterRevoke.canManageExamAnswers).to.equal(false);
+        expect(afterRevoke.role).to.equal('none');
     });
 });

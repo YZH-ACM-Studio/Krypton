@@ -98,10 +98,10 @@ function DraftPublishAlert({ payload, clock }: { payload: TeachWorkbenchPayload;
           onClick={() => {
             setPublishing(true);
             setPublishError(null);
-            void postJson(`/teach/${container.type}/${container.id}/publish`, { confirmAudience: true }, '发布失败')
+            void postJson(`/teach/${container.type}/${container.id}/publish`, { confirmAudience: true }, '发布失败，请稍后重试。')
               .then(() => { window.location.reload(); })
               .catch((error: unknown) => {
-                setPublishError(error instanceof Error && error.message ? error.message : '发布失败');
+                setPublishError(error instanceof Error && error.message ? error.message : '发布失败，请稍后重试。');
                 setPublishing(false);
               });
           }}
@@ -173,7 +173,7 @@ function StatusMark({ status }: { status: TeachStatus }) {
 function visibleTabsFor(type: TeachType, caps: EffectiveTeachCapabilities): TeachTab[] {
   return teachTabsFor(type).filter((tab) => {
     if (tab === 'overview' || tab === 'problems') return true;
-    if (tab === 'students') return caps.canEditContent;
+    if (tab === 'students') return caps.canEditContent || caps.canManageExamAnswers;
     if (tab === 'settings') {
       return caps.canEditContent
         || caps.canManageCollaborators
@@ -224,10 +224,24 @@ function SettingsTab(props: TeachTabProps) {
   throw new TypeError(`teach_type_invalid:${String(unexpected)}`);
 }
 
+function StudentsEntryTab(props: TeachTabProps) {
+  const caps = effectiveTeachCapabilities(props.payload.capabilities);
+  if (caps.canEditContent) {
+    return <StudentsTab {...props} />;
+  }
+  return (
+    <div className="flex max-w-3xl flex-col gap-4" data-slot="teach-exam-answer-students-entry">
+      <Alert tone="info">
+        当前仅具备本场「管理考生作答」权限，可在此管理考生作答状态；参与范围、邀请码、榜单与分组权限配置需要题目集编辑权限。
+      </Alert>
+    </div>
+  );
+}
+
 function WorkbenchTab({ tab, ...props }: TeachTabProps & { tab: TeachTab }) {
   if (tab === 'overview') return <OverviewTab {...props} />;
   if (tab === 'problems') return <ProblemsTab {...props} />;
-  if (tab === 'students') return <StudentsTab {...props} />;
+  if (tab === 'students') return <StudentsEntryTab {...props} />;
   if (tab === 'settings') return <SettingsTab {...props} />;
   if (tab === 'grades') return <GradesTab {...props} />;
   if (tab === 'records') return <RecordsTab {...props} />;
@@ -459,10 +473,10 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     if (!confirmed) return;
     setNavigationError('');
     try {
-      await postJson(`/teach/${container.type}/${container.id}/collaborators/revoke`, { selfRevoke: true }, '退出协作失败');
+      await postJson(`/teach/${container.type}/${container.id}/collaborators/revoke`, { selfRevoke: true }, '退出协作失败，请稍后重试。');
       window.location.href = domainPath('/teach');
     } catch (cause) {
-      setNavigationError(cause instanceof Error && cause.message ? cause.message : '退出协作失败');
+      setNavigationError(cause instanceof Error && cause.message ? cause.message : '退出协作失败，请稍后重试。');
     }
   };
 
@@ -554,7 +568,9 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
       />
       {caps.role === 'collaborator' && !caps.canEditContent ? (
         <Alert tone="info">
-          {`当前以「${roleBadgeLabel ?? '协作者'}」身份查看此题目集（只读模式，不可修改设置、题单或删除题目集）。`}
+          {caps.canManageExamAnswers
+            ? `当前以「${roleBadgeLabel ?? '协作者'}」身份进入此题目集，可管理本场考生作答，但不可修改设置、参与范围、题单或删除题目集。`
+            : `当前以「${roleBadgeLabel ?? '协作者'}」身份查看此题目集（只读模式，不可修改设置、题单或删除题目集）。`}
         </Alert>
       ) : null}
       {container.setPublication === 'draft' ? (

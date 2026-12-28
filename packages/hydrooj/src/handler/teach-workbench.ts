@@ -24,8 +24,8 @@ class TeachWorkbenchHandler extends Handler {
         const domainId = teachDomainId(this);
         const type = teachRouteType(typeRaw);
         const id = teachRouteId(idRaw);
-        const { doc } = await assertTeachView(domainId, this.user, type, id);
-        this.response.body = await buildTeachWorkbenchPayload(domainId, this.user, type, doc);
+        const { doc, access } = await assertTeachView(domainId, this.user, type, id);
+        this.response.body = await buildTeachWorkbenchPayload(domainId, this.user, type, doc, access);
         this.response.template = 'teach_workbench.html';
     }
 }

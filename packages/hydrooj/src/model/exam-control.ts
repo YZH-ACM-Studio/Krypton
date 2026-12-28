@@ -1161,7 +1161,10 @@ export async function computeContestAfterDeadlineState(
                 const uid = round.participantKey.startsWith('u:') ? Number(round.participantKey.slice(2)) : null;
                 const ctrl = uid !== null && Number.isSafeInteger(uid) ? controlDocs.get(uid) : undefined;
                 const deadline = roundEffectiveEnd(config.settings, contestEndAt, round);
+                const closeReason = round.state === 'closed' ? resolveRoundCloseReason(round.closeReason) : null;
                 const hasPendingSupplement = round.state === 'closed'
+                    && closeReason === 'student_hand_in'
+                    && !round.legacy?.scoreLocked
                     && Array.isArray(round.supplementPids)
                     && round.supplementPids.length > 0;
                 if (round.state === 'open' || hasPendingSupplement) {
@@ -1169,7 +1172,7 @@ export async function computeContestAfterDeadlineState(
                         roundState: round.state,
                         effectiveDeadline: deadline,
                         hasPendingSupplement,
-                        closeReason: round.closeReason ?? null,
+                        closeReason,
                         paused: ctrl?.paused === true,
                         networkWait: ctrl ? computeEffectiveNetworkWait(ctrl, deadline, at) : undefined,
                     });
@@ -1859,8 +1862,9 @@ export async function readStudentControlSnapshot(
             answersPublished: options.answersPublished,
         });
         const hasSupplement = effectiveState === 'closed'
-            && Boolean(latest?.supplementPids?.length)
-            && effectiveCloseReason !== 'admin_force_hand_in';
+            && effectiveCloseReason === 'student_hand_in'
+            && !latest?.legacy?.scoreLocked
+            && Boolean(latest?.supplementPids?.length);
         const allowedActions = computeAllowedActions({
             paused: control.paused,
             latestRoundNo: latest?.roundNo ?? null,
@@ -2222,8 +2226,9 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                 afterStartedAt = latest?.startedAt ?? null;
                 afterRoundsForAllowed = view.roundSummaries;
                 afterHasSupplement = latest?.state === 'closed'
-                    && Boolean(latest.supplementPids?.length)
-                    && afterCloseReason !== 'admin_force_hand_in';
+                    && afterCloseReason === 'student_hand_in'
+                    && !latest.legacy?.scoreLocked
+                    && Boolean(latest.supplementPids?.length);
 
                 const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
 

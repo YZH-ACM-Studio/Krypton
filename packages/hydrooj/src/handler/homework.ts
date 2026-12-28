@@ -867,12 +867,15 @@ async function attachHomeworkWorkspace(
         && !handler.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD)
     );
     const alreadyStartedOrHasRound = configured ? official?.round != null : tsdoc?.startAt instanceof Date;
+    const clientRequired = typeof contest.isClientRequired === 'function'
+        ? contest.isClientRequired(handler.tdoc)
+        : handler.tdoc.entryMode === 'client_required';
     if (
         Number.isSafeInteger(handler.user._id)
         && handler.user._id > 1
         && !preview
         && !activeCollaborator
-        && !contest.isClientRequired(handler.tdoc)
+        && !clientRequired
         && eligibleLegacyStudent
         && (!setConfig || setConfig.publication === 'published')
         && !invitationRequired

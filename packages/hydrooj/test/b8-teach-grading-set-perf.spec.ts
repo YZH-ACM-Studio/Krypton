@@ -379,10 +379,9 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
         answersHandler.request = { params: { tid: tid.toHexString() }, body: {} };
         await answersHandler.get!();
 
-        expect(seenOptions).to.deep.equal([
-            { includeJournalAndResult: false },
-            { includeJournalAndResult: false },
-        ]);
+        expect(seenOptions).to.have.lengthOf(2);
+        expect(seenOptions[0]).to.include({ includeJournalAndResult: false, latchAfterDeadline: false });
+        expect(seenOptions[1]).to.include({ includeJournalAndResult: false });
     });
 });
 

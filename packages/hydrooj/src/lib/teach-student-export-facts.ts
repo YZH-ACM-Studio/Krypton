@@ -6,13 +6,18 @@ import type { RecordDoc, Tdoc } from '../interface';
 import record from '../model/record';
 import { participantKey, type RoundDoc } from '../model/set-round';
 import db from '../service/db';
+import { setRecordAcceptedAt } from './set-judged-attempts';
 import { withSetParticipantBoundary } from './set-participant-boundary';
+import { exportAnswerPresence } from './teach-student-export-content';
 
 const logger = new Logger('teach-student-export');
 
-export interface SavedAnswer extends OfficialAnswer {
+export interface SavedAnswer extends Pick<OfficialAnswer, 'pid' | 'rawScore' | 'acceptedAt' | 'version' | 'rid' | 'status'> {
     domainId: string;
     roundId: ObjectId;
+    body?: unknown;
+    hasAnswer?: boolean | null;
+    textBody?: boolean;
 }
 
 interface PendingSave {
@@ -28,14 +33,17 @@ interface RoundRows {
     answers: SavedAnswer[];
 }
 
-async function readRows({ domainId, docId: tid }: Tdoc, rounds: RoundDoc[]): Promise<RoundRows> {
+async function readRows({ domainId, docId: tid }: Tdoc, rounds: RoundDoc[], includeBody: boolean): Promise<RoundRows> {
     const ids = rounds.map((round) => round._id);
     const [pending, answers, records] = await Promise.all([
         db.collection<PendingSave>('contest.answerOperations').find({
             domainId, tid, roundId: { $in: ids }, participantKey: { $in: rounds.map((round) => round.participantKey) }, state: 'pending',
         }, { projection: { roundId: 1, participantKey: 1 } }).toArray(),
         db.collection<SavedAnswer>('contest.answers').find({ domainId, roundId: { $in: ids } }, {
-            projection: { roundId: 1, pid: 1, body: 1, rawScore: 1, acceptedAt: 1, version: 1, rid: 1, status: 1 },
+            projection: {
+                roundId: 1, pid: 1, rawScore: 1, acceptedAt: 1, version: 1, rid: 1, status: 1,
+                ...(includeBody ? { body: 1 } : { hasAnswer: exportAnswerPresence('$body'), textBody: { $eq: [{ $type: '$body' }, 'string'] } }),
+            },
         }).toArray(),
         record.coll.find({
             domainId, contest: tid, setRoundId: { $in: ids }, contestTeamId: { $exists: false },
@@ -43,7 +51,7 @@ async function readRows({ domainId, docId: tid }: Tdoc, rounds: RoundDoc[]): Pro
             input: { $exists: false }, hackTarget: { $exists: false },
         }, { projection: {
             _id: 1, uid: 1, pid: 1, setRoundId: 1, setAcceptedAt: 1, setAnswerVersion: 1,
-            lang: 1, status: 1, score: 1, subtasks: 1, judgeAt: 1, manualGrade: 1,
+            lang: 1, status: 1, score: 1, subtasks: 1, judgeAt: 1, rejudged: 1, manualGrade: 1,
         } }).toArray(),
     ]);
     if (pending.length) {
@@ -59,17 +67,17 @@ async function readRows({ domainId, docId: tid }: Tdoc, rounds: RoundDoc[]): Pro
  * Read the operation state and all answers under the same boundary used for official saves.
  * Closed rounds need only one batch. Limit open batches and always acquire keys in the same order.
  */
-export async function readExportRows(tdoc: Tdoc, rounds: RoundDoc[]): Promise<RoundRows> {
+export async function readExportRows(tdoc: Tdoc, rounds: RoundDoc[], includeBody: boolean): Promise<RoundRows> {
     const closed = rounds.filter((round) => round.state === 'closed');
     const open = rounds.filter((round) => round.state === 'open')
         .sort((left, right) => left.participantKey.localeCompare(right.participantKey));
     if (open.length + closed.length !== rounds.length) throw new TypeError('teach_export_round_state');
-    const result: RoundRows = closed.length ? await readRows(tdoc, closed) : { answers: [], records: [] };
+    const result: RoundRows = closed.length ? await readRows(tdoc, closed, includeBody) : { answers: [], records: [] };
     const batchSize = 16;
     for (let start = 0; start < open.length; start += batchSize) {
         const batch = open.slice(start, start + batchSize);
         const read = (index: number): Promise<RoundRows> => index === batch.length
-            ? readRows(tdoc, batch)
+            ? readRows(tdoc, batch, includeBody)
             : withSetParticipantBoundary(tdoc.domainId, tdoc.docId, batch[index].participantKey, () => read(index + 1));
         const { answers, records } = await read(0);
         for (const answer of answers) result.answers.push(answer);
@@ -78,33 +86,66 @@ export async function readExportRows(tdoc: Tdoc, rounds: RoundDoc[]): Promise<Ro
     return result;
 }
 
+export interface ExportJournalEntry {
+    pid: number;
+    rid: ObjectId;
+    status: number;
+    setAcceptedAt?: Date;
+}
+
 interface SourceStatus {
     _id: ObjectId;
     domainId: string;
+    docType: 30;
     docId: ObjectId;
     uid: number;
-    journal?: { pid: number; rid: ObjectId; status: number }[];
+    journal?: ExportJournalEntry[];
 }
 
-/** A locked migration may have preserved a journal entry without a corresponding Record. */
-export async function readLockedJournals(tdoc: Tdoc, rounds: RoundDoc[]) {
-    const sources = rounds.filter((round) => round.legacy?.scoreLocked && round.legacy.sourceStatusId);
-    const journals = new Map<string, SourceStatus['journal']>();
-    if (!sources.length) return journals;
-    const rows = await db.collection<SourceStatus>('document.status').find({
-        domainId: tdoc.domainId, docId: tdoc.docId, _id: { $in: sources.map((round) => round.legacy!.sourceStatusId) },
-    }, { projection: { _id: 1, uid: 1, 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1 } }).toArray();
-    const byId = new Map(rows.map((row) => [row._id.toHexString(), row]));
-    const lastRound = new Map(rounds.map((round) => [round.participantKey, round]));
-    for (const round of sources) {
-        const status = byId.get(round.legacy!.sourceStatusId.toHexString());
-        if (status && participantKey(status.uid) !== round.participantKey) throw new TypeError('teach_export_journal_scope');
-        // The same status journal also receives submissions from later retakes.
-        const closedAt = round.closedAt;
-        const hasLaterRound = lastRound.get(round.participantKey)!.roundNo > round.roundNo;
-        const entries = hasLaterRound && closedAt
-            ? status?.journal?.filter((item) => item.rid.getTimestamp() <= closedAt) : status?.journal;
-        journals.set(round._id.toHexString(), entries);
+/** A participant has one journal across retakes. Use record bindings even at a shared second boundary. */
+export async function readExportJournals(
+    { domainId, docId: tid }: Tdoc, uids: number[], available: RoundDoc[], rounds: RoundDoc[], records: RecordDoc[],
+) {
+    const selected = new Set(rounds.map((round) => round._id.toHexString()));
+    const earlierIds = available.filter((round) => !selected.has(round._id.toHexString())).map((round) => round._id);
+    const [rows, earlier] = await Promise.all([
+        db.collection<SourceStatus>('document.status').find({ domainId, docType: 30, docId: tid, uid: { $in: uids } }, {
+            projection: { _id: 1, uid: 1, 'journal.pid': 1, 'journal.rid': 1, 'journal.status': 1, 'journal.setAcceptedAt': 1 },
+        }).toArray(),
+        earlierIds.length ? record.coll.find({ domainId, contest: tid, setRoundId: { $in: earlierIds } }, {
+            projection: { _id: 1, setRoundId: 1 },
+        }).toArray() : [],
+    ]);
+    const binding = new Map([...records, ...earlier].map((row) => [row._id.toHexString(), row.setRoundId!]));
+    const owners = new Map(available.map((round) => [round._id.toHexString(), round.participantKey]));
+    const statuses = new Map(rows.map((row) => [participantKey(row.uid), row]));
+    if (statuses.size !== rows.length) throw new TypeError('teach_export_journal_scope');
+    const journals = new Map<string, ExportJournalEntry[]>();
+    for (const [key, history] of Map.groupBy(available, (round) => round.participantKey)) {
+        const status = statuses.get(key);
+        for (const [index, round] of history.entries()) {
+            const id = round._id.toHexString();
+            if (!selected.has(id)) continue;
+            const source = round.legacy?.sourceStatusId;
+            if (round.legacy && !source) continue;
+            if (source && !source.equals(status?._id)) {
+                if (status || rows.some((row) => source.equals(row._id))) throw new TypeError('teach_export_journal_scope');
+                continue;
+            }
+            if (!status?.journal) continue;
+            const start = index ? Math.floor(+round.startedAt / 1000) * 1000 : -Infinity;
+            const end = history[index + 1] && round.closedAt ? +round.closedAt : Infinity;
+            journals.set(id, status.journal.filter((entry) => {
+                const bound = binding.get(entry.rid.toHexString());
+                if (bound) {
+                    if (owners.get(bound.toHexString()) !== key) throw new TypeError('teach_export_journal_scope');
+                    return bound.equals(round._id);
+                }
+                // An unbound journal entry is evidence of a gap. Only exclude it if clearly outside this round.
+                const time = +setRecordAcceptedAt(entry.rid, entry.setAcceptedAt);
+                return time >= start && time <= end;
+            }));
+        }
     }
     return journals;
 }

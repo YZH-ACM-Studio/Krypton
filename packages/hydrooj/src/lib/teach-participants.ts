@@ -4,12 +4,14 @@ import {
     localizedErrorText,
     ValidationError,
 } from '../error';
+import { effectiveLockoutWindow } from './contest-lockout';
 import { practicePurpose } from './set-publication';
+import type { ProblemCounts } from './set-scoreboard-stats';
 import { assertTeachCapability, assertTeachView, type TeachActor, type TeachDoc } from './teach-access';
 import { gradeRosterRequested, teachMissing, teachRouteType } from './teach-route';
 import { logger } from '../logger';
-import type { Tdoc } from '../interface';
-import { usesAcmScoring } from '../model/contest-participation';
+import type { ScoreboardRow, Tdoc } from '../interface';
+import { getParticipationMode, usesAcmScoring, type ContestParticipationMode } from '../model/contest-participation';
 import * as document from '../model/document';
 import user, { collV } from '../model/user';
 import {
@@ -54,6 +56,12 @@ export interface TeachParticipant {
 export interface TeachParticipantsPayload {
     participants: TeachParticipant[];
     groups: Array<{ id: string; name: string }>;
+}
+
+interface TeachGradeBoardPayload extends TeachParticipantsPayload {
+    participationMode: ContestParticipationMode;
+    rows: ScoreboardRow[];
+    pdict: Record<number, Partial<ProblemCounts>>;
 }
 
 interface ParticipantFact {
@@ -321,18 +329,34 @@ export async function loadTeachParticipants(
 export async function loadTeachGradeParticipants(
     domainId: string, actor: TeachActor, type: TeachType, id: ObjectId, mode = 'accounts', scores?: string,
     fields: ParticipantFields = 'activity',
-) {
+): Promise<TeachParticipantsPayload | TeachGradeBoardPayload> {
     const { doc, access } = await assertTeachView(domainId, actor, type, id);
     const scope = gradeRosterRequested(mode, access) ? 'gradeRoster' : 'accounts';
-    if (scores !== undefined && (scores !== 'acm' || type === 'practice' || !usesAcmScoring(doc as Tdoc))) {
-        throw new ValidationError('scores', null, localizedErrorText`计分方式已变化，请重新打开成绩页。`);
-    }
-    const result = await participantsForContainer(domainId, actor, type, id, doc, scope, fields);
-    if (scores === undefined) return result;
-    const { getAcmGradeRows } = require('../model/contest') as typeof import('../model/contest');
+    if (scores === undefined) return participantsForContainer(domainId, actor, type, id, doc, scope, fields);
+    const tdoc = doc as Tdoc;
+    const scoring = type === 'practice' ? null : usesAcmScoring(tdoc) ? 'acm' : tdoc.setConfig ? 'paper' : null;
+    if (scores !== scoring) throw new ValidationError('scores', null, localizedErrorText`计分方式已变化，请重新打开成绩页。`);
+    const result = await participantsForContainer(domainId, actor, type, id, tdoc, scope, fields);
+    const { getTeachGradeBoard } = require('../model/contest') as typeof import('../model/contest');
     const accounts = new Map(result.participants.filter((person) => person.attended).map((person) => [person.uid, person.uname]));
-    const rows = await getAcmGradeRows(doc as Tdoc, accounts, scope === 'gradeRoster');
-    return { ...result, rows };
+    const { rows, pdict, practiceRounds } = await getTeachGradeBoard(tdoc, accounts, scope === 'gradeRoster');
+    if (scoring === 'paper') {
+        for (const row of rows.slice(1)) {
+            const person = row.find((cell) => cell.type === 'user');
+            if (person && practiceRounds.get(person.raw) === null) person.formalSubmitted = false;
+        }
+    }
+    if (practicePurpose(tdoc) && new Date() >= (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt)) {
+        const { attachPracticeScores } = require('./set-practice-board') as typeof import('./set-practice-board');
+        const { default: problem } = require('../model/problem') as typeof import('../model/problem');
+        const problems = await problem.getList(domainId, tdoc.pids, true, true, ['docId', 'problemKind', 'config'], true);
+        const visible = new Map(result.participants.map((person) => [person.uid, person.uname]));
+        await attachPracticeScores(tdoc, rows, { accounts: visible }, problems, practiceRounds);
+    }
+    const participationMode = getParticipationMode(tdoc);
+    logger.info('teach grades domain=%s container=%s actor=%d scope=%s scoring=%s mode=%s rows=%d',
+        domainId, id.toHexString(), actor._id, scope, scoring, participationMode, rows.length - 1);
+    return { ...result, participationMode, rows, pdict };
 }
 
 async function participantsForContainer(

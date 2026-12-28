@@ -237,6 +237,7 @@ function parseHeader(raw: unknown): { cells: HeaderCell[]; columns: ScoreboardTa
 
 function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
   if (!Array.isArray(raw) || raw.length !== header.length) invalid('排行榜行无效');
+  const acm = header.some((column) => column.kind === 'solved');
   let uid: number | null = null;
   let uname: string | null = null;
   let practiceOnly = false;
@@ -288,8 +289,11 @@ function parseDataRow(header: HeaderCell[], raw: unknown): ScoreboardRow {
       const p = readPracticeScore(cell.practice);
       if (p) {
         parsed.practice = p;
-        parsed.score = p.formal;
-        parsed.value = p.formal === null ? '' : String(p.formal);
+        // Preserve the ACM attempt marker. The practice pair only carries 0 or 1.
+        if (!acm) {
+          parsed.score = p.formal;
+          parsed.value = p.formal === null ? '' : String(p.formal);
+        }
       }
       cells.set(column.docId, parsed);
     }
@@ -666,7 +670,7 @@ function totalPresentation(row: ScoreboardRow | null, full: number | null): { te
 }
 
 function penaltyText(row: ScoreboardRow | null): string {
-  if (!row || row.solved === null || row.penalty === null) return DASH;
+  if (!row?.formalSubmitted || row.solved === null || row.penalty === null) return DASH;
   return `${row.solved} ${DOT} ${row.penalty}`;
 }
 

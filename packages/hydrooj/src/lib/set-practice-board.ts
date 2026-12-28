@@ -14,12 +14,13 @@ import { practicePurpose } from './set-publication';
 type Cell = NonNullable<ScoreboardNode['practice']>;
 interface Best { _id: { uid: number; paper: string; pid: number }; best: number | null; pending: number; accepted: number }
 
-export function practiceBests(records: Pick<Collection<RecordDoc>, 'aggregate'>, tdoc: Tdoc, pids: number[]) {
+export function practiceBests(records: Pick<Collection<RecordDoc>, 'aggregate'>, tdoc: Tdoc, pids: number[], uids?: number[]) {
     const pending = [STATUS.STATUS_WAITING, STATUS.STATUS_FETCHED, STATUS.STATUS_COMPILING, STATUS.STATUS_JUDGING];
     const valid = [STATUS.STATUS_ACCEPTED, STATUS.STATUS_WRONG_ANSWER, STATUS.STATUS_TIME_LIMIT_EXCEEDED, STATUS.STATUS_MEMORY_LIMIT_EXCEEDED,
         STATUS.STATUS_OUTPUT_LIMIT_EXCEEDED, STATUS.STATUS_RUNTIME_ERROR, STATUS.STATUS_COMPILE_ERROR, STATUS.STATUS_FORMAT_ERROR];
     return records.aggregate<Best>([
         { $match: { domainId: tdoc.domainId, 'setPractice.tid': tdoc.docId, pid: { $in: pids }, scoreCancellation: { $exists: false },
+            ...(uids && { uid: { $in: uids } }),
             $or: [{ judgeAt: null, status: { $in: pending } }, { judgeAt: { $type: 'date' }, status: { $in: valid } }] } },
         { $group: { _id: { uid: '$uid', paper: '$setPractice.paperKey', pid: '$pid' },
             best: { $max: { $cond: [{ $in: ['$status', valid] }, '$score', null] } },
@@ -39,7 +40,10 @@ function displayedFormal(cell: ScoreboardNode, acm: boolean): Cell['formal'] {
     return Number.isFinite(value) ? value : null;
 }
 
-export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], udict: BaseUserDict, pdict: ProblemDict, scoringRounds: ReadonlyMap<number, ObjectId | null>) {
+export async function attachPracticeScores(
+    tdoc: Tdoc, rows: ScoreboardRow[], users: BaseUserDict | { accounts: ReadonlyMap<number, string> }, pdict: ProblemDict,
+    scoringRounds: ReadonlyMap<number, ObjectId | null>,
+) {
     const header = rows[0];
     if (!header || !practicePurpose(tdoc) || new Date() < (effectiveLockoutWindow(tdoc)?.blockEnd ?? tdoc.endAt)) return;
     const problems = new Map<number, number>();
@@ -60,7 +64,10 @@ export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], ud
         for (const column of problems.values()) row[column].practice = { formal: displayedFormal(row[column], acm), best: null, pending: false };
     }
     const byUid = new Map<number, Best[]>();
-    for (const result of await practiceBests(record.coll, tdoc, [...problems.keys()])) {
+    // Teacher grades must stay inside the authorized roster, including practice-only homework rows.
+    const accounts = 'accounts' in users ? users.accounts : undefined;
+    for (const result of await practiceBests(record.coll, tdoc, [...problems.keys()], accounts && [...accounts.keys()])) {
+        if (accounts && !accounts.has(result._id.uid)) continue;
         const entries = byUid.get(result._id.uid) ?? [];
         entries.push(result); byUid.set(result._id.uid, entries);
     }
@@ -92,7 +99,7 @@ export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], ud
         const only = paper.key === 'fixed' && !status?.journal?.length;
         if (only) {
             if (row) rows.splice(rows.indexOf(row), 1);
-            row = header.map((cell): ScoreboardNode => cell.type === 'user' ? { type: 'user', value: '', raw: uid, practiceOnly: true, formalSubmitted: false }
+            row = header.map((cell): ScoreboardNode => cell.type === 'user' ? { type: 'user', value: accounts?.get(uid) ?? '', raw: uid, practiceOnly: true, formalSubmitted: false }
                 : cell.type === 'problem' ? { type: 'record', value: '', practice: { formal: null, best: null, pending: false } }
                 : { type: cell.type, value: '' });
             rows.push(row);
@@ -106,9 +113,9 @@ export async function attachPracticeScores(tdoc: Tdoc, rows: ScoreboardRow[], ud
             cell.practice.pending = result.pending === 1;
         }
     }
-    if (missed.length) {
-        const missing = missed.filter((uid) => !udict[uid]);
-        if (missing.length) Object.assign(udict, await user.getListForRender(tdoc.domainId, missing));
-        for (const uid of missed) existing.get(uid).find((cell) => cell.type === 'user').value = udict[uid].uname;
+    if (missed.length && !('accounts' in users)) {
+        const missing = missed.filter((uid) => !users[uid]);
+        if (missing.length) Object.assign(users, await user.getListForRender(tdoc.domainId, missing));
+        for (const uid of missed) existing.get(uid).find((cell) => cell.type === 'user').value = users[uid].uname;
     }
 }

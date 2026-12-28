@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { createRequire, type Module as NodeModule } from 'node:module';
 import { after, beforeEach, describe, it } from 'node:test';
 import { STATUS } from '@hydrooj/common';
-import { ObjectId } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import { examJournalEntryFromRecord } from '../src/lib/exam-paper';
 import type { Tdoc } from '../src/interface';
 import type { TeachParticipant } from '../src/lib/teach-participants';
 import { ValidationError } from '../src/error';
@@ -51,6 +53,10 @@ function cursor(rows: Row[], source: string) {
                     .filter(([key]) => fields[key] || (key === 'files' && fields['files.code']) || (key === 'journal' && fields['journal.rid'])));
                 if (fields.hasIssuedPaper) copy.hasIssuedPaper = 'issuedStatements' in row || 'issuedPaperPids' in row;
                 if (fields.hasScoreEvidence) copy.hasScoreEvidence = !!(Object.keys(row.detail ?? {}).length || row.score || row.penaltyScore);
+                if (fields.hasAnswer) {
+                    copy.hasAnswer = Object.values(row.answers ?? {}).some((answer) =>
+                        (Array.isArray(answer) ? answer.join('、') : String(answer)).trim().length > 0);
+                }
                 return copy;
             });
         } };
@@ -60,6 +66,7 @@ function cursor(rows: Row[], source: string) {
 let revised = false;
 const editions = new Map<string, Row>();
 mock('../src/service/db', { collection(name: string) {
+    if (['contest.balloon', 'contest.teams', 'contest.teamInvites', 'contest.teamStatuses'].includes(name)) return {};
     reads.push({ source: 'archive' });
     assert.equal(name, 'contest.issuedStatements');
     return {
@@ -109,8 +116,46 @@ mock('../src/model/problem', { async getList(domain: string, pids: number[]) {
         config: { type: 'default', maxScore: pid === 13 ? 50 : 100 },
     }]));
 } });
+const previousHydro = global.Hydro;
+Object.assign(global, { Hydro: { model: {} } });
+mock('../src/context', {});
+mock('../src/service/bus', {});
+mock('../src/model/user', {});
+mock('../src/model/message', {});
+mock('../src/model/oplog', {});
+const { RULES } = load('../src/model/contest') as typeof import('../src/model/contest');
 const { legacyStudentExports, previewLegacyStudents } = load('../src/lib/teach-student-export-legacy') as typeof import('../src/lib/teach-student-export-legacy');
 const { captureLegacyPaper } = load('../src/lib/legacy-paper-start') as typeof import('../src/lib/legacy-paper-start');
+const { exportAnswerPresence, formatExportAnswer } = load('../src/lib/teach-student-export-content') as typeof import('../src/lib/teach-student-export-content');
+
+it('projects only the same answer flags as Word for legacy and migrated data in MongoDB',
+    { skip: !process.env.SET_MIGRATE_MONGO_BINARY }, async () => {
+        const server = await MongoMemoryServer.create({ binary: { systemBinary: process.env.SET_MIGRATE_MONGO_BINARY } });
+        const client = new MongoClient(server.getUri());
+        try {
+            const rows = client.db('export_projection').collection('answers');
+            const examples = [
+                {}, { main: [] }, { main: [''] }, { main: ' \t' }, { main: 'A' }, { main: ['A', 'B'] }, { main: ['', ''] },
+                { a: ' ', b: 'answer' }, { main: '\uFEFF' }, { main: '\u0000' }, 'essay', ' ', null, { main: 2 }, { main: [null] },
+            ];
+            await rows.insertMany(examples.map((body, index) => ({ index, answers: body, body })));
+            const projected = await rows.find().sort({ index: 1 }).project({
+                _id: 0, legacy: exportAnswerPresence('$answers'), migrated: exportAnswerPresence('$body'),
+            }).toArray();
+            const present = (body: unknown, text: boolean) => {
+                try {
+                    return formatExportAnswer(text ? 'subjective' : 'single', body) !== null;
+                } catch (error) {
+                    if (!(error instanceof TypeError) || error.message !== 'teach_export_answer_invalid') throw error;
+                    return null;
+                }
+            };
+            assert.deepEqual(projected, examples.map((body) => ({ legacy: present(body, false), migrated: present(body, true) })));
+        } finally {
+            await client.close();
+            await server.stop();
+        }
+    });
 
 beforeEach(() => {
     statuses.length = records.length = drafts.length = codeReads.length = 0;
@@ -120,6 +165,7 @@ beforeEach(() => {
     beforeDraftRead = undefined;
 });
 after(() => {
+    global.Hydro = previousHydro;
     for (const [id, old] of oldModules) {
         if (old) load.cache[id] = old;
         else delete load.cache[id];
@@ -129,6 +175,15 @@ after(() => {
 function submit(pid: number, code: string, score: number, extra: Row = {}, rid = new ObjectId()) {
     records.push({ _id: rid, uid: student.uid, pid, score, code, lang: 'cpp', status: STATUS.STATUS_ACCEPTED, ...extra });
     return { rid, pid, score, status: STATUS.STATUS_ACCEPTED };
+}
+
+function scoreStoredRecords(doc: Tdoc) {
+    const journal = records.map((row) => examJournalEntryFromRecord({
+        _id: row._id as ObjectId, uid: student.uid, pid: row.pid, status: row.status,
+        score: row.score, subtasks: row.subtasks, setAcceptedAt: row.setAcceptedAt as Date | undefined,
+    }));
+    statuses.push({ uid: student.uid, startAt, journal, ...RULES[doc.rule].stat(doc, journal) });
+    return journal;
 }
 
 describe('legacy teacher exports', () => {
@@ -142,6 +197,7 @@ describe('legacy teacher exports', () => {
         const preview = await previewLegacyStudents(homework, students, now);
         assert.deepEqual(preview.map(({ state }) => state), ['open', 'unstarted', 'open', 'open', 'open']);
         assert.deepEqual(reads.map(({ source }) => source), ['status', 'records', 'drafts']);
+        for (const { fields } of reads.slice(1)) assert.deepEqual(fields, { _id: 0, uid: 1 });
         for (const { fields } of reads) {
             for (const field of ['detail', 'score', 'penaltyScore', 'code', 'answers', 'submittedAnswers', 'issuedStatements']) {
                 assert.equal(fields[field], undefined);
@@ -149,6 +205,53 @@ describe('legacy teacher exports', () => {
         }
         assert.ok(preview.every((row) => !('problems' in row) && !('total' in row)));
         await assert.rejects(legacyStudentExports(homework, [student], grades, now), ValidationError);
+    });
+
+    it('restores a blank untimed edition after postponement with its original start but never promotes an earlier visit', async () => {
+        const original = tdoc('homework');
+        const postponed = { ...original, beginAt: new Date(+startAt + 60000) };
+        const students = [student, { ...student, uid: 4 }];
+        statuses.push({ uid: 3, startAt, ...await captureLegacyPaper(domainId, original, [10]) }, { uid: 4, startAt });
+        const [paper, visit] = await legacyStudentExports(postponed, students, scored, now);
+        assert.equal(paper.state, 'open');
+        assert.equal(paper.problems[0].paper.statementSource, 'issued');
+        assert.equal(visit.state, 'unstarted');
+        assert.deepEqual((await previewLegacyStudents(postponed, students, endAt)).map(({ state }) => state), ['closed', 'unstarted']);
+        await assert.rejects(legacyStudentExports({ ...postponed, duration: 1 }, [student], grades, now), ValidationError);
+        await assert.rejects(legacyStudentExports({ ...postponed, rule: 'exam' }, [student], grades, now), ValidationError);
+    });
+
+    it('isolates an old after-hours edition from roster preview and unrelated downloads', async () => {
+        const homework = tdoc('homework');
+        const issued = await captureLegacyPaper(domainId, homework, [10]);
+        const afterEnd = new Date(+endAt + 1000);
+        const students = [student, { ...student, uid: 4 }, { ...student, uid: 5 }];
+        statuses.push({ uid: 3, startAt, ...issued }, { uid: 4, startAt: afterEnd, ...issued }, { uid: 5, startAt: afterEnd });
+        const roster = await previewLegacyStudents(homework, students, afterEnd);
+        assert.deepEqual(roster.map(({ state }) => state), ['closed', 'closed', 'unstarted']);
+        const [valid, visit] = await legacyStudentExports(homework, [student, students[2]], grades, afterEnd);
+        assert.equal(valid.state, 'closed');
+        assert.equal(visit.state, 'unstarted');
+        await assert.rejects(legacyStudentExports(homework, [students[1]], grades, afterEnd),
+            (error: unknown) => error instanceof ValidationError && /用户 4.*开卷时间/.test(String(error.params[2])));
+    });
+
+    it('previews a retake without its journal floor and checks the attempt only for a selected download', async () => {
+        const exam = tdoc('exam', { duration: 1 });
+        const students = [student, { ...student, uid: 4 }, { ...student, uid: 5 }];
+        statuses.push({ uid: 3, startAt }, { uid: 4, startAt: new Date(+now - 1000), examAttemptsUsed: 1 },
+            { uid: 5, startAt: new Date(+now - 1000), examJournalAfter: 'wrong', paperFinalizedAt: now });
+        const roster = await previewLegacyStudents(exam, students, now);
+        assert.deepEqual(roster.map(({ state }) => state), ['closed', 'open', 'closed']);
+        assert.deepEqual(reads.map(({ source }) => source), ['status']);
+        for (const field of ['examAttemptsUsed', 'examJournalAfter', 'examPaperPids', 'issuedStatements', 'journal', 'detail']) {
+            assert.equal(reads[0].fields[field], undefined);
+        }
+        const [valid] = await legacyStudentExports(exam, [student], grades, now);
+        assert.equal(valid.state, 'closed');
+        await assert.rejects(legacyStudentExports(exam, [students[1]], grades, now),
+            (error: unknown) => error instanceof ValidationError && /用户 4.*补考/.test(String(error.params[2])));
+        await assert.rejects(legacyStudentExports(exam, [students[2]], grades, now), ValidationError);
     });
 
     it('exports an issued blank untimed homework but leaves an old visit unstarted', async () => {
@@ -227,8 +330,13 @@ describe('legacy teacher exports', () => {
     });
 
     it('keeps malformed old exam dates on the explicit paper validation path', async () => {
-        statuses.push({ uid: 3, startAt: 'bad-date' });
-        await assert.rejects(legacyStudentExports(tdoc('exam'), [student], grades, now), ValidationError);
+        const exam = tdoc('exam', { duration: 1 });
+        const issued = await captureLegacyPaper(domainId, exam, [10]);
+        statuses.push({ uid: 3, startAt: 'bad-date' }, { uid: 4, startAt: new Date(Number.NaN), ...issued });
+        const students = [student, { ...student, uid: 4 }];
+        const roster = await previewLegacyStudents(exam, students, endAt);
+        assert.deepEqual(roster.map(({ state }) => state), ['unstarted', 'closed']);
+        for (const person of students) await assert.rejects(legacyStudentExports(exam, [person], grades, endAt), ValidationError);
     });
 
     [latest, grades].forEach((mode) => {
@@ -313,6 +421,119 @@ describe('legacy teacher exports', () => {
         await assert.rejects(legacyStudentExports(tdoc('strictioi'), [student], scored, now), ValidationError);
     });
 
+    it('checks both pending exam placeholders before choosing a scored submission without detail', async () => {
+        const exam = tdoc('exam');
+        submit(10, 'older waiting', 0, { status: STATUS.STATUS_WAITING });
+        submit(10, 'latest waiting', 0, { status: STATUS.STATUS_WAITING });
+        const journal = scoreStoredRecords(exam);
+        for (const item of journal) item.pid = 0;
+        Object.assign(statuses[0], RULES.exam.stat(exam, journal));
+        records.pop();
+        await assert.rejects(legacyStudentExports(exam, [student], scored, now), ValidationError);
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('rejects a strict IOI tie while its scoring contributor is being rejudged', async () => {
+        const contest = tdoc('strictioi');
+        const subtasks = { 1: { score: 60, status: STATUS.STATUS_ACCEPTED } };
+        submit(10, 'counted', 60, { subtasks });
+        submit(10, 'tied', 60, { subtasks });
+        scoreStoredRecords(contest);
+        Object.assign(records[0], { status: STATUS.STATUS_WAITING, subtasks: undefined, score: 0 });
+        await assert.rejects(legacyStudentExports(contest, [student], scored, now), ValidationError);
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('keeps a settled strict IOI contribution when a new same-second submission is waiting', async () => {
+        const contest = tdoc('strictioi');
+        const subtasks = { 1: { score: 60, status: STATUS.STATUS_ACCEPTED } };
+        submit(10, 'counted', 60, { subtasks }, new ObjectId('660000000000000000000001'));
+        submit(10, 'new', 0, { status: STATUS.STATUS_WAITING, rejudged: false }, new ObjectId('660000000000000000000002'));
+        scoreStoredRecords(contest);
+        const [paper] = await legacyStudentExports(contest, [student], scored, now);
+        assert.equal(paper.problems[0].status, 'judging');
+        assert.deepEqual(paper.problems[0].paper.submissions.map(({ code }) => code), ['counted']);
+    });
+
+    it('preserves the first strict IOI winner when the same RID appears twice in a same-second journal', async () => {
+        const contest = tdoc('strictioi');
+        const subtasks = { 1: { score: 60, status: STATUS.STATUS_ACCEPTED } };
+        submit(10, 'counted', 60, { subtasks }, new ObjectId('660000000000000000000002'));
+        submit(10, 'tied', 60, { subtasks }, new ObjectId('660000000000000000000001'));
+        const journal = scoreStoredRecords(contest);
+        journal.push({ ...journal[0] });
+        Object.assign(statuses[0], RULES.strictioi.stat(contest, journal));
+        const [paper] = await legacyStudentExports(contest, [student], scored, now);
+        assert.deepEqual(paper.problems[0].paper.submissions.map(({ code }) => code), ['counted']);
+    });
+
+    it('counts pending Ledo entries when scoring the latest retry and preserves the official best', async () => {
+        const contest = tdoc('ledo', { score: { 10: 100 } });
+        submit(10, 'best', 80);
+        submit(10, 'pending', 0, { status: STATUS.STATUS_WAITING });
+        submit(10, 'last', 60);
+        const journal = scoreStoredRecords(contest);
+        const [paper] = await legacyStudentExports(contest, [student], latest, now);
+        assert.equal(paper.total, 80);
+        assert.equal(paper.problems[0].score, 80);
+        assert.equal(paper.problems[0].paper.submissions[0].code, 'last');
+        const retries = journal.map((item, i) => ({ ...item, score: i === 0 ? 0 : item.score }));
+        assert.equal(RULES.ledo.stat(contest, retries).score, 54);
+        assert.equal(paper.problems[0].paper.submissions[0].score, 54);
+    });
+
+    for (const rule of ['exam', 'homework']) {
+        it(`applies the ${rule} deadline to the latest immediate submission when hand-in counted an earlier save`, async () => {
+            const contest = tdoc(rule, { legacyDeadline: {
+                revision: 1, late: { enabled: true, onTimeAt: new Date(+startAt + 100), rules: { 0: 0.5 } },
+            } });
+            submit(10, 'immediate', 100, { setAcceptedAt: new Date(+startAt + 500) });
+            submit(10, 'saved before immediate', 100, { setAcceptedAt: new Date(+startAt + 200) });
+            scoreStoredRecords(contest);
+            const [paper] = await legacyStudentExports(contest, [student], latest, now);
+            assert.equal(paper.total, 10);
+            assert.equal(paper.problems[0].score, 10);
+            assert.equal(paper.problems[0].paper.submissions[0].code, 'immediate');
+            assert.equal(paper.problems[0].paper.submissions[0].score, 10);
+        });
+    }
+
+    it('applies the original homework penalty at RID time when no deadline history was stored', async () => {
+        const contest = tdoc('homework', { penaltySince: startAt, penaltyRules: { 0: 0.5 } });
+        const second = Math.floor(+startAt / 1000);
+        submit(10, 'immediate', 100, { setAcceptedAt: new Date(+startAt - 100) }, ObjectId.createFromTime(second));
+        submit(10, 'hand-in', 100, { setAcceptedAt: new Date(+startAt - 200) }, ObjectId.createFromTime(second + 1));
+        scoreStoredRecords(contest);
+        const [paper] = await legacyStudentExports(contest, [student], latest, now);
+        assert.equal(paper.total, 10);
+        assert.equal(paper.problems[0].paper.submissions[0].code, 'immediate');
+        assert.equal(paper.problems[0].paper.submissions[0].score, 10);
+    });
+
+    it('blocks old totals while a change to question weights awaits recalculation', async () => {
+        const exam = tdoc('exam', { score: { 10: 100 } });
+        submit(10, 'old full score', 100);
+        scoreStoredRecords(exam);
+        const changed = tdoc('exam', { statusRecalcToken: 'pending' });
+        for (const request of [grades, scored, latest]) {
+            await assert.rejects(legacyStudentExports(changed, [student], request, now), ValidationError);
+        }
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('projects saved-answer presence for grade-only requests without reading draft bodies', async () => {
+        const homework = tdoc('homework', { pids: [11, 12] });
+        statuses.push({ uid: 3, startAt });
+        drafts.push({ uid: 3, pid: 11, answers: { main: 'A' }, submittedAnswers: { main: 'B' }, updatedAt: startAt },
+            { uid: 3, pid: 12, answers: { main: '  ' }, updatedAt: startAt });
+        const [sheet] = await legacyStudentExports(homework, [student], grades, now);
+        assert.deepEqual(sheet.problems.map((p) => p.status), ['answered', 'unanswered']);
+        const fields = reads.find(({ source }) => source === 'drafts').fields;
+        assert.equal(fields.answers, undefined);
+        assert.equal(fields.submittedAnswers, undefined);
+        assert.deepEqual(codeReads, []);
+    });
+
     it('refuses an unresolved waiting placeholder instead of presenting earlier exam code as latest', async () => {
         const counted = submit(10, 'counted', 100);
         const pending = submit(10, 'pending', 0, { status: STATUS.STATUS_WAITING });
@@ -344,11 +565,23 @@ describe('legacy teacher exports', () => {
         assert.equal(paper.problems[0].paper.submissions[0].code, 'counted');
     });
 
-    it('applies Ledo retry decay to the selected last code without changing the earlier counting score', async () => {
-        const first = submit(10, 'first', 100);
-        submit(10, 'last', 80);
-        statuses.push({ uid: 3, score: 20, detail: { 10: { ...first, penaltyScore: 100 } } });
-        const [paper] = await legacyStudentExports(tdoc('ledo'), [student], latest, now);
+    it('rejects an unprovable same-second Ledo retry order when the scoring journal is missing', async () => {
+        const contest = tdoc('ledo');
+        submit(10, 'first', 100, {}, new ObjectId('660000000000000000000001'));
+        submit(10, 'last', 80, {}, new ObjectId('660000000000000000000002'));
+        scoreStoredRecords(contest);
+        delete statuses[0].journal;
+        await assert.rejects(legacyStudentExports(contest, [student], latest, now), ValidationError);
+        assert.deepEqual(codeReads, []);
+    });
+
+    it('applies Ledo retry decay from distinct seconds without changing the earlier counting score', async () => {
+        const contest = tdoc('ledo');
+        submit(10, 'first', 100, {}, ObjectId.createFromTime(1700000000));
+        submit(10, 'last', 80, {}, ObjectId.createFromTime(1700000001));
+        scoreStoredRecords(contest);
+        delete statuses[0].journal;
+        const [paper] = await legacyStudentExports(contest, [student], latest, now);
         assert.equal(paper.total, 20);
         assert.equal(paper.problems[0].score, 20);
         assert.equal(paper.problems[0].paper.submissions[0].score, 15.2);

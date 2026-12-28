@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from '@testing-library/react';
+import { Blob as NodeBlob } from 'node:buffer';
 import userEvent from '@testing-library/user-event';
 import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,7 @@ import { gradesSheet, loadGrades } from '@/pages/teach/grades-load';
 import type { GradeColumn, GradeRow } from '@/pages/teach/grades-model';
 import type { TeachPaper, TeachWorkbenchPayload } from '@/pages/teach/model';
 import { GradesTab } from '@/pages/teach/tabs/grades';
+import { readZip } from '../lib/read-zip';
 
 const downloadBlob = vi.hoisted(() => vi.fn<(filename: string, blob: Blob) => void>());
 const buildXlsx = vi.hoisted(() => vi.fn<(sheets: readonly XlsxSheet[]) => Promise<Blob>>());
@@ -502,6 +504,66 @@ describe('teach grades excel export', () => {
     vi.unstubAllGlobals();
   });
 
+  it('uses authorized fixed paper scores for the shortcut Excel even when public totals and problems are hidden', async () => {
+    const payload = homeworkPayload();
+    payload.container.setCodePolicy = 'highest';
+    payload.capabilities.canViewGrades = true;
+    payload.capabilities.canViewRoster = false;
+    const account = participant({ uid: 2, uname: 'zhao', studentId: '', realName: '', groupIds: [] });
+    const fetch = installFetch((url) => {
+      if (url.pathname === `/teach/homework/${HOMEWORK_ID}/participants`) {
+        const people = { participants: [account], groups: [] };
+        if (url.search !== '?grades=accounts&scores=paper') return jsonResponse(people);
+        const [header, row] = homeworkBoard().rows;
+        return jsonResponse({ ...people, participationMode: 'individual', rows: [header, row], pdict: { 101: { nAccept: 1, nSubmit: 3 } } });
+      }
+      if (url.pathname.endsWith('/scoreboard')) {
+        return jsonResponse({ rows: [
+          [{ type: 'user', value: 'User' }], [{ type: 'user', raw: 2, value: '赵一鸣' }],
+        ] });
+      }
+      throw new Error(url.pathname);
+    });
+    vi.stubGlobal('Blob', NodeBlob);
+    const xlsx = await vi.importActual<typeof import('@/lib/xlsx')>('@/lib/xlsx');
+    buildXlsx.mockImplementationOnce((sheets) => xlsx.buildXlsx([...sheets]));
+    renderGrades(payload);
+    expect(await screen.findByRole('cell', { name: /zhao/ })).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: '导出 Excel' }));
+    await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
+    const blob = downloadBlob.mock.calls[0][1];
+    const sheet = readZip(new Uint8Array(await blob.arrayBuffer())).get('xl/worksheets/sheet1.xml');
+    expect(sheet).toContain('<c r="B2"><v>95</v></c>');
+    expect(sheet).toContain('<c r="C2"><v>95</v></c>');
+    expect(sheet).not.toContain('赵一鸣');
+    expect(screen.getByText('全场通过 1 · 提交 3 次')).toBeInTheDocument();
+    expect(fetch.mock.calls.some(([url]) => requestUrl(url).pathname.endsWith('/scoreboard'))).toBe(false);
+  });
+
+  it('shows ACM practice status with the original official attempts and full-field counts', async () => {
+    const payload = homeworkPayload();
+    payload.container.setCodePolicy = 'acm';
+    payload.paper.problems = [problem(101, 'programming', null)];
+    const people = homeworkParticipants();
+    installFetch(() => jsonResponse({ ...people, participationMode: 'individual', pdict: { 101: { nAccept: 1, nSubmit: 3 } }, rows: [
+      [{ type: 'rank', value: '#' }, { type: 'user', value: 'User' }, { type: 'solved', value: 'Solved' },
+        { type: 'time', value: 'Penalty' }, { type: 'problem', raw: 101, value: 'A', practiceColumn: 'code' }],
+      [{ type: 'rank', value: '1' }, { type: 'user', raw: 2, value: 'zhao', formalSubmitted: true }, { type: 'solved', value: '1' },
+        { type: 'time', value: '01:01:00' }, { type: 'record', value: '+2\n00:21:00', practice: { formal: 1, best: 0, pending: true } }],
+      [{ type: 'rank', value: '' }, { type: 'user', raw: 1, value: 'chen', formalSubmitted: false, practiceOnly: true },
+        { type: 'solved', value: '' }, { type: 'time', value: '' }, { type: 'record', value: '', practice: { formal: null, best: 1, pending: false } }],
+    ] }));
+    renderGrades(payload);
+    expect(await screen.findByText('全场通过 1 · 提交 3 次')).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: '导出 Excel' }));
+    await waitFor(() => expect(buildXlsx).toHaveBeenCalledTimes(1));
+    const [, submitted, missed] = buildXlsx.mock.calls[0][0][0].rows;
+    expect(submitted.slice(-6)).toEqual(['+2', '1 · 01:01:00', '已交', 1, '待评测', 0]);
+    expect(missed.slice(-5)).toEqual([null, '未交', null, '已补', 1]);
+    expect(screen.getByText('未交')).toBeInTheDocument();
+    expect(screen.getByText('补题 1')).toBeInTheDocument();
+  });
+
   it('exports the filtered homework grades as one excel sheet', async () => {
     const user = userEvent.setup();
     const blob = new Blob(['grades-xlsx']);
@@ -555,7 +617,7 @@ describe('teach grades excel export', () => {
   it('does not offer excel export for acm', async () => {
     installFetch((url) => {
       if (url.pathname === `/teach/acm/${ACM_ID}/participants` && url.search === '?grades=roster&scores=acm') {
-        return jsonResponse({ ...contestParticipants(), ...acmBoard() });
+        return jsonResponse({ ...contestParticipants(), ...acmBoard(), participationMode: 'individual' });
       }
       return jsonResponse({ error: { message: `未知请求 ${url.pathname}` } }, 404);
     });

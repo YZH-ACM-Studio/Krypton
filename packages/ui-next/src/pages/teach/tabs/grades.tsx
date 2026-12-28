@@ -230,7 +230,7 @@ function renderGradeCell(column: GradeColumn, row: GradeRow, evidence?: RapidPas
   if (column.key === 'student') return renderStudent(row, evidence);
   if (column.key === 'name' && evidence) return <>{text}<RapidPassMark evidence={evidence} /></>;
   if (column.matrix) return renderMatrixScore(column, row, text);
-  if (column.key === 'total' && row.practiceSummary) return renderTotalWithPractice(row, text);
+  if ((column.key === 'total' || column.key === 'penalty') && row.practiceSummary) return renderTotalWithPractice(row, text);
   const practice = row.practice?.[column.key];
   if (practice) return renderPracticePair(practice, null);
   if (text === DASH) return <span className="text-fg-subtle">{DASH}</span>;

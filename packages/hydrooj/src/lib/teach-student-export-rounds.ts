@@ -1,9 +1,10 @@
 import {
     activePaperPids, codeScoreBreakdown, paperAward, paperPointEntry, paperProblemMaximum, pointsForIssuedRound,
     roundPersonalEnd, roundTotal, scaleByContestProblemScore, scoreboardRoundMaximum, selectRound, STATUS,
-    type CodeAttempt, type OfficialAnswer, type SetConfig, type TeachExportProblem, type TeachExportStudent,
+    type CodeAttempt, type SetConfig, type TeachExportProblem, type TeachExportStudent,
     type TeachExportSubmission, type TeachStudentExportRequest,
 } from '@hydrooj/common';
+import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
 import { restoreIssuedStatements } from './issued-paper';
@@ -16,10 +17,10 @@ import type { TeachParticipant } from './teach-participants';
 import {
     exportIdentity, formatExportAnswer, loadExportProblems, submittedCode, unstartedStudent, type ExportProblemInfo,
 } from './teach-student-export-content';
-import { readExportRows, readLockedJournals, type SavedAnswer } from './teach-student-export-facts';
+import { readExportJournals, readExportRows, type ExportJournalEntry, type SavedAnswer } from './teach-student-export-facts';
 
 interface ExportRound extends RoundDoc {
-    saved: OfficialAnswer[];
+    saved: SavedAnswer[];
     records: RecordDoc[];
     recordPids: Map<string, number>;
     attempts: CodeAttempt[];
@@ -30,11 +31,46 @@ interface ExportFacts {
     problems: Map<number, ExportProblemInfo>;
     weights: Map<number, number>;
     judged: Set<number>;
-    journals: Awaited<ReturnType<typeof readLockedJournals>>;
+    journals: Map<string, ExportJournalEntry[]>;
 }
 
 function incomplete(round: RoundDoc, pid: number): never {
-    throw new ValidationError('pid', null, localizedErrorText`第 ${round.roundNo} 轮题目 ${pid} 的正式作答或代码记录缺失，无法生成完整答卷。`);
+    throw new ValidationError('pid', null, localizedErrorText`用户 ${round.participantKey.slice(2)} 第 ${round.roundNo} 轮题目 ${pid} 的正式作答或代码记录缺失，无法生成完整答卷。`);
+}
+
+/** A stored detail identifies only one record, even if several contributed to the score. */
+function checkScoringSources(tdoc: Tdoc, round: ExportRound, facts: ExportFacts) {
+    const journal = facts.journals.get(round._id.toHexString());
+    const logged = new Map<string, ExportJournalEntry>();
+    for (const entry of journal ?? []) {
+        const { pid, status } = entry;
+        const rid = entry.rid.toHexString();
+        const boundPid = round.recordPids.get(rid);
+        if (boundPid !== undefined && boundPid !== pid) incomplete(round, boundPid);
+        if (!facts.judged.has(pid) || !round.paperPids.includes(pid)) continue;
+        if (logged.has(rid)) {
+            throw new ValidationError('journal', null, localizedErrorText`用户 ${round.participantKey.slice(2)} 第 ${round.roundNo} 轮题目 ${pid} 的原始提交日志重复，无法核实计分顺序。`);
+        }
+        logged.set(rid, entry);
+        if (status === STATUS.STATUS_CANCELED || status === STATUS.STATUS_IGNORED) continue;
+        if (boundPid === undefined) incomplete(round, pid);
+    }
+    for (const { pid, rid, acceptedAt, score } of Object.values(round.detail ?? {})) {
+        if (rid && round.recordPids.get(rid.toHexString()) !== pid) incomplete(round, pid);
+        if (!facts.judged.has(pid) && (rid || acceptedAt || score) && !round.saved.some((answer) => answer.pid === pid)) incomplete(round, pid);
+    }
+    for (const row of round.records) {
+        const { pid, status } = row;
+        if (!facts.judged.has(pid) || status === STATUS.STATUS_CANCELED || status === STATUS.STATUS_IGNORED) continue;
+        if (row.setAnswerVersion !== undefined) incomplete(round, pid);
+        const entry = logged.get(row._id.toHexString());
+        const complete = isJudgedSetStatus(status) && row.judgeAt != null;
+        if (round.legacy && complete && !entry) incomplete(round, pid);
+        if (!complete && !tdoc.setPoints?.[pid]?.excluded && (row.rejudged || round.detail?.[pid]?.rid?.equals(row._id)
+            || (entry && isJudgedSetStatus(entry.status)))) {
+            throw new ValidationError('record', null, localizedErrorText`用户 ${row.uid} 第 ${round.roundNo} 轮题目 ${pid} 的原计分记录尚未完成评测，请稍后重试导出。`);
+        }
+    }
 }
 
 /** Same live scoring inputs as the scoreboard. Never settle, open, save or close a stored round here. */
@@ -63,10 +99,7 @@ function projectRound(
         if (unknown.size && round.maxPoints === undefined) projected.maxPoints = undefined;
         return projected;
     }
-    // Recomputing a score from only the surviving records can silently select a different submission or round.
-    for (const { pid, rid } of Object.values(round.detail ?? {})) {
-        if (rid && recordPids.get(rid.toHexString()) !== pid) incomplete(round, pid);
-    }
+    checkScoringSources(tdoc, projected, facts);
     const deadline = roundPersonalEnd(settings, tdoc.endAt, round.startedAt);
     if (round.state === 'open' && now >= deadline) {
         projected.state = 'closed';
@@ -76,7 +109,26 @@ function projectRound(
     // A withdrawal affects the score only. The exported answers and their labels follow the issued paper.
     const scored = roundTotal(settings, activePaperPids(round.paperPids, tdoc.setPoints), projected.saved, attempts, facts.weights, facts.judged,
         round.scoreStartedAt ?? round.startedAt, pointsForIssuedRound(tdoc.setPoints, round));
-    return { ...projected, total: scored.total, detail: setRoundDetail(scored) };
+    const detail = setRoundDetail(scored);
+    if (!round.scoreDirty && round.scoreRevision === config.revision) {
+        const originalIOI = settings.codePolicy === 'highest' && round.legacy?.sourceRule === 'ioi'
+            ? new Map(attempts.map((attempt) => [attempt.recordId, attempt])) : null;
+        for (const item of Object.values(detail)) {
+            const stored = round.detail?.[item.pid];
+            if (!stored || !facts.judged.has(item.pid)) continue;
+            if (settings.codePolicy === 'subtask_best' && stored.score > item.score + 1e-9) incomplete(round, item.pid);
+            // The migration verified marks, not the RID used to break a same-second tie.
+            if (!originalIOI || !stored.rid || !item.rid || item.rid.equals(stored.rid) || Math.abs(stored.score - item.score) > 1e-9) continue;
+            const original = originalIOI.get(stored.rid.toHexString());
+            const picked = originalIOI.get(item.rid.toHexString());
+            if (original && picked && original.status === stored.status && original.score === picked.score
+                && +original.acceptedAt === +picked.acceptedAt && +original.acceptedAt === stored.acceptedAt?.getTime()) {
+                item.rid = stored.rid;
+                item.status = original.status;
+            }
+        }
+    }
+    return { ...projected, total: scored.total, detail };
 }
 
 function compareRecords(a: RecordDoc, b: RecordDoc) {
@@ -84,15 +136,39 @@ function compareRecords(a: RecordDoc, b: RecordDoc) {
         || a._id.toHexString().localeCompare(b._id.toHexString());
 }
 
+/** A historical whole-second receipt cannot be ordered against an exact receipt in that second. */
+function checkLastReceipt(round: ExportRound, pid: number, codeRows: RecordDoc[], saved?: SavedAnswer) {
+    if (round.legacy?.sourceRule !== 'exam' && round.legacy?.sourceRule !== 'homework') return;
+    const receipts = saved ? round.records.filter((row) => row.pid === pid
+        && row.status !== STATUS.STATUS_CANCELED && row.status !== STATUS.STATUS_IGNORED) : codeRows;
+    const last = saved ? receipts.find((row) => row._id.toHexString() === saved.rid) : codeRows.at(-1);
+    if (!last) return;
+    const second = (row: RecordDoc) => Math.floor(+setRecordAcceptedAt(row._id, row.setAcceptedAt) / 1000);
+    if (receipts.some((row) => (row.setAcceptedAt === undefined) !== (last.setAcceptedAt === undefined) && second(row) === second(last))) {
+        throw new ValidationError('record', null, localizedErrorText`用户 ${last.uid} 第 ${round.roundNo} 轮题目 ${pid} 的同秒提交缺少精确受理时间，无法确认末次作答。`);
+    }
+}
+
 /** The final submission and every contribution used for historical scoring must have a verifiable source. */
 function checkLockedHistory(
-    round: ExportRound, pid: number, facts: ExportFacts, latest: boolean, lastRid: string | undefined,
+    round: ExportRound, pid: number, facts: ExportFacts, latest: boolean, lastRid: string | undefined, lastAt: Date | undefined,
 ) {
     const legacy = round.legacy;
     if (!legacy?.scoreLocked) return;
     const detail = round.detail?.[pid];
+    const lostLast = (id: ObjectId, acceptedAt?: Date | null) => {
+        if (!lastRid) return true;
+        const rid = id.toHexString();
+        if (rid === lastRid || (facts.judged.has(pid) && round.recordPids.get(rid) === pid)) return false;
+        if (lastAt && (legacy.sourceRule === 'exam' || legacy.sourceRule === 'homework')) {
+            const time = +setRecordAcceptedAt(id, acceptedAt ?? undefined);
+            if (acceptedAt == null && time === Math.floor(+lastAt / 1000) * 1000) return true;
+            if (time !== +lastAt) return time > +lastAt;
+        }
+        return rid > lastRid;
+    };
     if (!latest && lastRid && !detail?.rid) incomplete(round, pid);
-    if (latest && detail?.rid && (!lastRid || detail.rid.toHexString() > lastRid)) incomplete(round, pid);
+    if (latest && detail?.rid && lostLast(detail.rid, detail.acceptedAt)) incomplete(round, pid);
     // Strict IOI needs every potential winner. A Ledo retry penalty depends on all earlier attempts.
     const allRequired = facts.judged.has(pid) && ((!latest && legacy.sourceRule === 'strictioi')
         || (latest && legacy.sourceRule === 'ledo' && detail?.rid?.toHexString() !== lastRid));
@@ -114,7 +190,7 @@ function checkLockedHistory(
             throw new ValidationError('journal', null, localizedErrorText`第 ${round.roundNo} 轮缺少原始提交记录，无法确认等待评测的提交属于哪道题。`);
         }
         if (question !== pid) continue;
-        if (bound ? !bound.delete(rid) : !lastRid || rid > lastRid) incomplete(round, pid);
+        if (bound ? !bound.delete(rid) : lostLast(item.rid, item.setAcceptedAt)) incomplete(round, pid);
         ordered.push(item);
     }
     if (bound?.size) incomplete(round, pid);
@@ -132,15 +208,16 @@ interface SelectedSource {
 function selectSubmissions(
     tdoc: Tdoc, config: SetConfig, round: ExportRound, pid: number, info: ExportProblemInfo,
     rows: RecordDoc[], latest: boolean, withdrawn: boolean, sources: SelectedSource[],
-    journal: ReturnType<typeof checkLockedHistory>,
+    journal: ExportJournalEntry[] | undefined,
 ): TeachExportSubmission[] {
     const attempts = round.attempts.filter((attempt) => attempt.pid === pid);
     const locked = round.legacy?.scoreLocked;
     const rule = locked && round.legacy?.sourceRule;
+    const migratedStrict = round.legacy?.sourceRule === 'strictioi' && config.settings.codePolicy === 'subtask_best';
     const { scores, subtasks } = rule === 'strictioi' || rule === 'ledo'
         ? legacyCodeScoreBreakdown({ codePolicy: rule === 'strictioi' ? 'subtask_best' : 'retry_decay', late: { enabled: false } },
             attempts, journal)
-        : codeScoreBreakdown(config.settings, attempts);
+        : migratedStrict ? legacyCodeScoreBreakdown(config.settings, attempts, journal) : codeScoreBreakdown(config.settings, attempts);
     const winners = new Map<string, string[]>();
     const detail = round.detail?.[pid];
     if (!latest && !withdrawn && (!locked || rule === 'strictioi')) {
@@ -189,13 +266,15 @@ function problemForExport(
     const { title, kind, judged, displayPid, rawMax, statement, options } = info;
     const detail = round.detail?.[pid];
     const saved = round.saved.find((answer) => answer.pid === pid);
-    const answer = saved ? formatExportAnswer(kind, saved.body) : null;
+    const answer = saved && request.kind === 'papers' ? formatExportAnswer(kind, saved.body) : null;
+    if (saved && request.kind === 'grades' && (typeof saved.hasAnswer !== 'boolean' || typeof saved.textBody !== 'boolean'
+        || (saved.textBody && kind !== 'subjective'))) throw new TypeError('teach_export_answer_invalid');
     const rows = judged ? round.records.filter((row) => row.pid === pid && row.setAnswerVersion === undefined
         && row.status !== STATUS.STATUS_CANCELED && row.status !== STATUS.STATUS_IGNORED).sort(compareRecords) : [];
     const pending = rows.some((row) => !isJudgedSetStatus(row.status) || row.judgeAt == null);
     const grading = kind === 'subjective' && !!saved && saved.status === STATUS.STATUS_WAITING;
     const locked = round.legacy?.scoreLocked;
-    const hasAnswer = rows.length > 0 || answer !== null || (locked && !!(detail?.rid || detail?.acceptedAt || detail?.score));
+    const hasAnswer = rows.length > 0 || answer !== null || saved?.hasAnswer || (locked && !!(detail?.rid || detail?.acceptedAt || detail?.score));
     const status = pending ? 'judging' : grading ? 'grading' : hasAnswer ? 'answered' : 'unanswered';
     const withdrawn = !locked && tdoc.setPoints?.[pid]?.excluded === true;
     const maximum = locked
@@ -210,7 +289,12 @@ function problemForExport(
     if (request.kind === 'grades') return base;
     if (locked && !judged && hasAnswer && !saved) incomplete(round, pid);
     const latest = request.round === 'latest';
-    const journal = checkLockedHistory(round, pid, facts, latest, judged ? rows.at(-1)?._id.toHexString() : saved?.rid);
+    const last = rows.at(-1);
+    if (latest || withdrawn) checkLastReceipt(round, pid, rows, saved);
+    const journal = locked
+        ? checkLockedHistory(round, pid, facts, latest, judged ? last?._id.toHexString() : saved?.rid,
+            last ? setRecordAcceptedAt(last._id, last.setAcceptedAt) : saved?.acceptedAt)
+        : facts.journals.get(round._id.toHexString());
     const submissions = judged ? selectSubmissions(tdoc, config, round, pid, info, rows, latest, withdrawn, sources, journal) : [];
     return { ...base, paper: { statement, options, answer, submissions } };
 }
@@ -248,11 +332,12 @@ export async function configuredStudentExports(
         ? [...new Map(available.map((row) => [row.participantKey, row])).values()]
         : available;
     const pids = [...new Set(rounds.flatMap((round) => round.paperPids))];
-    const [problems, { answers, records }, journals] = await Promise.all([
+    const [problems, { answers, records }] = await Promise.all([
         loadExportProblems(tdoc, pids, request.kind === 'papers' && rounds.some((round) => round.issuedStatements === undefined)),
-        readExportRows(tdoc, rounds),
-        readLockedJournals(tdoc, request.kind === 'papers' ? rounds : []),
+        readExportRows(tdoc, rounds, request.kind === 'papers'),
     ]);
+    const journals = request.kind === 'grades' && rounds.every((round) => round.legacy?.scoreLocked)
+        ? new Map<string, ExportJournalEntry[]>() : await readExportJournals(tdoc, students.map((student) => student.uid), available, rounds, records);
     const facts: ExportFacts = {
         problems, journals,
         judged: new Set(pids.filter((pid) => problems.get(pid)?.judged)),

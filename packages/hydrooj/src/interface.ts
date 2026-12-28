@@ -455,6 +455,13 @@ export interface ScoreboardNode {
         name: string;
         captainUid: number;
         memberUids: number[];
+    } | {
+        /** Grade-only view of a team with some members absent. */
+        teamId: string;
+        name: string;
+        revision: number;
+        captainUid?: never;
+        memberUids: number[];
     };
     score?: number; // 原始分数（100，不含赛制加成）
     scorePercentage?: number; // 按该题实际满分归一化后的展示百分比

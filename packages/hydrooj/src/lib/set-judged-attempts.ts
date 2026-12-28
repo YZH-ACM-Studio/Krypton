@@ -27,7 +27,11 @@ export function legacyCodeScoreBreakdown(
     settings: Parameters<typeof codeScoreBreakdown>[0], attempts: readonly CodeAttempt[], journal?: readonly { rid: ObjectId }[],
 ) {
     if (!journal) return codeScoreBreakdown(settings, attempts);
-    const position = new Map(journal.map(({ rid }, index) => [rid.toHexString(), index]));
+    const position = new Map<string, number>();
+    for (const [index, { rid }] of journal.entries()) {
+        const key = rid.toHexString();
+        if (!position.has(key)) position.set(key, index);
+    }
     return codeScoreBreakdown(settings, attempts, (left, right) => {
         const delta = left.acceptedAt.getTime() - right.acceptedAt.getTime();
         if (delta) return delta;

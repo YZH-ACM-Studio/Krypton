@@ -58,11 +58,16 @@ function participant(uid: number, roster: boolean) {
 
 function board(...cells: unknown[]) {
   return {
+    participationMode: 'individual',
     rows: [
       [{ type: 'rank', value: '#' }, { type: 'user', value: '用户' }, { type: 'solved', value: '通过' }],
       ...cells.map((cell, i) => [{ type: 'rank', value: String(i + 1) }, cell, { type: 'time', value: '1\n20' }]),
     ],
   };
+}
+
+function teamBoard(...cells: unknown[]) {
+  return { ...board(...cells), participationMode: 'team' };
 }
 
 function team(teamId: string, name: string, memberUids: number[]) {
@@ -154,9 +159,17 @@ describe('table export scope', () => {
     await expect(loadGrades(p)).rejects.toThrow('题目');
   });
 
+  it.each(['team', 'individual'] as const)('rejects an empty teacher board when the workbench changed from %s mode', async (mode) => {
+    const p = payload('acm', true, mode === 'team');
+    const participationMode = mode === 'team' ? 'individual' : 'team';
+    mockContest(true, () => ({ ...board(), participationMode }), [{ ...participant(10, true), attended: false }]);
+    await expect(loadGrades(p)).rejects.toThrow('参赛方式');
+    await expect(loadExportPreview(p)).rejects.toThrow('参赛方式');
+  });
+
   it('uses the roster for team group filters without adding unassigned classmates as teams', async () => {
     const p = payload('acm', true, true);
-    mockContest(true, () => board(team(alpha, '红队', [10, 11])), [
+    mockContest(true, () => teamBoard(team(alpha, '红队', [10, 11])), [
       { ...participant(10, true), groupIds: ['1'] },
       { ...participant(11, true), groupIds: ['1', '2'], realName: '队员', studentId: '0011' },
       { ...participant(12, true), groupIds: ['1'], realName: '未组队', studentId: '0012', attended: false },
@@ -173,7 +186,7 @@ describe('table export scope', () => {
 
   it('keeps an empty team scoreboard empty even when the roster is populated', async () => {
     const p = payload('acm', true, true);
-    mockContest(true, () => board(), [participant(10, true), participant(11, true), participant(12, true)]);
+    mockContest(true, () => teamBoard(), [participant(10, true), participant(11, true), participant(12, true)]);
     const preview = await loadExportPreview(p);
     expect(table(preview).rows).toEqual([]);
     await expect(downloadTeachingFiles(p, options, preview, [], vi.fn())).rejects.toThrow('没有学生或队伍');
@@ -184,18 +197,18 @@ describe('table export scope', () => {
     const p = payload('acm', false, true);
     const red = team(alpha, '红队', [10, 11]);
     const blue = team(beta, '蓝队', [12]);
-    let scores = board(red, blue);
+    let scores = teamBoard(red, blue);
     mockContest(false, () => scores);
     const preview = await loadExportPreview(p);
     const redKey = table(preview).rows[0].key;
     expect(redKey).toBe(`team:${alpha}:10,11`);
     const selected = selectPreview(preview, { keys: new Set([redKey]), groupId: null }, []);
-    scores = board(blue, team(alpha, '红队', [11, 10]));
+    scores = teamBoard(blue, team(alpha, '红队', [11, 10]));
     await downloadTeachingFiles(p, options, selected, [], vi.fn());
     expect(vi.mocked(buildXlsx).mock.calls[0][0][0].rows).toEqual([
       ['队伍', '#', '通过 · 罚时'], ['红队', 2, '1 · 20'],
     ]);
-    scores = board(blue, team(alpha, '红队', [10, 13]));
+    scores = teamBoard(blue, team(alpha, '红队', [10, 13]));
     await expect(downloadTeachingFiles(p, options, selected, [], vi.fn())).rejects.toThrow('名单');
     expect(downloadBlob).toHaveBeenCalledTimes(1);
   });
@@ -204,7 +217,7 @@ describe('table export scope', () => {
     const p = payload('acm', false, true);
     const red = team(alpha, '红队', [10]);
     let revision = 7;
-    mockContest(false, () => board({ ...red, team: { ...red.team, revision } }));
+    mockContest(false, () => teamBoard({ ...red, team: { ...red.team, revision } }));
     const preview = await loadExportPreview(p);
     revision++;
     await expect(downloadTeachingFiles(p, options, preview, [], vi.fn())).rejects.toThrow('名单');

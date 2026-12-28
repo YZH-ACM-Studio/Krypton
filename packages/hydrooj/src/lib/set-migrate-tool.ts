@@ -19,9 +19,10 @@ import {
     type SetProblemFact,
     type SetConfig,
 } from '@hydrooj/common';
-import { judgedSetAttempts } from './set-judged-attempts';
+import { judgedSetAttempts, setRecordAcceptedAt } from './set-judged-attempts';
 import { resolveLegacyIssuedPids } from './legacy-paper-start';
 import { setProblemFact } from './set-problem-fact';
+import { legacyAcmWrongAttempts } from './set-scoreboard';
 
 export const SET_MIGRATE_COLLECTIONS = [
     'document', 'document.status', 'record', 'vigil.paper_draft',
@@ -150,7 +151,10 @@ function uniqueBy(rows: Document[], key: (row: Document) => string, label: strin
     }
     return result;
 }
-function recordTime(row: Document): Date { return oid(row._id, 'record_id').getTimestamp(); }
+function recordTime(row: Document): Date { return setRecordAcceptedAt(oid(row._id, 'record_id'), row.setAcceptedAt); }
+function recordLowerBound(row: Document, date: Date): number {
+    return row.setAcceptedAt === undefined ? Math.floor(+date / 1000) * 1000 : +date;
+}
 function parsedConfig(doc: Document): Document {
     let config: unknown;
     try {
@@ -199,10 +203,14 @@ function historicalScore(contest: Document, status: Document, pids: number[], ha
                 : rule === 'ledo' ? (number(item.penaltyScore, 'detail_penaltyScore') * weight) / 100
                     : (number(item.score, 'detail_score') * weight) / 100;
         const rid = oid(item.rid, 'detail_rid');
-        detail[pid] = { pid, score, status: statusCode, rid, acceptedAt: rid.getTimestamp() };
+        const acceptedAt = rule === 'exam' || rule === 'homework' ? setRecordAcceptedAt(rid, item.setAcceptedAt) : rid.getTimestamp();
+        detail[pid] = { pid, score, status: statusCode, rid, acceptedAt };
         if (rule === 'acm') {
             detail[pid].penalty = number(item.penalty, 'detail_penalty');
             detail[pid].real = number(item.real, 'detail_real');
+            const naccept = legacyAcmWrongAttempts(item.penalty, item.naccept);
+            if (naccept === null) fail('set_migrate_stored_penalty_conflict');
+            detail[pid].naccept = naccept;
         }
     }
     if (!equivalentScore(Object.values(detail).reduce((sum, item) => sum + item.score, 0), total, pids.length)) fail('set_migrate_stored_score_detail_conflict');
@@ -289,11 +297,16 @@ function planParticipant(
         if (fact.judged) codePids.add(pid);
         weights.set(pid, contest.score?.[pid] === undefined ? 100 : number(contest.score[pid], 'problem_weight'));
     }
+    const precisePids = new Set(currentRecords.filter((row) => row.setAcceptedAt !== undefined).map((row) => row.pid));
     for (const record of currentRecords) {
         if (!Number.isSafeInteger(record.pid) || record.pid <= 0) fail('set_migrate_record_pid_invalid');
-        if (record.setRoundId !== undefined || record.setAcceptedAt !== undefined
-            || record.setAnswerVersion !== undefined || record.setAnswerOperationId !== undefined) fail('set_migrate_record_already_bound');
-        if (!journalById.has(record._id.toHexString())) fail('set_migrate_record_missing_from_journal');
+        if (record.setRoundId !== undefined || record.setAnswerVersion !== undefined || record.setAnswerOperationId !== undefined
+            || record.setCodeOperation !== undefined || record.setAutoSaveId !== undefined || record.setAutoSaveHash !== undefined
+            || (record.setAcceptedAt !== undefined && contest.rule !== 'exam' && contest.rule !== 'homework')) {
+            fail('set_migrate_record_already_bound');
+        }
+        const entry = journalById.get(record._id.toHexString());
+        if (!entry) fail('set_migrate_record_missing_from_journal');
         const manualPending = record.manualPending === true && facts.get(record.pid)?.kind === 'subjective'
             && record.status === STATUS.STATUS_WAITING && record.score === 0 && record.manualGrade === undefined;
         if (record.manualPending && !manualPending) fail('set_migrate_manual_pending_invalid');
@@ -301,18 +314,26 @@ function planParticipant(
             fail('set_migrate_pending_record');
         }
         const acceptedAt = recordTime(record);
+        if (record.setAcceptedAt !== undefined) {
+            const selected = history.detail[record.pid]?.rid.equals(record._id);
+            const receipts = [entry.setAcceptedAt, selected ? status.detail[record.pid].setAcceptedAt : undefined];
+            if (receipts.some((time) => time !== undefined && +setRecordAcceptedAt(record._id, time) !== +acceptedAt)) {
+                fail('set_migrate_record_time_conflict');
+            }
+            if (selected) history.detail[record.pid].acceptedAt = acceptedAt;
+        }
         number(record.score, 'record_score');
         number(record.status, 'record_status');
-        if (acceptedAt.getTime() < Math.floor(contest.beginAt.getTime() / 1000) * 1000 && proof.state === 'closed' && contest.rule !== 'exam'
+        if (acceptedAt.getTime() < recordLowerBound(record, contest.beginAt) && proof.state === 'closed' && contest.rule !== 'exam'
             && config.settings.personalLimit.hours === null && status.startAt instanceof Date
-            && Math.floor(status.startAt.getTime() / 1000) * 1000 <= acceptedAt.getTime()) {
+            && recordLowerBound(record, status.startAt) <= acceptedAt.getTime()) {
             // The current schedule cannot prove the window of these older submissions.
             // Keep their original rows and score without inventing a new start time.
             incompleteReasons.add('record_before_current_window');
             unboundRecordIds.add(record._id.toHexString());
             continue;
         }
-        if (acceptedAt.getTime() < Math.floor(proof.startedAt.getTime() / 1000) * 1000 || acceptedAt > now
+        if (acceptedAt.getTime() < recordLowerBound(record, proof.startedAt) || acceptedAt > now
             || (proof.closedAt && acceptedAt > proof.closedAt)) fail('set_migrate_record_time_conflict');
         if (!pids.includes(record.pid)) {
             if (config.settings.draw.enabled) fail('set_migrate_record_outside_paper');
@@ -327,7 +348,9 @@ function planParticipant(
             if (!eligible.length && record.status !== STATUS.STATUS_CANCELED) incompleteReasons.add('missing_judge_completion');
             attempts.push(...eligible);
         }
-        const recordMutation = mutation('record', record, { ...record, setRoundId: roundId, setAcceptedAt: acceptedAt });
+        // With mixed precision a missing timestamp must stay missing. A whole second cannot order a same-second exact receipt.
+        const recordMutation = mutation('record', record, { ...record, setRoundId: roundId,
+            ...(precisePids.has(record.pid) ? {} : { setAcceptedAt: acceptedAt }) });
         mutations.push(recordMutation);
         recordMutationById.set(record._id.toHexString(), recordMutation);
     }
@@ -347,7 +370,7 @@ function planParticipant(
         }
         if (unboundRecordIds.has(selectedRecord._id.toHexString())) continue;
         const submitted = (submittedByPid.get(pid) ?? [])
-            .sort((a, b) => a._id.toHexString().localeCompare(b._id.toHexString()));
+            .sort((a, b) => +recordTime(a) - +recordTime(b) || a._id.toHexString().localeCompare(b._id.toHexString()));
         // The new manual-save answer is the current formal body. A frozen or best-only
         // legacy detail cannot silently replace a later, different formal submission.
         if (!submitted.length || !selectedRecord._id.equals(submitted[submitted.length - 1]._id)) fail('set_migrate_official_selection_not_latest');

@@ -19,6 +19,7 @@ import { withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { judgedProblemIds, loadPaperProblemFacts, loadSetProblemFacts } from '../lib/set-paper-facts';
 import { setProblemFact } from '../lib/set-problem-fact';
 import type { SetResultVisibility } from '../lib/set-result-visibility';
+import { legacyAcmWrongAttempts } from '../lib/set-scoreboard';
 import { countSetSubmission, includeRoundProblem, type ParticipantProblemCounts } from '../lib/set-scoreboard-stats';
 import type { ReplayRound } from '../lib/virtual-contest-replay';
 import {
@@ -520,9 +521,8 @@ export async function bindCodeSubmitToRound(domainId: string, tid: ObjectId, uid
                     || legacyDraftAcceptedAt > now) throw new ValidationError('draft');
                 return { roundId: null, acceptedAt: legacyDraftAcceptedAt };
             }
-            if (!tdoc.legacyDeadline) return null;
             const acceptedAt = new Date(Math.max(Date.now(), now.getTime()));
-            if (acceptedAt >= formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt)) deny('set_round_closed');
+            if (tdoc.legacyDeadline && acceptedAt >= formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt)) deny('set_round_closed');
             return { roundId: null, acceptedAt };
         }
         if (config.publication !== 'published') deny('set_round_closed');
@@ -798,17 +798,33 @@ function projectLockedRound(
 ): RoundDoc {
     const detail = Object.fromEntries(Object.entries(round.detail ?? {}).filter(([pid, value]) =>
         paperPids.includes(Number(pid)) && (!cutoff || (value.acceptedAt instanceof Date && value.acceptedAt <= cutoff))));
-    const total = !cutoff && paperPids.length === round.paperPids.length ? round.total
-        : Object.values(detail).reduce((sum, item) => sum + item.score, 0);
+    const fullPaper = !cutoff && paperPids.length === round.paperPids.length;
+    const detailTotal = Object.values(detail).reduce((sum, item) => sum + item.score, 0);
+    const penaltySeconds = codePolicy === 'acm'
+        ? Object.values(detail).filter((item) => item.score === 1).reduce((sum, item) => sum + (item.penalty ?? 0) + (item.real ?? 0), 0)
+        : 0;
+    if (codePolicy === 'acm' && round.legacy?.sourceRule === 'acm') {
+        for (const [pid, item] of Object.entries(detail)) {
+            const naccept = legacyAcmWrongAttempts(item.penalty, item.naccept);
+            if (naccept === null || typeof item.real !== 'number' || !Number.isFinite(item.real) || item.real < 0
+                || item.score !== Number(item.status === STATUS.STATUS_ACCEPTED)) {
+                throw new ValidationError('scores', null, localizedErrorText`第 ${round.roundNo} 轮题目 ${pid} 的历史判定或罚时无效，无法还原成绩。`);
+            }
+            detail[pid] = { ...item, naccept };
+        }
+        if (fullPaper && (round.total !== detailTotal || (round.accept !== undefined && round.accept !== detailTotal)
+            || (round.penaltySeconds !== undefined && round.penaltySeconds !== penaltySeconds))) {
+            throw new ValidationError('scores', null, localizedErrorText`第 ${round.roundNo} 轮的历史通过数或罚时与逐题明细不符，无法还原成绩。`);
+        }
+    }
+    const total = fullPaper ? round.total : detailTotal;
     return {
         ...round,
         paperPids,
         detail,
         total,
         accept: codePolicy === 'acm' ? total : 0,
-        penaltySeconds: codePolicy === 'acm'
-            ? Object.values(detail).filter((item) => item.score === 1).reduce((sum, item) => sum + (item.penalty ?? 0) + (item.real ?? 0), 0)
-            : 0,
+        penaltySeconds,
     };
 }
 

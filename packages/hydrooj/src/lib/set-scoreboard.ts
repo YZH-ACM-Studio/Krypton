@@ -87,6 +87,14 @@ function userCell(row: SetScoreboardInputRow): ScoreboardRow[number] {
     return cell;
 }
 
+/** Early ACM migrations kept the fixed 20-minute penalty but dropped the attempt count. */
+export function legacyAcmWrongAttempts(penalty: unknown, naccept: unknown): number | null {
+    if (typeof penalty !== 'number' || !Number.isSafeInteger(penalty) || penalty < 0) return null;
+    const count = penalty / (20 * 60);
+    if (!Number.isSafeInteger(count) || (naccept !== undefined && naccept !== count)) return null;
+    return count;
+}
+
 function acmProblemCell(pid: number, detail: SetScoreboardInputRow['detail']): ScoreboardRow[number] {
     const entry = detail?.[String(pid)];
     if (!entry?.rid) return { type: 'record', value: '', score: null };

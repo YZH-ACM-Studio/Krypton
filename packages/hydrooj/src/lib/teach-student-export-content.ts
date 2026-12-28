@@ -39,6 +39,35 @@ export function unstartedStudent(student: TeachParticipant): TeachExportStudent 
     return { ...exportIdentity(student), roundNo: null, state: 'unstarted', total: null, maxScore: null, problems: [] };
 }
 
+/** Match formatExportAnswer without returning answer text. Null denotes a malformed saved answer. */
+export function exportAnswerPresence(field: '$answers' | '$body') {
+    // MongoDB trims NUL by default and keeps BOM. Use the ECMAScript trim() whitespace set for both exports.
+    const chars = '\t\n\v\f\r \u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF';
+    const nonblank = (input: unknown) => ({ $ne: [{ $trim: { input, chars } }, ''] });
+    const value = '$$entry.v';
+    const array = {
+        $cond: [
+            { $allElementsTrue: [{ $map: { input: value, as: 'part', in: { $eq: [{ $type: '$$part' }, 'string'] } } }] },
+            // The separator in a multiple selection also survives trim().
+            { $or: [{ $gt: [{ $size: value }, 1] }, nonblank({ $ifNull: [{ $arrayElemAt: [value, 0] }, ''] })] },
+            null,
+        ],
+    };
+    const flags = { $map: {
+        input: { $objectToArray: field }, as: 'entry',
+        in: { $switch: { branches: [
+            { case: { $eq: [{ $type: value }, 'string'] }, then: nonblank(value) },
+            { case: { $isArray: value }, then: array },
+        ], default: null } },
+    } };
+    return { $switch: { branches: [
+        { case: { $eq: [{ $type: field }, 'object'] }, then: { $let: {
+            vars: { flags }, in: { $cond: [{ $in: [null, '$$flags'] }, null, { $in: [true, '$$flags'] }] },
+        } } },
+        ...(field === '$body' ? [{ case: { $eq: [{ $type: field }, 'string'] }, then: nonblank(field) }] : []),
+    ], default: null } };
+}
+
 export function formatExportAnswer(kind: ProblemKind, body: unknown): string | null {
     if (kind === 'subjective' && typeof body === 'string') return body.trim() ? body : null;
     if (!isRecord(body)) throw new TypeError('teach_export_answer_invalid');

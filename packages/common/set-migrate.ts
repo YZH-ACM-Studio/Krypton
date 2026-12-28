@@ -23,9 +23,28 @@ export interface ProvenLegacyRound {
     state: 'open' | 'closed';
 }
 
+function validDate(value: unknown): value is Date {
+    return value instanceof Date && Number.isFinite(value.getTime());
+}
+
 function date(value: unknown, field: string): Date {
-    if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw new TypeError(`set_migrate_invalid_${field}`);
+    if (!validDate(value)) throw new TypeError(`set_migrate_invalid_${field}`);
     return value;
+}
+
+type LegacyOpeningEvidence = Omit<LegacyRoundEvidence, 'beginAt' | 'attemptsUsed' | 'hasJournalFloor'>;
+
+/** The roster needs only evidence of opening and the deadline. Prove the precise attempt separately. */
+export function legacyRoundOpening(input: LegacyOpeningEvidence): Pick<ProvenLegacyRound, 'closedAt' | 'state'> | null {
+    if (validDate(input.finalizedAt)) return { closedAt: input.finalizedAt, state: 'closed' };
+    const { startAt, personalLimitHours } = input;
+    const clockStarted = (input.rule === 'exam' || personalLimitHours !== null) && validDate(startAt);
+    if (!clockStarted && !input.hasIssuedPaper && !input.hasOfficialFacts) return null;
+    const deadline = clockStarted && personalLimitHours !== null
+        ? new Date(Math.min(input.endAt.getTime(), startAt.getTime() + personalLimitHours * 3_600_000))
+        : input.endAt;
+    const closedAt = input.now >= deadline ? deadline : null;
+    return { closedAt, state: closedAt ? 'closed' : 'open' };
 }
 
 /** A retained current attempt keeps its original ordinal; erased attempts never become empty rounds. */
@@ -42,8 +61,8 @@ export function proveLegacyRound(input: LegacyRoundEvidence): ProvenLegacyRound 
     const used = input.attemptsUsed ?? (input.finalizedAt ? 1 : 0);
     // A paper and its start are written together. Older untimed visits only wrote startAt.
     if (input.hasIssuedPaper && !input.startAt) throw new TypeError('set_migrate_issued_start_missing');
-    const personalStart = input.rule === 'exam' || input.personalLimitHours !== null || input.hasIssuedPaper;
-    if ((!input.startAt || !personalStart) && !input.finalizedAt && !input.hasOfficialFacts) {
+    const opening = legacyRoundOpening(input);
+    if (!opening) {
         if (used) throw new TypeError('set_migrate_current_attempt_missing');
         return null;
     }
@@ -53,22 +72,21 @@ export function proveLegacyRound(input: LegacyRoundEvidence): ProvenLegacyRound 
     if (input.finalizedAt && used < 1) throw new TypeError('set_migrate_finalize_count_conflict');
     const roundNo = input.rule === 'exam' ? used + (input.finalizedAt ? 0 : 1) : 1;
     if (roundNo > 1 && !input.hasJournalFloor) throw new TypeError('set_migrate_exam_floor_missing');
+    const personalStart = input.rule === 'exam' || input.personalLimitHours !== null || input.hasIssuedPaper;
     const startedAt = personalStart && input.startAt ? input.startAt : beginAt;
-    if (startedAt < beginAt || startedAt >= endAt || startedAt > input.now) throw new TypeError('set_migrate_start_outside_window');
+    // A later schedule edit cannot erase the recorded opening of an issued untimed paper.
+    const issuedUntimed = input.hasIssuedPaper && input.rule !== 'exam' && input.rule !== 'acm' && input.personalLimitHours === null;
+    if ((startedAt < beginAt && !issuedUntimed) || startedAt >= endAt || startedAt > input.now) {
+        throw new TypeError('set_migrate_start_outside_window');
+    }
     if (input.finalizedAt && (input.finalizedAt < startedAt || input.finalizedAt > input.now)) {
         throw new TypeError('set_migrate_finalize_outside_window');
     }
-    const deadline = new Date(Math.min(
-        endAt.getTime(),
-        input.personalLimitHours === null ? Infinity : startedAt.getTime() + input.personalLimitHours * 3_600_000,
-    ));
-    const closedAt = input.finalizedAt ?? (input.now >= deadline ? deadline : null);
     return {
         roundNo,
         missingRounds: roundNo - 1,
         startedAt,
         startedAtSource: personalStart && input.startAt ? 'status.startAt' : 'contest.beginAt',
-        closedAt,
-        state: closedAt ? 'closed' : 'open',
+        ...opening,
     };
 }

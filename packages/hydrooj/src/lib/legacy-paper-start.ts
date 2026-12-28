@@ -1,7 +1,8 @@
 import {
     examPaperDurationMs, hasTeachPaperScores, isExamPaperDrawEnabled, isPlainObject, normalizeExamPaperPids, resolveExamPaperPids,
-    type ExamPaperStatusClock,
+    STATUS, type ExamPaperStatusClock,
 } from '@hydrooj/common';
+import type { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
@@ -11,6 +12,15 @@ const logger = new Logger('legacy-paper-start');
 
 export function hasIndividualPaper(tdoc: Tdoc) {
     return !tdoc.setConfig && tdoc.participationMode !== 'team' && hasTeachPaperScores(tdoc.rule);
+}
+
+export function legacyOfficialRecordFilter(tid: ObjectId) {
+    return {
+        contest: tid, status: { $nin: [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED] },
+        contestTeamId: { $exists: false }, virtualAttemptId: { $exists: false }, setRoundId: { $exists: false },
+        setPractice: { $exists: false }, setPracticePretest: { $exists: false }, input: { $exists: false },
+        hackTarget: { $exists: false }, scoreCancellation: { $exists: false },
+    };
 }
 
 /** Direct entry can serve the full statement before the participant visits the problem list. */

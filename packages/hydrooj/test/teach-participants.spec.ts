@@ -304,9 +304,9 @@ const contestRules: Record<string, { hidden?: boolean }> = {
 
 const contestExports = {
     RULES: contestRules,
-    async getAcmGradeRows(doc: { domainId: string }, attendees: ReadonlyMap<number, string>) {
-        calls.push({ model: 'contest.getAcmGradeRows', domainId: doc.domainId });
-        return [[...attendees.keys()]];
+    async getTeachGradeBoard(doc: { domainId: string }, attendees: ReadonlyMap<number, string>) {
+        calls.push({ model: 'contest.getTeachGradeBoard', domainId: doc.domainId });
+        return { rows: [[...attendees.keys()]], pdict: {}, practiceRounds: new Map() };
     },
     async get(nextDomainId: string, id: unknown) {
         calls.push({ model: 'contest.get', domainId: nextDomainId });
@@ -840,7 +840,7 @@ describe('teach participants', () => {
         expect(await rejectionOf(() => read())).to.be.instanceOf(ValidationError);
         customCollaboratorCapabilities = ['view_set', 'view_roster'];
         expect(await rejectionOf(() => read('roster'))).to.be.instanceOf(PermissionError);
-        expect(calls.some((call) => call.model === 'contest.getAcmGradeRows')).to.equal(false);
+        expect(calls.some((call) => call.model === 'contest.getTeachGradeBoard')).to.equal(false);
     });
 
     it('checks grades on each request, limits roster groups to the audience and keeps the default route roster-only', async () => {

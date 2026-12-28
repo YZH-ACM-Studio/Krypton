@@ -62,8 +62,9 @@ import {
     readExamPaperQuotas,
     type ExamJournalEntry,
 } from '../lib/exam-paper';
-import { compareByStatusSort, markStudentDivergence, projectContestStatus, supportsLockedRealtime } from '../lib/contest-scoreboard-live';
-import { hideSetScoreboardTotals, setScoreboardRows, setScoreboardWithCounts, type SetBoardParticipant, type SetScoreboardInputRow } from '../lib/set-scoreboard';
+import { compareByStatusSort, markStudentDivergence, projectContestStatus, sortContestJournal, supportsLockedRealtime } from '../lib/contest-scoreboard-live';
+import { hideSetScoreboardTotals, setScoreboardWithCounts, type SetBoardParticipant, type SetScoreboardInputRow } from '../lib/set-scoreboard';
+import type { ParticipantProblemCounts, ProblemCounts } from '../lib/set-scoreboard-stats';
 import { compareIoiRankKey, formatIoiBoardTime, ioiBoardRankKey, ioiBoardStanding, ioiProblemCellValue, ioiRankKeysTied } from '../lib/contest-ioi-standing';
 import { annotateScoreboardPercentages } from '../lib/scoreboard-score-percentage';
 import bus, { parallelAllSettled } from '../service/bus';
@@ -2079,17 +2080,25 @@ export async function recalcStatus(domainId: string, tid: ObjectId) {
             await contestTeamStatus.recalculateAll(tdoc, (contestDoc, journal) => RULES[contestDoc.rule].stat(contestDoc, journal));
             return [];
         }
-        const tasks = [];
-        for (const tsdoc of tsdocs || []) {
-            if (tdoc.rule === 'exam') {
-                if (tsdoc.journal || tsdoc.paperFinalizedAt || tsdoc.startAt) {
-                    tasks.push(recalculateExamStatus(tdoc, tsdoc));
-                }
-                continue;
+        const isExam = tdoc.rule === 'exam';
+        const recalculate = isExam ? recalculateExamStatus : recalculateIndividualStatus;
+        const statuses = tsdocs.filter((row) => row.journal || (isExam && (row.paperFinalizedAt || row.startAt)));
+        // Keep the write lock through every revision retry, including when another participant's write fails.
+        const results = await Promise.allSettled(statuses.map((row) => recalculate(tdoc, row)));
+        const updated = [];
+        const failures: unknown[] = [];
+        for (const [index, result] of results.entries()) {
+            if (result.status === 'fulfilled') {
+                updated.push(result.value);
+            } else {
+                failures.push(result.reason);
+                logger.error('Legacy status recalculation failed domain=%s contest=%s rule=%s uid=%d error=%o',
+                    domainId, tid, tdoc.rule, statuses[index].uid, result.reason);
             }
-            if (tsdoc.journal) tasks.push(recalculateIndividualStatus(tdoc, tsdoc));
         }
-        return await Promise.all(tasks);
+        if (failures.length === 1) throw failures[0];
+        if (failures.length) throw new AggregateError(failures, `Failed to recalculate ${failures.length} statuses for ${domainId}/${tid}`);
+        return updated;
     });
 
     async function recalculateExamStatus(contestDoc: Tdoc, initialStatus: any) {
@@ -2251,18 +2260,60 @@ export async function getTeamScoreboardEntries(tdoc: Tdoc): Promise<TeamScoreboa
     return contestTeamStatus.mergeScoreboardEntries(tdoc, teams, statuses);
 }
 
-type AcmGradeStatus = Partial<Pick<contestTeamStatus.TeamContestStatusDoc, 'journal' | 'detail' | 'accept' | 'time'>>;
-type AcmGradeParticipant = Pick<SetScoreboardInputRow, 'uid' | 'uname' | 'team' | 'unrank'> & {
+type AcmGradeStatus = Partial<Pick<contestTeamStatus.TeamContestStatusDoc, 'journal' | 'detail' | 'display' | 'accept' | 'time'>>;
+type GradeParticipant = Pick<SetScoreboardInputRow, 'uid' | 'uname' | 'team' | 'unrank'> & {
     status: AcmGradeStatus;
     teamId?: ObjectId;
 };
 
+function legacyAcmGrade(tdoc: Tdoc, { uid, uname, team, unrank, status }: GradeParticipant, locked: boolean): SetBoardParticipant {
+    const participant = team?.memberUids.length === 0 ? '参赛队伍' : uname;
+    const journal = status.journal === undefined ? [] : status.journal;
+    const hasResult = Object.keys(status.detail ?? {}).length > 0 || (locked && Object.keys(status.display ?? {}).length > 0)
+        || (status.accept !== undefined && status.accept !== 0) || (status.time !== undefined && status.time !== 0);
+    const invalidJournal = () => new ValidationError('scores', null, localizedErrorText`${participant} 的旧赛提交日志缺失或无效，无法核对 ACM 成绩。`);
+    if (!Array.isArray(journal) || (locked && hasResult && !journal.length)) throw invalidJournal();
+    const problemStats: ParticipantProblemCounts = new Map(tdoc.pids.map((pid) => [pid, { nAccept: 0, nSubmit: 0 }]));
+    const submissions = new Map<string, contestTeamStatus.TeamContestJournalEntry>();
+    for (const entry of journal) {
+        if (!(entry?.rid instanceof ObjectId) || !Number.isSafeInteger(entry.pid) || !Number.isSafeInteger(entry.status)) throw invalidJournal();
+        const rid = entry.rid.toHexString();
+        if (submissions.has(rid)) throw invalidJournal();
+        submissions.set(rid, entry);
+        const counts = problemStats.get(entry.pid);
+        if (typeof counts !== 'object') continue;
+        counts.nSubmit++;
+        if (entry.status === STATUS.STATUS_ACCEPTED) counts.nAccept = 1;
+    }
+    for (const [pid, item] of Object.entries(status.detail ?? {})) {
+        const entry = item.rid instanceof ObjectId && submissions.get(item.rid.toHexString());
+        if (entry && entry.pid === Number(pid) && entry.status === item.status) continue;
+        if (locked) throw invalidJournal();
+        problemStats.set(Number(pid), 'incomplete');
+    }
+    // The individual unlock keeps journal order within each second. Team scoring breaks ties by RID.
+    const result: AcmGradeStatus = locked ? RULES.acm.stat({ ...tdoc, unlocked: true },
+        team ? sortContestJournal(journal) : _getStatusJournal({ journal: [...journal] })) : status;
+    const empty = !hasResult && !journal.length;
+    const accept = empty ? 0 : result.accept;
+    const time = empty ? 0 : result.time;
+    if (typeof accept !== 'number' || !Number.isSafeInteger(accept) || accept < 0
+        || typeof time !== 'number' || !Number.isFinite(time) || time < 0) {
+        throw new ValidationError('scores', null, localizedErrorText`${participant} 的旧赛通过数或罚时缺失或无效，无法核对 ACM 成绩。`);
+    }
+    const detail = Object.fromEntries(Object.entries(result.detail ?? {}).map(([pid, item]) =>
+        [pid, { ...item, score: item.status === STATUS.STATUS_ACCEPTED ? 1 : 0 }]));
+    return { uid, uname, team, unrank, detail, score: accept, accept, time, problemStats };
+}
+
 /** The teaching route supplies the authorized accounts. Public board filters never determine a teacher's grades. */
-export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, string>, withRoster: boolean) {
-    if (!usesAcmScoring(tdoc)) throw new ValidationError('scores');
+export async function getTeachGradeBoard(tdoc: Tdoc, accounts: ReadonlyMap<number, string>, withRoster: boolean) {
     const configured = storedSetConfigOrNull(tdoc);
+    if (!configured && tdoc.rule !== 'acm') throw new ValidationError('scores');
+    const locked = !configured && isLocked(tdoc);
+    const practiceRounds = new Map<number, ObjectId | null>();
     const partialTeams = new Map<string, { teamId: string; name: string; memberUids: number[]; revision: number }>();
-    let participants: AcmGradeParticipant[];
+    let participants: GradeParticipant[];
     if (getParticipationMode(tdoc) === 'team') {
         const entries = await getTeamScoreboardEntries(tdoc);
         participants = [];
@@ -2270,8 +2321,7 @@ export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, 
             if (!team.active) continue;
             const teamId = team.teamId.toHexString();
             const memberUids = withRoster ? team.memberUids : team.memberUids.filter((uid) => accounts.has(uid));
-            if (!memberUids.length) continue;
-            if (memberUids.length !== team.memberUids.length) {
+            if (memberUids.length && memberUids.length !== team.memberUids.length) {
                 // A changed lineup must invalidate the preview even when the changed member has not attended.
                 if (!Number.isSafeInteger(team.revision)) throw new ValidationError('teamRevision');
                 partialTeams.set(teamId, { teamId, name: team.name, memberUids, revision: team.revision });
@@ -2282,7 +2332,8 @@ export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, 
             });
         }
     } else {
-        const fields = configured ? { uid: 1, unrank: 1 } : { uid: 1, unrank: 1, journal: 1, detail: 1, accept: 1, time: 1 };
+        const fields = configured ? { uid: 1, unrank: 1 }
+            : { uid: 1, unrank: 1, journal: 1, detail: 1, accept: 1, time: 1, ...(locked && { display: 1 }) };
         const statuses = await getMultiStatus(tdoc.domainId, { docId: tdoc.docId, uid: { $in: [...accounts.keys()] }, attend: 1 })
             .project<AcmGradeStatus & { uid: number; unrank?: boolean }>(fields).toArray();
         const byUid = new Map(statuses.map((status) => [status.uid, status]));
@@ -2292,7 +2343,7 @@ export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, 
             return { uid, uname, unrank: isContestUnofficial(status.unrank), status };
         });
     }
-    let scores: SetScoreboardInputRow[];
+    let scores: SetBoardParticipant[];
     if (configured) {
         const { participantKey, readSetScoreboardParticipants } = require('./set-round') as typeof import('./set-round');
         const keys = participants.map(({ uid, teamId }) => participantKey(uid, teamId));
@@ -2300,22 +2351,35 @@ export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, 
         scores = participants.map(({ uid, uname, team, unrank }, index) => {
             const score = results.get(keys[index]);
             if (!score) throw new Error(`set_scoreboard_participant_missing:${keys[index]}`);
+            if (!team) practiceRounds.set(uid, score.setRoundId);
             return { ...score, uid, uname, team, unrank };
         });
     } else {
-        scores = participants.map(({ uid, uname, team, unrank, status }) => {
-            const result = isLocked(tdoc) ? projectContestStatus(RULES.acm, tdoc, status, 'live') : status;
-            const detail = Object.fromEntries(Object.entries(result.detail ?? {}).map(([pid, item]) =>
-                [pid, { ...item, score: item.status === STATUS.STATUS_ACCEPTED ? 1 : 0 }]));
-            return { uid, uname, team, unrank, detail, score: result.accept ?? 0, accept: result.accept ?? 0, time: result.time ?? 0 };
-        });
+        scores = participants.map((participant) => legacyAcmGrade(tdoc, participant, locked));
     }
-    const rows = setScoreboardRows(tdoc.pids, scores, { codePolicy: 'acm' });
-    return rows.map((row) => row.map((cell) => {
-        if (cell.type === 'record') delete cell.raw;
-        const team = cell.team && partialTeams.get(cell.team.teamId);
-        return team ? { ...cell, raw: team.memberUids[0], team } : cell;
-    }));
+    // Absent teams affect the official rank, but not the visible rows or their aggregate counts.
+    for (const score of scores) {
+        if (score.team?.memberUids.length === 0) score.problemStats = new Map();
+    }
+    const pdict: Record<number, Partial<ProblemCounts>> = Object.fromEntries(tdoc.pids.map((pid) => [pid, {}]));
+    const ranked = setScoreboardWithCounts(tdoc.pids, scores, pdict, configured?.settings.codePolicy ?? 'acm', true);
+    const rows = ranked.filter((row) => row[1].team?.memberUids.length !== 0);
+    for (const row of rows) {
+        for (const cell of row) {
+            if (cell.type === 'record') delete cell.raw;
+            const team = cell.team?.teamId && partialTeams.get(cell.team.teamId);
+            if (team) {
+                cell.raw = team.memberUids[0];
+                cell.team = team;
+            }
+        }
+    }
+    return { rows, pdict, practiceRounds };
+}
+
+export async function getAcmGradeRows(tdoc: Tdoc, accounts: ReadonlyMap<number, string>, withRoster: boolean) {
+    if (!usesAcmScoring(tdoc)) throw new ValidationError('scores');
+    return (await getTeachGradeBoard(tdoc, accounts, withRoster)).rows;
 }
 
 function teamScoreboardName(team: ContestTeamDoc, udict: BaseUserDict, showDisplayName: boolean): string {
@@ -2961,6 +3025,7 @@ global.Hydro.model.contest = {
     canShowScoreboardForUser,
     canViewHiddenScoreboard,
     getAcmGradeRows,
+    getTeachGradeBoard,
     getScoreboard,
     getScoreboardStudentNames,
     getTeamScoreboardEntries,

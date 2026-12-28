@@ -114,11 +114,12 @@ export async function loadGrades(payload: TeachWorkbenchPayload, options?: { for
   }
   const path = teachApi.participants(payload.container.type, payload.container.id);
   const acm = usesAcmScoring(payload.container);
+  const scores = acm ? 'acm' : payload.container.setCodePolicy != null ? 'paper' : null;
   let participantsRaw: unknown;
   let boardRaw: unknown;
-  if (acm) {
+  if (scores) {
     // Student standings can be frozen or hide both the totals and the problem columns.
-    participantsRaw = await getJson(`${path}?grades=${accountsOnly ? 'accounts' : 'roster'}&scores=acm`, LOAD_FAILED);
+    participantsRaw = await getJson(`${path}?grades=${accountsOnly ? 'accounts' : 'roster'}&scores=${scores}`, LOAD_FAILED);
     boardRaw = participantsRaw;
   } else {
     const scoreboard = payload.container.links.scoreboard;
@@ -129,10 +130,13 @@ export async function loadGrades(payload: TeachWorkbenchPayload, options?: { for
   const groups = uniqueGroups(participants.groups);
   const board = parseScoreboard(boardRaw);
   const team = payload.container.participationMode === 'team';
-  if (acm && (board.columns.length !== paper.items.length || board.columns.some((column, i) => column.docId !== paper.items[i].docId))) {
+  if (scores && (board.columns.length !== paper.items.length || board.columns.some((column, i) => column.docId !== paper.items[i].docId))) {
     throw new TypeError('题目已变化，请重新打开成绩页。');
   }
-  if (acm && board.rows.some((row) => (row.teamName !== null) !== team)) throw new TypeError('参赛方式已变化，请重新打开成绩页。');
+  if (scores && (!isRecord(boardRaw) || boardRaw.participationMode !== payload.container.participationMode
+    || board.rows.some((row) => (row.teamName !== null) !== team))) {
+    throw new TypeError('参赛方式已变化，请重新打开成绩页。');
+  }
   if (accountsOnly && (groups.length || participants.participants.some((p) => !p.attended || p.studentId || p.realName || p.groupIds.length))) {
     throw new TypeError('成绩包含未授权的花名册信息。');
   }

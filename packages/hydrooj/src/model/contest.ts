@@ -277,6 +277,7 @@ export function hasParticipantScope(tdoc: Tdoc): boolean {
 export interface ContestEditOptions {
     actor?: User;
     confirmedPaperCorrection?: boolean;
+    confirmedMidExamAppend?: boolean;
     expectedParticipationRevision?: number;
     teamModeClearConfirmation?: string;
     now?: Date;
@@ -1347,7 +1348,14 @@ function editsPaperStructure(patch: Partial<Tdoc>) {
     return !!(patch.pids || patch.beginAt || patch.endAt || patch.duration !== undefined);
 }
 
-async function rejectStartedStructureChange(domainId: string, tid: ObjectId, current: Tdoc, $set: Partial<Tdoc>, confirmedCorrection: boolean) {
+async function rejectStartedStructureChange(
+    domainId: string,
+    tid: ObjectId,
+    current: Tdoc,
+    $set: Partial<Tdoc>,
+    confirmedCorrection: boolean,
+    confirmedMidExamAppend = false,
+) {
     if (editsPaperStructure($set)) await checkLegacyPaperEdit(current, $set);
     const started = await db.collection('contest.rounds').countDocuments({ domainId, tid });
     if (started === 0) return;
@@ -1364,7 +1372,23 @@ async function rejectStartedStructureChange(domainId: string, tid: ObjectId, cur
         throw new ValidationError('endAt', null, localizedErrorText`已经有人开始作答，不能缩短截止时间。`);
     }
     const withdrawal = confirmedCorrection && current.pids.some((pid) => $set.setPoints?.[pid]?.excluded && !current.setPoints?.[pid]?.excluded);
-    if ($set.pids && JSON.stringify(current.pids ?? []) !== JSON.stringify($set.pids) && !withdrawal) {
+    const validMidExamAppend = Boolean(
+        confirmedMidExamAppend
+        && Array.isArray($set.pids)
+        && $set.pids.length > (current.pids?.length ?? 0)
+        && new Set($set.pids).size === $set.pids.length
+        && (current.pids ?? []).every((pid, idx) => $set.pids![idx] === pid)
+        && (!current.setPoints || !$set.setPoints || current.pids.every((pid) => {
+            const prev = current.setPoints?.[pid];
+            const next = $set.setPoints?.[pid];
+            if (!prev) return true;
+            return Boolean(next)
+                && next.points === prev.points
+                && next.rawMax === prev.rawMax
+                && Boolean(next.excluded) === Boolean(prev.excluded);
+        })),
+    );
+    if ($set.pids && JSON.stringify(current.pids ?? []) !== JSON.stringify($set.pids) && !withdrawal && !validMidExamAppend) {
         throw new ValidationError('pids', null, localizedErrorText`已经有人开始作答，不能再改题目。`);
     }
     if (!$set.setConfig) return;
@@ -1394,7 +1418,14 @@ async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<T
     if ($set.rule && $set.rule !== 'contest' && !RULES[$set.rule]) throw new ValidationError('rule');
     const current = await document.get(domainId, document.TYPE_CONTEST, tid);
     if (!current) throw new ContestNotFoundError(domainId, tid);
-    await rejectStartedStructureChange(domainId, tid, current, $set, options.confirmedPaperCorrection === true);
+    await rejectStartedStructureChange(
+        domainId,
+        tid,
+        current,
+        $set,
+        options.confirmedPaperCorrection === true,
+        options.confirmedMidExamAppend === true,
+    );
     const previousMode = getParticipationMode(current);
     const next = normalizeParticipationConfig({ ...current, ...$set });
     const nextMode = getParticipationMode(next);

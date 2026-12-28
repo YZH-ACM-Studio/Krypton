@@ -1095,3 +1095,446 @@ it('retries unfinished legacy paper work after reload without requiring another 
   expect(new URLSearchParams(posts[0].body).get('paperEdit')).toContain('"version":"before"');
   expect(unsavedNotice()).toHaveTextContent(ZERO_CHANGES);
 });
+
+describe('mid-exam fixed problem append in compose page (ADD.1)', () => {
+  function configuredLabExamData(options: {
+    linkedToExamEvent: boolean;
+    startedCount?: number;
+    eligible?: boolean;
+    blockedReason?: string | null;
+    batches?: Array<Record<string, unknown>>;
+    pendingBatch?: Record<string, unknown> | null;
+  }): Record<string, unknown> {
+    const startedCount = options.startedCount ?? 3;
+    const raw: Record<string, unknown> = {
+      container: {
+        ...container({
+          type: 'exam',
+          id: EXAM_ID,
+          rule: 'contest',
+          title: '机房期中考试',
+          status: 'running',
+        }),
+        setPublication: 'published',
+        setPurpose: 'exam',
+        setCodePolicy: 'highest',
+        setSummary: '已发布考试',
+      },
+      paper: {
+        revision: 2,
+        target: 100,
+        problems: [
+          paperProblem(PROGRAM_DOC, 'P0101', '走迷宫', 'programming', 100),
+        ],
+        stages: null,
+        examPaperQuotas: null,
+      },
+      examStartedCount: startedCount,
+      midExamAppend: {
+        linkedToExamEvent: options.linkedToExamEvent,
+        startedRoundCount: startedCount,
+        revision: 2,
+        eligible: options.eligible ?? options.linkedToExamEvent,
+        blockedReason: options.blockedReason ?? (options.linkedToExamEvent ? null : '只有关联了机房考试活动的题目集才允许在开卷后追加固定题。'),
+        batches: options.batches ?? [],
+        pendingBatch: options.pendingBatch ?? null,
+      },
+      knowledgeOptions: [{ id: 'graph', mapId: 'algo', label: '算法知识图谱 / 图论' }],
+      canCreateObjective: true,
+    };
+    parseTeachComposePayload(raw);
+    return raw;
+  }
+
+  it('hides mid-exam append entry when exam is NOT linked to a lab exam event (A61)', async () => {
+    renderCompose(configuredLabExamData({ linkedToExamEvent: false, startedCount: 3 }));
+    expect(await screen.findByText('机房期中考试')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '考中追加固定题' })).toBeNull();
+    // Physical removal is still disabled after students started, while 剔除 remains available
+    expect(screen.getByRole('button', { name: '移出 P0101' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '剔除' })).toBeEnabled();
+  });
+
+  it('shows blocked warning and hides trigger when after-deadline open blocks mid-exam append (A61/§3.3)', async () => {
+    renderCompose(configuredLabExamData({
+      linkedToExamEvent: true,
+      startedCount: 3,
+      eligible: false,
+      blockedReason: '本场已达到全场统一截止后开放条件，不能再通过考中追加题目重新开放作答。',
+    }));
+    expect(await screen.findByText(/本场已达到全场统一截止后开放条件/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '考中追加固定题' })).toBeNull();
+  });
+
+  it('previews, confirms, preserves exact batchId across failed apply retry on /d/:domainId, and appends fixed problem cleanly (A63/A64/A65/X18)', async () => {
+    // Run under explicit path domain /d/cs101/
+    const savedLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...savedLocation,
+        pathname: `/d/cs101/teach/exam/${EXAM_ID}/compose`,
+      },
+    });
+
+    const appendCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let applyAttempts = 0;
+    const baseFetch = window.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      const rawBody = await requestBody(input, init);
+      if (url.pathname === '/d/cs101/teach-api/knowledge-tree' && method === 'GET') {
+        return jsonResponse(knowledgeTree());
+      }
+      if (url.pathname === '/d/cs101/teach-api/bank' && method === 'GET') {
+        return jsonResponse(bankPage([programmingBankItem()], 1));
+      }
+      if (url.pathname === `/d/cs101/teach/exam/${EXAM_ID}/mid-exam-append/preview` && method === 'POST') {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        appendCalls.push({ path: url.pathname, body: parsed });
+        return jsonResponse({
+          ok: true,
+          preview: {
+            eligible: true,
+            revision: 2,
+            fingerprint: 'fp-lab-append-1',
+            items: [{ pid: ADDED_DOC, kind: 'programming', rawMax: 100, points: 10 }],
+            addedPoints: 10,
+            answeringCount: 2,
+            closedSupplementableCount: 1,
+            forcedSkippedCount: 1,
+            lockedSkippedCount: 0,
+            totalExistingParticipants: 4,
+            maxScoreChanges: ['100 → 110'],
+            newPaperMaxBefore: 100,
+            newPaperMaxAfter: 110,
+            passScore: 60,
+          },
+        });
+      }
+      if (url.pathname === `/d/cs101/teach/exam/${EXAM_ID}/mid-exam-append` && method === 'POST') {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        appendCalls.push({ path: url.pathname, body: parsed });
+        applyAttempts += 1;
+        if (applyAttempts === 1) {
+          return jsonResponse({
+            error: {
+              name: 'SystemError',
+              errorCode: 'system',
+              code: 500,
+              status: 500,
+              params: [],
+              message: '服务端临时超时，请按原批次重试。',
+            },
+          }, 500);
+        }
+        return jsonResponse({
+          ok: true,
+          idempotentReplay: true,
+          resumed: true,
+          revision: 3,
+          batch: {
+            batchId: String(parsed.batchId),
+            order: 1,
+            addedAt: '2026-10-17T02:20:00.000Z',
+            pids: [ADDED_DOC],
+            items: [{ pid: ADDED_DOC, points: 10 }],
+            completedAt: '2026-10-17T02:20:01.000Z',
+            affectedRoundCount: 3,
+            supplementRoundCount: 1,
+            skippedForcedCount: 1,
+            paperVersion: 'pv-append-1',
+          },
+        });
+      }
+      return baseFetch(input, init);
+    }));
+
+    const { user } = renderCompose(configuredLabExamData({ linkedToExamEvent: true, startedCount: 3 }));
+    expect(await screen.findByText('机房期中考试')).toBeInTheDocument();
+
+    // Existing problem cannot be physically removed, only excluded
+    expect(screen.getByRole('button', { name: '移出 P0101' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '剔除' })).toBeEnabled();
+
+    // Enter dedicated mid-exam append mode
+    await user.click(screen.getByRole('button', { name: '考中追加固定题' }));
+    expect(await screen.findByText('本次考中追加固定题（全场追加）')).toBeInTheDocument();
+
+    // Stage P0011 from bank and set points = 10
+    await openBankItem(user, ADDED_PID);
+    await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
+    const scoreInput = await screen.findByRole('spinbutton', { name: `${ADDED_PID} 追加分值` });
+    await user.clear(scoreInput);
+    await user.type(scoreInput, '10');
+
+    // Preview & confirm
+    await user.click(screen.getByRole('button', { name: '预览影响并确认追加' }));
+    const dialog = await screen.findByRole('dialog', { name: '确认全场追加固定题？' });
+    expect(within(dialog).getByText(/正在作答学生：2 人/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/主动已交卷学生：1 人/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/强制交卷跳过：1 人/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/100 → 110/)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: '确认全场追加' }));
+
+    // First apply fails -> staged item & batchId MUST be preserved for idempotent retry
+    expect(await screen.findByText('服务端临时超时，请按原批次重试。')).toBeInTheDocument();
+    const retryBtn = screen.getByRole('button', { name: '按原批次重试追加' });
+    expect(retryBtn).toBeEnabled();
+
+    // Retry sends EXACT same batchId to /d/cs101/...
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(screen.queryByText('本次考中追加固定题（全场追加）')).toBeNull();
+    });
+
+    const previewCall = appendCalls.find((c) => c.path.endsWith('/mid-exam-append/preview'));
+    const applyCalls = appendCalls.filter((c) => c.path.endsWith('/mid-exam-append'));
+    expect(previewCall?.path).toBe(`/d/cs101/teach/exam/${EXAM_ID}/mid-exam-append/preview`);
+    expect(applyCalls).toHaveLength(2);
+    expect(applyCalls[0]?.path).toBe(`/d/cs101/teach/exam/${EXAM_ID}/mid-exam-append`);
+    expect(applyCalls[1]?.path).toBe(`/d/cs101/teach/exam/${EXAM_ID}/mid-exam-append`);
+    expect(typeof applyCalls[0]?.body.batchId).toBe('string');
+    expect(applyCalls[1]?.body.batchId).toBe(applyCalls[0]?.body.batchId);
+
+    // Appended problem is now in the paper with the 考中追加 badge (and toolbar shows 共 2 道 · 满分 110)
+    const paper = screen.getByRole('region', { name: '试卷' });
+    expect(within(paper).getByText('图的遍历')).toBeInTheDocument();
+    expect(within(paper).getByText('考中追加', { exact: true })).toBeInTheDocument();
+    expect(screen.getByText('共 2 道 · 满分 110')).toBeInTheDocument();
+  });
+
+  it('resumes an interrupted pendingBatch after page reload with its original batchId and syncs paper state and revision (X18)', async () => {
+    const resumeCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const baseFetch = window.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      const rawBody = await requestBody(input, init);
+      if (url.pathname === '/teach-api/bank' && method === 'GET') {
+        return jsonResponse(bankPage([singleBankItem()], 1));
+      }
+      if (url.pathname === `/teach/exam/${EXAM_ID}/mid-exam-append/preview` && method === 'POST') {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        resumeCalls.push({ path: url.pathname, body: parsed });
+        return jsonResponse({
+          ok: true,
+          preview: {
+            eligible: true,
+            revision: 3,
+            fingerprint: 'fp-after-resume-1',
+            items: [{ pid: SINGLE_DOC, kind: 'single', rawMax: 100, points: 2 }],
+            addedPoints: 2,
+            answeringCount: 3,
+            closedSupplementableCount: 0,
+            forcedSkippedCount: 0,
+            lockedSkippedCount: 0,
+            totalExistingParticipants: 3,
+            maxScoreChanges: ['110 → 112'],
+            newPaperMaxBefore: 110,
+            newPaperMaxAfter: 112,
+            passScore: 60,
+          },
+        });
+      }
+      if (url.pathname === `/teach/exam/${EXAM_ID}/mid-exam-append` && method === 'POST') {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        resumeCalls.push({ path: url.pathname, body: parsed });
+        return jsonResponse({
+          ok: true,
+          idempotentReplay: true,
+          resumed: true,
+          revision: 3,
+          batch: {
+            batchId: 'interrupted-batch-42',
+            order: 1,
+            addedAt: '2026-10-17T02:15:00.000Z',
+            pids: [ADDED_DOC],
+            items: [{ pid: ADDED_DOC, points: 10 }],
+            problems: [{
+              docId: ADDED_DOC,
+              pid: ADDED_PID,
+              title: '图的遍历',
+              kind: 'programming',
+              score: 10,
+              rawMax: 100,
+              hidden: false,
+            }],
+            completedAt: '2026-10-17T02:25:00.000Z',
+            affectedRoundCount: 3,
+            supplementRoundCount: 1,
+            skippedForcedCount: 0,
+            paperVersion: 'pv-resumed-1',
+          },
+        });
+      }
+      return baseFetch(input, init);
+    }));
+
+    const pendingBatch = {
+      batchId: 'interrupted-batch-42',
+      order: 1,
+      addedAt: '2026-10-17T02:15:00.000Z',
+      pids: [ADDED_DOC],
+      items: [{ pid: ADDED_DOC, points: 10 }],
+      completedAt: null,
+      affectedRoundCount: 0,
+      supplementRoundCount: 0,
+      skippedForcedCount: 0,
+      paperVersion: 'pv-resumed-1',
+    };
+    const { user } = renderCompose(configuredLabExamData({
+      linkedToExamEvent: true,
+      startedCount: 3,
+      batches: [pendingBatch],
+      pendingBatch,
+    }));
+
+    const resumeBtn = await screen.findByRole('button', { name: '继续完成中断批次' });
+    await user.click(resumeBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '继续完成中断批次' })).toBeNull();
+    });
+    expect(resumeCalls).toHaveLength(1);
+    expect(resumeCalls[0]?.body.batchId).toBe('interrupted-batch-42');
+    expect(resumeCalls[0]?.body.items).toEqual([{ pid: ADDED_DOC, points: 10 }]);
+
+    // Resumed problem MUST be synced into state.current and toolbar total updated!
+    const paper = screen.getByRole('region', { name: '试卷' });
+    expect(within(paper).getByText('图的遍历')).toBeInTheDocument();
+    expect(within(paper).getByText('考中追加', { exact: true })).toBeInTheDocument();
+    expect(screen.getByText('共 2 道 · 满分 110')).toBeInTheDocument();
+
+    // Subsequent append must send the updated revision (3, not stale 2)
+    await user.click(screen.getByRole('button', { name: '考中追加固定题' }));
+    await openBankItem(user, SINGLE_PID);
+    await user.click(screen.getByRole('button', { name: `加入 ${SINGLE_PID}` }));
+    await user.click(screen.getByRole('button', { name: '预览影响并确认追加' }));
+    await screen.findByRole('dialog', { name: '确认全场追加固定题？' });
+    const nextPreview = resumeCalls.find((call) => call.path.endsWith('/preview'));
+    expect(nextPreview?.body.expectedRevision).toBe(3);
+  });
+
+  it('syncs paper items and revision when mid-exam appending on a locked running configured ACM exam (ADD.1 P0)', async () => {
+    const acmCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const baseFetch = window.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      const rawBody = await requestBody(input, init);
+      if (url.pathname === '/teach-api/bank' && method === 'GET') {
+        return jsonResponse(bankPage([programmingBankItem(), singleBankItem()], 1));
+      }
+      if (url.pathname === `/teach/exam/${EXAM_ID}/mid-exam-append/preview` && method === 'POST') {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        acmCalls.push({ path: url.pathname, body: parsed });
+        return jsonResponse({
+          ok: true,
+          preview: {
+            eligible: true,
+            revision: Number(parsed.expectedRevision),
+            fingerprint: `fp-acm-${String(parsed.expectedRevision)}`,
+            items: [{ pid: ADDED_DOC, kind: 'programming', rawMax: 100, points: 100 }],
+            addedPoints: null,
+            answeringCount: 2,
+            closedSupplementableCount: 0,
+            forcedSkippedCount: 0,
+            lockedSkippedCount: 0,
+            totalExistingParticipants: 2,
+            maxScoreChanges: [],
+            newPaperMaxBefore: null,
+            newPaperMaxAfter: null,
+            passScore: null,
+          },
+        });
+      }
+      if (url.pathname === `/teach/exam/${EXAM_ID}/mid-exam-append` && method === 'POST') {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        acmCalls.push({ path: url.pathname, body: parsed });
+        return jsonResponse({
+          ok: true,
+          idempotentReplay: false,
+          resumed: false,
+          revision: 3,
+          batch: {
+            batchId: String(parsed.batchId),
+            order: 1,
+            addedAt: '2026-10-17T02:20:00.000Z',
+            pids: [ADDED_DOC],
+            items: [{ pid: ADDED_DOC }],
+            completedAt: '2026-10-17T02:20:01.000Z',
+            affectedRoundCount: 2,
+            supplementRoundCount: 0,
+            skippedForcedCount: 0,
+            paperVersion: 'pv-acm-1',
+          },
+        });
+      }
+      return baseFetch(input, init);
+    }));
+
+    const acmData: Record<string, unknown> = {
+      container: {
+        ...container({
+          type: 'exam',
+          id: EXAM_ID,
+          rule: 'contest',
+          title: '机房 ACM 考试',
+          status: 'running',
+        }),
+        setPublication: 'published',
+        setPurpose: 'exam',
+        setCodePolicy: 'acm',
+        setSummary: '已发布 ACM 考试',
+      },
+      paper: {
+        hintRevision: 2,
+        problems: [paperProblem(PROGRAM_DOC, 'P0101', '走迷宫', 'programming', null)],
+        stages: null,
+        examPaperQuotas: null,
+      },
+      examStartedCount: 2,
+      midExamAppend: {
+        linkedToExamEvent: true,
+        startedRoundCount: 2,
+        revision: 2,
+        eligible: true,
+        blockedReason: null,
+        batches: [],
+        pendingBatch: null,
+      },
+      knowledgeOptions: [{ id: 'graph', mapId: 'algo', label: '算法知识图谱 / 图论' }],
+      canCreateObjective: true,
+    };
+    parseTeachComposePayload(acmData);
+
+    const { user } = renderCompose(acmData);
+    expect(await screen.findByText('机房 ACM 考试')).toBeInTheDocument();
+    // Do NOT click unlock! state.locked is true for running ACM exams!
+    await user.click(screen.getByRole('button', { name: '考中追加固定题' }));
+    await openBankItem(user, ADDED_PID);
+    await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
+    await user.click(screen.getByRole('button', { name: '预览影响并确认追加' }));
+    const dialog = await screen.findByRole('dialog', { name: '确认全场追加固定题？' });
+    await user.click(within(dialog).getByRole('button', { name: '确认全场追加' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText('本次考中追加固定题（全场追加）')).toBeNull();
+    });
+
+    // Must NOT be silently dropped by composeReducer while state.locked === true!
+    const paper = screen.getByRole('region', { name: '试卷' });
+    expect(within(paper).getByText('图的遍历')).toBeInTheDocument();
+    expect(within(paper).getByText('考中追加', { exact: true })).toBeInTheDocument();
+
+    // Second append must send updated expectedRevision: 3 (not stale 2)
+    await user.click(screen.getByRole('button', { name: '考中追加固定题' }));
+    await user.click(await screen.findByRole('button', { name: `加入 ${SINGLE_PID}` }));
+    await user.click(screen.getByRole('button', { name: '预览影响并确认追加' }));
+    await screen.findByRole('dialog', { name: '确认全场追加固定题？' });
+    const previews = acmCalls.filter((c) => c.path.endsWith('/preview'));
+    expect(previews.map((c) => c.body.expectedRevision)).toEqual([2, 3]);
+  });
+});

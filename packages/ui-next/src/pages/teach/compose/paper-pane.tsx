@@ -61,14 +61,31 @@ function targetSummary(paper: PaperState, hasMixedPool: boolean): string {
   return `${label}，${min === max ? '已达到目标' : '目标在抽卷满分范围内'}`;
 }
 
+export interface MidExamAppendStagedProps {
+  items: readonly PaperItem[];
+  scored: boolean;
+  pendingBatchId: string | null;
+  busy: boolean;
+  error: string | null;
+  onSetScore: (docId: number, score: number) => void;
+  onRemove: (docId: number) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+  onDismissError: () => void;
+}
+
 export function PaperPane({
   state,
   dispatch,
   drawModeLocked = false,
+  midExamStarted = false,
+  midExamAppendStaged,
 }: {
   state: ComposeState;
   dispatch: (action: ComposeAction) => void;
   drawModeLocked?: boolean;
+  midExamStarted?: boolean;
+  midExamAppendStaged?: MidExamAppendStagedProps;
 }): JSX.Element {
   const paper = state.current;
   const hint = footerHint(paper);
@@ -138,12 +155,13 @@ export function PaperPane({
           {paper.draw && paper.pools?.some((pool) => !pool.name.trim()) ? (
             <Alert tone="warning">请给每个随机池填写名称。</Alert>
           ) : null}
+          {midExamAppendStaged ? <MidExamAppendStagedPanel staged={midExamAppendStaged} /> : null}
           {paperIsGrouped(paper) ? (
-            <GroupedPaper state={state} dispatch={dispatch} drawModeLocked={drawModeLocked} />
+            <GroupedPaper state={state} dispatch={dispatch} drawModeLocked={drawModeLocked} midExamStarted={midExamStarted} />
           ) : paper.type === 'practice' && (paper.stages?.length ?? 0) > 1 ? (
             <PracticeStages state={state} dispatch={dispatch} />
           ) : (
-            <FlatPaper state={state} dispatch={dispatch} />
+            <FlatPaper state={state} dispatch={dispatch} midExamStarted={midExamStarted} />
           )}
           {hint ? <p className="text-center text-xs text-fg-subtle">{hint}</p> : null}
         </div>
@@ -152,14 +170,95 @@ export function PaperPane({
   );
 }
 
+function MidExamAppendStagedPanel({ staged }: { staged: MidExamAppendStagedProps }): JSX.Element {
+  const addedScore = staged.scored
+    ? roundPaperPoints(staged.items.reduce((sum, item) => sum + (typeof item.score === 'number' ? item.score : 0), 0))
+    : null;
+  return (
+    <Panel flush>
+      <div className={HEADER_CLASS}>
+        <span className="font-medium">本次考中追加固定题（全场追加）</span>
+        <Badge tone="info" size="sm">{`已选 ${staged.items.length} 题`}</Badge>
+        {addedScore !== null && staged.items.length > 0 ? <span>{`新增 ${addedScore} 分`}</span> : null}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          <Button type="button" variant="ghost" size="sm" disabled={staged.busy} onClick={staged.onCancel}>
+            退出追加
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            disabled={staged.items.length === 0 || staged.busy}
+            loading={staged.busy}
+            onClick={staged.onCommit}
+          >
+            {staged.pendingBatchId ? '按原批次重试追加' : '预览影响并确认追加'}
+          </Button>
+        </div>
+      </div>
+      <div className="flex flex-col gap-3 px-4 py-3">
+        <p className="text-xs text-fg-muted">
+          新增题目将固定追加到全卷末尾，已开卷学生原地收到，主动已交卷学生可单独补答新题，强制交卷学生不参与。
+        </p>
+        {staged.error ? (
+          <Alert tone="danger" onDismiss={staged.onDismissError}>{staged.error}</Alert>
+        ) : null}
+        {staged.items.length === 0 ? (
+          <EmptyState
+            compact
+            title="还没有待追加的固定题"
+            description="从左侧题库点击「+」或拖入要全场追加的固定题。"
+          />
+        ) : (
+          <div className="divide-y divide-line-subtle rounded-md border border-line-subtle">
+            {staged.items.map((item) => (
+              <div key={item.docId} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
+                <span className="shrink-0 font-mono text-xs text-fg-subtle">{item.pid}</span>
+                <span className="min-w-0 flex-1 basis-28 truncate text-sm">{item.title}</span>
+                <Badge variant="outline" size="sm" className="shrink-0">{kindLabel(item.kind)}</Badge>
+                {staged.scored ? (
+                  <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                    <CommitNumber
+                      label={`${item.pid} 追加分值`}
+                      value={typeof item.score === 'number' ? item.score : null}
+                      live
+                      disabled={staged.busy}
+                      allow={validPaperPoints}
+                      onCommit={(score) => staged.onSetScore(item.docId, score)}
+                    />
+                    <span className="text-sm text-fg-muted">分</span>
+                  </span>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  aria-label={`取消追加 ${item.pid}`}
+                  disabled={staged.busy}
+                  onClick={() => staged.onRemove(item.docId)}
+                >
+                  <X />
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
 function GroupedPaper({
   state,
   dispatch,
   drawModeLocked,
+  midExamStarted = false,
 }: {
   state: ComposeState;
   dispatch: (action: ComposeAction) => void;
   drawModeLocked: boolean;
+  midExamStarted?: boolean;
 }): JSX.Element {
   const paper = state.current;
   const allowed = paperAllowedKinds(paper);
@@ -184,9 +283,11 @@ function GroupedPaper({
           <span className="text-sm text-fg-muted">
             {paper.pools?.length ? '新题默认加入固定题区。可拖动或选择区域移题，移入已有随机池时沿用该池分值。' : '请先在对应题型下新建随机池，再将同分的等价题移入。'}
           </span>
-          <Button type="button" variant="secondary" size="sm" disabled={state.locked} onClick={() => dispatch({ type: 'createPool', kind: active })}>
-            <Plus />新建随机池
-          </Button>
+          {!midExamStarted ? (
+            <Button type="button" variant="secondary" size="sm" disabled={state.locked} onClick={() => dispatch({ type: 'createPool', kind: active })}>
+              <Plus />新建随机池
+            </Button>
+          ) : null}
         </div>
       ) : legacy ? (
         <Alert
@@ -215,7 +316,7 @@ function GroupedPaper({
           poolId={named ? pool?.id ?? null : undefined}
         >
           {pool ? (
-            <PoolHeader pool={pool} items={sectionItems} rounds={paper.drawRounds ?? 1} locked={state.locked} dispatch={dispatch} />
+            <PoolHeader pool={pool} items={sectionItems} rounds={paper.drawRounds ?? 1} locked={state.locked} midExamStarted={midExamStarted} dispatch={dispatch} />
           ) : paperIsScored(paper) && (sectionItems.length > 0 || paper.draw) ? (
             <GroupHeader paper={paper} kind={active} items={sectionItems} locked={state.locked} dispatch={dispatch} />
           ) : null}
@@ -235,6 +336,7 @@ function GroupedPaper({
               allowCorrection={paper.revision !== undefined}
               showKind={false}
               locked={state.locked}
+              midExamStarted={midExamStarted}
               dispatch={dispatch}
             />
           )}
@@ -247,9 +349,11 @@ function GroupedPaper({
 function FlatPaper({
   state,
   dispatch,
+  midExamStarted = false,
 }: {
   state: ComposeState;
   dispatch: (action: ComposeAction) => void;
+  midExamStarted?: boolean;
 }): JSX.Element {
   const paper = state.current;
   const scored = paperIsScored(paper);
@@ -265,6 +369,7 @@ function FlatPaper({
           allowCorrection={paper.revision !== undefined}
           showKind
           locked={state.locked}
+          midExamStarted={midExamStarted}
           dispatch={dispatch}
         />
       )}
@@ -402,11 +507,12 @@ function GroupHeader({
   );
 }
 
-function PoolHeader({ pool, items, rounds, locked, dispatch }: {
+function PoolHeader({ pool, items, rounds, locked, midExamStarted = false, dispatch }: {
   pool: SetDrawPool;
   items: readonly PaperItem[];
   rounds: number;
   locked: boolean;
+  midExamStarted?: boolean;
   dispatch: (action: ComposeAction) => void;
 }) {
   const first = items[0];
@@ -461,17 +567,19 @@ function PoolHeader({ pool, items, rounds, locked, dispatch }: {
         </span>
       ) : null}
       <span>{`小计 ${subtotal} 分`}</span>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className="ml-auto"
-        disabled={locked}
-        aria-label={`移除随机池 ${name}`}
-        onClick={() => { void remove(); }}
-      >
-        移除随机池
-      </Button>
+      {!midExamStarted ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="ml-auto"
+          disabled={locked}
+          aria-label={`移除随机池 ${name}`}
+          onClick={() => { void remove(); }}
+        >
+          移除随机池
+        </Button>
+      ) : null}
     </div>
   );
 }
@@ -502,6 +610,7 @@ function ProblemList({
   allowCorrection = false,
   showKind,
   locked,
+  midExamStarted = false,
   dispatch,
 }: {
   paper?: PaperState;
@@ -512,6 +621,7 @@ function ProblemList({
   allowCorrection?: boolean;
   showKind: boolean;
   locked: boolean;
+  midExamStarted?: boolean;
   dispatch: (action: ComposeAction) => void;
 }): JSX.Element {
   const ids = items.map(paperDragId);
@@ -529,6 +639,7 @@ function ProblemList({
             allowCorrection={allowCorrection}
             showKind={showKind && item.kind !== 'programming'}
             locked={locked}
+            midExamStarted={midExamStarted}
             dispatch={dispatch}
           />
         ))}
@@ -546,6 +657,7 @@ function ProblemRow({
   allowCorrection = false,
   showKind,
   locked,
+  midExamStarted = false,
   dispatch,
 }: {
   paper?: PaperState;
@@ -556,12 +668,14 @@ function ProblemRow({
   allowCorrection?: boolean;
   showKind: boolean;
   locked: boolean;
+  midExamStarted?: boolean;
   dispatch: (action: ComposeAction) => void;
 }): JSX.Element {
+  const structureLocked = locked || midExamStarted;
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition } = useSortable({
     id: paperDragId(item),
     data: { from: 'paper', docId: item.docId, stageId: item.stageId },
-    disabled: locked,
+    disabled: structureLocked,
   });
   const choices = paper?.pools?.filter((option) => option.kind === item.kind) ?? [];
   return (
@@ -570,7 +684,7 @@ function ProblemRow({
       style={{ transform: CSS.Transform.toString(transform), transition }}
       className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5"
     >
-      {locked ? null : (
+      {structureLocked ? null : (
         <Button
           type="button"
           variant="ghost"
@@ -592,7 +706,7 @@ function ProblemRow({
           ariaLabel={`${item.pid} 所属区域`}
           size="sm"
           className="w-32"
-          disabled={locked}
+          disabled={structureLocked}
           value={pool ? `pool:${pool.id}` : 'fixed'}
           options={[
             { value: 'fixed', label: '固定题区' },
@@ -602,6 +716,7 @@ function ProblemRow({
         />
       ) : null}
       {paper?.hintEditor ? <PaperHintSelect item={item} locked={locked} dispatch={dispatch} /> : null}
+      {item.appendedBatchOrder !== undefined ? <Badge tone="info" size="sm">考中追加</Badge> : null}
       {item.excluded ? <Badge tone="warning" size="sm">已剔除</Badge> : null}
       {showKind ? <Badge variant="outline" size="sm" className="shrink-0">{kindLabel(item.kind)}</Badge> : null}
       {scored ? (
@@ -667,7 +782,7 @@ function ProblemRow({
         size="sm"
         iconOnly
         aria-label={`移出 ${item.pid}`}
-        disabled={locked}
+        disabled={structureLocked}
         onClick={() => dispatch({ type: 'remove', docId: item.docId, ...(item.stageId === null ? {} : { stageId: item.stageId }) })}
       >
         <X />

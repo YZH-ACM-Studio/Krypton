@@ -56,7 +56,7 @@ export type ComposeAction =
   | { type: 'select'; docId: number; on: boolean }
   | { type: 'clearSelection' }
   | { type: 'discard' }
-  | { type: 'saved'; paper: PaperState };
+  | { type: 'saved'; paper: PaperState; serverSync?: true };
 
 function initialActiveKind(paper: PaperState): ProblemKind | null {
   if (!paperIsGrouped(paper)) return null;
@@ -103,7 +103,12 @@ function selectDoc(state: ComposeState, docId: number, on: boolean): ComposeStat
 }
 
 export function composeReducer(state: ComposeState, action: ComposeAction): ComposeState {
-  if (state.locked && action.type !== 'setActiveKind' && action.type !== 'unlock' && action.type !== 'select' && action.type !== 'clearSelection') {
+  const allowLocked = action.type === 'setActiveKind'
+    || action.type === 'unlock'
+    || action.type === 'select'
+    || action.type === 'clearSelection'
+    || (action.type === 'saved' && action.serverSync === true);
+  if (state.locked && !allowLocked) {
     return state;
   }
   switch (action.type) {

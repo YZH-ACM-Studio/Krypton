@@ -142,7 +142,16 @@ export interface SetWorkspace {
         canRetake: boolean;
         invitationRequired?: boolean;
     };
-    officialRound?: { id: string; roundNo: number; startedAt: string; closedAt: string | null } | null;
+    paperVersion?: string;
+    officialRound?: {
+        id: string;
+        roundNo: number;
+        scoreLocked?: true;
+        startedAt: string;
+        closedAt: string | null;
+        paperVersion?: string;
+        supplementPids?: number[];
+    } | null;
     examJournalAfter?: string;
     urls: {
         back: string | null;
@@ -202,6 +211,7 @@ export interface SetWorkspaceInput {
     drafts: Map<number, DraftFacts>;
     journal: Map<number, JournalFacts>;
     paperFacts: SetWorkspace['paper'];
+    paperVersion?: string | null;
     officialRound?: {
         id: string;
         roundNo: number;
@@ -210,6 +220,8 @@ export interface SetWorkspaceInput {
         closedAt: Date | null;
         effectiveDeadlineAt?: Date | null;
         hasPendingSupplement?: true;
+        paperVersion?: string;
+        supplementPids?: number[];
     } | null;
     afterDeadlineOpen?: boolean;
     afterDeadlineAt?: Date | null;
@@ -825,6 +837,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         : !concealObjective || scoredProblems.length > 0;
     const acmTotals = config ? config.settings.codePolicy === 'acm' : flavor === 'acm';
     const selectedMaximum = input.officialResult?.maxPoints;
+    const resolvedPaperVersion = input.paperVersion ?? input.officialRound?.paperVersion ?? undefined;
     return {
         ...(config ? { rules: {
             autoSaveBeforeEnd: !input.practice && !contestPostPractice && config.settings.experience?.autoSaveBeforeEnd === true,
@@ -843,6 +856,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         locked,
         numbering: contestLike ? 'letter' : 'pta',
         window: workspaceWindow(input.tdoc, clock),
+        ...(resolvedPaperVersion ? { paperVersion: resolvedPaperVersion } : {}),
         ...(!config && kind === 'paper' && !locked && mode !== 'preview' && input.tsdoc?.examJournalAfter instanceof ObjectId
             ? { examJournalAfter: input.tsdoc.examJournalAfter.toHexString() } : {}),
         ...(input.practice ? { practice: input.practice } : config ? {
@@ -852,6 +866,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
                 ...(input.officialRound.scoreLocked ? { scoreLocked: true as const } : {}),
                 startedAt: input.officialRound.startedAt.toISOString(),
                 closedAt: input.officialRound.closedAt?.toISOString() ?? null,
+                ...(input.officialRound.paperVersion ? { paperVersion: input.officialRound.paperVersion } : {}),
+                ...(input.officialRound.supplementPids?.length ? { supplementPids: [...input.officialRound.supplementPids] } : {}),
             } : null,
         } : {}),
         groups,

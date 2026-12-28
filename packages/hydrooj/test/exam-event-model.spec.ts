@@ -295,4 +295,25 @@ describe('ExamEvent canonical model', () => {
             await reason(() => service.update({ domainId: 'system', eventId: created._id, expectedRevision: 2, actorUid: 2, title: '不可改' })),
         ).to.equal('archived');
     });
+
+    it('Q32 / A61: identifies active unarchived Krypton exam events linked to a contest while ignoring archived, external, and cross-domain events', async () => {
+        const { service } = fixture();
+        const linkedContestId = new ObjectId('66b800000000000000000301');
+        const archivedContestId = new ObjectId('66b800000000000000000302');
+        const unlinkedContestId = new ObjectId('66b800000000000000000303');
+
+        const activeEvent = await service.create({ ...createInput(), type: 'krypton', contestId: linkedContestId });
+        const archivedEvent = await service.create({ ...createInput(), type: 'krypton', contestId: archivedContestId });
+        await service.archive('system', archivedEvent._id, 1, 2);
+        await service.create({ ...createInput(), type: 'external' });
+
+        expect(await service.hasActiveKryptonEventForContest('system', linkedContestId)).to.equal(true);
+        const list = await service.listActiveKryptonEventsForContest('system', linkedContestId);
+        expect(list).to.have.length(1);
+        expect(String(list[0]._id)).to.equal(String(activeEvent._id));
+
+        expect(await service.hasActiveKryptonEventForContest('system', archivedContestId)).to.equal(false);
+        expect(await service.hasActiveKryptonEventForContest('system', unlinkedContestId)).to.equal(false);
+        expect(await service.hasActiveKryptonEventForContest('other-domain', linkedContestId)).to.equal(false);
+    });
 });

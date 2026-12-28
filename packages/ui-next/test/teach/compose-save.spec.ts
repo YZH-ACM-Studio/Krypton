@@ -1,7 +1,13 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDraftConfig, type ProblemKind, type TeachType } from '@hydrooj/common';
-import { saveComposition } from '@/pages/teach/compose/save';
+import {
+  applyMidExamAppendRequest,
+  createMidExamBatchId,
+  parseMidExamAppendContext,
+  previewMidExamAppendRequest,
+  saveComposition,
+} from '@/pages/teach/compose/save';
 import { parseContestSnapshot, parseHomeworkSnapshot, parsePracticeSnapshot } from '@/pages/teach/legacy-forms';
 import { paperChangeCount, paperFromPayload, paperIssues, paperQuotas, paperScores, setPaperHint, setItemScore } from '@/pages/teach/paper';
 import type { PaperItem, PaperStage, PaperState } from '@/pages/teach/paper';
@@ -10,6 +16,7 @@ const transport = vi.hoisted(() => ({
   reason: vi.fn<(options: unknown) => Promise<string | null>>(),
   getJson: vi.fn<(path: string, fallback: string) => Promise<unknown>>(),
   postForm: vi.fn<(path: string, body: URLSearchParams, fallback: string) => Promise<Record<string, unknown>>>(),
+  postJson: vi.fn<(path: string, body: Record<string, unknown>, fallback: string) => Promise<Record<string, unknown>>>(),
 }));
 
 vi.mock('@/components/ui/dialog', () => ({ promptDialog: transport.reason }));
@@ -20,6 +27,7 @@ vi.mock('@/pages/teach/api', async (importOriginal) => {
     ...actual,
     getJson: transport.getJson,
     postForm: transport.postForm,
+    postJson: transport.postJson,
   };
 });
 
@@ -184,6 +192,7 @@ describe('compose save', () => {
     transport.reason.mockReset();
     transport.getJson.mockReset();
     transport.postForm.mockReset();
+    transport.postJson.mockReset();
   });
 
   it('saves overrides only on the selected exam, preserving them across edits and explicitly clearing the last one', async () => {
@@ -588,5 +597,121 @@ describe('compose save', () => {
     expect(secondEdit.syncRawMax).toEqual([3661]);
     expect(secondEdit.confirm).toBe('fp-sync-1');
     expect(secondEdit.reason).toBe('同步题库测试点满分');
+  });
+
+  it('generates Chrome-86-safe UUID batch IDs without crypto.randomUUID and parses mid-exam append requests/responses (ADD.1)', async () => {
+    const originalRandomUUID = Object.getOwnPropertyDescriptor(globalThis.crypto, 'randomUUID');
+    Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable: true, value: undefined });
+    try {
+      const batchA = createMidExamBatchId();
+      const batchB = createMidExamBatchId();
+      expect(batchA).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(batchB).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(batchA).not.toBe(batchB);
+    } finally {
+      if (originalRandomUUID) Object.defineProperty(globalThis.crypto, 'randomUUID', originalRandomUUID);
+    }
+
+    expect(parseMidExamAppendContext({})).toBeNull();
+    const parsedMeta = parseMidExamAppendContext({
+      midExamAppend: {
+        linkedToExamEvent: true,
+        startedRoundCount: 4,
+        revision: 3,
+        eligible: true,
+        blockedReason: null,
+        batches: [{
+          batchId: 'b-1',
+          order: 1,
+          addedAt: '2026-10-17T02:10:00.000Z',
+          pids: [99],
+          items: [{ pid: 99, points: 10 }],
+          completedAt: '2026-10-17T02:10:01.000Z',
+          affectedRoundCount: 3,
+          supplementRoundCount: 1,
+          skippedForcedCount: 1,
+          paperVersion: 'pv-1',
+        }],
+        pendingBatch: null,
+      },
+    });
+    expect(parsedMeta?.linkedToExamEvent).toBe(true);
+    expect(parsedMeta?.batches[0]?.pids).toEqual([99]);
+
+    transport.postJson.mockResolvedValueOnce({
+      ok: true,
+      preview: {
+        eligible: true,
+        revision: 3,
+        fingerprint: 'fp-mid-1',
+        items: [{ pid: 11, kind: 'programming', rawMax: 100, points: 10 }],
+        addedPoints: 10,
+        answeringCount: 2,
+        closedSupplementableCount: 1,
+        forcedSkippedCount: 1,
+        lockedSkippedCount: 0,
+        totalExistingParticipants: 4,
+        maxScoreChanges: ['100 → 110'],
+        newPaperMaxBefore: 100,
+        newPaperMaxAfter: 110,
+        passScore: 60,
+      },
+    });
+    const preview = await previewMidExamAppendRequest({
+      type: 'exam',
+      id: ROUTE_ID,
+      expectedRevision: 3,
+      items: [{ pid: 11, points: 10 }],
+    });
+    expect(preview.fingerprint).toBe('fp-mid-1');
+    expect(preview.answeringCount).toBe(2);
+    expect(preview.forcedSkippedCount).toBe(1);
+    expect(transport.postJson).toHaveBeenCalledWith(
+      `/teach/exam/${ROUTE_ID}/mid-exam-append/preview`,
+      { expectedRevision: 3, items: [{ pid: 11, points: 10 }] },
+      '考中追加预检失败',
+    );
+
+    transport.postJson.mockResolvedValueOnce({
+      ok: true,
+      idempotentReplay: false,
+      resumed: false,
+      revision: 4,
+      batch: {
+        batchId: 'batch-uuid-1',
+        order: 2,
+        addedAt: '2026-10-17T02:15:00.000Z',
+        pids: [11],
+        items: [{ pid: 11, points: 10 }],
+        completedAt: '2026-10-17T02:15:01.000Z',
+        affectedRoundCount: 3,
+        supplementRoundCount: 1,
+        skippedForcedCount: 1,
+        paperVersion: 'pv-2',
+      },
+    });
+    const applied = await applyMidExamAppendRequest({
+      type: 'exam',
+      id: ROUTE_ID,
+      batchId: 'batch-uuid-1',
+      expectedRevision: 3,
+      items: [{ pid: 11, points: 10 }],
+      confirmFingerprint: 'fp-mid-1',
+    });
+    expect(applied.ok).toBe(true);
+    if (applied.ok) {
+      expect(applied.revision).toBe(4);
+      expect(applied.batch.order).toBe(2);
+    }
+    expect(transport.postJson).toHaveBeenLastCalledWith(
+      `/teach/exam/${ROUTE_ID}/mid-exam-append`,
+      {
+        batchId: 'batch-uuid-1',
+        expectedRevision: 3,
+        items: [{ pid: 11, points: 10 }],
+        confirmFingerprint: 'fp-mid-1',
+      },
+      '考中追加失败',
+    );
   });
 });

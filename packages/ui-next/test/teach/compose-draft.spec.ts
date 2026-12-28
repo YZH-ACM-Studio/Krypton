@@ -295,4 +295,24 @@ describe('compose draft', () => {
     expect(landedKindsOutsideActive(prev, withItems(prev, [...paper.items].reverse()))).toEqual([]);
     expect(landedKindsOutsideActive(prev, prev)).toEqual([]);
   });
+
+  it('applies server-authoritative saved sync even while a running ACM paper is locked (ADD.1)', () => {
+    const acmPaper: PaperState = {
+      ...makePaper('acm', 'acm', [problem(1, 'programming', null)]),
+      setCodePolicy: 'acm',
+      hintEditor: { revision: 2 },
+    };
+    const locked = initialComposeState(acmPaper, 'running');
+    expect(locked.locked).toBe(true);
+    const updated: PaperState = {
+      ...acmPaper,
+      hintEditor: { revision: 3 },
+      items: [...acmPaper.items, { ...item(9, 'programming', null), appendedBatchOrder: 1 }],
+    };
+    const synced = composeReducer(locked, { type: 'saved', paper: updated, serverSync: true });
+    expect(synced.current.items.map((entry) => entry.docId)).toEqual([1, 9]);
+    expect(synced.base.items.map((entry) => entry.docId)).toEqual([1, 9]);
+    expect(synced.current.hintEditor?.revision).toBe(3);
+    expect(synced.locked).toBe(true);
+  });
 });

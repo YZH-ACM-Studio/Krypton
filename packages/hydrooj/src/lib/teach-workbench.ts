@@ -25,6 +25,7 @@ import { localizedErrorText, type LocalizedErrorText, ValidationError } from '..
 import type { Tdoc, TrainingDoc } from '../interface';
 import { hintOverrideFor } from './set-hint-overrides';
 import { legacyPaperPending, legacyPaperVersion } from './legacy-paper-edit';
+import type { MidExamAppendContext } from './set-paper-edit';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { canManageTeamBatches } from '../model/contest-team-batch';
@@ -191,6 +192,7 @@ export interface TeachComposePayload {
     container: TeachContainerSummary;
     paper: TeachPaper;
     examStartedCount: number;
+    midExamAppend?: MidExamAppendContext | null;
     knowledgeOptions: TeachKnowledgeOption[];
     canCreateObjective: boolean;
 }
@@ -1165,15 +1167,19 @@ export async function buildTeachComposePayload(domainId: string, actor: User, ty
     const parsed = parseTeachBase(type, doc);
     const access = await resolveTeachCapabilities(domainId, actor, type, doc);
     const needExamStarted = parsed.config !== null || type === 'exam';
-    const [{ container, paper }, options, examStartedCount] = await Promise.all([
+    const [{ container, paper }, options, examStartedCount, midExamAppend] = await Promise.all([
         loadTeachBase(domainId, actor, type, doc, parsed, access),
         listKnowledgeMindmapOptions({ actor }),
         needExamStarted ? countStartedParticipants(domainId, parsed.id, parsed.config !== null) : Promise.resolve(0),
+        type !== 'practice' && parsed.config !== null
+            ? (require('./set-paper-edit') as typeof import('./set-paper-edit')).readMidExamAppendContext(domainId, parsed.id, doc as Tdoc)
+            : Promise.resolve(null),
     ]);
     return {
         container,
         paper,
         examStartedCount,
+        ...(midExamAppend ? { midExamAppend } : {}),
         knowledgeOptions: options.map((option) => ({ id: option.id, mapId: option.mapId, label: option.label })),
         canCreateObjective: problem.canCreateAllProblemKinds(actor),
     };

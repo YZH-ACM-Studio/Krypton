@@ -935,4 +935,28 @@ describe('teach paper view', () => {
     expect(screen.getByText('基数过期：卷内 25 / 题库 20')).toBeInTheDocument();
     expect(screen.getByText('原题 100 分折算')).toBeInTheDocument();
   });
+
+  it('marks mid-exam appended fixed problems with an info badge in read-only paper view (ADD.1)', () => {
+    render(
+      <PaperHarness
+        state={{
+          ...paper({
+            type: 'exam',
+            items: [
+              item({ docId: 1, kind: 'programming', title: '原始题', score: 50, pid: 'P1001' }),
+              { ...item({ docId: 2, kind: 'programming', title: '考中补发题', score: 10, pid: 'P1002' }), appendedBatchOrder: 1 },
+            ],
+          }),
+          setCodePolicy: 'highest',
+          revision: 2,
+        }}
+        initialKind="programming"
+        onActiveKindChange={ignoreKind}
+      />,
+    );
+
+    const badges = screen.getAllByText('考中追加', { exact: true });
+    expect(badges).toHaveLength(1);
+    expect(badges[0]?.closest('[data-slot="badge"]')).toHaveAttribute('data-tone', 'info');
+  });
 });

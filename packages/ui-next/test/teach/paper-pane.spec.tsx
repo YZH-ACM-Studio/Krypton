@@ -894,3 +894,75 @@ it('displays rawMax scaling hints, drift warnings, and stages rawMax synchroniza
   await user.click(screen.getByRole('button', { name: '同步全部评测满分' }));
   expect(ofType(dispatched, 'syncAllRawMax')).toEqual([{ type: 'syncAllRawMax' }]);
 });
+
+it('disables physical removal, drag reorder, and pool structure edits once exam has started while keeping exclude and staging panel working (ADD.1)', async () => {
+  const paper: PaperState = {
+    ...paperOf({
+      type: 'exam',
+      draw: true,
+      items: [
+        problem({ docId: 11, pid: 'P0011', kind: 'single', title: '原单选甲', score: 5 }),
+        { ...problem({ docId: 12, pid: 'P0012', kind: 'single', title: '追加单选乙', score: 5 }), appendedBatchOrder: 1 },
+      ],
+    }),
+    revision: 3,
+    setCodePolicy: 'highest',
+    pools: [{ id: 'pool-1', name: '基础池', kind: 'single', pids: [11], count: 1 }],
+  };
+  const stagedItem = problem({ docId: 99, pid: 'P0099', kind: 'programming', title: '待追加编程题', score: 15 });
+  const dispatched: ComposeAction[] = [];
+  let committed = 0;
+  let removedDocId: number | null = null;
+  let updatedScore: [number, number] | null = null;
+  const user = userEvent.setup();
+
+  render(
+    <DndContext>
+      <PaperPane
+        state={composeOf(paper, 'running')}
+        dispatch={(action) => dispatched.push(action)}
+        drawModeLocked
+        midExamStarted
+        midExamAppendStaged={{
+          items: [stagedItem],
+          scored: true,
+          pendingBatchId: 'batch-retry-1',
+          busy: false,
+          error: '网络超时，请重试',
+          onSetScore: (docId, score) => { updatedScore = [docId, score]; },
+          onRemove: (docId) => { removedDocId = docId; },
+          onCommit: () => { committed += 1; },
+          onCancel: () => undefined,
+          onDismissError: () => undefined,
+        }}
+      />
+    </DndContext>,
+  );
+
+  // Physical removal & drag handles are disabled/hidden after exam start, while 剔除 stays enabled
+  expect(screen.queryAllByRole('button', { name: '拖动排序' })).toHaveLength(0);
+  expect(screen.getByRole('button', { name: '移出 P0011' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: '移出 P0012' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: '新建随机池' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /移除随机池/ })).toBeNull();
+  const excludeButtons = screen.getAllByRole('button', { name: /^剔除$/ });
+  expect(excludeButtons.length).toBe(2);
+  for (const btn of excludeButtons) expect(btn).toBeEnabled();
+
+  // Appended badge rendered on already-appended problem
+  expect(screen.getByText('考中追加', { exact: true })).toBeInTheDocument();
+
+  // Staging panel renders staged item, error, score input, remove, and retry CTA
+  expect(screen.getByText('本次考中追加固定题（全场追加）')).toBeInTheDocument();
+  expect(screen.getByText('网络超时，请重试')).toBeInTheDocument();
+  const stagedScore = labeledNumber('P0099 追加分值');
+  await user.clear(stagedScore);
+  await user.type(stagedScore, '20');
+  expect(updatedScore).toEqual([99, 20]);
+
+  await user.click(screen.getByRole('button', { name: '按原批次重试追加' }));
+  expect(committed).toBe(1);
+
+  await user.click(screen.getByRole('button', { name: '取消追加 P0099' }));
+  expect(removedDocId).toBe(99);
+});

@@ -1,5 +1,5 @@
 import {
-    activePaperPids, assertSetDrawPools, drawnPaperRange, examPaperQuotasEqual, formatSetDrawShortages, paperProblemMaximum,
+    activePaperPids, assertSetDrawPools, drawnPaperRange, examPaperQuotasEqual, formatSetDrawShortages, isRecord, paperProblemMaximum,
     readStoredSetConfig, roundPaperPoints, setAudienceConfirmed, setDrawShortages,
     type ProblemKind, type SetConfig, type SetDrawShortage, type SetPublishFacts,
 } from '@hydrooj/common';
@@ -15,6 +15,7 @@ interface PublishedEdit {
     previous: Tdoc;
     known?: Awaited<ReturnType<typeof loadPaperProblemFacts>>;
     issued?: readonly IssuedPaper[];
+    appendedFixedPids?: readonly number[];
 }
 
 function preservesPublishedQuotas(previous: Tdoc, config: SetConfig, active: number[]) {
@@ -73,11 +74,52 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
     });
     const poolKinds = new Map<number, ProblemKind>(pids.map((pid, i) => [pid, problems[i].kind]));
     const score = Object.fromEntries(pids.map((pid, i) => [pid, paperProblemMaximum(doc, pid, problems[i].rawMax)]));
-    const unchangedPublishedQuotas = edit && preservesPublishedQuotas(edit.previous, config, pids);
-    if (!unchangedPublishedQuotas) checkDrawCapacity(config, pids, poolKinds, edit?.issued ?? []);
-    const paperRange = drawnPaperRange(problems.map((problem, i) => ({
-        pid: pids[i], kind: problem.kind, points: score[pids[i]],
-    })), draw.quotas, draw.pools);
+    let appendedActivePids: number[] = [];
+    const appendCount = isRecord(doc) && typeof doc.midExamAppendCount === 'number' && Number.isSafeInteger(doc.midExamAppendCount)
+        ? doc.midExamAppendCount : 0;
+    if (edit?.appendedFixedPids) {
+        const activeSet = new Set(pids);
+        appendedActivePids = [...new Set(edit.appendedFixedPids.filter((pid) => activeSet.has(pid)))];
+    } else if (appendCount > 0) {
+        const { appendedFixedPidsFromBatches, listMidExamAppendBatches } = require('../model/set-round') as typeof import('../model/set-round');
+        const batches = await listMidExamAppendBatches(doc.domainId, doc.docId, { midExamAppendCount: appendCount });
+        appendedActivePids = appendedFixedPidsFromBatches(batches, pids);
+    }
+    const appendedSet = new Set(appendedActivePids);
+    const hasQuotaAppended = Boolean(draw.enabled && draw.quotas && !draw.pools && appendedActivePids.length > 0);
+    const capacityPids = hasQuotaAppended ? pids.filter((pid) => !appendedSet.has(pid)) : pids;
+    const capacityKinds = hasQuotaAppended ? new Map(capacityPids.map((pid) => [pid, poolKinds.get(pid)!])) : poolKinds;
+    const previousBaseActive = hasQuotaAppended
+        ? activePaperPids(edit?.previous.pids ?? [], edit?.previous.setPoints).filter((pid) => !appendedSet.has(pid))
+        : null;
+    const unchangedPublishedQuotas = Boolean(edit && (
+        preservesPublishedQuotas(edit.previous, config, pids)
+        || (
+            hasQuotaAppended
+            && previousBaseActive !== null
+            && previousBaseActive.length === capacityPids.length
+            && previousBaseActive.every((pid, index) => pid === capacityPids[index])
+            && preservesPublishedQuotas(
+                { ...edit.previous, pids: previousBaseActive },
+                config,
+                capacityPids,
+            )
+        )
+    ));
+    if (!unchangedPublishedQuotas) checkDrawCapacity(config, capacityPids, capacityKinds, edit?.issued ?? []);
+    let paperRange: ReturnType<typeof drawnPaperRange>;
+    if (hasQuotaAppended) {
+        const baseItems = capacityPids.map((pid) => ({ pid, kind: poolKinds.get(pid)!, points: score[pid] }));
+        const baseRange = drawnPaperRange(baseItems, draw.quotas, undefined);
+        const appendedPoints = roundPaperPoints(appendedActivePids.reduce((sum, pid) => sum + score[pid], 0));
+        paperRange = baseRange
+            ? { min: roundPaperPoints(baseRange.min + appendedPoints), max: roundPaperPoints(baseRange.max + appendedPoints) }
+            : null;
+    } else {
+        paperRange = drawnPaperRange(problems.map((problem, i) => ({
+            pid: pids[i], kind: problem.kind, points: score[pids[i]],
+        })), draw.quotas, draw.pools);
+    }
     const maximum = config.settings.codePolicy === 'acm' ? pids.length
         : paperRange && paperRange.min === paperRange.max ? paperRange.min : null;
     const participantScopeMode = doc.participantScopeMode === 'groups'
@@ -95,7 +137,7 @@ export async function loadSetPublishFacts(doc: Tdoc, config: SetConfig = readSto
         audienceConfirmed: setAudienceConfirmed(doc),
         ...(participantScopeMode !== undefined ? { participantScopeMode } : {}),
         ...(participantGroupIds !== undefined ? { participantGroupIds } : {}),
-        problems, poolPids: pids, poolKinds, score, paperRange: config.settings.codePolicy === 'acm' ? undefined : paperRange,
+        problems, poolPids: capacityPids, poolKinds: capacityKinds, score, paperRange: config.settings.codePolicy === 'acm' ? undefined : paperRange,
         ...(unchangedPublishedQuotas ? { unchangedPublishedQuotas: true } : {}),
         ...(draw.pools ? { excludedPids: doc.pids.filter((pid) => doc.setPoints?.[pid]?.excluded) } : {}),
         paperMax: maximum === null ? null : roundPaperPoints(maximum),

@@ -11,6 +11,7 @@ export interface PaperItem {
   excluded?: boolean;
   hintOverride?: 'on' | 'off';
   compiledFill?: boolean;
+  appendedBatchOrder?: number;
   docId: number;
   pid: string;
   title: string;
@@ -84,6 +85,7 @@ function copyItem(item: PaperItem): PaperItem {
     kind: item.kind,
     ...(item.hintOverride ? { hintOverride: item.hintOverride } : {}),
     ...(item.compiledFill ? { compiledFill: true } : {}),
+    ...(item.appendedBatchOrder === undefined ? {} : { appendedBatchOrder: item.appendedBatchOrder }),
     ...(item.excluded ? { excluded: true } : {}),
     score: item.score,
     ...(item.rawMax === undefined ? {} : { rawMax: item.rawMax }),

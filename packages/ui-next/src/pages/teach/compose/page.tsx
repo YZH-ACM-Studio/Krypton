@@ -17,7 +17,7 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/core';
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
-import { isRecord, parseProblemKind, teachPath } from '@hydrooj/common';
+import { isRecord, parseProblemKind, teachPath, validPaperPoints } from '@hydrooj/common';
 import type { BasicObjectiveKind, ProblemKind, TeachStatus, TeachType } from '@hydrooj/common';
 import { ArrowLeft } from 'lucide-react';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
@@ -43,8 +43,10 @@ import {
 import type { TeachBankItem, TeachComposePayload } from '@/pages/teach/model';
 import {
   defaultScoreFor,
+  isCodeScaleKind,
   paperChangeCount,
   paperFromPayload,
+  paperIsScored,
   paperItemKey,
   paperIssues,
   paperIsGrouped,
@@ -57,7 +59,18 @@ import type { ComposeAction, ComposeState } from './draft';
 import { ObjectiveSheet } from './objective-sheet';
 import { PaperPane } from './paper-pane';
 import { PracticeComposeWorkspace } from './practice-workspace';
-import { saveComposition } from './save';
+import {
+  applyMidExamAppendRequest,
+  createMidExamBatchId,
+  parseMidExamAppendContext,
+  previewMidExamAppendRequest,
+  saveComposition,
+} from './save';
+import type {
+  MidExamAppendContextMeta,
+  MidExamAppendItemPayload,
+  MidExamAppendPreviewData,
+} from './save';
 
 const EMPTY_TARGET: PaperTarget = { beforeDocId: null, stageId: null };
 const SAVE_FAILED = '保存失败';
@@ -312,23 +325,75 @@ function DragPreview({ pid, title }: DragCard) {
   );
 }
 
+function annotateAppendedItems(paper: PaperState, meta: MidExamAppendContextMeta | null): PaperState {
+  if (!meta || meta.batches.length === 0) return paper;
+  const orderByPid = new Map<number, number>();
+  for (const batch of meta.batches) {
+    for (const pid of batch.pids) orderByPid.set(pid, batch.order);
+  }
+  if (orderByPid.size === 0) return paper;
+  let changed = false;
+  const items = paper.items.map((item) => {
+    const order = orderByPid.get(item.docId);
+    if (order === undefined || item.appendedBatchOrder === order) return item;
+    changed = true;
+    return { ...item, appendedBatchOrder: order };
+  });
+  return changed ? { ...paper, items } : paper;
+}
+
+function formatMidExamConfirmMessage(items: readonly PaperItem[], preview: MidExamAppendPreviewData): string {
+  const pidList = items.map((item) => item.pid).join('、');
+  const lines = [`确认向全场追加 ${items.length} 道固定题（${pidList}）？`];
+  if (preview.maxScoreChanges.length > 0) {
+    lines.push(`卷面满分变动：${preview.maxScoreChanges.join('、')} 分。`);
+  } else if (preview.addedPoints !== null) {
+    lines.push(`本次新增分值：+${preview.addedPoints} 分。`);
+  }
+  lines.push(`正在作答学生：${preview.answeringCount} 人（原地收到新增题）；`);
+  lines.push(`主动已交卷学生：${preview.closedSupplementableCount} 人（可单独补答新题，原题锁定）；`);
+  lines.push(`强制交卷跳过：${preview.forcedSkippedCount} 人（不参与补答）。`);
+  if (preview.lockedSkippedCount > 0) {
+    lines.push(`另有 ${preview.lockedSkippedCount} 名学生的历史锁分轮次不参与追加。`);
+  }
+  return lines.join('\n');
+}
+
 export function TeachComposePage(): JSX.Element {
   const bootstrap = useBootstrap();
   const payload = useMemo(() => parseTeachComposePayload(bootstrap.page.data), [bootstrap.page.data]);
+  const initialMidExamMeta = useMemo(() => parseMidExamAppendContext(bootstrap.page.data), [bootstrap.page.data]);
   if (payload.container.type === 'practice') {
     return <PracticeComposeWorkspace payload={payload} />;
   }
-  return <LegacyComposeWorkspace payload={payload} />;
+  return <LegacyComposeWorkspace payload={payload} initialMidExamMeta={initialMidExamMeta} />;
 }
 
-function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): JSX.Element {
+function LegacyComposeWorkspace({
+  payload,
+  initialMidExamMeta,
+}: {
+  payload: TeachComposePayload;
+  initialMidExamMeta: MidExamAppendContextMeta | null;
+}): JSX.Element {
   const { container } = payload;
   const purposeLabel = container.setPurpose === 'contest' ? '比赛' : container.setPurpose === 'homework' ? '作业' : container.setPurpose === 'exam' ? '考试' : TEACH_TYPE_LABEL[container.type];
   const [state, dispatch] = useReducer(
     composeReducer,
-    payload,
-    (loaded) => initialComposeState(paperFromPayload(loaded.paper, loaded.container), loaded.container.status),
+    { payload, meta: initialMidExamMeta },
+    (loaded) => initialComposeState(
+      annotateAppendedItems(paperFromPayload(loaded.payload.paper, loaded.payload.container), loaded.meta),
+      loaded.payload.container.status,
+    ),
   );
+  const [midExamMeta, setMidExamMeta] = useState<MidExamAppendContextMeta | null>(initialMidExamMeta);
+  const [appendMode, setAppendMode] = useState(false);
+  const [stagedItems, setStagedItems] = useState<PaperItem[]>([]);
+  const [appendBatchId, setAppendBatchId] = useState<string | null>(null);
+  const [appendConfirmFingerprint, setAppendConfirmFingerprint] = useState<string | null>(null);
+  const [appendBusy, setAppendBusy] = useState(false);
+  const [appendError, setAppendError] = useState<string | null>(null);
+  const appendBusyRef = useRef(false);
   const [pane, setPane] = useState<Pane>('bank');
   const [sheet, setSheet] = useState<ObjectiveRequest | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -361,16 +426,27 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   );
   const changeCount = paperChangeCount(state.base, state.current);
   const issues = paperIssues(state.current);
-  const { allowNavigation, guardDialog } = useUnsavedChangesGuard(changeCount > 0 || sheet !== null);
+  const { allowNavigation, guardDialog } = useUnsavedChangesGuard(changeCount > 0 || sheet !== null || stagedItems.length > 0);
   const selection = useMemo(() => new Set(state.selection), [state.selection]);
-  const inPaper = useMemo(() => new Set(state.current.items.map((item) => item.docId)), [state.current.items]);
-  const interactiveLocked = state.locked || saving;
+  const inPaper = useMemo(
+    () => new Set([
+      ...state.current.items.map((item) => item.docId),
+      ...stagedItems.map((item) => item.docId),
+    ]),
+    [state.current.items, stagedItems],
+  );
+  const startedCount = Math.max(payload.examStartedCount, midExamMeta?.startedRoundCount ?? 0);
+  const midExamStarted = state.current.setCodePolicy !== undefined
+    && container.setPublication === 'published'
+    && startedCount > 0;
+  const showLabAppendEntry = midExamStarted && midExamMeta?.linkedToExamEvent === true;
+  const interactiveLocked = state.locked || saving || appendBusy;
   const canDrawPools = state.current.revision !== undefined && state.current.setCodePolicy !== undefined && state.current.setCodePolicy !== 'acm';
-  const drawModeLocked = canDrawPools && payload.examStartedCount > 0;
+  const drawModeLocked = canDrawPools && startedCount > 0;
   const paneState = interactiveLocked === state.locked ? state : { ...state, locked: true };
   const destination = domainPath(teachPath(container.type, container.id, 'problems'));
   const banner = state.locked
-    ? lockBanner(container.status, container.type, TEACH_TYPE_NOUN[container.type], payload.examStartedCount)
+    ? lockBanner(container.status, container.type, TEACH_TYPE_NOUN[container.type], startedCount)
     : null;
 
   useEffect(() => {
@@ -407,7 +483,303 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
     return { actions, next };
   }
 
+  function stageBankItems(items: readonly BankRef[], clearSelection: boolean) {
+    if (items.length === 0 || appendBusyRef.current) return;
+    const currentPaper = stateRef.current.current;
+    const scored = paperIsScored(currentPaper);
+    const existingIds = new Set<number>([
+      ...currentPaper.items.map((item) => item.docId),
+      ...stagedItems.map((item) => item.docId),
+    ]);
+    const nextAdded: PaperItem[] = [];
+    for (const ref of items) {
+      if (existingIds.has(ref.docId)) continue;
+      existingIds.add(ref.docId);
+      const baseItem = bankToPaper(ref);
+      const candidateRaw = baseItem.currentRawMax ?? baseItem.rawMax;
+      const score = scored
+        ? isCodeScaleKind(baseItem.kind) && typeof candidateRaw === 'number' && validPaperPoints(candidateRaw)
+          ? candidateRaw
+          : defaultScoreFor(currentPaper, baseItem.kind)
+        : null;
+      nextAdded.push({ ...baseItem, score });
+    }
+    if (nextAdded.length === 0) {
+      toast.info('所选题目已在试卷或待追加列表中。');
+      if (clearSelection) dispatch({ type: 'clearSelection' });
+      return;
+    }
+    setStagedItems((prev) => [...prev, ...nextAdded]);
+    setAppendBatchId(null);
+    setAppendConfirmFingerprint(null);
+    setAppendError(null);
+    if (clearSelection) dispatch({ type: 'clearSelection' });
+    if (nextAdded.length < items.length) {
+      toast.info(`已暂存 ${nextAdded.length} 道固定题，跳过 ${items.length - nextAdded.length} 道重复题。`);
+    }
+  }
+
+  function updateStagedScore(docId: number, score: number) {
+    setStagedItems((prev) => prev.map((item) => (item.docId === docId ? { ...item, score } : item)));
+    setAppendBatchId(null);
+    setAppendConfirmFingerprint(null);
+    setAppendError(null);
+  }
+
+  function removeStagedItem(docId: number) {
+    setStagedItems((prev) => prev.filter((item) => item.docId !== docId));
+    setAppendBatchId(null);
+    setAppendConfirmFingerprint(null);
+    setAppendError(null);
+  }
+
+  function enterAppendMode() {
+    if (!showLabAppendEntry || !midExamMeta?.eligible || appendBusyRef.current) return;
+    setAppendMode(true);
+    setAppendError(null);
+    dispatch({ type: 'clearSelection' });
+  }
+
+  function exitAppendMode() {
+    if (appendBusyRef.current) return;
+    setAppendMode(false);
+    setStagedItems([]);
+    setAppendBatchId(null);
+    setAppendConfirmFingerprint(null);
+    setAppendError(null);
+    dispatch({ type: 'clearSelection' });
+  }
+
+  function currentAppendRevision(): number | null {
+    const paper = stateRef.current.current;
+    if (paper.revision !== undefined) return paper.revision;
+    if (paper.hintEditor?.revision !== undefined) return paper.hintEditor.revision;
+    return midExamMeta?.revision ?? null;
+  }
+
+  async function commitMidExamAppend() {
+    if (appendBusyRef.current || stagedItems.length === 0) return;
+    const expectedRevision = currentAppendRevision();
+    if (expectedRevision === null) {
+      setAppendError('缺少试卷版本号，请刷新页面后重试。');
+      return;
+    }
+    const paper = stateRef.current.current;
+    const scored = paperIsScored(paper);
+    const itemsPayload: MidExamAppendItemPayload[] = [];
+    for (const item of stagedItems) {
+      if (scored) {
+        if (typeof item.score !== 'number' || !validPaperPoints(item.score)) {
+          setAppendError(`请为 ${item.pid} 设置有效的卷内分值。`);
+          return;
+        }
+        itemsPayload.push({ pid: item.docId, points: item.score });
+      } else {
+        itemsPayload.push({ pid: item.docId });
+      }
+    }
+
+    appendBusyRef.current = true;
+    setAppendBusy(true);
+    setAppendError(null);
+    try {
+      let batchId = appendBatchId;
+      let confirmFp = appendConfirmFingerprint ?? undefined;
+      if (batchId === null) {
+        const preview = await previewMidExamAppendRequest({
+          type: container.type,
+          id: container.id,
+          expectedRevision,
+          items: itemsPayload,
+        });
+        if (!mountedRef.current) return;
+        const confirmed = await confirmDialog(formatMidExamConfirmMessage(stagedItems, preview), {
+          title: '确认全场追加固定题？',
+          confirmLabel: '确认全场追加',
+        });
+        if (!confirmed || !mountedRef.current) return;
+        batchId = createMidExamBatchId();
+        confirmFp = preview.fingerprint;
+        setAppendBatchId(batchId);
+        setAppendConfirmFingerprint(confirmFp);
+      }
+
+      let response = await applyMidExamAppendRequest({
+        type: container.type,
+        id: container.id,
+        batchId,
+        expectedRevision,
+        items: itemsPayload,
+        ...(confirmFp ? { confirmFingerprint: confirmFp } : {}),
+      });
+      if (!mountedRef.current) return;
+      while (!response.ok) {
+        const reconfirmed = await confirmDialog(formatMidExamConfirmMessage(stagedItems, response.confirmation), {
+          title: '确认全场追加固定题？',
+          confirmLabel: '确认全场追加',
+        });
+        if (!reconfirmed || !mountedRef.current) return;
+        confirmFp = response.confirmation.fingerprint;
+        setAppendConfirmFingerprint(confirmFp);
+        response = await applyMidExamAppendRequest({
+          type: container.type,
+          id: container.id,
+          batchId,
+          expectedRevision,
+          items: itemsPayload,
+          confirmFingerprint: confirmFp,
+        });
+        if (!mountedRef.current) return;
+      }
+
+      const appendedWithOrder = stagedItems.map((item) => ({ ...item, appendedBatchOrder: response.batch.order }));
+      const basePaper = stateRef.current.current;
+      const nextPaper: PaperState = {
+        ...basePaper,
+        items: [...basePaper.items, ...appendedWithOrder],
+        ...(basePaper.setCodePolicy === 'acm'
+          ? (basePaper.hintEditor ? { hintEditor: { revision: response.revision } } : {})
+          : { revision: response.revision }),
+      };
+      dispatch({ type: 'saved', paper: nextPaper, serverSync: true });
+      if (paperIsGrouped(nextPaper) && appendedWithOrder[0]) {
+        dispatch({ type: 'setActiveKind', kind: appendedWithOrder[0].kind });
+      }
+      setMidExamMeta((prev) => {
+        if (!prev) return prev;
+        const otherBatches = prev.batches.filter((b) => b.batchId !== response.batch.batchId);
+        return {
+          ...prev,
+          revision: response.revision,
+          batches: [...otherBatches, response.batch],
+          pendingBatch: null,
+        };
+      });
+      setStagedItems([]);
+      setAppendBatchId(null);
+      setAppendConfirmFingerprint(null);
+      setAppendMode(false);
+      toast.success(`已全场追加 ${response.batch.pids.length} 道固定题`);
+    } catch (error: unknown) {
+      console.error('teach compose mid-exam append failed', { type: container.type, id: container.id, error });
+      if (mountedRef.current) setAppendError(messageOf(error, '考中追加失败，请按原批次重试。'));
+    } finally {
+      appendBusyRef.current = false;
+      if (mountedRef.current) setAppendBusy(false);
+    }
+  }
+
+  async function resumePendingAppend() {
+    const pending = midExamMeta?.pendingBatch;
+    if (!pending || appendBusyRef.current) return;
+    const expectedRevision = currentAppendRevision();
+    if (expectedRevision === null) {
+      setSaveError('缺少试卷版本号，请刷新页面后重试。');
+      return;
+    }
+    appendBusyRef.current = true;
+    setAppendBusy(true);
+    setSaveError(null);
+    try {
+      const response = await applyMidExamAppendRequest({
+        type: container.type,
+        id: container.id,
+        batchId: pending.batchId,
+        expectedRevision,
+        items: pending.items,
+      });
+      if (!mountedRef.current) return;
+      if (response.ok) {
+        const basePaper = stateRef.current.current;
+        const batchPidSet = new Set(response.batch.pids);
+        const existingIds = new Set(basePaper.items.map((item) => item.docId));
+        const scored = paperIsScored(basePaper);
+        const problemsById = new Map(
+          (response.batch.problems ?? []).map((entry) => [entry.docId, entry] as const),
+        );
+        const itemsById = new Map(
+          response.batch.items.map((entry) => [entry.pid, entry] as const),
+        );
+        const mergedItems: PaperItem[] = basePaper.items.map((item) => (
+          batchPidSet.has(item.docId) && item.appendedBatchOrder === undefined
+            ? { ...item, appendedBatchOrder: response.batch.order }
+            : item
+        ));
+        const newlyAdded: PaperItem[] = [];
+        for (const docId of response.batch.pids) {
+          if (existingIds.has(docId)) continue;
+          const fromServer = problemsById.get(docId);
+          const fromCache = bankCache.current.get(docId);
+          const fromInput = itemsById.get(docId);
+          const nextItem: PaperItem = fromServer
+            ? {
+              docId: fromServer.docId,
+              pid: fromServer.pid,
+              title: fromServer.title,
+              kind: fromServer.kind,
+              score: scored ? (fromServer.score ?? fromInput?.points ?? null) : null,
+              ...(fromServer.rawMax === undefined ? {} : { rawMax: fromServer.rawMax, currentRawMax: fromServer.rawMax }),
+              hidden: fromServer.hidden,
+              stageId: null,
+              appendedBatchOrder: response.batch.order,
+            }
+            : fromCache
+              ? {
+                ...bankToPaper(fromCache),
+                score: scored ? (fromInput?.points ?? defaultScoreFor(basePaper, fromCache.kind)) : null,
+                appendedBatchOrder: response.batch.order,
+              }
+              : {
+                docId,
+                pid: String(docId),
+                title: `#${docId}`,
+                kind: 'programming',
+                score: scored ? (fromInput?.points ?? null) : null,
+                hidden: false,
+                stageId: null,
+                appendedBatchOrder: response.batch.order,
+              };
+          mergedItems.push(nextItem);
+          newlyAdded.push(nextItem);
+        }
+        const nextPaper: PaperState = {
+          ...basePaper,
+          items: mergedItems,
+          ...(basePaper.setCodePolicy === 'acm'
+            ? (basePaper.hintEditor ? { hintEditor: { revision: response.revision } } : {})
+            : { revision: response.revision }),
+        };
+        dispatch({ type: 'saved', paper: nextPaper, serverSync: true });
+        if (paperIsGrouped(nextPaper) && newlyAdded[0]) {
+          dispatch({ type: 'setActiveKind', kind: newlyAdded[0].kind });
+        }
+        setMidExamMeta((prev) => {
+          if (!prev) return prev;
+          const otherBatches = prev.batches.filter((b) => b.batchId !== response.batch.batchId);
+          return {
+            ...prev,
+            revision: response.revision,
+            batches: [...otherBatches, response.batch],
+            pendingBatch: null,
+          };
+        });
+        toast.success(`已恢复完成第 ${response.batch.order} 批考中追加同步`);
+      }
+    } catch (error: unknown) {
+      console.error('teach compose resume pending append failed', { type: container.type, id: container.id, error });
+      if (mountedRef.current) setSaveError(messageOf(error, '恢复中断批次失败，请重试。'));
+    } finally {
+      appendBusyRef.current = false;
+      if (mountedRef.current) setAppendBusy(false);
+    }
+  }
+
   function addBankItems(items: readonly BankRef[], target: PaperTarget, clearSelection: boolean) {
+    if (appendMode) {
+      stageBankItems(items, clearSelection);
+      return;
+    }
+    if (midExamStarted) return;
     const prev = projectedState();
     if (items.length === 0 || prev.locked) return;
     if (target.poolId && !canDropIntoPool(prev.current, target.poolId, items)) return;
@@ -466,9 +838,15 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
       if (target === null || target === 'bank') return;
       const item = resolveBankRef(bankId, data);
       if (!item) return;
+      if (appendMode) {
+        stageBankItems([item], false);
+        return;
+      }
+      if (midExamStarted) return;
       addBankItems([item], target, false);
       return;
     }
+    if (midExamStarted) return;
     const docId = paperDragDocId(data);
     if (docId === null) {
       console.error('teach compose drag source is unknown', { id: String(event.active.id) });
@@ -568,6 +946,20 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
   }
 
   function onCreated(item: PaperItem) {
+    if (appendMode) {
+      if (!mountedRef.current) return;
+      stageBankItems([{
+        docId: item.docId,
+        pid: item.pid,
+        title: item.title,
+        kind: item.kind,
+        hidden: item.hidden,
+        ...(item.rawMax === undefined ? {} : { rawMax: item.rawMax }),
+      }], false);
+      setRefreshToken((value) => value + 1);
+      toast.success(`已新建 ${item.pid} 并加入待追加列表`);
+      return;
+    }
     const phase = leavePhase.current;
     const unmounted = !mountedRef.current;
     if (phase === 'confirming') createdDuringConfirm.current = item;
@@ -835,7 +1227,7 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
         ) : null}
         <span className="shrink-0 text-sm whitespace-nowrap text-fg-muted tabular">{paperSummary(state.current)}</span>
       </Toolbar>
-      {banner !== null || saveError !== null || legacyPending ? (
+      {banner !== null || saveError !== null || legacyPending || showLabAppendEntry ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-line px-3 py-2">
           {banner !== null ? (
             <Alert
@@ -848,6 +1240,37 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
             >
               {banner}
             </Alert>
+          ) : null}
+          {showLabAppendEntry && midExamMeta?.pendingBatch ? (
+            <Alert
+              tone="warning"
+              action={(
+                <Button type="button" variant="secondary" size="sm" loading={appendBusy} onClick={() => { void resumePendingAppend(); }}>
+                  继续完成中断批次
+                </Button>
+              )}
+            >
+              {`检测到未完成的考中追加批次（第 ${midExamMeta.pendingBatch.order} 批，共 ${midExamMeta.pendingBatch.pids.length} 题），请按原批次号继续同步，确保全场学生不漏题。`}
+            </Alert>
+          ) : showLabAppendEntry && midExamMeta?.eligible ? (
+            <Alert
+              tone="info"
+              action={!appendMode ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={saving || appendBusy || changeCount > 0}
+                  onClick={enterAppendMode}
+                >
+                  考中追加固定题
+                </Button>
+              ) : undefined}
+            >
+              {`本场已关联机房考试活动且已有 ${startedCount} 人开卷。原题不可直接删除、替换或重排（错题可使用「剔除」）；如需临时补发固定题，请通过专用「考中追加固定题」通道全场追加。`}
+            </Alert>
+          ) : showLabAppendEntry && midExamMeta?.blockedReason ? (
+            <Alert tone="warning">{midExamMeta.blockedReason}</Alert>
           ) : null}
           {legacyPending ? (
             <Alert tone="warning">试卷已写入，成绩重算或题目可见性更新尚未完成。请重试保存。</Alert>
@@ -883,15 +1306,19 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
             <div className="min-h-0 w-full flex-1">
               <BankPane
                 type={container.setPublication != null ? 'exam' : container.type}
-                locked={interactiveLocked}
+                locked={appendMode ? appendBusy : (interactiveLocked || midExamStarted)}
                 inPaper={inPaper}
                 selection={selection}
-                pools={state.current.draw ? state.current.pools : undefined}
-                onSelectMany={canDrawPools ? (ids) => dispatch({ type: 'selectMany', ids }) : undefined}
+                pools={appendMode ? undefined : (state.current.draw ? state.current.pools : undefined)}
+                onSelectMany={canDrawPools && !midExamStarted ? (ids) => dispatch({ type: 'selectMany', ids }) : undefined}
                 onToggleSelect={(docId, on) => dispatch({ type: 'select', docId, on })}
                 onClearSelection={() => dispatch({ type: 'clearSelection' })}
                 onAdd={(items, poolId) => {
                   remember(items);
+                  if (appendMode) {
+                    stageBankItems(items, true);
+                    return;
+                  }
                   addBankItems(items, poolId ? { ...EMPTY_TARGET, poolId } : EMPTY_TARGET, true);
                 }}
                 onCreateObjective={(kind, node) => setSheet({ kind, nodeId: node?.nodeId ?? null })}
@@ -902,7 +1329,24 @@ function LegacyComposeWorkspace({ payload }: { payload: TeachComposePayload }): 
           </div>
           <PaperColumn shown={pane === 'paper'}>
             <div className="min-h-0 w-full flex-1">
-              <PaperPane state={paneState} dispatch={dispatch} drawModeLocked={drawModeLocked} />
+              <PaperPane
+                state={paneState}
+                dispatch={dispatch}
+                drawModeLocked={drawModeLocked}
+                midExamStarted={midExamStarted}
+                midExamAppendStaged={appendMode ? {
+                  items: stagedItems,
+                  scored: paperIsScored(state.current),
+                  pendingBatchId: appendBatchId,
+                  busy: appendBusy,
+                  error: appendError,
+                  onSetScore: updateStagedScore,
+                  onRemove: removeStagedItem,
+                  onCommit: () => { void commitMidExamAppend(); },
+                  onCancel: exitAppendMode,
+                  onDismissError: () => setAppendError(null),
+                } : undefined}
+              />
             </div>
           </PaperColumn>
         </div>

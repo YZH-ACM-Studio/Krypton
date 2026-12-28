@@ -1,8 +1,8 @@
 /** Only practice and legacy competitions need the full settings form. */
-import { contestProblemScoreWeight, TEACH_SCORED_CONTEST_RULES } from '@hydrooj/common';
-import type { TeachType } from '@hydrooj/common';
+import { contestProblemScoreWeight, isRecord, parseProblemKind, TEACH_SCORED_CONTEST_RULES } from '@hydrooj/common';
+import type { ProblemKind, TeachType } from '@hydrooj/common';
 import { promptDialog } from '@/components/ui/dialog';
-import { getJson, postForm } from '../api';
+import { getJson, postForm, postJson } from '../api';
 import {
   contestFormBody,
   legacyEditPath,
@@ -174,4 +174,278 @@ export async function saveComposition(args: { type: TeachType; id: string; curre
     return result.revision;
   }
   return undefined;
+}
+
+export interface MidExamAppendItemPayload {
+  pid: number;
+  points?: number;
+  hintOverride?: 'on' | 'off';
+}
+
+export interface MidExamAppendBatchProblemSummary {
+  docId: number;
+  pid: string;
+  title: string;
+  kind: ProblemKind;
+  score: number | null;
+  rawMax?: number;
+  hidden: boolean;
+}
+
+export interface MidExamAppendBatchSummary {
+  batchId: string;
+  order: number;
+  addedAt: string;
+  pids: number[];
+  items: MidExamAppendItemPayload[];
+  problems?: MidExamAppendBatchProblemSummary[];
+  completedAt: string | null;
+  affectedRoundCount: number;
+  supplementRoundCount: number;
+  skippedForcedCount: number;
+  paperVersion: string;
+}
+
+export interface MidExamAppendContextMeta {
+  linkedToExamEvent: boolean;
+  startedRoundCount: number;
+  revision: number | null;
+  eligible: boolean;
+  blockedReason: string | null;
+  batches: MidExamAppendBatchSummary[];
+  pendingBatch: MidExamAppendBatchSummary | null;
+}
+
+export interface MidExamAppendPreviewData {
+  eligible: true;
+  revision: number;
+  fingerprint: string;
+  items: Array<{ pid: number; kind: ProblemKind; rawMax: number; points: number }>;
+  addedPoints: number | null;
+  answeringCount: number;
+  closedSupplementableCount: number;
+  forcedSkippedCount: number;
+  lockedSkippedCount: number;
+  totalExistingParticipants: number;
+  maxScoreChanges: string[];
+  newPaperMaxBefore: number | null;
+  newPaperMaxAfter: number | null;
+  passScore: number | null;
+}
+
+export type MidExamAppendApplyResponse =
+  | {
+    ok: true;
+    idempotentReplay: boolean;
+    resumed: boolean;
+    revision: number;
+    batch: MidExamAppendBatchSummary;
+  }
+  | {
+    ok: false;
+    confirmation: MidExamAppendPreviewData;
+  };
+
+const HEX_BYTES: readonly string[] = Array.from({ length: 256 }, (_v, idx) => idx.toString(16).padStart(2, '0'));
+
+/** Generate an RFC 4122 v4 UUID using crypto.getRandomValues (Chrome 86+ safe). */
+export function createMidExamBatchId(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  return `${HEX_BYTES[bytes[0]!]!}${HEX_BYTES[bytes[1]!]!}${HEX_BYTES[bytes[2]!]!}${HEX_BYTES[bytes[3]!]!}`
+    + `-${HEX_BYTES[bytes[4]!]!}${HEX_BYTES[bytes[5]!]!}`
+    + `-${HEX_BYTES[bytes[6]!]!}${HEX_BYTES[bytes[7]!]!}`
+    + `-${HEX_BYTES[bytes[8]!]!}${HEX_BYTES[bytes[9]!]!}`
+    + `-${HEX_BYTES[bytes[10]!]!}${HEX_BYTES[bytes[11]!]!}${HEX_BYTES[bytes[12]!]!}${HEX_BYTES[bytes[13]!]!}${HEX_BYTES[bytes[14]!]!}${HEX_BYTES[bytes[15]!]!}`;
+}
+
+function readSafeInt(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new Error(`服务器返回的 ${field} 无效。`);
+  return value;
+}
+
+function readOptionalFiniteNumber(value: unknown, field: string): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`服务器返回的 ${field} 无效。`);
+  return value;
+}
+
+function parseAppendItemPayload(raw: unknown): MidExamAppendItemPayload | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.pid !== 'number' || !Number.isSafeInteger(raw.pid) || raw.pid <= 0) return null;
+  const points = typeof raw.points === 'number' && Number.isFinite(raw.points) ? raw.points : undefined;
+  const hintOverride = raw.hintOverride === 'on' || raw.hintOverride === 'off' ? raw.hintOverride : undefined;
+  return {
+    pid: raw.pid,
+    ...(points === undefined ? {} : { points }),
+    ...(hintOverride === undefined ? {} : { hintOverride }),
+  };
+}
+
+function parseBatchProblemSummary(raw: unknown): MidExamAppendBatchProblemSummary | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.docId !== 'number' || !Number.isSafeInteger(raw.docId) || raw.docId <= 0) return null;
+  if (typeof raw.pid !== 'string' || !raw.pid.trim()) return null;
+  if (typeof raw.title !== 'string') return null;
+  if (typeof raw.hidden !== 'boolean') return null;
+  let kind: ProblemKind;
+  try {
+    kind = parseProblemKind(raw.kind);
+  } catch {
+    return null;
+  }
+  const score = typeof raw.score === 'number' && Number.isFinite(raw.score) ? raw.score : null;
+  const rawMax = typeof raw.rawMax === 'number' && Number.isFinite(raw.rawMax) ? raw.rawMax : undefined;
+  return {
+    docId: raw.docId,
+    pid: raw.pid,
+    title: raw.title,
+    kind,
+    score,
+    ...(rawMax === undefined ? {} : { rawMax }),
+    hidden: raw.hidden,
+  };
+}
+
+function parseBatchSummary(raw: unknown): MidExamAppendBatchSummary | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.batchId !== 'string' || !raw.batchId) return null;
+  if (typeof raw.order !== 'number' || !Number.isSafeInteger(raw.order)) return null;
+  if (typeof raw.addedAt !== 'string') return null;
+  if (!Array.isArray(raw.pids) || !raw.pids.every((pid) => typeof pid === 'number' && Number.isSafeInteger(pid))) return null;
+  if (raw.completedAt !== null && typeof raw.completedAt !== 'string') return null;
+  if (typeof raw.affectedRoundCount !== 'number' || !Number.isSafeInteger(raw.affectedRoundCount)) return null;
+  if (typeof raw.supplementRoundCount !== 'number' || !Number.isSafeInteger(raw.supplementRoundCount)) return null;
+  if (typeof raw.skippedForcedCount !== 'number' || !Number.isSafeInteger(raw.skippedForcedCount)) return null;
+  if (typeof raw.paperVersion !== 'string') return null;
+  const items: MidExamAppendItemPayload[] = Array.isArray(raw.items)
+    ? raw.items.map(parseAppendItemPayload).filter((entry): entry is MidExamAppendItemPayload => entry !== null)
+    : raw.pids.map((pid) => ({ pid }));
+  const problems = Array.isArray(raw.problems)
+    ? raw.problems.map(parseBatchProblemSummary).filter((entry): entry is MidExamAppendBatchProblemSummary => entry !== null)
+    : undefined;
+  return {
+    batchId: raw.batchId,
+    order: raw.order,
+    addedAt: raw.addedAt,
+    pids: raw.pids.slice(),
+    items,
+    ...(problems !== undefined ? { problems } : {}),
+    completedAt: raw.completedAt,
+    affectedRoundCount: raw.affectedRoundCount,
+    supplementRoundCount: raw.supplementRoundCount,
+    skippedForcedCount: raw.skippedForcedCount,
+    paperVersion: raw.paperVersion,
+  };
+}
+
+/** Narrow optional midExamAppend metadata from bootstrap.page.data without using any. */
+export function parseMidExamAppendContext(rawBootstrapData: unknown): MidExamAppendContextMeta | null {
+  if (!isRecord(rawBootstrapData) || !isRecord(rawBootstrapData.midExamAppend)) return null;
+  const raw = rawBootstrapData.midExamAppend;
+  if (typeof raw.linkedToExamEvent !== 'boolean' || typeof raw.eligible !== 'boolean') return null;
+  const startedRoundCount = typeof raw.startedRoundCount === 'number' && Number.isSafeInteger(raw.startedRoundCount)
+    ? raw.startedRoundCount : 0;
+  const revision = typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) ? raw.revision : null;
+  const blockedReason = typeof raw.blockedReason === 'string' && raw.blockedReason.trim() ? raw.blockedReason : null;
+  const batches = Array.isArray(raw.batches)
+    ? raw.batches.map(parseBatchSummary).filter((entry): entry is MidExamAppendBatchSummary => entry !== null)
+    : [];
+  const pendingBatch = raw.pendingBatch ? parseBatchSummary(raw.pendingBatch) : null;
+  return {
+    linkedToExamEvent: raw.linkedToExamEvent,
+    startedRoundCount,
+    revision,
+    eligible: raw.eligible,
+    blockedReason,
+    batches,
+    pendingBatch,
+  };
+}
+
+function parsePreviewData(raw: unknown): MidExamAppendPreviewData {
+  if (!isRecord(raw) || raw.eligible !== true || typeof raw.fingerprint !== 'string' || !raw.fingerprint) {
+    throw new Error('服务器返回的追加影响预览无效。');
+  }
+  if (!Array.isArray(raw.items)) throw new Error('服务器返回的追加题目预览无效。');
+  const items = raw.items.map((entry) => {
+    if (!isRecord(entry)) throw new Error('服务器返回的追加题目项无效。');
+    const pid = readSafeInt(entry.pid, 'items.pid');
+    const kind = parseProblemKind(entry.kind);
+    if (typeof entry.rawMax !== 'number' || !Number.isFinite(entry.rawMax)) throw new Error('服务器返回的题目原满分无效。');
+    if (typeof entry.points !== 'number' || !Number.isFinite(entry.points)) throw new Error('服务器返回的题目分值无效。');
+    return { pid, kind, rawMax: entry.rawMax, points: entry.points };
+  });
+  if (!Array.isArray(raw.maxScoreChanges) || !raw.maxScoreChanges.every((item) => typeof item === 'string')) {
+    throw new Error('服务器返回的满分变动无效。');
+  }
+  return {
+    eligible: true,
+    revision: readSafeInt(raw.revision, 'revision'),
+    fingerprint: raw.fingerprint,
+    items,
+    addedPoints: readOptionalFiniteNumber(raw.addedPoints, 'addedPoints'),
+    answeringCount: readSafeInt(raw.answeringCount, 'answeringCount'),
+    closedSupplementableCount: readSafeInt(raw.closedSupplementableCount, 'closedSupplementableCount'),
+    forcedSkippedCount: readSafeInt(raw.forcedSkippedCount, 'forcedSkippedCount'),
+    lockedSkippedCount: readSafeInt(raw.lockedSkippedCount, 'lockedSkippedCount'),
+    totalExistingParticipants: readSafeInt(raw.totalExistingParticipants, 'totalExistingParticipants'),
+    maxScoreChanges: raw.maxScoreChanges.slice(),
+    newPaperMaxBefore: readOptionalFiniteNumber(raw.newPaperMaxBefore, 'newPaperMaxBefore'),
+    newPaperMaxAfter: readOptionalFiniteNumber(raw.newPaperMaxAfter, 'newPaperMaxAfter'),
+    passScore: readOptionalFiniteNumber(raw.passScore, 'passScore'),
+  };
+}
+
+export async function previewMidExamAppendRequest(args: {
+  type: TeachType;
+  id: string;
+  expectedRevision: number;
+  items: readonly MidExamAppendItemPayload[];
+}): Promise<MidExamAppendPreviewData> {
+  const path = `/teach/${encodeURIComponent(args.type)}/${encodeURIComponent(args.id)}/mid-exam-append/preview`;
+  const result = await postJson(
+    path,
+    { expectedRevision: args.expectedRevision, items: args.items.slice() },
+    '考中追加预检失败',
+  );
+  if (result.ok !== true) throw new Error('服务器返回的追加预检状态无效。');
+  return parsePreviewData(result.preview);
+}
+
+export async function applyMidExamAppendRequest(args: {
+  type: TeachType;
+  id: string;
+  batchId: string;
+  expectedRevision: number;
+  items: readonly MidExamAppendItemPayload[];
+  confirmFingerprint?: string;
+}): Promise<MidExamAppendApplyResponse> {
+  const path = `/teach/${encodeURIComponent(args.type)}/${encodeURIComponent(args.id)}/mid-exam-append`;
+  const body: Record<string, unknown> = {
+    batchId: args.batchId,
+    expectedRevision: args.expectedRevision,
+    items: args.items.slice(),
+    ...(args.confirmFingerprint ? { confirmFingerprint: args.confirmFingerprint } : {}),
+  };
+  const result = await postJson(path, body, '考中追加失败');
+  if (result.ok === false) {
+    return { ok: false, confirmation: parsePreviewData(result.confirmation) };
+  }
+  if (result.ok !== true) throw new Error('服务器返回的追加结果无效。');
+  const batch = parseBatchSummary(result.batch);
+  if (!batch) throw new Error('服务器返回的追加批次信息无效。');
+  return {
+    ok: true,
+    idempotentReplay: result.idempotentReplay === true,
+    resumed: result.resumed === true,
+    revision: readSafeInt(result.revision, 'revision'),
+    batch,
+  };
 }

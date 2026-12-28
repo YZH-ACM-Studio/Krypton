@@ -216,6 +216,7 @@ function ProblemRows({
           <span className="w-8 shrink-0 font-mono text-xs tabular text-fg-subtle">{numberOf(numbers, item.docId)}</span>
           <span className="shrink-0 font-mono text-xs text-fg-subtle">{item.pid}</span>
           <span className="min-w-0 truncate text-sm">{item.title}</span>
+          {item.appendedBatchOrder !== undefined ? <Badge tone="info" size="sm">考中追加</Badge> : null}
           {item.excluded ? <Badge tone="warning" size="sm">已剔除</Badge> : null}
           {showKind && item.kind !== 'programming' ? (
             <Badge variant="outline" size="sm">{kindLabel(item.kind)}</Badge>

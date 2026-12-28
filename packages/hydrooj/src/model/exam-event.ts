@@ -219,6 +219,27 @@ export class ExamEventService {
         return this.events.find(filter).sort({ updatedAt: -1 }).limit(limit);
     }
 
+    async listActiveKryptonEventsForContest(domainId: string, contestId: ObjectId, limit = 50): Promise<ExamEventDoc[]> {
+        assertDomainId(domainId);
+        if (!(contestId instanceof ObjectId)) throw new TypeError('contestId must be an ObjectId');
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit is invalid');
+        return this.events
+            .find({ domainId, contestId, type: 'krypton', lifecycle: { $ne: 'archived' } })
+            .sort({ updatedAt: -1 })
+            .limit(limit)
+            .toArray();
+    }
+
+    async hasActiveKryptonEventForContest(domainId: string, contestId: ObjectId): Promise<boolean> {
+        assertDomainId(domainId);
+        if (!(contestId instanceof ObjectId)) throw new TypeError('contestId must be an ObjectId');
+        const found = await this.events.findOne(
+            { domainId, contestId, type: 'krypton', lifecycle: { $ne: 'archived' } },
+            { projection: { _id: 1 } },
+        );
+        return Boolean(found);
+    }
+
     async update(input: UpdateExamEventInput): Promise<ExamEventDoc> {
         assertDomainId(input.domainId);
         if (!(input.eventId instanceof ObjectId)) throw new TypeError('eventId must be an ObjectId');
@@ -347,6 +368,14 @@ const domainColl = db.collection<{ _id: string }>('domain');
 const productionDomainExists: ExamDomainExistsCheck = async (domainId) =>
     Boolean(await domainColl.findOne({ _id: domainId }, { projection: { _id: 1 } }));
 export const examEventService = new ExamEventService(examEventColl, undefined, undefined, productionDomainExists);
+
+export function listActiveKryptonEventsForContest(domainId: string, contestId: ObjectId, limit = 50): Promise<ExamEventDoc[]> {
+    return examEventService.listActiveKryptonEventsForContest(domainId, contestId, limit);
+}
+
+export function hasActiveKryptonEventForContest(domainId: string, contestId: ObjectId): Promise<boolean> {
+    return examEventService.hasActiveKryptonEventForContest(domainId, contestId);
+}
 
 export async function apply(ctx: any): Promise<void> {
     registerExamDomainExistsCheck(productionDomainExists);

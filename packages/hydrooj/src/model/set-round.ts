@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { ObjectId } from 'mongodb';
 import {
-    examPaperCloseReason, examPaperPersonalEnd, formalSetEnd, isExamPaperFinalized, pointsForIssuedRound,
+    examPaperCloseReason, examPaperPersonalEnd, findLatestOpenedRound, formalSetEnd, isExamPaperFinalized, pointsForIssuedRound,
+    resolveRoundCloseReason,
     type FeedbackOpenedFacts, type RoundCloseReason, type SetPaperPoints, planHandIn, planOfficialSave, planRoundStart, readStoredSetConfig, scoreboardRoundMaximum, STATUS,
     roundEffectiveEnd, roundPersonalEnd, roundTotal, selectRound, SetDrawShortageError, setRoundMessage, stableAnswerBody, storedSetConfigOrNull,
     type CodeAttempt, type OfficialAnswer, type ProblemKind, type SaveApply,
@@ -36,6 +37,28 @@ import db from '../service/db';
 
 const logger = new Logger('set-round');
 
+export interface MidExamAppendBatchDoc {
+    _id: ObjectId;
+    domainId: string;
+    tid: ObjectId;
+    batchId: string;
+    order: number;
+    addedAt: Date;
+    actorUid: number;
+    pids: number[];
+    points: Record<number, { points: number; rawMax: number }>;
+    items?: Array<{ pid: number; points?: number; hintOverride?: 'on' | 'off' }>;
+    issuedStatements?: Record<number, string>;
+    paperVersion: string;
+    requestFingerprint: string;
+    contestUpdated: boolean;
+    completedAt: Date | null;
+    affectedRoundCount: number;
+    supplementRoundCount: number;
+    skippedForcedCount: number;
+    lockedSkippedCount: number;
+}
+
 export interface RoundDoc extends ScoredSetRound {
     domainId: string;
     tid: ObjectId;
@@ -52,6 +75,17 @@ export interface RoundDoc extends ScoredSetRound {
         previousClosedAt: Date | null;
         previousCloseReason: RoundCloseReason;
         newDeadline: Date;
+    }>;
+    appliedBatchIds?: string[];
+    skippedAppendBatchIds?: string[];
+    paperVersion?: string;
+    appendHistory?: Array<{
+        batchId: string;
+        order: number;
+        addedAt: Date;
+        appliedAt: Date;
+        pids: number[];
+        asSupplement: boolean;
     }>;
     legacy?: {
         sourceRule: string;
@@ -105,6 +139,185 @@ interface AnswerOperationDoc {
 const rounds = db.collection<RoundDoc>('contest.rounds');
 const answers = db.collection<StoredAnswer>('contest.answers');
 const operations = db.collection<AnswerOperationDoc>('contest.answerOperations');
+export const midExamAppendBatches = db.collection<MidExamAppendBatchDoc>('contest.midExamAppendBatches');
+
+export async function listMidExamAppendBatches(
+    domainId: string,
+    tid: ObjectId,
+    tdoc?: { midExamAppendCount?: number },
+): Promise<MidExamAppendBatchDoc[]> {
+    if (tdoc && (typeof tdoc.midExamAppendCount !== 'number' || tdoc.midExamAppendCount <= 0)) {
+        return [];
+    }
+    const raw = await midExamAppendBatches.find({ domainId, tid }).toArray();
+    return raw
+        .filter((doc): doc is MidExamAppendBatchDoc => Boolean(
+            doc && typeof doc.batchId === 'string' && typeof doc.order === 'number' && Array.isArray(doc.pids),
+        ))
+        .sort((left, right) => left.order - right.order);
+}
+
+export function isMidExamBatchCommittedToContest(
+    batch: Pick<MidExamAppendBatchDoc, 'contestUpdated' | 'pids'>,
+    tdoc?: { pids?: readonly number[] } | null,
+): boolean {
+    if (batch.contestUpdated) return true;
+    if (!tdoc || !Array.isArray(tdoc.pids) || batch.pids.length === 0) return false;
+    return batch.pids.every((pid) => tdoc.pids!.includes(pid));
+}
+
+export function appendedFixedPidsFromBatches(
+    batches: readonly Pick<MidExamAppendBatchDoc, 'contestUpdated' | 'pids'>[],
+    activePids: readonly number[],
+): number[] {
+    if (!batches.length) return [];
+    const active = new Set(activePids);
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const batch of batches) {
+        if (!batch.contestUpdated && (batch.pids.length === 0 || !batch.pids.every((pid) => active.has(pid)))) continue;
+        for (const pid of batch.pids) {
+            if (!active.has(pid) || seen.has(pid)) continue;
+            seen.add(pid);
+            out.push(pid);
+        }
+    }
+    return out;
+}
+
+export interface MidExamBatchSyncStats {
+    changed: boolean;
+    affected: number;
+    supplemented: number;
+    skippedForced: number;
+    skippedLocked: number;
+}
+
+/**
+ * Idempotently synchronize all committed mid-exam fixed-problem batches onto this
+ * participant's latest opened round (never earlier rounds, never forced-hand-in rounds).
+ * Caller MUST hold `withSetParticipantBoundary`.
+ */
+export async function syncMidExamBatchesForParticipantInside(
+    domainId: string,
+    tid: ObjectId,
+    key: string,
+    tdoc: Tdoc,
+    existing: RoundDoc[],
+    now: Date,
+    preloadedBatches?: readonly MidExamAppendBatchDoc[],
+): Promise<MidExamBatchSyncStats> {
+    const empty: MidExamBatchSyncStats = { changed: false, affected: 0, supplemented: 0, skippedForced: 0, skippedLocked: 0 };
+    if (!existing.length) return empty;
+    const batches = (preloadedBatches ?? await listMidExamAppendBatches(domainId, tid, tdoc as { midExamAppendCount?: number }))
+        .filter((batch) => isMidExamBatchCommittedToContest(batch, tdoc));
+    if (!batches.length) return empty;
+    const latest = findLatestOpenedRound(existing);
+    if (!latest) return empty;
+
+    let changed = false;
+    let affected = 0;
+    let supplemented = 0;
+    let skippedForced = 0;
+    let skippedLocked = 0;
+    const appliedSet = new Set(latest.appliedBatchIds ?? []);
+    const skippedSet = new Set(latest.skippedAppendBatchIds ?? []);
+
+    for (const batch of batches) {
+        if (appliedSet.has(batch.batchId)) continue;
+        if (skippedSet.has(batch.batchId)) {
+            if (latest.legacy?.scoreLocked) skippedLocked++;
+            else if (latest.state === 'closed' && resolveRoundCloseReason(latest.closeReason) === 'admin_force_hand_in') skippedForced++;
+            continue;
+        }
+        if (latest.legacy?.scoreLocked) {
+            skippedLocked++;
+            skippedSet.add(batch.batchId);
+            const nextSkipped = [...skippedSet];
+            await rounds.updateOne(
+                { _id: latest._id, domainId, tid, participantKey: key },
+                { $set: { skippedAppendBatchIds: nextSkipped } },
+            );
+            latest.skippedAppendBatchIds = nextSkipped;
+            continue;
+        }
+        if (latest.state === 'closed' && resolveRoundCloseReason(latest.closeReason) === 'admin_force_hand_in') {
+            skippedForced++;
+            skippedSet.add(batch.batchId);
+            const nextSkipped = [...skippedSet];
+            await rounds.updateOne(
+                { _id: latest._id, domainId, tid, participantKey: key },
+                { $set: { skippedAppendBatchIds: nextSkipped } },
+            );
+            latest.skippedAppendBatchIds = nextSkipped;
+            continue;
+        }
+
+        const addPids = batch.pids.filter((pid) => !latest.paperPids.includes(pid));
+        const nextPaperPids = [...latest.paperPids, ...addPids];
+        let nextIssuedStatements: Record<number, string> | undefined;
+        if (latest.issuedStatements !== undefined) {
+            nextIssuedStatements = { ...latest.issuedStatements };
+            const missingStatements: number[] = [];
+            for (const pid of addPids) {
+                const edition = batch.issuedStatements?.[pid];
+                if (edition) nextIssuedStatements[pid] = edition;
+                else if (!nextIssuedStatements[pid]) missingStatements.push(pid);
+            }
+            if (missingStatements.length) {
+                const captured = await captureIssuedStatements(tdoc, missingStatements);
+                Object.assign(nextIssuedStatements, captured);
+            }
+        }
+        const asSupplement = latest.state === 'closed';
+        const nextSupplementPids = asSupplement
+            ? [...new Set([...(latest.supplementPids ?? []), ...addPids])]
+            : latest.supplementPids;
+        const nextApplied = [...appliedSet, batch.batchId];
+        const nextHistory = [
+            ...(latest.appendHistory ?? []),
+            {
+                batchId: batch.batchId,
+                order: batch.order,
+                addedAt: batch.addedAt,
+                appliedAt: now,
+                pids: [...addPids],
+                asSupplement,
+            },
+        ];
+
+        const updated = await rounds.updateOne(
+            { _id: latest._id, domainId, tid, participantKey: key, appliedBatchIds: { $ne: batch.batchId } },
+            {
+                $set: {
+                    paperPids: nextPaperPids,
+                    ...(nextIssuedStatements ? { issuedStatements: nextIssuedStatements } : {}),
+                    ...(asSupplement ? { supplementPids: nextSupplementPids } : {}),
+                    appliedBatchIds: nextApplied,
+                    paperVersion: batch.paperVersion,
+                    appendHistory: nextHistory,
+                    scoreDirty: true,
+                    statusDirty: true,
+                },
+            },
+        );
+        if (updated.matchedCount !== 1) continue;
+
+        appliedSet.add(batch.batchId);
+        latest.paperPids = nextPaperPids;
+        if (nextIssuedStatements) latest.issuedStatements = nextIssuedStatements;
+        if (asSupplement) latest.supplementPids = nextSupplementPids;
+        latest.appliedBatchIds = nextApplied;
+        latest.paperVersion = batch.paperVersion;
+        latest.appendHistory = nextHistory;
+        latest.scoreDirty = true;
+        latest.statusDirty = true;
+        changed = true;
+        affected++;
+        if (asSupplement) supplemented++;
+    }
+    return { changed, affected, supplemented, skippedForced, skippedLocked };
+}
 
 /** Read one contest's score history in batches. Replay needs scores and times, never answer bodies or source code. */
 export async function loadReplayRounds(domainId: string, tid: ObjectId): Promise<Map<string, ReplayRound[]>> {
@@ -301,7 +514,9 @@ export async function settleParticipant(domainId: string, tid: ObjectId, uid: nu
         const tdoc = await contest.get(domainId, tid);
         const config = readStoredSetConfig(tdoc);
         if (requirePublished && config.publication !== 'published') throw new ValidationError('contest', null, localizedErrorText`请先发布题目集。`);
-        const { existing, changed } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
+        const { existing, changed: expiredChanged } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
+        const synced = await syncMidExamBatchesForParticipantInside(domainId, tid, key, tdoc, existing, now);
+        const changed = expiredChanged || synced.changed;
         const refresh = existing.filter((round) => !round.legacy?.scoreLocked
             && (round.scoreDirty || round.scoreRevision !== config.revision));
         await refreshScores(domainId, tdoc.score, config, refresh, tdoc.setPoints);
@@ -317,6 +532,25 @@ export async function settleParticipant(domainId: string, tid: ObjectId, uid: nu
 
 export async function settleParticipantRounds(domainId: string, tid: ObjectId, uid: number, contestTeamId?: ObjectId | null, now = new Date()) {
     return (await settleParticipant(domainId, tid, uid, { contestTeamId, now })).rounds;
+}
+
+/**
+ * Settle natural timeout and apply any unapplied mid-exam fixed-problem batches for one
+ * participant key under `withSetParticipantBoundary`. Preserves contest -> participant lock order.
+ */
+export async function settleAndSyncMidExamBatchForParticipant(
+    domainId: string,
+    tid: ObjectId,
+    key: string,
+    tdoc: Tdoc,
+    now: Date,
+    preloadedBatches?: readonly MidExamAppendBatchDoc[],
+): Promise<MidExamBatchSyncStats> {
+    const config = readStoredSetConfig(tdoc);
+    return withSetParticipantBoundary(domainId, tid, key, async () => {
+        const { existing } = await settleInside(domainId, tid, key, config.settings, tdoc.endAt, now);
+        return syncMidExamBatchesForParticipantInside(domainId, tid, key, tdoc, existing, now, preloadedBatches);
+    });
 }
 
 /** Clear only after the selected projection has reached its persistent participant status. */
@@ -383,10 +617,17 @@ export async function openOrResumeRound(input: {
                 resumingExistingOpenRound: hasOpen,
             });
         }
+        const activeBatches = (await listMidExamAppendBatches(input.domainId, input.tid, tdoc as { midExamAppendCount?: number }))
+            .filter((batch) => isMidExamBatchCommittedToContest(batch, tdoc));
+        const appendedPids = appendedFixedPidsFromBatches(activeBatches, input.poolPids);
+        const appendedSet = new Set(appendedPids);
+        const drawPoolPids = appendedPids.length
+            ? input.poolPids.filter((pid) => !appendedSet.has(pid))
+            : input.poolPids;
         let decision: ReturnType<typeof planRoundStart>;
         try {
             decision = planRoundStart(input.settings, { beginAt: input.beginAt, endAt: input.endAt, now: input.now }, existing,
-                input.poolPids, input.poolKinds, input.randomInt);
+                drawPoolPids, input.poolKinds, input.randomInt);
         } catch (error) {
             if (!(error instanceof SetDrawShortageError)) throw error;
             logger.warn('problem set draw rejected domain=%s tid=%s key=%s issued=%d shortages=%o',
@@ -400,12 +641,18 @@ export async function openOrResumeRound(input: {
             if (!open) deny('set_round_closed');
             return open;
         }
+        const finalPaperPids = appendedPids.length
+            ? [...decision.paperPids, ...appendedPids.filter((pid) => !decision.paperPids.includes(pid))]
+            : decision.paperPids;
+        const latestBatch = activeBatches.at(-1);
         const doc: RoundDoc = {
             _id: new ObjectId(), domainId: input.domainId, tid: input.tid, participantKey: key,
             roundNo: decision.roundNo, state: 'open', startedAt: input.now, closedAt: null,
             baseDeadlineAt: roundPersonalEnd(input.settings, input.endAt, input.now),
             ...(input.issuedWithPaperPoints ? { issuedWithPaperPoints: true } : {}),
-            paperPids: decision.paperPids, total: 0, passed: false, detail: {}, accept: 0, penaltySeconds: 0, openSlot: key, scoreDirty: true,
+            ...(activeBatches.length ? { appliedBatchIds: activeBatches.map((b) => b.batchId) } : {}),
+            ...(latestBatch ? { paperVersion: latestBatch.paperVersion } : {}),
+            paperPids: finalPaperPids, total: 0, passed: false, detail: {}, accept: 0, penaltySeconds: 0, openSlot: key, scoreDirty: true,
         };
         if (!input.contestTeamId && input.settings.codePolicy !== 'acm') {
             doc.issuedStatements = await captureIssuedStatements(tdoc, doc.paperPids);
@@ -1261,6 +1508,9 @@ export async function apply(ctx: Context) {
         { key: { domainId: 1, kind: 1, state: 1 }, name: 'activityTextFill', partialFilterExpression: { kind: 'program_fill', state: 'complete' } },
         { key: { domainId: 1, operationId: 1 }, unique: true, name: 'setAnswerOperation' },
         { key: { domainId: 1, tid: 1, roundId: 1, participantKey: 1, acceptedAt: 1 }, name: 'setAnswerOperationRound' });
+    await ctx.db.ensureIndexes(midExamAppendBatches,
+        { key: { domainId: 1, tid: 1, batchId: 1 }, unique: true, name: 'midExamAppendBatchId' },
+        { key: { domainId: 1, tid: 1, order: 1 }, unique: true, name: 'midExamAppendOrder' });
 }
 
 global.Hydro = global.Hydro || { model: {} } as typeof global.Hydro;

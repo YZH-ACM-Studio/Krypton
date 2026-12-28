@@ -364,6 +364,78 @@ export interface TaskAssignCommitExpectation {
     skippedSignature?: string[];
 }
 
+export type TaskAssignGroupOpStage = 'pending' | 'assigned' | 'group_created' | 'group_failed';
+
+export type TaskAssignGroupErrorCode =
+    | 'group_name_conflict'
+    | 'group_validation_failed'
+    | 'group_write_failed'
+    | 'group_rollback_failed'
+    | 'group_reconcile_conflict';
+
+export interface TaskAssignGroupOpSummary {
+    total: number;
+    created: number;
+    upgraded: number;
+    unchanged: number;
+    currentAssignments: number;
+    maxAssignments: number | null;
+    remainingCapacity: number | null;
+}
+
+export interface TaskAssignGroupOpDoc {
+    _id: ObjectId;
+    domainId: string;
+    operationId: string;
+    requestFingerprint: string;
+    taskId: ObjectId;
+    selectedUids: number[];
+    groupName: string;
+    schoolId: ObjectId;
+    stage: TaskAssignGroupOpStage;
+    plannedGroupId: ObjectId;
+    createdGroupId: ObjectId | null;
+    createdGroupMemberCount: number | null;
+    assignedSummary: TaskAssignGroupOpSummary | null;
+    errorReason: string | null;
+    errorCode: TaskAssignGroupErrorCode | null;
+    actorUid: number;
+    createdAt: Date;
+    updatedAt: Date;
+}
+
+export interface TaskAssignCreatedGroupSummary {
+    _id: string;
+    name: string;
+    schoolId: string;
+    memberCount: number;
+    url: string;
+}
+
+export interface TaskAssignGroupErrorInfo {
+    code: TaskAssignGroupErrorCode;
+    message: string;
+    retryable: boolean;
+    conflictGroupId?: string | null;
+    conflictGroupUrl?: string | null;
+}
+
+export interface TaskAssignGroupOpView {
+    operationId: string;
+    stage: TaskAssignGroupOpStage;
+    groupName: string;
+    selectedUids: number[];
+    selectedCount: number;
+    assignedSummary: TaskAssignGroupOpSummary | null;
+    createdGroupId: string | null;
+    createdGroupMemberCount: number | null;
+    createdGroupUrl: string | null;
+    errorCode: TaskAssignGroupErrorCode | null;
+    errorReason: string | null;
+    retryable: boolean;
+    updatedAt: string;
+}
+
 export interface TaskAssignCommitResult {
     success: true;
     taskId: string;
@@ -375,6 +447,29 @@ export interface TaskAssignCommitResult {
     currentAssignments: number;
     maxAssignments: number | null;
     remainingCapacity: number | null;
+    operationId?: string;
+    stage?: 'group_created';
+    groupReused?: boolean;
+    createdGroup?: TaskAssignCreatedGroupSummary | null;
+}
+
+export interface TaskAssignGroupPartialResult {
+    success: false;
+    partialSuccess: true;
+    stage: 'group_failed';
+    taskId: string;
+    operationId: string;
+    groupName: string;
+    selectedUids: number[];
+    total: number;
+    created: number;
+    upgraded: number;
+    unchanged: number;
+    currentAssignments: number;
+    maxAssignments: number | null;
+    remainingCapacity: number | null;
+    createdGroup: null;
+    groupError: TaskAssignGroupErrorInfo;
 }
 
 // ============ Audit ============
@@ -580,6 +675,7 @@ declare module 'hydrooj' {
     interface Collections {
         'tasks.tasks': StoredTask;
         'tasks.assignments': TaskAssignmentDoc;
+        'tasks.assignGroupOps': TaskAssignGroupOpDoc;
         'tasks.audit': AuditLogDoc;
         'tasks.settings': DomainSettingsDoc;
         'tasks.score_pat': PatScoreDoc;

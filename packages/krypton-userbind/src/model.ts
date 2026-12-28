@@ -12,9 +12,13 @@ import { enqueueGroupPush } from './classsignin/scheduler';
 import { getClassSigninConfig, isSchoolSynced, recordGroupDeletionTombstone } from './classsignin/store';
 import {
     createGroupFromBoundUsersWithDependencies,
+    preflightGroupFromBoundUsersWithDependencies,
+    reconcilePlannedGroupFromBoundUsersWithDependencies,
     type BoundUserGroupContext,
     type BoundUserGroupTarget,
     type CreateGroupFromBoundUsersResult,
+    type PreflightGroupFromBoundUsersResult,
+    type ReconcilePlannedGroupOutcome,
 } from './group-export';
 import type { ListStudentsFilter } from './student-filter';
 import { buildStudentsMongoFilter, escapeRegexLiteral, listStudentsFromCollection } from './student-filter';
@@ -379,6 +383,78 @@ export async function createUserGroup(
     }
     enqueueGroupPush(domainId, doc._id);
     return doc;
+}
+
+export async function preflightGroupFromBoundUsers(
+    domainId: string,
+    name: string,
+    targets: BoundUserGroupTarget[],
+): Promise<PreflightGroupFromBoundUsersResult> {
+    return preflightGroupFromBoundUsersWithDependencies(domainId, name, targets, {
+        findStudents: async (targetDomainId, userIds) => studentsColl.find({ domainId: targetDomainId, boundUserId: { $in: userIds } }).toArray(),
+        findExistingUserIds: async (userIds) => {
+            const users = await UserModel.coll.find({ _id: { $in: userIds } } as any, { projection: { _id: 1 } }).toArray();
+            return users.map((user) => user._id);
+        },
+        schoolExists: async (targetDomainId, schoolId) =>
+            Boolean(await schoolsColl.findOne({ domainId: targetDomainId, _id: schoolId }, { projection: { _id: 1 } })),
+        findConflictingLocalGroup: async (targetDomainId, schoolId, groupName) =>
+            userGroupsColl.findOne(
+                { domainId: targetDomainId, schoolId, name: groupName, origin: { $ne: 'classsignin' } },
+                { projection: { _id: 1, name: 1 } },
+            ),
+    });
+}
+
+export async function reconcilePlannedGroupFromBoundUsers(
+    domainId: string,
+    plannedGroupId: ObjectId,
+    expectedSchoolId: ObjectId,
+    expectedName: string,
+    expectedActorUid: number,
+    targets: BoundUserGroupTarget[],
+    context: BoundUserGroupContext,
+    recordSuccess: (result: CreateGroupFromBoundUsersResult) => Promise<void>,
+): Promise<ReconcilePlannedGroupOutcome> {
+    return reconcilePlannedGroupFromBoundUsersWithDependencies(
+        domainId,
+        plannedGroupId,
+        expectedSchoolId,
+        expectedName,
+        expectedActorUid,
+        targets,
+        context,
+        {
+            findStudents: async (targetDomainId, userIds) => studentsColl.find({ domainId: targetDomainId, boundUserId: { $in: userIds } }).toArray(),
+            findExistingUserIds: async (userIds) => {
+                const users = await UserModel.coll.find({ _id: { $in: userIds } } as any, { projection: { _id: 1 } }).toArray();
+                return users.map((user) => user._id);
+            },
+            getGroup: async (targetDomainId, groupId) => userGroupsColl.findOne({ domainId: targetDomainId, _id: groupId }),
+            countTotalStudentMembership: (targetDomainId, groupId) => studentsColl.countDocuments({ domainId: targetDomainId, groupIds: groupId }),
+            addStudentMembership: async (targetDomainId, schoolId, recordIds, userIds, groupId) => {
+                const result = await studentsColl.updateMany(
+                    {
+                        domainId: targetDomainId,
+                        schoolId,
+                        _id: { $in: recordIds },
+                        boundUserId: { $in: userIds },
+                    },
+                    { $addToSet: { groupIds: groupId } as any },
+                );
+                return result.matchedCount;
+            },
+            addUserMembership: async (userIds, groupId) => {
+                const result = await UserModel.coll.updateMany({ _id: { $in: userIds } } as any, { $addToSet: { parentUserGroupId: groupId as any } });
+                return result.matchedCount;
+            },
+            countStudentMembership: (targetDomainId, recordIds, groupId) =>
+                studentsColl.countDocuments({ domainId: targetDomainId, _id: { $in: recordIds }, groupIds: groupId }),
+            countUserMembership: (userIds, groupId) => UserModel.coll.countDocuments({ _id: { $in: userIds }, parentUserGroupId: groupId } as any),
+            recordSuccess,
+            logError: (message, logContext) => console.error(message, logContext),
+        },
+    );
 }
 
 export async function createGroupFromBoundUsers(
@@ -1417,6 +1493,8 @@ export const userBindModel = {
 
     // Groups
     createUserGroup,
+    preflightGroupFromBoundUsers,
+    reconcilePlannedGroupFromBoundUsers,
     createGroupFromBoundUsers,
     listUserGroups,
     listTeacherGroups,

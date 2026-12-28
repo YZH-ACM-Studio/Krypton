@@ -208,7 +208,10 @@ describe('q38 / §3.1 #4: student task pages & admin edit assignMode', () => {
 });
 
 describe('task.1: admin tasks assign page search, multi-source preview, capacity distinction, and conflict handling', () => {
-  function renderAssignPage(taskOverrides: Record<string, unknown> = {}) {
+  function renderAssignPage(
+    taskOverrides: Record<string, unknown> = {},
+    pageOverrides: Record<string, unknown> = {},
+  ) {
     return render(
       <BootstrapProvider
         bootstrap={makeBootstrap('admin_tasks_assign.html', {
@@ -251,6 +254,9 @@ describe('task.1: admin tasks assign page search, multi-source preview, capacity
           assignableSchoolIds: [schoolA],
           canAssignAnyUser: true,
           canCreateUserGroup: true,
+          defaultGroupName: '寒假集训选拔任务 2026-12-29',
+          recentAssignGroupOps: [],
+          ...pageOverrides,
         })}
       >
         <AdminTasksAssignPage />
@@ -792,5 +798,390 @@ describe('task.1: admin tasks assign page search, multi-source preview, capacity
     await waitFor(() => expect(screen.getByText(/系统未执行截断分配/)).toBeInTheDocument());
     expect(commitCalled).toBe(true);
     expect(screen.getByRole('button', { name: /确认分配/ })).toBeDisabled();
+  });
+
+  it('task.2: hides one-shot group option without privilege, defaults unchecked, allows unbound/cross-school when unchecked, and blocks when checked', async () => {
+    const user = userEvent.setup();
+    const previewBody = (eligibility: Record<string, unknown>) =>
+      jsonResponse({
+        taskId,
+        taskTitle: '寒假集训选拔任务',
+        taskIsActive: true,
+        assignMode: 'self_or_admin',
+        admissionMode: 'auto',
+        admissionQuota: null,
+        selectedUids: [102, 106],
+        selectedCount: 2,
+        duplicateInputCount: 0,
+        alreadyAdminCount: 0,
+        upgradeFromSelfClaimCount: 1,
+        alreadyParticipatingCount: 1,
+        newClaimCount: 1,
+        completedInSelectionCount: 1,
+        currentAssignments: 2,
+        maxAssignments: 10,
+        remainingCapacity: 8,
+        projectedAssignments: 3,
+        remainingAfterAssign: 7,
+        exceedsMaxAssignments: false,
+        overCapacityBy: 0,
+        participants: [],
+        participantsTruncated: false,
+        skippedTotal: 0,
+        skippedSummary: [],
+        skippedItems: [],
+        skippedItemsTruncated: false,
+        canCommit: true,
+        blockingReasons: [],
+        previewFingerprint: 'fp-group-check',
+        expectedCurrentAssignments: 2,
+        expectedMaxAssignments: 10,
+        groupEligibility: {
+          canCreateGroupPrivilege: false,
+          allBound: false,
+          unboundCount: 1,
+          singleSchool: false,
+          schoolId: null,
+          schoolName: null,
+          schoolCount: 1,
+          eligible: false,
+          ...eligibility,
+        },
+      });
+
+    // 1. Without canCreateUserGroup privilege -> checkbox must NOT render
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(previewBody({ canCreateGroupPrivilege: false }));
+    const { unmount } = renderAssignPage({}, { canCreateUserGroup: false });
+    await user.type(screen.getByLabelText(/手动输入 UID/), '102, 106');
+    await user.click(screen.getByRole('button', { name: /预检名单/ }));
+    await waitFor(() => expect(screen.getByText(/本次去重总人数/)).toBeInTheDocument());
+    expect(screen.queryByRole('checkbox', { name: /同时创建用户组/ })).not.toBeInTheDocument();
+    unmount();
+
+    // 2. With canCreateUserGroup privilege -> default unchecked allows unbound commit; checking shows unbound warning & disables confirm
+    spy.mockResolvedValueOnce(previewBody({ canCreateGroupPrivilege: true, allBound: false, unboundCount: 1, eligible: false }));
+    renderAssignPage({}, { canCreateUserGroup: true });
+    await user.type(screen.getByLabelText(/手动输入 UID/), '102, 106');
+    await user.click(screen.getByRole('button', { name: /预检名单/ }));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /同时创建用户组/ })).toBeInTheDocument());
+
+    const checkbox = screen.getByRole('checkbox', { name: /同时创建用户组/ });
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByRole('button', { name: /确认分配（2 人）/ })).toBeEnabled();
+
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+    expect(screen.getByLabelText(/用户组名称/)).toBeInTheDocument();
+    expect(screen.getByText(/包含 1 名未绑定/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /确认分配并建组（2 人）/ })).toBeDisabled();
+
+    // Unchecking restores commit ability without group restrictions (A76)
+    await user.click(checkbox);
+    expect(screen.getByRole('button', { name: /确认分配（2 人）/ })).toBeEnabled();
+  });
+
+  it('task.2: handles partial failure (207 group_failed) and retries only group creation with locked operationId & selectedUids via domainPath', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({}, '', `/d/school_a/admin/tasks/${taskId}/assign`);
+    const postCalls: Array<{ url: string; params: URLSearchParams }> = [];
+    const createdGid = '67a100000000000000000999';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/assign-preview')) {
+        return jsonResponse({
+          taskId,
+          taskTitle: '寒假集训选拔任务',
+          taskIsActive: true,
+          assignMode: 'self_or_admin',
+          admissionMode: 'auto',
+          admissionQuota: null,
+          selectedUids: [102, 103],
+          selectedCount: 2,
+          duplicateInputCount: 0,
+          alreadyAdminCount: 0,
+          upgradeFromSelfClaimCount: 1,
+          alreadyParticipatingCount: 1,
+          newClaimCount: 1,
+          completedInSelectionCount: 1,
+          currentAssignments: 2,
+          maxAssignments: 10,
+          remainingCapacity: 8,
+          projectedAssignments: 3,
+          remainingAfterAssign: 7,
+          exceedsMaxAssignments: false,
+          overCapacityBy: 0,
+          participants: [],
+          participantsTruncated: false,
+          skippedTotal: 0,
+          skippedSummary: [],
+          skippedItems: [],
+          skippedItemsTruncated: false,
+          canCommit: true,
+          blockingReasons: [],
+          previewFingerprint: 'fp-partial-207',
+          expectedCurrentAssignments: 2,
+          expectedMaxAssignments: 10,
+          groupEligibility: {
+            canCreateGroupPrivilege: true,
+            allBound: true,
+            unboundCount: 0,
+            singleSchool: true,
+            schoolId: schoolA,
+            schoolName: '一中',
+            schoolCount: 1,
+            eligible: true,
+          },
+        });
+      }
+      if (url.endsWith(`/admin/tasks/${taskId}/assign`) && init?.method === 'POST') {
+        const params = new URLSearchParams(String(init.body || ''));
+        postCalls.push({ url, params });
+        if (params.get('operation') === 'batch') {
+          return jsonResponse(
+            {
+              success: false,
+              partialSuccess: true,
+              stage: 'group_failed',
+              taskId,
+              operationId: params.get('operationId'),
+              groupName: params.get('groupName'),
+              selectedUids: [102, 103],
+              total: 2,
+              created: 1,
+              upgraded: 1,
+              unchanged: 0,
+              currentAssignments: 3,
+              maxAssignments: 10,
+              remainingCapacity: 7,
+              createdGroup: null,
+              groupError: {
+                code: 'group_write_failed',
+                message: '任务已成功分配，但创建用户组时写入失败并已回滚，请点击重试建组。',
+                retryable: true,
+              },
+            },
+            207,
+          );
+        }
+        if (params.get('operation') === 'retry_group') {
+          return jsonResponse({
+            success: true,
+            taskId,
+            operationId: params.get('operationId'),
+            stage: 'group_created',
+            groupReused: false,
+            selectedUids: [102, 103],
+            total: 2,
+            created: 1,
+            upgraded: 1,
+            unchanged: 0,
+            currentAssignments: 3,
+            maxAssignments: 10,
+            remainingCapacity: 7,
+            createdGroup: {
+              _id: createdGid,
+              name: params.get('groupName'),
+              schoolId: schoolA,
+              memberCount: 2,
+              url: `/admin/userbind/groups/${createdGid}`,
+            },
+          });
+        }
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderAssignPage({ admissionMode: 'auto', quota: null });
+    await user.type(screen.getByLabelText(/手动输入 UID/), '102, 103');
+    await user.click(screen.getByRole('button', { name: /预检名单/ }));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /同时创建用户组/ })).toBeInTheDocument());
+
+    await user.click(screen.getByRole('checkbox', { name: /同时创建用户组/ }));
+    const groupInput = screen.getByLabelText(/用户组名称/);
+    await user.clear(groupInput);
+    await user.type(groupInput, '乙丙集训组');
+    await user.click(screen.getByRole('button', { name: /确认分配并建组（2 人）/ }));
+
+    await waitFor(() => expect(screen.getByText(/任务已分配，用户组创建未完成/)).toBeInTheDocument());
+    expect(screen.getByText(/写入失败并已回滚/)).toBeInTheDocument();
+
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0].url).toBe(`/d/school_a/admin/tasks/${taskId}/assign`);
+    expect(postCalls[0].params.get('createGroup')).toBe('true');
+    expect(postCalls[0].params.get('groupName')).toBe('乙丙集训组');
+    const opId = postCalls[0].params.get('operationId');
+    expect(opId).toBeTruthy();
+
+    // Retry group creation using the EXACT same operationId and locked selectedUids
+    await user.click(screen.getByRole('button', { name: /仅重试建组/ }));
+    await waitFor(() => expect(screen.getByText(/分配并建组完成/)).toBeInTheDocument());
+    expect(postCalls).toHaveLength(2);
+    expect(postCalls[1].url).toBe(`/d/school_a/admin/tasks/${taskId}/assign`);
+    expect(postCalls[1].params.get('operation')).toBe('retry_group');
+    expect(postCalls[1].params.get('operationId')).toBe(opId);
+    expect(postCalls[1].params.get('groupName')).toBe('乙丙集训组');
+    expect(postCalls[1].params.get('selectedUids')).toBe(JSON.stringify([102, 103]));
+    expect(screen.getByRole('link', { name: /查看用户组/ })).toHaveAttribute('href', `/d/school_a/admin/userbind/groups/${createdGid}`);
+  });
+
+  it('task.2: keeps the exact same operationId after a lost network response and confirms reused group on retry', async () => {
+    const user = userEvent.setup();
+    const seenOpIds: string[] = [];
+    let attempt = 0;
+    const createdGid = '67a100000000000000000888';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/assign-preview')) {
+        return jsonResponse({
+          taskId,
+          taskTitle: '寒假集训选拔任务',
+          taskIsActive: true,
+          assignMode: 'self_or_admin',
+          admissionMode: 'auto',
+          admissionQuota: null,
+          selectedUids: [102, 103],
+          selectedCount: 2,
+          duplicateInputCount: 0,
+          alreadyAdminCount: 0,
+          upgradeFromSelfClaimCount: 1,
+          alreadyParticipatingCount: 1,
+          newClaimCount: 1,
+          completedInSelectionCount: 1,
+          currentAssignments: 2,
+          maxAssignments: 10,
+          remainingCapacity: 8,
+          projectedAssignments: 3,
+          remainingAfterAssign: 7,
+          exceedsMaxAssignments: false,
+          overCapacityBy: 0,
+          participants: [],
+          participantsTruncated: false,
+          skippedTotal: 0,
+          skippedSummary: [],
+          skippedItems: [],
+          skippedItemsTruncated: false,
+          canCommit: true,
+          blockingReasons: [],
+          previewFingerprint: 'fp-lost-net',
+          expectedCurrentAssignments: 2,
+          expectedMaxAssignments: 10,
+          groupEligibility: {
+            canCreateGroupPrivilege: true,
+            allBound: true,
+            unboundCount: 0,
+            singleSchool: true,
+            schoolId: schoolA,
+            schoolName: '一中',
+            schoolCount: 1,
+            eligible: true,
+          },
+        });
+      }
+      if (url.endsWith(`/admin/tasks/${taskId}/assign`) && init?.method === 'POST') {
+        attempt++;
+        const params = new URLSearchParams(String(init.body || ''));
+        seenOpIds.push(params.get('operationId') || '');
+        if (attempt === 1) {
+          throw new TypeError('Failed to fetch');
+        }
+        return jsonResponse({
+          success: true,
+          taskId,
+          operationId: params.get('operationId'),
+          stage: 'group_created',
+          groupReused: true,
+          selectedUids: [102, 103],
+          total: 2,
+          created: 1,
+          upgraded: 1,
+          unchanged: 0,
+          currentAssignments: 3,
+          maxAssignments: 10,
+          remainingCapacity: 7,
+          createdGroup: {
+            _id: createdGid,
+            name: '响应丢失重查组',
+            schoolId: schoolA,
+            memberCount: 2,
+            url: `/admin/userbind/groups/${createdGid}`,
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderAssignPage({ admissionMode: 'auto', quota: null });
+    await user.type(screen.getByLabelText(/手动输入 UID/), '102, 103');
+    await user.click(screen.getByRole('button', { name: /预检名单/ }));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /同时创建用户组/ })).toBeInTheDocument());
+
+    await user.click(screen.getByRole('checkbox', { name: /同时创建用户组/ }));
+    const groupInput = screen.getByLabelText(/用户组名称/);
+    await user.clear(groupInput);
+    await user.type(groupInput, '响应丢失重查组');
+    await user.click(screen.getByRole('button', { name: /确认分配并建组（2 人）/ }));
+
+    await waitFor(() => expect(screen.getByText(/未收到响应/)).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: /按原操作核对并重试/ }));
+
+    await waitFor(() => expect(screen.getByText(/已核对并复用原操作创建的用户组/)).toBeInTheDocument());
+    expect(seenOpIds).toHaveLength(2);
+    expect(seenOpIds[0]).toBeTruthy();
+    expect(seenOpIds[1]).toBe(seenOpIds[0]);
+  });
+
+  it('task.2: renders unresolved SSR pending group ops for direct retry and displays 409 operation_conflict even without active preview', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      jsonResponse(
+        {
+          success: false,
+          conflict: {
+            code: 'operation_conflict',
+            message: '该操作标识已绑定其他任务、名单或用户组名称，无法复用。',
+            reasons: ['该操作标识已绑定原选中参与人名单，不能携带不同名单复用。'],
+          },
+        },
+        409,
+      ),
+    );
+
+    renderAssignPage(
+      { admissionMode: 'auto', quota: null },
+      {
+        recentAssignGroupOps: [
+          {
+            operationId: 'op-ssr-1',
+            stage: 'group_failed',
+            groupName: '刷新后待重试组',
+            selectedUids: [102, 103],
+            selectedCount: 2,
+            assignedSummary: {
+              total: 2,
+              created: 1,
+              upgraded: 1,
+              unchanged: 0,
+              currentAssignments: 3,
+              maxAssignments: 10,
+              remainingCapacity: 7,
+            },
+            createdGroupId: null,
+            createdGroupMemberCount: null,
+            createdGroupUrl: null,
+            errorCode: 'group_write_failed',
+            errorReason: '上次建组写入失败并已回滚，请点击重试。',
+            retryable: true,
+            updatedAt: '2026-12-28T09:00:00.000Z',
+          },
+        ],
+      },
+    );
+
+    expect(screen.getByText(/待完成的一次性建组操作：刷新后待重试组/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /仅重试建组（原 2 人）/ }));
+    await waitFor(() => expect(screen.getByText(/操作冲突，未能完成提交/)).toBeInTheDocument());
+    expect(screen.getByText(/不能携带不同名单复用/)).toBeInTheDocument();
   });
 });

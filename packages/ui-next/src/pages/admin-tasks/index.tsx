@@ -66,7 +66,12 @@ import {
 } from '@/components/task-graph';
 import { TaskListFilters, TaskListPagination, type TaskListData } from '@/components/task-list-filters';
 import { TaskYearSetInput } from '@/components/task-year-set-input';
-import { AdminTaskAssignWorkspace, type TaskAssignMode } from './assign-dialog';
+import {
+  AdminTaskAssignWorkspace,
+  TaskAssignCreateGroupConfirmAddon,
+  type TaskAssignGroupOpView,
+  type TaskAssignMode,
+} from './assign-dialog';
 
 // ─── Shared task-management workspace ─────────────────────────────────────
 
@@ -1041,6 +1046,9 @@ export function AdminTasksAssignPage() {
     assignableGroupIds?: string[];
     assignableSchoolIds?: string[];
     canAssignAnyUser?: boolean;
+    canCreateUserGroup?: boolean;
+    defaultGroupName?: string;
+    recentAssignGroupOps?: TaskAssignGroupOpView[];
   };
   const studentByUid = data.studentByUid || {};
 
@@ -1071,6 +1079,10 @@ export function AdminTasksAssignPage() {
         assignableGroupIds={data.assignableGroupIds}
         assignableSchoolIds={data.assignableSchoolIds}
         canAssignAnyUser={data.canAssignAnyUser}
+        canCreateUserGroup={Boolean(data.canCreateUserGroup)}
+        defaultGroupName={data.defaultGroupName}
+        initialPendingGroupOps={data.recentAssignGroupOps}
+        renderConfirmAddon={(ctx) => <TaskAssignCreateGroupConfirmAddon {...ctx} />}
       />
 
       <Panel flush title={`已分配 (${data.assignments.length})`}>

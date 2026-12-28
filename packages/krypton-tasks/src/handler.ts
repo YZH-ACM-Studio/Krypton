@@ -66,7 +66,13 @@ import {
     parseCaccYear,
 } from './cacc';
 import { assignmentsColl, caccScoreColl, cspScoreColl, gpltScoreColl, patScoreColl, tasksColl } from './db';
-import { taskModel, TaskAssignConflictError, TaskAssignmentTransitionError } from './model';
+import {
+    computeAssignGroupRequestFingerprint,
+    taskModel,
+    TaskAssignConflictError,
+    TaskAssignGroupOpConflictError,
+    TaskAssignmentTransitionError,
+} from './model';
 import { createTaskBatchCache, isLivePreset, listTagAcCountOptions, presetSummaries, validateTagAcCountGraph } from './presets';
 import { buildTaskStatsCsv, defaultTaskGroupName } from './stats-export';
 import type {
@@ -78,6 +84,12 @@ import type {
     TaskAccess,
     TaskAssignCommitExpectation,
     TaskAssignCommitResult,
+    TaskAssignCreatedGroupSummary,
+    TaskAssignGroupErrorInfo,
+    TaskAssignGroupOpDoc,
+    TaskAssignGroupOpSummary,
+    TaskAssignGroupOpView,
+    TaskAssignGroupPartialResult,
     TaskAssignGroupEligibility,
     TaskAssignMode,
     TaskAssignPreviewParticipant,
@@ -1640,6 +1652,480 @@ function parseExpectedMaxAssignments(raw: string | undefined): number | null | u
     return undefined;
 }
 
+const ASSIGN_GROUP_OPERATION_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+const ASSIGN_GROUP_NAME_MAX_LENGTH = 128;
+
+function isTaskAssignGroupOpConflictError(error: unknown): error is TaskAssignGroupOpConflictError {
+    return typeof TaskAssignGroupOpConflictError === 'function' && error instanceof TaskAssignGroupOpConflictError;
+}
+
+function parseAssignGroupOperationId(raw: string | undefined): string {
+    const trimmed = (raw || '').trim();
+    if (!trimmed || !ASSIGN_GROUP_OPERATION_ID_RE.test(trimmed)) {
+        throw new ValidationError('operationId', null, localizedErrorText`缺少有效的建组操作标识，请刷新页面后重试。`);
+    }
+    return trimmed;
+}
+
+function parseAssignGroupName(raw: string | undefined): string {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) {
+        throw new ValidationError('groupName', null, localizedErrorText`请填写要创建的用户组名称。`);
+    }
+    if (trimmed.length > ASSIGN_GROUP_NAME_MAX_LENGTH) {
+        throw new ValidationError(
+            'groupName',
+            null,
+            localizedErrorText`用户组名称不能超过 ${ASSIGN_GROUP_NAME_MAX_LENGTH} 个字符。`,
+        );
+    }
+    return trimmed;
+}
+
+function parseLockedSelectedUids(raw: unknown): number[] | null {
+    if (raw === undefined || raw === null) return null;
+    let parsed: unknown = raw;
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        try {
+            parsed = JSON.parse(trimmed);
+        } catch {
+            throw new ValidationError('selectedUids', null, localizedErrorText`原选中名单参数格式无效，请刷新页面后重试。`);
+        }
+    }
+    if (!Array.isArray(parsed)) {
+        throw new ValidationError('selectedUids', null, localizedErrorText`原选中名单参数格式无效，请刷新页面后重试。`);
+    }
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const item of parsed) {
+        const num = typeof item === 'number' ? item : typeof item === 'string' && /^[1-9]\d*$/.test(item.trim()) ? Number(item.trim()) : Number.NaN;
+        if (!Number.isSafeInteger(num) || num <= 0) {
+            throw new ValidationError('selectedUids', null, localizedErrorText`原选中名单包含无效的用户 UID。`);
+        }
+        if (!seen.has(num)) {
+            seen.add(num);
+            out.push(num);
+        }
+    }
+    out.sort((a, b) => a - b);
+    return out;
+}
+
+function sameSortedUidList(left: readonly number[], right: readonly number[]): boolean {
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+        if (left[i] !== right[i]) return false;
+    }
+    return true;
+}
+
+function computeOpRequestFingerprint(domainId: string, tid: ObjectId, selectedUids: readonly number[], groupName: string): string {
+    if (typeof computeAssignGroupRequestFingerprint === 'function') {
+        return computeAssignGroupRequestFingerprint({
+            domainId,
+            taskId: tid.toHexString(),
+            selectedUids,
+            groupName,
+        });
+    }
+    return `${domainId}:${tid.toHexString()}:${selectedUids.join(',')}:${groupName.trim()}`;
+}
+
+function verifyAssignGroupOpMatch(
+    existingOp: TaskAssignGroupOpDoc,
+    tid: ObjectId,
+    actorUid: number,
+    opts: { groupName?: string; selectedUids?: number[] | null } = {},
+): string[] {
+    const reasons: string[] = [];
+    if (existingOp.actorUid !== actorUid) {
+        reasons.push('该操作标识由其他管理员发起，当前账号不能复用。');
+    }
+    if (!existingOp.taskId.equals(tid)) {
+        reasons.push('该操作标识绑定于其他任务，不能复用于当前任务。');
+    }
+    if (opts.groupName !== undefined && existingOp.groupName !== opts.groupName) {
+        reasons.push('该操作标识已绑定其他用户组名称，不能修改组名后复用。');
+    }
+    if (opts.selectedUids !== undefined && opts.selectedUids !== null && !sameSortedUidList(existingOp.selectedUids, opts.selectedUids)) {
+        reasons.push('该操作标识已绑定原选中参与人名单，不能携带不同名单复用。');
+    }
+    const storedFp = computeOpRequestFingerprint(existingOp.domainId, existingOp.taskId, existingOp.selectedUids, existingOp.groupName);
+    if (existingOp.requestFingerprint && existingOp.requestFingerprint !== storedFp) {
+        reasons.push('该操作记录的请求指纹校验不一致，已拒绝复用。');
+    }
+    return reasons;
+}
+
+function extractErrorReasonText(error: unknown): string {
+    if (error && typeof error === 'object') {
+        const params = (error as { params?: unknown[] }).params;
+        if (Array.isArray(params)) {
+            const p2 = params[2];
+            if (typeof p2 === 'string' && p2.trim()) return p2.trim();
+            if (p2 && typeof p2 === 'object' && 'raw' in p2 && typeof (p2 as { raw?: unknown }).raw === 'string') {
+                return String((p2 as { raw: string }).raw).trim();
+            }
+            const p0 = params[0];
+            if (typeof p0 === 'string' && p0.trim()) return p0.trim();
+        }
+    }
+    return error instanceof Error ? error.message.trim() : String(error || '').trim();
+}
+
+function classifyAssignGroupError(error: unknown, groupName: string): TaskAssignGroupErrorInfo {
+    const errName = error && typeof error === 'object' ? (error as { name?: unknown }).name : '';
+    const errParams = error && typeof error === 'object' ? (error as { params?: unknown[] }).params : undefined;
+    const rawReason = extractErrorReasonText(error);
+
+    if (errName === 'ValidationError' || error instanceof ValidationError) {
+        if (rawReason.includes('Group name already exists') || rawReason.includes('已存在名为') || rawReason.includes('同名')) {
+            return {
+                code: 'group_name_conflict',
+                message: `任务已成功分配，但该学校下已存在名为「${groupName}」的用户组，未能创建用户组。请处理同名冲突后再重试建组。`,
+                retryable: true,
+            };
+        }
+        return {
+            code: 'group_validation_failed',
+            message: rawReason
+                ? `任务已成功分配，但创建用户组校验未通过：${rawReason}`
+                : '任务已成功分配，但创建用户组校验未通过，请核对学生绑定与同校状态后重试。',
+            retryable: true,
+        };
+    }
+
+    if (Array.isArray(errParams) && errParams[0] === 'Task user group rollback failed') {
+        return {
+            code: 'group_rollback_failed',
+            message: '任务已成功分配，但创建用户组写入失败且自动回滚未完全确认。原有分配与进度已保留，请点击「仅重试建组」核对原操作状态。',
+            retryable: true,
+        };
+    }
+
+    return {
+        code: 'group_write_failed',
+        message: '任务已成功分配，但创建用户组时写入失败并已回滚。原有分配与进度已保留，请点击「仅重试建组」仅针对原选中名单重试建组。',
+        retryable: true,
+    };
+}
+
+function projectAssignGroupOpView(handler: Handler, op: TaskAssignGroupOpDoc): TaskAssignGroupOpView {
+    const createdGroupId = op.createdGroupId ? op.createdGroupId.toHexString() : null;
+    return {
+        operationId: op.operationId,
+        stage: op.stage,
+        groupName: op.groupName,
+        selectedUids: op.selectedUids,
+        selectedCount: op.selectedUids.length,
+        assignedSummary: op.assignedSummary,
+        createdGroupId,
+        createdGroupMemberCount: op.createdGroupMemberCount,
+        createdGroupUrl: op.createdGroupId ? handler.url('admin_userbind_group_detail', { groupId: op.createdGroupId }) : null,
+        errorCode: op.errorCode,
+        errorReason: op.errorReason,
+        retryable: op.errorCode !== 'group_reconcile_conflict',
+        updatedAt: (op.updatedAt instanceof Date ? op.updatedAt : new Date()).toISOString(),
+    };
+}
+
+function fallbackAssignedSummary(op: TaskAssignGroupOpDoc): TaskAssignGroupOpSummary {
+    return (
+        op.assignedSummary ?? {
+            total: op.selectedUids.length,
+            created: 0,
+            upgraded: 0,
+            unchanged: op.selectedUids.length,
+            currentAssignments: op.selectedUids.length,
+            maxAssignments: null,
+            remainingCapacity: null,
+        }
+    );
+}
+
+async function respondAssignGroupOperationConflict(
+    handler: Handler,
+    tid: ObjectId,
+    operationId: string,
+    reasons: string[],
+    wantsJson: boolean,
+): Promise<void> {
+    await OplogModel.log(handler, 'tasks.assign_group_op_conflict', {
+        taskId: tid.toHexString(),
+        operationId,
+        reasonCount: reasons.length,
+    });
+    const message = '该操作标识已绑定其他任务、名单或用户组名称，无法复用。请重新预检并重新发起分配。';
+    if (wantsJson) {
+        handler.response.status = 409;
+        handler.response.type = 'application/json';
+        handler.response.body = {
+            success: false,
+            conflict: {
+                code: 'operation_conflict',
+                message,
+                reasons,
+            },
+        };
+        return;
+    }
+    const reason = scalarBatchFailureReason(reasons[0] || message);
+    throw new ValidationError('operationId', null, localizedErrorText`${reason}`);
+}
+
+async function completeGroupForAssignOp(
+    handler: Handler,
+    domainId: string,
+    tid: ObjectId,
+    op: TaskAssignGroupOpDoc,
+    wantsJson: boolean,
+): Promise<void> {
+    const summary = fallbackAssignedSummary(op);
+
+    const writeSuccessResponse = (createdGroup: TaskAssignCreatedGroupSummary, groupReused: boolean) => {
+        if (wantsJson) {
+            const payload: TaskAssignCommitResult = {
+                success: true,
+                taskId: tid.toHexString(),
+                selectedUids: op.selectedUids,
+                total: summary.total,
+                created: summary.created,
+                upgraded: summary.upgraded,
+                unchanged: summary.unchanged,
+                currentAssignments: summary.currentAssignments,
+                maxAssignments: summary.maxAssignments,
+                remainingCapacity: summary.remainingCapacity,
+                operationId: op.operationId,
+                stage: 'group_created',
+                groupReused,
+                createdGroup,
+            };
+            handler.response.status = 200;
+            handler.response.type = 'application/json';
+            handler.response.body = payload;
+            return;
+        }
+        handler.response.redirect = createdGroup.url;
+    };
+
+    const writePartialFailureResponse = (groupError: TaskAssignGroupErrorInfo) => {
+        if (wantsJson) {
+            const payload: TaskAssignGroupPartialResult = {
+                success: false,
+                partialSuccess: true,
+                stage: 'group_failed',
+                taskId: tid.toHexString(),
+                operationId: op.operationId,
+                groupName: op.groupName,
+                selectedUids: op.selectedUids,
+                total: summary.total,
+                created: summary.created,
+                upgraded: summary.upgraded,
+                unchanged: summary.unchanged,
+                currentAssignments: summary.currentAssignments,
+                maxAssignments: summary.maxAssignments,
+                remainingCapacity: summary.remainingCapacity,
+                createdGroup: null,
+                groupError,
+            };
+            handler.response.status = 207;
+            handler.response.type = 'application/json';
+            handler.response.body = payload;
+            return;
+        }
+        throw new ValidationError('groupName', null, localizedErrorText`${groupError.message}`);
+    };
+
+    if (op.stage === 'group_created' && op.createdGroupId) {
+        const existingGroup =
+            typeof userBindModel.getUserGroup === 'function' ? await userBindModel.getUserGroup(domainId, op.createdGroupId) : null;
+        const createdGroup: TaskAssignCreatedGroupSummary = {
+            _id: op.createdGroupId.toHexString(),
+            name: existingGroup?.name || op.groupName,
+            schoolId: (existingGroup?.schoolId || op.schoolId).toHexString(),
+            memberCount: op.createdGroupMemberCount ?? op.selectedUids.length,
+            url: handler.url('admin_userbind_group_detail', { groupId: op.createdGroupId }),
+        };
+        writeSuccessResponse(createdGroup, true);
+        return;
+    }
+
+    const userByUid = await batchGetUsers(domainId, op.selectedUids);
+    const targets = op.selectedUids.map((uid) => ({
+        userId: uid,
+        username: userByUid[uid]?.uname || `uid:${uid}`,
+    }));
+
+    try {
+        const reconcile = await userBindModel.reconcilePlannedGroupFromBoundUsers(
+            domainId,
+            op.plannedGroupId,
+            op.schoolId,
+            op.groupName,
+            op.actorUid,
+            targets,
+            { taskId: tid.toHexString(), operationId: op.operationId },
+            async (repaired) => {
+                await OplogModel.log(handler, 'tasks.assign_batch_create_group', {
+                    taskId: tid.toHexString(),
+                    operationId: op.operationId,
+                    groupId: repaired.group._id.toHexString(),
+                    schoolId: repaired.group.schoolId.toHexString(),
+                    memberCount: repaired.memberCount,
+                    repaired: true,
+                });
+            },
+        );
+
+        if (reconcile.status === 'confirmed_existing' || reconcile.status === 'repaired_existing') {
+            await taskModel.markAssignGroupOpCreated(domainId, op.operationId, reconcile.group._id, reconcile.memberCount);
+            await OplogModel.log(handler, 'tasks.assign_batch_create_group_reconciled', {
+                taskId: tid.toHexString(),
+                operationId: op.operationId,
+                groupId: reconcile.group._id.toHexString(),
+                schoolId: reconcile.group.schoolId.toHexString(),
+                memberCount: reconcile.memberCount,
+                repaired: reconcile.status === 'repaired_existing',
+            });
+            writeSuccessResponse(
+                {
+                    _id: reconcile.group._id.toHexString(),
+                    name: reconcile.group.name,
+                    schoolId: reconcile.group.schoolId.toHexString(),
+                    memberCount: reconcile.memberCount,
+                    url: handler.url('admin_userbind_group_detail', { groupId: reconcile.group._id }),
+                },
+                true,
+            );
+            return;
+        }
+
+        if (reconcile.status === 'conflict_modified') {
+            const groupError: TaskAssignGroupErrorInfo = {
+                code: 'group_reconcile_conflict',
+                message: reconcile.reason,
+                retryable: false,
+                conflictGroupId: reconcile.group._id.toHexString(),
+                conflictGroupUrl: handler.url('admin_userbind_group_detail', { groupId: reconcile.group._id }),
+            };
+            await taskModel.markAssignGroupOpFailed(domainId, op.operationId, groupError.code, groupError.message);
+            await OplogModel.log(handler, 'tasks.assign_batch_group_failed', {
+                taskId: tid.toHexString(),
+                operationId: op.operationId,
+                groupId: reconcile.group._id.toHexString(),
+                errorCode: groupError.code,
+                selectedCount: op.selectedUids.length,
+            });
+            writePartialFailureResponse(groupError);
+            return;
+        }
+
+        const created = await userBindModel.createGroupFromBoundUsers(
+            domainId,
+            op.groupName,
+            op.actorUid,
+            targets,
+            {
+                taskId: tid.toHexString(),
+                operationId: op.operationId,
+                plannedGroupId: op.plannedGroupId,
+            },
+            async (createdResult) => {
+                await OplogModel.log(handler, 'tasks.assign_batch_create_group', {
+                    taskId: tid.toHexString(),
+                    operationId: op.operationId,
+                    groupId: createdResult.group._id.toHexString(),
+                    schoolId: createdResult.group.schoolId.toHexString(),
+                    memberCount: createdResult.memberCount,
+                });
+            },
+        );
+        await taskModel.markAssignGroupOpCreated(domainId, op.operationId, created.group._id, created.memberCount);
+        writeSuccessResponse(
+            {
+                _id: created.group._id.toHexString(),
+                name: created.group.name,
+                schoolId: created.group.schoolId.toHexString(),
+                memberCount: created.memberCount,
+                url: handler.url('admin_userbind_group_detail', { groupId: created.group._id }),
+            },
+            false,
+        );
+    } catch (error) {
+        const groupError = classifyAssignGroupError(error, op.groupName);
+        await taskModel.markAssignGroupOpFailed(domainId, op.operationId, groupError.code, groupError.message);
+        console.error(
+            '[krypton-tasks] tasks.assign_batch_group_failed',
+            {
+                domainId,
+                taskId: tid.toHexString(),
+                operationId: op.operationId,
+                errorCode: groupError.code,
+                selectedCount: op.selectedUids.length,
+            },
+            error,
+        );
+        await OplogModel.log(handler, 'tasks.assign_batch_group_failed', {
+            taskId: tid.toHexString(),
+            operationId: op.operationId,
+            errorCode: groupError.code,
+            selectedCount: op.selectedUids.length,
+        });
+        writePartialFailureResponse(groupError);
+    }
+}
+
+async function resumeAssignGroupOperation(
+    handler: Handler,
+    domainId: string,
+    task: TaskDoc,
+    existingOp: TaskAssignGroupOpDoc,
+    note: string,
+    wantsJson: boolean,
+): Promise<void> {
+    let op = existingOp;
+    if (op.stage === 'pending') {
+        let freshMaxAssignments: number | null = task.maxAssignments ?? null;
+        const result = await taskModel.assignTasksBatch(
+            domainId,
+            task._id,
+            op.selectedUids,
+            handler.user._id,
+            note || '',
+            async (freshTask) => {
+                if (!canModifyTask(handler.user as any, freshTask)) throw taskNotFound();
+                freshMaxAssignments = freshTask.maxAssignments ?? null;
+            },
+            { requireActive: true },
+        );
+        const currentAssignments = result.currentAssignments ?? (await taskModel.getTask(domainId, task._id))?.currentAssignments ?? 0;
+        const summary: TaskAssignGroupOpSummary = {
+            total: result.total,
+            created: result.created,
+            upgraded: result.upgraded,
+            unchanged: result.unchanged,
+            currentAssignments,
+            maxAssignments: freshMaxAssignments,
+            remainingCapacity: freshMaxAssignments !== null ? Math.max(0, freshMaxAssignments - currentAssignments) : null,
+        };
+        await OplogModel.log(handler, 'tasks.assign_batch', {
+            taskId: task._id,
+            scope: 'selection',
+            operationId: op.operationId,
+            createGroup: true,
+            resumed: true,
+            selectedCount: result.total,
+            created: result.created,
+            upgraded: result.upgraded,
+            unchanged: result.unchanged,
+        });
+        op = await taskModel.markAssignGroupOpAssigned(domainId, op.operationId, summary);
+    }
+    await completeGroupForAssignOp(handler, domainId, task._id, op, wantsJson);
+}
+
 export class AdminTasksAssignStudentSearchHandler extends Handler {
     async prepare() {
         assertCanCreateTasks(this.user);
@@ -1851,6 +2337,16 @@ export class AdminTasksAssignHandler extends Handler {
             const scope = await resolveStaffSchoolScope(domainId, this.user, { schools: schools as any });
             assignableSchoolIds = scope.map((id) => id.toHexString());
         }
+        let recentAssignGroupOps: TaskAssignGroupOpView[] = [];
+        if (unrestricted && typeof taskModel.listAssignGroupOpsForTask === 'function') {
+            const ops = await taskModel.listAssignGroupOpsForTask(
+                domainId,
+                tid,
+                { actorUid: this.user._id, stages: ['pending', 'assigned', 'group_failed'] },
+                5,
+            );
+            recentAssignGroupOps = ops.map((op) => projectAssignGroupOpView(this, op));
+        }
         this.response.template = 'admin_tasks_assign.html';
         this.response.body = {
             task,
@@ -1863,6 +2359,8 @@ export class AdminTasksAssignHandler extends Handler {
             assignableSchoolIds,
             canAssignAnyUser: unrestricted,
             canCreateUserGroup: unrestricted,
+            defaultGroupName: defaultTaskGroupName(task.title),
+            recentAssignGroupOps,
         };
     }
 
@@ -1887,6 +2385,9 @@ export class AdminTasksAssignHandler extends Handler {
     @param('expectedNewClaimCount', Types.Int, true)
     @param('expectedUpgradeCount', Types.Int, true)
     @param('expectedAlreadyAdminCount', Types.Int, true)
+    @param('createGroup', Types.Boolean, true)
+    @param('groupName', Types.String, true)
+    @param('operationId', Types.String, true)
     async postBatch(
         { domainId }: { domainId: string },
         tid: ObjectId,
@@ -1902,13 +2403,193 @@ export class AdminTasksAssignHandler extends Handler {
         expectedNewClaimCount?: number,
         expectedUpgradeCount?: number,
         expectedAlreadyAdminCount?: number,
+        createGroup?: boolean,
+        groupName?: string,
+        operationId?: string,
     ) {
         const task = await taskModel.getTask(domainId, tid);
         if (!task) throw taskNotFound();
         if (!canModifyTask(this.user as any, task)) {
             throw taskNotFound();
         }
+        const wantsCreateGroup = createGroup === true;
+        if (wantsCreateGroup && scope !== 'selection' && selection === undefined && previewFingerprint === undefined) {
+            throw new ValidationError('createGroup', null, localizedErrorText`同时创建用户组仅支持在名单预检确认流程中使用，请先完成名单预检。`);
+        }
         if (scope === 'selection' || selection !== undefined || previewFingerprint !== undefined) {
+            const wantsJson = !!this.request?.headers?.accept?.includes('application/json');
+            if (wantsCreateGroup) {
+                if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+                    throw new ForbiddenError(localizedErrorText`只有系统管理员可以在分配任务时创建用户组`);
+                }
+                const normalizedOpId = parseAssignGroupOperationId(operationId);
+                const normalizedGroupName = parseAssignGroupName(groupName);
+                const parsedSelection = parseTaskAssignSelection(selection ?? {});
+                const expanded = await expandTaskAssignTargets(domainId, this.user, parsedSelection);
+
+                await taskModel.withAssignGroupOpLock(domainId, normalizedOpId, async () => {
+                    const existingOp = await taskModel.getAssignGroupOp(domainId, normalizedOpId);
+                    if (existingOp) {
+                        const mismatchReasons = verifyAssignGroupOpMatch(existingOp, tid, this.user._id, {
+                            groupName: normalizedGroupName,
+                            selectedUids: expanded.selectedUids,
+                        });
+                        if (mismatchReasons.length > 0) {
+                            await respondAssignGroupOperationConflict(this, tid, normalizedOpId, mismatchReasons, wantsJson);
+                            return;
+                        }
+                        await resumeAssignGroupOperation(this, domainId, task, existingOp, note || '', wantsJson);
+                        return;
+                    }
+
+                    const fingerprint = (previewFingerprint || '').trim();
+                    if (!fingerprint) {
+                        throw new ValidationError('previewFingerprint', null, localizedErrorText`请先完成名单预检后再确认分配`);
+                    }
+                    if (expanded.selectedUids.length === 0) {
+                        throw new ValidationError('selection', null, localizedErrorText`本次选择没有可分配并建组的有效学生，请调整参与人名单后再试。`);
+                    }
+
+                    // Double-eligibility preflight BEFORE any assignment write.
+                    const preflightTargets = expanded.selectedUids.map((selectedUid) => ({
+                        userId: selectedUid,
+                        username: expanded.userByUid[selectedUid]?.uname || `uid:${selectedUid}`,
+                    }));
+                    const groupPreflight = await userBindModel.preflightGroupFromBoundUsers(domainId, normalizedGroupName, preflightTargets);
+
+                    const expectation: TaskAssignCommitExpectation = {
+                        previewFingerprint: fingerprint,
+                        ...(typeof expectedCurrentAssignments === 'number' && Number.isFinite(expectedCurrentAssignments)
+                            ? { expectedCurrentAssignments }
+                            : {}),
+                        ...(expectedMaxAssignments !== undefined ? { expectedMaxAssignments: parseExpectedMaxAssignments(expectedMaxAssignments) } : {}),
+                        ...(typeof expectedSelectedCount === 'number' && Number.isFinite(expectedSelectedCount) ? { expectedSelectedCount } : {}),
+                        ...(typeof expectedNewClaimCount === 'number' && Number.isFinite(expectedNewClaimCount) ? { expectedNewClaimCount } : {}),
+                        ...(typeof expectedUpgradeCount === 'number' && Number.isFinite(expectedUpgradeCount) ? { expectedUpgradeCount } : {}),
+                        ...(typeof expectedAlreadyAdminCount === 'number' && Number.isFinite(expectedAlreadyAdminCount)
+                            ? { expectedAlreadyAdminCount }
+                            : {}),
+                        skippedSignature: expanded.skippedSignature,
+                    };
+
+                    const requestFingerprint = computeOpRequestFingerprint(domainId, tid, expanded.selectedUids, normalizedGroupName);
+                    const plannedGroupId = new ObjectId();
+                    let freshMaxAssignments: number | null = task.maxAssignments ?? null;
+                    let result;
+                    try {
+                        result = await taskModel.assignTasksBatch(
+                            domainId,
+                            tid,
+                            expanded.selectedUids,
+                            this.user._id,
+                            note || '',
+                            async (freshTask) => {
+                                if (!canModifyTask(this.user as any, freshTask)) throw taskNotFound();
+                                freshMaxAssignments = freshTask.maxAssignments ?? null;
+                            },
+                            {
+                                requireActive: true,
+                                expectation,
+                                skippedSignature: expanded.skippedSignature,
+                                beforeWrite: async () => {
+                                    await taskModel.createPendingAssignGroupOp({
+                                        domainId,
+                                        operationId: normalizedOpId,
+                                        requestFingerprint,
+                                        taskId: tid,
+                                        selectedUids: expanded.selectedUids,
+                                        groupName: normalizedGroupName,
+                                        schoolId: groupPreflight.schoolId,
+                                        stage: 'pending',
+                                        plannedGroupId,
+                                        createdGroupId: null,
+                                        createdGroupMemberCount: null,
+                                        assignedSummary: null,
+                                        errorReason: null,
+                                        errorCode: null,
+                                        actorUid: this.user._id,
+                                    });
+                                },
+                            },
+                        );
+                    } catch (error) {
+                        if (isTaskAssignGroupOpConflictError(error)) {
+                            await respondAssignGroupOperationConflict(this, tid, normalizedOpId, error.reasons, wantsJson);
+                            return;
+                        }
+                        if (isTaskAssignConflictError(error)) {
+                            await OplogModel.log(this, 'tasks.assign_batch_conflict', {
+                                taskId: tid,
+                                scope: 'selection',
+                                operationId: normalizedOpId,
+                                createGroup: true,
+                                conflictCode: error.code,
+                                selectedCount: error.snapshot.selectedCount,
+                                currentAssignments: error.snapshot.currentAssignments,
+                                maxAssignments: error.snapshot.maxAssignments,
+                            });
+                            if (wantsJson) {
+                                const freshPreview = await buildTaskAssignPreview(domainId, tid, this.user as any, selection ?? {});
+                                this.response.status = 409;
+                                this.response.type = 'application/json';
+                                this.response.body = {
+                                    success: false,
+                                    conflict: {
+                                        code: error.code,
+                                        message: error.message,
+                                        reasons: error.reasons,
+                                        snapshot: error.snapshot,
+                                    },
+                                    preview: freshPreview,
+                                };
+                                return;
+                            }
+                            const reason = scalarBatchFailureReason(error.message);
+                            throw new ValidationError('tid', null, localizedErrorText`${reason}`);
+                        }
+                        const failure = {
+                            taskId: tid,
+                            scope: 'selection',
+                            operationId: normalizedOpId,
+                            createGroup: true,
+                            selectedCount: expanded.selectedUids.length,
+                            groupCount: parsedSelection.groupIds.length,
+                            schoolCount: parsedSelection.schoolIds.length,
+                        };
+                        console.error('[krypton-tasks] tasks.assign_batch failed', failure, error);
+                        await OplogModel.log(this, 'tasks.assign_batch_failed', failure);
+                        throw error;
+                    }
+
+                    const currentAssignments = result.currentAssignments ?? (await taskModel.getTask(domainId, tid))?.currentAssignments ?? 0;
+                    const assignedSummary: TaskAssignGroupOpSummary = {
+                        total: result.total,
+                        created: result.created,
+                        upgraded: result.upgraded,
+                        unchanged: result.unchanged,
+                        currentAssignments,
+                        maxAssignments: freshMaxAssignments,
+                        remainingCapacity: freshMaxAssignments !== null ? Math.max(0, freshMaxAssignments - currentAssignments) : null,
+                    };
+                    await OplogModel.log(this, 'tasks.assign_batch', {
+                        taskId: tid,
+                        scope: 'selection',
+                        operationId: normalizedOpId,
+                        createGroup: true,
+                        selectedCount: result.total,
+                        created: result.created,
+                        upgraded: result.upgraded,
+                        unchanged: result.unchanged,
+                        skippedTotal: expanded.skippedTotal,
+                        groupCount: parsedSelection.groupIds.length,
+                        schoolCount: parsedSelection.schoolIds.length,
+                    });
+                    const assignedOp = await taskModel.markAssignGroupOpAssigned(domainId, normalizedOpId, assignedSummary);
+                    await completeGroupForAssignOp(this, domainId, tid, assignedOp, wantsJson);
+                });
+                return;
+            }
+
             const fingerprint = (previewFingerprint || '').trim();
             if (!fingerprint) {
                 throw new ValidationError('previewFingerprint', null, localizedErrorText`请先完成名单预检后再确认分配`);
@@ -1929,7 +2610,6 @@ export class AdminTasksAssignHandler extends Handler {
                     : {}),
                 skippedSignature: expanded.skippedSignature,
             };
-            const wantsJson = !!this.request?.headers?.accept?.includes('application/json');
             try {
                 const result = await taskModel.assignTasksBatch(
                     domainId,
@@ -2108,6 +2788,47 @@ export class AdminTasksAssignHandler extends Handler {
             );
         }
         this.response.redirect = this.url('admin_tasks_assign', { tid });
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('operationId', Types.String)
+    @param('groupName', Types.String, true)
+    @param('selectedUids', Types.Any, true)
+    async postRetryGroup(
+        { domainId }: { domainId: string },
+        tid: ObjectId,
+        operationId: string,
+        groupName?: string,
+        selectedUids?: unknown,
+    ) {
+        const task = await taskModel.getTask(domainId, tid);
+        if (!task) throw taskNotFound();
+        if (!canModifyTask(this.user as any, task)) {
+            throw taskNotFound();
+        }
+        if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+            throw new ForbiddenError(localizedErrorText`只有系统管理员可以重试创建用户组`);
+        }
+        const normalizedOpId = parseAssignGroupOperationId(operationId);
+        const normalizedGroupName = groupName !== undefined && groupName.trim() !== '' ? parseAssignGroupName(groupName) : undefined;
+        const parsedLockedUids = parseLockedSelectedUids(selectedUids);
+        const wantsJson = !!this.request?.headers?.accept?.includes('application/json');
+
+        await taskModel.withAssignGroupOpLock(domainId, normalizedOpId, async () => {
+            const existingOp = await taskModel.getAssignGroupOp(domainId, normalizedOpId);
+            if (!existingOp) {
+                throw localizeError(new NotFoundError('未找到对应的建组操作记录'), '未找到对应的建组操作记录');
+            }
+            const mismatchReasons = verifyAssignGroupOpMatch(existingOp, tid, this.user._id, {
+                ...(normalizedGroupName !== undefined ? { groupName: normalizedGroupName } : {}),
+                ...(parsedLockedUids !== null ? { selectedUids: parsedLockedUids } : {}),
+            });
+            if (mismatchReasons.length > 0) {
+                await respondAssignGroupOperationConflict(this, tid, normalizedOpId, mismatchReasons, wantsJson);
+                return;
+            }
+            await resumeAssignGroupOperation(this, domainId, task, existingOp, '', wantsJson);
+        });
     }
 
     @param('tid', Types.ObjectId)

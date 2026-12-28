@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { localizeError, localizedErrorText, ForbiddenError, NotFoundError, ObjectId, PermissionError, ValidationError } from 'hydrooj';
 import type { LocalizedErrorText } from 'hydrooj';
 import { userBindModel } from '@hydrooj/krypton-userbind';
-import { assignmentsColl, auditColl, gpltScoreColl, settingsColl, stayEventsColl, tasksColl } from './db';
+import { assignGroupOpsColl, assignmentsColl, auditColl, gpltScoreColl, settingsColl, stayEventsColl, tasksColl } from './db';
 import { createTaskBatchCache, isLivePreset, runChecker, taskPointPresets, type TaskBatchCache } from './presets';
 import type {
     AssignmentStatus,
@@ -38,6 +38,9 @@ import type {
     StayEventDoc,
     StoredTask,
     TaskAssignCommitExpectation,
+    TaskAssignGroupErrorCode,
+    TaskAssignGroupOpDoc,
+    TaskAssignGroupOpSummary,
     TaskAssignMode,
     TaskAssignParticipantAction,
     TaskAssignmentTransition,
@@ -145,10 +148,49 @@ export function computeTaskAssignPreviewFingerprint(input: TaskAssignFingerprint
     return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
+export interface AssignTasksBatchBeforeWritePlan {
+    task: StoredTask;
+    selectedUids: number[];
+    currentAssignments: number;
+    newClaimCount: number;
+    upgradeFromSelfClaimCount: number;
+    alreadyAdminCount: number;
+}
+
 export interface AssignTasksBatchOptions {
     requireActive?: boolean;
     expectation?: TaskAssignCommitExpectation;
     skippedSignature?: readonly string[];
+    beforeWrite?: (plan: AssignTasksBatchBeforeWritePlan) => Promise<void>;
+}
+
+export function computeAssignGroupRequestFingerprint(input: {
+    domainId: string;
+    taskId: string;
+    selectedUids: readonly number[];
+    groupName: string;
+}): string {
+    const uniqueSorted = Array.from(new Set(input.selectedUids.filter((u) => Number.isSafeInteger(u) && u > 0))).sort((a, b) => a - b);
+    const canonical = {
+        v: 1,
+        domainId: input.domainId,
+        taskId: input.taskId,
+        selectedUids: uniqueSorted,
+        groupName: input.groupName.trim(),
+    };
+    return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+export class TaskAssignGroupOpConflictError extends Error {
+    readonly name = 'TaskAssignGroupOpConflictError';
+    readonly code = 'operation_conflict' as const;
+
+    constructor(
+        readonly reasons: string[],
+        message?: string,
+    ) {
+        super(message || reasons[0] || '该操作标识已绑定其他任务、名单或用户组名称，无法复用，请重新预检后再发起新操作。');
+    }
 }
 
 export interface TaskAssignModelPreview {
@@ -169,6 +211,7 @@ export interface TaskAssignModelPreview {
 
 // The single Hydro process orders claims, rule edits and progress writes per task.
 const taskWrites = new Map<string, Promise<void>>();
+const assignGroupOpLocks = new Map<string, Promise<void>>();
 const staleProgress = { $set: { progressUpdatedAt: null }, $inc: { progressRevision: 1 } };
 const progressRules = ['graph', 'isActive', 'countsAsStay', 'admissionMode', 'startDate', 'endDate'] as const;
 
@@ -184,6 +227,126 @@ async function withTaskWrite<T>(domainId: string, taskId: ObjectId, write: () =>
         current.resolve();
         if (taskWrites.get(key) === current.promise) taskWrites.delete(key);
     }
+}
+
+async function withAssignGroupOpLock<T>(domainId: string, operationId: string, run: () => Promise<T>): Promise<T> {
+    const key = `${domainId}:${operationId}`;
+    const previous = assignGroupOpLocks.get(key);
+    const current = Promise.withResolvers<void>();
+    assignGroupOpLocks.set(key, current.promise);
+    if (previous) await previous;
+    try {
+        return await run();
+    } finally {
+        current.resolve();
+        if (assignGroupOpLocks.get(key) === current.promise) assignGroupOpLocks.delete(key);
+    }
+}
+
+async function getAssignGroupOp(domainId: string, operationId: string): Promise<TaskAssignGroupOpDoc | null> {
+    return assignGroupOpsColl.findOne({ domainId, operationId });
+}
+
+async function listAssignGroupOpsForTask(
+    domainId: string,
+    taskId: ObjectId,
+    filter: { actorUid?: number; stages?: readonly TaskAssignGroupOpDoc['stage'][] } = {},
+    limit = 10,
+): Promise<TaskAssignGroupOpDoc[]> {
+    const query: Record<string, unknown> = { domainId, taskId };
+    if (typeof filter.actorUid === 'number') query.actorUid = filter.actorUid;
+    if (filter.stages?.length) query.stage = { $in: [...filter.stages] };
+    return assignGroupOpsColl.find(query as any).sort({ updatedAt: -1, createdAt: -1 }).limit(limit).toArray();
+}
+
+async function createPendingAssignGroupOp(
+    input: Omit<TaskAssignGroupOpDoc, '_id' | 'createdAt' | 'updatedAt'>,
+): Promise<TaskAssignGroupOpDoc> {
+    const now = new Date();
+    const doc: TaskAssignGroupOpDoc = {
+        ...input,
+        _id: new ObjectId(),
+        createdAt: now,
+        updatedAt: now,
+    };
+    try {
+        await assignGroupOpsColl.insertOne(doc);
+        return doc;
+    } catch (error: unknown) {
+        if (typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 11000) {
+            throw new TaskAssignGroupOpConflictError(['操作标识已存在，请刷新页面核对已有分配与建组状态。']);
+        }
+        throw error;
+    }
+}
+
+async function markAssignGroupOpAssigned(
+    domainId: string,
+    operationId: string,
+    assignedSummary: TaskAssignGroupOpSummary,
+): Promise<TaskAssignGroupOpDoc> {
+    const updatedAt = new Date();
+    const updated = await assignGroupOpsColl.findOneAndUpdate(
+        { domainId, operationId },
+        {
+            $set: {
+                stage: 'assigned',
+                assignedSummary,
+                updatedAt,
+            },
+        },
+        { returnDocument: 'after' },
+    );
+    if (!updated) throw new Error(`Missing assignGroupOp domain=${domainId} operationId=${operationId}`);
+    return updated;
+}
+
+async function markAssignGroupOpCreated(
+    domainId: string,
+    operationId: string,
+    createdGroupId: ObjectId,
+    memberCount: number,
+): Promise<TaskAssignGroupOpDoc> {
+    const updatedAt = new Date();
+    const updated = await assignGroupOpsColl.findOneAndUpdate(
+        { domainId, operationId },
+        {
+            $set: {
+                stage: 'group_created',
+                createdGroupId,
+                createdGroupMemberCount: memberCount,
+                errorCode: null,
+                errorReason: null,
+                updatedAt,
+            },
+        },
+        { returnDocument: 'after' },
+    );
+    if (!updated) throw new Error(`Missing assignGroupOp domain=${domainId} operationId=${operationId}`);
+    return updated;
+}
+
+async function markAssignGroupOpFailed(
+    domainId: string,
+    operationId: string,
+    errorCode: TaskAssignGroupErrorCode,
+    errorReason: string,
+): Promise<TaskAssignGroupOpDoc> {
+    const updatedAt = new Date();
+    const updated = await assignGroupOpsColl.findOneAndUpdate(
+        { domainId, operationId },
+        {
+            $set: {
+                stage: 'group_failed',
+                errorCode,
+                errorReason,
+                updatedAt,
+            },
+        },
+        { returnDocument: 'after' },
+    );
+    if (!updated) throw new Error(`Missing assignGroupOp domain=${domainId} operationId=${operationId}`);
+    return updated;
 }
 
 async function createTask(domainId: string, createdBy: number, task: Partial<TaskDoc>): Promise<ObjectId> {
@@ -593,6 +756,17 @@ async function assignTasksBatch(
                 assignmentIds: [],
                 ...(currentCount !== null ? { currentAssignments: currentCount } : {}),
             };
+        }
+
+        if (options?.beforeWrite) {
+            await options.beforeWrite({
+                task,
+                selectedUids: uniqueUids,
+                currentAssignments: currentCount ?? (await countAssignments(domainId, taskId)),
+                newClaimCount: toInsertUids.length,
+                upgradeFromSelfClaimCount: toUpgrade.length,
+                alreadyAdminCount,
+            });
         }
 
         for (let offset = 0; offset < toUpgrade.length; offset += BATCH_WRITE_CHUNK_SIZE) {
@@ -1461,6 +1635,13 @@ export const taskModel = {
     assignTask,
     assignTasksBatch,
     previewTaskAssignments,
+    withAssignGroupOpLock,
+    getAssignGroupOp,
+    listAssignGroupOpsForTask,
+    createPendingAssignGroupOp,
+    markAssignGroupOpAssigned,
+    markAssignGroupOpCreated,
+    markAssignGroupOpFailed,
     cancelAssignment,
     getUserAssignments,
     getTaskAssignments,

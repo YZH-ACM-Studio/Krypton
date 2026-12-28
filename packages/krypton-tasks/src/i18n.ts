@@ -33,6 +33,8 @@ export const i18n_zh = {
     'Admin Only': '仅管理员指定',
     'Self or Admin': '允许自行认领 / 管理员分配',
     'Assign Preview': '分配预检',
+    'Create User Group On Assign': '同时创建用户组',
+    'Retry User Group Creation': '重试创建用户组',
 
     'Add Task Point': '添加任务点',
     'Remove Task Point': '移除任务点',

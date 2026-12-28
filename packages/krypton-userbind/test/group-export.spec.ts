@@ -52,7 +52,11 @@ function loadGroupExportModule() {
     }
 }
 
-const { createGroupFromBoundUsersWithDependencies } = loadGroupExportModule();
+const {
+    createGroupFromBoundUsersWithDependencies,
+    preflightGroupFromBoundUsersWithDependencies,
+    reconcilePlannedGroupFromBoundUsersWithDependencies,
+} = loadGroupExportModule();
 
 const domainId = 'system';
 const schoolA = new ObjectId();
@@ -310,5 +314,233 @@ describe('P1.6 createGroupFromBoundUsers', () => {
         expect(error?.params?.[0]).to.equal('Task user group rollback failed');
         expect(state.logs.at(-1)?.message).to.include('rollback failed');
         expect(state.logs.at(-1)?.context.rollbackFailures).to.deep.equal(['remove_student_membership: student rollback failed']);
+    });
+
+    it('uses caller-supplied plannedGroupId deterministically and rolls back that exact id on failure', async () => {
+        const records = [student(7), student(42)];
+        const { dependencies, state } = fixture(records);
+        const plannedGroupId = new ObjectId();
+        const result = await createGroupFromBoundUsersWithDependencies(
+            domainId,
+            '固定ID组',
+            2,
+            targets(7, 42),
+            { taskId: 'task-planned', operationId: 'op-planned-1', plannedGroupId },
+            dependencies,
+        );
+        expect(result.group._id.equals(plannedGroupId)).to.equal(true);
+        expect(state.group?._id.equals(plannedGroupId)).to.equal(true);
+
+        const failId = new ObjectId();
+        const failFixture = fixture(records);
+        let deletedId: ObjectId | null = null;
+        failFixture.dependencies.addUserMembership = async () => {
+            throw new Error('mirror boom');
+        };
+        failFixture.dependencies.deleteGroup = async (_d, gid) => {
+            deletedId = gid;
+            failFixture.state.deleted = true;
+            failFixture.state.group = null;
+            return true;
+        };
+        const err = await captureFailure(
+            createGroupFromBoundUsersWithDependencies(
+                domainId,
+                '失败回滚固定ID组',
+                2,
+                targets(7, 42),
+                { taskId: 'task-planned', operationId: 'op-planned-2', plannedGroupId: failId },
+                failFixture.dependencies,
+            ),
+        );
+        expect(err?.code).to.equal(500);
+        expect(deletedId?.equals(failId)).to.equal(true);
+        expect(failFixture.state.logs[0].context.operationId).to.equal('op-planned-2');
+    });
+});
+
+describe('TASK.2 preflightGroupFromBoundUsers & reconcilePlannedGroupFromBoundUsers', () => {
+    it('preflight rejects empty/too-long names, duplicate local names, missing schools, unbound, and cross-school targets before any write', async () => {
+        const records = [student(7, schoolA), student(42, schoolA)];
+        const baseDeps = {
+            findStudents: async () => records,
+            findExistingUserIds: async () => [7, 42],
+            schoolExists: async () => true,
+            findConflictingLocalGroup: async () => null as Pick<UserGroup, '_id' | 'name'> | null,
+        };
+
+        const ok = await preflightGroupFromBoundUsersWithDependencies(domainId, ' 寒假集训组 ', targets(7, 42, 7), baseDeps);
+        expect(ok.groupName).to.equal('寒假集训组');
+        expect(ok.schoolId.equals(schoolA)).to.equal(true);
+        expect(ok.memberCount).to.equal(2);
+        expect(ok.userIds).to.deep.equal([7, 42]);
+
+        const emptyErr = await captureFailure(preflightGroupFromBoundUsersWithDependencies(domainId, '   ', targets(7), baseDeps));
+        expect(emptyErr?.code).to.equal(403);
+        expect(emptyErr?.params?.[2]).to.include('用户组名称不能为空');
+
+        const longName = '组'.repeat(129);
+        const longErr = await captureFailure(preflightGroupFromBoundUsersWithDependencies(domainId, longName, targets(7), baseDeps));
+        expect(longErr?.code).to.equal(403);
+        expect(longErr?.params?.[2]).to.include('128');
+
+        const dupErr = await captureFailure(
+            preflightGroupFromBoundUsersWithDependencies(domainId, '寒假集训组', targets(7, 42), {
+                ...baseDeps,
+                findConflictingLocalGroup: async () => ({ _id: new ObjectId(), name: '寒假集训组' }),
+            }),
+        );
+        expect(dupErr?.code).to.equal(403);
+        expect(dupErr?.params?.[2]).to.include('已存在');
+
+        const missingSchoolErr = await captureFailure(
+            preflightGroupFromBoundUsersWithDependencies(domainId, '寒假集训组', targets(7, 42), {
+                ...baseDeps,
+                schoolExists: async () => false,
+            }),
+        );
+        expect(missingSchoolErr?.code).to.equal(403);
+
+        const crossSchoolErr = await captureFailure(
+            preflightGroupFromBoundUsersWithDependencies(domainId, '寒假集训组', targets(7, 42), {
+                ...baseDeps,
+                findStudents: async () => [student(7, schoolA), student(42, schoolB)],
+            }),
+        );
+        expect(crossSchoolErr?.code).to.equal(403);
+        expect(crossSchoolErr?.params?.[2]).to.include('多个学校');
+    });
+
+    it('reconciles a lost-response complete group without modifying it, repairs an untouched partial group, and refuses to touch externally modified groups', async () => {
+        const records = [student(7, schoolA), student(42, schoolA)];
+        const plannedId = new ObjectId();
+
+        // 1. Not found when plannedGroupId is absent
+        const missing = fixture(records);
+        const notFoundRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '集训组',
+            2,
+            targets(7, 42),
+            { taskId: 't1', operationId: 'op-1' },
+            {
+                ...missing.dependencies,
+                getGroup: async () => null,
+                countTotalStudentMembership: async () => 0,
+            },
+        );
+        expect(notFoundRes.status).to.equal('not_found');
+
+        // 2. Confirmed existing when plannedGroupId exists with complete exact membership (0 writes!)
+        const complete = fixture(records);
+        let writeCalls = 0;
+        complete.state.group = {
+            _id: plannedId,
+            domainId,
+            schoolId: schoolA,
+            name: '集训组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 1,
+        };
+        for (const r of records) complete.state.studentMembership.add(r._id.toHexString());
+        complete.state.userMembership.add(7);
+        complete.state.userMembership.add(42);
+        const origAddStudent = complete.dependencies.addStudentMembership;
+        complete.dependencies.addStudentMembership = async (...args) => {
+            writeCalls++;
+            return origAddStudent(...args);
+        };
+        const confirmedRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '集训组',
+            2,
+            targets(7, 42),
+            { taskId: 't1', operationId: 'op-1' },
+            {
+                ...complete.dependencies,
+                getGroup: async () => complete.state.group,
+                countTotalStudentMembership: async () => complete.state.studentMembership.size,
+            },
+        );
+        expect(confirmedRes.status).to.equal('confirmed_existing');
+        expect(confirmedRes.group._id.equals(plannedId)).to.equal(true);
+        expect(confirmedRes.memberCount).to.equal(2);
+        expect(writeCalls).to.equal(0);
+
+        // 3. Untouched partial group (e.g. failed rollback left plannedGroupId with 1/2 members) is repaired cleanly
+        const partial = fixture(records);
+        partial.state.group = {
+            _id: plannedId,
+            domainId,
+            schoolId: schoolA,
+            name: '集训组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 1,
+        };
+        partial.state.studentMembership.add(records[0]._id.toHexString());
+        const repairedRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '集训组',
+            2,
+            targets(7, 42),
+            { taskId: 't1', operationId: 'op-2' },
+            {
+                ...partial.dependencies,
+                getGroup: async () => partial.state.group,
+                countTotalStudentMembership: async () => partial.state.studentMembership.size,
+            },
+        );
+        expect(repairedRes.status).to.equal('repaired_existing');
+        expect(partial.state.studentMembership.size).to.equal(2);
+        expect([...partial.state.userMembership]).to.deep.equal([7, 42]);
+        expect(partial.state.deleted).to.equal(false);
+
+        // 4. Externally modified group (renamed or syncRevision > 1 or extra member) is NEVER deleted or modified
+        const modified = fixture(records);
+        let touched = false;
+        modified.state.group = {
+            _id: plannedId,
+            domainId,
+            schoolId: schoolA,
+            name: '别人改过名字的组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 2,
+        };
+        modified.dependencies.addStudentMembership = async () => {
+            touched = true;
+            return 0;
+        };
+        modified.dependencies.deleteGroup = async () => {
+            touched = true;
+            return true;
+        };
+        const conflictRes = await reconcilePlannedGroupFromBoundUsersWithDependencies(
+            domainId,
+            plannedId,
+            schoolA,
+            '集训组',
+            2,
+            targets(7, 42),
+            { taskId: 't1', operationId: 'op-3' },
+            {
+                ...modified.dependencies,
+                getGroup: async () => modified.state.group,
+                countTotalStudentMembership: async () => 1,
+            },
+        );
+        expect(conflictRes.status).to.equal('conflict_modified');
+        expect(touched).to.equal(false);
     });
 });

@@ -11,7 +11,7 @@
  * target selection, deduplication, or capacity verification logic.
  */
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Lock, Plus, RefreshCw, Search, UserCheck, Users, X } from 'lucide-react';
+import { CheckCircle2, ExternalLink, Lock, Plus, RefreshCw, RotateCcw, Search, UserCheck, Users, X } from 'lucide-react';
 import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { Alert } from '@/components/ui/alert';
@@ -154,6 +154,57 @@ export interface TaskAssignPreviewResult {
   groupEligibility: TaskAssignGroupEligibility;
 }
 
+export type TaskAssignGroupOpStage = 'pending' | 'assigned' | 'group_created' | 'group_failed';
+
+export type TaskAssignGroupErrorCode =
+  | 'group_name_conflict'
+  | 'group_validation_failed'
+  | 'group_write_failed'
+  | 'group_rollback_failed'
+  | 'group_reconcile_conflict';
+
+export interface TaskAssignCreatedGroupSummary {
+  _id: string;
+  name: string;
+  schoolId: string;
+  memberCount: number;
+  url: string;
+}
+
+export interface TaskAssignGroupErrorInfo {
+  code: TaskAssignGroupErrorCode;
+  message: string;
+  retryable: boolean;
+  conflictGroupId?: string | null;
+  conflictGroupUrl?: string | null;
+}
+
+export interface TaskAssignGroupOpSummary {
+  total: number;
+  created: number;
+  upgraded: number;
+  unchanged: number;
+  currentAssignments: number;
+  maxAssignments: number | null;
+  remainingCapacity: number | null;
+}
+
+export interface TaskAssignGroupOpView {
+  operationId: string;
+  stage: TaskAssignGroupOpStage;
+  groupName: string;
+  selectedUids: number[];
+  selectedCount: number;
+  assignedSummary: TaskAssignGroupOpSummary | null;
+  createdGroupId: string | null;
+  createdGroupMemberCount: number | null;
+  createdGroupUrl: string | null;
+  errorCode: TaskAssignGroupErrorCode | null;
+  errorReason: string | null;
+  retryable: boolean;
+  updatedAt: string;
+}
+
 export interface TaskAssignCommitResult {
   success: true;
   taskId: string;
@@ -165,10 +216,33 @@ export interface TaskAssignCommitResult {
   currentAssignments: number;
   maxAssignments: number | null;
   remainingCapacity: number | null;
+  operationId?: string;
+  stage?: 'group_created';
+  groupReused?: boolean;
+  createdGroup?: TaskAssignCreatedGroupSummary | null;
+}
+
+export interface TaskAssignGroupPartialResult {
+  success: false;
+  partialSuccess: true;
+  stage: 'group_failed';
+  taskId: string;
+  operationId: string;
+  groupName: string;
+  selectedUids: number[];
+  total: number;
+  created: number;
+  upgraded: number;
+  unchanged: number;
+  currentAssignments: number;
+  maxAssignments: number | null;
+  remainingCapacity: number | null;
+  createdGroup: null;
+  groupError: TaskAssignGroupErrorInfo;
 }
 
 export interface TaskAssignConflictPayload {
-  code: 'task_inactive' | 'capacity_exceeded' | 'preview_stale';
+  code: 'task_inactive' | 'capacity_exceeded' | 'preview_stale' | 'operation_conflict';
   message: string;
   reasons: string[];
 }
@@ -182,7 +256,46 @@ interface StudentSearchResponse {
 interface CommitConflictResponse {
   success: false;
   conflict: TaskAssignConflictPayload;
+  preview?: TaskAssignPreviewResult;
+}
+
+interface PendingLostOperation {
+  operationId: string;
+  selection: TaskAssignSelectionInput;
   preview: TaskAssignPreviewResult;
+  groupName: string;
+  note: string;
+}
+
+export interface TaskAssignConfirmAddonContext {
+  preview: TaskAssignPreviewResult;
+  selectedUids: number[];
+  canCreateUserGroup: boolean;
+  createGroup: boolean;
+  setCreateGroup: (checked: boolean) => void;
+  groupName: string;
+  setGroupName: (name: string) => void;
+  existingGroupNameConflict: boolean;
+}
+
+const ASSIGN_GROUP_NAME_MAX_LENGTH = 128;
+
+/** Chrome 86+ compatible random operation ID generator (avoids crypto.randomUUID which requires Chrome 92+). */
+function createStableOperationId(): string {
+  const bytes = new Uint8Array(12);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const part = bytes[i].toString(16);
+    hex += part.length === 1 ? `0${part}` : part;
+  }
+  return `assign-grp-${Date.now().toString(36)}-${hex}`;
 }
 
 const ACTION_BADGE: Record<TaskAssignParticipantAction, { tone: BadgeTone; label: string }> = {
@@ -233,7 +346,7 @@ function isCommitConflictResponse(value: unknown): value is CommitConflictRespon
     value.success === false &&
     isRecord(value.conflict) &&
     typeof value.conflict.message === 'string' &&
-    isPreviewResult(value.preview)
+    (value.preview === undefined || isPreviewResult(value.preview))
   );
 }
 
@@ -247,6 +360,98 @@ function isCommitSuccessResponse(value: unknown): value is TaskAssignCommitResul
   );
 }
 
+function isPartialGroupFailureResponse(value: unknown): value is TaskAssignGroupPartialResult {
+  return (
+    isRecord(value) &&
+    value.success === false &&
+    value.partialSuccess === true &&
+    value.stage === 'group_failed' &&
+    typeof value.operationId === 'string' &&
+    typeof value.groupName === 'string' &&
+    Array.isArray(value.selectedUids) &&
+    isRecord(value.groupError) &&
+    typeof value.groupError.message === 'string'
+  );
+}
+
+export function TaskAssignCreateGroupConfirmAddon({
+  preview,
+  canCreateUserGroup,
+  createGroup,
+  setCreateGroup,
+  groupName,
+  setGroupName,
+  existingGroupNameConflict,
+}: TaskAssignConfirmAddonContext) {
+  if (!canCreateUserGroup || !preview.groupEligibility.canCreateGroupPrivilege) return null;
+
+  const eligibility = preview.groupEligibility;
+  const trimmedName = groupName.trim();
+  const nameTooLong = trimmedName.length > ASSIGN_GROUP_NAME_MAX_LENGTH;
+
+  return (
+    <div className="space-y-3 rounded-md border border-line bg-surface-sunken p-3.5">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-fg">
+          <Checkbox
+            aria-label="同时创建用户组"
+            checked={createGroup}
+            onChange={(event) => setCreateGroup(event.target.checked)}
+          />
+          <span>同时创建用户组</span>
+        </label>
+        <Badge variant="outline" tone="neutral" size="sm">
+          本次去重选中 {preview.selectedCount} 人
+        </Badge>
+      </div>
+      <p className="text-xs text-fg-subtle">
+        按本次选中的去重参与人（共 {preview.selectedCount} 人，包含已参与且本次选中的学生，不混入未选中的历史参与者）一次性创建同校用户组。建成后与任务分配相互独立。
+      </p>
+
+      {createGroup && (
+        <div className="space-y-3 border-t border-line pt-3">
+          <FormField
+            label="用户组名称"
+            htmlFor="task-assign-create-group-name"
+            required
+            hint={`最多 ${ASSIGN_GROUP_NAME_MAX_LENGTH} 个字符${eligibility.schoolName ? ` · 所属学校：${eligibility.schoolName}` : ''}`}
+          >
+            <Input
+              id="task-assign-create-group-name"
+              value={groupName}
+              maxLength={ASSIGN_GROUP_NAME_MAX_LENGTH}
+              onChange={(event) => setGroupName(event.target.value)}
+              placeholder="例如：2026 寒假集训选拔组"
+            />
+          </FormField>
+
+          {!eligibility.allBound && (
+            <Alert tone="danger">
+              本次选中名单包含 {eligibility.unboundCount} 名未绑定学生档案的用户，不能同时创建用户组。请取消勾选「同时创建用户组」，或从本次名单中移除未绑定用户。
+            </Alert>
+          )}
+          {eligibility.allBound && !eligibility.singleSchool && (
+            <Alert tone="danger">
+              本次选中名单跨越 {eligibility.schoolCount} 所学校，用户组要求全部成员属于同一学校。请取消勾选「同时创建用户组」，或按单一学校调整名单。
+            </Alert>
+          )}
+          {eligibility.eligible && trimmedName.length === 0 && (
+            <Alert tone="warning">请填写要创建的用户组名称后再确认分配并建组。</Alert>
+          )}
+          {eligibility.eligible && nameTooLong && (
+            <Alert tone="danger">用户组名称不能超过 {ASSIGN_GROUP_NAME_MAX_LENGTH} 个字符。</Alert>
+          )}
+          {eligibility.eligible && trimmedName.length > 0 && !nameTooLong && existingGroupNameConflict && (
+            <Alert tone="warning">
+              当前学校目录下已有同名用户组「{trimmedName}」，提交后服务端将拦截同名冲突，请先更换一个未使用的组名。
+            </Alert>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface AdminTaskAssignWorkspaceProps {
   task: AssignTaskSummary;
   schools: AssignSchoolRef[];
@@ -254,9 +459,12 @@ export interface AdminTaskAssignWorkspaceProps {
   assignableGroupIds?: string[];
   assignableSchoolIds?: string[];
   canAssignAnyUser?: boolean;
+  canCreateUserGroup?: boolean;
+  defaultGroupName?: string;
+  initialPendingGroupOps?: TaskAssignGroupOpView[];
   onCommitted?: (result: TaskAssignCommitResult) => void;
-  /** Extension slot inside the confirmation section reserved for TASK.2 ("同时创建用户组"). */
-  renderConfirmAddon?: (context: { preview: TaskAssignPreviewResult; selectedUids: number[] }) => ReactNode;
+  /** Extension slot inside the confirmation section for TASK.2 ("同时创建用户组"). */
+  renderConfirmAddon?: (context: TaskAssignConfirmAddonContext) => ReactNode;
 }
 
 export function AdminTaskAssignWorkspace({
@@ -266,6 +474,9 @@ export function AdminTaskAssignWorkspace({
   assignableGroupIds,
   assignableSchoolIds,
   canAssignAnyUser = true,
+  canCreateUserGroup = false,
+  defaultGroupName = '',
+  initialPendingGroupOps = [],
   onCommitted,
   renderConfirmAddon,
 }: AdminTaskAssignWorkspaceProps) {
@@ -297,8 +508,15 @@ export function AdminTaskAssignWorkspace({
   const [preview, setPreview] = useState<TaskAssignPreviewResult | null>(null);
   const [previewDirty, setPreviewDirty] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [retryingOpId, setRetryingOpId] = useState<string | null>(null);
   const [conflict, setConflict] = useState<TaskAssignConflictPayload | null>(null);
   const [commitSuccess, setCommitSuccess] = useState<TaskAssignCommitResult | null>(null);
+  const [partialFailure, setPartialFailure] = useState<TaskAssignGroupPartialResult | null>(null);
+  const [pendingLostOp, setPendingLostOp] = useState<PendingLostOperation | null>(null);
+  const [pendingOps, setPendingOps] = useState<TaskAssignGroupOpView[]>(initialPendingGroupOps);
+  const [createGroup, setCreateGroupState] = useState(false);
+  const [groupName, setGroupNameState] = useState('');
+  const draftOperationRef = useRef<{ key: string; operationId: string } | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const previewSeqRef = useRef(0);
 
@@ -364,6 +582,31 @@ export function AdminTaskAssignWorkspace({
     selectedSchoolIds.length > 0 ||
     manualTokens.length > 0;
 
+  function setCreateGroup(checked: boolean) {
+    setCreateGroupState(checked);
+    if (checked && !groupName.trim() && defaultGroupName.trim()) {
+      setGroupNameState(defaultGroupName.trim());
+    }
+    draftOperationRef.current = null;
+    setConflict(null);
+  }
+
+  function setGroupName(nextName: string) {
+    setGroupNameState(nextName);
+    draftOperationRef.current = null;
+    setConflict(null);
+  }
+
+  function resolveStableOperationId(targetPreview: TaskAssignPreviewResult, trimmedGroupName: string): string {
+    const key = `${task._id}:${targetPreview.previewFingerprint}:${targetPreview.selectedUids.join(',')}:${trimmedGroupName}`;
+    if (draftOperationRef.current && draftOperationRef.current.key === key) {
+      return draftOperationRef.current.operationId;
+    }
+    const operationId = createStableOperationId();
+    draftOperationRef.current = { key, operationId };
+    return operationId;
+  }
+
   function cancelPendingPreview() {
     previewSeqRef.current += 1;
     if (previewAbortRef.current) {
@@ -375,6 +618,7 @@ export function AdminTaskAssignWorkspace({
 
   function markSelectionDirty() {
     cancelPendingPreview();
+    draftOperationRef.current = null;
     if (preview) setPreviewDirty(true);
     setConflict(null);
     setCommitSuccess(null);
@@ -494,6 +738,9 @@ export function AdminTaskAssignWorkspace({
     setPreviewError(null);
     setConflict(null);
     setCommitSuccess(null);
+    setCreateGroupState(false);
+    setGroupNameState('');
+    draftOperationRef.current = null;
   }
 
   async function runPreview() {
@@ -506,6 +753,7 @@ export function AdminTaskAssignWorkspace({
     setPreviewError(null);
     setConflict(null);
     setCommitSuccess(null);
+    draftOperationRef.current = null;
     try {
       const resp = await fetchHydroResponse(
         domainPath(`/admin/tasks/${task._id}/assign-preview`),
@@ -548,25 +796,151 @@ export function AdminTaskAssignWorkspace({
     }
   }
 
-  async function runCommit() {
-    if (!preview || !preview.canCommit || previewDirty) return;
+  async function runCommit(lostRetry?: PendingLostOperation) {
+    const activePreview = lostRetry ? lostRetry.preview : preview;
+    const activeSelection = lostRetry ? lostRetry.selection : currentSelection;
+    const activeNote = lostRetry ? lostRetry.note : note;
+    const wantsCreateGroup = lostRetry ? true : canCreateUserGroup && createGroup;
+    const activeGroupName = (lostRetry ? lostRetry.groupName : groupName).trim();
+
+    if (!activePreview) return;
+    if (!lostRetry && (!activePreview.canCommit || previewDirty)) return;
+    if (wantsCreateGroup && (!activePreview.groupEligibility.eligible || !activeGroupName || activeGroupName.length > ASSIGN_GROUP_NAME_MAX_LENGTH)) {
+      return;
+    }
+
+    const activeOperationId = wantsCreateGroup
+      ? lostRetry?.operationId || resolveStableOperationId(activePreview, activeGroupName)
+      : undefined;
+
     setCommitting(true);
     setPreviewError(null);
     setConflict(null);
     setCommitSuccess(null);
+    if (!lostRetry) {
+      setPartialFailure(null);
+      setPendingLostOp(null);
+    }
+
+    const body = new URLSearchParams({
+      operation: 'batch',
+      scope: 'selection',
+      note: activeNote,
+      selection: JSON.stringify(activeSelection),
+      previewFingerprint: activePreview.previewFingerprint,
+      expectedCurrentAssignments: String(activePreview.expectedCurrentAssignments),
+      expectedMaxAssignments: activePreview.expectedMaxAssignments === null ? 'null' : String(activePreview.expectedMaxAssignments),
+      expectedSelectedCount: String(activePreview.selectedCount),
+      expectedNewClaimCount: String(activePreview.newClaimCount),
+      expectedUpgradeCount: String(activePreview.upgradeFromSelfClaimCount),
+      expectedAlreadyAdminCount: String(activePreview.alreadyAdminCount),
+    });
+    if (wantsCreateGroup && activeOperationId) {
+      body.set('createGroup', 'true');
+      body.set('groupName', activeGroupName);
+      body.set('operationId', activeOperationId);
+    }
+
+    let resp: Response;
+    try {
+      resp = await fetchHydroResponse(
+        domainPath(`/admin/tasks/${task._id}/assign`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            Accept: 'application/json',
+          },
+          body,
+        },
+        wantsCreateGroup
+          ? '分配并建组请求未收到响应，服务端可能已完成部分或全部写入。请点击「按原操作核对并重试」核对结果，不会重复建组。'
+          : '确认分配任务失败，请稍后重试。',
+      );
+    } catch (error) {
+      if (wantsCreateGroup && activeOperationId) {
+        setPendingLostOp({
+          operationId: activeOperationId,
+          selection: activeSelection,
+          preview: activePreview,
+          groupName: activeGroupName,
+          note: activeNote,
+        });
+      } else {
+        setPreviewError(
+          error instanceof Error ? error.message : '确认分配任务失败，请稍后重试。',
+        );
+      }
+      setCommitting(false);
+      return;
+    }
+
+    try {
+      if (resp.status === 409) {
+        const conflictJson: unknown = await resp.json().catch(() => null);
+        if (isCommitConflictResponse(conflictJson)) {
+          setConflict(conflictJson.conflict);
+          if (conflictJson.preview) {
+            setPreview(conflictJson.preview);
+            setPreviewDirty(false);
+            setLiveCurrentAssignments(conflictJson.preview.currentAssignments);
+            setLiveMaxAssignments(conflictJson.preview.maxAssignments);
+            setLiveTaskIsActive(conflictJson.preview.taskIsActive);
+          }
+          setPendingLostOp(null);
+          draftOperationRef.current = null;
+          return;
+        }
+        throw new Error('确认前任务状态或名额已发生变化，请重新预检并核对名单。');
+      }
+      if (!resp.ok) {
+        setPendingLostOp(null);
+        throw new Error(await readHydroResponseError(resp, '确认分配任务失败，请稍后重试。'));
+      }
+      const data: unknown = await resp.json();
+      if (isPartialGroupFailureResponse(data)) {
+        setPartialFailure(data);
+        setPendingLostOp(null);
+        setLiveCurrentAssignments(data.currentAssignments);
+        setLiveMaxAssignments(data.maxAssignments);
+        setPreview(null);
+        setPreviewDirty(false);
+        draftOperationRef.current = null;
+        return;
+      }
+      if (!isCommitSuccessResponse(data)) {
+        throw new Error('分配结果响应格式异常，请刷新页面核对分配状态。');
+      }
+      setCommitSuccess(data);
+      setPartialFailure(null);
+      setPendingLostOp(null);
+      if (data.operationId) {
+        setPendingOps((prev) => prev.filter((item) => item.operationId !== data.operationId));
+      }
+      setLiveCurrentAssignments(data.currentAssignments);
+      setLiveMaxAssignments(data.maxAssignments);
+      setPreview(null);
+      setPreviewDirty(false);
+      setCreateGroupState(false);
+      draftOperationRef.current = null;
+      onCommitted?.(data);
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : '确认分配任务失败，请稍后重试。');
+    } finally {
+      setCommitting(false);
+    }
+  }
+
+  async function runRetryGroup(operationId: string, lockedUids: number[], lockedGroupName: string) {
+    setRetryingOpId(operationId);
+    setPreviewError(null);
+    setConflict(null);
     try {
       const body = new URLSearchParams({
-        operation: 'batch',
-        scope: 'selection',
-        note,
-        selection: JSON.stringify(currentSelection),
-        previewFingerprint: preview.previewFingerprint,
-        expectedCurrentAssignments: String(preview.expectedCurrentAssignments),
-        expectedMaxAssignments: preview.expectedMaxAssignments === null ? 'null' : String(preview.expectedMaxAssignments),
-        expectedSelectedCount: String(preview.selectedCount),
-        expectedNewClaimCount: String(preview.newClaimCount),
-        expectedUpgradeCount: String(preview.upgradeFromSelfClaimCount),
-        expectedAlreadyAdminCount: String(preview.alreadyAdminCount),
+        operation: 'retry_group',
+        operationId,
+        groupName: lockedGroupName,
+        selectedUids: JSON.stringify(lockedUids),
       });
       const resp = await fetchHydroResponse(
         domainPath(`/admin/tasks/${task._id}/assign`),
@@ -578,44 +952,73 @@ export function AdminTaskAssignWorkspace({
           },
           body,
         },
-        '确认分配任务失败，请稍后重试。',
+        '重试创建用户组请求未收到响应，请稍后再次点击重试以核对原操作状态。',
       );
       if (resp.status === 409) {
         const conflictJson: unknown = await resp.json().catch(() => null);
         if (isCommitConflictResponse(conflictJson)) {
           setConflict(conflictJson.conflict);
-          setPreview(conflictJson.preview);
-          setPreviewDirty(false);
-          setLiveCurrentAssignments(conflictJson.preview.currentAssignments);
-          setLiveMaxAssignments(conflictJson.preview.maxAssignments);
-          setLiveTaskIsActive(conflictJson.preview.taskIsActive);
           return;
         }
-        throw new Error('确认前任务状态或名额已发生变化，请重新预检并核对名单。');
+        throw new Error('该操作标识与原记录冲突，无法重试，请刷新页面核对状态。');
       }
       if (!resp.ok) {
-        throw new Error(await readHydroResponseError(resp, '确认分配任务失败，请稍后重试。'));
+        throw new Error(await readHydroResponseError(resp, '重试创建用户组失败，请稍后重试。'));
       }
       const data: unknown = await resp.json();
+      if (isPartialGroupFailureResponse(data)) {
+        setPartialFailure(data);
+        setPendingOps((prev) =>
+          prev.map((item) =>
+            item.operationId === operationId
+              ? {
+                  ...item,
+                  stage: 'group_failed',
+                  errorCode: data.groupError.code,
+                  errorReason: data.groupError.message,
+                  retryable: data.groupError.retryable,
+                }
+              : item,
+          ),
+        );
+        return;
+      }
       if (!isCommitSuccessResponse(data)) {
-        throw new Error('分配结果响应格式异常，请刷新页面核对分配状态。');
+        throw new Error('重试建组返回格式异常，请刷新页面核对用户组状态。');
       }
       setCommitSuccess(data);
+      setPartialFailure(null);
+      setPendingLostOp(null);
+      setPendingOps((prev) => prev.filter((item) => item.operationId !== operationId));
       setLiveCurrentAssignments(data.currentAssignments);
       setLiveMaxAssignments(data.maxAssignments);
-      setPreview(null);
-      setPreviewDirty(false);
       onCommitted?.(data);
     } catch (error) {
-      setPreviewError(error instanceof Error ? error.message : '确认分配任务失败，请稍后重试。');
+      setPreviewError(error instanceof Error ? error.message : '重试创建用户组失败，请稍后重试。');
     } finally {
-      setCommitting(false);
+      setRetryingOpId(null);
     }
   }
 
   const remainingCapacity =
     liveMaxAssignments !== null ? Math.max(0, liveMaxAssignments - liveCurrentAssignments) : null;
   const assignMode: TaskAssignMode = task.assignMode === 'admin_only' ? 'admin_only' : 'self_or_admin';
+
+  const existingGroupNameConflict = useMemo(() => {
+    const trimmed = groupName.trim();
+    const sid = preview?.groupEligibility.schoolId;
+    if (!trimmed || !sid) return false;
+    return userGroups.some((g) => g.schoolId === sid && g.name.trim() === trimmed);
+  }, [groupName, preview, userGroups]);
+
+  const effectiveCreateGroup = Boolean(
+    canCreateUserGroup && preview?.groupEligibility.canCreateGroupPrivilege && createGroup,
+  );
+  const createGroupValidationBlocked =
+    effectiveCreateGroup &&
+    (!preview?.groupEligibility.eligible ||
+      groupName.trim().length === 0 ||
+      groupName.trim().length > ASSIGN_GROUP_NAME_MAX_LENGTH);
 
   return (
     <div className="space-y-4">
@@ -931,21 +1334,145 @@ export function AdminTaskAssignWorkspace({
           </div>
 
           {previewError && <Alert tone="danger">{previewError}</Alert>}
-          {commitSuccess && (
+          {!preview && conflict && (
+            <Alert tone="danger" title="操作冲突，未能完成提交">
+              <p>{conflict.message}</p>
+              {conflict.reasons.length > 0 && (
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs">
+                  {conflict.reasons.map((reason, index) => (
+                    <li key={`${conflict.code}-${index}`}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+            </Alert>
+          )}
+          {pendingLostOp && (
             <Alert
-              tone="success"
-              title="分配完成"
+              tone="warning"
+              title="分配并建组请求未收到响应，状态待核对"
               action={
-                <Button type="button" variant="secondary" size="sm" onClick={() => window.location.reload()}>
-                  <RefreshCw />
-                  刷新已分配列表
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={committing}
+                  onClick={() => void runCommit(pendingLostOp)}
+                >
+                  <RotateCcw />
+                  {committing ? '正在核对并重试…' : '按原操作核对并重试'}
                 </Button>
               }
             >
-              本次共处理去重参与人 {commitSuccess.total} 人：新增认领 {commitSuccess.created} 人，自领转管理员分配{' '}
-              {commitSuccess.upgraded} 人，已是管理员分配跳过 {commitSuccess.unchanged} 人。当前有效认领{' '}
-              {commitSuccess.currentAssignments} 人
-              {commitSuccess.maxAssignments !== null ? ` / ${commitSuccess.maxAssignments} 人` : ''}。
+              由于网络中断或超时未能收到确认结果，服务端可能已完成分配或已创建用户组「{pendingLostOp.groupName}」（原选中{' '}
+              {pendingLostOp.preview.selectedCount} 人）。点击「按原操作核对并重试」将沿用同一操作标识核对原结果，不会重复创建用户组。
+            </Alert>
+          )}
+          {partialFailure && (
+            <Alert
+              tone="warning"
+              title="任务已分配，用户组创建未完成"
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  {partialFailure.groupError.retryable && (
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      disabled={retryingOpId === partialFailure.operationId}
+                      onClick={() =>
+                        void runRetryGroup(partialFailure.operationId, partialFailure.selectedUids, partialFailure.groupName)
+                      }
+                    >
+                      <RotateCcw />
+                      {retryingOpId === partialFailure.operationId
+                        ? '正在重试建组…'
+                        : `仅重试建组（原 ${partialFailure.selectedUids.length} 人名单）`}
+                    </Button>
+                  )}
+                  {partialFailure.groupError.conflictGroupUrl && (
+                    <Button asChild variant="secondary" size="sm">
+                      <a href={domainPath(partialFailure.groupError.conflictGroupUrl)}>
+                        <ExternalLink />
+                        查看现有用户组
+                      </a>
+                    </Button>
+                  )}
+                </div>
+              }
+            >
+              <p>
+                任务分配已完成：共处理去重参与人 {partialFailure.total} 人（新增认领 {partialFailure.created} 人，自领转管理员分配{' '}
+                {partialFailure.upgraded} 人，已是管理员分配跳过 {partialFailure.unchanged} 人），原有进度与完成状态已完整保留。
+              </p>
+              <p className="mt-1">
+                目标用户组「{partialFailure.groupName}」创建失败：{partialFailure.groupError.message}
+              </p>
+            </Alert>
+          )}
+          {pendingOps.length > 0 && !partialFailure && (
+            <div className="space-y-2">
+              {pendingOps.map((op) => (
+                <Alert
+                  key={op.operationId}
+                  tone="warning"
+                  title={`待完成的一次性建组操作：${op.groupName}`}
+                  action={
+                    op.retryable ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={retryingOpId === op.operationId}
+                        onClick={() => void runRetryGroup(op.operationId, op.selectedUids, op.groupName)}
+                      >
+                        <RotateCcw />
+                        {retryingOpId === op.operationId ? '正在重试建组…' : `仅重试建组（原 ${op.selectedCount} 人）`}
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  <p>
+                    当前阶段：{op.stage === 'group_failed' ? '任务已分配，建组失败' : '任务已分配，待确认用户组'} · 锁定原选中人数：
+                    {op.selectedCount} 人。
+                  </p>
+                  {op.errorReason && <p className="mt-1">{op.errorReason}</p>}
+                </Alert>
+              ))}
+            </div>
+          )}
+          {commitSuccess && (
+            <Alert
+              tone="success"
+              title={commitSuccess.createdGroup ? '分配并建组完成' : '分配完成'}
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  {commitSuccess.createdGroup && (
+                    <Button asChild variant="primary" size="sm">
+                      <a href={domainPath(commitSuccess.createdGroup.url)}>
+                        <ExternalLink />
+                        查看用户组
+                      </a>
+                    </Button>
+                  )}
+                  <Button type="button" variant="secondary" size="sm" onClick={() => window.location.reload()}>
+                    <RefreshCw />
+                    刷新已分配列表
+                  </Button>
+                </div>
+              }
+            >
+              <p>
+                本次共处理去重参与人 {commitSuccess.total} 人：新增认领 {commitSuccess.created} 人，自领转管理员分配{' '}
+                {commitSuccess.upgraded} 人，已是管理员分配跳过 {commitSuccess.unchanged} 人。当前有效认领{' '}
+                {commitSuccess.currentAssignments} 人
+                {commitSuccess.maxAssignments !== null ? ` / ${commitSuccess.maxAssignments} 人` : ''}。
+              </p>
+              {commitSuccess.createdGroup && (
+                <p className="mt-1">
+                  用户组「{commitSuccess.createdGroup.name}」（{commitSuccess.createdGroup.memberCount} 人）已就绪
+                  {commitSuccess.groupReused ? '：已核对并复用原操作创建的用户组，未重复建组。' : '，后续成员变动与任务分配相互独立。'}
+                </p>
+              )}
             </Alert>
           )}
         </div>
@@ -1140,7 +1667,29 @@ export function AdminTaskAssignWorkspace({
               </div>
             )}
 
-            {renderConfirmAddon ? renderConfirmAddon({ preview, selectedUids: preview.selectedUids }) : null}
+            {renderConfirmAddon
+              ? renderConfirmAddon({
+                  preview,
+                  selectedUids: preview.selectedUids,
+                  canCreateUserGroup,
+                  createGroup,
+                  setCreateGroup,
+                  groupName,
+                  setGroupName,
+                  existingGroupNameConflict,
+                })
+              : (
+                  <TaskAssignCreateGroupConfirmAddon
+                    preview={preview}
+                    selectedUids={preview.selectedUids}
+                    canCreateUserGroup={canCreateUserGroup}
+                    createGroup={createGroup}
+                    setCreateGroup={setCreateGroup}
+                    groupName={groupName}
+                    setGroupName={setGroupName}
+                    existingGroupNameConflict={existingGroupNameConflict}
+                  />
+                )}
 
             <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
               <Button type="button" variant="secondary" onClick={() => void runPreview()} disabled={previewing || committing}>
@@ -1151,10 +1700,16 @@ export function AdminTaskAssignWorkspace({
                 type="button"
                 variant="primary"
                 onClick={() => void runCommit()}
-                disabled={!preview.canCommit || previewDirty || committing || previewing}
+                disabled={!preview.canCommit || previewDirty || committing || previewing || createGroupValidationBlocked}
               >
                 <CheckCircle2 />
-                {committing ? '正在分配…' : `确认分配（${preview.selectedCount} 人）`}
+                {committing
+                  ? effectiveCreateGroup
+                    ? '正在分配并建组…'
+                    : '正在分配…'
+                  : effectiveCreateGroup
+                    ? `确认分配并建组（${preview.selectedCount} 人）`
+                    : `确认分配（${preview.selectedCount} 人）`}
               </Button>
             </div>
           </div>

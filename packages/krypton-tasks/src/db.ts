@@ -5,10 +5,22 @@
  * other Hydro plugins like `userbind.students` and `vjudge.account`).
  */
 import { db } from 'hydrooj';
-import type { AuditLogDoc, CaccScoreDoc, CspScoreDoc, DomainSettingsDoc, GpltScoreDoc, PatScoreDoc, StayEventDoc, StoredTask, TaskAssignmentDoc } from './types';
+import type {
+    AuditLogDoc,
+    CaccScoreDoc,
+    CspScoreDoc,
+    DomainSettingsDoc,
+    GpltScoreDoc,
+    PatScoreDoc,
+    StayEventDoc,
+    StoredTask,
+    TaskAssignGroupOpDoc,
+    TaskAssignmentDoc,
+} from './types';
 
 export const tasksColl = db.collection<StoredTask>('tasks.tasks');
 export const assignmentsColl = db.collection<TaskAssignmentDoc>('tasks.assignments');
+export const assignGroupOpsColl = db.collection<TaskAssignGroupOpDoc>('tasks.assignGroupOps');
 export const auditColl = db.collection<AuditLogDoc>('tasks.audit');
 export const settingsColl = db.collection<DomainSettingsDoc>('tasks.settings');
 export const patScoreColl = db.collection<PatScoreDoc>('tasks.score_pat');
@@ -78,6 +90,9 @@ export async function ensureIndexes(): Promise<void> {
 
         assignmentsColl.createIndex({ domainId: 1, userId: 1, status: 1 }),
         assignmentsColl.createIndex({ domainId: 1, taskId: 1, status: 1 }),
+
+        assignGroupOpsColl.createIndex({ domainId: 1, operationId: 1 }, { unique: true }),
+        assignGroupOpsColl.createIndex({ domainId: 1, taskId: 1, createdAt: -1 }),
 
         auditColl.createIndex({ domainId: 1, assignmentId: 1, createdAt: -1 }),
         auditColl.createIndex({ domainId: 1, taskId: 1, createdAt: -1 }),

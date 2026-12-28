@@ -427,3 +427,33 @@ it('delivers the quota award after a lost confirmation acknowledgement', async (
     assert.equal(saved.pendingStayAward, undefined);
     assert.equal(await model.countStayEvents(domain, 48), 1);
 });
+
+it('ensures unique (domainId, operationId) index on tasks.assignGroupOps', async () => {
+    const tid = await task();
+    const now = new Date();
+    const base = {
+        _id: new ObjectId(),
+        domainId: domain,
+        operationId: 'op-unique-index-1',
+        requestFingerprint: 'fp-1',
+        taskId: tid,
+        selectedUids: [101, 102],
+        groupName: '唯一索引测试组',
+        schoolId: new ObjectId(),
+        stage: 'pending' as const,
+        plannedGroupId: new ObjectId(),
+        createdGroupId: null,
+        createdGroupMemberCount: null,
+        assignedSummary: null,
+        errorReason: null,
+        errorCode: null,
+        actorUid: 2,
+        createdAt: now,
+        updatedAt: now,
+    };
+    await collections.assignGroupOpsColl.insertOne(base);
+    await assert.rejects(
+        collections.assignGroupOpsColl.insertOne({ ...base, _id: new ObjectId() }),
+        { code: 11000 },
+    );
+});

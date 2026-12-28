@@ -12,8 +12,10 @@ const {
     ForbiddenError,
     NotFoundError,
     PermissionError,
+    SystemError,
     ValidationError,
 } = require('../../hydrooj/src/error');
+const { localizeErrorParameter } = framework;
 const { InMemoryStudentDirectory } = require('../../hydrooj/src/lib/testing/in-memory-student-directory');
 const {
     assertGroupsAttachable,
@@ -77,6 +79,14 @@ let directory: InstanceType<typeof InMemoryStudentDirectory>;
 let oplogs: Array<{ event: string; payload: unknown }> = [];
 let checkResult: TaskPointResult = { completed: true, current: 1, target: 1 };
 let createGroupCalls = 0;
+let userGroupsColl: ReturnType<ReturnType<MongoClient['db']>['collection']>;
+let userGroupMemberships = new Map<number, Set<string>>();
+let groupFailHook: ((stage: string, info: Record<string, any>) => void | Promise<void>) | null = null;
+let groupExportLib: {
+    preflightGroupFromBoundUsersWithDependencies: (...args: any[]) => Promise<any>;
+    createGroupFromBoundUsersWithDependencies: (...args: any[]) => Promise<any>;
+    reconcilePlannedGroupFromBoundUsersWithDependencies: (...args: any[]) => Promise<any>;
+};
 
 function makeStudent(
     uid: number | null,
@@ -158,7 +168,12 @@ function makeHandler(routeName: string, actor: ReturnType<typeof makeActor>, acc
     instance.checkPriv = (priv: number) => {
         if (!actor.hasPriv(priv)) throw new ForbiddenError();
     };
-    instance.url = (name: string) => `/${name}`;
+    instance.url = (name: string, params?: Record<string, any>) => {
+        if (name === 'admin_userbind_group_detail' && params?.groupId) {
+            return `/admin/userbind/groups/${params.groupId.toHexString()}`;
+        }
+        return `/${name}`;
+    };
     return instance;
 }
 
@@ -180,6 +195,9 @@ before(async () => {
         },
         async listUserGroups(d: string) {
             return directory.listUserGroups(d);
+        },
+        async getUserGroup(d: string, id: ObjectId) {
+            return userGroupsColl.findOne({ domainId: d, _id: id });
         },
         async findStudentByUserId(d: string, uid: number) {
             return directory.findStudentByUserId(d, uid);
@@ -204,9 +222,193 @@ before(async () => {
             const limit = filter.limit || 100;
             return { docs: docs.slice(skip, skip + limit), total };
         },
-        async createGroupFromBoundUsers() {
+        async preflightGroupFromBoundUsers(d: string, name: string, targets: Array<{ userId: number; username: string }>) {
+            return groupExportLib.preflightGroupFromBoundUsersWithDependencies(d, name, targets, {
+                findStudents: async (targetDomainId, userIds) =>
+                    studentsList.filter((s) => s.domainId === targetDomainId && s.boundUserId !== null && userIds.includes(s.boundUserId)) as any,
+                findExistingUserIds: async (userIds) => userIds.filter((u) => usersById.has(u)),
+                schoolExists: async (targetDomainId, sid) => {
+                    const schools = await directory.listSchools(targetDomainId);
+                    return schools.some((s: any) => s._id.equals(sid));
+                },
+                findConflictingLocalGroup: async (targetDomainId, sid, groupName) =>
+                    userGroupsColl.findOne({ domainId: targetDomainId, schoolId: sid, name: groupName, origin: { $ne: 'classsignin' } }) as any,
+            });
+        },
+        async createGroupFromBoundUsers(
+            d: string,
+            name: string,
+            createdBy: number,
+            targets: Array<{ userId: number; username: string }>,
+            context: any,
+            recordSuccess: (res: any) => Promise<void>,
+        ) {
             createGroupCalls++;
-            throw new Error('TASK.1 must not create user groups');
+            return groupExportLib.createGroupFromBoundUsersWithDependencies(d, name, createdBy, targets, context, {
+                findStudents: async (targetDomainId, userIds) =>
+                    studentsList.filter((s) => s.domainId === targetDomainId && s.boundUserId !== null && userIds.includes(s.boundUserId)) as any,
+                findExistingUserIds: async (userIds) => userIds.filter((u) => usersById.has(u)),
+                createGroup: async (targetDomainId, sid, groupName, actorUid, groupId) => {
+                    await groupFailHook?.('before_create_group', { targetDomainId, sid, groupName, actorUid, groupId });
+                    const doc = {
+                        _id: groupId,
+                        domainId: targetDomainId,
+                        schoolId: sid,
+                        name: groupName,
+                        createdAt: new Date(),
+                        createdBy: actorUid,
+                        origin: 'local' as const,
+                        syncRevision: 1,
+                    };
+                    try {
+                        await userGroupsColl.insertOne(doc);
+                    } catch (e: any) {
+                        if (e?.code === 11000) {
+                            throw new ValidationError('name', null, localizedErrorText`Group name already exists in this school`);
+                        }
+                        throw e;
+                    }
+                    await groupFailHook?.('after_create_group', { doc });
+                    return doc;
+                },
+                addStudentMembership: async (targetDomainId, sid, recordIds, userIds, gid) => {
+                    await groupFailHook?.('before_add_student_membership', { recordIds, userIds, gid });
+                    let matched = 0;
+                    for (const s of studentsList) {
+                        if (
+                            s.domainId === targetDomainId &&
+                            s.schoolId.equals(sid) &&
+                            recordIds.some((id) => id.equals(s._id)) &&
+                            s.boundUserId !== null &&
+                            userIds.includes(s.boundUserId)
+                        ) {
+                            matched++;
+                            if (!s.groupIds.some((g) => g.equals(gid))) s.groupIds.push(gid);
+                        }
+                    }
+                    return matched;
+                },
+                addUserMembership: async (userIds, gid) => {
+                    await groupFailHook?.('before_add_user_membership', { userIds, gid });
+                    let matched = 0;
+                    for (const uid of userIds) {
+                        if (usersById.has(uid)) {
+                            matched++;
+                            let set = userGroupMemberships.get(uid);
+                            if (!set) {
+                                set = new Set();
+                                userGroupMemberships.set(uid, set);
+                            }
+                            set.add(gid.toHexString());
+                        }
+                    }
+                    return matched;
+                },
+                countStudentMembership: async (targetDomainId, recordIds, gid) =>
+                    studentsList.filter(
+                        (s) => s.domainId === targetDomainId && recordIds.some((id) => id.equals(s._id)) && s.groupIds.some((g) => g.equals(gid)),
+                    ).length,
+                countUserMembership: async (userIds, gid) =>
+                    userIds.filter((uid) => userGroupMemberships.get(uid)?.has(gid.toHexString())).length,
+                recordSuccess: async (res) => {
+                    await groupFailHook?.('before_record_success', { res });
+                    await recordSuccess(res);
+                    await groupFailHook?.('after_record_success', { res });
+                },
+                removeStudentMembership: async (targetDomainId, recordIds, gid) => {
+                    await groupFailHook?.('remove_student_membership', { recordIds, gid });
+                    for (const s of studentsList) {
+                        if (s.domainId === targetDomainId && recordIds.some((id) => id.equals(s._id))) {
+                            s.groupIds = s.groupIds.filter((g) => !g.equals(gid));
+                        }
+                    }
+                },
+                removeUserMembership: async (userIds, gid) => {
+                    await groupFailHook?.('remove_user_membership', { userIds, gid });
+                    for (const uid of userIds) {
+                        userGroupMemberships.get(uid)?.delete(gid.toHexString());
+                    }
+                },
+                deleteGroup: async (targetDomainId, gid) => {
+                    await groupFailHook?.('delete_group', { gid });
+                    const res = await userGroupsColl.deleteOne({ domainId: targetDomainId, _id: gid });
+                    return res.deletedCount === 1;
+                },
+                logError: () => undefined,
+            });
+        },
+        async reconcilePlannedGroupFromBoundUsers(
+            d: string,
+            plannedGroupId: ObjectId,
+            expectedSchoolId: ObjectId,
+            expectedName: string,
+            expectedActorUid: number,
+            targets: Array<{ userId: number; username: string }>,
+            context: any,
+            recordSuccess: (res: any) => Promise<void>,
+        ) {
+            return groupExportLib.reconcilePlannedGroupFromBoundUsersWithDependencies(
+                d,
+                plannedGroupId,
+                expectedSchoolId,
+                expectedName,
+                expectedActorUid,
+                targets,
+                context,
+                {
+                    findStudents: async (targetDomainId, userIds) =>
+                        studentsList.filter((s) => s.domainId === targetDomainId && s.boundUserId !== null && userIds.includes(s.boundUserId)) as any,
+                    findExistingUserIds: async (userIds) => userIds.filter((u) => usersById.has(u)),
+                    getGroup: async (targetDomainId, gid) => userGroupsColl.findOne({ domainId: targetDomainId, _id: gid }) as any,
+                    countTotalStudentMembership: async (targetDomainId, gid) =>
+                        studentsList.filter((s) => s.domainId === targetDomainId && s.groupIds.some((g) => g.equals(gid))).length,
+                    addStudentMembership: async (targetDomainId, sid, recordIds, userIds, gid) => {
+                        let matched = 0;
+                        for (const s of studentsList) {
+                            if (
+                                s.domainId === targetDomainId &&
+                                s.schoolId.equals(sid) &&
+                                recordIds.some((id) => id.equals(s._id)) &&
+                                s.boundUserId !== null &&
+                                userIds.includes(s.boundUserId)
+                            ) {
+                                matched++;
+                                if (!s.groupIds.some((g) => g.equals(gid))) s.groupIds.push(gid);
+                            }
+                        }
+                        return matched;
+                    },
+                    addUserMembership: async (userIds, gid) => {
+                        let matched = 0;
+                        for (const uid of userIds) {
+                            if (usersById.has(uid)) {
+                                matched++;
+                                let set = userGroupMemberships.get(uid);
+                                if (!set) {
+                                    set = new Set();
+                                    userGroupMemberships.set(uid, set);
+                                }
+                                set.add(gid.toHexString());
+                            }
+                        }
+                        return matched;
+                    },
+                    countStudentMembership: async (targetDomainId, recordIds, gid) =>
+                        studentsList.filter(
+                            (s) => s.domainId === targetDomainId && recordIds.some((id) => id.equals(s._id)) && s.groupIds.some((g) => g.equals(gid)),
+                        ).length,
+                    countUserMembership: async (userIds, gid) =>
+                        userIds.filter((uid) => userGroupMemberships.get(uid)?.has(gid.toHexString())).length,
+                    recordSuccess,
+                    logError: () => undefined,
+                },
+            );
+        },
+        async removeStudentFromGroupForTest(uid: number, gid: ObjectId) {
+            for (const s of studentsList) {
+                if (s.boundUserId === uid) s.groupIds = s.groupIds.filter((g) => !g.equals(gid));
+            }
+            userGroupMemberships.get(uid)?.delete(gid.toHexString());
         },
     };
 
@@ -244,10 +446,12 @@ before(async () => {
         db,
         ObjectId,
         localizeError,
+        localizeErrorParameter,
         localizedErrorText,
         ForbiddenError,
         NotFoundError,
         PermissionError,
+        SystemError,
         ValidationError,
         DocumentModel: {
             TYPE_CONTEST: 30,
@@ -298,13 +502,14 @@ before(async () => {
         require.resolve('../src/presets.ts'),
         require.resolve('../src/model.ts'),
         require.resolve('../src/handler.ts'),
+        require.resolve('../../krypton-userbind/src/group-export.ts'),
     ];
     try {
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-            if (parent?.filename.includes('/krypton-tasks/src/')) {
+            if (parent?.filename.includes('/krypton-tasks/src/') || parent?.filename.includes('/krypton-userbind/src/')) {
                 if (request === 'hydrooj') return hydro;
                 if (request === '@hydrooj/krypton-userbind') return { userBindModel };
-                if (request === './presets') {
+                if (parent?.filename.includes('/krypton-tasks/src/') && request === './presets') {
                     return {
                         createTaskBatchCache: () => ({ studentsByUserId: new Map() }),
                         isLivePreset: () => false,
@@ -319,6 +524,7 @@ before(async () => {
             return original.call(this, request, parent, isMain);
         };
         for (const p of srcPaths) delete require.cache[p];
+        groupExportLib = require('../../krypton-userbind/src/group-export');
         collections = require('../src/db');
         taskModel = require('../src/model').taskModel;
         require('../src/handler').applyHandlers({
@@ -329,6 +535,11 @@ before(async () => {
     } finally {
         Module._load = original;
     }
+    userGroupsColl = db.collection('userbind.user_groups');
+    await userGroupsColl.createIndex(
+        { domainId: 1, schoolId: 1, name: 1 },
+        { unique: true, name: 'userbind_user_groups_local_name_uidx', partialFilterExpression: { origin: 'local' } },
+    );
     await collections.ensureIndexes();
 });
 
@@ -341,6 +552,8 @@ beforeEach(async () => {
     for (const coll of await db.collections()) await coll.deleteMany({});
     oplogs = [];
     createGroupCalls = 0;
+    userGroupMemberships = new Map();
+    groupFailHook = null;
     checkResult = { completed: true, current: 1, target: 1 };
     usersById = new Map<number, FakeUser>([
         [2, { _id: 2, uname: 'root', priv: PRIV.PRIV_USER_PROFILE | PRIV.PRIV_EDIT_SYSTEM, role: 'root' }],
@@ -1120,5 +1333,507 @@ describe('TASK.1 / X07 / A74 / A76: multi-source expansion, deduplication, previ
             (err: any) => err?.name === 'ValidationError',
         );
         assert.equal(htmlAssign.response.redirect, undefined);
+    });
+});
+
+describe('TASK.2 / Q38 / A74–A76 / X11: one-shot group creation on assign & idempotent retry', () => {
+    async function previewFor(actor: ReturnType<typeof makeActor>, tid: ObjectId, selection: Record<string, unknown>) {
+        const previewHandler = makeHandler('admin_tasks_assign_preview', actor, true);
+        await withDir(() => previewHandler.post({ domainId }, tid, JSON.stringify(selection)));
+        return previewHandler.response.body;
+    }
+
+    async function commitSelection(
+        actor: ReturnType<typeof makeActor>,
+        tid: ObjectId,
+        selection: Record<string, unknown>,
+        snap: any,
+        opts: { note?: string; createGroup?: boolean; groupName?: string; operationId?: string } = {},
+    ) {
+        const assignHandler = makeHandler('admin_tasks_assign', actor, true);
+        await withDir(() =>
+            assignHandler.postBatch(
+                { domainId },
+                tid,
+                'selection',
+                '',
+                0,
+                opts.note || '',
+                JSON.stringify(selection),
+                snap.previewFingerprint,
+                snap.expectedCurrentAssignments,
+                snap.expectedMaxAssignments === null ? 'null' : String(snap.expectedMaxAssignments),
+                snap.selectedCount,
+                snap.newClaimCount,
+                snap.upgradeFromSelfClaimCount,
+                snap.alreadyAdminCount,
+                opts.createGroup,
+                opts.groupName,
+                opts.operationId,
+            ),
+        );
+        return assignHandler;
+    }
+
+    it('A74 + A75: creates a group with ONLY the selected deduplicated students (including upgraded 乙, excluding 甲), preserves progress/stay, and stays decoupled after later changes', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 10, countsAsStay: true });
+        await taskModel.assignTask(domainId, tid, 101, 2, '原有甲');
+        const bobAid = await taskModel.assignTask(domainId, tid, 102, 0, '乙自领');
+        const bobDone = await taskModel.checkTaskCompletion(domainId, bobAid);
+        assert.equal(bobDone.assignment.status, 'completed');
+        const originalCompletedAt = bobDone.assignment.completedAt!;
+        assert.equal(await taskModel.countStayEvents(domainId, 102), 1);
+
+        const root = makeActor(2, { systemAdmin: true });
+        const selection = { uids: [102, 103, 102] }; // 乙 + 丙, NOT 甲(101)
+        const snap = await previewFor(root, tid, selection);
+        const handler = await commitSelection(root, tid, selection, snap, {
+            note: '选拔建组',
+            createGroup: true,
+            groupName: '寒假选拔新组',
+            operationId: 'op-a74-1',
+        });
+
+        assert.equal(handler.response.status, 200);
+        const body = handler.response.body;
+        assert.equal(body.success, true);
+        assert.equal(body.stage, 'group_created');
+        assert.equal(body.operationId, 'op-a74-1');
+        assert.equal(body.groupReused, false);
+        assert.deepEqual(body.selectedUids, [102, 103]);
+        assert.equal(body.created, 1);
+        assert.equal(body.upgraded, 1);
+        assert.equal(body.currentAssignments, 3);
+        assert.equal(body.createdGroup.name, '寒假选拔新组');
+        assert.equal(body.createdGroup.memberCount, 2);
+        assert.ok(body.createdGroup.url.includes(body.createdGroup._id));
+
+        const createdGroupId = new ObjectId(body.createdGroup._id);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+
+        // Verify exact group membership: ONLY 乙(102) and 丙(103), NOT 甲(101)!
+        const memberUids = studentsList
+            .filter((s) => s.groupIds.some((g) => g.equals(createdGroupId)))
+            .map((s) => s.boundUserId)
+            .sort((a, b) => (a || 0) - (b || 0));
+        assert.deepEqual(memberUids, [102, 103]);
+        assert.equal(userGroupMemberships.get(101)?.has(createdGroupId.toHexString()) || false, false);
+        assert.equal(userGroupMemberships.get(102)?.has(createdGroupId.toHexString()), true);
+        assert.equal(userGroupMemberships.get(103)?.has(createdGroupId.toHexString()), true);
+
+        // Verify 乙 kept completed status, original completedAt, progress, exactly 1 stay event, and 甲 stays in task
+        const bobAfter = await taskModel.getAssignment(domainId, bobAid);
+        assert.equal(bobAfter?.status, 'completed');
+        assert.equal(bobAfter?.completedAt?.getTime(), originalCompletedAt.getTime());
+        assert.equal(bobAfter?.canCancel, false);
+        assert.equal(await taskModel.countStayEvents(domainId, 102), 1);
+        const activeUids = (await taskModel.getTaskAssignments(domainId, tid, { status: { $ne: 'cancelled' } }))
+            .map((a) => a.userId)
+            .sort((a, b) => a - b);
+        assert.deepEqual(activeUids, [101, 102, 103]);
+
+        // Verify PII-free oplogs
+        const serializedLogs = JSON.stringify(oplogs);
+        assert.ok(!serializedLogs.includes('乙同学'));
+        assert.ok(!serializedLogs.includes('20240002'));
+        assert.ok(!serializedLogs.includes('102'));
+
+        // A75: Assigning 丁(104) later does NOT add 丁 to the group
+        const daveSnap = await previewFor(root, tid, { uids: [104] });
+        await commitSelection(root, tid, { uids: [104] }, daveSnap, { createGroup: false });
+        assert.equal(studentsList.find((s) => s.boundUserId === 104)!.groupIds.some((g) => g.equals(createdGroupId)), false);
+        assert.equal(userGroupMemberships.get(104)?.has(createdGroupId.toHexString()) || false, false);
+
+        // A75: Removing 乙(102) from the group does NOT affect 乙's task assignment or progress
+        const bobStudent = studentsList.find((s) => s.boundUserId === 102)!;
+        bobStudent.groupIds = bobStudent.groupIds.filter((g) => !g.equals(createdGroupId));
+        userGroupMemberships.get(102)?.delete(createdGroupId.toHexString());
+        const bobStillAssigned = await taskModel.getAssignment(domainId, bobAid);
+        assert.equal(bobStillAssigned?.status, 'completed');
+        assert.equal(bobStillAssigned?.canCancel, false);
+        assert.equal(bobStillAssigned?.completedAt?.getTime(), originalCompletedAt.getTime());
+    });
+
+    it('A76 & preflight double-eligibility: unchecked allows unbound/cross-school without creating a group; checked rejects invalid/unbound/cross-school/duplicate-name/non-admin before ANY assignment write', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 10 });
+        const root = makeActor(2, { systemAdmin: true });
+        const teacherOnly = makeActor(20, { createTask: true, manageTasks: true, parentSchoolId: [schoolA] });
+
+        // Pre-insert an existing local group in schoolA to test duplicate name preflight
+        await userGroupsColl.insertOne({
+            _id: new ObjectId(),
+            domainId,
+            schoolId: schoolA,
+            name: '已存在同名组',
+            createdAt: new Date(),
+            createdBy: 2,
+            origin: 'local',
+            syncRevision: 1,
+        });
+
+        // 1. Non-PRIV_EDIT_SYSTEM task manager rejected with ForbiddenError BEFORE any write
+        const teacherSnap = await previewFor(teacherOnly, tid, { uids: [102, 103] });
+        await assert.rejects(
+            commitSelection(teacherOnly, tid, { uids: [102, 103] }, teacherSnap, {
+                createGroup: true,
+                groupName: '越权建组',
+                operationId: 'op-forbidden-1',
+            }),
+            (err: any) => err?.name === 'ForbiddenError',
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+        assert.equal(await collections.assignGroupOpsColl.countDocuments({ domainId }), 0);
+
+        // 2. Unbound user (106) with createGroup=true rejected BEFORE any assignment write
+        const unboundSnap = await previewFor(root, tid, { uids: [102, 106] });
+        await assert.rejects(
+            commitSelection(root, tid, { uids: [102, 106] }, unboundSnap, {
+                createGroup: true,
+                groupName: '含未绑定组',
+                operationId: 'op-unbound-1',
+            }),
+            (err: any) => err?.name === 'ValidationError',
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+        assert.equal(await collections.assignGroupOpsColl.countDocuments({ domainId }), 0);
+
+        // 3. Cross-school users (102 schoolA + 201 schoolB) with createGroup=true rejected BEFORE any assignment write
+        const crossSnap = await previewFor(root, tid, { uids: [102, 201] });
+        await assert.rejects(
+            commitSelection(root, tid, { uids: [102, 201] }, crossSnap, {
+                createGroup: true,
+                groupName: '跨校组',
+                operationId: 'op-cross-1',
+            }),
+            (err: any) => err?.name === 'ValidationError',
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+        assert.equal(await collections.assignGroupOpsColl.countDocuments({ domainId }), 0);
+
+        // 4. Duplicate existing group name rejected BEFORE any assignment write
+        const validSnap = await previewFor(root, tid, { uids: [102, 103] });
+        await assert.rejects(
+            commitSelection(root, tid, { uids: [102, 103] }, validSnap, {
+                createGroup: true,
+                groupName: '已存在同名组',
+                operationId: 'op-dupname-1',
+            }),
+            (err: any) => err?.name === 'ValidationError' && String(err.params?.[2] || '').includes('已存在'),
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+        assert.equal(await collections.assignGroupOpsColl.countDocuments({ domainId }), 0);
+
+        // 5. Empty or >128 char group name rejected BEFORE any assignment write
+        await assert.rejects(
+            commitSelection(root, tid, { uids: [102, 103] }, validSnap, {
+                createGroup: true,
+                groupName: '   ',
+                operationId: 'op-emptyname-1',
+            }),
+            (err: any) => err?.name === 'ValidationError',
+        );
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 0);
+
+        // 6. A76: With createGroup=false, unbound (106) + cross-school (201) assignment SUCCEEDS with 0 groups created
+        const mixedSnap = await previewFor(root, tid, { uids: [102, 106, 201] });
+        const mixedHandler = await commitSelection(root, tid, { uids: [102, 106, 201] }, mixedSnap, { createGroup: false });
+        assert.equal(mixedHandler.response.status, 200);
+        assert.equal(mixedHandler.response.body.created, 3);
+        assert.equal(createGroupCalls, 0);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1); // only pre-inserted doc
+        assert.equal(await collections.assignGroupOpsColl.countDocuments({ domainId }), 0);
+    });
+
+    it('X11: handles assignment-succeeded + group-failed, locks original selectedUids even after 丁 joins task, retries to exactly 1 group, and rejects non-admin retry', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 10, countsAsStay: true });
+        await taskModel.assignTask(domainId, tid, 101, 2, '原有甲');
+        const bobAid = await taskModel.assignTask(domainId, tid, 102, 0, '乙自领');
+        await taskModel.checkTaskCompletion(domainId, bobAid);
+
+        const root = makeActor(2, { systemAdmin: true });
+        const selection = { uids: [102, 103] };
+        const snap = await previewFor(root, tid, selection);
+
+        // Inject write failure inside addUserMembership -> userbind rolls back cleanly
+        groupFailHook = (stage) => {
+            if (stage === 'before_add_user_membership') throw new Error('simulated mirror write failure');
+        };
+        const firstHandler = await commitSelection(root, tid, selection, snap, {
+            createGroup: true,
+            groupName: '失败重试组',
+            operationId: 'op-x11-retry',
+        });
+
+        assert.equal(firstHandler.response.status, 207);
+        assert.equal(firstHandler.response.body.success, false);
+        assert.equal(firstHandler.response.body.partialSuccess, true);
+        assert.equal(firstHandler.response.body.stage, 'group_failed');
+        assert.equal(firstHandler.response.body.operationId, 'op-x11-retry');
+        assert.equal(firstHandler.response.body.created, 1);
+        assert.equal(firstHandler.response.body.upgraded, 1);
+        assert.equal(firstHandler.response.body.groupError.code, 'group_write_failed');
+        assert.equal(firstHandler.response.body.groupError.retryable, true);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 0);
+
+        // Verify assignments and 乙's completed status were preserved
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 3);
+        assert.equal((await taskModel.getAssignment(domainId, bobAid))?.status, 'completed');
+
+        // Meanwhile, 丁(104) is assigned to the task!
+        await taskModel.assignTask(domainId, tid, 104, 2, '后来加入丁');
+        assert.equal(await collections.assignmentsColl.countDocuments({ domainId, taskId: tid }), 4);
+
+        // Non-PRIV_EDIT_SYSTEM teacher cannot retry the op
+        const teacherOnly = makeActor(20, { createTask: true, manageTasks: true, parentSchoolId: [schoolA] });
+        const forbiddenRetry = makeHandler('admin_tasks_assign', teacherOnly, true);
+        await assert.rejects(
+            withDir(() => forbiddenRetry.postRetryGroup({ domainId }, tid, 'op-x11-retry', '失败重试组', JSON.stringify([102, 103]))),
+            (err: any) => err?.name === 'ForbiddenError',
+        );
+
+        // Now clear injected failure and retry with the SAME operationId -> must NOT re-assign or include 丁(104) or 甲(101)!
+        groupFailHook = null;
+        const retryHandler = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() => retryHandler.postRetryGroup({ domainId }, tid, 'op-x11-retry', '失败重试组', JSON.stringify([102, 103])));
+
+        assert.equal(retryHandler.response.status, 200);
+        assert.equal(retryHandler.response.body.success, true);
+        assert.equal(retryHandler.response.body.stage, 'group_created');
+        assert.equal(retryHandler.response.body.createdGroup.memberCount, 2);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+
+        const gid = new ObjectId(retryHandler.response.body.createdGroup._id);
+        const members = studentsList
+            .filter((s) => s.groupIds.some((g) => g.equals(gid)))
+            .map((s) => s.boundUserId)
+            .sort((a, b) => (a || 0) - (b || 0));
+        assert.deepEqual(members, [102, 103], 'retry must include ONLY original selected [102, 103], never 丁(104) or 甲(101)');
+    });
+
+    it('X11 lost response: reuses confirmed group both when op reached group_created and when group committed before op updated, without creating a 2nd group or touching other groups', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 10 });
+        const root = makeActor(2, { systemAdmin: true });
+        const selection = { uids: [102, 103] };
+
+        // Case A: Full creation succeeded (stage='group_created'), HTTP response dropped, client retries SAME postBatch with SAME operationId
+        const snapA = await previewFor(root, tid, selection);
+        const firstA = await commitSelection(root, tid, selection, snapA, {
+            createGroup: true,
+            groupName: '响应丢失组A',
+            operationId: 'op-lost-a',
+        });
+        assert.equal(firstA.response.status, 200);
+        const groupIdA = firstA.response.body.createdGroup._id;
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+
+        // Even if 乙(102) is removed from the group before the lost-response retry arrives, retry must NOT re-add 乙 or create a 2nd group!
+        const gidA = new ObjectId(groupIdA);
+        const bobStudent = studentsList.find((s) => s.boundUserId === 102)!;
+        bobStudent.groupIds = bobStudent.groupIds.filter((g) => !g.equals(gidA));
+        userGroupMemberships.get(102)?.delete(groupIdA);
+
+        const retryA = await commitSelection(root, tid, selection, snapA, {
+            createGroup: true,
+            groupName: '响应丢失组A',
+            operationId: 'op-lost-a',
+        });
+        assert.equal(retryA.response.status, 200);
+        assert.equal(retryA.response.body.success, true);
+        assert.equal(retryA.response.body.groupReused, true);
+        assert.equal(retryA.response.body.createdGroup._id, groupIdA);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+        assert.equal(bobStudent.groupIds.some((g) => g.equals(gidA)), false, 'retrying confirmed op must not revert later group membership removal');
+
+        // Case B: Group & memberships were written with plannedGroupId, but server crashed BEFORE tasks.assignGroupOps flipped to group_created!
+        const snapB = await previewFor(root, tid, selection);
+        const firstB = await commitSelection(root, tid, selection, snapB, {
+            createGroup: true,
+            groupName: '崩溃未记终态组B',
+            operationId: 'op-lost-b',
+        });
+        assert.equal(firstB.response.status, 200);
+        const groupIdB = firstB.response.body.createdGroup._id;
+        // Rewind assignGroupOps doc back to stage='assigned' to simulate crash right after createGroupFromBoundUsers committed!
+        await collections.assignGroupOpsColl.updateOne(
+            { domainId, operationId: 'op-lost-b' },
+            { $set: { stage: 'assigned', createdGroupId: null, createdGroupMemberCount: null } },
+        );
+
+        const retryB = await commitSelection(root, tid, selection, snapB, {
+            createGroup: true,
+            groupName: '崩溃未记终态组B',
+            operationId: 'op-lost-b',
+        });
+        assert.equal(retryB.response.status, 200);
+        assert.equal(retryB.response.body.success, true);
+        assert.equal(retryB.response.body.stage, 'group_created');
+        assert.equal(retryB.response.body.groupReused, true);
+        assert.equal(retryB.response.body.createdGroup._id, groupIdB);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 2); // still only group A and group B!
+
+        // Case C: Concurrent race where ANOTHER admin creates a group with the same name between preflight and createGroup -> never deletes other admin's group!
+        const otherAdminGroupId = new ObjectId();
+        const snapC = await previewFor(root, tid, selection);
+        groupFailHook = async (stage) => {
+            if (stage === 'before_create_group') {
+                await userGroupsColl.insertOne({
+                    _id: otherAdminGroupId,
+                    domainId,
+                    schoolId: schoolA,
+                    name: '并发同名冲突组',
+                    createdAt: new Date(),
+                    createdBy: 999,
+                    origin: 'local',
+                    syncRevision: 1,
+                });
+            }
+        };
+        const raceHandler = await commitSelection(root, tid, selection, snapC, {
+            createGroup: true,
+            groupName: '并发同名冲突组',
+            operationId: 'op-race-dup',
+        });
+        groupFailHook = null;
+        assert.equal(raceHandler.response.status, 207);
+        assert.equal(raceHandler.response.body.stage, 'group_failed');
+        assert.equal(raceHandler.response.body.groupError.code, 'group_name_conflict');
+        const otherStillThere = await userGroupsColl.findOne({ domainId, _id: otherAdminGroupId });
+        assert.ok(otherStillThere, 'other admin group must never be deleted on name conflict');
+        assert.equal(otherStillThere.createdBy, 999);
+    });
+
+    it('X11 operation_conflict: rejects reusing the same operationId with different task, members, group name, or actor', async () => {
+        const tid1 = await createTaskDoc({ maxAssignments: 10 });
+        const tid2 = await createTaskDoc({ maxAssignments: 10 });
+        const root = makeActor(2, { systemAdmin: true });
+        const otherAdmin = makeActor(99, { systemAdmin: true });
+
+        const snap1 = await previewFor(root, tid1, { uids: [102, 103] });
+        const ok = await commitSelection(root, tid1, { uids: [102, 103] }, snap1, {
+            createGroup: true,
+            groupName: '原组名',
+            operationId: 'op-conflict-1',
+        });
+        assert.equal(ok.response.status, 200);
+
+        // Different groupName -> 409 operation_conflict
+        const diffName = await commitSelection(root, tid1, { uids: [102, 103] }, snap1, {
+            createGroup: true,
+            groupName: '篡改组名',
+            operationId: 'op-conflict-1',
+        });
+        assert.equal(diffName.response.status, 409);
+        assert.equal(diffName.response.body.conflict.code, 'operation_conflict');
+
+        // Different selectedUids -> 409 operation_conflict
+        const snapDiffUids = await previewFor(root, tid1, { uids: [102, 104] });
+        const diffUids = await commitSelection(root, tid1, { uids: [102, 104] }, snapDiffUids, {
+            createGroup: true,
+            groupName: '原组名',
+            operationId: 'op-conflict-1',
+        });
+        assert.equal(diffUids.response.status, 409);
+        assert.equal(diffUids.response.body.conflict.code, 'operation_conflict');
+
+        // Different taskId -> 409 operation_conflict
+        const snapTid2 = await previewFor(root, tid2, { uids: [102, 103] });
+        const diffTask = await commitSelection(root, tid2, { uids: [102, 103] }, snapTid2, {
+            createGroup: true,
+            groupName: '原组名',
+            operationId: 'op-conflict-1',
+        });
+        assert.equal(diffTask.response.status, 409);
+        assert.equal(diffTask.response.body.conflict.code, 'operation_conflict');
+
+        // Different actor -> 409 operation_conflict
+        const diffActor = makeHandler('admin_tasks_assign', otherAdmin, true);
+        await withDir(() => diffActor.postRetryGroup({ domainId }, tid1, 'op-conflict-1', '原组名', JSON.stringify([102, 103])));
+        assert.equal(diffActor.response.status, 409);
+        assert.equal(diffActor.response.body.conflict.code, 'operation_conflict');
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+    });
+
+    it('X11 rollback failure & externally modified planned group: repairs untouched partial group, refuses to delete/modify externally edited group, and surfaces recentAssignGroupOps only to PRIV_EDIT_SYSTEM', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 10 });
+        const root = makeActor(2, { systemAdmin: true });
+        const teacherOnly = makeActor(20, { createTask: true, manageTasks: true, parentSchoolId: [schoolA] });
+        const selection = { uids: [102, 103] };
+
+        // Case 1: Rollback fails and leaves plannedGroupId in user_groups with 0/partial members -> untouched retry repairs cleanly to 1 exact group
+        const snap1 = await previewFor(root, tid, selection);
+        groupFailHook = (stage) => {
+            if (stage === 'before_add_user_membership') throw new Error('user mirror write failed');
+            if (stage === 'delete_group') throw new Error('delete group rollback failed');
+        };
+        const failed1 = await commitSelection(root, tid, selection, snap1, {
+            createGroup: true,
+            groupName: '回滚失败可修复组',
+            operationId: 'op-rb-repair',
+        });
+        groupFailHook = null;
+        assert.equal(failed1.response.status, 207);
+        assert.equal(failed1.response.body.groupError.code, 'group_rollback_failed');
+        assert.equal(failed1.response.body.groupError.retryable, true);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+
+        // GET /admin/tasks/:tid/assign shows unresolved op to PRIV_EDIT_SYSTEM admin, and hides it from non-admin teacher
+        const getAdmin = makeHandler('admin_tasks_assign', root, false);
+        await withDir(() => getAdmin.get({ domainId }, tid));
+        assert.equal(getAdmin.response.body.recentAssignGroupOps.length, 1);
+        assert.equal(getAdmin.response.body.recentAssignGroupOps[0].operationId, 'op-rb-repair');
+        assert.deepEqual(getAdmin.response.body.recentAssignGroupOps[0].selectedUids, [102, 103]);
+
+        const getTeacher = makeHandler('admin_tasks_assign', teacherOnly, false);
+        await withDir(() => getTeacher.get({ domainId }, tid));
+        assert.deepEqual(getTeacher.response.body.recentAssignGroupOps, []);
+
+        // Retry repairs the untouched partial group without creating a 2nd group
+        const repairRetry = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() => repairRetry.postRetryGroup({ domainId }, tid, 'op-rb-repair', '回滚失败可修复组', JSON.stringify([102, 103])));
+        assert.equal(repairRetry.response.status, 200);
+        assert.equal(repairRetry.response.body.success, true);
+        assert.equal(repairRetry.response.body.groupReused, true);
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+        const repairedId = new ObjectId(repairRetry.response.body.createdGroup._id);
+        assert.deepEqual(
+            studentsList
+                .filter((s) => s.groupIds.some((g) => g.equals(repairedId)))
+                .map((s) => s.boundUserId)
+                .sort((a, b) => (a || 0) - (b || 0)),
+            [102, 103],
+        );
+
+        // Case 2: Rollback fails leaving plannedGroupId, then someone else renames/edits it -> retry fails closed without touching it or creating a 2nd group
+        const snap2 = await previewFor(root, tid, selection);
+        groupFailHook = (stage) => {
+            if (stage === 'before_add_user_membership') throw new Error('user mirror write failed');
+            if (stage === 'delete_group') throw new Error('delete group rollback failed');
+        };
+        const failed2 = await commitSelection(root, tid, selection, snap2, {
+            createGroup: true,
+            groupName: '回滚失败被他人改名组',
+            operationId: 'op-rb-modified',
+        });
+        groupFailHook = null;
+        assert.equal(failed2.response.status, 207);
+
+        const op2 = await collections.assignGroupOpsColl.findOne({ domainId, operationId: 'op-rb-modified' });
+        assert.ok(op2);
+        await userGroupsColl.updateOne(
+            { domainId, _id: op2.plannedGroupId },
+            { $set: { name: '他人已改名', syncRevision: 2 } },
+        );
+
+        const modifiedRetry = makeHandler('admin_tasks_assign', root, true);
+        await withDir(() => modifiedRetry.postRetryGroup({ domainId }, tid, 'op-rb-modified', '回滚失败被他人改名组', JSON.stringify([102, 103])));
+        assert.equal(modifiedRetry.response.status, 207);
+        assert.equal(modifiedRetry.response.body.groupError.code, 'group_reconcile_conflict');
+        assert.equal(modifiedRetry.response.body.groupError.retryable, false);
+        assert.equal(modifiedRetry.response.body.groupError.conflictGroupId, op2.plannedGroupId.toHexString());
+        // Group count stays 2 (never created a 3rd group) and renamed group is untouched!
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 2);
+        const editedGroup = await userGroupsColl.findOne({ domainId, _id: op2.plannedGroupId });
+        assert.equal(editedGroup?.name, '他人已改名');
+        assert.equal(editedGroup?.syncRevision, 2);
     });
 });

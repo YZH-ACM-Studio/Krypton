@@ -6,6 +6,7 @@ import { ObjectId } from 'mongodb';
 import {
     assertSetCreateAllowed,
     effectiveProblemKind,
+    formalSetEnd,
     isTeachKindAllowed,
     scaleByContestProblemScore,
     STATUS,
@@ -758,9 +759,40 @@ async function attachHomeworkWorkspace(
     const now = new Date();
     const tid = homeworkDocId(handler.tdoc);
     const preview = homeworkCanManage(handler.user, handler.tdoc);
-    const configured = storedSetConfigOrNull(handler.tdoc) !== null;
+    const activeCollaborator = !preview
+        && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc);
+    const setConfig = storedSetConfigOrNull(handler.tdoc);
+    const configured = setConfig !== null;
     const postContestViewClosed = contest.isDone(handler.tdoc) && !allowsPostContestView(handler.tdoc) && !preview;
     const official = configured && !preview && !postContestViewClosed ? await loadSetStudentState(handler.tdoc, handler.user._id, undefined, now) : null;
+    const formalEndAt = handler.tdoc.endAt instanceof Date && !Number.isNaN(handler.tdoc.endAt.getTime())
+        ? (setConfig
+            ? formalSetEnd(setConfig.settings.late, handler.tdoc.endAt)
+            : ((handler.tdoc as { legacyDeadline?: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline
+                ? formalSetEnd((handler.tdoc as { legacyDeadline: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline.late, handler.tdoc.endAt)
+                : handler.tdoc.endAt))
+        : null;
+    const invitationRequired = !!handler.tdoc._code && !tsdoc?.attend;
+    const eligibleLegacyStudent = configured || (
+        handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK)
+        && !handler.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD)
+    );
+    const alreadyStartedOrHasRound = configured ? official?.round != null : tsdoc?.startAt instanceof Date;
+    if (
+        Number.isSafeInteger(handler.user._id)
+        && handler.user._id > 1
+        && !preview
+        && !activeCollaborator
+        && !contest.isClientRequired(handler.tdoc)
+        && eligibleLegacyStudent
+        && (!setConfig || setConfig.publication === 'published')
+        && !invitationRequired
+        && !postContestViewClosed
+        && (alreadyStartedOrHasRound || (formalEndAt !== null && now.getTime() < formalEndAt.getTime()))
+    ) {
+        const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+        await examControl.recordExamParticipantEntry(authoritativeDomainId, tid, handler.user._id, now);
+    }
     if (configured && !preview) {
         raw = Object.fromEntries(Object.entries(raw).filter(([pid]) => official?.pids.includes(Number(pid))));
     }

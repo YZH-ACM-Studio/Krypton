@@ -1273,4 +1273,92 @@ describe('teach participants', () => {
         expect(byUid(payload, 15).studentId).to.equal('S015');
         expect(byUid(payload, 15).attended).to.equal(true);
     });
+
+    it('registers /teach/:type/:id/exam-roster for manage_exam_answers-only without opening /participants and logs zero student PII (A38/A39)', async () => {
+        const rosterRoute = routeNamed('teach_exam_roster');
+        expect(rosterRoute.path).to.equal('/teach/:type/:id/exam-roster');
+
+        const id = new ObjectId();
+        const groupA = new ObjectId('66c10000000000000000000f');
+        useContest(contestDocument(id, 'exam', {
+            beginAt: new Date('2026-10-16T06:00:00.000Z'),
+            endAt: new Date('2026-10-16T08:00:00.000Z'),
+            participantScopeMode: 'groups',
+            participantGroupIds: [groupA],
+        }));
+        customCollaboratorCapabilities = ['view_set', 'manage_exam_answers'];
+        directory = new RecordingDirectory({
+            students: [boundStudent(31, 'SENSITIVE-SID-31', '敏感姓名甲', [groupA])],
+            groups: [groupRow(groupA, '机考甲班')],
+        });
+
+        // A39: manage_exam_answers-only is STILL denied on /participants (view_roster)
+        const rosterDenied = await rejectionOf(() => readParticipants(actor(maintainerUid), 'exam', id));
+        expect(rosterDenied).to.be.instanceOf(PermissionError);
+
+        // A38: manage_exam_answers-only succeeds on /exam-roster via handler
+        const { loadTeachExamRoster } = requireFromTest('../src/lib/teach-participants.ts') as {
+            loadTeachExamRoster: (
+                nextDomainId: string,
+                nextActor: TeachActor,
+                type: unknown,
+                nextId: ObjectId,
+                query?: Record<string, unknown>,
+                deps?: Record<string, unknown>,
+            ) => Promise<Record<string, unknown>>;
+        };
+        const result = await withStudentDirectory(directory, () => loadTeachExamRoster(
+            domainId,
+            actor(maintainerUid),
+            'exam',
+            id,
+            {},
+            {
+                now: new Date('2026-10-16T06:10:00.000Z'),
+                resolvePublishedSeatRoster: async () => ({ status: 'none' }),
+                listParticipantControls: async () => new Map(),
+                listRounds: async () => [],
+            },
+        ));
+        expect(result.totalCount).to.equal(1);
+        expect(result.canManageExamAnswers).to.equal(true);
+        expect(result.canEditContent).to.equal(false);
+        const items = result.items as Array<Record<string, unknown>>;
+        expect(items[0]).to.deep.include({
+            uid: 31,
+            studentId: 'SENSITIVE-SID-31',
+            realName: '敏感姓名甲',
+            stage: 'not_entered',
+            paused: false,
+        });
+        expect(items[0]).not.to.have.property('problems');
+        expect(items[0]).not.to.have.property('score');
+
+        // Logs must never contain student PII (realName or studentId)
+        const serializedLogs = logLines.map((line) => line.map((part) => String(part)).join(' ')).join('\n');
+        expect(serializedLogs).not.to.include('SENSITIVE-SID-31');
+        expect(serializedLogs).not.to.include('敏感姓名甲');
+
+        // Empty page/pageSize strings default cleanly, while invalid page strings are rejected via TeachExamRosterHandler
+        const handlerInstance = new rosterRoute.HandlerClass();
+        handlerInstance.domain = { _id: domainId };
+        handlerInstance.user = actor(maintainerUid);
+        handlerInstance.response = {};
+        handlerInstance.request = { query: { page: 'abc' }, params: {}, body: {}, json: null };
+        handlerInstance.args = { domainId: 'forged-domain' };
+        const badPageErr = await rejectionOf(() => withStudentDirectory(directory, async () => {
+            await handlerInstance.get('forged-domain', 'exam', id);
+        }));
+        expect(badPageErr).to.be.instanceOf(ValidationError);
+
+        // Practice is rejected on /exam-roster
+        usePractice(practiceDocument(id));
+        const practiceErr = await rejectionOf(() => withStudentDirectory(directory, () => loadTeachExamRoster(
+            domainId,
+            manager('practice'),
+            'practice',
+            id,
+        )));
+        expect(practiceErr).to.be.instanceOf(ValidationError);
+    });
 });

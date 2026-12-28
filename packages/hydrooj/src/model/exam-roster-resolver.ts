@@ -522,3 +522,224 @@ export async function assertExamRosterCurrent(event: ExamEventDoc, roster: ExamR
         throw new ExamSeatPlanError('roster_source_changed');
     }
 }
+
+export interface PublishedExamSeatEntry {
+    uid: number;
+    studentRecordId: string | null;
+    studentId: string;
+    realName: string;
+    classroomId: string;
+    classroomName: string;
+    sourceSeatId: string;
+    seatLabel: string;
+}
+
+export type PublishedContestSeatRosterResult =
+    | {
+        status: 'published';
+        eventId: string;
+        eventTitle: string;
+        assignmentId: string;
+        assignmentRevision: number;
+        publicationRevision: number;
+        entries: PublishedExamSeatEntry[];
+        warnings: string[];
+    }
+    | { status: 'none' }
+    | {
+        status: 'ambiguous_events';
+        eventIds: string[];
+        warning: 'multiple_linked_exam_events';
+    };
+
+export interface PublishedSeatRosterDeps {
+    listEvents?: (domainId: string, contestId: ObjectId) => Promise<ExamEventDoc[]>;
+    getPublication?: (domainId: string, eventId: ObjectId) => Promise<import('./exam-seat-assignment').ExamSeatAssignmentPublicationDoc | null>;
+    getAssignmentRevision?: (
+        domainId: string,
+        eventId: ObjectId,
+        revision: number,
+    ) => Promise<import('./exam-seat-assignment').ExamSeatAssignmentRevisionDoc | null>;
+    getRosterRevision?: (domainId: string, eventId: ObjectId, revision: number) => Promise<ExamRosterRevisionDoc | null>;
+    getClassroom?: (domainId: string, classroomId: ObjectId) => Promise<import('../lib/classsignin-classroom-migration').ExamClassroomDoc | null>;
+    readClassroomSeatLabel?: (
+        classroom: import('../lib/classsignin-classroom-migration').ExamClassroomDoc,
+        layoutRevision: number,
+        sourceSeatId: string,
+    ) => string;
+}
+
+function isClassroomSourceError(error: unknown): boolean {
+    return error instanceof Error && error.name === 'ClassSigninClassroomMigrationError';
+}
+
+/**
+ * Read-only lookup of a contest's currently published seat assignment (Q26 / ROOM.2).
+ * - Unpublished drafts are ignored.
+ * - An empty published seat assignment returns status='published' with entries=[] (never falls back to groups).
+ * - Multiple non-archived linked events with ambiguous mapping fail closed without guessing the first event.
+ */
+export async function resolvePublishedExamSeatRosterForContest(
+    domainId: string,
+    contestId: ObjectId,
+    deps: PublishedSeatRosterDeps = {},
+): Promise<PublishedContestSeatRosterResult> {
+    if (!domainId || !(contestId instanceof ObjectId)) {
+        throw new ExamSeatPlanError('contest_identity_mismatch');
+    }
+    const resolvedDeps: Required<PublishedSeatRosterDeps> = {
+        listEvents: deps.listEvents ?? ((d, cid) => {
+            const { examEventService } = require('./exam-event') as typeof import('./exam-event');
+            return examEventService.list(d, undefined, 200, undefined, cid).toArray();
+        }),
+        getPublication: deps.getPublication ?? ((d, eid) => {
+            const { examSeatAssignmentService } = require('./exam-seat-assignment') as typeof import('./exam-seat-assignment');
+            return examSeatAssignmentService.getPublication(d, eid);
+        }),
+        getAssignmentRevision: deps.getAssignmentRevision ?? ((d, eid, rev) => {
+            const { examSeatAssignmentService } = require('./exam-seat-assignment') as typeof import('./exam-seat-assignment');
+            return examSeatAssignmentService.getRevision(d, eid, rev);
+        }),
+        getRosterRevision: deps.getRosterRevision ?? ((d, eid, rev) => {
+            const { examSeatPlanService } = require('./exam-seat-plan') as typeof import('./exam-seat-plan');
+            return examSeatPlanService.getRosterRevision(d, eid, rev);
+        }),
+        getClassroom: deps.getClassroom ?? ((d, cid) => {
+            const { examClassroomService } = require('./exam-classroom') as typeof import('./exam-classroom');
+            return examClassroomService.get(d, cid, true);
+        }),
+        readClassroomSeatLabel: deps.readClassroomSeatLabel ?? ((classroom, layoutRevision, sourceSeatId) => {
+            const { examClassroomService } = require('./exam-classroom') as typeof import('./exam-classroom');
+            return examClassroomService.seat(classroom, layoutRevision, sourceSeatId).label;
+        }),
+    };
+
+    const rawEvents = await resolvedDeps.listEvents(domainId, contestId);
+    const linkedEvents = rawEvents.filter((event) => (
+        event.domainId === domainId
+        && event.type === 'krypton'
+        && event.contestId instanceof ObjectId
+        && event.contestId.equals(contestId)
+        && event.lifecycle !== 'archived'
+    ));
+    if (!linkedEvents.length) return { status: 'none' };
+
+    const eventPublications = await Promise.all(
+        linkedEvents.map(async (event) => ({
+            event,
+            publication: await resolvedDeps.getPublication(domainId, event._id),
+        })),
+    );
+    const publishedEvents = eventPublications.filter((item) => item.publication !== null);
+    if (!publishedEvents.length) return { status: 'none' };
+    if (linkedEvents.length > 1) {
+        return {
+            status: 'ambiguous_events',
+            eventIds: linkedEvents.map((event) => event._id.toHexString()).sort(),
+            warning: 'multiple_linked_exam_events',
+        };
+    }
+
+    const { event, publication } = publishedEvents[0]!;
+    if (!publication) return { status: 'none' };
+    const assignment = await resolvedDeps.getAssignmentRevision(domainId, event._id, publication.assignment.revision);
+    if (
+        !assignment
+        || !assignment._id.equals(publication.assignment.assignmentId)
+        || assignment.fingerprint !== publication.assignment.fingerprint
+    ) {
+        throw new ExamSeatPlanError('assignment_publication_mismatch');
+    }
+
+    const warnings: string[] = [];
+    const classroomCache = new Map<string, import('../lib/classsignin-classroom-migration').ExamClassroomDoc | null>();
+    const loadClassroom = async (classroomId: ObjectId) => {
+        const hex = classroomId.toHexString();
+        if (classroomCache.has(hex)) return classroomCache.get(hex) ?? null;
+        try {
+            const room = await resolvedDeps.getClassroom(domainId, classroomId);
+            classroomCache.set(hex, room);
+            return room;
+        } catch (error) {
+            if (!isClassroomSourceError(error)) throw error;
+            if (!warnings.includes('classroom_sources_unavailable')) warnings.push('classroom_sources_unavailable');
+            classroomCache.set(hex, null);
+            return null;
+        }
+    };
+
+    const byUid = new Map<number, PublishedExamSeatEntry>();
+    if ((assignment as { schemaVersion?: unknown }).schemaVersion === 2) {
+        const v2 = assignment as import('./exam-seat-assignment').ExamSeatAssignmentV2Doc;
+        const participantByUid = new Map(v2.participants.map((item) => [item.boundUserId, item]));
+        const seatFactByKey = new Map(
+            v2.seatFacts.map((fact) => [`${fact.classroomId.toHexString()}:${fact.sourceSeatId}`, fact]),
+        );
+        const classroomIds = Array.from(new Set(v2.assignments.map((row) => row.seat.classroomId.toHexString())));
+        await Promise.all(classroomIds.map((hex) => loadClassroom(new ObjectId(hex))));
+
+        for (const row of v2.assignments) {
+            if (!Number.isSafeInteger(row.boundUserId) || row.boundUserId <= 1) continue;
+            if (byUid.has(row.boundUserId)) continue;
+            const classroomHex = row.seat.classroomId.toHexString();
+            const classroom = classroomCache.get(classroomHex) ?? null;
+            const participant = participantByUid.get(row.boundUserId);
+            const fact = seatFactByKey.get(`${classroomHex}:${row.seat.sourceSeatId}`);
+            byUid.set(row.boundUserId, {
+                uid: row.boundUserId,
+                studentRecordId: participant?.studentRecordId instanceof ObjectId ? participant.studentRecordId.toHexString() : null,
+                studentId: typeof participant?.studentId === 'string' ? participant.studentId : '',
+                realName: typeof participant?.realName === 'string' ? participant.realName : '',
+                classroomId: classroomHex,
+                classroomName: typeof classroom?.name === 'string' ? classroom.name : '',
+                sourceSeatId: row.seat.sourceSeatId,
+                seatLabel: typeof fact?.label === 'string' && fact.label.trim() ? fact.label : row.seat.sourceSeatId,
+            });
+        }
+    } else {
+        const v1 = assignment as import('./exam-seat-assignment').ExamSeatAssignmentV1Doc;
+        const [classroom, roster] = await Promise.all([
+            loadClassroom(v1.classroomId),
+            resolvedDeps.getRosterRevision(domainId, event._id, v1.roster.revision),
+        ]);
+        const rosterByUid = new Map((roster?.entries ?? []).map((entry) => [entry.boundUserId, entry]));
+        const classroomHex = v1.classroomId.toHexString();
+        for (const row of v1.assignments) {
+            if (!Number.isSafeInteger(row.boundUserId) || row.boundUserId <= 1) continue;
+            if (byUid.has(row.boundUserId)) continue;
+            let seatLabel = row.sourceSeatId;
+            if (classroom) {
+                try {
+                    const resolved = resolvedDeps.readClassroomSeatLabel(classroom, v1.layoutRevision, row.sourceSeatId);
+                    if (typeof resolved === 'string' && resolved.trim()) seatLabel = resolved;
+                } catch (error) {
+                    if (!isClassroomSourceError(error)) throw error;
+                    if (!warnings.includes('classroom_sources_unavailable')) warnings.push('classroom_sources_unavailable');
+                }
+            }
+            const rosterEntry = rosterByUid.get(row.boundUserId);
+            byUid.set(row.boundUserId, {
+                uid: row.boundUserId,
+                studentRecordId: rosterEntry?.studentRecordId instanceof ObjectId ? rosterEntry.studentRecordId.toHexString() : null,
+                studentId: typeof rosterEntry?.studentId === 'string' ? rosterEntry.studentId : '',
+                realName: typeof rosterEntry?.realName === 'string' ? rosterEntry.realName : '',
+                classroomId: classroomHex,
+                classroomName: typeof classroom?.name === 'string' ? classroom.name : '',
+                sourceSeatId: row.sourceSeatId,
+                seatLabel,
+            });
+        }
+    }
+
+    const entries = [...byUid.values()].sort((left, right) => left.uid - right.uid);
+    return {
+        status: 'published',
+        eventId: event._id.toHexString(),
+        eventTitle: event.title,
+        assignmentId: assignment._id.toHexString(),
+        assignmentRevision: assignment.revision,
+        publicationRevision: publication.revision,
+        entries,
+        warnings,
+    };
+}

@@ -18,6 +18,7 @@ import { Button } from '@/components/ui/button';
 import { confirmDialog } from '@/components/ui/dialog';
 import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
+import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
@@ -31,7 +32,7 @@ import {
   type HomeworkFormState,
   type PracticeFormState,
 } from '../legacy-forms';
-import { usesAcmScoring, type TeachWorkbenchPayload } from '../model';
+import { effectiveTeachCapabilities, usesAcmScoring, type TeachWorkbenchPayload } from '../model';
 import {
   SaveBar,
   SwitchRow,
@@ -44,6 +45,11 @@ import {
   localDate, matchesWorkbenchSettings, parseResponse, parseSavedSettings, readCurrentWorkbench,
   type SavedSettings, type SetAudienceState, type SettingsResponse,
 } from './set-settings-model';
+import {
+  StudentsRosterView,
+  type RosterProblemFilter,
+  type TeachExamRosterItem,
+} from './students-roster';
 
 const PRACTICE_AUDIENCE = '看到并能开始这个练习的人。';
 const HIDDEN_DESCRIPTION = '学生在列表和首页看不到；拿到链接、或通过课程结业入口仍然能进。';
@@ -63,12 +69,21 @@ const BOARD_LABELS: Record<SetSettings['scoreboard'], string> = {
   after_end: '结束后',
 };
 
+type StudentsSection = 'roster' | 'config';
+
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
   onSettingsSaved?: (result: SavedSettings) => void;
   onLegacyAssignCleared?: () => void;
   onRefresh?: (payload: TeachWorkbenchPayload) => void;
+  initialSection?: StudentsSection;
+  onManageStudent?: (student: TeachExamRosterItem) => void;
+  selectedUid?: number | null;
+  rosterRefreshSignal?: number;
+  problemFilter?: RosterProblemFilter | null;
+  onClearProblemFilter?: () => void;
+  initialGroupId?: string;
 }
 
 interface StudentsDraft {
@@ -1259,8 +1274,91 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
 }
 
 export function StudentsTab(props: TeachTabProps) {
-  if (props.payload.container.type !== 'practice' && props.payload.container.setPublication != null) {
-    return <ConfiguredStudentsTab {...props} />;
+  const { payload, initialSection, onManageStudent, selectedUid, rosterRefreshSignal, problemFilter, onClearProblemFilter, initialGroupId } = props;
+  const caps = effectiveTeachCapabilities(payload.capabilities);
+  const { dirtyTabs } = useWorkbenchDirty();
+  const isPractice = payload.container.type === 'practice';
+  const canEdit = caps.canEditContent;
+  const [section, setSection] = useState<StudentsSection>(() => {
+    if (!canEdit) return 'roster';
+    if (initialSection === 'roster' || problemFilter != null) return 'roster';
+    return 'config';
+  });
+
+  useEffect(() => {
+    if (!canEdit) {
+      setSection('roster');
+      return;
+    }
+    if (initialSection === 'roster' || problemFilter != null) {
+      setSection('roster');
+    } else if (initialSection === 'config') {
+      setSection('config');
+    }
+  }, [canEdit, initialSection, problemFilter]);
+
+  if (isPractice) {
+    return <LegacyStudentsTab {...props} />;
   }
-  return <LegacyStudentsTab {...props} />;
+
+  if (!canEdit) {
+    return (
+      <StudentsRosterView
+        payload={payload}
+        onManageStudent={onManageStudent}
+        selectedUid={selectedUid}
+        refreshSignal={rosterRefreshSignal}
+        problemFilter={problemFilter}
+        onClearProblemFilter={onClearProblemFilter}
+        initialGroupId={initialGroupId}
+      />
+    );
+  }
+
+  const switchSection = async (next: StudentsSection) => {
+    if (next === section) return;
+    if (section === 'config' && dirtyTabs.has('students')) {
+      const discard = await confirmDialog('切换分区会丢掉还没保存的参与范围修改。', {
+        title: '放弃未保存的修改？',
+        confirmLabel: '放弃修改',
+        destructive: true,
+      });
+      if (!discard) return;
+    }
+    setSection(next);
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <MiniTabs<StudentsSection>
+          aria-label="学生与权限分区"
+          size="md"
+          value={section}
+          onValueChange={(next) => {
+            void switchSection(next);
+          }}
+          items={[
+            { value: 'roster', label: '考生名单' },
+            { value: 'config', label: '参与范围和权限' },
+          ]}
+        />
+      </div>
+      {section === 'roster' ? (
+        <StudentsRosterView
+          payload={payload}
+          onManageStudent={onManageStudent}
+          selectedUid={selectedUid}
+          refreshSignal={rosterRefreshSignal}
+          problemFilter={problemFilter}
+          onClearProblemFilter={onClearProblemFilter}
+          initialGroupId={initialGroupId}
+        />
+      ) : payload.container.setPublication != null ? (
+        <ConfiguredStudentsTab {...props} />
+      ) : (
+        <LegacyStudentsTab {...props} />
+      )}
+    </div>
+  );
 }

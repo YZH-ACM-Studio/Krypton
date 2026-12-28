@@ -173,7 +173,11 @@ function StatusMark({ status }: { status: TeachStatus }) {
 function visibleTabsFor(type: TeachType, caps: EffectiveTeachCapabilities): TeachTab[] {
   return teachTabsFor(type).filter((tab) => {
     if (tab === 'overview' || tab === 'problems') return true;
-    if (tab === 'students') return caps.canEditContent || caps.canManageExamAnswers;
+    if (tab === 'students') {
+      return type === 'practice'
+        ? caps.canEditContent
+        : (caps.canEditContent || caps.canManageExamAnswers || caps.canViewRoster);
+    }
     if (tab === 'settings') {
       return caps.canEditContent
         || caps.canManageCollaborators
@@ -224,18 +228,15 @@ function SettingsTab(props: TeachTabProps) {
   throw new TypeError(`teach_type_invalid:${String(unexpected)}`);
 }
 
+function studentsSectionFromLocation(): 'roster' | 'config' | undefined {
+  const value = new URLSearchParams(window.location.search).get('section');
+  if (value === 'roster' || value === 'config') return value;
+  return undefined;
+}
+
 function StudentsEntryTab(props: TeachTabProps) {
-  const caps = effectiveTeachCapabilities(props.payload.capabilities);
-  if (caps.canEditContent) {
-    return <StudentsTab {...props} />;
-  }
-  return (
-    <div className="flex max-w-3xl flex-col gap-4" data-slot="teach-exam-answer-students-entry">
-      <Alert tone="info">
-        当前仅具备本场「管理考生作答」权限，可在此管理考生作答状态；参与范围、邀请码、榜单与分组权限配置需要题目集编辑权限。
-      </Alert>
-    </div>
-  );
+  const initialSection = studentsSectionFromLocation();
+  return <StudentsTab {...props} initialSection={initialSection} />;
 }
 
 function WorkbenchTab({ tab, ...props }: TeachTabProps & { tab: TeachTab }) {

@@ -522,4 +522,225 @@ describe('students tab', () => {
     expect(await screen.findByRole('dialog', { name: '放弃未保存的更改？' })).toBeInTheDocument();
     expect(window.location.pathname).not.toBe('/p');
   });
+
+  it('splits StudentsTab into 考生名单 and 参与范围和权限, filters roster without writing groups, and shows orthogonal stage+pause badges', async () => {
+    const user = userEvent.setup();
+    const rosterRequests: string[] = [];
+    const writeCalls: string[] = [];
+    installFetch(({ method, url }) => {
+      if (method !== 'GET') {
+        writeCalls.push(`${method} ${url.pathname}`);
+        return hydroError('名单筛选不得触发写操作。', 500);
+      }
+      if (url.pathname === EXAM_PATH) return jsonResponse(contestRaw('exam'));
+      if (url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
+        rosterRequests.push(`${url.pathname}${url.search}`);
+        const pausedParam = url.searchParams.get('paused');
+        const allItems = [
+          {
+            uid: 101,
+            uname: 'stu_101',
+            studentId: '2026001',
+            realName: '甲同学',
+            groupIds: ['g1'],
+            inExpectedRoster: true,
+            seat: { classroomId: 'c1', classroomName: '东区 301', sourceSeatId: 's1', seatLabel: 'A01' },
+            entered: true,
+            firstEnteredAt: '2026-10-16T06:01:00.000Z',
+            entryStage: 'entered_not_started',
+            stage: 'entered_not_started',
+            paused: true,
+            pausedAt: '2026-10-16T05:55:00.000Z',
+            controlVersion: 1,
+            networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+            roundNo: null,
+            roundState: null,
+            closeReason: null,
+            startedAt: null,
+            baseDeadlineAt: null,
+            effectiveDeadlineAt: null,
+          },
+          {
+            uid: 102,
+            uname: 'stu_102',
+            studentId: '2026002',
+            realName: '乙同学',
+            groupIds: [],
+            inExpectedRoster: false,
+            seat: null,
+            entered: true,
+            firstEnteredAt: '2026-10-16T06:05:00.000Z',
+            entryStage: 'answering',
+            stage: 'answering',
+            paused: false,
+            pausedAt: null,
+            controlVersion: 0,
+            networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+            roundNo: 1,
+            roundState: 'open',
+            closeReason: null,
+            startedAt: '2026-10-16T06:06:00.000Z',
+            baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+            effectiveDeadlineAt: '2026-10-16T08:15:00.000Z',
+          },
+        ];
+        const filtered = pausedParam === 'paused' ? allItems.filter((item) => item.paused) : allItems;
+        return jsonResponse({
+          rosterSource: 'seat_plan',
+          seatPlanMeta: { eventId: 'e1', eventTitle: '期中机考活动', assignmentRevision: 1, publicationRevision: 1 },
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-10-16T06:10:00.000Z',
+          contestEndAt: '2026-10-16T08:00:00.000Z',
+          totalCount: 2,
+          enteredCount: 2,
+          pausedCount: 1,
+          filteredCount: filtered.length,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [{ id: 'g1', name: '计科一班' }],
+          canManageExamAnswers: true,
+          canEditContent: true,
+          items: filtered,
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const onManageStudent = vi.fn();
+    render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={EXAM_ID}>
+          <StudentsTab
+            payload={workbench('exam', EXAM_ID, 'exam', 'individual')}
+            onNavigateTab={() => undefined}
+            onManageStudent={onManageStudent}
+          />
+        </LegacySnapshotProvider>
+        <DialogHost />
+      </WorkbenchDirtyProvider>,
+    );
+
+    const sectionTabs = screen.getByRole('tablist', { name: '学生与权限分区' });
+    expect(within(sectionTabs).getByRole('tab', { name: '考生名单' })).toBeVisible();
+    expect(within(sectionTabs).getByRole('tab', { name: '参与范围和权限' })).toBeVisible();
+
+    await user.click(within(sectionTabs).getByRole('tab', { name: '考生名单' }));
+
+    expect(await screen.findByText('甲同学')).toBeVisible();
+    expect(screen.getByText('东区 301 · A01')).toBeVisible();
+    expect(screen.getByText('已入场未开卷')).toBeVisible();
+    expect(screen.getByText('已暂停')).toBeVisible();
+    expect(screen.getByText('名单外入场')).toBeVisible();
+
+    // ROOM.3 reserved action button fires callback
+    const manageButtons = screen.getAllByRole('button', { name: '管理作答' });
+    await user.click(manageButtons[0]!);
+    expect(onManageStudent).toHaveBeenCalledWith(expect.objectContaining({ uid: 101, paused: true }));
+
+    // Filtering triggers GET /exam-roster only and NEVER posts any write
+    await user.type(screen.getByRole('textbox', { name: '搜索考生' }), '甲');
+    await waitFor(() => {
+      expect(rosterRequests.some((req) => req.includes('q=%E7%94%B2'))).toBe(true);
+    });
+    expect(writeCalls).toEqual([]);
+  });
+
+  it('renders roster-only view without fetching /edit or /set-settings when canEditContent is false (A38/Q25)', async () => {
+    const requestedPaths: string[] = [];
+    installFetch(({ url }) => {
+      requestedPaths.push(url.pathname);
+      if (url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
+        return jsonResponse({
+          rosterSource: 'ambiguous_seat_plan',
+          seatPlanMeta: null,
+          warning: 'multiple_linked_exam_events',
+          warningMessage: '本场关联了多个未归档的机房考试活动，无法唯一确定已发布排座名单，当前仅展示实际入场考生。',
+          serverNow: '2026-10-16T06:10:00.000Z',
+          contestEndAt: '2026-10-16T08:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: true,
+          canEditContent: false,
+          items: [
+            {
+              uid: 201,
+              uname: 'stu_201',
+              studentId: '2026201',
+              realName: '丙同学',
+              groupIds: [],
+              inExpectedRoster: false,
+              seat: null,
+              entered: true,
+              firstEnteredAt: '2026-10-16T06:02:00.000Z',
+              entryStage: 'entered_not_started',
+              stage: 'entered_not_started',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: null,
+              roundState: null,
+              closeReason: null,
+              startedAt: null,
+              baseDeadlineAt: null,
+              effectiveDeadlineAt: null,
+            },
+          ],
+        });
+      }
+      return hydroError('无编辑权时不得请求配置接口。', 403);
+    });
+
+    const proctorPayload: TeachWorkbenchPayload = {
+      ...workbench('exam', EXAM_ID, 'exam', 'individual'),
+      capabilities: {
+        canDelete: false,
+        canShare: false,
+        canGrade: false,
+        canManageTeamBatches: false,
+        isSystemAdmin: false,
+        canPin: false,
+        role: 'collaborator',
+        preset: 'custom',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: false,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: true,
+        canEditContent: false,
+        canManageCollaborators: false,
+        canTransferOwner: false,
+        canGenerateCopyShareCode: false,
+        canGenerateCollabShareCode: false,
+        canSelfRevoke: true,
+      },
+    };
+
+    render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={EXAM_ID} enabled={false}>
+          <StudentsTab payload={proctorPayload} onNavigateTab={() => undefined} />
+        </LegacySnapshotProvider>
+        <DialogHost />
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('丙同学')).toBeVisible();
+    expect(screen.getByText(/关联了多个未归档的机房考试活动/)).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '参与范围和权限' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
+    expect(requestedPaths).toEqual([`/teach/exam/${EXAM_ID}/exam-roster`]);
+  });
 });

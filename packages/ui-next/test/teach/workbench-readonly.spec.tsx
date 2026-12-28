@@ -190,12 +190,12 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.queryByRole('button', { name: '发布题目集' })).toBeNull();
     expect(screen.getByText('该题目集当前处于草稿状态，尚未发布。')).toBeVisible();
 
-    // Visible tabs: overview, problems, grades; hidden: records (requires view_code/grade_manual/rejudge_records), students, settings, management, advanced
+    // Visible tabs: overview, problems, students (roster-only via canViewRoster), grades; hidden: records, settings, management, advanced
     expect(screen.getByRole('tab', { name: '概况' })).toBeVisible();
     expect(screen.getByRole('tab', { name: /题目/ })).toBeVisible();
+    expect(screen.getByRole('tab', { name: '学生与权限' })).toBeVisible();
     expect(screen.getByRole('tab', { name: '成绩' })).toBeVisible();
     expect(screen.queryByRole('tab', { name: '提交' })).toBeNull();
-    expect(screen.queryByRole('tab', { name: '学生与权限' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '管理' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '高级' })).toBeNull();
@@ -204,16 +204,17 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(fetchMock).not.toHaveBeenCalled();
 
     cleanup();
-    // Collaborator WITH view_code sees both 提交 and 管理 tabs (while still hiding 设置/高级/学生与权限)
+    // Collaborator WITH view_grades only (no view_roster / manage_exam_answers / edit_content) hides 学生与权限
     render(
       <BootstrapProvider
-        bootstrap={makeBootstrap(readonlyViewerPayload({ canViewCode: true }))}
+        bootstrap={makeBootstrap(readonlyViewerPayload({ canViewRoster: false, canViewCode: true }))}
       >
         <TeachWorkbenchPage />
       </BootstrapProvider>,
     );
     expect(screen.getByRole('tab', { name: '提交' })).toBeVisible();
     expect(screen.getByRole('tab', { name: '管理' })).toBeVisible();
+    expect(screen.queryByRole('tab', { name: '学生与权限' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
   });
 
@@ -412,9 +413,57 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.getByRole('button', { name: /退出协作/ })).toBeVisible();
   });
 
-  it('shows students entry without editable config, hides grades/code/settings tabs, and trims overview/export for manage_exam_answers-only collaborators (A38/Q25/X03)', async () => {
+  it('shows students roster without editable config, hides grades/code/settings tabs, and trims overview/export for manage_exam_answers-only collaborators (A38/Q25/X03)', async () => {
     const user = userEvent.setup();
-    const fetchMock = vi.fn<typeof fetch>();
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(`/teach/exam/${CONTEST_ID}/exam-roster`)) {
+        return Response.json({
+          rosterSource: 'seat_plan',
+          seatPlanMeta: { eventId: 'evt-1', eventTitle: '期末上机', assignmentRevision: 1, publicationRevision: 1 },
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-12-25T10:00:00.000Z',
+          contestEndAt: '2026-12-25T14:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: 1,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: true,
+          canEditContent: false,
+          items: [
+            {
+              uid: 301,
+              uname: 'stu_301',
+              studentId: '2026301',
+              realName: '候考考生甲',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: { classroomId: 'c1', classroomName: '北楼 102', sourceSeatId: 's1', seatLabel: 'A01' },
+              entered: true,
+              firstEnteredAt: '2026-12-25T09:50:00.000Z',
+              entryStage: 'entered_not_started',
+              stage: 'entered_not_started',
+              paused: true,
+              pausedAt: '2026-12-25T09:45:00.000Z',
+              controlVersion: 1,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: null,
+              roundState: null,
+              closeReason: null,
+              startedAt: null,
+              baseDeadlineAt: null,
+              effectiveDeadlineAt: null,
+            },
+          ],
+        });
+      }
+      return Response.json({ error: { message: '不允许访问此接口。' } }, { status: 403 });
+    });
     vi.stubGlobal('fetch', fetchMock);
     window.history.replaceState(null, '', `/teach/exam/${CONTEST_ID}?tab=students`);
 
@@ -481,11 +530,17 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
     expect(screen.queryByRole('tab', { name: '高级' })).toBeNull();
 
-    // Must NOT open editable audience/settings config or fetch /set-settings or /edit
+    // Renders minimal exam roster without opening editable config or fetching /set-settings or /edit
+    expect(await screen.findByText('候考考生甲')).toBeVisible();
+    expect(screen.getByText('北楼 102 · A01')).toBeVisible();
+    expect(screen.getByText('已入场未开卷')).toBeVisible();
+    expect(screen.getByText('已暂停')).toBeVisible();
     expect(screen.getByText(/当前仅具备本场「管理考生作答」权限/)).toBeVisible();
     expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
     expect(screen.queryByRole('button', { name: '发布题目集' })).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
+    const fetchedUrls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(fetchedUrls.every((url) => url.startsWith(`/teach/exam/${CONTEST_ID}/exam-roster`))).toBe(true);
+    expect(fetchedUrls.some((url) => url.includes('/set-settings') || url.includes('/edit') || url.includes('/participants'))).toBe(false);
 
     // Switching to overview shows no per-problem grades panel
     await user.click(screen.getByRole('tab', { name: '概况' }));

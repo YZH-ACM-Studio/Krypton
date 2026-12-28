@@ -585,13 +585,14 @@ describe('teach workbench page', () => {
     expect(student).toHaveAttribute('target', '_blank');
   });
 
-  it('keeps students tab hidden when a non-editor payload omits canManageExamAnswers (X03)', async () => {
+  it('keeps students tab hidden when a non-editor payload without roster permission omits canManageExamAnswers (X03)', async () => {
     const data = examPayload();
     data.capabilities = {
       ...data.capabilities,
       role: 'collaborator',
       preset: 'ta',
       canEditContent: false,
+      canViewRoster: false,
       canOperateRuntime: true,
       canManageCollaborators: false,
       canGenerateCopyShareCode: false,
@@ -601,6 +602,70 @@ describe('teach workbench page', () => {
     expect(screen.queryByRole('tab', { name: /学生/ })).toBeNull();
     expect(tabNamed('概况')).toHaveAttribute('aria-selected', 'true');
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('opens 考生名单 directly from ?tab=students&section=roster without fetching /set-settings or posting writes', async () => {
+    const data = examPayload();
+    data.container.setPublication = 'published';
+    data.container.setPurpose = 'exam';
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      expect((init?.method ?? 'GET').toUpperCase()).toBe('GET');
+      if (url.startsWith(`/teach/exam/${EXAM_ID}/exam-roster`)) {
+        return Response.json({
+          rosterSource: 'groups',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-10-16T07:00:00.000Z',
+          contestEndAt: '2026-10-16T11:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 0,
+          pausedCount: 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: true,
+          canEditContent: true,
+          items: [
+            {
+              uid: 501,
+              uname: 'stu_501',
+              studentId: '2026501',
+              realName: '组内考生',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: null,
+              entered: false,
+              firstEnteredAt: null,
+              entryStage: 'not_entered',
+              stage: 'not_entered',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: null,
+              roundState: null,
+              closeReason: null,
+              startedAt: null,
+              baseDeadlineAt: null,
+              effectiveDeadlineAt: null,
+            },
+          ],
+        });
+      }
+      return Response.json({}, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    renderWorkbench(data, 'students&section=roster');
+
+    expect(await screen.findByText('组内考生')).toBeVisible();
+    expect(screen.getByRole('tab', { name: '考生名单' })).toHaveAttribute('aria-selected', 'true');
+    const fetchedUrls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(fetchedUrls.some((url) => url.includes('/exam-roster'))).toBe(true);
+    expect(fetchedUrls.some((url) => url.includes('/set-settings'))).toBe(false);
   });
 
   it('copies into a new set and shows the scoreboard only when one exists', async () => {

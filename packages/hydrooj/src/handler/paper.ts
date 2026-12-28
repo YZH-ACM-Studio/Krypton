@@ -1087,6 +1087,34 @@ function workspaceStudentName(row: { realName?: string; studentId?: string } | n
     return { name: realName || uname || '', studentId };
 }
 
+/** Q27: Record idempotent first entry only when a genuine student enters waiting/prep/workspace page. */
+export function shouldRecordGenuineExamEntry(input: {
+    uid: number;
+    isStaffOrCollaborator: boolean;
+    clientOnlyView: boolean;
+    invitationRequired: boolean;
+    postContestViewClosed: boolean;
+    published?: boolean;
+    alreadyStartedOrHasRound: boolean;
+    formalEndAt: Date | null;
+    now: Date;
+}): boolean {
+    if (!Number.isSafeInteger(input.uid) || input.uid <= 1) return false;
+    if (input.isStaffOrCollaborator || input.clientOnlyView || input.invitationRequired || input.postContestViewClosed) {
+        return false;
+    }
+    if (input.published === false) return false;
+    if (input.alreadyStartedOrHasRound) return true;
+    return input.formalEndAt instanceof Date
+        && !Number.isNaN(input.formalEndAt.getTime())
+        && input.now.getTime() < input.formalEndAt.getTime();
+}
+
+async function recordGenuineExamEntry(domainId: string, tid: ObjectId, uid: number, now: Date): Promise<void> {
+    const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+    await examControl.recordExamParticipantEntry(domainId, tid, uid, now);
+}
+
 class PaperLayoutHandler extends PaperBaseHandler {
     examLoad?: ReturnType<typeof logExamWorkspace>;
 
@@ -1145,6 +1173,19 @@ class PaperLayoutHandler extends PaperBaseHandler {
             this.user._id, this.tdoc.rule, workspaceProblemRows);
         const studentRow = await resolveExamModeStudent(this, domainId);
         const formal = formalPaperDoc(this.tdoc);
+        const legacyFormalEnd = formal.endAt instanceof Date && !Number.isNaN(formal.endAt.getTime()) ? formal.endAt : null;
+        if (shouldRecordGenuineExamEntry({
+            uid: this.user._id,
+            isStaffOrCollaborator: this.examPaperAdminPreview,
+            clientOnlyView: this.clientOnlyView,
+            invitationRequired: !!this.tdoc._code && !this.tsdoc?.attend,
+            postContestViewClosed,
+            alreadyStartedOrHasRound: paperStarted,
+            formalEndAt: legacyFormalEnd,
+            now,
+        })) {
+            await recordGenuineExamEntry(domainId, this.tid, this.user._id, now);
+        }
         const legacyFormalClosed = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
         const canRetakeLegacy = !this.examPaperAdminPreview && !legacyFormalClosed && canRetakeExamPaper(formal, this.tsdoc, now);
         const recalculating = formal.statusRecalcToken !== undefined;
@@ -1220,6 +1261,24 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const kind = config.purpose === 'exam' ? 'paper' : config.purpose;
         const canManage = canManageWorkspaceContainer(this.user, this.tdoc);
         const invitationRequired = mode !== 'preview' && !!this.tdoc._code && !this.tsdoc?.attend;
+        const isActiveCollaborator = !this.examPaperAdminPreview
+            && await isActiveTeachCollaboratorForContestDoc(domainId, this.user._id, this.tdoc);
+        const configuredFormalEnd = this.tdoc.endAt instanceof Date && !Number.isNaN(this.tdoc.endAt.getTime())
+            ? formalSetEnd(config.settings.late, this.tdoc.endAt)
+            : null;
+        if (shouldRecordGenuineExamEntry({
+            uid: this.user._id,
+            isStaffOrCollaborator: this.examPaperAdminPreview || isActiveCollaborator,
+            clientOnlyView: this.clientOnlyView,
+            invitationRequired,
+            postContestViewClosed,
+            published: config.publication === 'published',
+            alreadyStartedOrHasRound: official?.round != null,
+            formalEndAt: configuredFormalEnd,
+            now,
+        })) {
+            await recordGenuineExamEntry(domainId, this.tid, this.user._id, now);
+        }
         const showRanking = (await contest.canShowScoreboardForUser.call(this, this.tdoc, true));
         const canClarify = this.tsdoc?.attend === 1 && contest.isOngoing(this.tdoc);
         const messages = workspaceMessages(await contest.getMultiClarification(domainId, this.tid, this.user._id),
@@ -1985,6 +2044,23 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
     const now = new Date();
     const showRanking = (await contest.canShowScoreboardForUser.call(handler, tdoc, true));
     const postContestViewClosed = contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !manager;
+    const activeCollaborator = !isAdminBypass && !manager
+        && await isActiveTeachCollaboratorForContestDoc(domainId, handler.user._id, tdoc);
+    const homeworkFormalEnd = formalPaperDoc(tdoc).endAt instanceof Date && !Number.isNaN(formalPaperDoc(tdoc).endAt.getTime())
+        ? formalPaperDoc(tdoc).endAt
+        : null;
+    if (shouldRecordGenuineExamEntry({
+        uid: handler.user._id,
+        isStaffOrCollaborator: isAdminBypass || manager || activeCollaborator,
+        clientOnlyView: false,
+        invitationRequired: !!tdoc._code && !tsdoc?.attend,
+        postContestViewClosed,
+        alreadyStartedOrHasRound: tsdoc?.startAt instanceof Date,
+        formalEndAt: homeworkFormalEnd,
+        now,
+    })) {
+        await recordGenuineExamEntry(domainId, tid, handler.user._id, now);
+    }
     const content = typeof tdoc.content === 'string' ? tdoc.content : '';
     const workspace = buildSetWorkspace({
         kind: 'homework',
@@ -2138,6 +2214,21 @@ class ExamModeEntryHandler extends Handler {
         const ended = tdoc.endAt instanceof Date && now >= tdoc.endAt;
         const practiceOpen = ended ? getPostContestPracticeState(tdoc, tsdoc, now).open : false;
         const postContestViewClosed = contest.isDone(tdoc, tsdoc) && !allowsPostContestView(tdoc) && !isAdminBypass;
+        const examModeFormalEnd = formalPaperDoc(tdoc).endAt instanceof Date && !Number.isNaN(formalPaperDoc(tdoc).endAt.getTime())
+            ? formalPaperDoc(tdoc).endAt
+            : null;
+        if (shouldRecordGenuineExamEntry({
+            uid: this.user._id,
+            isStaffOrCollaborator: isAdminBypass || previewMode,
+            clientOnlyView: false,
+            invitationRequired: !!tdoc._code && !tsdoc?.attend,
+            postContestViewClosed,
+            alreadyStartedOrHasRound: tsdoc?.startAt instanceof Date,
+            formalEndAt: examModeFormalEnd,
+            now,
+        })) {
+            await recordGenuineExamEntry(authoritativeDomainId, tid, this.user._id, now);
+        }
         const teamInfo = teamContext?.teamInfo;
         const team = teamContext?.teamRole === 'captain' || teamContext?.teamRole === 'member'
             ? workspaceTeamOf(teamInfo ? {

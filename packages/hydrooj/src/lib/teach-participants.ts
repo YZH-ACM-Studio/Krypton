@@ -1,7 +1,31 @@
-import { isRecord, STATUS, teachDocKind, type TeachType } from '@hydrooj/common';
+import {
+    asExamPaperDate,
+    effectiveRoundDeadline,
+    examAttemptsUsed,
+    examPaperBasePersonalEnd,
+    examPaperCloseReason,
+    examPaperPersonalEnd,
+    findLatestOpenedRound,
+    formalSetEnd,
+    isExamPaperFinalized,
+    isExamPaperStarted,
+    isRecord,
+    NO_NETWORK_WAIT,
+    resolveRoundCloseReason,
+    roundPersonalEnd,
+    STATUS,
+    storedSetConfigOrNull,
+    teachDocKind,
+    type NetworkWaitReason,
+    type RoundCloseReason,
+    type StudentEntryStage,
+    type TeachType,
+} from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import {
+    localizeError,
     localizedErrorText,
+    PermissionError,
     ValidationError,
 } from '../error';
 import { effectiveLockoutWindow } from './contest-lockout';
@@ -452,4 +476,579 @@ async function participantsForContainer(
     logger.info('teach participants domain=%s container=%s actor=%d count=%d scope=%s',
         domainId, id.toHexString(), actor._id, participants.length, scope);
     return { participants, groups };
+}
+
+export type TeachExamRosterSource = 'seat_plan' | 'groups' | 'entered_only' | 'ambiguous_seat_plan';
+
+export type TeachExamRosterStage =
+    | 'not_entered'
+    | 'entered_not_started'
+    | 'answering'
+    | 'supplement_answering'
+    | 'handed_in'
+    | 'timed_out'
+    | 'force_handed_in'
+    | 'finished';
+
+export interface TeachExamRosterSeat {
+    classroomId: string;
+    classroomName: string;
+    sourceSeatId: string;
+    seatLabel: string;
+}
+
+export interface TeachExamRosterItem {
+    uid: number;
+    uname: string;
+    studentId: string;
+    realName: string;
+    groupIds: string[];
+    inExpectedRoster: boolean;
+    seat: TeachExamRosterSeat | null;
+    entered: boolean;
+    firstEnteredAt: string | null;
+    entryStage: StudentEntryStage;
+    stage: TeachExamRosterStage;
+    paused: boolean;
+    pausedAt: string | null;
+    controlVersion: number;
+    networkWait: {
+        waiting: boolean;
+        reason: NetworkWaitReason;
+        obscurePaper: boolean;
+        oldEndpointReleasePending: boolean;
+    };
+    roundNo: number | null;
+    roundState: 'open' | 'closed' | null;
+    closeReason: RoundCloseReason | null;
+    startedAt: string | null;
+    baseDeadlineAt: string | null;
+    effectiveDeadlineAt: string | null;
+}
+
+export interface TeachExamRosterPayload {
+    rosterSource: TeachExamRosterSource;
+    seatPlanMeta: {
+        eventId: string;
+        eventTitle: string;
+        assignmentRevision: number;
+        publicationRevision: number;
+    } | null;
+    warning: string | null;
+    warningMessage: string | null;
+    serverNow: string;
+    contestEndAt: string | null;
+    totalCount: number;
+    enteredCount: number;
+    pausedCount: number;
+    filteredCount: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+    groups: Array<{ id: string; name: string }>;
+    canManageExamAnswers: boolean;
+    canEditContent: boolean;
+    items: TeachExamRosterItem[];
+}
+
+export interface TeachExamRosterQuery {
+    q?: string;
+    groupId?: string;
+    stage?: string;
+    paused?: string;
+    page?: number | string;
+    pageSize?: number | string;
+}
+
+export interface TeachExamRosterDeps {
+    now?: Date;
+    resolvePublishedSeatRoster?: (
+        domainId: string,
+        contestId: ObjectId,
+    ) => Promise<import('../model/exam-roster-resolver').PublishedContestSeatRosterResult>;
+    listParticipantControls?: (
+        domainId: string,
+        tid: ObjectId,
+        uids?: readonly number[],
+    ) => Promise<Map<number, import('../model/exam-control').ParticipantControlView>>;
+    listRounds?: (domainId: string, tid: ObjectId) => Promise<import('../model/set-round').RoundDoc[]>;
+}
+
+const EXAM_ROSTER_STATUS_PROJECTION = {
+    uid: 1,
+    attend: 1,
+    startAt: 1,
+    paperFinalizedAt: 1,
+    examAttemptsUsed: 1,
+    closeReason: 1,
+    effectiveDeadlineAt: 1,
+    journal: 1,
+} as const;
+
+const VALID_STAGE_FILTERS = new Set([
+    'all',
+    'not_entered',
+    'entered_not_started',
+    'answering',
+    'supplement_answering',
+    'handed_in',
+    'timed_out',
+    'force_handed_in',
+    'finished',
+]);
+
+const VALID_PAUSED_FILTERS = new Set(['all', 'paused', 'active']);
+
+function deriveRosterStage(entryStage: StudentEntryStage, closeReason: RoundCloseReason | null): TeachExamRosterStage {
+    if (entryStage !== 'finished') return entryStage;
+    if (closeReason === 'student_hand_in') return 'handed_in';
+    if (closeReason === 'timeout') return 'timed_out';
+    if (closeReason === 'admin_force_hand_in') return 'force_handed_in';
+    return 'finished';
+}
+
+function contestFormalEndOrNull(tdoc: Tdoc): Date | null {
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return null;
+    const config = storedSetConfigOrNull(tdoc);
+    if (config) return formalSetEnd(config.settings.late, tdoc.endAt);
+    const legacy = (tdoc as { legacyDeadline?: { late: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline;
+    if (legacy) return formalSetEnd(legacy.late, tdoc.endAt);
+    return new Date(tdoc.endAt.getTime());
+}
+
+function defaultRosterControl(): import('../model/exam-control').ParticipantControlView {
+    return {
+        firstEnteredAt: null,
+        paused: false,
+        pausedAt: null,
+        pausedBy: null,
+        controlVersion: 0,
+        networkWait: { ...NO_NETWORK_WAIT },
+        roundFeedbackFacts: {},
+    };
+}
+
+function hasLegacyFormalProgress(tdoc: Tdoc, status: Record<string, unknown> | null): boolean {
+    if (!status) return false;
+    if (tdoc.rule === 'exam') {
+        return isExamPaperStarted(status) || isExamPaperFinalized(status) || examAttemptsUsed(status) > 0;
+    }
+    const startedAt = asExamPaperDate(status.startAt);
+    if (startedAt !== null) return true;
+    return Array.isArray(status.journal) && status.journal.length > 0;
+}
+
+function parseRosterPage(value: unknown, fallback: number, max: number, field: string): number {
+    if (value === undefined || value === null || value === '') return fallback;
+    const parsed = typeof value === 'number'
+        ? value
+        : typeof value === 'string' && /^\d+$/.test(value.trim())
+            ? Number(value.trim())
+            : Number.NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+        throw new ValidationError(field, null, localizedErrorText`分页参数无效。`);
+    }
+    return parsed;
+}
+
+function compareExamRosterItems(left: TeachExamRosterItem, right: TeachExamRosterItem): number {
+    if (left.studentId !== right.studentId) {
+        if (left.studentId === '') return 1;
+        if (right.studentId === '') return -1;
+        return left.studentId < right.studentId ? -1 : 1;
+    }
+    return left.uid - right.uid;
+}
+
+async function loadContestRoundsDefault(domainId: string, tid: ObjectId): Promise<import('../model/set-round').RoundDoc[]> {
+    const db = (require('../service/db') as { default: import('../service/db').MongoService }).default;
+    return db.collection<import('../model/set-round').RoundDoc>('contest.rounds').find({ domainId, tid }).toArray();
+}
+
+async function loadLegacyRosterStatusRows(domainId: string, tid: ObjectId): Promise<Map<number, Record<string, unknown>>> {
+    let cursor = document.getMultiStatus(domainId, document.TYPE_CONTEST, { docId: tid, uid: { $gt: 1 } }) as unknown as StatusCursorLike;
+    if (typeof cursor.project === 'function') cursor = cursor.project({ ...EXAM_ROSTER_STATUS_PROJECTION });
+    const rows: unknown = await cursor.toArray();
+    if (!Array.isArray(rows)) invalidParticipants();
+    const map = new Map<number, Record<string, unknown>>();
+    for (const row of rows) {
+        if (!isRecord(row)) invalidParticipants();
+        const uid = readUid(row);
+        if (uid <= 1) continue;
+        map.set(uid, row);
+    }
+    return map;
+}
+
+/**
+ * Q24 / Q26 / Q27 / Q28: Read-only minimal exam roster for 「学生与权限 -> 考生名单」.
+ * Strictly trimmed to Q24 fields (never leaks scores, per-problem stats, code, rapid-pass, or editable config).
+ * Never mutates or backfills historical seat plans or missing entry timestamps on read.
+ */
+export async function loadTeachExamRoster(
+    domainId: string,
+    actor: TeachActor,
+    type: unknown,
+    id: ObjectId,
+    query: TeachExamRosterQuery = {},
+    deps: TeachExamRosterDeps = {},
+): Promise<TeachExamRosterPayload> {
+    if (!(id instanceof ObjectId)) teachMissing();
+    const parsed = teachRouteType(type);
+    if (parsed === 'practice') {
+        throw new ValidationError('type', null, localizedErrorText`练习不包含本场考生名单。`);
+    }
+    const { doc, access } = await assertTeachView(domainId, actor, parsed, id);
+    if (!access.canManageExamAnswers && !access.canViewRoster && !access.canEditContent) {
+        throw localizeError(new PermissionError(), '你没有查看本场考生名单的权限。');
+    }
+
+    const stageFilter = typeof query.stage === 'string' && query.stage.trim() ? query.stage.trim() : 'all';
+    if (!VALID_STAGE_FILTERS.has(stageFilter)) {
+        throw new ValidationError('stage', null, localizedErrorText`作答状态筛选参数无效。`);
+    }
+    const pausedFilter = typeof query.paused === 'string' && query.paused.trim() ? query.paused.trim() : 'all';
+    if (!VALID_PAUSED_FILTERS.has(pausedFilter)) {
+        throw new ValidationError('paused', null, localizedErrorText`暂停状态筛选参数无效。`);
+    }
+    const groupFilter = typeof query.groupId === 'string' ? query.groupId.trim() : '';
+    const keyword = typeof query.q === 'string' ? query.q.trim().toLowerCase() : '';
+    const page = parseRosterPage(query.page, 1, 10_000, 'page');
+    const pageSize = parseRosterPage(query.pageSize, 50, 200, 'pageSize');
+
+    const tdoc = doc as Tdoc;
+    const now = deps.now ?? new Date();
+    const config = storedSetConfigOrNull(tdoc);
+    const contestEndAt = contestFormalEndOrNull(tdoc);
+
+    const resolveSeatRoster = deps.resolvePublishedSeatRoster
+        ?? ((d, cid) => {
+            const resolver = require('../model/exam-roster-resolver') as typeof import('../model/exam-roster-resolver');
+            return resolver.resolvePublishedExamSeatRosterForContest(d, cid);
+        });
+    const listControls = deps.listParticipantControls
+        ?? ((d, tid) => {
+            const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
+            return examControl.listParticipantControls(d, tid);
+        });
+    const listRounds = deps.listRounds ?? loadContestRoundsDefault;
+
+    const [seatRoster, controls, roundDocs, legacyStatuses] = await Promise.all([
+        resolveSeatRoster(domainId, id),
+        listControls(domainId, id),
+        config ? listRounds(domainId, id) : Promise.resolve([]),
+        config ? Promise.resolve(new Map<number, Record<string, unknown>>()) : loadLegacyRosterStatusRows(domainId, id),
+    ]);
+
+    const groupIds = audienceGroupIds(doc, parsed);
+    const expectedUids = new Set<number>();
+    const seatByUid = new Map<number, import('../model/exam-roster-resolver').PublishedExamSeatEntry>();
+    let rosterSource: TeachExamRosterSource;
+    let seatPlanMeta: TeachExamRosterPayload['seatPlanMeta'] = null;
+    let warning: string | null = null;
+    let warningMessage: string | null = null;
+
+    if (seatRoster.status === 'ambiguous_events') {
+        rosterSource = 'ambiguous_seat_plan';
+        warning = seatRoster.warning;
+        warningMessage = '本场关联了多个未归档的机房考试活动，无法唯一确定已发布排座名单，当前仅展示实际入场考生。';
+    } else if (seatRoster.status === 'published') {
+        rosterSource = 'seat_plan';
+        seatPlanMeta = {
+            eventId: seatRoster.eventId,
+            eventTitle: seatRoster.eventTitle,
+            assignmentRevision: seatRoster.assignmentRevision,
+            publicationRevision: seatRoster.publicationRevision,
+        };
+        if (seatRoster.warnings.length) {
+            warning = seatRoster.warnings[0] ?? null;
+            warningMessage = '部分机房教室信息暂时不可用，座位将保留原始编号显示。';
+        }
+        for (const entry of seatRoster.entries) {
+            if (!Number.isSafeInteger(entry.uid) || entry.uid <= 1) continue;
+            expectedUids.add(entry.uid);
+            seatByUid.set(entry.uid, entry);
+        }
+    } else if (groupIds.length > 0) {
+        rosterSource = 'groups';
+        const bound = await studentDirectory().findBoundStudentsByGroupIds(domainId, groupIds);
+        for (const student of bound) {
+            const uid = readBoundUserId(student);
+            if (uid <= 1) continue;
+            expectedUids.add(uid);
+        }
+    } else {
+        rosterSource = 'entered_only';
+    }
+
+    const roundsByUid = new Map<number, import('../model/set-round').RoundDoc[]>();
+    for (const round of roundDocs) {
+        if (typeof round.participantKey !== 'string' || !round.participantKey.startsWith('u:')) continue;
+        const uid = Number(round.participantKey.slice(2));
+        if (!Number.isSafeInteger(uid) || uid <= 1) continue;
+        const bucket = roundsByUid.get(uid);
+        if (bucket) bucket.push(round);
+        else roundsByUid.set(uid, [round]);
+    }
+
+    const actualEnteredUids = new Set<number>();
+    for (const [uid, ctrl] of controls.entries()) {
+        if (uid > 1 && ctrl.firstEnteredAt instanceof Date && !Number.isNaN(ctrl.firstEnteredAt.getTime())) {
+            actualEnteredUids.add(uid);
+        }
+    }
+    for (const uid of roundsByUid.keys()) {
+        actualEnteredUids.add(uid);
+    }
+    for (const [uid, status] of legacyStatuses.entries()) {
+        if (hasLegacyFormalProgress(tdoc, status)) actualEnteredUids.add(uid);
+    }
+
+    const allUids = [...new Set<number>([...expectedUids, ...actualEnteredUids])];
+    const directory = studentDirectory();
+    const fullGroupVisibility = access.canViewRoster || access.canEditContent;
+    const shouldLoadGroups = fullGroupVisibility ? (allUids.length > 0 || groupIds.length > 0) : groupIds.length > 0;
+    const [unames, students, listedGroups] = await Promise.all([
+        allUids.length ? loadUnames(domainId, allUids) : Promise.resolve(new Map<number, string>()),
+        allUids.length ? directory.findStudentsByUserIds(domainId, allUids) : Promise.resolve({} as Record<string, StudentDirectoryStudent>),
+        shouldLoadGroups ? directory.listUserGroups(domainId) : Promise.resolve([] as StudentDirectoryGroup[]),
+    ]);
+    const activeGroups = activeGroupNames(listedGroups);
+    if (!fullGroupVisibility) {
+        const allowedAudience = new Set(groupIds.map((gid) => gid.toHexString()));
+        for (const gid of [...activeGroups.keys()]) {
+            if (!allowedAudience.has(gid)) activeGroups.delete(gid);
+        }
+    }
+
+    const allItems: TeachExamRosterItem[] = allUids.map((uid) => {
+        const ctrl = controls.get(uid) ?? defaultRosterControl();
+        const seatEntry = seatByUid.get(uid) ?? null;
+        const identity = readStudent(students[String(uid)], activeGroups);
+        const studentId = identity.studentId || seatEntry?.studentId || '';
+        const realName = identity.realName || seatEntry?.realName || '';
+        const uname = unames.get(uid) ?? `uid:${uid}`;
+
+        let roundNo: number | null = null;
+        let roundState: 'open' | 'closed' | null = null;
+        let closeReason: RoundCloseReason | null = null;
+        let startedAt: Date | null = null;
+        let baseDeadline: Date | null = null;
+        let effectiveDeadline: Date | null = null;
+        let entryStage: StudentEntryStage;
+        let entered: boolean;
+
+        if (config) {
+            const rounds = roundsByUid.get(uid) ?? [];
+            const latest = findLatestOpenedRound(rounds);
+            if (latest) {
+                roundNo = latest.roundNo;
+                startedAt = latest.startedAt instanceof Date ? latest.startedAt : null;
+                baseDeadline = latest.baseDeadlineAt instanceof Date
+                    ? new Date(latest.baseDeadlineAt.getTime())
+                    : (contestEndAt && startedAt ? roundPersonalEnd(config.settings, contestEndAt, startedAt) : null);
+                effectiveDeadline = baseDeadline
+                    ? effectiveRoundDeadline(baseDeadline, latest.effectiveDeadlineAt)
+                    : (latest.effectiveDeadlineAt instanceof Date ? new Date(latest.effectiveDeadlineAt.getTime()) : null);
+                roundState = latest.state === 'open' && effectiveDeadline && now.getTime() >= effectiveDeadline.getTime()
+                    ? 'closed'
+                    : latest.state;
+                closeReason = roundState === 'closed'
+                    ? (latest.state === 'open' ? 'timeout' : resolveRoundCloseReason(latest.closeReason))
+                    : null;
+                const hasSupplement = roundState === 'closed'
+                    && Boolean(latest.supplementPids?.length)
+                    && closeReason !== 'admin_force_hand_in';
+                if (roundState === 'open' && (!effectiveDeadline || now.getTime() < effectiveDeadline.getTime())) {
+                    entryStage = 'answering';
+                } else if (roundState === 'closed' && hasSupplement && effectiveDeadline && now.getTime() < effectiveDeadline.getTime()) {
+                    entryStage = 'supplement_answering';
+                } else {
+                    entryStage = 'finished';
+                }
+            } else {
+                entryStage = ctrl.firstEnteredAt ? 'entered_not_started' : 'not_entered';
+            }
+            entered = ctrl.firstEnteredAt !== null || latest !== null;
+        } else {
+            const status = legacyStatuses.get(uid) ?? null;
+            if (tdoc.rule === 'exam') {
+                const started = isExamPaperStarted(status);
+                const finalized = isExamPaperFinalized(status);
+                const formalDoc = contestEndAt ? { ...tdoc, endAt: contestEndAt } : tdoc;
+                if (started && status) {
+                    startedAt = asExamPaperDate(status.startAt);
+                    baseDeadline = contestEndAt ? examPaperBasePersonalEnd(formalDoc, status) : null;
+                    effectiveDeadline = contestEndAt ? examPaperPersonalEnd(formalDoc, status) : null;
+                    const used = examAttemptsUsed(status);
+                    roundNo = finalized ? Math.max(1, used) : used + 1;
+                    if (finalized) {
+                        roundState = 'closed';
+                        closeReason = examPaperCloseReason(status);
+                    } else if (effectiveDeadline && now.getTime() >= effectiveDeadline.getTime()) {
+                        roundState = 'closed';
+                        closeReason = 'timeout';
+                    } else {
+                        roundState = 'open';
+                        closeReason = null;
+                    }
+                    entryStage = roundState === 'open' ? 'answering' : 'finished';
+                } else {
+                    entryStage = ctrl.firstEnteredAt ? 'entered_not_started' : 'not_entered';
+                }
+                entered = ctrl.firstEnteredAt !== null || hasLegacyFormalProgress(tdoc, status);
+            } else {
+                const statusStart = asExamPaperDate(status?.startAt);
+                const progressed = hasLegacyFormalProgress(tdoc, status);
+                if (progressed) {
+                    roundNo = 1;
+                    startedAt = statusStart;
+                    const durationHours = typeof tdoc.duration === 'number' && Number.isFinite(tdoc.duration) && tdoc.duration > 0
+                        ? tdoc.duration
+                        : null;
+                    if (statusStart && durationHours && contestEndAt) {
+                        const personal = new Date(statusStart.getTime() + durationHours * 3_600_000);
+                        baseDeadline = personal.getTime() < contestEndAt.getTime() ? personal : contestEndAt;
+                    } else {
+                        baseDeadline = contestEndAt;
+                    }
+                    effectiveDeadline = baseDeadline;
+                    if (effectiveDeadline && now.getTime() >= effectiveDeadline.getTime()) {
+                        roundState = 'closed';
+                        closeReason = 'timeout';
+                        entryStage = 'finished';
+                    } else {
+                        roundState = 'open';
+                        closeReason = null;
+                        entryStage = 'answering';
+                    }
+                } else {
+                    entryStage = ctrl.firstEnteredAt ? 'entered_not_started' : 'not_entered';
+                }
+                entered = ctrl.firstEnteredAt !== null || progressed;
+            }
+        }
+
+        const stage = deriveRosterStage(entryStage, closeReason);
+        return {
+            uid,
+            uname,
+            studentId,
+            realName,
+            groupIds: identity.groupIds,
+            inExpectedRoster: expectedUids.has(uid),
+            seat: seatEntry
+                ? {
+                    classroomId: seatEntry.classroomId,
+                    classroomName: seatEntry.classroomName,
+                    sourceSeatId: seatEntry.sourceSeatId,
+                    seatLabel: seatEntry.seatLabel,
+                }
+                : null,
+            entered,
+            firstEnteredAt: ctrl.firstEnteredAt ? ctrl.firstEnteredAt.toISOString() : null,
+            entryStage,
+            stage,
+            paused: ctrl.paused,
+            pausedAt: ctrl.pausedAt ? ctrl.pausedAt.toISOString() : null,
+            controlVersion: ctrl.controlVersion,
+            networkWait: {
+                waiting: ctrl.networkWait.waiting === true,
+                reason: ctrl.networkWait.reason ?? 'none',
+                obscurePaper: ctrl.networkWait.obscurePaper === true,
+                oldEndpointReleasePending: ctrl.networkWait.oldEndpointReleasePending === true,
+            },
+            roundNo,
+            roundState,
+            closeReason,
+            startedAt: startedAt ? startedAt.toISOString() : null,
+            baseDeadlineAt: baseDeadline ? baseDeadline.toISOString() : null,
+            effectiveDeadlineAt: effectiveDeadline ? effectiveDeadline.toISOString() : null,
+        };
+    });
+
+    allItems.sort(compareExamRosterItems);
+
+    const totalCount = allItems.length;
+    const enteredCount = allItems.filter((item) => item.entered).length;
+    const pausedCount = allItems.filter((item) => item.paused).length;
+
+    const referencedGroups = new Map<string, string>();
+    for (const gid of groupIds) {
+        const hex = gid.toHexString();
+        const name = activeGroups.get(hex);
+        if (name !== undefined) referencedGroups.set(hex, name);
+    }
+    for (const item of allItems) {
+        for (const gid of item.groupIds) {
+            const name = activeGroups.get(gid);
+            if (name !== undefined) referencedGroups.set(gid, name);
+        }
+    }
+    const groups = [...referencedGroups.entries()].map(([gid, name]) => ({ id: gid, name })).sort(compareGroups);
+
+    const filtered = allItems.filter((item) => {
+        if (groupFilter && !item.groupIds.includes(groupFilter)) return false;
+        if (stageFilter !== 'all') {
+            if (stageFilter === 'finished') {
+                if (item.entryStage !== 'finished') return false;
+            } else if (item.stage !== stageFilter) {
+                return false;
+            }
+        }
+        if (pausedFilter === 'paused' && !item.paused) return false;
+        if (pausedFilter === 'active' && item.paused) return false;
+        if (keyword) {
+            const haystacks = [
+                String(item.uid),
+                item.uname,
+                item.realName,
+                item.studentId,
+                item.seat?.classroomName ?? '',
+                item.seat?.seatLabel ?? '',
+                item.seat?.sourceSeatId ?? '',
+            ];
+            if (!haystacks.some((field) => field.toLowerCase().includes(keyword))) return false;
+        }
+        return true;
+    });
+
+    const filteredCount = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(filteredCount / pageSize));
+    const safePage = Math.min(page, totalPages);
+    const start = (safePage - 1) * pageSize;
+    const items = filtered.slice(start, start + pageSize);
+
+    logger.info(
+        'teach exam roster domain=%s container=%s actor=%d source=%s total=%d entered=%d paused=%d filtered=%d page=%d',
+        domainId,
+        id.toHexString(),
+        actor._id,
+        rosterSource,
+        totalCount,
+        enteredCount,
+        pausedCount,
+        filteredCount,
+        safePage,
+    );
+
+    return {
+        rosterSource,
+        seatPlanMeta,
+        warning,
+        warningMessage,
+        serverNow: now.toISOString(),
+        contestEndAt: contestEndAt ? contestEndAt.toISOString() : null,
+        totalCount,
+        enteredCount,
+        pausedCount,
+        filteredCount,
+        page: safePage,
+        pageSize,
+        totalPages,
+        groups,
+        canManageExamAnswers: access.canManageExamAnswers,
+        canEditContent: access.canEditContent,
+        items,
+    };
 }

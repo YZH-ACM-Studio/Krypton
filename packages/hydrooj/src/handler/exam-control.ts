@@ -160,7 +160,11 @@ export class TeachExamControlActionHandler extends Handler {
             oplogHandler: this,
         });
 
-        this.response.body = { ok: true, result };
+        this.response.body = {
+            ok: true,
+            result,
+            ...(result.vigilSync !== undefined ? { vigilSync: result.vigilSync } : {}),
+        };
     }
 }
 

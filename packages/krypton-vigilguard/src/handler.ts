@@ -17,7 +17,11 @@ class ClientRequiredNoticeHandler extends Handler {
             }
         }
         if (tdoc) contest.requirePublishedForStudent(tdoc, false);
-        const window = tdoc ? contest.effectiveLockoutWindow(tdoc) : null;
+        let window = tdoc ? contest.effectiveLockoutWindow(tdoc) : null;
+        if (tdoc && this.user?._id > 0) {
+            const { resolveStudentLockoutWindowForContest } = require('./lockout') as typeof import('./lockout');
+            window = await resolveStudentLockoutWindowForContest(domainId, tdoc, this.user._id);
+        }
         this.response.body = {
             title: tdoc?.title || null,
             blockStart: window?.blockStart || null,

@@ -182,4 +182,88 @@ describe('vigilguard lockout collaborator per-contest isolation (Layer 2)', () =
         expect(afterRevoke).to.not.equal(null);
         expect(afterRevoke!.contestId).to.equal(contestA.toHexString());
     });
+
+    it('still locks a Contest A TA past Contest B global T+B when they hold a personal extension on Contest B (LINK.1 X14)', async () => {
+        const now = Date.now();
+        const endedB = new Date(now - 20 * 60_000); // T = now - 20m, B = 10m -> global blockEnd = now - 10m
+        contests.push(
+            liveContest(contestA, 'A 场（助教）'),
+            liveContest(contestB, 'B 场（延时考生）', {
+                rule: 'exam',
+                beginAt: new Date(now - 90 * 60_000),
+                endAt: endedB,
+                clientLoginBlockBeforeMinutes: 10,
+                clientLoginBlockAfterMinutes: 10,
+            }),
+        );
+        collabStates.set(`${domainId}:30:${contestA.toHexString()}:${taUid}`, 'active');
+
+        const lockoutPath = require.resolve('../src/lockout.ts');
+        const originalLoad = Module._load;
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === lockoutPath && request === 'hydrooj/src/model/contest') {
+                return {
+                    isInLockoutWindow: () => true,
+                    effectiveLockoutWindow: (tdoc: { beginAt: Date; endAt: Date; clientLoginBlockAfterMinutes?: number }) => ({
+                        blockStart: new Date(tdoc.beginAt.getTime() - 10 * 60_000),
+                        blockEnd: new Date(tdoc.endAt.getTime() + (tdoc.clientLoginBlockAfterMinutes ?? 10) * 60_000),
+                    }),
+                    getParticipationMode: () => 'individual',
+                    isTeamBatchFinalizationPending: () => false,
+                    hasParticipantScope: () => false,
+                    getStatus: async (_d: string, tid: ObjectId) => (
+                        tid.equals(contestB)
+                            ? { attend: 1, startAt: new Date(now - 85 * 60_000), effectiveDeadlineAt: new Date(now + 15 * 60_000) }
+                            : { attend: 1 }
+                    ),
+                };
+            }
+            if (parent?.filename === lockoutPath && request === 'hydrooj/src/model/builtin') {
+                return {
+                    PERM: { PERM_EDIT_CONTEST: PERM.PERM_EDIT_CONTEST, PERM_ALL: PERM.PERM_ALL },
+                    PRIV: { PRIV_EDIT_SYSTEM: PRIV.PRIV_EDIT_SYSTEM },
+                };
+            }
+            if (parent?.filename === lockoutPath && request === 'hydrooj/src/model/contest-team') {
+                return { getTeamByMember: async () => null };
+            }
+            if (parent?.filename === lockoutPath && request === 'hydrooj/src/model/document') {
+                return {
+                    TYPE_CONTEST: 30,
+                    coll: {
+                        find() {
+                            return {
+                                async *[Symbol.asyncIterator]() {
+                                    for (const c of contests) yield c;
+                                },
+                            };
+                        },
+                    },
+                };
+            }
+            if (parent?.filename === lockoutPath && request === 'hydrooj/src/model/user') {
+                return { __esModule: true, default: { listGroup: async () => [] } };
+            }
+            if (parent?.filename === lockoutPath && request === './helpers') {
+                return {
+                    clientSessionKeyFromSession: () => '',
+                    currentClientSession: async () => null,
+                    hitsParticipantScope: async () => true,
+                };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[lockoutPath];
+            lockout = require(lockoutPath);
+        } finally {
+            Module._load = originalLoad;
+        }
+        lockout.invalidateLockoutCache(domainId);
+
+        const decision = await lockout.getBrowserLockoutDecision(domainId, taUid);
+        expect(decision).to.not.equal(null);
+        expect(decision!.contestId).to.equal(contestB.toHexString());
+        expect(decision!.blockEnd).to.be.greaterThan(now + 20 * 60_000);
+    });
 });

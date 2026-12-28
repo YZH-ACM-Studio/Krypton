@@ -128,6 +128,24 @@ export class ExamControlActionError extends ValidationError {
     }
 }
 
+export interface ExamControlVigilSyncRecord {
+    syncStatus: 'not_required' | 'synced' | 'pending' | 'failed';
+    stage: 'not_required' | 'synced' | 'session_mismatch' | 'vigil_sync_failed';
+    expectedControlVersion: number;
+    sessionId: string | null;
+    machineId: string | null;
+    clientConfirmed: false;
+    deliveryState: 'session_updated' | 'no_active_session_cached' | 'stale_ignored' | null;
+    conflictDetail: string | null;
+    errorReason: string | null;
+    httpStatus: number | null;
+    updatedAt: Date;
+}
+
+export type ExamControlActionResult = ExamControlOperationResult & {
+    vigilSync?: ExamControlVigilSyncRecord | null;
+};
+
 export interface ExamParticipantControlDoc {
     _id: ObjectId;
     domainId: string;
@@ -139,6 +157,7 @@ export interface ExamParticipantControlDoc {
     pausedBy: number | null;
     controlVersion: number;
     networkWait: NetworkWaitState;
+    vigilSync?: ExamControlVigilSyncRecord | null;
     roundFeedbackFacts?: Record<string, Partial<FeedbackOpenedFacts>>;
     updatedAt: Date;
     updatedBy: number | null;
@@ -188,6 +207,7 @@ export interface ParticipantControlView {
     pausedBy: number | null;
     controlVersion: number;
     networkWait: NetworkWaitState;
+    vigilSync?: ExamControlVigilSyncRecord | null;
     roundFeedbackFacts: Record<string, Partial<FeedbackOpenedFacts>>;
 }
 
@@ -201,6 +221,7 @@ export interface StudentControlSnapshot {
     pausedBy: number | null;
     controlVersion: number;
     networkWait: NetworkWaitState;
+    vigilSync: ExamControlVigilSyncRecord | null;
     entryStage: StudentEntryStage;
     roundNo: number | null;
     roundState: 'open' | 'closed' | null;
@@ -251,7 +272,28 @@ function defaultControlView(): ParticipantControlView {
         pausedBy: null,
         controlVersion: 0,
         networkWait: { ...NO_NETWORK_WAIT },
+        vigilSync: null,
         roundFeedbackFacts: {},
+    };
+}
+
+function cloneVigilSyncRecord(raw: ExamControlVigilSyncRecord | null | undefined): ExamControlVigilSyncRecord | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const updatedAt = raw.updatedAt instanceof Date && !Number.isNaN(raw.updatedAt.getTime())
+        ? new Date(raw.updatedAt.getTime())
+        : new Date(String(raw.updatedAt ?? 0));
+    return {
+        syncStatus: raw.syncStatus,
+        stage: raw.stage,
+        expectedControlVersion: raw.expectedControlVersion,
+        sessionId: raw.sessionId ?? null,
+        machineId: raw.machineId ?? null,
+        clientConfirmed: false,
+        deliveryState: raw.deliveryState ?? null,
+        conflictDetail: raw.conflictDetail ?? null,
+        errorReason: raw.errorReason ?? null,
+        httpStatus: raw.httpStatus ?? null,
+        updatedAt: Number.isNaN(updatedAt.getTime()) ? new Date(0) : updatedAt,
     };
 }
 
@@ -265,6 +307,7 @@ function toControlView(doc: ExamParticipantControlDoc | null): ParticipantContro
         controlVersion: typeof doc.controlVersion === 'number' && Number.isSafeInteger(doc.controlVersion) && doc.controlVersion >= 0
             ? doc.controlVersion : 0,
         networkWait: doc.networkWait ? { ...doc.networkWait } : { ...NO_NETWORK_WAIT },
+        vigilSync: cloneVigilSyncRecord(doc.vigilSync),
         roundFeedbackFacts: doc.roundFeedbackFacts ? { ...doc.roundFeedbackFacts } : {},
     };
 }
@@ -672,12 +715,13 @@ export async function computeContestAfterDeadlineState(
             }).toArray();
             const controlDocs = await listParticipantControls(domainId, tid);
             for (const status of statusDocs) {
-                if (!isExamPaperStarted(status) || isExamPaperFinalized(status)) continue;
+                const statusClock = status as unknown as import('@hydrooj/common').ExamPaperStatusClock;
+                if (!isExamPaperStarted(statusClock) || isExamPaperFinalized(statusClock)) continue;
                 const uid = typeof status.uid === 'number' ? status.uid : null;
                 const ctrl = uid !== null ? controlDocs.get(uid) : undefined;
                 participants.push({
                     roundState: 'open',
-                    effectiveDeadline: examPaperPersonalEnd(formalDoc, status),
+                    effectiveDeadline: examPaperPersonalEnd(formalDoc, statusClock),
                     paused: ctrl?.paused === true,
                     networkWait: ctrl?.networkWait,
                 });
@@ -934,7 +978,7 @@ export async function latchContestFeedbackBeforeSettingsChange(
         for (const status of statuses) {
             const uid = typeof status.uid === 'number' ? status.uid : null;
             if (uid === null) continue;
-            const roundNo = Math.max(1, examAttemptsUsed(status));
+            const roundNo = Math.max(1, examAttemptsUsed(status as unknown as import('@hydrooj/common').ExamPaperStatusClock));
             await markRoundFeedbackOpened(domainId, tid, uid, roundNo, { objectiveNewFeedbackOpened: true }, at);
         }
     }
@@ -1362,6 +1406,7 @@ export async function readStudentControlSnapshot(
             pausedBy: control.pausedBy,
             controlVersion: control.controlVersion,
             networkWait: control.networkWait,
+            vigilSync: control.vigilSync,
             entryStage: resolveEntryStage(control, effectiveState, hasSupplement, now, view.effectiveDeadline),
             roundNo: latest?.roundNo ?? null,
             roundState: effectiveState,
@@ -1416,6 +1461,7 @@ export async function readStudentControlSnapshot(
         pausedBy: control.pausedBy,
         controlVersion: control.controlVersion,
         networkWait: control.networkWait,
+        vigilSync: control.vigilSync,
         entryStage: resolveEntryStage(control, legacy.roundState, false, now, legacy.effectiveDeadline),
         roundNo: legacy.roundNo,
         roundState: legacy.roundState,
@@ -1434,7 +1480,7 @@ export async function readStudentControlSnapshot(
  *
  * Lock order: contest boundary -> participant boundary (never reversed, §3.2).
  */
-export async function applyExamControlAction(input: ApplyExamControlInput): Promise<ExamControlOperationResult> {
+export async function applyExamControlAction(input: ApplyExamControlInput): Promise<ExamControlActionResult> {
     if (typeof input.domainId !== 'string' || !input.domainId.trim()) {
         throw new ValidationError('domainId', null, localizedErrorText`域无效。`);
     }
@@ -1500,7 +1546,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
     });
 
     const key = participantKey(input.targetUid);
-    return withContestEditBoundary(
+    const committed = await withContestEditBoundary(
         input.domainId,
         input.tid,
         () => withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
@@ -1529,7 +1575,101 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     'exam control op replayed domain=%s tid=%s uid=%d actor=%d op=%s action=%s version=%d',
                     input.domainId, input.tid.toHexString(), input.targetUid, input.actor._id, operationId, input.action, existingOp.result.controlVersion,
                 );
-                return { ...existingOp.result, idempotentReplay: true };
+                const replayControlDoc = await controlsColl().findOne({ domainId: input.domainId, tid: input.tid, uid: input.targetUid });
+                const replayVigilSync = cloneVigilSyncRecord(replayControlDoc?.vigilSync);
+                return {
+                    result: {
+                        ...existingOp.result,
+                        idempotentReplay: true,
+                        ...(replayVigilSync ? { vigilSync: replayVigilSync } : {}),
+                    },
+                    postCommitSync: null,
+                };
+            }
+
+            if (input.expectedSessionId && liveTdoc.vigilEnabled) {
+                const sessionsColl = getOptionalColl<{
+                    vigilSessionId: string;
+                    domainId: string;
+                    contestId: ObjectId;
+                    uid: number;
+                    machineId?: string;
+                    active?: boolean;
+                    expiresAt?: Date;
+                }>('vigil.client_sessions');
+                if (sessionsColl) {
+                    const isReopenAction = input.action === 'reopen_timeout_round' || input.action === 'undo_hand_in';
+                    const isLiveBound = (doc: { active?: boolean; expiresAt?: Date } | null | undefined): boolean => {
+                        if (!doc) return false;
+                        if (doc.active === false) return false;
+                        if (doc.expiresAt instanceof Date && !Number.isNaN(doc.expiresAt.getTime()) && doc.expiresAt.getTime() <= now.getTime()) {
+                            return false;
+                        }
+                        return true;
+                    };
+                    const bound = await sessionsColl.findOne({ vigilSessionId: input.expectedSessionId });
+                    if (
+                        bound
+                        && (
+                            bound.domainId !== input.domainId
+                            || String(bound.contestId) !== input.tid.toHexString()
+                            || bound.uid !== input.targetUid
+                        )
+                    ) {
+                        throw new ValidationError(
+                            'expectedSessionId',
+                            null,
+                            localizedErrorText`目标会话已变化，请重新核对考生后再操作。`,
+                        );
+                    }
+                    if (!isReopenAction) {
+                        if (!bound || !isLiveBound(bound)) {
+                            throw new ValidationError(
+                                'expectedSessionId',
+                                null,
+                                localizedErrorText`目标会话已失效或已结束，请重新核对考生后再操作。`,
+                            );
+                        }
+                    } else {
+                        if (bound && bound.active === false) {
+                            throw new ValidationError(
+                                'expectedSessionId',
+                                null,
+                                localizedErrorText`目标会话已失效或已更换，请重新核对考生后再操作。`,
+                            );
+                        }
+                        const otherActiveForUser = await sessionsColl.find({
+                            domainId: input.domainId,
+                            contestId: input.tid,
+                            uid: input.targetUid,
+                            active: true,
+                            vigilSessionId: { $ne: input.expectedSessionId },
+                        } as never).toArray();
+                        if (otherActiveForUser.some((doc) => isLiveBound(doc))) {
+                            throw new ValidationError(
+                                'expectedSessionId',
+                                null,
+                                localizedErrorText`该考生已建立新的监考会话，请刷新后重新核对再操作。`,
+                            );
+                        }
+                    }
+                    if (bound?.machineId) {
+                        const occupants = await sessionsColl.find({
+                            domainId: input.domainId,
+                            contestId: input.tid,
+                            machineId: bound.machineId,
+                            active: true,
+                            uid: { $ne: input.targetUid },
+                        } as never).toArray();
+                        if (occupants.some((doc) => isLiveBound(doc))) {
+                            throw new ValidationError(
+                                'expectedSessionId',
+                                null,
+                                localizedErrorText`目标机位已更换考生，请重新核对考生后再操作。`,
+                            );
+                        }
+                    }
+                }
             }
 
             const existingControlDoc = await controlsColl().findOne({ domainId: input.domainId, tid: input.tid, uid: input.targetUid });
@@ -2109,10 +2249,82 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                 });
             }
 
-            return result;
+            return {
+                result,
+                postCommitSync: {
+                    vigilEnabled: Boolean(liveTdoc.vigilEnabled),
+                    baseDeadline: afterBaseDeadline,
+                    effectiveDeadline: afterEffectiveDeadline,
+                    paused: afterPaused,
+                    controlVersion: nextControlVersion,
+                    roundNo: afterRoundNo,
+                    closeReason: afterCloseReason,
+                    clearStudentFinished: input.action === 'undo_hand_in' || input.action === 'reopen_timeout_round',
+                },
+            };
         }),
         needsContestWriteBoundary ? 'write' : 'read',
     );
+
+    let vigilSyncRecord: ExamControlVigilSyncRecord | undefined;
+    if (committed.postCommitSync) {
+        const vigilBridge = require('../service/vigil-bridge') as typeof import('../service/vigil-bridge');
+        const syncOutcome = await vigilBridge.syncExamControlChangeWithVigil({
+            domainId: input.domainId,
+            contestId: input.tid.toHexString(),
+            ojUserId: input.targetUid,
+            vigilEnabled: committed.postCommitSync.vigilEnabled,
+            operationId,
+            action: input.action,
+            expectedSessionId: input.expectedSessionId,
+            effectiveDeadlineAt: committed.postCommitSync.effectiveDeadline,
+            baseDeadlineAt: committed.postCommitSync.baseDeadline,
+            paused: committed.postCommitSync.paused,
+            controlVersion: committed.postCommitSync.controlVersion,
+            roundNo: committed.postCommitSync.roundNo,
+            closeReason: committed.postCommitSync.closeReason,
+            clearStudentFinished: committed.postCommitSync.clearStudentFinished,
+            actorUid: input.actor._id,
+        });
+        vigilSyncRecord = {
+            syncStatus: syncOutcome.syncStatus,
+            stage: syncOutcome.stage,
+            expectedControlVersion: syncOutcome.expectedControlVersion,
+            sessionId: syncOutcome.sessionId,
+            machineId: syncOutcome.machineId,
+            clientConfirmed: false,
+            deliveryState: syncOutcome.deliveryState,
+            conflictDetail: syncOutcome.conflictDetail ?? null,
+            errorReason: syncOutcome.failure?.reason ?? null,
+            httpStatus: syncOutcome.failure?.httpStatus ?? null,
+            updatedAt: new Date(),
+        };
+        if (committed.postCommitSync.vigilEnabled) {
+            // Persist vigilSync outcome monotonically under participant boundary only
+            // (never re-acquires contest boundary and never holds locks across HTTP).
+            await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+                const latestDoc = await controlsColl().findOne({
+                    domainId: input.domainId,
+                    tid: input.tid,
+                    uid: input.targetUid,
+                });
+                if (!latestDoc) return;
+                const existingVer = latestDoc.vigilSync?.expectedControlVersion ?? -1;
+                if (vigilSyncRecord!.expectedControlVersion < existingVer) return;
+                await controlsColl().updateOne(
+                    {
+                        _id: latestDoc._id,
+                        domainId: input.domainId,
+                        tid: input.tid,
+                        uid: input.targetUid,
+                    },
+                    { $set: { vigilSync: vigilSyncRecord } },
+                );
+            });
+        }
+    }
+
+    return vigilSyncRecord ? { ...committed.result, vigilSync: vigilSyncRecord } : committed.result;
 }
 
 export async function apply(ctx: Context) {

@@ -152,4 +152,23 @@ describe('lockout cache invalidate API', () => {
         expect(commitLockoutCache('system', 42, lockedEntry('fresh-after-evict'), recentGen)).to.equal(true);
         expect(readLockoutCache('system', 42)?.decision).to.include({ contestId: 'fresh-after-evict' });
     });
+
+    it('blocks stale in-flight cache repopulation after personal deadline invalidation while keeping peers cached (LINK.1 X14)', () => {
+        const beforeMutationGen = getLockoutCacheGeneration();
+        expect(commitLockoutCache('exam-domain', 101, lockedEntry('contest-x'), beforeMutationGen)).to.equal(true);
+        expect(commitLockoutCache('exam-domain', 102, lockedEntry('contest-x'), beforeMutationGen)).to.equal(true);
+
+        // Simulate an in-flight read for student 101 that started at beforeMutationGen,
+        // followed by a personal deadline extension/reduction/reopen invalidating ONLY (exam-domain, 101).
+        const nextGen = getLockoutCacheGeneration();
+        invalidateLockoutCache('exam-domain', 101);
+        expect(getLockoutCacheGeneration()).to.equal(nextGen + 1);
+
+        // Stale read for student 101 MUST be rejected from repopulating cache.
+        expect(commitLockoutCache('exam-domain', 101, liveEntry(null), beforeMutationGen)).to.equal(false);
+        expect(readLockoutCache('exam-domain', 101)).to.equal(null);
+
+        // Unrelated peer student 102 in the same domain stays intact and valid.
+        expect(readLockoutCache('exam-domain', 102)?.decision).to.include({ contestId: 'contest-x' });
+    });
 });

@@ -31,6 +31,7 @@ class VigilHttpError extends Error {
     constructor(
         readonly status: number,
         readonly retryable: boolean,
+        readonly detail?: string | null,
     ) {
         super(`Vigil request failed with HTTP ${status}`);
         this.name = 'VigilHttpError';
@@ -181,11 +182,23 @@ async function fetchWithRetry<T>(
                 receivedSuccessHeaders = true;
                 return await consume(res, controller.signal);
             }
-            // Cancel non-2xx bodies while still within the timeout so Undici releases the stream/socket.
-            await discardResponseBody(res, controller.signal);
+            let detail: string | null = null;
+            if (res.status === 409 && String(res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+                try {
+                    const errBody = await readVigilJson(res, controller.signal);
+                    if (errBody && typeof errBody === 'object' && typeof (errBody as { detail?: unknown }).detail === 'string') {
+                        detail = (errBody as { detail: string }).detail;
+                    }
+                } catch {
+                    await discardResponseBody(res, controller.signal);
+                }
+            } else {
+                // Cancel non-2xx bodies while still within the timeout so Undici releases the stream/socket.
+                await discardResponseBody(res, controller.signal);
+            }
             if (res.status >= 400 && res.status < 500) {
                 // Don't retry client errors.
-                throw new VigilHttpError(res.status, false);
+                throw new VigilHttpError(res.status, false, detail);
             }
             lastError = new VigilHttpError(res.status, true);
         } catch (error: unknown) {
@@ -1295,4 +1308,276 @@ export async function retryExamPreloginOnVigil(payload: ExamPreloginRetryPayload
         throw new VigilProtocolError('Vigil prelogin retry projection did not match the request.');
     }
     return projection;
+}
+
+export interface VigilPersonalDeadlineSyncPayload {
+    domainId: string;
+    contestId: string;
+    ojUserId: number;
+    operationId?: string;
+    action?: string;
+    expectedSessionId?: string | null;
+    effectiveDeadlineAt: string | null;
+    baseDeadlineAt?: string | null;
+    paused?: boolean;
+    controlVersion: number;
+    roundNo?: number | null;
+    closeReason?: string | null;
+    seatLabel?: string | null;
+    clearStudentFinished?: boolean;
+    actorUid?: number | null;
+}
+
+export type VigilPersonalDeadlineDeliveryState =
+    | 'session_updated'
+    | 'no_active_session_cached'
+    | 'stale_ignored';
+
+export interface VigilPersonalDeadlineSyncResponse {
+    ok: true;
+    synced: boolean;
+    sessionId: string | null;
+    machineId: string | null;
+    controlVersion: number;
+    appliedPersonalEndAt: string | null;
+    clientConfirmed: false;
+    deliveryState: VigilPersonalDeadlineDeliveryState;
+}
+
+export interface ExamControlVigilSyncInput {
+    domainId: string;
+    contestId: string;
+    ojUserId: number;
+    vigilEnabled: boolean;
+    operationId?: string;
+    action?: string;
+    expectedSessionId?: string | null;
+    effectiveDeadlineAt: Date | string | null;
+    baseDeadlineAt?: Date | string | null;
+    paused?: boolean;
+    controlVersion: number;
+    roundNo?: number | null;
+    closeReason?: string | null;
+    seatLabel?: string | null;
+    clearStudentFinished?: boolean;
+    actorUid?: number | null;
+}
+
+export interface ExamControlVigilSyncOutcome {
+    cacheInvalidated: boolean;
+    cacheGeneration: number;
+    vigilRequired: boolean;
+    ok: boolean;
+    stage: 'not_required' | 'synced' | 'session_mismatch' | 'vigil_sync_failed';
+    syncStatus: 'not_required' | 'synced' | 'pending' | 'failed';
+    expectedControlVersion: number;
+    sessionId: string | null;
+    machineId: string | null;
+    clientConfirmed: false;
+    deliveryState: VigilPersonalDeadlineDeliveryState | null;
+    failure?: VigilBridgeFailure;
+    conflictDetail?: string | null;
+}
+
+function toIsoDateOrNull(value: Date | string | null | undefined): string | null {
+    if (value === null || value === undefined) return null;
+    if (value instanceof Date) {
+        if (Number.isNaN(value.getTime())) throw new TypeError('Invalid Date passed to Vigil personal deadline sync.');
+        return value.toISOString();
+    }
+    const trimmed = String(value).trim();
+    if (!trimmed) return null;
+    const parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) throw new TypeError('Invalid ISO date string passed to Vigil personal deadline sync.');
+    return parsed.toISOString();
+}
+
+export async function syncStudentPersonalDeadlineOnVigil(
+    payload: VigilPersonalDeadlineSyncPayload,
+): Promise<VigilPersonalDeadlineSyncResponse> {
+    if (!payload.domainId || !payload.contestId || !Number.isSafeInteger(payload.ojUserId) || payload.ojUserId <= 0) {
+        throw new TypeError('Invalid personal deadline sync identity.');
+    }
+    if (!Number.isSafeInteger(payload.controlVersion) || payload.controlVersion < 0) {
+        throw new TypeError('controlVersion must be a nonnegative safe integer.');
+    }
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-sessions/personal-deadline`, {
+        method: 'POST',
+        body: payload,
+        retries: 1,
+        timeout: 10_000,
+    });
+    const malformed = 'Vigil personal deadline sync response was malformed.';
+    const rec = bridgeRecord(raw, malformed);
+    const {
+        ok,
+        synced,
+        sessionId,
+        machineId,
+        controlVersion,
+        appliedPersonalEndAt,
+        clientConfirmed,
+        deliveryState,
+    } = rec;
+    const parsedSessionId = typeof sessionId === 'string' ? sessionId : (sessionId === null ? null : undefined);
+    const parsedMachineId = typeof machineId === 'string' ? machineId : (machineId === null ? null : undefined);
+    const parsedAppliedPersonalEndAt = typeof appliedPersonalEndAt === 'string'
+        ? appliedPersonalEndAt
+        : (appliedPersonalEndAt === null ? null : undefined);
+    if (
+        ok !== true
+        || typeof synced !== 'boolean'
+        || parsedSessionId === undefined
+        || parsedMachineId === undefined
+        || typeof controlVersion !== 'number'
+        || !Number.isSafeInteger(controlVersion)
+        || controlVersion < 0
+        || parsedAppliedPersonalEndAt === undefined
+        || clientConfirmed !== false
+        || (
+            deliveryState !== 'session_updated'
+            && deliveryState !== 'no_active_session_cached'
+            && deliveryState !== 'stale_ignored'
+        )
+    ) {
+        throw new VigilProtocolError(malformed);
+    }
+    return {
+        ok: true,
+        synced,
+        sessionId: parsedSessionId,
+        machineId: parsedMachineId,
+        controlVersion,
+        appliedPersonalEndAt: parsedAppliedPersonalEndAt,
+        clientConfirmed: false,
+        deliveryState,
+    };
+}
+
+/**
+ * Post-commit helper for single-student exam control changes (extend, reduce,
+ * pause, resume, reopen, undo_hand_in):
+ *   1. Immediately invalidates the exact `(domainId, ojUserId)` ordinary-browser
+ *      lockout cache and advances generation so concurrent stale reads cannot
+ *      repopulate outdated decisions (Q6 / X14).
+ *   2. When `vigilEnabled`, pushes authoritative personal deadline / control
+ *      version to Vigil Server without claiming client confirmation (`clientConfirmed: false`).
+ *   3. Returns traceable sync status / error stage / expectedControlVersion instead
+ *      of swallowing errors silently.
+ */
+export async function syncExamControlChangeWithVigil(
+    input: ExamControlVigilSyncInput,
+): Promise<ExamControlVigilSyncOutcome> {
+    const guard = (globalThis as {
+        Hydro?: {
+            model?: {
+                vigilguard?: {
+                    invalidateLockoutCache?: (domainId?: string, uid?: number) => void;
+                    getLockoutCacheGeneration?: () => number;
+                };
+            };
+        };
+    }).Hydro?.model?.vigilguard;
+    let cacheInvalidated = false;
+    if (typeof guard?.invalidateLockoutCache === 'function') {
+        guard.invalidateLockoutCache(input.domainId, input.ojUserId);
+        cacheInvalidated = true;
+    }
+    const cacheGeneration = typeof guard?.getLockoutCacheGeneration === 'function'
+        ? guard.getLockoutCacheGeneration()
+        : 0;
+
+    if (!input.vigilEnabled) {
+        return {
+            cacheInvalidated,
+            cacheGeneration,
+            vigilRequired: false,
+            ok: true,
+            stage: 'not_required',
+            syncStatus: 'not_required',
+            expectedControlVersion: input.controlVersion,
+            sessionId: null,
+            machineId: null,
+            clientConfirmed: false,
+            deliveryState: null,
+        };
+    }
+
+    const payload: VigilPersonalDeadlineSyncPayload = {
+        domainId: input.domainId,
+        contestId: input.contestId,
+        ojUserId: input.ojUserId,
+        ...(input.operationId ? { operationId: input.operationId } : {}),
+        ...(input.action ? { action: input.action } : {}),
+        ...(input.expectedSessionId !== undefined ? { expectedSessionId: input.expectedSessionId } : {}),
+        effectiveDeadlineAt: toIsoDateOrNull(input.effectiveDeadlineAt),
+        ...(input.baseDeadlineAt !== undefined ? { baseDeadlineAt: toIsoDateOrNull(input.baseDeadlineAt) } : {}),
+        paused: Boolean(input.paused),
+        controlVersion: input.controlVersion,
+        ...(input.roundNo !== undefined ? { roundNo: input.roundNo } : {}),
+        ...(input.closeReason !== undefined ? { closeReason: input.closeReason } : {}),
+        ...(input.seatLabel !== undefined ? { seatLabel: input.seatLabel } : {}),
+        clearStudentFinished: Boolean(input.clearStudentFinished),
+        ...(input.actorUid !== undefined ? { actorUid: input.actorUid } : {}),
+    };
+
+    try {
+        const res = await syncStudentPersonalDeadlineOnVigil(payload);
+        logger.info(
+            'exam control synced to vigil domain=%s contest=%s uid=%d ver=%d session=%s state=%s',
+            input.domainId,
+            input.contestId,
+            input.ojUserId,
+            res.controlVersion,
+            res.sessionId || '-',
+            res.deliveryState,
+        );
+        return {
+            cacheInvalidated,
+            cacheGeneration,
+            vigilRequired: true,
+            ok: true,
+            stage: 'synced',
+            syncStatus: 'synced',
+            expectedControlVersion: input.controlVersion,
+            sessionId: res.sessionId,
+            machineId: res.machineId,
+            clientConfirmed: false,
+            deliveryState: res.deliveryState,
+        };
+    } catch (error) {
+        const failure = classifyVigilBridgeFailure(error);
+        const conflictDetail = error instanceof VigilHttpError ? (error.detail ?? null) : null;
+        const isSessionMismatch = failure.httpStatus === 409;
+        const stage = isSessionMismatch ? 'session_mismatch' : 'vigil_sync_failed';
+        const syncStatus = isSessionMismatch
+            ? 'failed'
+            : (failure.deliveryUnknown ? 'pending' : 'failed');
+        logger.warn(
+            'exam control sync to vigil failed domain=%s contest=%s uid=%d ver=%d stage=%s reason=%s status=%s detail=%s',
+            input.domainId,
+            input.contestId,
+            input.ojUserId,
+            input.controlVersion,
+            stage,
+            failure.reason,
+            String(failure.httpStatus ?? '-'),
+            conflictDetail ?? '-',
+        );
+        return {
+            cacheInvalidated,
+            cacheGeneration,
+            vigilRequired: true,
+            ok: false,
+            stage,
+            syncStatus,
+            expectedControlVersion: input.controlVersion,
+            sessionId: null,
+            machineId: null,
+            clientConfirmed: false,
+            deliveryState: null,
+            failure,
+            conflictDetail,
+        };
+    }
 }

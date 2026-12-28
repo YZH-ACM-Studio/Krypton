@@ -853,6 +853,17 @@ const examEntryCalls: Array<{ domainId: string; tid: ObjectId; uid: number }> = 
 const examControlStub = {
     async assertParticipantCanOpenRound() { return undefined; },
     async assertParticipantCanWrite() { return undefined; },
+    async getParticipantControl() {
+        return {
+            firstEnteredAt: null,
+            paused: false,
+            pausedAt: null,
+            pausedBy: null,
+            controlVersion: 0,
+            networkWait: { waiting: false, reason: null, since: null, expectedDeadline: null },
+            roundFeedbackFacts: {},
+        };
+    },
     async recordExamParticipantEntry(domainId: string, tid: ObjectId, uid: number) {
         examEntryCalls.push({ domainId, tid, uid });
     },
@@ -974,6 +985,7 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (parent?.filename.endsWith('/handler/vigil-integration.ts')) {
         if (request === 'hydrooj') return { ...paperHydroojStub, post: noopDecorator };
         if (request === '../model/contest') return contestStub;
+        if (request === '../model/exam-control') return examControlStub;
         if (request === '../service/db') return { collection: () => ({}) };
         if (request === '@hydrooj/krypton-vigilguard/src/helpers') return vigilSessions;
         if (request === '../lib/vigil-integration-attendance' || request.startsWith('../model/') || request.startsWith('../service/')) return {};

@@ -29,6 +29,11 @@
 import type { KoaContext } from '@hydrooj/framework';
 import { Logger } from '@hydrooj/utils';
 import type { Tdoc } from 'hydrooj';
+import {
+    effectiveStudentLockoutWindow,
+    resolvePersonalEffectiveDeadlineFromRecords,
+    type LockoutRoundRecord,
+} from 'hydrooj/src/lib/contest-lockout';
 import { storedSetConfigOrNull } from 'hydrooj/src/lib/set-publication';
 import { PERM, PRIV } from 'hydrooj/src/model/builtin';
 import * as contest from 'hydrooj/src/model/contest';
@@ -42,12 +47,87 @@ import {
     commitLockoutCache,
     getLockoutCacheGeneration,
     invalidateLockoutCache,
+    invalidateStudentLockoutCache,
     readLockoutCache,
     type LockoutCacheEntry,
 } from './lockout-cache';
 import type { ClientSessionDoc } from './types';
 
-export { getLockoutCacheGeneration, invalidateLockoutCache };
+export { getLockoutCacheGeneration, invalidateLockoutCache, invalidateStudentLockoutCache };
+
+interface LockoutDbLike {
+    collection(name: string): {
+        find(filter: Record<string, unknown>): { toArray(): Promise<unknown[]> };
+    };
+}
+
+let lockoutTestDb: LockoutDbLike | null = null;
+
+export function setLockoutDbForTest(dbLike: LockoutDbLike | null): void {
+    lockoutTestDb = dbLike;
+}
+
+function getOptionalRoundsColl(): {
+    find(filter: Record<string, unknown>): { toArray(): Promise<LockoutRoundRecord[]> };
+} | null {
+    const dbLike = lockoutTestDb
+        ?? ((globalThis as { app?: { get?: (name: string) => unknown } }).app?.get?.('db') as LockoutDbLike | undefined);
+    if (dbLike && typeof dbLike.collection === 'function') {
+        try {
+            const coll = dbLike.collection('contest.rounds');
+            if (coll && typeof coll.find === 'function') {
+                return coll as { find(filter: Record<string, unknown>): { toArray(): Promise<LockoutRoundRecord[]> } };
+            }
+        } catch (error) {
+            if (!(error instanceof ReferenceError)) throw error;
+        }
+    }
+    try {
+        const dbPath = require.resolve('hydrooj/src/service/db');
+        const cached = require.cache[dbPath]?.exports as { default?: LockoutDbLike } | undefined;
+        if (cached?.default && typeof cached.default.collection === 'function') {
+            const coll = cached.default.collection('contest.rounds');
+            if (coll && typeof coll.find === 'function') {
+                return coll as { find(filter: Record<string, unknown>): { toArray(): Promise<LockoutRoundRecord[]> } };
+            }
+        }
+    } catch (error) {
+        if (!(error instanceof ReferenceError)) throw error;
+    }
+    return null;
+}
+
+export async function resolveStudentLockoutWindowForContest(
+    domainId: string,
+    tdoc: Tdoc,
+    uid: number,
+    preloadedStatus?: Record<string, unknown> | null,
+): Promise<{ blockStart: Date; blockEnd: Date } | null> {
+    const baseWindow = contest.effectiveLockoutWindow(tdoc);
+    if (!baseWindow) return null;
+    if (contest.getParticipationMode(tdoc) === 'team') return baseWindow;
+    const config = storedSetConfigOrNull(tdoc);
+    let rounds: LockoutRoundRecord[] | null = null;
+    let legacyStatus: Record<string, unknown> | null = preloadedStatus ?? null;
+    if (config) {
+        const roundsColl = getOptionalRoundsColl();
+        if (roundsColl) {
+            rounds = await roundsColl.find({
+                domainId,
+                tid: tdoc.docId,
+                participantKey: `u:${uid}`,
+            }).toArray();
+        }
+    } else if (tdoc.rule === 'exam' && preloadedStatus === undefined) {
+        legacyStatus = (await contest.getStatus(domainId, tdoc.docId, uid)) as Record<string, unknown> | null;
+    }
+    const personalDeadline = resolvePersonalEffectiveDeadlineFromRecords(tdoc, rounds, legacyStatus);
+    if (!personalDeadline) return baseWindow;
+    if (tdoc.beginAt instanceof Date && tdoc.endAt instanceof Date) {
+        return effectiveStudentLockoutWindow(tdoc, personalDeadline) ?? baseWindow;
+    }
+    return baseWindow;
+}
 
 const logger = new Logger('vigilguard.lockout');
 const BOUND_CLIENT_AUTHORITY = Symbol('krypton.vigilguard.bound-client-authority');
@@ -286,7 +366,7 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
         docType: document.TYPE_CONTEST,
         entryMode: 'client_required',
         beginAt: { $lte: new Date(now + dayMs) },
-        endAt: { $gte: new Date(now - dayMs) },
+        endAt: { $gte: new Date(now - 7 * dayMs) },
     } as any);
 
     let best: LockoutCacheEntry['decision'] = null;
@@ -359,17 +439,26 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
         } else if ((tdoc.maintainer || []).includes(uid)) {
             continue;
         }
-        if (storedSetConfigOrNull(tdoc)?.publication === 'draft') continue;
+        const setConfig = storedSetConfigOrNull(tdoc);
+        if (setConfig?.publication === 'draft') continue;
 
         const window = contest.effectiveLockoutWindow(tdoc);
         if (!window) continue;
         const blockStart = window.blockStart.getTime();
-        const blockEnd = window.blockEnd.getTime();
-        if (now >= blockEnd || blockStart >= blockEnd) continue;
+        const baseBlockEnd = window.blockEnd.getTime();
+        if (blockStart >= baseBlockEnd) continue;
+        // Personal extensions can extend blockEnd, never pull blockStart earlier,
+        // so out-of-window future contests remain zero-query pruned (PERF-358).
         if (blockStart >= expiresAt) continue;
-        if (best && now >= blockStart && blockEnd >= best.blockEnd) continue;
+        // Because personalBlockEnd >= baseBlockEnd, any already-found active lock
+        // ending at or before baseBlockEnd stays strictly sooner (and expires cache earlier).
+        if (best && now >= blockStart && baseBlockEnd >= best.blockEnd) continue;
 
         const participationMode = contest.getParticipationMode(tdoc);
+        const supportsPersonalDeadline =
+            participationMode === 'individual' && (Boolean(setConfig) || tdoc.rule === 'exam');
+        if (now >= baseBlockEnd && !supportsPersonalDeadline) continue;
+
         const teamFinalizationPending = participationMode === 'team' && contest.isTeamBatchFinalizationPending(tdoc);
         if (participationMode === 'team' && teamFinalizationPending) continue;
 
@@ -386,9 +475,17 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
             participationMode === 'team' || !hasLegacyAssign ? true : await resolveLegacyAssignMatch(tdoc, loadLegacyGroupNames);
         if (participationMode === 'individual' && hasLegacyAssign && !legacyAssignMatches) continue;
 
+        let statusPromise: Promise<Record<string, unknown> | null> | null = null;
+        const loadStatus = () => {
+            if (!statusPromise) {
+                statusPromise = Promise.resolve(contest.getStatus(domainId, tdoc.docId, uid)) as Promise<Record<string, unknown> | null>;
+            }
+            return statusPromise;
+        };
+
         const hasInviteCode = !!(tdoc as any)._code;
         const needsAttendance = participationMode === 'individual' && (hasInviteCode || (!hasExplicitParticipantScope && !hasLegacyAssign));
-        const attended = needsAttendance ? !!(await contest.getStatus(domainId, tdoc.docId, uid))?.attend : false;
+        const attended = needsAttendance ? !!(await loadStatus())?.attend : false;
 
         if (
             !isBrowserLockoutAudience({
@@ -410,6 +507,35 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
             expiresAt = Math.min(expiresAt, blockStart);
             continue;
         }
+
+        let blockEnd = baseBlockEnd;
+        if (supportsPersonalDeadline) {
+            let rounds: LockoutRoundRecord[] | null = null;
+            let legacyStatus: Record<string, unknown> | null = null;
+            if (setConfig) {
+                const roundsColl = getOptionalRoundsColl();
+                if (roundsColl) {
+                    rounds = await roundsColl.find({
+                        domainId,
+                        tid: tdoc.docId,
+                        participantKey: `u:${uid}`,
+                    }).toArray();
+                }
+            } else if (tdoc.rule === 'exam') {
+                legacyStatus = await loadStatus();
+            }
+            const personalDeadline = resolvePersonalEffectiveDeadlineFromRecords(tdoc, rounds, legacyStatus);
+            if (personalDeadline) {
+                if (tdoc.beginAt instanceof Date && tdoc.endAt instanceof Date) {
+                    const personalWindow = effectiveStudentLockoutWindow(tdoc, personalDeadline);
+                    if (personalWindow) blockEnd = personalWindow.blockEnd.getTime();
+                } else if (tdoc.endAt instanceof Date && personalDeadline.getTime() > tdoc.endAt.getTime()) {
+                    blockEnd = baseBlockEnd + (personalDeadline.getTime() - tdoc.endAt.getTime());
+                }
+            }
+        }
+
+        if (now >= blockEnd) continue;
 
         expiresAt = Math.min(expiresAt, blockEnd);
         if (!best || blockEnd < best.blockEnd) {

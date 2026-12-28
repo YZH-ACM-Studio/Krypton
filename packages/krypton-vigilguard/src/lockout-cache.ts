@@ -113,6 +113,22 @@ export function invalidateLockoutCache(domainId?: string, uid?: number): void {
     lockoutCache.clear();
 }
 
+/**
+ * Strictly invalidate a single student's ordinary-browser lockout cache entry
+ * (e.g. after personal deadline extension, reduction, reopen, undo hand-in,
+ * or client finish/reset) and return the new generation counter.
+ */
+export function invalidateStudentLockoutCache(domainId: string, uid: number): number {
+    if (typeof domainId !== 'string' || !domainId.trim()) {
+        throw new TypeError('invalidateStudentLockoutCache requires a non-empty domainId.');
+    }
+    if (!Number.isSafeInteger(uid) || uid <= 0) {
+        throw new TypeError('invalidateStudentLockoutCache requires a positive integer uid.');
+    }
+    invalidateLockoutCache(domainId, uid);
+    return lockoutCacheGeneration;
+}
+
 export function readLockoutCache(domainId: string, uid: number): LockoutCacheEntry | null {
     const key = cacheKey(domainId, uid);
     const e = lockoutCache.get(key);

@@ -1050,4 +1050,301 @@ describe('P2.9 file-collect lockout isolation', () => {
             expect(relaunch.context.session.sessionId).to.equal(undefined);
         }
     });
+
+    it('applies personal browser unlock D + B per student without delaying peers (LINK.1 A06 / A07 / A19 / Q6)', async () => {
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0); // T = 10:00:00Z
+        const cid = new ObjectId();
+        const setConfig = createDraftConfig('exam');
+        setConfig.publication = 'published';
+        const roundsByKey = new Map<string, Array<Record<string, unknown>>>();
+
+        const roundDb = {
+            collection(name: string) {
+                if (name !== 'contest.rounds') throw new Error(`unexpected collection ${name}`);
+                return {
+                    find(filter: { domainId: string; tid: ObjectId; participantKey: string }) {
+                        const rows = roundsByKey.get(`${filter.domainId}:${filter.tid.toHexString()}:${filter.participantKey}`) || [];
+                        return { toArray: async () => rows };
+                    },
+                };
+            },
+        };
+        (lockout as any).setLockoutDbForTest(roundDb);
+        try {
+            contests.push({
+                _id: cid,
+                docId: cid,
+                domainId: 'system',
+                owner: 1,
+                title: '期末机考',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                rule: 'exam',
+                setConfig,
+                beginAt: new Date(base - 60 * 60_000),
+                endAt: new Date(base),
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: base - 90 * 60_000,
+                blockEnd: base + 10 * 60_000,
+                participantScopeMode: 'schools',
+                scopeMatches: true,
+            });
+            // Student A (uid 11): extended to 10:20 -> browser unlock 10:30
+            roundsByKey.set(`system:${cid.toHexString()}:u:11`, [
+                {
+                    roundNo: 1,
+                    state: 'open',
+                    startedAt: new Date(base - 55 * 60_000),
+                    baseDeadlineAt: new Date(base),
+                    effectiveDeadlineAt: new Date(base + 20 * 60_000),
+                    closedAt: null,
+                },
+            ]);
+            // Student B (uid 12): no extension (D = 10:00) -> browser unlock 10:10
+            roundsByKey.set(`system:${cid.toHexString()}:u:12`, [
+                {
+                    roundNo: 1,
+                    state: 'open',
+                    startedAt: new Date(base - 55 * 60_000),
+                    baseDeadlineAt: new Date(base),
+                    effectiveDeadlineAt: new Date(base),
+                    closedAt: null,
+                },
+            ]);
+            // Student C (uid 13): unextended, handed in early at 09:40 -> still locked until 10:10 (A07)
+            roundsByKey.set(`system:${cid.toHexString()}:u:13`, [
+                {
+                    roundNo: 1,
+                    state: 'closed',
+                    closeReason: 'student_hand_in',
+                    startedAt: new Date(base - 55 * 60_000),
+                    baseDeadlineAt: new Date(base),
+                    effectiveDeadlineAt: new Date(base),
+                    closedAt: new Date(base - 20 * 60_000),
+                },
+            ]);
+            // Student D (uid 14): round 1 extended to 10:20 (closed), round 2 retake has D = 10:00 -> uses latest round (10:10, Q20)
+            roundsByKey.set(`system:${cid.toHexString()}:u:14`, [
+                {
+                    roundNo: 1,
+                    state: 'closed',
+                    closeReason: 'student_hand_in',
+                    startedAt: new Date(base - 55 * 60_000),
+                    baseDeadlineAt: new Date(base),
+                    effectiveDeadlineAt: new Date(base + 20 * 60_000),
+                    closedAt: new Date(base - 30 * 60_000),
+                },
+                {
+                    roundNo: 2,
+                    state: 'open',
+                    startedAt: new Date(base - 25 * 60_000),
+                    baseDeadlineAt: new Date(base),
+                    effectiveDeadlineAt: new Date(base),
+                    closedAt: null,
+                },
+            ]);
+
+            // 10:05: everyone locked, with personal blockEnd
+            clockNow = base + 5 * 60_000;
+            lockout.invalidateLockoutCache('system');
+            expect((await lockout.getBrowserLockoutDecision('system', 11))?.blockEnd).to.equal(base + 30 * 60_000);
+            expect((await lockout.getBrowserLockoutDecision('system', 12))?.blockEnd).to.equal(base + 10 * 60_000);
+            expect((await lockout.getBrowserLockoutDecision('system', 13))?.blockEnd).to.equal(base + 10 * 60_000);
+            expect((await lockout.getBrowserLockoutDecision('system', 14))?.blockEnd).to.equal(base + 10 * 60_000);
+
+            // 10:10: B, C, D unlock; A MUST remain locked until 10:30
+            clockNow = base + 10 * 60_000;
+            expect(await lockout.getBrowserLockoutDecision('system', 12)).to.equal(null);
+            expect(await lockout.getBrowserLockoutDecision('system', 13)).to.equal(null);
+            expect(await lockout.getBrowserLockoutDecision('system', 14)).to.equal(null);
+            expect((await lockout.getBrowserLockoutDecision('system', 11))?.blockEnd).to.equal(base + 30 * 60_000);
+
+            // 10:29:59: A still locked
+            clockNow = base + 30 * 60_000 - 1000;
+            expect((await lockout.getBrowserLockoutDecision('system', 11))?.blockEnd).to.equal(base + 30 * 60_000);
+
+            // 10:30:00: A unlocks
+            clockNow = base + 30 * 60_000;
+            expect(await lockout.getBrowserLockoutDecision('system', 11)).to.equal(null);
+
+            // Explicit B = 0 preserves 0 minutes (not default 30m)
+            contests[0].clientLoginBlockAfterMinutes = 0;
+            contests[0].blockEnd = base;
+            clockNow = base + 20 * 60_000 - 1000;
+            lockout.invalidateLockoutCache('system');
+            expect((await lockout.getBrowserLockoutDecision('system', 11))?.blockEnd).to.equal(base + 20 * 60_000);
+            expect(await lockout.getBrowserLockoutDecision('system', 12)).to.equal(null);
+            clockNow = base + 20 * 60_000;
+            expect(await lockout.getBrowserLockoutDecision('system', 11)).to.equal(null);
+        } finally {
+            (lockout as any).setLockoutDbForTest(null);
+        }
+    });
+
+    it('keeps simultaneous client_required contests isolated so unlocking A never bypasses B (LINK.1 X14)', async () => {
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0);
+        const cidA = new ObjectId();
+        const cidB = new ObjectId();
+        const setConfig = createDraftConfig('exam');
+        setConfig.publication = 'published';
+        const roundsByKey = new Map<string, Array<Record<string, unknown>>>();
+        const roundDb = {
+            collection(name: string) {
+                if (name !== 'contest.rounds') throw new Error(`unexpected collection ${name}`);
+                return {
+                    find(filter: { domainId: string; tid: ObjectId; participantKey: string }) {
+                        const rows = roundsByKey.get(`${filter.domainId}:${filter.tid.toHexString()}:${filter.participantKey}`) || [];
+                        return { toArray: async () => rows };
+                    },
+                };
+            },
+        };
+        (lockout as any).setLockoutDbForTest(roundDb);
+        try {
+            contests.push(
+                {
+                    _id: cidA,
+                    docId: cidA,
+                    domainId: 'system',
+                    owner: 1,
+                    title: 'A 场',
+                    entryMode: 'client_required',
+                    vigilEnabled: true,
+                    rule: 'exam',
+                    setConfig,
+                    beginAt: new Date(base - 60 * 60_000),
+                    endAt: new Date(base),
+                    clientLoginBlockBeforeMinutes: 30,
+                    clientLoginBlockAfterMinutes: 10,
+                    blockStart: base - 90 * 60_000,
+                    blockEnd: base + 10 * 60_000,
+                    participantScopeMode: 'schools',
+                    scopeMatches: true,
+                },
+                {
+                    _id: cidB,
+                    docId: cidB,
+                    domainId: 'system',
+                    owner: 1,
+                    title: 'B 场',
+                    entryMode: 'client_required',
+                    vigilEnabled: true,
+                    rule: 'exam',
+                    setConfig,
+                    beginAt: new Date(base - 30 * 60_000),
+                    endAt: new Date(base + 40 * 60_000),
+                    clientLoginBlockBeforeMinutes: 30,
+                    clientLoginBlockAfterMinutes: 10,
+                    blockStart: base - 60 * 60_000,
+                    blockEnd: base + 50 * 60_000,
+                    participantScopeMode: 'schools',
+                    scopeMatches: true,
+                },
+            );
+            // Student A (uid 21): extended on A to 10:20 (unlock 10:30), normal on B (unlock 10:50)
+            roundsByKey.set(`system:${cidA.toHexString()}:u:21`, [
+                {
+                    roundNo: 1,
+                    state: 'open',
+                    startedAt: new Date(base - 50 * 60_000),
+                    baseDeadlineAt: new Date(base),
+                    effectiveDeadlineAt: new Date(base + 20 * 60_000),
+                    closedAt: null,
+                },
+            ]);
+            // At 10:15: student 22 (unextended on A, unlocked on A at 10:10) MUST still be locked by B (10:50).
+            clockNow = base + 15 * 60_000;
+            lockout.invalidateLockoutCache('system');
+            const peerDecision = await lockout.getBrowserLockoutDecision('system', 22);
+            expect(peerDecision?.contestId).to.equal(cidB.toHexString());
+            expect(peerDecision?.blockEnd).to.equal(base + 50 * 60_000);
+
+            // At 10:15: student 21 gets soonest lock A (10:30).
+            const extendedDecision = await lockout.getBrowserLockoutDecision('system', 21);
+            expect(extendedDecision?.contestId).to.equal(cidA.toHexString());
+            expect(extendedDecision?.blockEnd).to.equal(base + 30 * 60_000);
+
+            // At 10:30: A unlocks for student 21, cache expires at 10:30, MUST immediately switch to B (10:50).
+            clockNow = base + 30 * 60_000;
+            const afterAUnlocks = await lockout.getBrowserLockoutDecision('system', 21);
+            expect(afterAUnlocks?.contestId).to.equal(cidB.toHexString());
+            expect(afterAUnlocks?.blockEnd).to.equal(base + 50 * 60_000);
+        } finally {
+            (lockout as any).setLockoutDbForTest(null);
+        }
+    });
+
+    it('prevents a stale concurrent read from repopulating lockout cache after a personal deadline reduction (LINK.1 X14)', async () => {
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0);
+        const cid = new ObjectId();
+        let personalDeadline = new Date(base + 20 * 60_000);
+        clockNow = base + 15 * 60_000;
+        contests.push({
+            _id: cid,
+            docId: cid,
+            domainId: 'system',
+            owner: 1,
+            title: '旧版个人限时考试',
+            entryMode: 'client_required',
+            vigilEnabled: true,
+            rule: 'exam',
+            beginAt: new Date(base - 60 * 60_000),
+            endAt: new Date(base),
+            clientLoginBlockBeforeMinutes: 30,
+            clientLoginBlockAfterMinutes: 10,
+            blockStart: base - 90 * 60_000,
+            blockEnd: base + 10 * 60_000,
+        });
+        attended.add(`${cid.toHexString()}:31`);
+        const origGetStatus = contestModel.getStatus;
+        let releaseRead!: () => void;
+        let enteredRead!: () => void;
+        const readEntered = new Promise<void>((done) => {
+            enteredRead = done;
+        });
+        const readGate = new Promise<void>((done) => {
+            releaseRead = done;
+        });
+        let firstCall = true;
+        contestModel.getStatus = async (_domainId: string, tid: ObjectId, uid: number) => {
+            if (uid === 31 && tid.equals(cid)) {
+                const snap = personalDeadline;
+                if (firstCall) {
+                    firstCall = false;
+                    enteredRead();
+                    await readGate;
+                }
+                return {
+                    attend: 1,
+                    startAt: new Date(base - 55 * 60_000),
+                    effectiveDeadlineAt: snap,
+                } as any;
+            }
+            return origGetStatus(_domainId, tid, uid);
+        };
+        try {
+            lockout.invalidateLockoutCache('system', 31);
+            const inFlight = lockout.getBrowserLockoutDecision('system', 31);
+            const entered = await Promise.race([
+                readEntered.then(() => true),
+                inFlight.then(() => false),
+            ]);
+            if (!entered) {
+                releaseRead();
+                throw new Error('getBrowserLockoutDecision pruned extended contest before consulting personal deadline status');
+            }
+            // Teacher reduces personal deadline back to T = 10:00 and invalidates cache while inFlight is suspended
+            personalDeadline = new Date(base);
+            lockout.invalidateLockoutCache('system', 31);
+            releaseRead();
+
+            // Retry inside getBrowserLockoutDecision re-reads fresh state (unlocked at 10:15) and never caches stale lock.
+            expect(await inFlight).to.equal(null);
+            expect(await lockout.getBrowserLockoutDecision('system', 31)).to.equal(null);
+        } finally {
+            releaseRead();
+            contestModel.getStatus = origGetStatus;
+        }
+    });
 });

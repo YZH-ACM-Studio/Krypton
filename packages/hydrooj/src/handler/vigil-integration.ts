@@ -11,6 +11,20 @@
  *   - UserModel.create (temporary user creation)
  *   - vigil-bridge.verifyAccessTokenWithVigil (outbound)
  */
+import {
+    effectiveRoundDeadline,
+    examAttemptsUsed,
+    examPaperBasePersonalEnd,
+    examPaperCloseReason,
+    examPaperPersonalEnd,
+    findLatestOpenedRound,
+    formalSetEnd,
+    isExamPaperFinalized,
+    isExamPaperStarted,
+    resolveRoundCloseReason,
+    roundPersonalEnd,
+    storedSetConfigOrNull,
+} from '@hydrooj/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { escape, escapeRegExp } from 'lodash';
 import { type Collection, ObjectId } from 'mongodb';
@@ -33,9 +47,18 @@ import {
     ValidationError,
     type VigilClientSessionDoc,
 } from 'hydrooj';
+import {
+    effectiveStudentLockoutWindow,
+    type LockoutRoundRecord,
+} from '../lib/contest-lockout';
+import {
+    resolveTeachCapabilitiesForContestDoc,
+    teachTypeForContestDoc,
+} from '../lib/teach-permissions';
 import * as contestModel from '../model/contest';
 import * as contestTeam from '../model/contest-team';
 import * as document from '../model/document';
+import { getParticipantControl, type ExamControlVigilSyncRecord } from '../model/exam-control';
 import { buildVigilContestRoleResolution, type VigilContestRoleResolution } from '../model/vigil-contest-role';
 import system from '../model/system';
 import db from '../service/db';
@@ -46,6 +69,7 @@ import {
     executeRecordingDelete,
     parseVigilExamNetworkProjection,
     previewRecordingDelete,
+    syncStudentPersonalDeadlineOnVigil,
     type VerifiedVigilSession,
     verifyAccessTokenWithVigil,
     vigilProtocolLocalizedMessage,
@@ -76,6 +100,316 @@ function vigilMediaFields(tdoc: any) {
         cameraEnabled: tdoc?.cameraEnabled !== false,
         screenshotJitterMs: tdoc?.screenshotJitterMs ?? 30000,
         processWhitelist,
+    };
+}
+
+export interface VigilStudentControlSyncProjection {
+    syncStatus: 'not_required' | 'synced' | 'pending' | 'failed';
+    stage: 'not_required' | 'synced' | 'session_mismatch' | 'vigil_sync_failed';
+    expectedControlVersion: number;
+    sessionId: string | null;
+    machineId: string | null;
+    clientConfirmed: false;
+    deliveryState: 'session_updated' | 'no_active_session_cached' | 'stale_ignored' | null;
+    conflictDetail: string | null;
+    errorReason: string | null;
+    httpStatus: number | null;
+    updatedAt: string;
+}
+
+export interface VigilStudentControlProjection {
+    contestId: string;
+    domainId: string;
+    uid: number;
+    effectiveDeadlineAt: string | null;
+    baseDeadlineAt: string | null;
+    contestEndAt: string | null;
+    browserUnlockAt: string | null;
+    paused: boolean;
+    controlVersion: number;
+    roundNo: number | null;
+    roundState: 'open' | 'closed' | null;
+    closeReason: string | null;
+    entryStage: string;
+    clientFinished: boolean;
+    seatLabel: string | null;
+    classroomName: string | null;
+    sourceSeatId: string | null;
+    canEnterAfterContestEnd: boolean;
+    vigilSync: VigilStudentControlSyncProjection | null;
+}
+
+function invalidateVigilLockoutForUser(domainId: string, uid: number): void {
+    const guard = (global as {
+        Hydro?: { model?: { vigilguard?: { invalidateLockoutCache?: (d?: string, u?: number) => void } } };
+    }).Hydro?.model?.vigilguard;
+    guard?.invalidateLockoutCache?.(domainId, uid);
+}
+
+function contestSupportsExamAnswerControl(tdoc: any): boolean {
+    if (!tdoc) return false;
+    const participationMode = typeof contestModel.getParticipationMode === 'function'
+        ? contestModel.getParticipationMode(tdoc)
+        : (tdoc.participationMode || 'individual');
+    if (participationMode === 'team') return false;
+    if (tdoc.rule === 'practice') return false;
+    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return false;
+    const config = storedSetConfigOrNull(tdoc);
+    if (config) return config.publication === 'published';
+    return tdoc.rule === 'exam';
+}
+
+async function loadOptionalRoundsForUser(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+): Promise<Array<LockoutRoundRecord & { state?: 'open' | 'closed'; closeReason?: string | null; closedAt?: Date | null }>> {
+    const coll = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('contest.rounds') as {
+        find?: (query: Record<string, unknown>) => { toArray?: () => Promise<unknown[]> };
+    } | undefined;
+    if (!coll || typeof coll.find !== 'function') return [];
+    const cursor = coll.find({ domainId, tid, participantKey: `u:${uid}` });
+    if (!cursor || typeof cursor.toArray !== 'function') return [];
+    return (await cursor.toArray()) as Array<
+        LockoutRoundRecord & { state?: 'open' | 'closed'; closeReason?: string | null; closedAt?: Date | null }
+    >;
+}
+
+async function tryLoadPublishedSeatRoster(
+    domainId: string,
+    tid: ObjectId,
+): Promise<import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null> {
+    const eventsColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('exam.events') as {
+        find?: unknown;
+    } | undefined;
+    if (!eventsColl || typeof eventsColl.find !== 'function') return null;
+    const resolverPath = require.resolve('../model/exam-roster-resolver');
+    const isHydroBooted = Boolean((globalThis as { Hydro?: { ui?: unknown } }).Hydro?.ui);
+    if (!isHydroBooted && !require.cache[resolverPath]) return null;
+    try {
+        const resolver = require('../model/exam-roster-resolver') as typeof import('../model/exam-roster-resolver');
+        if (typeof resolver?.resolvePublishedExamSeatRosterForContest !== 'function') return null;
+        return await resolver.resolvePublishedExamSeatRosterForContest(domainId, tid);
+    } catch (error) {
+        const name = error instanceof Error ? error.name : '';
+        if (name === 'ExamSeatPlanError' || error instanceof ReferenceError) return null;
+        throw error;
+    }
+}
+
+async function resolveSeatInfoForStudent(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+    options: {
+        machineId?: string;
+        seatRoster?: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null;
+    } = {},
+): Promise<{ seatLabel: string | null; classroomName: string | null; sourceSeatId: string | null }> {
+    const roster = options.seatRoster !== undefined
+        ? options.seatRoster
+        : await tryLoadPublishedSeatRoster(domainId, tid);
+    if (roster?.status === 'published') {
+        const matched = roster.entries.find((entry) => entry.uid === uid);
+        if (matched) {
+            return {
+                seatLabel: matched.seatLabel || matched.sourceSeatId || null,
+                classroomName: matched.classroomName || null,
+                sourceSeatId: matched.sourceSeatId || null,
+            };
+        }
+    }
+    const machineId = options.machineId?.trim();
+    if (machineId) {
+        const bindingsColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('endpoint.seatBindings') as {
+            findOne?: (query: Record<string, unknown>) => Promise<{ sourceSeatId?: string } | null>;
+        } | undefined;
+        if (bindingsColl && typeof bindingsColl.findOne === 'function') {
+            const binding = await bindingsColl.findOne({ domainId, endpointId: machineId, status: 'active' });
+            if (binding && typeof binding.sourceSeatId === 'string' && binding.sourceSeatId.trim()) {
+                return {
+                    seatLabel: binding.sourceSeatId.trim(),
+                    classroomName: null,
+                    sourceSeatId: binding.sourceSeatId.trim(),
+                };
+            }
+        }
+    }
+    return { seatLabel: null, classroomName: null, sourceSeatId: null };
+}
+
+async function loadOptionalParticipantControl(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+): Promise<{
+    firstEnteredAt: Date | null;
+    paused: boolean;
+    controlVersion: number;
+    vigilSync: ExamControlVigilSyncRecord | null;
+}> {
+    const ctrl = await getParticipantControl(domainId, tid, uid);
+    return {
+        firstEnteredAt: ctrl.firstEnteredAt,
+        paused: ctrl.paused,
+        controlVersion: ctrl.controlVersion,
+        vigilSync: ctrl.vigilSync ?? null,
+    };
+}
+
+function serializeVigilSync(record: ExamControlVigilSyncRecord | null): VigilStudentControlSyncProjection | null {
+    if (!record) return null;
+    return {
+        syncStatus: record.syncStatus,
+        stage: record.stage,
+        expectedControlVersion: record.expectedControlVersion,
+        sessionId: record.sessionId ?? null,
+        machineId: record.machineId ?? null,
+        clientConfirmed: false,
+        deliveryState: record.deliveryState ?? null,
+        conflictDetail: record.conflictDetail ?? null,
+        errorReason: record.errorReason ?? null,
+        httpStatus: record.httpStatus ?? null,
+        updatedAt: record.updatedAt instanceof Date ? record.updatedAt.toISOString() : String(record.updatedAt),
+    };
+}
+
+export async function resolveVigilStudentControlProjection(
+    domainId: string,
+    tdoc: any,
+    uid: number,
+    options: {
+        now?: Date;
+        preloadedStatus?: Record<string, unknown> | null;
+        machineId?: string;
+        seatRoster?: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null;
+    } = {},
+): Promise<VigilStudentControlProjection> {
+    const now = options.now ?? new Date();
+    const tid = tdoc.docId instanceof ObjectId ? tdoc.docId : new ObjectId(String(tdoc.docId));
+    const resolvedDomainId = tdoc.domainId || domainId || 'system';
+    const contestEndAtDate = tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())
+        ? tdoc.endAt
+        : null;
+    const config = storedSetConfigOrNull(tdoc);
+    const formalEnd = contestEndAtDate
+        ? (config
+            ? formalSetEnd(config.settings.late, contestEndAtDate)
+            : (tdoc.legacyDeadline ? formalSetEnd(tdoc.legacyDeadline.late, contestEndAtDate) : contestEndAtDate))
+        : null;
+
+    const statusDoc = options.preloadedStatus !== undefined
+        ? options.preloadedStatus
+        : (typeof contestModel.getStatus === 'function'
+            ? ((await contestModel.getStatus(resolvedDomainId, tid, uid)) as Record<string, unknown> | null)
+            : null);
+    const clientFinished = typeof contestModel.isClientFinished === 'function'
+        ? contestModel.isClientFinished(statusDoc as any)
+        : Boolean(statusDoc?.clientFinishedAt);
+
+    const [control, seat] = await Promise.all([
+        loadOptionalParticipantControl(resolvedDomainId, tid, uid),
+        resolveSeatInfoForStudent(resolvedDomainId, tid, uid, {
+            machineId: options.machineId,
+            seatRoster: options.seatRoster,
+        }),
+    ]);
+
+    let baseDeadline: Date | null = formalEnd;
+    let effectiveDeadline: Date | null = formalEnd;
+    let roundNo: number | null = null;
+    let roundState: 'open' | 'closed' | null = null;
+    let closeReason: string | null = null;
+
+    if (config && formalEnd) {
+        const rounds = await loadOptionalRoundsForUser(resolvedDomainId, tid, uid);
+        const latest = findLatestOpenedRound(rounds);
+        if (latest) {
+            roundNo = latest.roundNo;
+            baseDeadline = latest.baseDeadlineAt instanceof Date && !Number.isNaN(latest.baseDeadlineAt.getTime())
+                ? new Date(latest.baseDeadlineAt.getTime())
+                : roundPersonalEnd(config.settings, formalEnd, latest.startedAt);
+            effectiveDeadline = effectiveRoundDeadline(baseDeadline, latest.effectiveDeadlineAt);
+            if (latest.state === 'closed') {
+                roundState = 'closed';
+                closeReason = resolveRoundCloseReason(latest.closeReason as any);
+            } else if (now.getTime() >= effectiveDeadline.getTime()) {
+                roundState = 'closed';
+                closeReason = 'timeout';
+            } else {
+                roundState = 'open';
+                closeReason = null;
+            }
+        }
+    } else if (tdoc.rule === 'exam' && formalEnd && statusDoc) {
+        const formalDoc = { ...tdoc, endAt: formalEnd };
+        const started = isExamPaperStarted(statusDoc);
+        const hasOverride = statusDoc.effectiveDeadlineAt instanceof Date
+            && !Number.isNaN((statusDoc.effectiveDeadlineAt as Date).getTime());
+        if (started || hasOverride) {
+            const finalized = isExamPaperFinalized(statusDoc);
+            const used = examAttemptsUsed(statusDoc);
+            roundNo = started ? (finalized ? Math.max(1, used) : used + 1) : null;
+            baseDeadline = examPaperBasePersonalEnd(formalDoc, statusDoc);
+            effectiveDeadline = examPaperPersonalEnd(formalDoc, statusDoc);
+            if (finalized) {
+                roundState = 'closed';
+                closeReason = examPaperCloseReason(statusDoc);
+            } else if (now.getTime() >= effectiveDeadline.getTime()) {
+                roundState = 'closed';
+                closeReason = 'timeout';
+            } else {
+                roundState = 'open';
+                closeReason = null;
+            }
+        }
+    }
+
+    let browserUnlockAt: string | null = null;
+    if (
+        tdoc.entryMode === 'client_required'
+        && tdoc.beginAt instanceof Date
+        && !Number.isNaN(tdoc.beginAt.getTime())
+        && contestEndAtDate
+        && tdoc.beginAt < contestEndAtDate
+    ) {
+        const win = effectiveStudentLockoutWindow(tdoc, effectiveDeadline);
+        browserUnlockAt = win ? win.blockEnd.toISOString() : null;
+    }
+
+    const entryStage = roundState === 'open'
+        ? 'answering'
+        : roundState === 'closed'
+            ? 'closed'
+            : (control.firstEnteredAt ? 'waiting' : 'not_entered');
+
+    const canEnterAfterContestEnd = Boolean(
+        !clientFinished
+        && effectiveDeadline !== null
+        && now.getTime() < effectiveDeadline.getTime()
+        && (roundState === 'open' || (roundState === null && contestEndAtDate !== null && now.getTime() < contestEndAtDate.getTime())),
+    );
+
+    return {
+        contestId: tid.toHexString(),
+        domainId: resolvedDomainId,
+        uid,
+        effectiveDeadlineAt: effectiveDeadline ? effectiveDeadline.toISOString() : null,
+        baseDeadlineAt: baseDeadline ? baseDeadline.toISOString() : null,
+        contestEndAt: contestEndAtDate ? contestEndAtDate.toISOString() : null,
+        browserUnlockAt,
+        paused: control.paused,
+        controlVersion: control.controlVersion,
+        roundNo,
+        roundState,
+        closeReason,
+        entryStage,
+        clientFinished,
+        seatLabel: seat.seatLabel,
+        classroomName: seat.classroomName,
+        sourceSeatId: seat.sourceSeatId,
+        canEnterAfterContestEnd,
+        vigilSync: serializeVigilSync(control.vigilSync),
     };
 }
 
@@ -383,24 +717,66 @@ class VigilLookupStudentHandler extends VigilApiHandler {
         // any-rule client-required contests (DESIGN §5.1). Each entry now
         // includes the `rule` so the Qt Client can render different
         // workspace templates (paper for `exam`; scoreboard for `acm`).
-        let eligibleContests: any[] = [];
-        if (result.found && result.eligibleContestIds.length > 0) {
-            const tdocs = await db
-                .collection('document')
-                .find({ docType: document.TYPE_CONTEST, docId: { $in: result.eligibleContestIds }, vigilEnabled: true })
-                .toArray();
-            eligibleContests = tdocs
-                // Only contests that opted into Vigil (or are legacy
-                // exam contests, which the v1 vigilguard migration
-                // back-fills to vigilEnabled=true).
-                .filter((t: any) => t.vigilEnabled === true)
-                .map((t: any) => ({
+        const eligibleContests: any[] = [];
+        if (result.found && result.userId) {
+            const now = new Date();
+            const matchedDomainId = result.domainId || resolvedDomainId;
+            const requestedCid = contestId || ojContestId || tid;
+            const seenIds = new Set<string>();
+            const candidateDocs: any[] = [];
+
+            if (result.eligibleContestIds.length > 0) {
+                const tdocs = await db
+                    .collection('document')
+                    .find({ docType: document.TYPE_CONTEST, docId: { $in: result.eligibleContestIds }, vigilEnabled: true })
+                    .toArray();
+                for (const t of tdocs) {
+                    if (t.vigilEnabled !== true) continue;
+                    const hex = String(t.docId);
+                    if (seenIds.has(hex)) continue;
+                    seenIds.add(hex);
+                    candidateDocs.push({ tdoc: t, fromExtensionScan: false });
+                }
+            }
+
+            // Q3 / A03 / X14: Discover post-T Vigil contests where this specific student
+            // holds an active personal deadline extension (`now < effectiveDeadlineAt`) so
+            // they can re-login into a fresh session without altering global `contest.endAt`.
+            const postEndFilter: Record<string, unknown> = {
+                domainId: matchedDomainId,
+                docType: document.TYPE_CONTEST,
+                vigilEnabled: true,
+                endAt: { $lt: now, $gte: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000) },
+            };
+            if (requestedCid && ObjectId.isValid(requestedCid)) {
+                postEndFilter.docId = new ObjectId(requestedCid);
+            }
+            const postEndDocs = await db.collection('document').find(postEndFilter).toArray();
+            for (const t of postEndDocs) {
+                if (t.vigilEnabled !== true) continue;
+                const hex = String(t.docId);
+                if (seenIds.has(hex)) continue;
+                if (!contestSupportsExamAnswerControl(t)) continue;
+                seenIds.add(hex);
+                candidateDocs.push({ tdoc: t, fromExtensionScan: true });
+            }
+
+            for (const { tdoc: t, fromExtensionScan } of candidateDocs) {
+                const studentControl = await resolveVigilStudentControlProjection(
+                    t.domainId || matchedDomainId,
+                    t,
+                    result.userId,
+                    { now },
+                );
+                if (fromExtensionScan && !studentControl.canEnterAfterContestEnd) continue;
+                eligibleContests.push({
                     ojContestId: t.docId.toString(),
                     ojDomainId: t.domainId,
                     title: t.title,
                     rule: t.rule,
                     entryMode: t.entryMode || 'open',
                     beginAt: t.beginAt,
+                    // Preserve global contest endAt (T); personal deadline lives in studentControl / personalEndAt.
                     endAt: t.endAt,
                     approvalMode: t.approvalMode || 'strict',
                     lockdownMode: !!t.lockdownMode,
@@ -411,7 +787,16 @@ class VigilLookupStudentHandler extends VigilApiHandler {
                     clientLoginBlockBeforeMinutes: t.clientLoginBlockBeforeMinutes ?? 60,
                     clientLoginBlockAfterMinutes: t.clientLoginBlockAfterMinutes ?? 30,
                     ...vigilMediaFields(t),
-                }));
+                    personalEndAt: studentControl.effectiveDeadlineAt,
+                    baseDeadlineAt: studentControl.baseDeadlineAt,
+                    paused: studentControl.paused,
+                    controlVersion: studentControl.controlVersion,
+                    roundNo: studentControl.roundNo,
+                    closeReason: studentControl.closeReason,
+                    seatLabel: studentControl.seatLabel,
+                    studentControl,
+                });
+            }
         }
         this.response.body = {
             found: result.found,
@@ -476,7 +861,52 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
         } catch {
             /* best-effort */
         }
-        this.response.body = { ok: true, role };
+        const tdocForProjection = await contestModel.get(resolvedDomainId, new ObjectId(tid)).catch(() => null);
+        const studentControl = tdocForProjection
+            ? await resolveVigilStudentControlProjection(resolvedDomainId, tdocForProjection, ojUserId, { machineId })
+            : null;
+        this.response.body = { ok: true, role, ...(studentControl ? { studentControl } : {}) };
+    }
+}
+
+// ─── POST /api/vigil/student-control-state ────────────────────────────────
+
+class VigilStudentControlStateHandler extends VigilApiHandler {
+    @post('domainId', Types.String, true)
+    @param('contestId', Types.String)
+    @param('ojUserId', Types.Int)
+    @param('machineId', Types.String, true)
+    @post('targetDomainId', Types.String, true)
+    async post(
+        _args: any,
+        domainId: string | undefined,
+        contestId: string,
+        ojUserId: number,
+        machineId = '',
+        targetDomainId?: string,
+    ) {
+        if (!ObjectId.isValid(contestId) || !Number.isSafeInteger(ojUserId) || ojUserId <= 0) {
+            this.response.status = 400;
+            this.response.body = { error: 'invalid_student_control_query' };
+            return;
+        }
+        const resolvedDomainId = resolveVigilTargetDomain(this, domainId, targetDomainId, _args?.domainId || 'system');
+        const tid = new ObjectId(contestId);
+        const tdoc: any =
+            (await contestModel.get(resolvedDomainId, tid).catch(() => null))
+            || (await db.collection('document').findOne({ docType: document.TYPE_CONTEST, docId: tid }));
+        if (!tdoc) {
+            this.response.status = 404;
+            this.response.body = { error: 'contest_not_found' };
+            return;
+        }
+        const studentControl = await resolveVigilStudentControlProjection(
+            tdoc.domainId || resolvedDomainId,
+            tdoc,
+            ojUserId,
+            { machineId },
+        );
+        this.response.body = { ok: true, studentControl };
     }
 }
 
@@ -573,6 +1003,8 @@ class VigilStudentFinishHandler extends VigilApiHandler {
         }
 
         const deletedLocalClientSessions = await deleteLocalClientSession(sessionId);
+        invalidateVigilLockoutForUser(domainId, ojUserId);
+        const studentControl = await resolveVigilStudentControlProjection(domainId, tdoc, ojUserId, { machineId });
         await OplogModel.log(this as any, 'vigil.student_finish', {
             sessionId,
             ojUserId,
@@ -590,6 +1022,7 @@ class VigilStudentFinishHandler extends VigilApiHandler {
             count: rids.length,
             rule: tdoc.rule,
             deletedLocalClientSessions,
+            studentControl,
         };
     }
 }
@@ -614,14 +1047,17 @@ class VigilResetStudentFinishHandler extends VigilApiHandler {
             this.response.body = { error: 'contest_not_found' };
             return;
         }
-        await contestModel.clearClientFinished(tdoc.domainId || 'system', tid, ojUserId);
+        const domainId = tdoc.domainId || 'system';
+        await contestModel.clearClientFinished(domainId, tid, ojUserId);
+        invalidateVigilLockoutForUser(domainId, ojUserId);
+        const studentControl = await resolveVigilStudentControlProjection(domainId, tdoc, ojUserId);
         await OplogModel.log(this as any, 'vigil.student_finish_reset', {
             sessionId,
             ojUserId,
             ojContestId,
             proctorOjUserId,
         });
-        this.response.body = { ok: true };
+        this.response.body = { ok: true, studentControl };
     }
 }
 
@@ -672,7 +1108,8 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         }
 
         nextStage('status');
-        if (contestModel.isClientRequired(tdoc) && contestModel.isClientFinished(await contestModel.getStatus(domainId, tid, uid))) {
+        const statusDoc = (await contestModel.getStatus(domainId, tid, uid)) as Record<string, unknown> | null;
+        if (contestModel.isClientRequired(tdoc) && contestModel.isClientFinished(statusDoc as any)) {
             return entryFailure(403, 'student_finished', '已主动结束', '你已在客户端主动结束本场比赛/考试，不能再次进入。请联系监考老师重置主动结束状态。');
         }
         nextStage('attend');
@@ -685,9 +1122,46 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         handler.session.examSessionId = sessionId;
         handler.session.examContestId = contestId;
         handler.session.uid = uid;
+        const studentControl = await resolveVigilStudentControlProjection(domainId, tdoc, uid, {
+            preloadedStatus: statusDoc,
+            machineId: result.machineId,
+        });
+        const hasNonDefaultControl = Boolean(
+            studentControl.controlVersion > 0
+            || studentControl.paused
+            || studentControl.seatLabel !== null
+            || (
+                studentControl.effectiveDeadlineAt !== null
+                && tdoc.endAt instanceof Date
+                && Date.parse(studentControl.effectiveDeadlineAt) > tdoc.endAt.getTime()
+            ),
+        );
+        if (hasNonDefaultControl && tdoc.vigilEnabled) {
+            await syncStudentPersonalDeadlineOnVigil({
+                domainId,
+                contestId,
+                ojUserId: uid,
+                expectedSessionId: sessionId,
+                effectiveDeadlineAt: studentControl.effectiveDeadlineAt,
+                baseDeadlineAt: studentControl.baseDeadlineAt,
+                paused: studentControl.paused,
+                controlVersion: studentControl.controlVersion,
+                roundNo: studentControl.roundNo,
+                closeReason: studentControl.closeReason,
+                seatLabel: studentControl.seatLabel,
+            }).catch((syncError) => {
+                void OplogModel.log(handler, 'vigilguard.personal_deadline_sync_warn', {
+                    sessionId,
+                    ojContestId: contestId,
+                    uid,
+                    controlVersion: studentControl.controlVersion,
+                    ...classifyVigilBridgeFailure(syncError),
+                });
+            });
+        }
         nextStage('redirect');
         logExamLaunch(handler.session, sid, result.clientVersion, phases);
-        return { ok: true as const, redirect: `/exam-mode/${contestId}`, role };
+        return { ok: true as const, redirect: `/exam-mode/${contestId}`, role, studentControl };
     } catch (error) {
         if (stage === 'role' && error instanceof UserFacingError && error.code < 500) {
             return entryFailure(403, 'role_resolution_failed', '无法确认比赛角色', '请联系考务确认比赛设置和参赛资格。');
@@ -1096,6 +1570,64 @@ class VigilAdminExamDetailHandler extends Handler {
     }
 }
 
+class VigilAdminExamStudentControlsHandler extends Handler {
+    async prepare() {
+        this.checkPriv(PRIV.PRIV_EDIT_SYSTEM);
+    }
+
+    @param('uids', Types.CommaSeperatedArray, true)
+    async get({ domainId, examId }: { domainId: string; examId: string }, uids: string[] = []) {
+        if (!ObjectId.isValid(examId)) {
+            this.response.status = 400;
+            this.response.body = { error: 'invalid_exam_id' };
+            return;
+        }
+        const tid = new ObjectId(examId);
+        const filter = { docType: document.TYPE_CONTEST, docId: tid };
+        const contest: any = (await document.coll.findOne({ ...filter, domainId })) ?? (await document.coll.findOne(filter));
+        if (!contest) {
+            this.response.status = 404;
+            this.response.body = { error: 'contest_not_found' };
+            return;
+        }
+        const contestDomainId = contest.domainId || domainId;
+        let canManageExamAnswers = false;
+        if (contestSupportsExamAnswerControl(contest)) {
+            const access = await resolveTeachCapabilitiesForContestDoc(contestDomainId, this.user, contest);
+            canManageExamAnswers = access.canManageExamAnswers;
+        }
+        const seatRoster = await tryLoadPublishedSeatRoster(contestDomainId, tid);
+        const requestedUids = new Set<number>(
+            (uids || [])
+                .map((raw) => Number(String(raw).trim()))
+                .filter((u) => Number.isSafeInteger(u) && u > 0),
+        );
+        if (requestedUids.size === 0 && seatRoster?.status === 'published') {
+            for (const entry of seatRoster.entries) requestedUids.add(entry.uid);
+        }
+        const byUid: Record<string, VigilStudentControlProjection> = {};
+        const now = new Date();
+        for (const uid of requestedUids) {
+            byUid[String(uid)] = await resolveVigilStudentControlProjection(contestDomainId, contest, uid, {
+                now,
+                seatRoster,
+            });
+        }
+        this.response.body = {
+            examId,
+            contestDomainId,
+            contestType: teachTypeForContestDoc(contest),
+            contestRule: contest.rule || null,
+            contestEndAt: contest.endAt instanceof Date ? contest.endAt.toISOString() : null,
+            entryMode: contest.entryMode || null,
+            clientLoginBlockAfterMinutes: contest.clientLoginBlockAfterMinutes ?? 30,
+            canManageExamAnswers,
+            seatRosterStatus: seatRoster?.status ?? 'none',
+            byUid,
+        };
+    }
+}
+
 /**
  * Bulk resolve Hydro contest titles for a list of contest ids. Used by the
  * vigil overview React page to render readable names on the exam cards /
@@ -1204,11 +1736,18 @@ export async function apply(ctx: Context) {
     );
     ctx.Route('admin_vigil_recordings_delete', '/api/admin/vigil/recordings/delete', VigilRecordingDeleteHandler, PRIV.PRIV_EDIT_SYSTEM);
     ctx.Route('admin_vigil_exam_detail', '/admin/vigil/exams/:examId', VigilAdminExamDetailHandler, PRIV.PRIV_EDIT_SYSTEM);
+    ctx.Route(
+        'admin_vigil_exam_student_controls',
+        '/api/admin/vigil/exams/:examId/student-controls',
+        VigilAdminExamStudentControlsHandler,
+        PRIV.PRIV_EDIT_SYSTEM,
+    );
     ctx.Route('admin_vigil_resolve_contests', '/api/admin/vigil/resolve-contests', VigilResolveContestsHandler, PRIV.PRIV_EDIT_SYSTEM);
     ctx.Route('vigil_lookup_student', '/api/vigil/lookup-student', VigilLookupStudentHandler);
     ctx.Route('vigil_resolve_contest_role', '/api/vigil/resolve-contest-role', VigilResolveContestRoleHandler);
     ctx.Route('vigil_notify_session_opened', '/api/vigil/notify-session-opened', VigilNotifySessionOpenedHandler);
     ctx.Route('vigil_notify_session_closed', '/api/vigil/notify-session-closed', VigilNotifySessionClosedHandler);
+    ctx.Route('vigil_student_control_state', '/api/vigil/student-control-state', VigilStudentControlStateHandler);
     ctx.Route('vigil_exam_network_projection', '/api/vigil/exam-network/projection', VigilExamNetworkProjectionHandler);
     ctx.Route('vigil_student_finish', '/api/vigil/student-finish', VigilStudentFinishHandler);
     ctx.Route('vigil_reset_student_finish', '/api/vigil/reset-student-finish', VigilResetStudentFinishHandler);

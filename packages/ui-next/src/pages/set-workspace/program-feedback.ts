@@ -4,9 +4,10 @@ import { scheduleClockTarget, type ExamServerClock } from '@/lib/exam-server-clo
 import { getJson } from '@/pages/teach/api';
 import { isContestPostPractice, parseFeedback, type SetWorkspace, type WsItem } from './model';
 
-/** The timer only requests a new decision. Visibility still comes from the participant's current round. */
+/** The timer asks the server for a new visibility decision. */
 export function useProgramFeedback(ws: SetWorkspace, initial: WsItem, clock?: ExamServerClock) {
   const [checked, setChecked] = useState<WsItem['feedback']>();
+  const [recordCheckAt, setRecordCheckAt] = useState<string>();
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
   const pending = useRef<AbortController | null>(null);
@@ -14,8 +15,10 @@ export function useProgramFeedback(ws: SetWorkspace, initial: WsItem, clock?: Ex
   const { pid, feedbackRefreshAt, feedbackOnRelease } = item;
   const url = ws.urls.draftList;
   const roundId = ws.officialRound?.id;
-  const active = ws.mode !== 'preview' && !ws.practice && !isContestPostPractice(ws)
-    && !!roundId && !!url && item.feedback?.details === false;
+  const formal = ws.mode !== 'preview' && !ws.practice && !isContestPostPractice(ws);
+  const active = formal && !!roundId && !!url && item.feedback?.details === false;
+  const legacyHomework = formal && ws.kind === 'homework' && ws.officialRound === undefined
+    && item.kind === 'program_fill' && !!feedbackRefreshAt;
 
   const refresh = useCallback(async () => {
     if (!active || !url || pending.current) return;
@@ -43,10 +46,15 @@ export function useProgramFeedback(ws: SetWorkspace, initial: WsItem, clock?: Ex
   }, [active, pid, roundId, url]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active && !legacyHomework) return;
     const check = () => { void refresh(); };
     if (feedbackRefreshAt && !clock) throw new TypeError('工作台缺少服务器时钟。');
     const stop = feedbackRefreshAt && clock && scheduleClockTarget(clock, Date.parse(feedbackRefreshAt), () => {
+      // Legacy homework has no round endpoint. Its record detail owns the hint decision.
+      if (legacyHomework) {
+        setRecordCheckAt(feedbackRefreshAt);
+        return;
+      }
       // A focus check started before the deadline can return a stale visibility decision.
       pending.current?.abort();
       pending.current = null;
@@ -62,6 +70,6 @@ export function useProgramFeedback(ws: SetWorkspace, initial: WsItem, clock?: Ex
       pending.current?.abort();
       pending.current = null;
     };
-  }, [active, clock, feedbackOnRelease, feedbackRefreshAt, refresh]);
-  return { item, checking, error, refresh: active && (feedbackOnRelease || checked || error) ? refresh : null };
+  }, [active, clock, feedbackOnRelease, feedbackRefreshAt, legacyHomework, refresh]);
+  return { item, recordCheckAt, checking, error, refresh: active && (feedbackOnRelease || checked || error) ? refresh : null };
 }

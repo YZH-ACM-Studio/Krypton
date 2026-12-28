@@ -258,6 +258,49 @@ function configFields(config: JudgeConfig): Record<string, unknown> {
   return obj;
 }
 
+// js-yaml's default schema also resolves timestamps and numbers outside the editor's YAML 1.2 core schema.
+const timestamp = /^\d{4}-(?:\d{2}-\d{2}|\d\d?-\d\d?(?:[Tt]|[ \t]+)\d\d?:\d{2}:\d{2}(?:\.\d*)?(?:[ \t]*(?:Z|[+-]\d\d?(?::\d{2})?))?)$/;
+const decimal = /^(?:[+-]?\d[\d_]*(?:\.[\d_]*)?|\.[\d_]+)(?:[eE][+-]?\d+)?$/;
+const baseInteger = /^[+-]?0(?:b[01_]+|o[0-7_]+|x[\da-fA-F_]+)$/;
+
+function ambiguousCaseHints(doc: YAML.Document) {
+  const hints: YAML.Scalar[] = [];
+  function collect(cases: unknown) {
+    if (!YAML.isSeq(cases)) return;
+    for (const row of cases.items) {
+      if (!YAML.isMap(row)) continue;
+      const hint = row.get('hint', true);
+      if (!YAML.isScalar(hint) || hint.type !== YAML.Scalar.PLAIN || hint.tag || typeof hint.value !== 'string') continue;
+      const text = hint.value;
+      if (timestamp.test(text) || (!text.endsWith('_') && (decimal.test(text) || baseInteger.test(text)))) hints.push(hint);
+    }
+  }
+  collect(doc.get('cases'));
+  const subtasks = doc.get('subtasks');
+  if (YAML.isSeq(subtasks)) {
+    for (const subtask of subtasks.items) if (YAML.isMap(subtask)) collect(subtask.get('cases'));
+  }
+  return hints;
+}
+
+export function prepareJudgeConfigUpload(source: string): string {
+  const doc = YAML.parseDocument(source);
+  if (doc.errors.length) throw doc.errors[0];
+  // Raw YAML keeps its original spacing, comments, line endings and unedited fields.
+  const edits = ambiguousCaseHints(doc).map((hint) => {
+    if (!hint.range) throw new Error('无法定位测试点提示在评测配置中的位置。');
+    const [start, end] = hint.range;
+    return { start, end, text: JSON.stringify(hint.value) };
+  });
+  let offset = 0;
+  let result = '';
+  for (const { start, end, text } of edits.sort((a, b) => a.start - b.start)) {
+    result += source.slice(offset, start) + text;
+    offset = end;
+  }
+  return result + source.slice(offset);
+}
+
 export function serializeJudgeConfig(config: JudgeConfig, opts?: { preserveSource?: string }): string {
   const fields = configFields(config);
   if (!opts?.preserveSource?.trim()) {
@@ -273,6 +316,7 @@ export function serializeJudgeConfig(config: JudgeConfig, opts?: { preserveSourc
     if (Object.hasOwn(fields, key)) doc.set(key, fields[key]);
     else doc.delete(key);
   }
+  for (const hint of ambiguousCaseHints(doc)) hint.type = YAML.Scalar.QUOTE_DOUBLE;
   return doc.toString();
 }
 

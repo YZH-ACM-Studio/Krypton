@@ -537,7 +537,7 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
         assert.equal(calls.sent.length, 0);
     });
 
-    it('avoids duplicate contest.get, applyProjection, and template lookups for setConfig live batches', async () => {
+    it('checks the contest before and after each live batch and projects each list row once', async () => {
         const socket = makeSocket({ noTemplate: true });
 
         await socket.onRecordChange(makeRecord({ _id: new ObjectId(), pid: 7 }));
@@ -553,8 +553,9 @@ describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
 
         await socket.queueClear();
 
-        assert.equal(calls.contestGet, 1);
+        assert.equal(calls.contestGet, 2);
         assert.equal(calls.applyProjection, 3);
+        assert.equal(calls.canShowSelfRecordForUser, 2);
         assert.equal(calls.projectCurrentSetTdoc, 0);
         assert.equal(calls.userGetById, 0);
         assert.equal(calls.problemGet, 0);

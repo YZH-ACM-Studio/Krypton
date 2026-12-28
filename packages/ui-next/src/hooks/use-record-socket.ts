@@ -74,7 +74,7 @@ export function dispatchRecordSocketPayload(
   }
   if (msg?.rdoc) {
     onRdoc(msg.rdoc);
-    if ('testHints' in msg) onTestHints?.(msg.testHints);
+    onTestHints?.(msg.testHints);
     if ('recordScoreAction' in msg) onRecordScoreAction?.(msg.recordScoreAction || null, String(msg.rdoc._id || ''));
   }
 }

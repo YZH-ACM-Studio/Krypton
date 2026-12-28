@@ -85,6 +85,7 @@ import {
   CheckerType,
   ScoreMode,
   parseJudgeConfig,
+  prepareJudgeConfigUpload,
   serializeJudgeConfig,
   autoPair,
   classify,
@@ -279,7 +280,6 @@ export function ProblemConfigEditor({
   const handleSave = useCallback(async () => {
     if (readOnly || saving || errorCount) return;
     const savedVersion = editVersion.current;
-    const submittedYaml = currentYaml;
     const confirmation = await dataGuard.confirm('保存评测配置', 'files-upload');
     if (!confirmation) return;
     if (editVersion.current !== savedVersion) {
@@ -290,6 +290,7 @@ export function ProblemConfigEditor({
     setSaveError('');
     setSaveMsg(null);
     try {
+      const submittedYaml = prepareJudgeConfigUpload(currentYaml);
       const formData = new FormData();
       formData.append('operation', 'upload_file');
       formData.append('type', 'testdata');
@@ -304,6 +305,9 @@ export function ProblemConfigEditor({
       if (!res.ok) throw new Error(await readHydroResponseError(res, '保存失败'));
       await readProblemConfigUploadSuccess(res);
       setSavedYaml(submittedYaml);
+      if (editVersion.current === savedVersion && submittedYaml !== currentYaml) {
+        setDraft((draft) => ({ ...draft, yaml: submittedYaml }));
+      }
       setConfigOverwrittenFile(null);
       setSaveMsg(editVersion.current === savedVersion ? '已保存' : '提交时版本已保存，当前修改尚未保存');
       setTimeout(() => setSaveMsg(null), 1800);

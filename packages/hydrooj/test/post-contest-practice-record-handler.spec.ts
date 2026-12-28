@@ -4,12 +4,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
 import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS, type SetConfig } from '@hydrooj/common';
-import type { Tdoc } from '../src/interface';
+import { ValidationError } from '../src/error';
+import type { RecordDoc, Tdoc } from '../src/interface';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
 import { registerStudentDirectory } from '../src/service/student-directory';
 
 const Module = require('module');
-(global as any).Hydro ||= { model: {}, module: {} };
+(global as any).Hydro ||= { model: {}, module: {}, ui: {} };
 
 class TestPermissionError extends Error {
     name = 'PermissionError';
@@ -107,7 +108,10 @@ let validClient = false;
 let attended = true;
 let beforeProjection: (() => Promise<void>) | undefined;
 let beforeHintRead: (() => Promise<void>) | undefined;
+let beforeRecordRead: (() => Promise<void>) | undefined;
 let personalStart: Date | undefined;
+let viewerProblemStatus: number | undefined;
+const round = { _id: new ObjectId(), domainId: 'd', tid, participantKey: 'u:42', startedAt: beginAt, closedAt: null as Date | null };
 
 function delayNextProjection() {
     const started = Promise.withResolvers<void>();
@@ -145,13 +149,15 @@ const recordStub: any = {
     RECORD_PRETEST: new ObjectId('000000000000000000000000'),
     RECORD_GENERATE: new ObjectId('000000000000000000000001'),
     RECORD_VERIFY: new ObjectId('000000000000000000000002'),
-    PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'contestTeamId', 'hackTarget', 'status', 'files', 'scoreCancellation'],
+    PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'contestTeamId', 'setRoundId', 'hackTarget', 'status', 'files', 'scoreCancellation'],
     getMulti(_domainId: string, query: any) {
         calls.recordQueries.push(query);
         return cursor([currentRecord]);
     },
     async get() {
-        return currentRecord;
+        const snapshot = currentRecord;
+        await beforeRecordRead?.();
+        return snapshot;
     },
     collHistory: {
         find() {
@@ -188,8 +194,9 @@ const contestStub: any = {
     canShowRecord() {
         return true;
     },
-    async canShowRecordForUser(_tdoc: unknown, _allowPerm?: boolean, scope?: string) {
-        return scope === 'list' ? allowRecordList : allowRecordDetails;
+    async canShowRecordForUser(this: { user: ReturnType<typeof makeUser> }, doc: Tdoc, allowPerm?: boolean, scope?: 'list' | 'details') {
+        if (!(scope === 'list' ? allowRecordList : allowRecordDetails)) return false;
+        return !doc.setConfig?.settings.authorization || contestModel.canShowRecordForUser.call(this, doc, allowPerm, scope);
     },
     async canShowSelfRecordForUser() {
         return true;
@@ -200,10 +207,14 @@ const contestStub: any = {
     canFilterRecordStatus() {
         return true;
     },
-    async applyProjection(_tdoc: unknown, rdoc: unknown) {
+    async applyProjection(doc: Tdoc, rdoc: RecordDoc, actor: Parameters<typeof contestModel.applyProjection>[2]) {
+        const [projected] = await contestStub.applyProjectionBatch(doc, [rdoc], actor);
+        return projected;
+    },
+    async applyProjectionBatch(doc: Tdoc, records: RecordDoc[], actor: Parameters<typeof contestModel.applyProjection>[2]) {
         await beforeProjection?.();
-        if (concealScore) return { ...(rdoc as object), score: null, testCases: [] };
-        return rdoc;
+        if (concealScore) return records.map((rdoc) => ({ ...rdoc, score: null, testCases: [] }));
+        return doc.setConfig ? contestModel.applyProjectionBatch(doc, records, actor) : records;
     },
     isDone(doc: Tdoc, status?: { startAt?: Date }) {
         if (!doc.duration) return true;
@@ -249,7 +260,7 @@ const problemStub: any = {
         return viewableProblemAvailable ? hiddenProblem : null;
     },
     async getStatus() {
-        return null;
+        return viewerProblemStatus === undefined ? null : { status: viewerProblemStatus };
     },
 };
 
@@ -312,6 +323,7 @@ const serverStub = {
 const errors = new Proxy(
     {
         PermissionError: TestPermissionError,
+        ValidationError,
         ContestNotFoundError: TestNotFoundError,
         ProblemNotFoundError: TestNotFoundError,
         RecordNotFoundError: TestNotFoundError,
@@ -325,9 +337,23 @@ const errors = new Proxy(
 
 const recordHandlerPath = require.resolve('../src/handler/record.ts');
 const participationPath = require.resolve('../src/lib/set-participation-access.ts');
+const contestPath = require.resolve('../src/model/contest.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     const fromRecordHandler = parent?.filename === recordHandlerPath;
+    if (request === '../service/db' || request === './db') {
+        return {
+            __esModule: true,
+            default: { collection: (name: string) => name === 'contest.rounds' ? { find: () => cursor([{ ...round }]) } : {} },
+        };
+    }
+    if (request === '../service/bus' || request === './bus') return { __esModule: true, default: {} };
+    if (parent?.filename === contestPath) {
+        if (request === './problem') return { __esModule: true, default: problemStub, ProblemModel: problemStub };
+        if (request === './record') return { __esModule: true, default: recordStub };
+        if (request === './document') return { TYPE_CONTEST: 30 };
+        if (['./message', './oplog', './user'].includes(request)) return { __esModule: true, default: {} };
+    }
     if (parent?.filename === participationPath) {
         if (request === '../model/contest') return contestStub;
         if (request === '../model/builtin') return { PERM, PRIV, STATUS };
@@ -448,9 +474,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let recordHandlerModule: typeof import('../src/handler/record');
+let contestModel: typeof import('../src/model/contest');
 try {
     delete require.cache[recordHandlerPath];
     recordHandlerModule = require(recordHandlerPath);
+    contestModel = require(contestPath);
 } finally {
     Module._load = originalLoad;
 }
@@ -483,13 +511,16 @@ class RecordingStudentDirectory extends InMemoryStudentDirectory {
         return super.findStudentsByUserIds(domainId, uids);
     }
 }
-registerStudentDirectory(
-    new RecordingStudentDirectory({ students: [studentRecord({ domainId: 'd', boundUserId: 42, studentId: '240000042', realName: '学生甲' })] }),
-);
+const student = studentRecord({ domainId: 'd', boundUserId: 42, studentId: '240000042', realName: '学生甲' });
+registerStudentDirectory(new RecordingStudentDirectory({ students: [student] }));
 
 beforeEach(() => {
     beforeProjection = undefined;
     beforeHintRead = undefined;
+    beforeRecordRead = undefined;
+    student.groupIds = [];
+    round.closedAt = null;
+    viewerProblemStatus = undefined;
     personalStart = undefined;
     delete tdoc.duration;
     delete tdoc.homeworkShowObjectiveVerdict;
@@ -557,6 +588,31 @@ describe('configured record socket permissions', () => {
                 { id: 4, hint: 'unreported case', hintPublic: true },
             ] }],
         };
+    }
+
+    function changeFeedback(reveal: 'full' | 'verdict' | 'none') {
+        const next = structuredClone(tdoc.setConfig!);
+        next.settings.feedback.code.reveal = reveal;
+        next.revision++;
+        tdoc.setConfig = next;
+    }
+
+    function grantWithGroup() {
+        const id = new ObjectId();
+        student.groupIds = [id];
+        tdoc.setConfig!.settings.authorization = {
+            defaults: { ...SET_DEFAULT_PERMISSIONS, problems: 'hidden' },
+            groups: [{ ...SET_DEFAULT_PERMISSIONS, records: 'details', groupId: id.toHexString() }],
+        };
+    }
+
+    async function detailSocket(noTemplate = true) {
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.onRecordChange = async () => undefined;
+        const closed: number[] = [];
+        socket.close = (code: number) => closed.push(code);
+        await socket.prepare('d', rid, undefined, false, noTemplate);
+        return { socket, closed };
     }
 
     async function readHintPage() {
@@ -734,6 +790,237 @@ describe('configured record socket permissions', () => {
         } finally {
             await socket.cleanup();
         }
+    });
+
+    it('requests a reconnect if full changes to verdict during hint lookup and then to none during reprojection', async () => {
+        configureHints();
+        const { socket, closed } = await detailSocket();
+        beforeHintRead = async () => {
+            changeFeedback('verdict');
+            beforeProjection = async () => {
+                beforeProjection = undefined;
+                changeFeedback('none');
+            };
+        };
+        try {
+            await socket.sendUpdate(currentRecord);
+            assert.equal(tdoc.setConfig!.settings.feedback.code.reveal, 'none');
+            assert.deepEqual(calls.sent, []);
+            assert.deepEqual(closed, [1013]);
+        } finally {
+            await socket.cleanup();
+        }
+    });
+
+    it('removes hints when group membership no longer grants problem access during a hint read', async () => {
+        configureHints();
+        grantWithGroup();
+        const { socket, closed } = await detailSocket();
+        beforeHintRead = async () => { student.groupIds = []; };
+        try {
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(closed, []);
+            assert.equal(calls.sent.length, 1);
+            assert.equal(calls.sent[0].rdoc.status, STATUS.STATUS_ACCEPTED);
+            assert.deepEqual(calls.sent[0].testHints, {});
+        } finally {
+            await socket.cleanup();
+        }
+    });
+
+    (['group', 'audience', 'deadline'] as const).forEach((revoke) => {
+        it(`stops detail delivery after ${revoke} revocation during a hint read`, async (t) => {
+            configureHints();
+            currentRecord.uid = 43;
+            if (revoke === 'group') grantWithGroup();
+            if (revoke === 'deadline') {
+                t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+                tdoc.setConfig!.settings.authorization!.defaults.afterEnd = false;
+            }
+            const { socket, closed } = await detailSocket();
+            beforeHintRead = async () => {
+                if (revoke === 'group') student.groupIds = [];
+                if (revoke === 'audience') inAudience = false;
+                if (revoke === 'deadline') t.mock.timers.tick(61_000);
+            };
+            try {
+                await socket.sendUpdate(currentRecord);
+                assert.deepEqual(calls.sent, []);
+                assert.deepEqual(closed, [4003]);
+            } finally {
+                await socket.cleanup();
+            }
+        });
+    });
+
+    it('rechecks case release after a personal deadline changes during a legacy homework hint read', async () => {
+        configureHints();
+        delete tdoc.setConfig;
+        tdoc.rule = 'homework';
+        tdoc.duration = 1;
+        tdoc.beginAt = new Date(Date.now() - 7_200_000);
+        personalStart = new Date(Date.now() - 3_700_000);
+        const { socket, closed } = await detailSocket();
+        beforeHintRead = async () => { personalStart = new Date(Date.now() - 60_000); };
+        try {
+            await socket.sendUpdate(currentRecord);
+            assert.deepEqual(closed, []);
+            assert.deepEqual(calls.sent.map((item) => item.testHints), [{}]);
+        } finally {
+            await socket.cleanup();
+        }
+    });
+
+    it('removes code when the viewer loses accepted status during a hint read', async () => {
+        configureHints();
+        delete tdoc.setConfig;
+        currentRecord.uid = 43;
+        viewableProblemAvailable = true;
+        viewerProblemStatus = STATUS.STATUS_ACCEPTED;
+        const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+        socket.user = makeUser(42, PERM.PERM_VIEW_RECORD, PERM.PERM_READ_RECORD_CODE_ACCEPT);
+        socket.onRecordChange = async () => undefined;
+        await socket.prepare('d', rid, undefined, false, true);
+        assert.equal(socket.canViewCode, true);
+        beforeHintRead = async () => { viewerProblemStatus = undefined; };
+        try {
+            await socket.sendUpdate(currentRecord);
+            assert.equal(calls.sent.length, 1);
+            assert.equal(calls.sent[0].rdoc.code, '');
+            assert.deepEqual(calls.sent[0].rdoc.files, {});
+        } finally {
+            await socket.cleanup();
+        }
+    });
+
+    (['detail', 'list'] as const).forEach((screen) => {
+        async function updateSocket(noTemplate: boolean) {
+            const { socket, closed } = screen === 'list'
+                ? { socket: await listSocket(), closed: [] as number[] } : await detailSocket(noTemplate);
+            socket.close = (code: number) => closed.push(code);
+            socket.noTemplate = noTemplate;
+            socket.throttleQueueClear = () => undefined;
+            return {
+                socket, closed,
+                async send() {
+                    if (screen === 'detail') return socket.sendUpdate(currentRecord);
+                    await socket.onRecordChange(currentRecord);
+                    await socket.queueClear();
+                },
+            };
+        }
+
+        (['after_deadline', 'after_round'] as const).forEach((release) => {
+            it(`refreshes ${screen} feedback when ${release} opens during HTML rendering`, async (t) => {
+                configureHints();
+                t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+                tdoc.setConfig!.settings.feedback.code.when = release;
+                if (release === 'after_round') {
+                    round.startedAt = tdoc.beginAt;
+                    currentRecord.setRoundId = round._id;
+                }
+                const { socket, send } = await updateSocket(false);
+                t.after(() => socket.cleanup());
+                socket.renderHTML = async (_name: string, { rdoc }: { rdoc: RecordDoc }) => {
+                    if (release === 'after_round') round.closedAt = new Date();
+                    else if (Date.now() < +tdoc.endAt) t.mock.timers.tick(61_000);
+                    return String(rdoc.status);
+                };
+                await send();
+                assert.deepEqual(calls.sent.map((item) => item.html ?? item.status_html), [String(STATUS.STATUS_ACCEPTED)]);
+            });
+        });
+
+        it(`reprojects a ${screen} update without test cases after a feedback change during projection`, async (t) => {
+            configureRecord();
+            const { socket, send } = await updateSocket(true);
+            t.after(() => socket.cleanup());
+            beforeProjection = async () => {
+                beforeProjection = undefined;
+                changeFeedback('none');
+            };
+            await send();
+            assert.equal(calls.sent.length, 1);
+            assert.equal(calls.sent[0].rdoc.status, undefined);
+            assert.equal(calls.sent[0].rdoc.score, undefined);
+        });
+
+        it(`checks ${screen} access again after rendering the last HTML update`, async (t) => {
+            configureRecord();
+            grantWithGroup();
+            const { socket, closed, send } = await updateSocket(false);
+            t.after(() => socket.cleanup());
+            socket.renderHTML = async () => {
+                student.groupIds = [];
+                return 'stale HTML';
+            };
+            await send();
+            assert.deepEqual(calls.sent, []);
+            assert.deepEqual(closed, [4003]);
+        });
+    });
+
+    it('checks list membership again after a slow verdict projection', async () => {
+        configureRecord();
+        grantWithGroup();
+        const socket = await listSocket();
+        const closed: number[] = [];
+        socket.close = (code: number) => closed.push(code);
+        socket.throttleQueueClear = () => undefined;
+        beforeProjection = async () => { student.groupIds = []; };
+        try {
+            await socket.onRecordChange(currentRecord);
+            await socket.queueClear();
+            assert.deepEqual(calls.sent, []);
+            assert.deepEqual(closed, [4003]);
+        } finally {
+            await socket.cleanup();
+        }
+    });
+
+    [false, true].forEach((racingEvent) => {
+        it(`recovers a verdict missed before record subscriptions attach${racingEvent ? ' without overwriting a concurrent event' : ''}`, async () => {
+            configureHints();
+            const listeners = new Map<string, (handler: unknown) => Promise<void>>();
+            await recordHandlerModule.apply({
+                Route() {}, Connection() {},
+                on(name: string, listener: (handler: unknown) => Promise<void>) { listeners.set(name, listener); },
+            });
+            const socket = makeHandler(recordHandlerModule.RecordDetailConnectionHandler);
+            socket.args.domainId = 'd';
+            const final = currentRecord;
+            currentRecord = { ...final, status: STATUS.STATUS_JUDGING, testCases: [] };
+            const prepared = Promise.withResolvers<void>();
+            const send = socket.sendUpdate.bind(socket);
+            socket.sendUpdate = async (record: RecordDoc) => {
+                await send(record);
+                prepared.resolve();
+            };
+            try {
+                await socket.prepare('d', rid, undefined, false, true);
+                await prepared.promise;
+                assert.equal(calls.sent.at(-1).rdoc.status, STATUS.STATUS_JUDGING);
+                calls.sent.length = 0;
+                // The framework installs subscriptions after prepare and before connection/active.
+                currentRecord = final;
+                const updates: Promise<void>[] = [];
+                socket.throttleSend.cancel();
+                socket.throttleSend = (doc: RecordDoc) => { updates.push(socket.sendUpdate(doc)); };
+                if (racingEvent) {
+                    beforeRecordRead = async () => {
+                        beforeRecordRead = undefined;
+                        currentRecord = { ...final, score: 70, status: 2 };
+                        await socket.onRecordChange(currentRecord);
+                    };
+                }
+                await listeners.get('connection/active')?.(socket);
+                await Promise.all(updates);
+                assert.deepEqual(calls.sent.map((item) => item.rdoc.status), [racingEvent ? 2 : STATUS.STATUS_ACCEPTED]);
+                assert.equal(calls.sent[0].testHints['9-3'].hint, 'public text');
+            } finally {
+                await socket.cleanup();
+            }
+        });
     });
 
     it('drops a slow projection after a later legacy detail push has disabled hints', async () => {

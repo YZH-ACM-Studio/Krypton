@@ -4,8 +4,9 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { examServerClock } from '@/lib/exam-server-clock';
 import { codeDraftScope, saveEndCodeDrafts } from '@/pages/set-workspace/end-save';
-import { sectionHref } from '@/pages/set-workspace/model';
+import { parseSetWorkspace, sectionHref } from '@/pages/set-workspace/model';
 import { ProgramProblemPage } from '@/pages/set-workspace/program-page';
 import type {
   DraftMap,
@@ -295,6 +296,29 @@ function paperProgram(current: WsItem): SetWorkspace {
   });
 }
 
+function deadlinePaper(current: WsItem) {
+  return workspace({
+    kind: 'paper',
+    rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
+    officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+    groups: [groupOf('programming', '编程题', [current], 7)],
+    urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+  });
+}
+
+async function submitWhileDeadlinePending(ws: SetWorkspace, current: WsItem) {
+  mount(ws, current, new Map([[current.pid, problemOf(current.pid, STATEMENT)]]));
+  act(() => replaceEditor(CODE));
+  const receipt = Promise.withResolvers<{ rid: string }>();
+  const pending = saveEndCodeDrafts(ws, bootstrap(), () => receipt.promise);
+  act(() => replaceEditor('int main(){return 1;}'));
+  await act(async () => clickSubmit());
+  return (rid: string) => act(async () => {
+    receipt.resolve({ rid });
+    await pending;
+  });
+}
+
 function jsonCalls(): JsonCall[] {
   return transport.postJson.mock.calls.map((call) => {
     const [path, body, fallback] = call;
@@ -438,13 +462,7 @@ describe('program problem page', () => {
 
   it.each([true, false])('follows the deadline code receipt after a manual submission with visible feedback = %s', async (visible) => {
     const current = item(1001, { feedback: { score: visible, verdict: visible, details: visible } });
-    const ws = workspace({
-      kind: 'paper',
-      rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
-      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
-      groups: [groupOf('programming', '编程题', [current], 7)],
-      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
-    });
+    const ws = deadlinePaper(current);
     const first = '656f10000000000000000001';
     const last = '656f10000000000000000002';
     const lastDetail = ws.urls.recordDetail.replace('__RID__', last);
@@ -472,13 +490,7 @@ describe('program problem page', () => {
 
   it('keeps the later accepted manual result when the previous deadline receipt is delayed across pages', async () => {
     const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
-    const ws = workspace({
-      kind: 'paper',
-      rules: { autoSaveBeforeEnd: true, showDifficulty: false, discussion: false, prohibitCodePaste: false },
-      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
-      groups: [groupOf('programming', '编程题', [current], 7)],
-      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
-    });
+    const ws = deadlinePaper(current);
     const first = '656f10000000000000000002';
     const last = '656f10000000000000000001';
     const at = Number.parseInt(first.slice(0, 8), 16) * 1000;
@@ -495,19 +507,164 @@ describe('program problem page', () => {
       }
       return { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(last) ? '后接受的提交' : '先接受的提交' } } };
     });
-    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
-    act(() => replaceEditor(CODE));
-    const receipt = Promise.withResolvers<{ rid: string }>();
-    const pending = saveEndCodeDrafts(ws, bootstrap(), () => receipt.promise);
-    act(() => replaceEditor('int main(){return 1;}'));
-    await act(async () => clickSubmit());
+    const completeDeadline = await submitWhileDeadlinePending(ws, current);
     expect(screen.getByText('后接受的提交')).toBeVisible();
-    await act(async () => {
-      receipt.resolve({ rid: first });
-      await pending;
-    });
+    await completeDeadline(first);
     expect(shows('后接受的提交')).toBe(true);
     expect(transport.getJson.mock.calls.map(([url]) => url)).not.toContain(ws.urls.recordDetail.replace('__RID__', first));
+    expect(transport.getJson.mock.calls.filter(([url]) => url.includes(last))).toHaveLength(1);
+  });
+
+  it.each([
+    { score: false, verdict: true, details: false },
+    { score: true, verdict: true, details: false },
+    { score: true, verdict: false, details: false },
+    { score: true, verdict: true, details: true },
+  ])('keeps the confirmed manual feedback when an older deadline receipt arrives with $score/$verdict/$details', async (feedback) => {
+    const current = item(1001, { feedback });
+    const ws = deadlinePaper(current);
+    const automatic = '656f10000000000000000002';
+    const manual = '656f10000000000000000001';
+    const detail = ws.urls.recordDetail.replace('__RID__', manual);
+    const fetched: string[] = [];
+    transport.postJson.mockResolvedValue({ rid: manual });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) return { rdocs: [] };
+      fetched.push(url);
+      const latest = url === detail;
+      return {
+        rdoc: {
+          ...(feedback.verdict ? { status: latest ? 1 : 2 } : { judging: false }),
+          ...(feedback.score && { score: latest ? 80 : 40 }),
+        },
+        ...(feedback.details && { testHints: { '1-1': { hint: latest ? '手动提交的提示' : '旧提交的提示' } } }),
+      };
+    });
+    const completeDeadline = await submitWhileDeadlinePending(ws, current);
+    const expected = feedback.details ? '手动提交的提示' : feedback.score ? '得分 20 / 25' : 'Accepted';
+    expect(shows(expected)).toBe(true);
+    await completeDeadline(automatic);
+    expect(fetched).toEqual([detail]);
+    expect(shows(expected)).toBe(true);
+  });
+
+  it('uses a later server acceptance even if that request started before the manual submission', async () => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const ws = deadlinePaper(current);
+    const automatic = '656f10000000000000000001';
+    const manual = '656f10000000000000000002';
+    const record = { contest: TID, setRoundId: 'round-2', pid: 1001, status: 2 };
+    const records = [{ ...record, _id: manual, setAcceptedAt: '2026-10-18T06:01:00.100Z' }];
+    transport.postJson.mockResolvedValue({ rid: manual });
+    transport.getJson.mockImplementation(async (url) => url.includes('/record?')
+      ? { rdocs: transport.postJson.mock.calls.length ? [...records] : [] }
+      : { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(manual) ? '先受理的手动作答' : '后受理的截止作答' } } });
+    const completeDeadline = await submitWhileDeadlinePending(ws, current);
+    expect(shows('先受理的手动作答')).toBe(true);
+    records.push({ ...record, _id: automatic, setAcceptedAt: '2026-10-18T06:01:00.200Z' });
+    await completeDeadline(automatic);
+    expect(shows('后受理的截止作答')).toBe(true);
+  });
+
+  it('restores a newer accepted record when the last local receipt is already past the first complete page', async () => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const ws = workspace({
+      kind: 'paper',
+      officialRound: { id: 'round-2', roundNo: 2, startedAt: '2026-10-18T06:00:00Z', closedAt: null },
+      groups: [groupOf('programming', '编程题', [current], 7)],
+      urls: { submitCode: `/paper/${TID}/submit-code/__PID__` },
+    });
+    const local = '656f10000000000000000001';
+    const latest = '656f10020000000000000003';
+    const record = { contest: TID, setRoundId: 'round-2', pid: 1001, status: 2 };
+    const rows = [latest, '656f10010000000000000002', local].map((_id) => ({
+      ...record, _id, setAcceptedAt: new Date(Number.parseInt(_id.slice(0, 8), 16) * 1000 + 10).toISOString(),
+    }));
+    transport.postJson.mockResolvedValue({ rid: local });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        const page = Number(new URL(url, window.location.origin).searchParams.get('page') ?? '1');
+        return { page, pageSize: 2, rdocs: transport.postJson.mock.calls.length ? rows.slice((page - 1) * 2, page * 2) : [] };
+      }
+      return { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(latest) ? '本轮最后一次提交' : '旧提交' } } };
+    });
+    seedCode(ws, 1001);
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    await act(async () => clickSubmit());
+    expect(shows('本轮最后一次提交')).toBe(true);
+    expect(shows('旧提交')).toBe(false);
+  });
+
+  it('keeps a new receipt when an earlier history window ends above its ID and the refresh fails', async () => {
+    const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
+    const ws = deadlinePaper(current);
+    const manual = '656f10000000000000000001';
+    const record = { contest: TID, setRoundId: 'round-2', pid: 1001, status: 2 };
+    const rdocs = [
+      { ...record, _id: '656f10000000000000000003', setAcceptedAt: '2026-10-18T06:01:00.100Z' },
+      { ...record, _id: '656f10000000000000000002', setAcceptedAt: '2026-10-18T06:01:00.050Z' },
+    ];
+    transport.postJson.mockResolvedValue({ rid: manual });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url.includes('/record?')) {
+        if (transport.postJson.mock.calls.length) throw new Error('暂时无法读取历史。');
+        return { page: 1, pageSize: 2, rdocs };
+      }
+      return { rdoc: { status: 2 }, testHints: { '1-1': { hint: url.includes(manual) ? '新提交' : '先前的结果' } } };
+    });
+    seedCode(ws, 1001);
+    mount(ws, current, new Map([[1001, problemOf(1001, STATEMENT)]]));
+    expect(await screen.findByText('先前的结果')).toBeVisible();
+    await act(async () => clickSubmit());
+    expect(shows('暂时无法读取历史。')).toBe(true);
+    expect(shows('新提交')).toBe(true);
+    expect(shows('先前的结果')).toBe(false);
+  });
+
+  it.each(['browser', 'client'] as const)('rechecks the legacy compiled fill at the personal homework deadline on %s', async (mode) => {
+    vi.useFakeTimers();
+    const clock = examServerClock(new Date(Date.now() + 90_000).toISOString());
+    const deadline = new Date(clock.now() + 10_000).toISOString();
+    const current = item(1001, { kind: 'program_fill', submits: mode === 'client' ? 1 : 0, feedbackRefreshAt: deadline });
+    const rid = '656f10000000000000000001';
+    const ws = parseSetWorkspace(workspace({
+      mode, window: { personalEndAt: deadline, endAt: new Date(clock.now() + 60_000).toISOString() },
+      groups: [groupOf('program_fill', '程序填空题', [current], 5)],
+      urls: mode === 'client' ? { recordDetail: `/exam-mode/${TID}/record/__RID__`, records: `/exam-mode/${TID}/record` } : {},
+    }));
+    const problem = problemOf(1001, '填空', { type: 'program_fill', mode: 'compile', template: { lang: 'py.py3', surface: [
+      { type: 'code', code: 'print(' }, { type: 'region', id: 'expr', title: '表达式' }, { type: 'code', code: ')' },
+    ] } });
+    const detail = ws.urls.recordDetail.replace('__RID__', rid);
+    const first = Promise.withResolvers<unknown>();
+    const readDetail = vi.fn(async () => {
+      if (clock.now() < Date.parse(deadline)) return mode === 'client' ? first.promise : { rdoc: { status: 2 } };
+      const data = { rdoc: { status: 2 }, testHints: { '1-1': { hint: '个人截止后的提示' } } };
+      return mode === 'client' ? { page: { data } } : data;
+    });
+    transport.postJson.mockResolvedValue({ rid });
+    transport.getJson.mockImplementation(async (url) => {
+      if (url === detail) return readDetail();
+      const submitted = mode === 'client' || transport.postJson.mock.calls.length > 0;
+      return { rdocs: submitted ? [{ _id: rid, contest: TID, pid: current.pid, status: 2 }] : [] };
+    });
+    render(<BootstrapProvider bootstrap={bootstrap()}>
+      <ProgramProblemPage ws={ws} item={ws.groups[0]!.items[0]!} clock={clock} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} />
+    </BootstrapProvider>);
+    if (mode === 'browser') {
+      fireEvent.change(screen.getByRole('textbox', { name: '表达式' }), { target: { value: '2' } });
+      await act(async () => clickSubmit());
+    }
+    await advance(9999);
+    expect(readDetail).toHaveBeenCalledTimes(1);
+    expect(shows('个人截止后的提示')).toBe(false);
+    await advance(1);
+    expect(readDetail).toHaveBeenCalledTimes(2);
+    await act(async () => first.resolve({ page: { data: { rdoc: { status: 2 } } } }));
+    expect(shows('个人截止后的提示')).toBe(true);
+    await advance(60_000);
+    expect(readDetail).toHaveBeenCalledTimes(2);
+    expect(transport.postJson).toHaveBeenCalledTimes(mode === 'browser' ? 1 : 0);
   });
 
   it('rechecks feedback at the deadline even when the earlier focus response arrives last', async () => {

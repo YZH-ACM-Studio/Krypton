@@ -2055,6 +2055,30 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(workspace?.urls?.overview, 'bound homework overview').to.equal(`/exam-mode/${tid.toHexString()}`);
     });
 
+    it('schedules compiled fill hints in the bound legacy homework client with the existing record route', async () => {
+        const { templateSourceHash } = requireFromTest('../src/lib/problem-config') as typeof import('../src/lib/problem-config');
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'homework', entryMode: 'client_required', duration: 1,
+            ...runningWindow(), pids: [PROBLEM_PID] });
+        const source = 'int total = 0;\nreturn total;';
+        const config = {
+            type: 'program_fill', mode: 'compile', langs: ['cc.cc17'], cases: [{ input: '1.in', output: '1.out' }],
+            template: { lang: 'cc.cc17', source, sourceHash: templateSourceHash(source), publicRanges: [{ startLine: 0, endLine: 1 }],
+                regions: [{ id: 'r_abcdefghijkl', startLine: 1, endLine: 2, prompt: '填空' }] },
+        };
+        problemDocs.set(PROBLEM_PID, { ...statementProblem(), problemKind: 'program_fill', config });
+        clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
+        const startAt = at(-HOUR / 2);
+        const handler = bindExamMode(makeUser(CLIENT_UID), doc, { attend: 1, startAt });
+        await handler.get(DOMAIN, tid);
+        const workspace = readWorkspace(handler.response.body);
+        expect(workspace?.mode).to.equal('client');
+        expect(workspace).not.to.have.property('officialRound');
+        expect(workspace?.urls?.draftList).to.equal(null);
+        expect(workspace?.urls?.recordDetail).to.equal(`/exam-mode/${tid}/record/__RID__`);
+        expect(workspace?.groups?.[0]?.items?.[0]).to.have.property('feedbackRefreshAt', new Date(startAt.getTime() + HOUR).toISOString());
+    });
+
     it('numbers a contest clarification from the visible problem order', async () => {
         const tid = new ObjectId('64b00000000000000000a5f2');
         const hiddenPid = 12;

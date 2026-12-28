@@ -393,6 +393,29 @@ async function assertSetRecordAccess(handler: Parameters<typeof assertSetPartici
     if (tdoc._code && !status?.attend && !isSetManager(tdoc, handler.user)) throw new PermissionError(PERM.PERM_VIEW_RECORD);
 }
 
+function sameRecordPolicy(previous: Tdoc, latest: Tdoc) {
+    // Joining changes the counter. Each viewer's attendance is checked separately.
+    return isEqual(omit(previous, 'attend'), omit(latest, 'attend'));
+}
+
+function recordFeedbackWindow(tdoc?: Tdoc) {
+    const now = Date.now();
+    if (tdoc?.beginAt && now < tdoc.beginAt.getTime()) return 'upcoming';
+    return tdoc?.endAt && now >= tdoc.endAt.getTime() ? 'ended' : 'open';
+}
+
+function hasRoundFeedback(tdoc: Tdoc) {
+    if (!tdoc?.setConfig) return false;
+    const { feedback } = readStoredSetConfig(tdoc).settings;
+    return feedback.code.when === 'after_round' || feedback.objective.when === 'after_round';
+}
+
+function closeUnstableRecordPolicy(handler: ConnectionHandler, tdoc: Tdoc, rid: ObjectId) {
+    logger.info('Record policy changed repeatedly domain=%s tid=%s rid=%s uid=%d',
+        tdoc.domainId, tdoc.docId, rid, handler.user._id);
+    handler.close(1013, 'Record policy changed, please reconnect');
+}
+
 async function recheckSetRecordParticipation(
     handler: ConnectionHandler & { isDisposed?: () => boolean },
     tdoc: Tdoc,
@@ -549,10 +572,11 @@ async function recordTestHints(
     tdoc: Tdoc | undefined,
     actor: TeachActor & ProblemAclUser,
     context: ProblemViewContext,
+    canViewProblem?: boolean,
 ): Promise<TestHints> {
     const formal = formalHintSet(rdoc, tdoc);
     if ((formal || tdoc?.setConfig) && !hasJudgedCases(rdoc)) return {};
-    if (tdoc?.setConfig && !await canUseSetCapability(tdoc, actor, 'view')) return {};
+    if (tdoc?.setConfig && !(canViewProblem ?? await canUseSetCapability(tdoc, actor, 'view'))) return {};
     const visibleCases = formal ? new Set(rdoc.testCases.map((entry) => `${entry.subtaskId ?? 1}-${entry.id}`)) : null;
     const raw = await readRecordContextProblem(
         rdoc.domainId, actor, context, rdoc.pid, ['domainId', 'docId', 'config', 'reference'], true,
@@ -1674,7 +1698,6 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         const contestId = rdoc.contest?.toString();
         const checkStatusFilterAfterAuth = Boolean(
             typeof this.status === 'number'
-            && this.applyProjection
             && this.tdoc?.setConfig
             && !this.practice
             && !this.pretest
@@ -1741,96 +1764,98 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         if (!batch.length) return;
         this.sending = true;
         try {
-            const isSetConfigLive = Boolean(this.tdoc?.setConfig && !this.practice && !this.pretest && !this.virtualAttemptId);
-            if (isSetConfigLive) {
-                this.tdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
+            await this.sendListBatch(batch);
+        } finally {
+            this.sending = false;
+        }
+        if (!this.disposed && this.queue.size) this.throttleQueueClear?.();
+    }
+
+    private async readListPolicy(batch: RecordDoc[], live: boolean) {
+        const scoped = !this.allDomain && !this.all && this.tid && !this.pretest;
+        if (scoped && this.teamId) {
+            const team = await contestTeam.getTeam(this.args.domainId, this.tdoc.docId, this.teamId);
+            if (this.disposed) return;
+            if (!team?.memberUids.includes(this.user._id)) {
+                this.close(4003, 'Team record access revoked');
+                return;
+            }
+        }
+        let activeTdoc = this.tid || this.practice ? this.tdoc : null;
+        if (live) {
+            try {
+                activeTdoc = await contest.get(this.tdoc.domainId, this.tdoc.docId);
                 if (this.disposed) return;
-                if (!this.tdoc) {
+                if (!activeTdoc) throw new ContestNotFoundError(this.tdoc.domainId, this.tdoc.docId);
+                if (activeTdoc.setConfig) {
+                    if (!await recheckSetRecordParticipation(this, activeTdoc, batch[0]._id)) return;
+                } else await hideLoadedContest(this.tdoc.domainId, activeTdoc, this.user);
+            } catch (error) {
+                if (this.disposed) return;
+                if (!(error instanceof PermissionError) && !(error instanceof ContestNotFoundError)) throw error;
+                logger.info('Record list access revoked domain=%s tid=%s uid=%d reason=%s',
+                    this.tdoc.domainId, this.tdoc.docId, this.user._id, error.message);
+                this.close(4003, 'Problem set record access revoked');
+                return;
+            }
+        }
+        if (this.disposed) return;
+        const access = activeTdoc ? await resolveTeachCapabilitiesForContestDoc(activeTdoc.domainId, this.user, activeTdoc) : null;
+        if (this.disposed) return;
+        const project = live
+            ? !access.canViewCode && !access.canGrade && !access.canRejudgeRecords
+                && !this.user.own(activeTdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST)
+            : this.applyProjection;
+        const isSetConfigLive = !!activeTdoc?.setConfig && live;
+        let eligible = batch;
+        if (typeof this.status === 'number' && isSetConfigLive) {
+            const canFilter = await contest.canFilterRecordStatus(activeTdoc, !project, this.pid);
+            if (this.disposed) return;
+            if (!canFilter) {
+                this.close(4003, 'Record verdict filter is no longer public');
+                return;
+            }
+            eligible = batch.filter((rdoc) => rdoc.status === this.status);
+        }
+        if (!eligible.length) return;
+        if (scoped) {
+            const own = (rdoc: RecordDoc) => !!this.teamId || rdoc.uid === this.user._id;
+            const canShowSelf = !eligible.some(own) || await contest.canShowSelfRecordForUser.call(this, activeTdoc, true);
+            if (this.disposed) return;
+            const canShowOthers = !eligible.some((rdoc) => !own(rdoc))
+                || await contest.canShowRecordForUser.call(this, activeTdoc, true, 'list');
+            if (this.disposed) return;
+            if (!canShowSelf || !canShowOthers) {
+                if (isSetConfigLive || this.teamId) {
                     this.close(4003, 'Problem set record access revoked');
                     return;
                 }
-                if (typeof this.status === 'number' && this.applyProjection) {
-                    const canFilter = await contest.canFilterRecordStatus(this.tdoc, false, this.pid);
-                    if (this.disposed) return;
-                    if (!canFilter) {
-                        this.close(4003, 'Record verdict filter is no longer public');
-                        return;
-                    }
-                }
-                if (!await recheckSetRecordParticipation(this, this.tdoc, batch[0]._id)) return;
-                if (this.disposed) return;
+                eligible = eligible.filter((rdoc) => own(rdoc) ? canShowSelf : canShowOthers);
             }
+        }
+        if (!eligible.length) return;
+        const problemTdoc = activeTdoc ?? this.tdoc;
+        const canViewSet = !this.noTemplate && !this.pretest && problemTdoc?.setConfig && !isSetManager(problemTdoc, this.user)
+            ? await canUseSetCapability(problemTdoc, this.user, 'view') : undefined;
+        if (this.disposed) return;
+        return {
+            activeTdoc, eligible, canViewSet, isSetConfigLive, project, window: recordFeedbackWindow(activeTdoc),
+            canSeeActiveRecords: !!(access?.canViewGrades || access?.canViewCode || access?.canGrade),
+            canRejudge: !!access?.canRejudgeRecords,
+        };
+    }
 
-            let eligible = typeof this.status === 'number' && this.applyProjection && isSetConfigLive
-                ? batch.filter((rdoc) => rdoc.status === this.status)
-                : batch;
-            if (!eligible.length) return;
+    private projectSetRecords(tdoc: Tdoc, records: RecordDoc[]) {
+        return typeof contest.applyProjectionBatch === 'function'
+            ? contest.applyProjectionBatch(tdoc, records, this.user)
+            : Promise.all(records.map((rdoc) => contest.applyProjection(tdoc, rdoc, this.user)));
+    }
 
-            if (!this.allDomain && !this.all && this.tid) {
-                const hasContestRecord = eligible.some((rdoc) => rdoc.contest?.toString() !== RECORD_PRETEST_CONTEST_ID);
-                if (hasContestRecord) {
-                    if (this.teamId) {
-                        const team = await contestTeam.getTeam(this.args.domainId, this.tdoc.docId, this.teamId);
-                        if (this.disposed) return;
-                        if (!team?.memberUids.includes(this.user._id)) {
-                            this.close(4003, 'Team record access revoked');
-                            return;
-                        }
-                        const canShowSelf = await contest.canShowSelfRecordForUser.call(this, this.tdoc, true);
-                        if (this.disposed) return;
-                        if (!canShowSelf) {
-                            if (isSetConfigLive) this.close(4003, 'Problem set record access revoked');
-                            return;
-                        }
-                    } else {
-                        let canShowSelf: boolean | undefined;
-                        let canShowOthers: boolean | undefined;
-                        const filtered: RecordDoc[] = [];
-                        for (const rdoc of eligible) {
-                            if (rdoc.contest?.toString() === RECORD_PRETEST_CONTEST_ID) {
-                                filtered.push(rdoc);
-                                continue;
-                            }
-                            if (rdoc.uid === this.user._id) {
-                                if (canShowSelf === undefined) {
-                                    canShowSelf = await contest.canShowSelfRecordForUser.call(this, this.tdoc, true);
-                                    if (this.disposed) return;
-                                }
-                                if (!canShowSelf) {
-                                    if (isSetConfigLive) {
-                                        this.close(4003, 'Problem set record access revoked');
-                                        return;
-                                    }
-                                    continue;
-                                }
-                            } else {
-                                if (canShowOthers === undefined) {
-                                    canShowOthers = await contest.canShowRecordForUser.call(this, this.tdoc, true, 'list');
-                                    if (this.disposed) return;
-                                }
-                                if (!canShowOthers) {
-                                    if (isSetConfigLive) {
-                                        this.close(4003, 'Problem set record access revoked');
-                                        return;
-                                    }
-                                    continue;
-                                }
-                            }
-                            filtered.push(rdoc);
-                        }
-                        eligible = filtered;
-                    }
-                }
-            }
-            if (!eligible.length || this.disposed) return;
-
-            const activeTdoc = this.tid || this.practice ? this.tdoc : null;
-            const activeContestAccess = activeTdoc
-                ? await resolveTeachCapabilitiesForContestDoc(activeTdoc.domainId, this.user, activeTdoc)
-                : null;
-            const canSeeActiveRecords = Boolean(
-                activeContestAccess?.canViewGrades || activeContestAccess?.canViewCode || activeContestAccess?.canGrade,
-            );
+    private async sendListBatch(batch: RecordDoc[]) {
+        const live = !!this.tid && !!this.tdoc && !this.practice && !this.pretest && !this.virtualAttemptId;
+        let current = await this.readListPolicy(batch, live);
+        for (let attempt = 0; current; attempt++) {
+            const { activeTdoc, eligible, canViewSet, isSetConfigLive, project, canSeeActiveRecords } = current;
             const needsTemplate = !this.pretest && !this.noTemplate;
             const needsHomeworkConceal = Boolean(
                 activeTdoc && concealHomeworkObjectiveFromStudent(activeTdoc, canSeeActiveRecords || canManageTeachContainer(this.user, 'homework', activeTdoc)),
@@ -1893,13 +1918,12 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             if (this.disposed) return;
 
             const visibleFields = record.PROJECTION_LIST.filter((field) => field !== 'scoreCancellation' && field !== 'files');
-            let projectedRecords = eligible.map((rdoc) => pick(rdoc, visibleFields) as RecordDoc);
+            const sourceRecords = eligible.map((rdoc) => pick(rdoc, visibleFields) as RecordDoc);
+            let projectedRecords = sourceRecords;
             if (isSetConfigLive) {
-                projectedRecords = typeof contest.applyProjectionBatch === 'function'
-                    ? await contest.applyProjectionBatch(this.tdoc, projectedRecords, this.user)
-                    : await Promise.all(projectedRecords.map((rdoc) => contest.applyProjection(this.tdoc, rdoc, this.user)));
+                projectedRecords = await this.projectSetRecords(activeTdoc, sourceRecords);
                 if (this.disposed) return;
-            } else if (this.applyProjection && activeTdoc) {
+            } else if (project && activeTdoc) {
                 projectedRecords = await Promise.all(
                     projectedRecords.map((rdoc) =>
                         rdoc.contest?.toString() !== '0'.repeat(24)
@@ -1924,17 +1948,13 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                     );
                     if (this.disposed) return;
                 }
-                const canViewSet = this.tdoc?.setConfig && !isSetManager(this.tdoc, this.user)
-                    ? await canUseSetCapability(this.tdoc, this.user, 'view')
-                    : undefined;
-                if (this.disposed) return;
                 for (const [key, pdoc] of pdocByKey.entries()) {
-                    projectedPdocByKey.set(key, await projectRecordProblem(this.tdoc, this.user, pdoc, canViewSet));
+                    projectedPdocByKey.set(key, await projectRecordProblem(activeTdoc ?? this.tdoc, this.user, pdoc, canViewSet));
                     if (this.disposed) return;
                 }
             }
 
-            await Promise.all(
+            const payloads = await Promise.all(
                 projectedRecords.map(async (rdoc) => {
                     if (this.disposed) return;
                     let visibleRecord = rdoc;
@@ -1950,9 +1970,9 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                     }
                     const ridHex = visibleRecord._id.toHexString();
                     if (this.pretest) {
-                        this.send({ rdoc: omit(visibleRecord, ['code', 'input']) });
+                        return { rdoc: omit(visibleRecord, ['code', 'input']) };
                     } else if (this.noTemplate) {
-                        this.send({ rdoc: visibleRecord, recordScoreAction: recordScoreActions[ridHex] ?? null });
+                        return { rdoc: visibleRecord, recordScoreAction: recordScoreActions[ridHex] ?? null };
                     } else {
                         const recordScoreAction = recordScoreActions[ridHex] ?? null;
                         const html = await this.renderHTML('record_main_tr.html', {
@@ -1964,14 +1984,34 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                             allDomain: this.allDomain,
                             recordScoreActions: recordScoreAction ? { [ridHex]: recordScoreAction } : {},
                         });
-                        if (!this.disposed) this.send({ html });
+                        return { html };
                     }
                 }),
             );
-        } finally {
-            this.sending = false;
+            if (this.disposed) return;
+            if (live) {
+                // Hold the entire batch while templates render. Membership is not part of the contest document.
+                const checkRound = sourceRecords.some((rdoc) => rdoc.setRoundId) && hasRoundFeedback(activeTdoc);
+                const roundChanged = checkRound && !isEqual(projectedRecords, await this.projectSetRecords(activeTdoc, sourceRecords));
+                if (this.disposed) return;
+                const latest = await this.readListPolicy(batch, live);
+                if (!latest || this.disposed) return;
+                if (roundChanged || !sameRecordPolicy(activeTdoc, latest.activeTdoc)
+                    || !isEqual(omit(current, 'activeTdoc'), omit(latest, 'activeTdoc'))) {
+                    if (attempt === 1) {
+                        closeUnstableRecordPolicy(this, activeTdoc, batch[0]._id);
+                        return;
+                    }
+                    current = latest;
+                    continue;
+                }
+            }
+            for (const payload of payloads) {
+                if (this.disposed) return;
+                this.send(payload);
+            }
+            return;
         }
-        if (!this.disposed && this.queue.size) this.throttleQueueClear?.();
     }
 }
 
@@ -1983,9 +2023,9 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     throttleSend: (((rdoc: RecordDoc) => void) & { cancel?: () => void }) | undefined;
     private disposed = false;
     private updateRevision = 0;
+    private preparedRecord?: RecordDoc;
     noTemplate = false;
     canViewCode = false;
-    selfProblemStatus?: number;
     authorizedSetRecord = false;
     teamRecordAccess = false;
     postContestPracticeRecordAccess = false;
@@ -2118,12 +2158,11 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             ),
             problem.getStatus(domainId, rdoc.pid, this.user._id),
         ]);
-        this.selfProblemStatus = self?.status;
         this.canViewCode = await canViewRecordCode({
             handler: this,
             rdoc,
             tdoc: this.tdoc,
-            selfStatus: this.selfProblemStatus,
+            selfStatus: self?.status,
             contextualProblemAccess,
             teamRecordAccess: this.teamRecordAccess,
             hasRealContestRecord: realContestRecord,
@@ -2150,6 +2189,23 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         );
         this.rid = rid.toString();
         await this.onRecordChange(rdoc);
+        if (realContestRecord && !this.disposed) this.preparedRecord = rdoc;
+    }
+
+    /** The framework attaches record/change after prepare and before connection/active. */
+    async refreshAfterSubscribe() {
+        const prepared = this.preparedRecord;
+        if (!prepared || this.disposed) return;
+        const latest = await record.get(prepared.domainId, prepared._id);
+        // An event received while reading is newer than this snapshot, even if throttled.
+        if (this.disposed || this.preparedRecord !== prepared) return;
+        this.preparedRecord = undefined;
+        if (!latest || !latest.contest?.equals(prepared.contest) || latest.uid !== prepared.uid || latest.pid !== prepared.pid) {
+            logger.info('Record changed during subscription domain=%s rid=%s uid=%d', prepared.domainId, prepared._id, this.user._id);
+            this.close(4003, 'Problem set record access revoked');
+            return;
+        }
+        if (!isEqual(prepared, latest)) await this.onRecordChange(latest);
     }
 
     isDisposed() {
@@ -2158,6 +2214,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
 
     async cleanup() {
         this.disposed = true;
+        this.preparedRecord = undefined;
         this.active = false;
         if (this.disconnectTimeout) {
             clearTimeout(this.disconnectTimeout);
@@ -2185,81 +2242,82 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         await this.sendDetailUpdate(rdoc, ++this.updateRevision);
     }
 
-    private async sendDetailUpdate(source: RecordDoc, revision: number, refreshed?: Tdoc): Promise<void> {
-        let rdoc = source;
-        const superseded = () => this.disposed || revision !== this.updateRevision;
-        let teamAccess = false;
-        if (this.teamRecordAccess) {
-            teamAccess = await canAccessCurrentTeamRecord(this.args.domainId, rdoc, this.user._id);
-            if (superseded()) return;
-            if (!teamAccess) {
-                this.close(4003, 'Team record access revoked');
-                return;
-            }
+    private async detailPolicy(source: RecordDoc, tdoc: Tdoc | undefined, live: boolean) {
+        const teamAccess = this.teamRecordAccess && await canAccessCurrentTeamRecord(this.args.domainId, source, this.user._id);
+        if (this.teamRecordAccess && !teamAccess) throw new PermissionError(PERM.PERM_VIEW_RECORD);
+        const policy = live ? await this.contestDetailAccess(tdoc, source, teamAccess) : null;
+        const access = policy?.access ?? (tdoc ? await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc) : null);
+        const codeOnly = !!policy?.codeOnly;
+        const selfStatus = policy && this.user.hasPerm(PERM.PERM_READ_RECORD_CODE_ACCEPT)
+            ? (await problem.getStatus(source.domainId, source.pid, this.user._id))?.status : undefined;
+        const canViewCode = policy ? await canViewRecordCode({
+            handler: this,
+            rdoc: source,
+            tdoc,
+            selfStatus,
+            contextualProblemAccess: false,
+            teamRecordAccess: teamAccess,
+            canShowRecordForUser: policy.details,
+            hasRealContestRecord: true,
+        }) : this.canViewCode;
+        const canSeeHomework = Boolean(access?.canViewGrades || access?.canViewCode || access?.canGrade || access?.canRejudgeRecords
+            || (tdoc && canManageTeachContainer(this.user, 'homework', tdoc)));
+        const canViewProblem = !tdoc?.setConfig || await canUseSetCapability(tdoc, this.user, 'view');
+        const formal = formalHintSet(source, tdoc);
+        let showHints = false;
+        if (formal && this.noTemplate && !codeOnly && canViewProblem && hasJudgedCases(source)) {
+            const immediate = homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc));
+            const status = !formal.setConfig && !immediate && formal.duration
+                ? await contest.getStatus(formal.domainId, formal.docId, this.user._id) : undefined;
+            showHints = hintsReleased(formal, immediate, status);
         }
+        return {
+            teamAccess, codeOnly, canViewCode, canSeeHomework, canViewProblem, showHints, window: recordFeedbackWindow(tdoc),
+            project: !!policy?.project,
+            canRejudge: !!access?.canRejudgeRecords,
+        };
+    }
+
+    private async readDetailPolicy(source: RecordDoc, live: boolean, superseded: () => boolean) {
         let tdoc = this.tdoc;
-        let connContestAccess: ResolvedTeachAccess | null;
-        let codeOnly = false;
-        let canViewCode = this.canViewCode;
-        if (tdoc && !this.postContestPracticeRecordAccess && !this.contestPretestRecordAccess
-            && (tdoc.setConfig || formalHintSet(rdoc, tdoc))) {
-            let policy: Awaited<ReturnType<RecordDetailConnectionHandler['contestDetailAccess']>>;
-            try {
-                tdoc = refreshed ?? await contest.get(tdoc.domainId, tdoc.docId);
-                if (superseded()) return;
-                policy = await this.contestDetailAccess(tdoc, rdoc, teamAccess);
-            } catch (error) {
-                if (superseded()) return;
-                const denied = error instanceof PermissionError || error instanceof ContestNotFoundError
-                    || error instanceof ContestClientFinishedError || error instanceof ValidationError;
-                if (!denied) throw error;
-                logger.info('Record detail access revoked domain=%s tid=%s rid=%s uid=%d reason=%s',
-                    tdoc.domainId, tdoc.docId, rdoc._id, this.user._id, error.message);
-                this.close(4003, 'Problem set record access revoked');
-                return;
-            }
-            if (superseded()) return;
-            connContestAccess = policy.access;
-            codeOnly = policy.codeOnly;
-            canViewCode = await canViewRecordCode({
-                handler: this,
-                rdoc,
-                tdoc,
-                selfStatus: this.selfProblemStatus,
-                contextualProblemAccess: false,
-                teamRecordAccess: teamAccess,
-                canShowRecordForUser: policy.details,
-                hasRealContestRecord: true,
-            });
-            if (policy.project) {
-                rdoc = await contest.applyProjection(tdoc, rdoc, this.user);
-                if (superseded()) return;
-                if (!tdoc.setConfig && tdoc.rule === 'exam') {
-                    rdoc = projectLiveExamRecord(tdoc, rdoc, this.pdoc ? effectiveProblemKind(this.pdoc) : null);
-                }
-            }
-        } else {
-            connContestAccess = tdoc ? await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc) : null;
+        try {
+            if (live) tdoc = await contest.get(tdoc.domainId, tdoc.docId);
+            if (superseded()) return null;
+            const policy = await this.detailPolicy(source, tdoc, live);
+            return superseded() ? null : { tdoc, policy };
+        } catch (error) {
+            if (superseded()) return null;
+            const denied = error instanceof PermissionError || error instanceof ContestNotFoundError
+                || error instanceof ContestClientFinishedError || error instanceof ValidationError;
+            if (!live || !denied) throw error;
+            logger.info('Record detail access revoked domain=%s tid=%s rid=%s uid=%d reason=%s',
+                source.domainId, source.contest, source._id, this.user._id, error.message);
+            this.close(4003, 'Problem set record access revoked');
+            return null;
         }
-        const canRejudgeDetail =
-            !codeOnly &&
-            (await canRejudgeOrCancelRecord(String(this.domain?._id || this.args.domainId || rdoc.domainId), this.user, rdoc, tdoc));
-        const recordScoreAction = canRejudgeDetail ? await getRecordScoreAction(rdoc, true) : null;
-        if (superseded()) return;
-        const canSeeConnHomework = Boolean(
-            connContestAccess?.canViewGrades ||
-                connContestAccess?.canViewCode ||
-                connContestAccess?.canGrade ||
-                connContestAccess?.canRejudgeRecords ||
-                (tdoc && canManageTeachContainer(this.user, 'homework', tdoc)),
-        );
-        if (tdoc && this.pdoc && concealHomeworkObjectiveFromStudent(tdoc, canSeeConnHomework)
+    }
+
+    private async detailPayload(
+        projected: RecordDoc,
+        tdoc: Tdoc | undefined,
+        policy: Awaited<ReturnType<RecordDetailConnectionHandler['detailPolicy']>>,
+        superseded: () => boolean,
+    ) {
+        let rdoc = projected;
+        if (policy.project && !tdoc.setConfig && tdoc.rule === 'exam') {
+            rdoc = projectLiveExamRecord(tdoc, rdoc, this.pdoc ? effectiveProblemKind(this.pdoc) : null);
+        }
+        const canRejudge = !policy.codeOnly
+            && await canRejudgeOrCancelRecord(String(this.domain?._id || this.args.domainId || rdoc.domainId), this.user, rdoc, tdoc);
+        const recordScoreAction = canRejudge ? await getRecordScoreAction(rdoc, true) : null;
+        if (superseded()) return null;
+        if (tdoc && this.pdoc && concealHomeworkObjectiveFromStudent(tdoc, policy.canSeeHomework)
             && !homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc))) {
             rdoc = concealObjectiveRecord(rdoc);
         }
         rdoc = omit(rdoc, INTERNAL_RECORD_FIELDS) as RecordDoc;
         rdoc = formatRecordJudgeMessages(rdoc, this.translate.bind(this));
-        if (!canViewCode) {
+        if (!policy.canViewCode) {
             rdoc = {
                 ...rdoc,
                 code: '',
@@ -2267,53 +2325,62 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
                 compilerTexts: [],
             };
         }
-        if (codeOnly) {
+        if (policy.codeOnly) {
             const payload = buildExamModeRecordCodePayload({ rdoc, tdoc, pdoc: this.pdoc, langs });
-            this.send({ rdoc: payload.rdoc });
-            return;
+            return { rdoc: payload.rdoc };
         }
         if (this.noTemplate) {
             const formal = formalHintSet(rdoc, tdoc);
-            let testHints: TestHints = {};
-            if (formal && hasJudgedCases(rdoc)) {
-                const immediate = homeworkKindRevealsVerdict(effectiveProblemKind(this.pdoc));
-                const status = !formal.setConfig && !immediate && formal.duration
-                    ? await contest.getStatus(formal.domainId, formal.docId, this.user._id) : undefined;
-                if (hintsReleased(formal, immediate, status)) {
-                    testHints = await recordTestHints(rdoc, formal, this.user, {
-                        kind: 'record-detail-connection',
-                        contextualProblemAccess: false,
-                        authorizedSetRecord: !!formal.setConfig,
-                        contest: rdoc.contest,
-                        teamRecordAccess: teamAccess,
-                        recordUid: rdoc.uid,
-                    });
-                }
-                if (superseded()) return;
-                // A settings edit need not trigger another judge event. Reproject the original
-                // record once if policy changed during the lookups. Joining only changes the count.
-                const latest = await contest.get(formal.domainId, formal.docId);
-                if (superseded()) return;
-                if (!isEqual(omit(formal, 'attend'), omit(latest, 'attend'))) {
-                    if (!refreshed) return this.sendDetailUpdate(source, revision, latest);
-                    logger.info('Record detail policy changed repeatedly domain=%s tid=%s rid=%s uid=%d',
-                        formal.domainId, formal.docId, rdoc._id, this.user._id);
-                    this.close(1013, 'Record policy changed, please reconnect');
-                    return;
-                }
+            const testHints = formal && policy.showHints && hasJudgedCases(rdoc)
+                ? await recordTestHints(rdoc, formal, this.user, {
+                    kind: 'record-detail-connection',
+                    contextualProblemAccess: false,
+                    authorizedSetRecord: !!formal.setConfig,
+                    contest: rdoc.contest,
+                    teamRecordAccess: policy.teamAccess,
+                    recordUid: rdoc.uid,
+                }, policy.canViewProblem) : {};
+            return { rdoc, recordScoreAction, ...(formal && { testHints }) };
+        }
+        const pdoc = await projectRecordProblem(tdoc, this.user, this.pdoc, policy.canViewProblem);
+        if (superseded()) return null;
+        const statusHtml = await this.renderHTML('record_detail_status.html', { rdoc, pdoc });
+        const summaryHtml = await this.renderHTML('record_detail_summary.html', { rdoc, pdoc });
+        return { status: rdoc.status, status_html: statusHtml, summary_html: summaryHtml };
+    }
+
+    private async sendDetailUpdate(source: RecordDoc, revision: number): Promise<void> {
+        const superseded = () => this.disposed || revision !== this.updateRevision;
+        const live = !!this.tdoc && !this.postContestPracticeRecordAccess && !this.contestPretestRecordAccess
+            && (!!this.tdoc.setConfig || !!formalHintSet(source, this.tdoc));
+        let current = await this.readDetailPolicy(source, live, superseded);
+        for (let attempt = 0; current; attempt++) {
+            const { tdoc, policy } = current;
+            const projected = policy.project ? await contest.applyProjection(tdoc, source, this.user) : source;
+            if (superseded()) return;
+            const payload = await this.detailPayload(projected, tdoc, policy, superseded);
+            if (!payload || superseded()) return;
+            if (!live) {
+                this.send(payload);
+                return;
             }
-            if (!superseded()) this.send({ rdoc, recordScoreAction, ...(formal && { testHints }) });
-        } else {
-            const pdoc = await projectRecordProblem(tdoc, this.user, this.pdoc);
+
+            // Group membership, client state and personal deadlines change independently of the set.
+            // A retry may have no test cases left, but its verdict still needs the same final check.
+            const checkRound = policy.project && source.setRoundId && hasRoundFeedback(tdoc);
+            const roundChanged = checkRound && !isEqual(projected, await contest.applyProjection(tdoc, source, this.user));
             if (superseded()) return;
-            const statusHtml = await this.renderHTML('record_detail_status.html', { rdoc, pdoc });
-            const summaryHtml = await this.renderHTML('record_detail_summary.html', { rdoc, pdoc });
-            if (superseded()) return;
-            this.send({
-                status: rdoc.status,
-                status_html: statusHtml,
-                summary_html: summaryHtml,
-            });
+            const latest = await this.readDetailPolicy(source, live, superseded);
+            if (!latest) return;
+            if (!roundChanged && sameRecordPolicy(tdoc, latest.tdoc) && isEqual(policy, latest.policy)) {
+                this.send(payload);
+                return;
+            }
+            if (attempt === 1) {
+                closeUnstableRecordPolicy(this, tdoc, source._id);
+                return;
+            }
+            current = latest;
         }
     }
 
@@ -2322,6 +2389,8 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     async onRecordChange(rdoc: RecordDoc, $set?: any, $push?: any) {
         if (this.disposed) return;
         if (rdoc._id.toString() !== this.rid) return;
+        this.preparedRecord = undefined;
+        this.updateRevision++;
         if (rdoc.setPractice || rdoc.setPracticePretest) {
             try {
                 await this.sendUpdate(rdoc);
@@ -2363,6 +2432,9 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
 }
 
 export async function apply(ctx) {
+    ctx.on('connection/active', (handler: ConnectionHandler) => {
+        if (handler instanceof RecordDetailConnectionHandler) return handler.refreshAfterSubscribe();
+    });
     ctx.Route('record_main', '/record', RecordListHandler);
     ctx.Route('record_detail', '/record/:rid', RecordDetailHandler);
     ctx.Connection('record_conn', '/record-conn', RecordMainConnectionHandler);

@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+import { resolve as resolvePath } from 'node:path';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -52,6 +54,19 @@ vi.mock('../src/components/uploader', () => ({
 const files = ['CONFIG.YML', '1.in', '1.out', '2.in', '2.out', 'helper.h'].map((name) => ({ name }));
 const cases = [{ input: '1.in', output: '1.out', score: 90, hint: '检查边界', hintPublic: false }, { input: '2.in', output: '2.out', score: 10 }];
 const source = { time: '1s', judge_extra_files: ['helper.h'], subtasks: [{ type: 'sum', cases }] };
+const serverYaml: { load(source: string): unknown } = createRequire(resolvePath(import.meta.dirname, '../../hydrooj/package.json'))('js-yaml');
+
+function readUploadedConfig(form: FormData) {
+  expect(form.get('filename')).toBe('config.yaml');
+  const file = form.get('file');
+  if (!(file instanceof File)) throw new Error('缺少上传的配置文件');
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = reject;
+    reader.readAsText(file);
+  });
+}
 
 describe('评测配置编辑', () => {
   it.each([40, 100])('旧 max 组标为 %i 分时保留原配置，修正组分后允许保存', (score) => {
@@ -107,17 +122,59 @@ describe('评测配置编辑', () => {
     expect(YAML.parse(text)).toEqual({ ...source, time: '2s' });
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-    const form: FormData = fetch.mock.calls[1][1].body;
-    expect(form.get('filename')).toBe('config.yaml');
-    const file = form.get('file');
-    if (!(file instanceof File)) throw new Error('缺少上传的配置文件');
-    const reader = new FileReader();
-    const submitted = new Promise((resolve, reject) => {
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = reject;
+    expect(await readUploadedConfig(fetch.mock.calls[1][1].body)).toBe(text);
+  });
+
+  it('手写 YAML 上传时仅给服务端会误读的测试点提示加引号，成功后同步编辑器原文', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: true, active: [], canOverride: false }))
+      .mockResolvedValueOnce(Response.json({ ok: true, operation: 'upload_file', type: 'testdata', filename: 'config.yaml' }));
+    vi.stubGlobal('fetch', fetch);
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml="time: 1s" />);
+    fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
+    const raw = [
+      '# 自定义格式',
+      'extra: {hint: 1_000, size: 32}',
+      'cases:',
+      '  - input: 1.in',
+      '    output: 1.out',
+      '    hint:   2026-12-27   # 日期',
+      '    hintTeacher: true',
+      '  - {input: 2.in, output: 2.out, hint: 1_000}',
+      "  - {input: 1.in, output: 1.out, hint: '1_000'}",
+      '  - {input: 2.in, output: 2.out, hint: 检查边界}',
+    ].join('\n');
+    fireEvent.change(screen.getByRole('textbox', { name: 'YAML' }), { target: { value: raw } });
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const submitted = await readUploadedConfig(fetch.mock.calls[1][1].body);
+    expect(serverYaml.load(submitted)).toMatchObject({
+      extra: { hint: 1000, size: 32 },
+      cases: [{ hint: '2026-12-27', hintTeacher: true }, { hint: '1_000' }, { hint: '1_000' }, { hint: '检查边界' }],
     });
-    reader.readAsText(file);
-    expect(await submitted).toBe(text);
+    expect(submitted).toBe(raw.replace('2026-12-27', '"2026-12-27"').replace('1_000}', '"1_000"}'));
+    expect(screen.getByRole('textbox', { name: 'YAML' })).toHaveValue(submitted);
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+
+  it('保存期间继续编辑子任务提示，上传回执保留当前草稿', async () => {
+    const upload = Promise.withResolvers<Response>();
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: true, active: [], canOverride: false }))
+      .mockReturnValueOnce(upload.promise);
+    vi.stubGlobal('fetch', fetch);
+    const raw = 'subtasks:\n  - cases: [{input: 1.in, output: 1.out, hint: 1_000}]\n';
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={raw} />);
+    fireEvent.click(screen.getByRole('tab', { name: '原始 YAML' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const draft = raw.replace('1_000', '修改后的提示');
+    fireEvent.change(screen.getByRole('textbox', { name: 'YAML' }), { target: { value: draft } });
+    upload.resolve(Response.json({ ok: true, operation: 'upload_file', type: 'testdata', filename: 'config.yaml' }));
+    await waitFor(() => expect(screen.queryByText('保存中')).not.toBeInTheDocument());
+    expect(screen.getByRole('textbox', { name: 'YAML' })).toHaveValue(draft);
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+    expect(serverYaml.load(await readUploadedConfig(fetch.mock.calls[1][1].body))).toEqual(YAML.parse(raw));
   });
 
   it('自动配对只补充未用文件，新建分组时保留原分组和待分组的用例', () => {

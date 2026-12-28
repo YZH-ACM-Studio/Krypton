@@ -139,7 +139,11 @@ describe('personal IOI results on a frozen public scoreboard', () => {
     }
 
     async function board(uid: number, overrides: Record<string, unknown> = {}) {
-        const handler = { user: { _id: uid, own: () => true }, translate: (text: string) => text, args: { uid: 2 } };
+        const user = {
+            _id: uid, own: () => uid === storedContest.owner, hasPerm: () => false,
+            hasPriv: () => overrides.revealLocked === true,
+        };
+        const handler = { user, translate: (text: string) => text, args: { uid: 2 } };
         return contestModel.getScoreboard.call(handler as any, 'system', storedContest.docId, {
             isExport: false, showDisplayName: false, lockAt: storedContest.lockAt, showSelfResults: true, ...overrides,
         });
@@ -217,7 +221,8 @@ describe('personal IOI results on a frozen public scoreboard', () => {
     });
 
     it('does not personalize before the lock, after unlocking, or for other contest rules', async () => {
-        for (const settings of [{ lockAt: new Date('2029-01-01') }, { unlocked: true }, { rule: 'oi' }, { rule: 'acm' }]) {
+        // OI standings during the contest require the organizer's view. IOI and ACM are public here.
+        for (const settings of [{ lockAt: new Date('2029-01-01') }, { unlocked: true }, { rule: 'oi', owner: 1 }, { rule: 'acm' }]) {
             setup(settings);
             const [, plain] = await board(1, { showSelfResults: false });
             const [, rows] = await board(1);

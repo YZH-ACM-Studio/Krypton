@@ -594,7 +594,8 @@ function buildGroups(
     problems: ProblemInput[],
     useLetters: boolean,
     hideTitle: boolean,
-    resultFor: (problem: ProblemInput) => Pick<WsItem, 'state' | 'submits' | 'lastScore' | 'feedback'>,
+    resultFor: (problem: ProblemInput) => Pick<WsItem,
+        'state' | 'submits' | 'lastScore' | 'feedback' | 'feedbackRefreshAt' | 'feedbackOnRelease'>,
 ): WsGroup[] {
     const make = (problem: ProblemInput, label: string): WsItem => ({
         pid: problem.pid,
@@ -766,6 +767,11 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             return { state: hasAnswerKeys(draft?.answers) || judged ? 'submitted' : 'empty', submits: 0, lastScore: null };
         }
         const state = legacyItemState(flavor, handedIn, verdictVisible, problem.kind, draft, facts);
+        // Legacy compiled fills show the verdict immediately. The record route rechecks hints at the student's deadline.
+        if (flavor === 'homework' && mode !== 'preview' && !locked && phase === 'answering' && attended(input.tsdoc)
+            && clock.personalEndAt && problem.kind === 'program_fill' && problem.judged) {
+            return { state, submits, lastScore, feedbackRefreshAt: clock.personalEndAt.toISOString() };
+        }
         return { state, submits, lastScore };
     });
     const answered = groups.reduce((count, group) => count + group.items.filter((item) => item.state !== 'empty').length, 0);

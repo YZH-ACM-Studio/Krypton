@@ -796,7 +796,7 @@ export function RecordsPage() {
         const existing = index >= 0 && normalizeId(current.rdocs[index]._id) === id;
         if (!existing && (page !== 1 || position >= pageSize)) return current;
         const rows = current.rdocs.slice();
-        if (existing) rows[position] = { ...rows[position], ...rdoc };
+        if (existing) rows[position] = rdoc;
         else rows.splice(position, 0, rdoc);
         if (rows.length > pageSize) {
           const actions = { ...current.recordScoreActions };
@@ -976,8 +976,8 @@ export function RecordsPage() {
                   return (
                     <TableRow key={String(r._id)}>
                       <TableCell>
-                        <a href={recordUrl} className="hover:underline" title={statusDisplay(verdictStatus(r.status), listVerdictTexts).label}>
-                          <Verdict status={verdictStatus(r.status)} texts={listVerdictTexts} compact />
+                        <a href={recordUrl} className="hover:underline" title={typeof r.status === 'number' ? statusDisplay(r.status, listVerdictTexts).label : '查看提交记录'}>
+                          {typeof r.status === 'number' ? <Verdict status={r.status} texts={listVerdictTexts} compact /> : '未公开'}
                         </a>
                       </TableCell>
                       <TableCell className="min-w-0 max-w-72">
@@ -1222,8 +1222,6 @@ export function RecordDetailPage() {
   const bs = useBootstrap();
   const data = bs.page.data as RecordDetailPageData;
   const initialRdoc = data.rdoc || {};
-  // Live-tracking state — WS updates patch subtask/case progress in place
-  // so the user sees judging move from "Pending" → "Judging" → final.
   const [rdoc, setRdoc] = useState<RecordDocument>(initialRdoc);
   const [examRecordStatusVisible, setExamRecordStatusVisible] = useState(data.examRecordStatusVisible !== false);
   const [recordScoreAction, setRecordScoreAction] = useState<RecordScoreAction | null>(data.recordScoreAction || null);
@@ -1319,9 +1317,8 @@ export function RecordDetailPage() {
     },
     onRdoc: (next) => {
       if (!next || !next._id) return;
-      // Merge — preserve any fields the server may not echo (e.g. `code`
-      // may be omitted from later updates to save bandwidth).
-      setRdoc((cur) => ({ ...cur, ...next }) as RecordDocument);
+      // A live snapshot replaces all feedback. Only the submitted source can be omitted for bandwidth.
+      setRdoc((current) => ({ code: current.code, files: current.files, ...next }));
     },
     onRecordScoreAction: (action) => setRecordScoreAction((action as RecordScoreAction | null) || null),
     onTestHints: (hints) => setTestHints(readRecordTestHints(hints)),
@@ -1467,7 +1464,7 @@ export function RecordDetailPage() {
           <ExamRecordStatus visible={examRecordStatusVisible} rdoc={rdoc} fullScore={detailFullScore} texts={detailVerdictTexts} />
         ) : (
           <>
-            <Verdict status={verdictStatus(rdoc.status)} texts={detailVerdictTexts} size="lg" />
+            {typeof rdoc.status === 'number' ? <Verdict status={rdoc.status} texts={detailVerdictTexts} size="lg" /> : '判定未公开'}
             <span className={cn('font-semibold', scoreToneClass(rdoc.score, detailFullScore))}>{data.setPracticeUrls ? '评测原始分 ' : ''}{rdoc.score ?? '—'}</span>
             <span>{langDisplay(data.langs, rdoc.lang)}</span>
             <span>{formatRecordTime(rdoc._id, locale)}</span>

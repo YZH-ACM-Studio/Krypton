@@ -3,6 +3,7 @@ import {
   acknowledgeCodeSubmission,
   codeDraftScope,
   flushEndCodeDrafts,
+  nextCodeSubmissionSequence,
   onEndCodeSubmitted,
   rememberCodeSubmission,
   rememberEndCode,
@@ -419,8 +420,8 @@ function StatementHistorySplit({ statement, history }: { statement: ReactNode; h
   );
 }
 
-function useSubmissionHistory(url: string | null, pid: number, refreshKey: string | null, restore: SetWorkspace | null) {
-  const [rows, setRows] = useState<HistoryRow[] | null>(null);
+function useSubmissionHistory(url: string | null, pid: number, submittedRid: string | null, refreshKey: string | null, restore: SetWorkspace | null) {
+  const [history, setHistory] = useState<{ rows: HistoryRow[]; olderReceipt: string | null } | null>(null);
   const [error, setError] = useState('');
   const tid = restore?.tid;
   const roundId = restore?.officialRound?.id ?? null;
@@ -433,6 +434,7 @@ function useSubmissionHistory(url: string | null, pid: number, refreshKey: strin
     async function load(template: string) {
       const found = new Map<string, HistoryRow>();
       let previousLastId: string | undefined;
+      let olderReceipt: string | null = null;
       for (let page = 1; ; page++) {
         const body = await getJson(historyUrl(template, pid, page), RECORD_LIST_FAILURE, { signal });
         if (signal.aborted) return;
@@ -444,19 +446,22 @@ function useSubmissionHistory(url: string | null, pid: number, refreshKey: strin
         // The list is sorted by record ID. Include the rest of the same second
         // before choosing the most recently accepted submission.
         const latest = latestFormalRecord(tid, roundId, floor, found.values());
-        if (latest && Date.parse(last.at) + 1000 <= latest.acceptedAt) break;
+        if (latest && Date.parse(last.at) + 1000 <= latest.acceptedAt) {
+          // Only compare this boundary with the receipt already known when the read began.
+          if (submittedRid && submittedRid < last.id) olderReceipt = submittedRid;
+          break;
+        }
         previousLastId = last.id;
       }
-      setRows([...found.values()]);
+      setHistory({ rows: [...found.values()], olderReceipt });
     }
     load(url).catch((cause: unknown) => {
       if (signal.aborted) return;
-      setRows(null);
       setError(failureText(cause, RECORD_LIST_FAILURE));
     });
     return () => controller.abort();
-  }, [url, pid, refreshKey, tid, roundId, floor]);
-  return { rows, error };
+  }, [url, pid, submittedRid, refreshKey, tid, roundId, floor]);
+  return { rows: history?.rows ?? null, olderReceipt: history?.olderReceipt, error };
 }
 
 function latestFormalRecord(tid: string, roundId: string | null, floor: SetWorkspace['examJournalAfter'], rows: Iterable<HistoryRow>) {
@@ -923,7 +928,8 @@ function ProgramProblemPageImpl({
   const limits = useMemo(() => resolvedLimits(config, problem?.raw.programmingStatementView), [config, problem?.raw.programmingStatementView]);
   const optionsRef = useRef(options);
   optionsRef.current = options;
-  const countedRid = useRef<string | null>(null);
+  const countedRids = useRef(new Set<string>());
+  const latestRequest = useRef(0);
   const settledRid = useRef<string | null>(null);
   const practiceOperation = useRef<{ payload: string; id: string } | null>(null);
   const ephemeralCode = formalText || memoryGrade || verifyUrl !== null;
@@ -947,15 +953,17 @@ function ProgramProblemPageImpl({
   const reveal = showVerdict(ws, item);
   const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
   const canRestore = hasHistory && !ws.practice && !contestPostPractice && ws.mode !== 'preview'
-    && ws.locked === null && ws.officialRound !== null && item.feedback?.details !== false;
-  const history = useSubmissionHistory(hasHistory ? historyRecordsUrl : null, item.pid,
-    submittedRid && received && !received.judging ? `${submittedRid}:done` : submittedRid, canRestore ? ws : null);
+    && ws.locked === null && ws.officialRound !== null;
+  const submittedDone = received?.rid === submittedRid && !received.judging;
+  const history = useSubmissionHistory(hasHistory ? historyRecordsUrl : null, item.pid, submittedRid,
+    submittedRid ? `${seenSubmits}:${submittedDone}` : null, canRestore ? ws : null);
   const recordsCount = history.rows?.length ?? item.submits;
   const restoredRid = useMemo(() => {
-    if (!canRestore || !history.rows || (submittedRid && !history.rows.some((row) => row.id === submittedRid))) return null;
+    if (!canRestore || !history.rows) return null;
+    if (submittedRid && submittedRid !== history.olderReceipt && !history.rows.some((row) => row.id === submittedRid)) return null;
     return latestFormalRecord(ws.tid, ws.officialRound?.id ?? null, ws.examJournalAfter, history.rows)?.id ?? null;
-  }, [canRestore, ws, history.rows, submittedRid]);
-  const rid = submitting || (deferred && !submittedRid) ? null : restoredRid ?? submittedRid;
+  }, [canRestore, ws, history.rows, history.olderReceipt, submittedRid]);
+  const rid = deferred && !submittedRid ? null : restoredRid ?? submittedRid;
   const result = received?.rid === rid ? received : null;
   const [verifyAttempts, setVerifyAttempts] = useState<VerifyAttempt[]>([]);
   const [regionGrades, setRegionGrades] = useState<Record<string, RegionGrade>>({});
@@ -965,26 +973,28 @@ function ProgramProblemPageImpl({
   const mounted = useRef(true);
   const submittingRef = useRef(false);
 
-  const showSubmission = useCallback((nextRid: string, immediate: JudgeResult | null) => {
-    if (countedRid.current !== nextRid) {
-      countedRid.current = nextRid;
-      setSeenSubmits((count) => count + 1);
-    }
+  const showSubmission = useCallback((nextRid: string, immediate: JudgeResult | null, sequence: number) => {
+    if (countedRids.current.has(nextRid)) return;
+    countedRids.current.add(nextRid);
+    // Every distinct receipt refreshes history. Only a newer request can change the
+    // selection before the server's acceptance times have been compared.
+    setSeenSubmits((count) => count + 1);
+    if (sequence < latestRequest.current) return;
+    latestRequest.current = sequence;
+    setError('');
     settledRid.current = immediate ? nextRid : null;
     setRid(nextRid);
     setRecordsVisible(true);
     const hidden = !reveal && item.feedback?.score !== true;
     setDeferred(hidden);
-    setResult(hidden ? null : immediate ? { ...immediate, rid: nextRid, judging: false }
-      : { rid: nextRid, status: null, score: null, time: null, judging: true, cases: [] });
+    if (immediate && !hidden) setResult({ ...immediate, rid: nextRid, judging: false });
   }, [reveal, item.feedback?.score]);
 
   useEffect(() => {
     if (!ws.rules?.autoSaveBeforeEnd || !ws.officialRound || !canEdit || textFill || ws.practice || contestPostPractice) return;
-    return onEndCodeSubmitted((scope, pid, nextRid) => {
-      if (`${scope}:${pid}` !== draftKey || countedRid.current === nextRid) return;
-      setError('');
-      showSubmission(nextRid, null);
+    return onEndCodeSubmitted((scope, pid, nextRid, sequence) => {
+      if (`${scope}:${pid}` !== draftKey) return;
+      showSubmission(nextRid, null, sequence);
     });
   }, [ws.rules?.autoSaveBeforeEnd, ws.officialRound, canEdit, textFill, ws.practice, contestPostPractice, draftKey, showSubmission]);
 
@@ -1068,7 +1078,8 @@ function ProgramProblemPageImpl({
 
   useLayoutEffect(() => {
     flushLocalCodeDraft();
-    countedRid.current = null;
+    countedRids.current.clear();
+    latestRequest.current = 0;
     settledRid.current = null;
     savedTextRef.current = null;
     setLang(ws.practice ? defaultPracticeLang(optionsRef.current) : pickLang(draftKey, optionsRef.current));
@@ -1107,24 +1118,25 @@ function ProgramProblemPageImpl({
   useEffect(() => {
     if (!rid || settledRid.current === rid || (!showVerdict(ws, item) && item.feedback?.score !== true)) return undefined;
     const recordUrl = fillToken(recordDetailTemplate, '__RID__', rid);
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     const started = Date.now();
     const run = async () => {
-      while (!cancelled) {
+      while (!signal.aborted) {
         try {
-          const parsed = parseWorkspaceRecord(await getJson(recordUrl, RECORD_FAILURE), showVerdict(ws, item));
-          if (cancelled) return;
+          const parsed = parseWorkspaceRecord(await getJson(recordUrl, RECORD_FAILURE, { signal }), showVerdict(ws, item));
+          if (signal.aborted) return;
           setDeferred(false);
           setResult({ ...parsed, rid });
           if (!parsed.judging) return;
         } catch (cause) {
-          if (cancelled) return;
+          if (signal.aborted) return;
           console.error('Record poll failed', { tid: ws.tid, pid: item.pid, rid, cause });
           setError(failureText(cause, RECORD_FAILURE));
           return;
         }
         if (Date.now() - started >= POLL_LIMIT_MS) {
-          if (!cancelled) setError('评测结果等待超时。');
+          if (!signal.aborted) setError('评测结果等待超时。');
           return;
         }
         await new Promise<void>((resolve) => {
@@ -1133,10 +1145,8 @@ function ProgramProblemPageImpl({
       }
     };
     void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [rid, submittedRid, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, item.feedback?.details, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
+    return () => controller.abort();
+  }, [rid, feedback.recordCheckAt, item.kind, item.pid, item.feedback?.verdict, item.feedback?.score, item.feedback?.details, ws.kind, ws.flavor, ws.phase, ws.urls.practice, ws.verdictVisible, ws.objectiveVerdictVisible, recordDetailTemplate, ws.tid]);
 
   const updateCode = useCallback((next: string) => {
     const current = interactionRef.current;
@@ -1277,8 +1287,6 @@ function ProgramProblemPageImpl({
     setSubmitting(true);
     setError('');
     setCacheWarning('');
-    setDeferred(false);
-    setResult(null);
     try {
       const filled = structured
         ? Object.values(regionValues).some((value) => value.trim().length > 0)
@@ -1328,6 +1336,7 @@ function ProgramProblemPageImpl({
         return;
       }
       let posted: Record<string, unknown>;
+      const sequence = nextCodeSubmissionSequence();
       if (ws.practice) {
         if (!ws.urls.submit) throw new TypeError('补题提交地址缺失。');
         const payload = JSON.stringify([ws.practice.paperKey, item.pid, nextLang, source]);
@@ -1379,7 +1388,7 @@ function ProgramProblemPageImpl({
         setDeferred(true);
         return;
       }
-      showSubmission(outcome.rid, immediateResult);
+      showSubmission(outcome.rid, immediateResult, sequence);
     } catch (cause) {
       console.error('Program problem submit failed', { tid: ws.tid, pid: item.pid, cause });
       if (mounted.current) {
@@ -1470,7 +1479,7 @@ function ProgramProblemPageImpl({
     {scoreText ? <span className="tabular">{scoreText}</span> : null}
     {attemptText ? <span>{attemptText}</span> : null}
     {timeText ? <span className="font-mono tabular">{timeText}</span> : null}
-    {!formalText && !result && !deferred && item.state === 'empty' ? <span>还没提交</span> : null}
+    {!formalText && !rid && !deferred && item.state === 'empty' ? <span>还没提交</span> : null}
     <span className="tabular">{footer.right}</span>
   </>;
   const primaryAction = formalText ? (

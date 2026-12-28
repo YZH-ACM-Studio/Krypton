@@ -17,6 +17,7 @@ import {
   parseJudgeConfig,
   parseMemoryMB,
   parseTimeMS,
+  prepareJudgeConfigUpload,
   serializeJudgeConfig,
   splitMemory,
   splitTime,
@@ -318,6 +319,7 @@ describe('parseJudgeConfig', () => {
 
   it.each([
     [{ hint: 5 }, '提示必须是文本'],
+    [{ hint: false }, '提示必须是文本'],
     [{ hint: null }, '提示必须是文本'],
     [{ hintPublic: 1 }, '提示公开标记必须是布尔值'],
     [{ hintPublic: 'false' }, '提示公开标记必须是布尔值'],
@@ -360,7 +362,45 @@ describe('parseJudgeConfig', () => {
   });
 });
 
+describe('prepareJudgeConfigUpload', () => {
+  it('preserves scalar styles, line endings and invalid types when quoting hand-written hints', () => {
+    const raw = [
+      'cases:',
+      '  - hint: 2026-12-27T02:03:04+08:00 # time',
+      '  - hint: !!str 1_000',
+      '  - hint: |-',
+      '      1_000',
+      '  - hint: true',
+      '  - hint: 1000',
+    ].join('\r\n');
+    const saved = prepareJudgeConfigUpload(raw);
+    expect(saved).toBe(raw.replace('2026-12-27T02:03:04+08:00', '"2026-12-27T02:03:04+08:00"'));
+    expect(prepareJudgeConfigUpload(saved)).toBe(saved);
+    expect(serverYaml.load(saved)).toEqual(YAML.parse(raw));
+    expect(parseJudgeConfig(saved).error).toContain('测试点 4 的提示必须是文本');
+  });
+});
+
 describe('serializeJudgeConfig', () => {
+  it('keeps plain subtask hints as text for the server when only the global time changes', () => {
+    const hints = ['2026-12-27', '2026-12-27T15:00:00.Z', '1_000', '-1_000.5', '0b101', '0xCA_FE', '0o7_7'];
+    const source = [
+      'time: 1s',
+      'subtasks:',
+      '  - type: sum',
+      '    cases:',
+      ...hints.map((hint) => `      - { input: 1.in, output: 1.out, hint: ${hint}, hintTeacher: true }`),
+      "      - { input: 2.in, output: 2.out, hint: '1_000' } # keep",
+      '      - { input: 2.in, output: 2.out, hint: 1_000 分 }',
+    ].join('\n');
+    const { config, error } = parseJudgeConfig(source);
+    expect(error).toBeUndefined();
+    const saved = serializeJudgeConfig({ ...config, time: '2s' }, { preserveSource: source });
+    expect(serverYaml.load(saved)).toEqual({ ...YAML.parse(source), time: '2s' });
+    expect(saved).toContain("hint: '1_000' } # keep");
+    expect(saved).toContain('hint: 1_000 分 }');
+  });
+
   it('keeps quoted legacy hints as text for the server when a case limit changes', () => {
     const source = '# limits\ntime: 1s\ncases:\n  - input: 1.in\n    output: 1.out\n    hint: "2026-12-27"\n    hintPublic: true\n';
     const { config } = parseJudgeConfig(source);

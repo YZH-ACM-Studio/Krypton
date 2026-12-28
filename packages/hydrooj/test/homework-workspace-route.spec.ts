@@ -846,6 +846,40 @@ describe('homework workspace route', { concurrency: false }, () => {
         }
     });
 
+    it('schedules compiled fill hints at the earlier legacy homework deadline without a round', async () => {
+        const startAt = at(-HOUR / 2);
+        const deadline = new Date(startAt.getTime() + HOUR);
+        status = { attend: 1, startAt, journal: [{ pid: FILL_PID, rid: new ObjectId(), status: 1, score: 100 }] };
+        fillMode = 'compile';
+        for (const endAt of [at(2 * HOUR), at(HOUR / 4)]) {
+            currentHomework = openHomework({ duration: 1, endAt, pids: [FILL_PID, BARE_PID] });
+            const workspace = workspaceOf((await readBody(student())).body);
+            expect(workspace).not.to.have.property('officialRound');
+            const item = workspace?.groups?.find((group) => group.kind === 'program_fill')?.items?.[0];
+            expect(item).not.to.have.property('feedback');
+            expect(item).to.have.property('state', 'correct');
+            expect(item).to.have.property('feedbackRefreshAt', (deadline < endAt ? deadline : endAt).toISOString());
+            expect(workspace?.groups?.find((group) => group.kind === 'programming')?.items?.[0]).not.to.have.property('feedbackRefreshAt');
+        }
+    });
+
+    it('skips the legacy homework hint timer for text fills, previews, hidden verdicts and closed attempts', async () => {
+        const doc = openHomework({ duration: 1, beginAt: at(-3 * HOUR), pids: [FILL_PID] });
+        currentHomework = doc;
+        const item = async (actor: Actor) => workspaceOf((await readBody(actor)).body)?.groups?.[0]?.items?.[0];
+        expect(await item(student())).not.to.have.property('feedbackRefreshAt');
+        fillMode = 'compile';
+        expect(await item(manager())).not.to.have.property('feedbackRefreshAt');
+        const hidden = { ...doc, homeworkShowObjectiveVerdict: false };
+        currentHomework = hidden;
+        expect(await item(student())).not.to.have.property('feedbackRefreshAt');
+        currentHomework = doc;
+        status.startAt = at(-2 * HOUR);
+        expect(await item(student())).not.to.have.property('feedbackRefreshAt');
+        status = { attend: 0, startAt: at(-HOUR / 2) };
+        expect(await item(student())).not.to.have.property('feedbackRefreshAt');
+    });
+
     it('locks an unstarted personal homework and ships no statements', async () => {
         currentHomework = openHomework({
             duration: 1.5,

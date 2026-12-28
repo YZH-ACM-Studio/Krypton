@@ -276,7 +276,14 @@ export function endSaveDue(ws: SetWorkspace, now: number): boolean {
   return now >= end - 30_000 && now < end;
 }
 
-type CodeReceiptListener = (scope: string, pid: number, rid: string) => void;
+// The manual editor and the paper timer can both be waiting for a receipt.
+// Their launch order is local to this tab and independent of response timing.
+let submissionSequence = 0;
+export function nextCodeSubmissionSequence(): number {
+  return ++submissionSequence;
+}
+
+type CodeReceiptListener = (scope: string, pid: number, rid: string, sequence: number) => void;
 const endCodeListeners = new Set<CodeReceiptListener>();
 
 // The timer belongs to the whole paper. Notify the open editor for each accepted submission,
@@ -305,6 +312,7 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
         acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
         continue;
       }
+      const sequence = nextCodeSubmissionSequence();
       const result = await post(
         ws.urls.submitCode.replace('__PID__', encodeURIComponent(String(row.pid))),
         { code: row.code, lang: row.lang, autoSaveId: row.autoSaveId, roundId: ws.officialRound.id },
@@ -312,7 +320,7 @@ export async function saveEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner, pos
       );
       if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
       acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
-      for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid);
+      for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid, sequence);
     } catch (cause) {
       failures.push(cause instanceof Error ? cause : new Error(String(cause || '结束前保存代码失败。'), { cause }));
     }

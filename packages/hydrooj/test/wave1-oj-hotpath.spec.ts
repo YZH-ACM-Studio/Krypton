@@ -1025,8 +1025,8 @@ describe('Wave 1 OJ core hotpath optimizations', () => {
         });
     });
 
-    describe('PERF-02: RecordDetailConnectionHandler single contest.get + applyProjection per tick & Wave 0 preservation', () => {
-        it('runs contest.get and applyProjection once per tick while keeping files={} and code sanitization', async () => {
+    describe('PERF-02: RecordDetailConnectionHandler bounded policy checks and Wave 0 preservation', () => {
+        it('checks the contest before and after projection while keeping files={} and code sanitization', async () => {
             const rid = new ObjectId();
             const tid = new ObjectId();
             let contestGetCalls = 0;
@@ -1172,7 +1172,7 @@ describe('Wave 1 OJ core hotpath optimizations', () => {
                     problemGetCalls = 0;
 
                     await h.sendUpdate(currentRecord);
-                    assert.equal(contestGetCalls, 1, 'sendUpdate must call contest.get at most once per tick');
+                    assert.equal(contestGetCalls, 2, 'sendUpdate must check the policy before projection and before delivery');
                     assert.equal(applyProjectionCalls, 1, 'sendUpdate must call applyProjection at most once per tick');
                     assert.equal(problemGetCalls, 0, 'sendUpdate must not re-fetch problem via problem.get');
                     const last = h.sent.at(-1);

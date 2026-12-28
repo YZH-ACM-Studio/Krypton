@@ -80,6 +80,33 @@ describe('exam record feedback projection', () => {
     expect(screen.getByText(/检查负数。/)).toBeVisible();
     publish({});
     expect(screen.queryByText(/检查负数。/)).toBeNull();
+    publish({ '4-8': { hint: '检查负数。' } });
+    act(() => DetailSocket.current.onmessage?.({ data: JSON.stringify({ rdoc }) }));
+    expect(screen.queryByText(/检查负数。/)).toBeNull();
+  });
+
+  it('replaces the live browser detail feedback when the next snapshot omits private fields', () => {
+    let publish: (rdoc: Record<string, unknown>) => void;
+    vi.stubGlobal('WebSocket', class {
+      onmessage?: (event: { data: string }) => void;
+      constructor() { publish = (rdoc) => this.onmessage?.({ data: JSON.stringify({ rdoc, testHints: {} }) }); }
+      close() {}
+    });
+    const initial = makeExamBootstrap({});
+    const identity = { _id: RID, pid: 1001, uid: 7, lang: 'cc.cc17' };
+    initial.page.data = {
+      tdoc: { docId: 'set-1' }, pdoc: { title: '编程题' },
+      rdoc: { ...identity, status: 1, score: 87, time: 123, memory: 3072, progress: 98, judgeTexts: ['评测完成'],
+        subtasks: { 1: { status: 1, score: 87 } } },
+    };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    for (const text of ['Accepted', '87', '123ms', '3 MiB', '98%', '评测完成', '子任务']) {
+      expect(screen.queryAllByText(text).length, text).toBeGreaterThan(0);
+    }
+    act(() => publish({ ...identity, testCases: [], judgeTexts: [], compilerTexts: [] }));
+    for (const text of ['Accepted', '87', '123ms', '3 MiB', '98%', '评测完成', '子任务', '等待评测']) {
+      expect(screen.queryAllByText(text).length, text).toBe(0);
+    }
   });
 
   it('accepts legacy finite case IDs and rejects malformed hint keys', () => {

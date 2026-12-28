@@ -24,10 +24,11 @@ import { useClockMinuteNow, useExamClock, type ExamServerClock } from '@/lib/exa
 import { formatDateTime } from '@/lib/format';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
-import { Progress, Stat } from '@/components/ui/display';
+import { Stat } from '@/components/ui/display';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { effectiveTeachCapabilities, type TeachAudienceSummary, type TeachContainerSummary, type TeachWorkbenchPayload } from '../model';
-import { paperFromPayload, paperNumbering, paperSummary } from '../paper';
+import { paperFromPayload, paperSummary } from '../paper';
+import { OverviewPassRates } from './overview-pass-rates';
 
 const MISSING = '\u2014';
 const SUMMARY_PREFIX_SEP = ' \u00B7 ';
@@ -35,7 +36,6 @@ const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 
 const READINESS_DESCRIPTION = '开始前确认这几项。点「去处理」直接跳到对应页签。';
-const PASS_RATE_DESCRIPTION = '通过人数 / 尝试人数';
 const NO_PROBLEM_DETAIL = '去「题目」页签加题';
 const PASS_MISSING_DETAIL = '不设则没有补考，只看是否交卷';
 const VIGIL_OFF_DETAIL = '未开启 · 在「高级」里配置';
@@ -60,14 +60,6 @@ interface TeachTabProps {
 interface StatEntry {
   label: string;
   value: string;
-}
-
-interface PassRow {
-  docId: number;
-  label: string;
-  title: string;
-  accepted: number;
-  attempted: number;
 }
 
 type QuickTarget =
@@ -281,31 +273,6 @@ function statEntries(payload: TeachWorkbenchPayload, now: number): StatEntry[] |
   ];
 }
 
-function passRows(payload: TeachWorkbenchPayload): PassRow[] | null {
-  if (payload.container.type === 'practice' || payload.stats === null) return null;
-  const stats = payload.stats.problemStats;
-  if (stats === null || stats.length === 0) return null;
-  const byId = new Map(stats.map((entry) => [entry.docId, entry]));
-  const numbers = paperNumbering(paperFromPayload(payload.paper, payload.container));
-  return payload.paper.problems.map((problem) => {
-    const label = numbers.get(problem.docId);
-    if (!label) throw new TypeError(`teach overview missing number for ${problem.docId}`);
-    const stat = byId.get(problem.docId);
-    return {
-      docId: problem.docId,
-      label,
-      title: problem.title,
-      accepted: stat?.accepted ?? 0,
-      attempted: stat?.attempted ?? 0,
-    };
-  });
-}
-
-function passPercent(accepted: number, attempted: number): number {
-  if (attempted <= 0) return 0;
-  return Math.round((accepted * 100) / attempted);
-}
-
 function quickTargets(payload: TeachWorkbenchPayload): QuickTarget[] {
   const { container, capabilities } = payload;
   const caps = effectiveTeachCapabilities(capabilities);
@@ -450,7 +417,6 @@ function OverviewStatsPanel({
 export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
   const bootstrap = useBootstrap();
   const caps = effectiveTeachCapabilities(payload.capabilities);
-  const rates = useMemo(() => passRows(payload), [payload]);
   const readiness = useMemo(() => readinessItems(payload), [payload]);
   const targets = useMemo(() => quickTargets(payload), [payload]);
   const info = useMemo(() => infoItems(payload.container, bootstrap.locale), [payload.container, bootstrap.locale]);
@@ -491,30 +457,7 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
           </ul>
         </Panel>
         <OverviewStatsPanel payload={payload} generatedAt={bootstrap.generatedAt} />
-        {rates ? (
-          <Panel
-            title="各题通过率"
-            description={PASS_RATE_DESCRIPTION}
-            actions={caps.canViewGrades || caps.canGrade || caps.canViewRoster ? (
-              <Button type="button" variant="ghost" size="sm" onClick={() => onNavigateTab('grades')}>
-                看成绩
-              </Button>
-            ) : undefined}
-          >
-            <div className="flex flex-col gap-3">
-              {rates.map((row) => (
-                <div key={row.docId} className="flex min-w-0 items-center gap-3">
-                  <span className="shrink-0 text-sm font-medium tabular">{row.label}</span>
-                  <span className="min-w-0 flex-1 truncate text-sm">{row.title}</span>
-                  <div className="w-24 shrink-0">
-                    <Progress value={passPercent(row.accepted, row.attempted)} size="sm" />
-                  </div>
-                  <span className="shrink-0 tabular text-xs">{`${row.accepted} / ${row.attempted}`}</span>
-                </div>
-              ))}
-            </div>
-          </Panel>
-        ) : null}
+        <OverviewPassRates payload={payload} onNavigateTab={onNavigateTab} />
       </div>
       <aside className="flex flex-col gap-4">
         <Panel title="快捷入口">

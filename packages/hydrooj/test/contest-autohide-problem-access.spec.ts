@@ -1,9 +1,14 @@
 import { expect } from 'chai';
 import { localizedErrorText } from '@hydrooj/framework';
+import { createDraftConfig } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
 import { requirePublishedForStudent } from '../src/lib/set-publication';
+import { legacyPaperVersion } from '../src/lib/legacy-paper-edit';
+import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
+import type { Tdoc } from '../src/interface';
+import { withStudentDirectory } from '../src/service/student-directory';
 import { usesAcmScoring } from '../src/model/contest-participation';
 
 const Module = require('module');
@@ -61,6 +66,7 @@ let scheduleTasks: any[];
 let nextScheduleId: number;
 let failScheduleAdd: boolean;
 let currentContest: any;
+let otherContest: any;
 let currentStatus: any;
 let recalcError: Error | null;
 let rejectConcurrentProblemEdits: boolean;
@@ -77,11 +83,12 @@ let failContestDel: Error | null;
 const contestStub: any = {
     requirePublishedForStudent,
     usesAcmScoring,
-    RULES: { acm: { hidden: false, TEXT: 'ACM' } },
-    async get(domainId: string) {
+    RULES: { acm: { hidden: false, TEXT: 'ACM' }, oi: { hidden: false, TEXT: 'OI' } },
+    async get(domainId: string, tid: string) {
         calls.modelDomains.push({ model: 'contest.get', domainId });
         if (contestGetError) throw contestGetError;
-        return currentContest;
+        const doc = tid === 'other' ? otherContest : currentContest;
+        return doc ? { ...doc } : null;
     },
     async getStatus(domainId: string) {
         calls.modelDomains.push({ model: 'contest.getStatus', domainId });
@@ -100,11 +107,13 @@ const contestStub: any = {
     async edit(...args: any[]) {
         calls.events.push('contest.edit');
         calls.contestEdits.push(args);
-        Object.assign(currentContest, args[2]);
+        const doc = args[1] === 'other' ? otherContest : currentContest;
+        return Object.assign(doc, args[2]);
     },
     async add(...args: any[]) {
         calls.events.push('contest.add');
         calls.contestAdds.push(args);
+        currentContest = { docId: 'new-contest', domainId: args[0], pids: args[7], endAt: args[6], ...args[9] };
         return 'new-contest';
     },
     async recalcStatus() {
@@ -117,7 +126,8 @@ const contestStub: any = {
         calls.contestDeletes.push(args);
         calls.contestDels.push(args);
         if (failContestDel) throw failContestDel;
-        currentContest = null;
+        if (args[1] === 'other') otherContest = null;
+        else currentContest = null;
     },
 };
 
@@ -285,14 +295,38 @@ const documentStub = {
     TYPE_CONTEST: 30,
     async set(...args: any[]) {
         calls.documentSets.push(args);
-        Object.assign(currentContest, args[3]);
+        Object.assign(args[2] === 'other' ? otherContest : currentContest, args[3]);
     },
     coll: {
-        async findOne() {
-            return null;
+        async findOne(query: {
+            domainId: string; docType: number; docId: { $ne: string }; pids: number; autoHide: boolean; endAt: { $gt: Date };
+            $or?: Array<{ autoHideProblemPids: number | { $exists: boolean } }>;
+        }) {
+            const doc = query.docId.$ne === 'other' ? currentContest : otherContest;
+            return doc && doc.domainId === query.domainId && query.docType === documentStub.TYPE_CONTEST
+                && (!query.$or || !doc.autoHideProblemPids || doc.autoHideProblemPids.includes(query.pids))
+                && doc.autoHide === query.autoHide && doc.endAt > query.endAt.$gt && doc.pids.includes(query.pids) ? doc : null;
+        },
+        async updateOne(query: {
+            domainId: string; docType: number; docId: string;
+            autoHidePendingPids: number[] | { $exists: false }; autoHideProblemPids: number[] | { $exists: false };
+        }, change: { $set: Record<string, unknown> }) {
+            const doc = query.docId === 'other' ? otherContest : currentContest;
+            const same = (expected: number[] | { $exists: false }, actual: number[] | undefined) =>
+                Array.isArray(expected) ? expected.join() === actual?.join() : actual === undefined;
+            if (!doc || query.domainId !== doc.domainId || query.docType !== documentStub.TYPE_CONTEST
+                || !same(query.autoHidePendingPids, doc.autoHidePendingPids)
+                || !same(query.autoHideProblemPids, doc.autoHideProblemPids)) {
+                return { matchedCount: 0 };
+            }
+            Object.assign(doc, change.$set);
+            return { matchedCount: 1 };
         },
         async findOneAndUpdate(...args: any[]) {
             calls.recalcClears.push(args);
+            if (args[0].statusRecalcToken === currentContest?.statusRecalcToken && args[1].$unset?.statusRecalcToken !== undefined) {
+                delete currentContest.statusRecalcToken;
+            }
             return { docId: 'contest' };
         },
     },
@@ -347,10 +381,20 @@ const errors = new Proxy(
 );
 
 const contestPath = require.resolve('../src/handler/contest.ts');
+const settingsPath = require.resolve('../src/handler/set-settings.ts');
 const paperPath = require.resolve('../src/handler/paper.ts');
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     const fromContest = parent?.filename === contestPath;
+    if (parent?.filename === settingsPath) {
+        if (request === '../service/server') return serverStub;
+        if (request === '../lib/set-publish-facts') return { loadSetPublishFacts: async () => { throw new Error('Unexpected publication'); } };
+        if (request === '../lib/teach-access') return { assertTeachCapability: async () => ({ ...currentContest }) };
+        if (request === '../model/contest') return contestStub;
+        if (request === '../model/document') return documentStub;
+        if (request === '../model/oplog' || request === '../model/setting') return genericModel;
+        if (request === '../service/db') return { __esModule: true, default: { collection: () => ({ countDocuments: async () => 0 }) } };
+    }
     const fromTeachAccess = parent?.filename.endsWith('/src/lib/teach-access.ts');
     if (fromTeachAccess && request === '../model/contest') return contestStub;
     if (fromTeachAccess && request === '../model/training') return genericModel;
@@ -385,6 +429,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (fromContest && request === '../model/builtin') return { PERM, PRIV, STATUS: {} };
     if (fromContest && request === '../model/contest') return contestStub;
+    if (fromContest && request === '../model/contest-team') return { countActiveTeams: async () => 0 };
     if (fromContest && request === '../model/contest-team-gate') return { withContestTeamBoundary: async (_d: unknown, _t: unknown, work: () => unknown) => work() };
     if (fromContest && request === '../model/problem') return problemStub;
     if (fromContest && request === '../model/problem-access') return problemAccessStub;
@@ -401,9 +446,13 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
 };
 
 let contestModule: typeof import('../src/handler/contest');
+let SettingsHandler: new () => { post: (domain: string, type: string, id: string) => Promise<void> };
 try {
     delete require.cache[contestPath];
     contestModule = require(contestPath);
+    void require(settingsPath).apply({ Route: (name: string, _path: string, ctor: typeof SettingsHandler) => {
+        if (name === 'set_settings') SettingsHandler = ctor;
+    } });
 } finally {
     Module._load = originalLoad;
 }
@@ -436,12 +485,12 @@ function makeSystemAdminViewer() {
     } as any;
 }
 
-function makeHandler() {
+function makeHandler(snapshot?: typeof currentContest) {
     const handler = new (contestModule as any).ContestEditHandler();
     Object.assign(handler, {
         domain: { _id: 'system' },
         user: makeUser(),
-        tdoc: {
+        tdoc: snapshot ?? {
             domainId: 'system',
             docId: 'contest',
             owner: 42,
@@ -458,6 +507,7 @@ function makeHandler() {
             if (!this.user.hasPerm(perm)) throw new TestPermissionError();
         },
     });
+    if (!snapshot) currentContest = handler.tdoc;
     return handler;
 }
 
@@ -477,7 +527,7 @@ function makeDetailHandler(HandlerClass: any) {
 }
 
 async function update(handler: any, pids = '11,22', beginAtDate = '2099-01-01', autoHide = true) {
-    return handler.postUpdate('forged-domain', 'contest', beginAtDate, '08:00', 2, 'Contest', 'Body', 'acm', pids, false, '', autoHide);
+    return handler.postUpdate('forged-domain', 'contest', beginAtDate, '08:00', 2, 'Contest', 'Body', handler.tdoc.rule, pids, false, '', autoHide);
 }
 
 async function captureFailure(callback: () => Promise<unknown>) {
@@ -492,6 +542,7 @@ async function captureFailure(callback: () => Promise<unknown>) {
 beforeEach(() => {
     for (const value of Object.values(calls)) value.length = 0;
     problemDocs.clear();
+    otherContest = null;
     currentContest = {
         domainId: 'system',
         docId: { toHexString: () => 'contest' },
@@ -861,7 +912,7 @@ describe('contest autoHide canonical maintenance', () => {
         expect(handler.response.redirect).to.equal(undefined);
     });
 
-    it('retries the durable pending set after a persisted autoHide edit fails', async () => {
+    it('retries only the unfinished hide after an ACM form save fails', async () => {
         problemDocs.set(11, { domainId: 'system', docId: 11, owner: 7, allowed: false, hidden: false });
         problemDocs.set(22, { domainId: 'system', docId: 22, owner: 42, allowed: true, hidden: false });
         problemDocs.set(33, { domainId: 'system', docId: 33, owner: 42, allowed: true, hidden: false });
@@ -871,25 +922,26 @@ describe('contest autoHide canonical maintenance', () => {
         failProblemEditPid = 33;
 
         const firstError = await captureFailure(() => update(firstHandler, '11,22,33'));
-        const persistedContest = { ...firstHandler.tdoc, ...calls.contestEdits[0][2] };
+        const persistedContest = { ...currentContest, docId: 'contest' };
 
         expect(firstError?.name).to.equal('PermissionError');
-        expect(persistedContest.autoHidePendingPids).to.deep.equal([22, 33]);
+        expect(persistedContest.autoHidePendingPids).to.deep.equal([33]);
         expect(persistedContest.autoHideProblemPids).to.deep.equal([11, 22, 33]);
         expect([problemDocs.get(22)?.hidden, problemDocs.get(33)?.hidden]).to.deep.equal([true, false]);
         expect(scheduleTasks).to.have.length(1);
 
         for (const value of Object.values(calls)) value.length = 0;
         failProblemEditPid = null;
-        const retryHandler = makeHandler();
-        retryHandler.tdoc = persistedContest;
+        problemDocs.get(22).allowed = false;
+        const retryHandler = makeHandler(persistedContest);
 
         await update(retryHandler, '11,22,33');
 
-        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([22, 33]);
+        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([33]);
+        expect(calls.publishes.map(({ pdoc }) => pdoc.docId)).to.deep.equal([33]);
         expect([problemDocs.get(22)?.hidden, problemDocs.get(33)?.hidden]).to.deep.equal([true, true]);
-        expect(calls.contestEdits.at(-1)?.[2].autoHidePendingPids).to.deep.equal([]);
-        expect(calls.contestEdits.at(-1)?.[2].autoHideProblemPids).to.deep.equal([11, 22, 33]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([11, 22, 33]);
         expect(scheduleTasks).to.have.length(1);
         expect(retryHandler.response.redirect).to.equal('/contest/contest');
     });
@@ -906,16 +958,15 @@ describe('contest autoHide canonical maintenance', () => {
         failProblemEditPid = 33;
 
         const firstError = await captureFailure(() => update(firstHandler, '11,22,33'));
-        const persistedContest = { ...firstHandler.tdoc, ...calls.contestEdits[0][2] };
+        const persistedContest = { ...currentContest, docId: 'contest' };
 
         expect(firstError?.name).to.equal('PermissionError');
-        expect(persistedContest.autoHidePendingPids).to.deep.equal([22, 33]);
+        expect(persistedContest.autoHidePendingPids).to.deep.equal([33]);
         expect(persistedContest.autoHideProblemPids).to.deep.equal([11, 22, 33]);
 
         for (const value of Object.values(calls)) value.length = 0;
         failProblemEditPid = null;
-        const expiredHandler = makeHandler();
-        expiredHandler.tdoc = persistedContest;
+        const expiredHandler = makeHandler(persistedContest);
 
         await update(expiredHandler, '11,22,33', '2020-01-01');
 
@@ -939,11 +990,234 @@ describe('contest autoHide canonical maintenance', () => {
         const results = await Promise.allSettled([update(firstHandler), update(secondHandler)]);
 
         expect(results.map((result) => result.status)).to.deep.equal(['rejected', 'fulfilled']);
-        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([11, 22, 11, 22]);
+        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([11, 22, 22]);
         expect([problemDocs.get(11)?.hidden, problemDocs.get(22)?.hidden]).to.deep.equal([true, true]);
         expect(currentContest.autoHidePendingPids).to.deep.equal([]);
         expect(scheduleTasks).to.have.length(1);
         expect(secondHandler.response.redirect).to.equal('/contest/contest');
+    });
+
+    it('rereads completed visibility work when an older prepared form enters after the first save has returned', async () => {
+        for (const pid of [11, 22]) problemDocs.set(pid, { domainId: 'system', docId: pid, owner: 42, allowed: true, hidden: false });
+        const first = makeHandler();
+        const delayed = makeHandler({ ...first.tdoc });
+        failProblemEditPid = 22;
+        expect((await captureFailure(() => update(first)))?.name).to.equal('PermissionError');
+        failProblemEditPid = null;
+        problemDocs.get(11).allowed = false;
+        await update(delayed);
+        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([11, 22, 22]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
+    });
+
+    it('retries only unfinished releases and hides after an OI form replaces multiple problems', async () => {
+        allowCanonicalProblemEdit = true;
+        for (const pid of [11, 22, 33, 44]) problemDocs.set(pid, { domainId: 'system', docId: pid, owner: 42, allowed: true, hidden: pid < 33 });
+        const handler = makeHandler();
+        Object.assign(handler.tdoc, { rule: 'oi', autoHide: true, autoHideProblemPids: [11, 22] });
+        const save = () => update(handler, '33,44');
+        failCanonicalProblemEditPid = 22;
+        expect(await captureFailure(save)).to.be.instanceOf(UnexpectedProblemWrite);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([22, 33, 44]);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([22, 33, 44]);
+        problemDocs.get(11).allowed = false;
+        failCanonicalProblemEditPid = null;
+        failProblemEditPid = 44;
+        handler.tdoc = { ...currentContest, docId: 'contest' };
+        expect((await captureFailure(save))?.name).to.equal('PermissionError');
+        expect(currentContest.autoHidePendingPids).to.deep.equal([44]);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([33, 44]);
+        problemDocs.get(22).allowed = false;
+        problemDocs.get(33).allowed = false;
+        failProblemEditPid = null;
+        handler.tdoc = { ...currentContest, docId: 'contest' };
+        await save();
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
+        expect(calls.problemEdits.map((args) => [args[1], args[2].hidden])).to.deep.equal([
+            [11, false], [22, false], [22, false], [33, true], [44, true], [44, true],
+        ]);
+        for (const schedule of calls.scheduleAdds) expect(schedule.pids).to.deep.equal([33, 44]);
+    });
+
+    it('resumes a pending competition paper only for the original and persisted versions without rewriting settings', async () => {
+        const handler = makeHandler();
+        Object.assign(currentContest, { docId: 'contest', pids: [11], autoHide: true, autoHideProblemPids: [11] });
+        handler.tdoc = { ...currentContest };
+        const original = legacyPaperVersion(handler.tdoc);
+        handler.args = { legacyPaperVersion: original };
+        for (const pid of [11, 22, 33]) problemDocs.set(pid, { domainId: 'system', docId: pid, owner: 42, allowed: true, hidden: pid === 11 });
+        failProblemEditPid = 33;
+        const form = postUpdateArgs('contest', { pids: '11,22,33', autoHide: true });
+        expect((await captureFailure(() => handler.postUpdate(...form, '', undefined, '', '', '', false, undefined, original)))?.name)
+            .to.equal('PermissionError');
+        const saved = legacyPaperVersion(currentContest);
+        expect(saved).not.to.equal(original);
+        const editor = makeHandler({ ...currentContest });
+        await withStudentDirectory(new InMemoryStudentDirectory(), () => editor.get('system', 'contest'));
+        expect(editor.response.body.legacyPaperRetryVersion).to.equal(original);
+        const resume = (before = original, after = saved) => {
+            const request = makeHandler({ ...currentContest });
+            request.args = { legacyPaperVersion: before, savedPaperVersion: after };
+            return request.postResumePaper('system', 'contest', before, after);
+        };
+        failProblemEditPid = null;
+        problemDocs.get(22).allowed = false;
+        currentContest.title = 'Other teacher changed this title';
+        calls.problemEdits.length = 0;
+        calls.contestEdits.length = 0;
+        expect((await captureFailure(() => resume('1'.repeat(64))))?.name).to.equal('ValidationError');
+        expect((await captureFailure(() => resume(original, '2'.repeat(64))))?.name).to.equal('ValidationError');
+        expect(calls.problemEdits).to.deep.equal([]);
+        await resume();
+        expect(currentContest.title).to.equal('Other teacher changed this title');
+        expect(calls.contestEdits.every((args) => !('pids' in args[2]) && !('title' in args[2]))).to.equal(true);
+        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([33]);
+        expect(currentContest.statusRecalcToken).to.equal(undefined);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
+        expect((await captureFailure(() => resume()))?.name).to.equal('ValidationError');
+    });
+
+    ['adding', 'extending'].forEach((action) => {
+        it(`keeps a shared problem hidden when ${action} a second contest during an in-flight release`, async (t) => {
+            allowCanonicalProblemEdit = true;
+            problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, allowed: true, hidden: true });
+            Object.assign(currentContest, { docId: 'contest', autoHide: true, autoHideProblemPids: [11], endAt: new Date(0) });
+            const handler = makeHandler({ ...currentContest });
+            otherContest = {
+                ...handler.tdoc, docId: 'other', autoHide: true,
+                pids: action === 'adding' ? [] : [11], autoHideProblemPids: [],
+                ...(action === 'extending' ? { endAt: new Date(0) } : {}),
+            };
+            handler.tdoc = { ...otherContest };
+            let entered!: () => void;
+            const writing = new Promise<void>((resolve) => { entered = resolve; });
+            let resume!: () => void;
+            const release = new Promise<void>((resolve) => { resume = resolve; });
+            const edit = problemStub.edit;
+            t.mock.method(problemStub, 'edit', async (...args: unknown[]) => {
+                entered();
+                await release;
+                return edit(...args);
+            });
+            const expired = contestModule.runContestScheduleTask({ domainId: 'system', tid: 'contest', operation: ['unhide'] });
+            await writing;
+            const save = handler.postUpdate(...postUpdateArgs('other', { pids: '11', autoHide: true }));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            resume();
+            await Promise.all([expired, save]);
+            expect(problemDocs.get(11).hidden).to.equal(true);
+            expect(currentContest.autoHideProblemPids).to.deep.equal([]);
+            expect(otherContest.autoHideProblemPids).to.deep.equal([11]);
+            expect(otherContest.autoHidePendingPids).to.deep.equal([]);
+            expect(scheduleTasks.map((task) => task.tid)).to.deep.equal(['other']);
+        });
+    });
+
+    it('releases a shared problem once when both active contests are deleted concurrently', async () => {
+        allowCanonicalProblemEdit = true;
+        problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, allowed: true, hidden: true });
+        Object.assign(currentContest, { docId: 'contest', autoHide: true, autoHideProblemPids: [11] });
+        otherContest = { ...currentContest, docId: 'other' };
+        const remove = (doc: typeof currentContest) => {
+            const handler = makeHandler({ ...doc });
+            handler.user.hasPerm = (perm: bigint) => perm === RealPerm.PERM_EDIT_CONTEST_SELF || perm === PERM.PERM_EDIT_PROBLEM;
+            scheduleTasks.push({ type: 'schedule', subType: 'contest', domainId: doc.domainId, tid: doc.docId, operation: ['unhide'] });
+            return handler.postDelete('forged-domain', doc.docId);
+        };
+        await Promise.all([remove(currentContest), remove(otherContest)]);
+        expect([currentContest, otherContest]).to.deep.equal([null, null]);
+        expect(problemDocs.get(11).hidden).to.equal(false);
+        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([11]);
+        expect(scheduleTasks).to.deep.equal([]);
+    });
+
+    it('does not leave a shared problem hidden if a new team contest rolls back its initial binding', async (t) => {
+        allowCanonicalProblemEdit = true;
+        problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, allowed: true, hidden: true });
+        Object.assign(currentContest, { docId: 'contest', autoHide: true, autoHideProblemPids: [11], endAt: new Date(0) });
+        const handler = makeHandler({ ...currentContest });
+        handler.tdoc = undefined;
+        handler.user.hasPriv = (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM;
+        t.mock.method(contestStub, 'add', async (domainId: string, _title: string, _content: string, _owner: number, _rule: string,
+            _beginAt: Date, endAt: Date, pids: number[], _rated: boolean, options: Partial<Tdoc>) => {
+            otherContest = { docId: 'other', domainId, pids, endAt, ...options };
+            return 'other';
+        });
+        const failed = new Error('binding failed');
+        t.mock.method(contestTeamBatchStub, 'writeCreatedContestPlannedBatch', async () => {
+            await contestModule.runContestScheduleTask({ domainId: 'system', tid: 'contest', operation: ['unhide'] });
+            throw failed;
+        });
+        const args = postUpdateArgs(null, { pids: '11', autoHide: true, participationMode: 'team', plannedTeamBatchId: new ObjectId() });
+        expect(await captureFailure(() => handler.postUpdate(...args))).to.equal(failed);
+        expect(otherContest).to.equal(null);
+        expect(problemDocs.get(11).hidden).to.equal(false);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([]);
+    });
+
+    it('claims and acknowledges the hidden selection after a new team contest binds successfully', async () => {
+        const handler = makeHandler();
+        handler.tdoc = undefined;
+        handler.user.hasPriv = (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM;
+        for (const pid of [11, 22]) problemDocs.set(pid, { domainId: 'system', docId: pid, owner: 42, allowed: true, hidden: false });
+        await handler.postUpdate(...postUpdateArgs(null, { pids: '11,22', autoHide: true, participationMode: 'team', plannedTeamBatchId: new ObjectId() }));
+        expect(calls.teamBatchWrites).to.have.length(1);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([11, 22]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
+        expect(calls.problemEdits.map((args) => [args[1], args[2].hidden])).to.deep.equal([[11, true], [22, true]]);
+        expect(scheduleTasks.map((task) => task.pids)).to.deep.equal([[11, 22]]);
+    });
+
+    it('continues deletion at the first unfinished release after a problem write fails', async () => {
+        allowCanonicalProblemEdit = true;
+        for (const pid of [11, 22]) problemDocs.set(pid, { domainId: 'system', docId: pid, owner: 42, allowed: true, hidden: true });
+        const handler = makeHandler();
+        Object.assign(handler.tdoc, { autoHide: true, autoHideProblemPids: [11, 22] });
+        handler.user.hasPerm = (perm: bigint) => perm === RealPerm.PERM_EDIT_CONTEST_SELF || perm === PERM.PERM_EDIT_PROBLEM;
+        const remove = () => handler.postDelete('forged-domain', 'contest');
+        failCanonicalProblemEditPid = 22;
+        expect(await captureFailure(remove)).to.be.instanceOf(UnexpectedProblemWrite);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([22]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([22]);
+        expect(calls.contestDels).to.have.length(0);
+        problemDocs.get(11).allowed = false;
+        failCanonicalProblemEditPid = null;
+        await remove();
+        expect(calls.problemEdits.map((args) => args[1])).to.deep.equal([11, 22, 22]);
+        expect(calls.contestDels).to.have.length(1);
+    });
+
+    it('retires a stale task instead of releasing private problems after saving a disabled legacy form', async () => {
+        const handler = makeHandler();
+        const stale = { type: 'schedule', subType: 'contest', domainId: 'system', tid: 'contest', operation: ['unhide'], pids: [11] };
+        scheduleTasks.push(stale);
+        problemDocs.set(11, { domainId: 'system', docId: 11, owner: 42, allowed: true, hidden: true });
+        await update(handler, '11,22', '2099-01-01', false);
+        expect(scheduleTasks).to.deep.equal([]);
+        await contestModule.runContestScheduleTask(stale);
+        expect(calls.problemEdits).to.deep.equal([]);
+    });
+
+    it('reclaims an expired auto-hide paper when settings extend it after the worker has released it', async () => {
+        const docId = new ObjectId();
+        Object.assign(currentContest, {
+            docId, rule: 'contest', setConfig: createDraftConfig('contest'), pids: [11, 22], autoHide: true,
+            beginAt: new Date('2020-01-01T00:00:00Z'), endAt: new Date('2020-01-01T02:00:00Z'),
+            autoHideProblemPids: [], autoHidePendingPids: [],
+        });
+        for (const pid of [11, 22]) problemDocs.set(pid, { domainId: 'system', docId: pid, owner: 42, allowed: true, hidden: false });
+        const { revision, settings } = currentContest.setConfig;
+        const basic = { title: 'Contest', content: '', beginAt: '2099-01-01T00:00:00Z', endAt: '2099-01-01T02:00:00Z', maintainer: [], hidden: false };
+        const handler = Object.assign(new SettingsHandler(), {
+            domain: { _id: 'system' }, user: makeUser(), args: {}, response: {}, checkPriv() {},
+            checkPerm(perm: bigint) { if (!this.user.hasPerm(perm)) throw new TestPermissionError(); },
+            request: { body: { basic, settings, expectedRevision: revision } },
+        });
+        await handler.post('system', 'exam', String(docId));
+        expect(calls.problemEdits.map((args) => [args[1], args[2].hidden])).to.deep.equal([[11, true], [22, true]]);
+        expect(currentContest.autoHideProblemPids).to.deep.equal([11, 22]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
+        expect(scheduleTasks.map((task) => task.pids)).to.deep.equal([[11, 22]]);
     });
 
     it('keeps a stale schedule on save failure and reschedules it from authoritative contest state before unhide', async () => {
@@ -1156,8 +1430,7 @@ describe('contest autoHide canonical maintenance', () => {
             pids: [11, 22],
         };
         Object.assign(currentContest, expired);
-        const handler = makeHandler();
-        Object.assign(handler.tdoc, expired);
+        const handler = makeHandler({ ...currentContest });
         const staleTask = {
             type: 'schedule',
             subType: 'contest',
@@ -1300,7 +1573,7 @@ describe('contest autoHide canonical maintenance', () => {
         ]);
         expect([problemDocs.get(11)?.hidden, problemDocs.get(22)?.hidden]).to.deep.equal([false, false]);
         expect(calls.contestEdits[0][2].autoHidePendingPids).to.deep.equal([11, 22]);
-        expect(calls.contestEdits.at(-1)?.[2].autoHidePendingPids).to.deep.equal([]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
         expect(scheduleTasks).to.deep.equal([]);
     });
 
@@ -1352,7 +1625,7 @@ describe('contest autoHide canonical maintenance', () => {
             [22, { hidden: false }],
         ]);
         expect(calls.contestEdits[0][2].autoHidePendingPids).to.deep.equal([11, 22]);
-        expect(calls.contestEdits.at(-1)?.[2].autoHidePendingPids).to.deep.equal([]);
+        expect(currentContest.autoHidePendingPids).to.deep.equal([]);
         expect(scheduleTasks).to.deep.equal([]);
     }
 

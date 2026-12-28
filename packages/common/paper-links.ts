@@ -7,6 +7,17 @@ interface PaperLink {
     image: boolean;
 }
 
+function titleEnd(source: string, start: number) {
+    const quote = source[start];
+    for (let i = start + 1; i < source.length; i++) {
+        if (source[i] === '\n' || source[i] === '\r') break;
+        if (source[i] === quote) return i;
+        // An escaped backslash leaves a subsequent quote free to close the title.
+        if (source[i] === '\\' && (source[i + 1] === quote || source[i + 1] === '\\')) i++;
+    }
+    return -1;
+}
+
 function markdownLink(source: string, index: number): PaperLink | null {
     const image = source[index] === '!';
     const label = index + (image ? 2 : 1);
@@ -23,7 +34,7 @@ function markdownLink(source: string, index: number): PaperLink | null {
         if (char === '\n' || char === '\r') return null;
         if (!depth && (source[end - 1] === ' ' || source[end - 1] === '\t')) {
             if (char === '"' || char === "'") {
-                const quoted = source.indexOf(char, end + 1);
+                const quoted = titleEnd(source, end);
                 if (quoted > end && /^[ \t]*\)/.test(source.slice(quoted + 1))) {
                     title = end;
                     end = quoted;

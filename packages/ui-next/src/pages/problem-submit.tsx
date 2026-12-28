@@ -1,4 +1,4 @@
-import { parseSetConfig } from '@hydrooj/common';
+import { letterLabel, parseSetConfig } from '@hydrooj/common';
 /**
  * Independent submit page rendered at /p/:pid/submit.
  *
@@ -121,7 +121,7 @@ export function ProblemSubmitPage() {
   // Alphabetic letter when entering via contest
   const contestPids: unknown[] = Array.isArray(tdoc?.pids) ? tdoc.pids : [];
   const contestIdx = tdoc ? contestPids.findIndex((x) => String(x) === String(pdoc.docId)) : -1;
-  const contestLetter = contestIdx >= 0 ? String.fromCharCode(65 + contestIdx) : null;
+  const contestLetter = contestIdx >= 0 ? letterLabel(contestIdx) : null;
   const title = contestLetter ? `${contestLetter}. ${baseTitle}` : baseTitle;
 
   // Code state — KryptonIDE in simple mode is controlled via value/onValueChange.

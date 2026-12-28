@@ -124,7 +124,8 @@ export type TeachCopySettings =
 export interface TeachWorkbenchPayload {
   container: TeachContainerSummary;
   paper: TeachPaper;
-  stats: TeachStats;
+  stats: TeachStats | null;
+  statsError?: string;
   capabilities: TeachCapabilities;
   legacyAssign?: string[];
 }
@@ -1045,10 +1046,17 @@ function readProblemStat(value: unknown, path: string): NonNullable<TeachStats['
   };
 }
 
-function readStats(record: JsonRecord, key: string, parent: string): TeachStats {
-  const path = join(parent, key);
-  const source = readRecord(record, key, parent);
-  return {
+function readStats(record: JsonRecord): Pick<TeachWorkbenchPayload, 'stats' | 'statsError'> {
+  const path = 'stats';
+  const value = readRequired(record, path, '');
+  if (value === null) {
+    const statsError = readString(record, 'statsError', '');
+    if (!statsError.trim()) invalid('statsError');
+    return { stats: null, statsError };
+  }
+  if (Object.hasOwn(record, 'statsError')) invalid('statsError');
+  const source = asRecord(value, path);
+  const stats: TeachStats = {
     participantCount: readInteger(source, 'participantCount', path),
     startedCount: readIntegerOrNull(source, 'startedCount', path),
     finalizedCount: readIntegerOrNull(source, 'finalizedCount', path),
@@ -1057,6 +1065,7 @@ function readStats(record: JsonRecord, key: string, parent: string): TeachStats 
     audienceCount: readIntegerOrNull(source, 'audienceCount', path),
     problemStats: readItemsOrNull(source, 'problemStats', path, readProblemStat),
   };
+  return { stats };
 }
 
 function readOptionalBoolean(record: JsonRecord, key: string, parent: string): boolean | undefined {
@@ -1288,7 +1297,7 @@ export function parseTeachWorkbenchPayload(raw: unknown): TeachWorkbenchPayload 
   return {
     container: readContainer(readRequired(record, 'container', ''), 'container'),
     paper: readPaper(record, 'paper', ''),
-    stats: readStats(record, 'stats', ''),
+    ...readStats(record),
     capabilities: readCapabilities(record, 'capabilities', ''),
     ...(Object.hasOwn(record, 'legacyAssign') ? { legacyAssign: readStrings(record, 'legacyAssign', '') } : {}),
   };

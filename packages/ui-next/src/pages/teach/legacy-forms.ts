@@ -35,6 +35,7 @@ export interface ContestVigilFields {
 export interface ContestFormState {
   rule: string;
   legacyPaperVersion?: string;
+  legacyPaperRetryVersion?: string;
   setCodePolicy?: SetCodePolicy;
   title: string;
   content: string;
@@ -816,6 +817,7 @@ function editContestState(record: Record<string, unknown>, tdoc: Record<string, 
   return {
     rule,
     legacyPaperVersion: readOptionalString(record, 'legacyPaperVersion'),
+    legacyPaperRetryVersion: readOptionalString(record, 'legacyPaperRetryVersion'),
     ...(config ? { setCodePolicy: config.settings.codePolicy } : {}),
     title: readString(tdoc, 'title'),
     content: readString(tdoc, 'content'),

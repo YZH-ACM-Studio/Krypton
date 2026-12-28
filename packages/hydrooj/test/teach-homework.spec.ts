@@ -530,10 +530,10 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
                     }) {
                         expect(filter).to.deep.include({
                             domainId: DOMAIN, docType: 30, docId: homeworkId, uid: UID, attend: 1,
-                            startAt: null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false },
+                            issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false },
                         });
                         expect(filter[$set.issuedStatements ? '$nor' : '$or']).to.deep.include({ 'journal.0': { $exists: true } });
-                        if (!status.attend || status.startAt || Boolean(status.journal?.length) === Boolean($set.issuedStatements)) {
+                        if (!status.attend || (status.startAt ?? null) !== filter.startAt || Boolean(status.journal?.length) === Boolean($set.issuedStatements)) {
                             return { matchedCount: 0 };
                         }
                         setCalls.push({ domainId: DOMAIN, tid: homeworkId, uid: UID, ...$set });
@@ -1078,6 +1078,18 @@ describe('homework personal limit', { concurrency: false }, () => {
         expect(started instanceof Date).to.equal(true);
         expect(setCalls[0]?.domainId).to.equal(DOMAIN);
         expect(setCalls[0]?.issuedStatements).to.deep.equal({ 3: 'issued-3' });
+    });
+
+    it('issues the browser homework when only a previous untimed visit was recorded', async () => {
+        currentHomework = openHomework({ duration: undefined });
+        const visit = at(-2 * hour);
+        status = { attend: 1, startAt: visit, journal: [] };
+        const body = await readDetail();
+        expect(setCalls).to.have.length(1);
+        expect(setCalls[0].issuedPaperPids).to.deep.equal([3]);
+        expect(setCalls[0].issuedStatements).to.deep.equal({ 3: 'issued-3' });
+        expect(status.startAt!.getTime()).to.be.at.least(currentHomework.beginAt.getTime());
+        expect(body.homeworkStart).to.have.property('startAt', status.startAt!.toISOString());
     });
 
     it('retains the same issued edition when concurrent starts race for one homework clock', async () => {

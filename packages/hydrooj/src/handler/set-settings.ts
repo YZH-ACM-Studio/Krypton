@@ -47,7 +47,7 @@ import * as oplog from '../model/oplog';
 import db from '../service/db';
 import * as setting from '../model/setting';
 import { Handler, param, Types } from '../service/server';
-import { scheduleContestUnhide } from './contest';
+import { saveContestVisibility } from './contest';
 
 const logger = new Logger('set-settings');
 
@@ -352,6 +352,20 @@ function storedConfig(doc: unknown): unknown {
 }
 
 class SetSettingsHandler extends Handler {
+    private async writeSettings(loaded: { domainId: string; id: ObjectId; tdoc: Tdoc }, patch: Partial<Tdoc>, options?: Parameters<typeof contest.edit>[3]) {
+        const { domainId, id, tdoc } = loaded;
+        const endAt = patch.endAt ?? tdoc.endAt;
+        const persist = async (visibility: Partial<Tdoc>) => {
+            await contest.edit(domainId, id, { ...patch, ...visibility }, options);
+            return id;
+        };
+        if (tdoc.autoHide && endAt instanceof Date && (patch.endAt || tdoc.autoHidePendingPids?.length)) {
+            await saveContestVisibility(this, tdoc, tdoc.pids, persist, { autoHide: true, endAt });
+        } else {
+            await persist({});
+        }
+    }
+
     async load(typeRaw: string, idRaw: string, mode: 'view' | 'edit' = 'edit') {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const domainId = teachDomainId(this);
@@ -487,10 +501,7 @@ class SetSettingsHandler extends Handler {
                 && JSON.stringify(currentDeadlineTerms(before.late)) !== JSON.stringify(currentDeadlineTerms(changes.legacyDeadline.late));
             const token = pending ?? (regrade ? randomUUID() : undefined);
             if (changes.legacyDeadline.revision !== before.revision) {
-                await contest.edit(loaded.domainId, loaded.id, { ...changes, ...(token ? { statusRecalcToken: token } : {}) });
-                if (loaded.tdoc.autoHide && changes.endAt instanceof Date && changes.endAt.getTime() !== loaded.tdoc.endAt?.getTime()) {
-                    await scheduleContestUnhide(loaded.domainId, loaded.id, changes.endAt, loaded.tdoc.autoHideProblemPids ?? loaded.tdoc.pids);
-                }
+                await this.writeSettings(loaded, { ...changes, ...(token ? { statusRecalcToken: token } : {}) });
             }
             logger.info('legacy deadline updated domain=%s tid=%s mode=%s revision=%d', loaded.domainId, loaded.id,
                 deadlineMode(changes.legacyDeadline.late), changes.legacyDeadline.revision);
@@ -692,7 +703,7 @@ class SetSettingsHandler extends Handler {
                   }
                 : {}),
         };
-        await contest.edit(loaded.domainId, loaded.id, patch, editOptions);
+        await this.writeSettings(loaded, patch, editOptions);
         if (participationChanged && parsedAudience?.participationMode === 'individual') {
             if (existingTeamBatchId) {
                 const contestTeamBatch = require('../model/contest-team-batch') as typeof import('../model/contest-team-batch');
@@ -702,15 +713,6 @@ class SetSettingsHandler extends Handler {
                 await contestTeamBatch.setContestPlannedBatch(loaded.domainId, loaded.id, null, existingPlannedTeamBatchId, {
                     user: this.user,
                 });
-            }
-        }
-        if ((basic || candidate.endAt?.getTime() !== loaded.tdoc.endAt?.getTime()) && candidate.autoHide && candidate.endAt instanceof Date) {
-            try {
-                await scheduleContestUnhide(loaded.domainId, loaded.id, candidate.endAt, candidate.autoHideProblemPids ?? candidate.pids);
-            } catch (error) {
-                logger.error('Problem set schedule update failed domain=%s tid=%s revision=%d stage=schedule-unhide error=%o',
-                    loaded.domainId, loaded.id.toHexString(), result.setConfig.revision, error);
-                throw error;
             }
         }
         const savedDoc: Tdoc = {

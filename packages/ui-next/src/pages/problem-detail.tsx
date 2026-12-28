@@ -1,4 +1,4 @@
-import { parseSetConfig } from '@hydrooj/common';
+import { letterLabel, parseSetConfig } from '@hydrooj/common';
 import {
   AlertTriangle,
   Archive,
@@ -1260,7 +1260,7 @@ export function ProblemDetailPage() {
   // Alphabetic id "A" / "B" / "C" from contest problem order
   const contestPids: unknown[] = Array.isArray(tdoc?.pids) ? tdoc!.pids : [];
   const contestIdx = inContest ? contestPids.findIndex((x) => String(x) === String(pdoc.docId)) : -1;
-  const contestLetter = contestIdx >= 0 ? String.fromCharCode(65 + contestIdx) : null;
+  const contestLetter = contestIdx >= 0 ? letterLabel(contestIdx) : null;
   // Inside contest, drop the raw pid prefix from the title; the letter takes its place.
   const baseTitle = pdoc.title || pdoc.pid || '题目';
   const title = inContest && contestLetter ? `${contestLetter}. ${baseTitle}` : baseTitle;

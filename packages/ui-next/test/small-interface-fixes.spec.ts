@@ -116,7 +116,8 @@ describe('small interface fixes', () => {
     const trainingHandler = source('packages/hydrooj/src/handler/training.ts');
     const homework = source('packages/hydrooj/src/handler/homework.ts');
     const homeworkPage = source('packages/ui-next/src/pages/homework.tsx');
-    expect(trainingHandler).to.include("import { studentDirectory } from '../service/student-directory'");
+    expect(trainingHandler).to.match(/import \{[^}]*\bstudentDirectory\b[^}]*\} from '\.\.\/service\/student-directory'/);
+    expect(trainingHandler).to.include("this.gradeView === 'accounts' ? null : studentDirectory()");
     expect(trainingHandler).to.include('canManage: practiceAccess.canEditContent');
     expect(trainingHandler).to.include("resolveTeachCapabilities(authoritativeDomainId, this.user, 'practice', this.tdoc)");
     expect(trainingHandler).to.include('if (!access.canEditContent) {');

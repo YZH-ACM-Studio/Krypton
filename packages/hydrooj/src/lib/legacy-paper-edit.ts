@@ -18,6 +18,13 @@ export function legacyPaperVersion(doc: LegacyPaper): string {
     return createHash('sha256').update(JSON.stringify([doc.rule, rows, quotas])).digest('hex');
 }
 
+/** A full competition form can persist its paper before its visibility changes finish. */
+export function competitionPaperRetryVersion(doc: Tdoc) {
+    const versions = doc.statusRecalcToken?.match(/\.paper\.([a-f0-9]{64})\.([a-f0-9]{64})$/);
+    if (!versions || doc.setConfig || versions[2] !== legacyPaperVersion(doc)) return undefined;
+    return versions[1];
+}
+
 /** Score forms only carry a selection. Bind a retry to the original request and its entire saved paper. */
 export function planLegacyScoreEdit(doc: Tdoc, expected: string | undefined, pids: number[], score: Record<number, number>) {
     const before = legacyPaperVersion(doc);
@@ -43,7 +50,7 @@ export function assertLegacySettingsPaper(doc: Tdoc, expected: string | undefine
 
 /** A failed removal leaves the old pid tracked even when there was nothing new to hide. */
 function visibilityPending(doc: Tdoc) {
-    if (doc.rule !== 'exam') return false;
+    if (doc.rule === 'homework') return false;
     if (doc.autoHidePendingPids?.length) return true;
     const pool = new Set(doc.pids);
     return doc.autoHideProblemPids?.some((pid) => !doc.autoHide || !pool.has(pid)) ?? false;

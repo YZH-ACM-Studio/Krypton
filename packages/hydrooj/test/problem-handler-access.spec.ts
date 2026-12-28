@@ -1,4 +1,4 @@
-import { createDraftConfig, INITIAL_SOURCE_TEMPLATES } from '@hydrooj/common';
+import { createDraftConfig, INITIAL_SOURCE_TEMPLATES, isRecord, paperLinkAt } from '@hydrooj/common';
 import { isProblemConfigFilename } from '@hydrooj/common/cases';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -455,10 +455,13 @@ const builtinStub = {
         STATUS_CANCELED: -2,
     },
 };
-const contestHandlerStub = { ContestDetailBaseHandler: class {} };
+const contestHandlerStub = { ContestDetailBaseHandler: class {}, canBrowseAssignRestrictedContests: () => false };
 let contestOngoing = true;
 const emptyModel = {
     getParticipationMode,
+    parentSchoolIdsFromUser: () => [],
+    resolveContestListParticipantScope: async () => ({}),
+    getRelated: async () => [],
     async get() { return null; },
     async getStatus() { return null; },
     homeworkStartRequired(tdoc: { rule?: string; duration?: number }, tsdoc?: { startAt?: Date }) {
@@ -907,12 +910,12 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === '../model/oplog') return oplogStub;
     if (request === '../model/managed-problem-authoring') return managedAuthoringStub;
     if (request === '../model/problem-source-template') {
- return {
-        listManagedSourceTemplates: async () => sourceTemplateFixture,
-        listSourceTemplateViews: async () => sourceTemplateFixture.map((template) => ({ ...template, references: 2, revision: 1 })),
-        mutateSourceTemplate: async (input: unknown) => { sourceTemplateWrites.push(input); },
-    };
-}
+        return {
+            listManagedSourceTemplates: async () => sourceTemplateFixture,
+            listSourceTemplateViews: async () => sourceTemplateFixture.map((template) => ({ ...template, references: 2, revision: 1 })),
+            mutateSourceTemplate: async (input: unknown) => { sourceTemplateWrites.push(input); },
+        };
+    }
     if (request === '../model/problem-pid-namespace') return pidNamespaceStub;
     if (request === '../model/practice-integrity') return practiceIntegrityStub;
     if (request === '../model/practice-integrity-access') return practiceIntegrityAccessStub;
@@ -1676,6 +1679,90 @@ describe('P2.37 managed problem review queue', () => {
 });
 
 describe('P2.11 authoritative problem route domain', () => {
+    it('resolves copied Markdown and single-quoted HTML images on the standalone question page', async () => {
+        const { cloneStatement } = require('../src/lib/problem-clone') as typeof import('../src/lib/problem-clone');
+        const { clientProblemConfig } = require('../src/lib/problem-config') as typeof import('../src/lib/problem-config');
+        const source = {
+            domainId: 'library', docId: 19, displayPid: 'P5019', origins: ['https://oj.test'],
+            attachments: [{ name: 'a(1).png' }, { name: 'b.png' }],
+        };
+        const outside = '![外部](https://outside.test/p/19/file/b.png)';
+        const literal = '`file://b.png`';
+        const target = cloneStatement(source, JSON.stringify({
+            zh: `![图](https://oj.test/d/library/p/P5019/file/a(1).png?width=20&tid=old&issued=1&paperVersion=old&examAttempt=old#chart "题图")\n${literal}`,
+            en: `<img src='/p/19/file/b.png' alt='chart'>\n${outside}`,
+        }), { main: { options: ['![选项](/p/19/file/a(1).png)', '其他'] } });
+        if (!isRecord(target.editor.main)) throw new TypeError('missing copied question');
+        const copied = clientProblemConfig({ type: 'objective', answers: { main: ['A', 100, { choices: target.editor.main.options }] } });
+        const handler = makeHandler(ProblemDetailHandler, {});
+        getResults = [{
+            domainId: 'system', docId: 7, owner: 42, hidden: false, title: 'P7', tag: [], problemKind: 'single',
+            content: target.content, additional_file: source.attachments,
+            config: copied,
+        }];
+        await handler._prepare('system', 7);
+        const marker = { path: 'content.zh', offset: JSON.parse(target.content).zh.indexOf('\n') };
+        handler.response.body.antiAiMarkerView = { markers: [marker] };
+        await handler.get('system');
+        const { content, config } = handler.response.body.pdoc;
+        expect(JSON.parse(content)).to.deep.equal({
+            zh: `![图](./7/file/a%281%29.png?width=20#chart "题图")\n${literal}`,
+            en: `<img src='./7/file/b.png' alt='chart'>\n${outside}`,
+        });
+        expect(marker.offset).to.equal(JSON.parse(content).zh.indexOf('\n'));
+        expect(config.questions[0].choices).to.deep.equal(['![选项](./7/file/a%281%29.png)', '其他']);
+        expect(config.options.main).to.deep.equal(config.questions[0].choices);
+        expect(copied.questions[0].choices[0]).to.equal('![选项](file://a(1).png)');
+    });
+
+    it('uses the paper route for same-site absolute images without an archive on detail and submit', async (t) => {
+        const tid = new ObjectId();
+        const startAt = new Date();
+        t.mock.method(Module, '_load', (request: string, parent: NodeModule, isMain: boolean) => {
+            if (request === '../model/system') return { default: { get: () => 'https://oj.test/' } };
+            if (request === '../model/domain') return { default: domainStub };
+            if (request === '../model/document') {
+                return {
+                    TYPE_CONTEST: 30, collStatus: { async findOne(query: { docId: ObjectId; uid: number; startAt: Date }) {
+                        expect(query).to.include({ docId: tid, uid: 42, startAt });
+                        return { startAt };
+                    } },
+                };
+            }
+            return originalLoad.call(Module, request, parent, isMain);
+        });
+        const outside = '![外站](https://outside.test/p/7/file/b.png)';
+        const versions = new Set<string>();
+        for (const HandlerClass of [ProblemDetailHandler, ProblemSubmitHandler]) {
+            const handler = makeHandler(HandlerClass, {});
+            handler.tdoc = {
+                domainId: 'system', docId: tid, owner: 99, pids: [7], rule: 'oi',
+                beginAt: new Date(+startAt - 60_000), endAt: new Date(+startAt + 60_000),
+            };
+            handler.tsdoc = { attend: 1, startAt };
+            handler.request = { method: 'get', json: true, query: { tid: String(tid) } };
+            getResults = [{
+                domainId: 'system', docId: 7, owner: 99, title: 'P7', content: `![图](https://oj.test/d/system/p/7/file/b.png)\n${outside}`,
+                config: { type: 'default' }, additional_file: [{ name: 'b.png' }],
+            }];
+            handler.url = (_name: string, params: { pid: number; filename: string }) => `/d/system/p/${params.pid}/file/${params.filename}`;
+            await handler._prepare('system', 7, tid);
+            await handler.get('system', tid);
+            const { content } = handler.response.body.pdoc;
+            const image = paperLinkAt(content, 0);
+            if (!image?.image) throw new Error('missing legacy image');
+            expect(image.url).to.match(/^\/d\/system\/p\/7\/file\/b\.png\?/);
+            const { searchParams } = new URL(image.url, 'https://oj.test');
+            expect(searchParams.get('tid')).to.equal(String(tid));
+            expect(searchParams.has('issued')).to.equal(false);
+            const version = searchParams.get('paperVersion');
+            expect(version).to.match(/^[0-9a-f]{64}$/);
+            if (version) versions.add(version);
+            expect(content.slice(image.next)).to.equal(`\n${outside}`);
+        }
+        expect(versions.size).to.equal(1);
+    });
+
     it('loads a public detail and all dependent data from the handler domain, not an injected argument', async () => {
         const handler = makeHandler(ProblemDetailHandler, {});
         getResults = [
@@ -5907,7 +5994,7 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
         expect(calls.storageSign).to.deep.equal([]);
     });
 
-    it('keeps issued reference images tied to the original source and storage version on single-question reads', async (t) => {
+    it('keeps issued reference images tied to the original source, storage version and personal round on single-question reads', async (t) => {
         const tid = new ObjectId();
         const startAt = new Date();
         const tdoc = {
@@ -5927,6 +6014,8 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
         const target = 'problem/library/12/additional_file/plot.png';
         const storageReads: string[] = [];
         let currentPids = [7];
+        let roundId = new ObjectId();
+        const currentRound = () => ({ _id: roundId, state: 'open', paperPids: currentPids, issuedStatements: status.issuedStatements });
         t.mock.method(Module, '_load', (request: string, parent: NodeModule, isMain: boolean) => {
             if (request === '../model/set-round') {
                 return {
@@ -5934,15 +6023,14 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
                     readParticipantPaper: async () => currentPids,
                     async listRounds(domainId: string, id: ObjectId, participant: string) {
                         expect([domainId, id, participant]).to.deep.equal(['system', tid, 'u:42']);
-                        return [{ state: 'closed', paperPids: [9] },
-                            { state: 'open', paperPids: currentPids, issuedStatements: status.issuedStatements }];
+                        return [{ state: 'closed', paperPids: [9] }, currentRound()];
                     },
                 };
             }
             if (request === '../model/document') {
                 return { TYPE_CONTEST: 30, collStatus: {
                     async findOne(query: { uid: number; docId: ObjectId; startAt: Date }) {
-                        expect(query).to.include({ uid: 42, docId: tid, startAt });
+                        expect(query).to.include({ uid: 42, docId: tid, startAt: status.startAt });
                         return status;
                     },
                 } };
@@ -5970,65 +6058,110 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
                 expect(path).to.equal(target);
                 if (etag !== expected) return null;
                 storageReads.push(expected);
-                return { body: Buffer.from('original'), size: 8 };
+                const body = Buffer.from(expected === 'stored-image' ? 'original' : 'replacement');
+                return { body, size: body.length };
             },
         });
         t.after(() => { Reflect.deleteProperty(storage, 'getByEtag'); });
         const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
+        const { workspaceEdition } = require('../src/lib/issued-workspace') as typeof import('../src/lib/issued-workspace');
+        const { projectAndAbsolutizeStudentPdict } = require('../src/lib/workspace-files') as typeof import('../src/lib/workspace-files');
+        const host = {
+            domain: { _id: 'system' },
+            url: (_name: string, params: Record<string, unknown>) => `/d/system/p/${params.pid}/file/${params.filename}`,
+        };
+        const liveQuestion = () => ({ ...shell, pid: 'P5020', content: status.issuedStatements ? '已修改' : '![图](file://plot.png)' });
         status.issuedStatements = await captureIssuedStatements(tdoc as import('../src/interface').Tdoc, [7]);
-        const entry = async (download: boolean, issued = false, filename = 'plot.png', downloadTid = tid) => {
+        const entry = async (download: boolean, issued = false, filename = 'plot.png', downloadTid = tid, paperVersion?: string) => {
             const handler = makeHandler(download ? ProblemFileDownloadHandler : ProblemDetailHandler, { _id: 42 });
             handler.tdoc = tdoc;
-            handler.tsdoc = { attend: 1, startAt };
-            handler.request = { method: 'get', json: true, query: { tid: String(tid), ...(issued ? { issued: '1' } : {}) } };
-            handler.url = (_name: string, params: { pid: number; filename: string }) => `/d/system/p/${params.pid}/file/${params.filename}`;
+            handler.tsdoc = { attend: 1, startAt: status.startAt };
+            handler.request = { method: 'get', json: true, query: {
+                tid: String(downloadTid), ...(issued ? { issued: '1' } : {}), ...(paperVersion ? { paperVersion } : {}),
+            } };
+            handler.url = host.url;
             const headers = new Map<string, string>();
             handler.response.addHeader = (name: string, value: string) => headers.set(name, value);
-            getResults = [{ ...shell, pid: 'P5020', content: '已修改' }, source, source];
+            getResults = [liveQuestion(), source, source];
             await handler._prepare('system', 7, tid);
-            if (download) await handler.get({}, 'additional_file', filename, false, downloadTid, issued);
+            if (download) await handler.get({}, 'additional_file', filename, false, downloadTid, issued, paperVersion);
             else await handler.get('system', tid);
             return { body: handler.response.body, headers };
         };
+        const download = (version?: string, filename = 'plot.png', id = tid) => entry(true, true, filename, id, version);
+        const pageImage = async (archived = true) => {
+            const { body } = await entry(false);
+            if (archived) expect(JSON.stringify(body)).not.to.match(/library|registered-image|stored-image|issuedStatements|\/edition\//);
+            const edition = await workspaceEdition(tdoc as import('../src/interface').Tdoc, 42, status, currentRound(), [7]);
+            const workspace = await projectAndAbsolutizeStudentPdict(host, { 7: liveQuestion() }, tid, false, edition);
+            expect(workspace[7].content, 'workspace and single-question links must match').to.equal(body.pdoc.content);
+            const link = paperLinkAt(body.pdoc.content, 0);
+            if (!link?.image) throw new Error('missing statement image');
+            const url = new URL(link.url, 'https://school.example');
+            expect(url.pathname).to.equal('/d/system/p/7/file/plot.png');
+            expect(url.searchParams.get('tid')).to.equal(String(tid));
+            expect(url.searchParams.get('issued')).to.equal(archived ? '1' : null);
+            const version = url.searchParams.get('paperVersion');
+            if (!version) throw new Error('statement image lacks its paper version');
+            return version;
+        };
+        const original = await pageImage();
         etag = 'overwritten';
-        const conflict = await captureFailure(() => entry(true));
+        const conflict = await captureFailure(() => download(original));
         expect(conflict, 'same-name replacement must never be served').to.be.instanceOf(GenericError);
         const endAt = tdoc.endAt;
         tdoc.endAt = new Date(Date.now() - 1);
-        expect(await captureFailure(() => entry(true, true)), 'the original paper is still versioned during correction')
+        expect(await captureFailure(() => download(original)), 'the original paper is still versioned during correction')
             .to.be.instanceOf(GenericError);
         tdoc.endAt = endAt;
         expect(calls.storageGet).to.deep.equal([]);
         etag = 'stored-image';
-        const image = await entry(true, true);
+        const image = await download(original);
         expect(image.body).to.deep.equal(Buffer.from('original'));
         expect(image.headers.get('Cache-Control')).to.equal('private, no-store');
-        const page = await entry(false);
-        expect(page.body.pdoc.content).to.equal(`![图](/d/system/p/7/file/plot.png?tid=${tid}&issued=1)`);
-        expect(JSON.stringify(page.body)).not.to.match(/library|registered-image|stored-image|issuedStatements|\/edition\//);
         file.etag = 'new-registration';
-        expect(await captureFailure(() => entry(true))).to.be.instanceOf(GenericError);
+        expect(await captureFailure(() => download(original))).to.be.instanceOf(GenericError);
         file.etag = 'registered-image';
         source.docId = shell.reference.pid = 13;
-        expect(await captureFailure(() => entry(true))).to.be.instanceOf(GenericError);
+        expect(await captureFailure(() => download(original))).to.be.instanceOf(GenericError);
         expect(storageReads).to.deep.equal(['stored-image']);
         source.docId = shell.reference.pid = 12;
         Object.assign(tdoc, { rule: 'contest', setConfig: { ...createDraftConfig('contest'), publication: 'published' } });
         status.issuedStatements = await captureIssuedStatements(tdoc as import('../src/interface').Tdoc, [7]);
-        expect((await entry(true, true)).body).to.deep.equal(Buffer.from('original'));
-        source.additional_file.push({ name: 'later.png', etag: 'stored-image' });
-        expect(await captureFailure(() => entry(true, true, 'later.png'))).to.be.instanceOf(GenericError);
-        expect(await captureFailure(() => entry(true, true, 'plot.png', new ObjectId()))).to.be.instanceOf(GenericError);
-        currentPids = [9];
-        expect(await captureFailure(() => entry(true, true))).to.be.instanceOf(GenericError);
+        const firstRound = await pageImage();
+        expect((await download(firstRound)).body).to.deep.equal(Buffer.from('original'));
+        roundId = new ObjectId();
+        etag = 'second-round-image';
+        status.issuedStatements = await captureIssuedStatements(tdoc as import('../src/interface').Tdoc, [7]);
+        expect(await captureFailure(() => download(firstRound)),
+            'a delayed request from the first tab must not open the replacement with the same name').to.be.instanceOf(GenericError);
         expect(storageReads).to.deep.equal(['stored-image', 'stored-image']);
+        const secondRound = await pageImage();
+        expect(secondRound).not.to.equal(firstRound);
+        expect(secondRound).not.to.equal(status.issuedStatements[7]);
+        expect(await captureFailure(() => download()), 'an unbound issued URL cannot select a later round').to.be.instanceOf(GenericError);
+        expect((await download(secondRound)).body).to.deep.equal(Buffer.from('replacement'));
+        source.additional_file.push({ name: 'later.png', etag: 'stored-image' });
+        expect(await captureFailure(() => download(secondRound, 'later.png'))).to.be.instanceOf(GenericError);
+        expect(await captureFailure(() => download(secondRound, 'plot.png', new ObjectId()))).to.be.instanceOf(GenericError);
+        currentPids = [9];
+        expect(await captureFailure(() => download(secondRound))).to.be.instanceOf(GenericError);
+        expect(storageReads).to.deep.equal(['stored-image', 'stored-image', 'second-round-image']);
         expect(calls.storageGet).to.deep.equal([]);
         currentPids = [7];
         Reflect.deleteProperty(tdoc, 'setConfig');
         tdoc.rule = 'oi';
+        status.startAt = new Date(+startAt + 1);
+        expect(await captureFailure(() => download(original)),
+            'legacy pages must stay bound to their personal start').to.be.instanceOf(GenericError);
         Reflect.deleteProperty(status, 'issuedStatements');
         Reflect.deleteProperty(status, 'issuedPaperPids');
-        expect(await captureFailure(() => entry(true, true))).to.be.instanceOf(GenericError);
+        expect(await captureFailure(() => download())).to.be.instanceOf(GenericError);
+        const withoutArchive = await pageImage(false);
+        expect(withoutArchive).to.match(/^[a-f0-9]{64}$/);
+        expect((await entry(true, false, 'plot.png', tid, withoutArchive)).body).to.deep.equal(Buffer.from('secret'));
+        status.startAt = new Date(+startAt + 2);
+        expect(await captureFailure(() => entry(true, false, 'plot.png', tid, withoutArchive))).to.be.instanceOf(GenericError);
         expect((await entry(true)).body).to.deep.equal(Buffer.from('secret'));
     });
 

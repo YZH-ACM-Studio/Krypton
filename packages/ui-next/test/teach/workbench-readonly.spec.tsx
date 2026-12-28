@@ -7,7 +7,7 @@ import { ProblemsTab } from '@/pages/teach/tabs/problems';
 import { ManagementTab } from '@/pages/teach/tabs/management';
 import { TeachCollaboratorsPanel } from '@/pages/teach/teach-collab-panel';
 import { MyVerifyInboxPage } from '@/pages/permits/inbox';
-import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { parseTeachWorkbenchPayload, type TeachWorkbenchPayload } from '@/pages/teach/model';
 import { WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
 
 const CONTEST_ID = '64b7c3a2e4b0f96d1a2c3d99';
@@ -215,6 +215,52 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     expect(screen.getByRole('tab', { name: '提交' })).toBeVisible();
     expect(screen.getByRole('tab', { name: '管理' })).toBeVisible();
     expect(screen.queryByRole('tab', { name: '设置' })).toBeNull();
+  });
+
+  it('rejects missing or contradictory statistics error information', () => {
+    const payload = readonlyViewerPayload();
+    expect(() => parseTeachWorkbenchPayload({ ...payload, stats: null })).toThrow('statsError');
+    expect(() => parseTeachWorkbenchPayload({ ...payload, stats: null, statsError: ' ' })).toThrow('statsError');
+    expect(() => parseTeachWorkbenchPayload({ ...payload, statsError: '学生的开卷时间无效。' })).toThrow('statsError');
+  });
+
+  it('shows the statistics error and still lets the teacher select one group for export', async () => {
+    const user = userEvent.setup();
+    const payload = readonlyViewerPayload();
+    const data = {
+      ...payload,
+      container: {
+        ...payload.container, type: 'exam', rule: 'exam', setPublication: null, setPurpose: null,
+        setSummary: null, setCodePolicy: null,
+      },
+      stats: null,
+      statsError: '学生的开卷时间无效。',
+    };
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({
+      kind: 'preview', title: data.container.title, groups: [{ id: 'a', name: '一班' }, { id: 'b', name: '二班' }],
+      students: [
+        { uid: 11, uname: 's11', studentId: '11', realName: '甲', groupIds: ['a'], state: 'closed' },
+        { uid: 12, uname: 's12', studentId: '12', realName: '乙', groupIds: ['b'], state: 'unstarted' },
+      ],
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/teach/exam/${CONTEST_ID}`);
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(data)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('学生的开卷时间无效。');
+    expect(screen.queryByText('已开考')).toBeNull();
+    expect(screen.queryByText('通过人数 / 尝试人数')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '导出' }));
+    await user.click(screen.getByRole('checkbox', { name: '成绩单' }));
+    await user.click(await screen.findByRole('checkbox', { name: '一班' }));
+    expect(screen.getByText(/^1 人/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '下载文件' })).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledWith(`/teach/exam/${CONTEST_ID}/student-export`, expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ kind: 'preview' }),
+    }));
   });
 
   it('hides edit button and answer-key export options on ProblemsTab when viewer lacks edit_content & export_answers', async () => {

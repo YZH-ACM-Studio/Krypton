@@ -766,7 +766,7 @@ async function attachHomeworkWorkspace(
     }
     const visible = (official?.pids ?? handler.tdoc.pids).filter((pid) => raw[pid]);
     const edition = preview ? undefined : await workspaceEdition(handler.tdoc, handler.user._id, tsdoc, official?.round, visible);
-    const workspaceProblems = projectAndAbsolutizeStudentPdict(handler, raw, tid, false, edition?.views);
+    const workspaceProblems = await projectAndAbsolutizeStudentPdict(handler, raw, tid, false, edition);
     const timed = positiveDurationHours(handler.tdoc.duration) != null;
     const canAttend = (configured ? !!handler.tdoc._code : !timed)
         && !preview && tsdoc?.attend !== 1 && !contest.isDone(handler.tdoc) && handler.user.hasPerm(PERM.PERM_ATTEND_HOMEWORK);
@@ -920,7 +920,7 @@ class HomeworkDetailHandler extends Handler {
         const psdict = {};
         let rdict = {};
         if (tsdoc) {
-            if (tsdoc.attend === 1 && !tsdoc.startAt && !homeworkCanManage(this.user, this.tdoc)
+            if (tsdoc.attend === 1 && !homeworkCanManage(this.user, this.tdoc)
                 && !await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc)
                 && await openLegacyPaperOnEntry(authoritativeDomainId, this.tdoc, tsdoc, this.user._id, contest)) {
                 homeworkStart = homeworkStartView(this.tdoc, tsdoc);

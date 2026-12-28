@@ -217,3 +217,14 @@ describe('independent problem submit page', () => {
     expect(screen.getByRole('button', { name: '运行自测' })).toBeEnabled();
   });
 });
+
+describe('issued contest labels across pages', () => {
+  it.each(['detail', 'submit'])('shows AA for the 27th question on the %s page', (view) => {
+    page({
+      mode: 'contest',
+      tdoc: { docId: 'contest', rule: 'oi', pids: [...Array.from({ length: 26 }, (_, i) => i + 100), 42] },
+      pdoc: { docId: 42, title: '原题名' },
+    }, view === 'detail');
+    expect(screen.getAllByText('AA. 原题名').length).toBeGreaterThan(0);
+  });
+});

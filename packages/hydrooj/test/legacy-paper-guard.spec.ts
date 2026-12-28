@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, describe, it } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { STATUS } from '@hydrooj/common';
+import { legacyRoundOpening, STATUS } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { ContestNotAttendedError, ContestNotLiveError, ValidationError } from '../src/error';
 import type { Tdoc } from '../src/interface';
 import { openLegacyPaperOnEntry, readLegacyWorkspaceEdition, startLegacyClock } from '../src/lib/legacy-paper-start';
+import { withContestTeamReadBoundary } from '../src/model/contest-team-gate';
 
 const domainId = 'school';
 const tid = new ObjectId();
@@ -14,6 +15,7 @@ const originalLoad = Module._load;
 const contestPath = require.resolve('../src/model/contest.ts');
 const startPath = require.resolve('../src/lib/legacy-paper-start.ts');
 const downloadPath = require.resolve('../src/handler/contest.ts');
+const homeworkPath = require.resolve('../src/handler/homework-workspace.ts');
 type Row = Record<string, unknown>;
 let stored: Tdoc;
 let statuses: Row[];
@@ -86,15 +88,27 @@ const document = {
     },
 };
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+    if (parent?.filename === homeworkPath) {
+        if (request === '../model/problem') return { get: async () => ({ config: { type: 'objective' } }) };
+        if (request === '../model/paper-draft') {
+            return {
+                async upsertDraft(domain: string, id: ObjectId, pid: number, uid: number, payload: Row) {
+                    drafts.push({ domainId: domain, tid: id, pid, uid, ...payload });
+                    return { updatedAt: new Date() };
+                },
+            };
+        }
+        if (['../model/manual-grade', '../model/record', '../lib/teach-access'].includes(request)) return {};
+    }
+    if ((parent?.filename === homeworkPath || parent?.filename === downloadPath) && request === '../service/server') {
+        const decorator = () => () => {};
+        return { Handler: class {}, param: decorator, post: decorator, Types: new Proxy({}, { get: () => () => ({}) }) };
+    }
     if (parent?.filename === downloadPath) {
         if (request === '../model/storage') {
             return { getMeta: async () => ({ size: 10 }), signDownloadLink: async (target: string) => target };
         }
         if (request === '../model/oplog') return { log: async () => {} };
-        if (request === '../service/server') {
-            const decorator = () => () => {};
-            return { Handler: class {}, param: decorator, post: decorator, Types: new Proxy({}, { get: () => () => ({}) }) };
-        }
         if (request === '../context') return { Service: class {} };
         if (request.startsWith('../model/') && !['../model/contest', '../model/builtin'].includes(request)) return {};
         if (request.startsWith('../lib/') && !['../lib/legacy-paper-start', '../lib/set-publication'].includes(request)) return {};
@@ -130,6 +144,20 @@ after(() => { Module._load = originalLoad; });
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
 const contest = require(contestPath) as typeof import('../src/model/contest');
 const { ContestFileDownloadHandler } = require(downloadPath) as typeof import('../src/handler/contest');
+const workspace = require(homeworkPath) as typeof import('../src/handler/homework-workspace');
+
+async function homeworkSavePage(visit: Date) {
+    interface Save { post(domain: string, id: ObjectId, pid: number, answers: string): Promise<void> }
+    const routes = new Map<string, new () => Save>();
+    await workspace.apply({ Route: (name: string, _path: string, handler: new () => Save) => routes.set(name, handler) });
+    const Handler = routes.get('homework_draft_upsert');
+    assert.ok(Handler);
+    const status = { uid: 7, attend: 1, startAt: visit };
+    statuses.push(status);
+    return Object.assign(new Handler(), {
+        tdoc: stored, tsdoc: { ...status }, user: { _id: 7 }, domain: { _id: domainId }, response: {},
+    });
+}
 
 beforeEach(() => {
     stored = {
@@ -178,6 +206,25 @@ describe('legacy fixed paper edits', () => {
         assert.deepEqual(original.issuedPaperPids, [1, 3]);
     });
 
+    it('serializes legacy score edits with retake eligibility and issue', async () => {
+        stored.rule = 'exam';
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const start = withContestTeamReadBoundary(domainId, tid, () => {
+            entered.resolve();
+            return resume.promise;
+        });
+        await entered.promise;
+        const edit = contest.edit(domainId, tid, { score: { 1: 70 }, statusRecalcToken: 'new-score' });
+        await new Promise((resolve) => setImmediate(resolve));
+        const during = stored.statusRecalcToken;
+        resume.resolve();
+        await Promise.all([start, edit]);
+        assert.equal(during, undefined);
+        assert.equal(stored.statusRecalcToken, 'new-score');
+        assert.equal(stored.score[1], 70);
+    });
+
     it('permits restoring a previous list only when every issued paper matches it', async () => {
         statuses.push(issued([3, 1]), issued([1, 3]));
         await contest.edit(domainId, tid, { pids: [1, 3] });
@@ -192,6 +239,67 @@ describe('legacy fixed paper edits', () => {
         await contest.edit(domainId, tid, { pids: [1] });
         stored.rule = 'exam';
         await assert.rejects(contest.edit(domainId, tid, { pids: [1, 2] }), ValidationError);
+    });
+
+    it('issues an untimed visit at the first actual opening and counts the unanswered paper in export', async () => {
+        const visit = new Date(+stored.beginAt - 60_000);
+        const status = { attend: 1, startAt: visit };
+        statuses.push({ uid: 7, ...status, journal: [], detail: {}, score: 0 });
+        const earliest = Date.now();
+        await openLegacyPaperOnEntry(domainId, stored, status, 7, contest);
+        assert.ok(+status.startAt >= earliest);
+        assert.equal(statuses[0].startAt, status.startAt);
+        const paper = await readLegacyWorkspaceEdition(stored, 7, status.startAt);
+        assert.deepEqual(paper?.paperPids, stored.pids);
+        assert.ok(legacyRoundOpening({
+            rule: 'homework', endAt: stored.endAt, now: new Date(), personalLimitHours: null,
+            startAt: status.startAt, hasIssuedPaper: !!paper, hasOfficialFacts: false,
+        }));
+        const issuedAt = status.startAt;
+        onCapture = () => assert.fail('a second visit must reuse the issued statements');
+        await openLegacyPaperOnEntry(domainId, stored, status, 7, contest);
+        assert.equal(status.startAt, issuedAt);
+    });
+
+    it('freezes the original list before the first draft save after an untimed visit', async () => {
+        const page = await homeworkSavePage(new Date(Date.now() - 5000));
+        const issuing = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        afterIssue = () => {
+            issuing.resolve();
+            return resume.promise;
+        };
+        const save = page.post(domainId, tid, 2, '{"choice":"B"}');
+        await Promise.race([issuing.promise, save]);
+        const replacement = assert.rejects(contest.edit(domainId, tid, { pids: [1, 3] }), ValidationError);
+        await new Promise((resolve) => setImmediate(resolve));
+        resume.resolve();
+        await Promise.all([save, replacement]);
+        assert.deepEqual(stored.pids, [1, 2]);
+        assert.deepEqual(statuses[0].issuedPaperPids, [1, 2]);
+        assert.deepEqual(drafts.map((row) => [row.pid, row.answers]), [[2, { choice: 'B' }]]);
+    });
+
+    it('rejects the first draft after an untimed visit if replacement already passed its empty-answer check', async (t) => {
+        const page = await homeworkSavePage(new Date(Date.now() - 5000));
+        const original = document.set;
+        const checked = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        t.mock.method(document, 'set', async (...args: Parameters<typeof original>) => {
+            checked.resolve();
+            await resume.promise;
+            return original(...args);
+        });
+        const replacement = contest.edit(domainId, tid, { pids: [1, 3] });
+        await Promise.race([checked.promise, replacement]);
+        const save = page.post(domainId, tid, 2, '{"choice":"B"}');
+        await new Promise((resolve) => setImmediate(resolve));
+        resume.resolve();
+        await replacement;
+        await assert.rejects(save, ValidationError);
+        assert.deepEqual(stored.pids, [1, 3]);
+        assert.deepEqual(drafts, []);
+        assert.equal(statuses[0].issuedPaperPids, undefined);
     });
 
     it('protects old homework submissions and incomplete edition references', async () => {
@@ -223,6 +331,18 @@ describe('legacy fixed paper edits', () => {
             oldAttempt();
             const start = await startLegacyClock(domainId, stored, 7, contest.setStatus);
             assert.equal(statuses[0].startAt, start.startAt);
+            assert.equal(statuses[0].issuedStatements, undefined);
+            assert.equal(statuses[0].issuedPaperPids, undefined);
+        });
+
+        it(`preserves the visit time and original lack of edition for an old ${evidence}`, async () => {
+            oldAttempt();
+            const visit = new Date(Date.now() - 5000);
+            statuses[0].startAt = visit;
+            const status = { attend: 1, startAt: visit };
+            await openLegacyPaperOnEntry(domainId, stored, status, 7, contest);
+            assert.equal(status.startAt, visit);
+            assert.equal(statuses[0].startAt, visit);
             assert.equal(statuses[0].issuedStatements, undefined);
             assert.equal(statuses[0].issuedPaperPids, undefined);
         });
@@ -276,6 +396,48 @@ describe('legacy fixed paper edits', () => {
         stored.duration = 1;
         stored.beginAt = new Date(+startAt - 1);
         await assert.rejects(contest.edit(domainId, tid, { beginAt: new Date(+startAt + 1) }), ValidationError);
+    });
+
+    it('rejects turning an untimed visit before the new window into an expired homework timer', async () => {
+        const visit = new Date(+stored.beginAt + 1000);
+        const beginAt = new Date(+visit + 50 * 60_000);
+        const endAt = new Date(+beginAt + 60 * 60_000);
+        statuses.push({ uid: 7, attend: 1, startAt: visit });
+        await assert.rejects(contest.edit(domainId, tid, { beginAt, endAt, duration: 0.5 }), ValidationError);
+        assert.equal(stored.duration, undefined);
+        await contest.edit(domainId, tid, { beginAt, endAt });
+        await assert.rejects(contest.edit(domainId, tid, { duration: 0.5 }), ValidationError);
+        assert.equal(stored.duration, undefined);
+        assert.equal(statuses[0].startAt, visit);
+    });
+
+    it('requires the explicit start if the teacher enabled a timer after the homework page loaded', async () => {
+        const stale = stored;
+        statuses.push({ uid: 7, attend: 1 });
+        await contest.edit(domainId, tid, { duration: 0.01 });
+        await assert.rejects(openLegacyPaperOnEntry(domainId, stale, { attend: 1 }, 7, contest), ValidationError);
+        assert.equal(await openLegacyPaperOnEntry(domainId, stored, { attend: 1 }, 7, contest), false);
+        assert.deepEqual(statuses, [{ uid: 7, attend: 1 }]);
+    });
+
+    it('does not start a new timer from a bare visit inside the window', async () => {
+        const visit = new Date(+stored.beginAt + 1000);
+        statuses.push({ uid: 7, attend: 1, startAt: visit });
+        await assert.rejects(contest.edit(domainId, tid, { duration: 0.01 }), ValidationError);
+        assert.equal(stored.duration, undefined);
+        assert.equal(statuses[0].startAt, visit);
+        await openLegacyPaperOnEntry(domainId, stored, { attend: 1, startAt: visit }, 7, contest);
+        await contest.edit(domainId, tid, { duration: 0.01 });
+        assert.equal(stored.duration, 0.01);
+        assert.equal(contest.isOngoing(stored, statuses[0]), true);
+    });
+
+    it('checks both ends of a previously edited window when only the personal limit changes', async () => {
+        for (const startAt of [new Date(+stored.beginAt - 1), stored.endAt]) {
+            statuses = [{ ...issued(stored.pids), startAt }];
+            await assert.rejects(contest.edit(domainId, tid, { duration: 0.01 }), ValidationError);
+            assert.equal(stored.duration, undefined);
+        }
     });
 
     it('checks the current schedule before capture after a stale page was loaded', async () => {

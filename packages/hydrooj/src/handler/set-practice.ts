@@ -60,7 +60,7 @@ async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePa
         return { ...fact, pid: doc.docId, title: doc.title };
     });
     const problems = await scoreWorkspaceProblems(problem, tdoc.domainId, { ...tdoc, setPoints: paper.points }, facts);
-    const projected = projectAndAbsolutizeStudentPdict(handler, Object.fromEntries(docs.map((doc) => [doc.docId, doc])), tid, true);
+    const projected = await projectAndAbsolutizeStudentPdict(handler, Object.fromEntries(docs.map((doc) => [doc.docId, doc])), tid, true);
     const langRange = Object.fromEntries(
         Object.entries(setting.langs)
             .filter(([id]) => id !== '_' && practiceLangAllowed(id, setting.langs, null, tdoc, handler.domain, false))

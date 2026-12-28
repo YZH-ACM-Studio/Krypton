@@ -1,5 +1,5 @@
 /** Only practice and legacy competitions need the full settings form. */
-import { TEACH_SCORED_CONTEST_RULES } from '@hydrooj/common';
+import { contestProblemScoreWeight, TEACH_SCORED_CONTEST_RULES } from '@hydrooj/common';
 import type { TeachType } from '@hydrooj/common';
 import { promptDialog } from '@/components/ui/dialog';
 import { getJson, postForm } from '../api';
@@ -56,6 +56,20 @@ function configuredPaperBody(current: PaperState): URLSearchParams {
   return body;
 }
 
+function resumeCompetitionPaper(state: ContestFormState, current: PaperState): URLSearchParams | null {
+  if (state.setCodePolicy !== undefined || current.setCodePolicy !== undefined || state.rule !== current.rule
+    || !state.legacyPaperVersion || !current.legacyPaperVersion || state.legacyPaperRetryVersion !== current.legacyPaperVersion) return null;
+  const pids = paperPids(current);
+  if (pids.length !== state.pids.length || pids.some((pid, index) => pid !== state.pids[index])) return null;
+  if (TEACH_SCORED_CONTEST_RULES.includes(state.rule)) {
+    const scores = paperScores(current);
+    if (pids.some((pid) => scores?.[pid] !== contestProblemScoreWeight({ score: state.scores }, pid))) return null;
+  }
+  return new URLSearchParams({
+    operation: 'resume_paper', legacyPaperVersion: current.legacyPaperVersion, savedPaperVersion: state.legacyPaperVersion,
+  });
+}
+
 function formBody(type: TeachType, raw: unknown, current: PaperState): URLSearchParams {
   switch (type) {
     case 'homework': {
@@ -67,7 +81,10 @@ function formBody(type: TeachType, raw: unknown, current: PaperState): URLSearch
     case 'exam':
     case 'acm':
     case 'oi': {
-      const state = contestState(parseContestSnapshot(raw).state, current);
+      const snapshot = parseContestSnapshot(raw).state;
+      const resume = resumeCompetitionPaper(snapshot, current);
+      if (resume) return resume;
+      const state = contestState(snapshot, current);
       return state.setCodePolicy !== undefined ? configuredPaperBody(current) : contestFormBody(state);
     }
     default: {

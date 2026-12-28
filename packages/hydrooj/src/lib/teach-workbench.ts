@@ -174,7 +174,8 @@ export interface TeachCapabilities {
 export interface TeachWorkbenchPayload {
     container: TeachContainerSummary;
     paper: TeachPaper;
-    stats: TeachStats;
+    stats: TeachStats | null;
+    statsError?: string;
     capabilities: TeachCapabilities;
     legacyAssign: string[];
 }
@@ -599,23 +600,30 @@ function blankPerson(): PersonFacts {
     };
 }
 
-function readJournal(raw: unknown): Array<{ pid: number; status: number }> | null {
+function readJournal(raw: unknown, examJournal = false): Array<{ pid: number; status: number }> | null {
     if (raw == null) return null;
     if (!Array.isArray(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
     return raw.map((entry) => {
-        if (!isRecord(entry) || !positiveInt(entry.pid) || typeof entry.status !== 'number' || !Number.isSafeInteger(entry.status)) {
+        if (!isRecord(entry)) invalid('journal', localizedErrorText`提交记录无效。`);
+        // Older exams retained a submission id before recording the question number.
+        if (examJournal && entry.pid === 0 && entry.rid instanceof ObjectId
+            && entry.status === STATUS.STATUS_WAITING && (entry.score === undefined || entry.score === 0)
+            && entry.subtasks == null && entry.lang == null && entry.manual !== true) {
+            return { pid: 0, status: entry.status };
+        }
+        if (!positiveInt(entry.pid) || typeof entry.status !== 'number' || !Number.isSafeInteger(entry.status)) {
             invalid('journal', localizedErrorText`提交记录无效。`);
         }
         return { pid: entry.pid, status: entry.status };
     });
 }
 
-function factsFromJournal(journal: Array<{ pid: number; status: number }> | null, targetPids?: ReadonlySet<number>): AttemptFacts {
+function factsFromJournal(journal: Array<{ pid: number; status: number }> | null, targetPids: ReadonlySet<number>): AttemptFacts {
     const accepted = new Set<number>();
     const attempted = new Set<number>();
     if (!journal?.length) return { submitted: false, accepted, attempted };
     for (const entry of journal) {
-        if (!targetPids || targetPids.has(entry.pid)) {
+        if (targetPids.has(entry.pid)) {
             attempted.add(entry.pid);
             if (entry.status === STATUS.STATUS_ACCEPTED) accepted.add(entry.pid);
         }
@@ -639,7 +647,7 @@ async function forEachCursorRow(cursor: StreamableCursor, visit: (row: unknown) 
 function collectContestPersonRow(
     people: Map<number, PersonFacts>,
     raw: unknown,
-    options: { configured: boolean; needStarted: boolean; needFinalized: boolean; targetPids: ReadonlySet<number> },
+    options: { configured: boolean; examJournal: boolean; needStarted: boolean; needFinalized: boolean; targetPids: ReadonlySet<number> },
 ): void {
     if (!isRecord(raw)) invalid('uid', localizedErrorText`题目集的参与记录无效。`);
     // uid 0 is Guest's legacy progress row. It is not a participant.
@@ -653,7 +661,7 @@ function collectContestPersonRow(
         if (raw.setRoundId != null) facts.started = true;
         if (readOptionalDate(raw.setRoundClosedAt, 'setRoundClosedAt')) facts.finalized = true;
     }
-    const attempt = factsFromJournal(readJournal(raw.journal), options.targetPids);
+    const attempt = factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
     if (options.configured && raw.detail != null) {
         if (!isRecord(raw.detail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
         for (const detail of Object.values(raw.detail)) {
@@ -739,28 +747,15 @@ function problemStatsFor(pids: readonly number[], units: Iterable<AttemptFacts>)
     return stats;
 }
 
-/** Team journals live on contest.teamStatuses. Each document is one counter, never a member uid. */
-async function loadTeamAttemptFacts(domainId: string, contestId: ObjectId, targetPids: ReadonlySet<number>): Promise<AttemptFacts[]> {
-    const facts: AttemptFacts[] = [];
-    await forEachCursorRow(teamStatusColl.find({ domainId, contestId }).project({ journal: 1 }), (raw) => {
-        if (!isRecord(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
-        facts.push(factsFromJournal(readJournal(raw.journal), targetPids));
-    });
-    return facts;
-}
-
 async function statsFor(
     domainId: string,
     type: TeachType,
-    id: ObjectId,
-    pids: readonly number[],
-    personalLimit: boolean,
+    parsed: ReturnType<typeof parseTeachBase>,
     audienceCount: number | null,
-    participationMode: 'individual' | 'team',
-    configured = false,
-): Promise<TeachStats> {
+): Promise<Pick<TeachWorkbenchPayload, 'stats' | 'statsError'>> {
+    const { id, pids, participationMode, durationMinutes, config, rule } = parsed;
     if (type === 'practice') {
-        return {
+        const stats: TeachStats = {
             participantCount: await countPracticeParticipants(domainId, id),
             startedCount: null,
             finalizedCount: null,
@@ -769,8 +764,11 @@ async function statsFor(
             audienceCount,
             problemStats: null,
         };
+        return { stats };
     }
-    const needStarted = configured || type === 'exam' || (type === 'homework' && personalLimit);
+    const configured = config !== null;
+    const examJournal = rule === 'exam';
+    const needStarted = configured || type === 'exam' || (type === 'homework' && durationMinutes !== null);
     const needFinalized = configured || type === 'exam';
     const statusProjection: Record<string, 1> = {
         uid: 1,
@@ -782,15 +780,39 @@ async function statsFor(
     };
     const targetPids = new Set(pids);
     const people = new Map<number, PersonFacts>();
-    const [, teamFacts, recordCount] = await Promise.all([
-        forEachCursorRow(contest.getMultiStatus(domainId, { docId: id }).project(statusProjection), (raw) => {
-            collectContestPersonRow(people, raw, { configured, needStarted, needFinalized, targetPids });
+    const teamFacts: AttemptFacts[] = [];
+    const options = { configured, examJournal, needStarted, needFinalized, targetPids };
+    let statsError: string | undefined;
+    // Only isolate malformed status rows. Cursor and record-count failures still reject the request.
+    const readRows = (cursor: StreamableCursor, visit: (row: unknown) => void) => forEachCursorRow(cursor, (row) => {
+        try {
+            visit(row);
+        } catch (error) {
+            if (!(error instanceof ValidationError)) throw error;
+            const [field, , reason]: unknown[] = error.params;
+            if (typeof field !== 'string' || typeof reason !== 'string') throw error;
+            const uid = isRecord(row) && positiveInt(row.uid) ? row.uid : null;
+            const rowId = isRecord(row) && row._id instanceof ObjectId ? row._id.toHexString() : null;
+            logger.error('Teach workbench invalid status domain=%s id=%s uid=%s row=%s field=%s reason=%s',
+                domainId, id.toHexString(), uid, rowId, field, reason);
+            statsError ??= field === 'startAt' ? '学生的开卷时间无效。'
+                : field === 'paperFinalizedAt' || field === 'setRoundClosedAt' ? '学生的交卷时间无效。' : reason;
+        }
+    });
+    const [, , recordCount] = await Promise.all([
+        readRows(contest.getMultiStatus(domainId, { docId: id }).project(statusProjection), (raw) => {
+            collectContestPersonRow(people, raw, options);
         }),
-        participationMode === 'team' ? loadTeamAttemptFacts(domainId, id, targetPids) : Promise.resolve([]),
+        // A team journal contributes one counter, independent of the number of members.
+        participationMode === 'team' && readRows(teamStatusColl.find({ domainId, contestId: id }).project({ journal: 1 }), (raw) => {
+            if (!isRecord(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
+            teamFacts.push(factsFromJournal(readJournal(raw.journal), targetPids));
+        }),
         record.coll.countDocuments({ domainId, contest: id }),
     ]);
+    if (statsError) return { stats: null, statsError };
     const submittedCount = countWhere(people, (facts) => facts.submitted) + teamFacts.filter((facts) => facts.submitted).length;
-    return {
+    const stats: TeachStats = {
         participantCount: countWhere(people, (facts) => facts.attend),
         startedCount: needStarted ? countWhere(people, (facts) => facts.started) : null,
         finalizedCount: needFinalized ? countWhere(people, (facts) => facts.finalized) : null,
@@ -799,6 +821,7 @@ async function statsFor(
         audienceCount,
         problemStats: problemStatsFor(pids, [...people.values(), ...teamFacts]),
     };
+    return { stats };
 }
 
 function windowOf(type: TeachType, doc: Tdoc, draft: boolean): { status: TeachStatus; beginAt: string | null; endAt: string | null } {
@@ -976,23 +999,14 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
     const parsed = parseTeachBase(type, doc);
     const access = await resolveTeachCapabilities(domainId, actor, type, doc);
     const { container, paper, links } = await loadTeachBase(domainId, actor, type, doc, parsed, access);
-    const stats = await statsFor(
-        domainId,
-        type,
-        parsed.id,
-        parsed.pids,
-        parsed.durationMinutes !== null,
-        container.audience.boundStudentCount,
-        parsed.participationMode,
-        !!parsed.config,
-    );
+    const summary = await statsFor(domainId, type, parsed, container.audience.boundStudentCount);
     const selfRow = parsed.ownerUid !== actor._id
         ? await teachCollaborator.getForUser(domainId, teachCollaborator.teachCollaboratorDocTypeFor(type), parsed.id, actor._id)
         : null;
     const payload: TeachWorkbenchPayload = {
         container,
         paper,
-        stats,
+        ...summary,
         capabilities: {
             canDelete: access.canDelete,
             canShare: access.canShareSchool,
@@ -1020,13 +1034,14 @@ export async function buildTeachWorkbenchPayload(domainId: string, actor: User, 
         legacyAssign: type === 'practice' ? [] : readLegacyAssign((doc as Tdoc).assign),
     };
     logger.info(
-        'Teach workbench domain=%s uid=%d type=%s id=%s problems=%d participants=%d result=ok',
+        'Teach workbench domain=%s uid=%d type=%s id=%s problems=%d participants=%s result=%s',
         domainId,
         actor._id,
         type,
         parsed.idText,
         paper.problems.length,
-        stats.participantCount,
+        summary.stats?.participantCount ?? 'unavailable',
+        summary.stats ? 'ok' : 'invalid_status',
     );
     return payload;
 }

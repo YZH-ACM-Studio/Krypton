@@ -77,7 +77,7 @@ interface StatusDoc {
     uid?: unknown;
     attend?: number;
     enroll?: number;
-    startAt?: Date;
+    startAt?: Date | string;
     paperFinalizedAt?: Date;
     journal?: unknown;
     setRoundId?: ObjectId;
@@ -131,7 +131,7 @@ const problems = new Map<number, Record<string, unknown>>();
 const statusDocs: StatusDoc[] = [];
 const teamStatusDocs: Record<string, unknown>[] = [];
 const teamDocs: Record<string, unknown>[] = [];
-const recordCounts = new Map<string, number>();
+const recordCounts = new Map<string, number | Error>();
 const teamMemberA = 880011;
 const teamMemberB = 880012;
 
@@ -236,7 +236,9 @@ function statusCursor(forcedDomain: string | null, query: unknown) {
 
 function countRecords(query: unknown): number {
     if (!isRecord(query) || query.domainId !== domainId) return 0;
-    return recordCounts.get(idText(query.contest)) ?? 0;
+    const count = recordCounts.get(idText(query.contest)) ?? 0;
+    if (count instanceof Error) throw count;
+    return count;
 }
 
 function rowCursor(rows: readonly Record<string, unknown>[], query: unknown) {
@@ -912,6 +914,59 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
         ]);
         const withoutCreate = await readResponse('teach_compose', contestOwner(), 'exam', examId.toHexString());
         expect(bodyOf(withoutCreate).canCreateObjective).to.equal(false);
+    });
+
+    it('keeps the export entry available when another participant has an invalid start time', async () => {
+        const docId = putContest({ rule: 'exam', pids: [5] });
+        putProblem(5);
+        statusDocs.push(
+            { domainId, docType: TYPE_CONTEST, docId, uid: 11, attend: 1, startAt: beginAt },
+            { domainId, docType: TYPE_CONTEST, docId, uid: 12, attend: 1, startAt: 'bad-date' },
+        );
+
+        const response = await readResponse('teach_workbench', contestOwner(), 'exam', docId.toHexString());
+        expect(response.template).to.equal('teach_workbench.html');
+        expect(bodyOf(response).capabilities).to.include({ canViewGrades: true, canExportStudentPapers: true });
+        expect(bodyOf(response).stats).to.equal(null);
+        expect(bodyOf(response).statsError).to.include('开卷时间无效');
+        expect(loggedText()).to.include(docId.toHexString()).and.include('startAt').and.include('12');
+        expect(JSON.stringify(response.body)).not.to.include('bad-date');
+    });
+
+    it('propagates a failed record count even when the participant data is also invalid', async () => {
+        const docId = putContest({ rule: 'exam', pids: [5] });
+        putProblem(5);
+        statusDocs.push({ domainId, docType: TYPE_CONTEST, docId, uid: 12, attend: 1, startAt: 'bad-date' });
+        const failure = new Error('record count unavailable');
+        recordCounts.set(docId.toHexString(), failure);
+        const error = await rejectionOf(() => readResponse('teach_workbench', contestOwner(), 'exam', docId.toHexString()));
+        expect(error).to.equal(failure);
+    });
+
+    it('recognizes an old exam waiting placeholder without assigning it to a problem', async () => {
+        const docId = putContest({ rule: 'exam', pids: [5] });
+        putProblem(5);
+        statusDocs.push(
+            { domainId, docType: TYPE_CONTEST, docId, uid: 11, attend: 1, journal: [{ pid: 5, status: STATUS.STATUS_ACCEPTED }] },
+            { domainId, docType: TYPE_CONTEST, docId, uid: 12, attend: 1, journal: [{ pid: 0, rid: new ObjectId(), status: STATUS.STATUS_WAITING }] },
+        );
+        const response = await readResponse('teach_workbench', contestOwner(), 'exam', docId.toHexString());
+        expect(statsOf(response)).to.include({ participantCount: 2, submittedCount: 2 });
+        expect(statsOf(response).problemStats).to.deep.equal([{ docId: 5, accepted: 1, attempted: 1 }]);
+        expect(bodyOf(response)).not.to.have.property('statsError');
+    });
+
+    it('reports a corrupt zero-pid result instead of treating it as a waiting placeholder', async () => {
+        const docId = putContest({ rule: 'exam', pids: [5] });
+        putProblem(5);
+        statusDocs.push({
+            domainId, docType: TYPE_CONTEST, docId, uid: 12, attend: 1,
+            journal: [{ pid: 0, rid: new ObjectId(), status: STATUS.STATUS_ACCEPTED }],
+        });
+        const response = await readResponse('teach_workbench', contestOwner(), 'exam', docId.toHexString());
+        expect(bodyOf(response).stats).to.equal(null);
+        expect(bodyOf(response).statsError).to.include('提交记录无效');
+        expect(loggedText()).to.include('journal');
     });
 
     it('counts an accepted user once and every user who attempted the problem', async () => {

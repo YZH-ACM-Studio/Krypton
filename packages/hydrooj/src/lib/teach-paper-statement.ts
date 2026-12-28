@@ -40,6 +40,27 @@ export function hasAbsolutePaperLink(value: unknown): boolean {
     return isRecord(value) && Object.values(value).some(hasAbsolutePaperLink);
 }
 
+/** Only unarchived statements need a fresh lookup of the site's configured address and domain hosts. */
+export async function statementFileOrigins(domainId: string, docs: readonly { content?: unknown; config?: unknown }[]) {
+    return docs.some(({ content, config }) => hasAbsolutePaperLink(content) || hasAbsolutePaperLink(config))
+        ? paperFileOrigins(domainId) : undefined;
+}
+
+/** Encode a decoded filename once, including Markdown delimiters and HTML quotes. */
+export function encodeStatementFilename(filename: string) {
+    return encodeURIComponent(filename).replace(/['()]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
+}
+
+/** Keep display parameters and fragments. The current page supplies the download route and paper identity. */
+export function statementFileSearch(url: string) {
+    const fragment = url.indexOf('#');
+    const beforeHash = fragment === -1 ? url : url.slice(0, fragment);
+    const question = beforeHash.indexOf('?');
+    const query = new URLSearchParams(question === -1 ? '' : beforeHash.slice(question + 1));
+    for (const key of ['domainId', 'pid', 'filename', 'type', 'virtual', 'tid', 'issued', 'paperVersion', 'examAttempt']) query.delete(key);
+    return { query, hash: fragment === -1 ? '' : url.slice(fragment) };
+}
+
 /** Decode only the filename and do it once, as the download route does. */
 export function paperAttachmentName(url: string, prefix: string): string | null {
     try {
@@ -122,6 +143,43 @@ export function rewriteProblemFileLinks(
         if (typeof prefix === 'string') return prefix + url.slice(before.length);
         return name === null ? url : prefix(url, name, offset);
     });
+}
+
+/** A question can be shared by multiple views. Rewrite only its student-facing fields on the response copy. */
+export function rewriteStatementDescriptors(pdoc: Record<string, unknown>, rewrite: (text: string) => string) {
+    const fields = (item: Record<string, unknown>, keys: string[]) => {
+        const next = { ...item };
+        for (const key of keys) if (typeof item[key] === 'string') next[key] = rewrite(item[key]);
+        return next;
+    };
+    if (isRecord(pdoc.programmingStatementView)) {
+        const view = { ...pdoc.programmingStatementView };
+        for (const key of ['background', 'description', 'input', 'output', 'hints']) {
+            if (isRecord(view[key])) view[key] = fields(view[key], ['content']);
+        }
+        if (isRecord(view.examples) && Array.isArray(view.examples.items)) {
+            view.examples = { ...view.examples, items: view.examples.items.map((item) => fields(item, ['note'])) };
+        }
+        pdoc.programmingStatementView = view;
+    }
+    if (isRecord(pdoc.config)) {
+        const config = { ...pdoc.config };
+        if (Array.isArray(config.questions)) {
+            config.questions = config.questions.map((question) => ({
+                ...fields(question, ['prompt']),
+                ...(question.choices ? { choices: question.choices.map(rewrite) } : {}),
+            }));
+        }
+        if (isRecord(config.options)) {
+            config.options = Object.fromEntries(Object.entries(config.options).map(([key, choices]) =>
+                [key, Array.isArray(choices) ? choices.map(rewrite) : choices]));
+        }
+        if (isRecord(config.template) && Array.isArray(config.template.surface)) {
+            config.template = { ...config.template, surface: config.template.surface.map((item) =>
+                item.type === 'region' ? fields(item, ['title', 'description', 'prompt']) : item) };
+        }
+        pdoc.config = config;
+    }
 }
 
 export function paperStatementFiles(scope: TeachPaperScope, pid: number) {

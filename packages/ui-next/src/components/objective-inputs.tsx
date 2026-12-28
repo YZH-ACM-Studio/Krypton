@@ -1,7 +1,18 @@
+import { paperLinkAt } from '@hydrooj/common';
+import { MarkdownView } from '@/components/markdown-renderer';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { cn } from '@/lib/cn';
+
+function ChoiceContent({ text }: { text: string }) {
+  const className = 'min-w-0 flex-1 break-words';
+  // Keep plain options such as C++ expressions literal. Image options use the question's sanitized renderer.
+  for (const token of text.matchAll(/!\[|</g)) {
+    if (paperLinkAt(text, token.index)?.image) return <MarkdownView className={className} content={text} />;
+  }
+  return <span className={className}>{text}</span>;
+}
 
 export function SingleChoiceRenderer({
   value,
@@ -40,7 +51,7 @@ export function SingleChoiceRenderer({
             label={(
               <span className="flex min-w-0 gap-3">
                 <span className="shrink-0 font-mono text-xs text-fg-subtle">{letter}.</span>
-                <span className="min-w-0 flex-1 break-words">{opt}</span>
+                <ChoiceContent text={opt} />
               </span>
             )}
           />
@@ -90,7 +101,7 @@ export function MultiChoiceRenderer({
               }}
             />
             <span className="shrink-0 font-mono text-xs text-fg-subtle">{letter}.</span>
-            <span className="min-w-0 flex-1 break-words">{opt}</span>
+            <ChoiceContent text={opt} />
           </label>
         );
       })}

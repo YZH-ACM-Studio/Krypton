@@ -6,8 +6,10 @@ import type { Context } from '../context';
 import { localizedErrorText, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import { settleDomainCleanupOperations } from '../model/domain-lifecycle-boundary';
+import type { RoundDoc } from '../model/set-round';
 import db from '../service/db';
 import { readPaperFileEditions, restorePaperFileLinks } from './issued-paper-files';
+import { participantKey } from './set-participant-boundary';
 import { hasAbsolutePaperLink, paperFileBase, paperFileOrigins } from './teach-paper-statement';
 import { loadExportProblems, type IssuedView } from './teach-student-export-content';
 
@@ -114,6 +116,17 @@ export async function loadIssuedTitles(tdoc: Tdoc, versions: Record<number, stri
         if (!doc || doc.pid !== pid || typeof doc.title !== 'string') invalid(tdoc, pid, 'title');
         return [pid, { title: doc.title }] as const;
     }));
+}
+
+/** A submission can belong to an earlier round even when the same question is on today's paper. */
+export async function issuedRecordTitle(tdoc: Tdoc, roundId: ObjectId, uid: number, pid: number) {
+    const round = await db.collection<RoundDoc>('contest.rounds').findOne({
+        _id: roundId, domainId: tdoc.domainId, tid: tdoc.docId, participantKey: participantKey(uid),
+    }, { projection: { paperPids: 1, issuedStatements: 1 } });
+    if (!round) invalid(tdoc, pid, 'record_round');
+    if (round.issuedStatements === undefined) return undefined;
+    if (!round.paperPids.includes(pid)) invalid(tdoc, pid, 'record_pid');
+    return (await loadIssuedTitles(tdoc, round.issuedStatements, [pid])).get(pid)!.title;
 }
 
 /** A workspace only restores questions already authorized for that student and round. */

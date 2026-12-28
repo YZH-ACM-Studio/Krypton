@@ -3,6 +3,7 @@ import { fireEvent, render } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ObjectiveAnswerPanel, type ObjectiveClientQuestion } from '@/components/objective-answer-panel';
 import { MultiChoiceRenderer, SingleChoiceRenderer } from '@/components/objective-inputs';
+import { markdownBlocks } from '@/lib/markdown-blocks';
 import { expectExplicitButtonVariants, expectGateClean, readSource } from '../helpers.ts';
 
 const PANEL = 'src/components/objective-answer-panel.tsx';
@@ -35,6 +36,28 @@ describe('e03 shared objective inputs and answer panel', () => {
     const disabled = view.getByRole('checkbox', { checked: true });
     expect(disabled).toBeDisabled();
     expect(disabled.closest('label')).toHaveClass('opacity-45');
+  });
+
+  it.each(['single', 'multi'])('选项图片与 Word 使用相同的附件地址，点击图片可作答 (%s)', (kind) => {
+    const onChange = vi.fn();
+    const src = `/d/class/p/7/file/a%281%29.png?tid=final&issued=1&paperVersion=${'b'.repeat(64)}`;
+    const options = [
+      String.raw`![原图](${src} "图 \"A\"")`,
+      `右图 <img src='${src}#b' alt='对比图'>`,
+      'x < y && i++',
+    ];
+    const view = render(kind === 'single'
+      ? createElement(SingleChoiceRenderer, { options, name: 'q-image', value: null, onChange })
+      : createElement(MultiChoiceRenderer, { options, value: ['A'], onChange }));
+    const images = view.getAllByRole('img');
+    expect(images.map((image) => [image.getAttribute('src'), image.getAttribute('alt')])).toEqual([
+      [src, '原图'], [`${src}#b`, '对比图'],
+    ]);
+    expect(options.flatMap(markdownBlocks).filter((block) => block.kind === 'image').map((image) => image.url))
+      .toEqual([src, `${src}#b`]);
+    expect(view.getByText('x < y && i++')).toBeTruthy();
+    fireEvent.click(view.getByAltText('对比图'));
+    expect(onChange).toHaveBeenCalledWith(kind === 'single' ? 'B' : ['A', 'B']);
   });
 
   it('客观题面板保留 name、提交和本机自动保存', () => {

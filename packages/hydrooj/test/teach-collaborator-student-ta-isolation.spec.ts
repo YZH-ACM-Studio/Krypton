@@ -175,6 +175,7 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
                 if (request === '../model/contest') {
                     return {
                         RULES: { acm: { hidden: false } },
+                        get: async () => doc,
                         del: async () => {
                             delCalls += 1;
                         },
@@ -842,7 +843,7 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         try {
             delete require.cache[recordPath];
             const mod = require(recordPath) as {
-                apply: (ctx: { Route: (name: string, p: string, cls: unknown) => void; Connection: () => void }) => Promise<void>;
+                apply: (ctx: { Route: (name: string, p: string, cls: unknown) => void; Connection: () => void; on: () => void }) => Promise<void>;
                 RecordDetailHandler: RecordDetailCtor;
             };
             await mod.apply({
@@ -850,6 +851,7 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
                     recordRoutes[name] = cls;
                 },
                 Connection() {},
+                on() {},
             });
             recordRoutes.record_detail = mod.RecordDetailHandler;
         } finally {
@@ -1243,6 +1245,7 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
                 if (request === '../lib/teach-permissions') {
                     return originalLoad.call(this, request, parent, isMain);
                 }
+                if (request === '../lib/set-judged-attempts') return originalLoad.call(this, request, parent, isMain);
                 if (request === '../lib/exam-mode-record') {
                     return {
                         buildExamModeRecordCodePayload: () => ({}),

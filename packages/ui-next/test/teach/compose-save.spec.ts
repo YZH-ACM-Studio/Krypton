@@ -362,6 +362,28 @@ describe('compose save', () => {
     expect(transport.postForm).not.toHaveBeenCalled();
   });
 
+  it.each(['oi', 'acm'] as const)('resumes only the exact pending %s composition without posting unrelated settings', async (type) => {
+    const saved = 'c'.repeat(64);
+    const pending = {
+      ...contestPayload(type, null), legacyPaperVersion: saved, legacyPaperRetryVersion: COMPETITION_VERSION,
+    };
+    const current = { ...paperState(type, type, [
+      item(8, 'programming', type === 'oi' ? 10 : null), item(9, 'programming', type === 'oi' ? 20 : null),
+    ]), legacyPaperVersion: COMPETITION_VERSION };
+    allowSave(pending);
+    const save = (paper: PaperState) => saveComposition({ type, id: ROUTE_ID, current: paper });
+    await expect(save({ ...current, legacyPaperVersion: 'd'.repeat(64) })).rejects.toThrow('刷新');
+    await expect(save({ ...current, items: [...current.items].reverse() })).rejects.toThrow('刷新');
+    if (type === 'oi') await expect(save(setItemScore(current, 8, 27))).rejects.toThrow('刷新');
+    expect(transport.postForm).not.toHaveBeenCalled();
+    transport.getJson.mockClear();
+    transport.postForm.mockResolvedValueOnce({ legacyPaperVersion: saved });
+    await expect(save(current)).resolves.toEqual({ version: saved, pending: false });
+    expect(Object.fromEntries(postedForm().body)).toEqual({
+      operation: 'resume_paper', legacyPaperVersion: COMPETITION_VERSION, savedPaperVersion: saved,
+    });
+  });
+
   it('blocks stale OI composition after another teacher switches to a drawn legacy exam', async () => {
     const current = paperState('oi', 'oi', [item(8, 'programming', 30), item(21, 'function', 70)]);
     allowSave({ ...contestPayload('exam', { programming: 1 }), legacyPaperVersion: 'a'.repeat(64) });

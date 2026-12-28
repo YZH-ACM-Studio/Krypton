@@ -22,6 +22,7 @@ import { cn } from '@/lib/cn';
 import { domainPath } from '@/lib/domain-path';
 import { useClockMinuteNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { formatDateTime } from '@/lib/format';
+import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Progress, Stat } from '@/components/ui/display';
 import { DescriptionList, Panel } from '@/components/ui/panel';
@@ -243,8 +244,9 @@ function windowStat(labelBefore: string, beginAt: string | null, endAt: string |
   return { label: '距结束', value: formatDistance(end, now) };
 }
 
-function statEntries(payload: TeachWorkbenchPayload, now: number): StatEntry[] {
+function statEntries(payload: TeachWorkbenchPayload, now: number): StatEntry[] | null {
   const { container, paper, stats } = payload;
+  if (stats === null) return null;
   if (container.type === 'practice') {
     return [
       { label: '在做', value: String(stats.participantCount) },
@@ -280,7 +282,7 @@ function statEntries(payload: TeachWorkbenchPayload, now: number): StatEntry[] {
 }
 
 function passRows(payload: TeachWorkbenchPayload): PassRow[] | null {
-  if (payload.container.type === 'practice') return null;
+  if (payload.container.type === 'practice' || payload.stats === null) return null;
   const stats = payload.stats.problemStats;
   if (stats === null || stats.length === 0) return null;
   const byId = new Map(stats.map((entry) => [entry.docId, entry]));
@@ -432,6 +434,7 @@ function OverviewStatsPanel({
   }
   const active = activeEndMs !== null && now < activeEndMs;
   const entries = useMemo(() => statEntries(payload, now), [payload, now]);
+  if (entries === null) return <Alert tone="danger" title="概况统计暂不可用">{payload.statsError}</Alert>;
   return (
     <Panel flush>
       {active ? <MinuteClockBridge clock={clock} onTick={setNow} /> : null}

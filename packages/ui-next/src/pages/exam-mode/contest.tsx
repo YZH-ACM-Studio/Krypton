@@ -1,3 +1,4 @@
+import { letterLabel } from '@hydrooj/common';
 import { lazy, Suspense } from 'react';
 import { Bell, HelpCircle, MessageSquare, Send } from 'lucide-react';
 import { ExamContestShell } from '@/components/layout/exam-shell';
@@ -68,7 +69,7 @@ function clarificationSubjectLabel(tdoc: ExamContestDocument, pdict: Record<stri
   if (key === '-1') return '技术问题';
   const pids: Array<string | number> = Array.isArray(tdoc.pids) ? tdoc.pids : [];
   const index = pids.findIndex((pid) => String(pid) === key);
-  const letter = index >= 0 ? String.fromCharCode(65 + index) : key;
+  const letter = index >= 0 ? letterLabel(index) : key;
   return `${letter}. ${pdict[key]?.title || `P${key}`}`;
 }
 
@@ -156,7 +157,7 @@ function ExamAnnouncementsPage() {
                   { value: '-1', label: '技术问题' },
                   ...pids.map((pid, index) => ({
                     value: String(pid),
-                    label: `${String.fromCharCode(65 + index)}. ${pdict[String(pid)]?.title || `P${pid}`}`,
+                    label: `${letterLabel(index)}. ${pdict[String(pid)]?.title || `P${pid}`}`,
                   })),
                 ]}
               />

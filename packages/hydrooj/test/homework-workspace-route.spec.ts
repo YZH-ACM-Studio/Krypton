@@ -2,7 +2,7 @@ import { Time } from '@hydrooj/utils/lib/utils';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { after, beforeEach, describe, it } from 'node:test';
-import { createDraftConfig, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
+import { createDraftConfig, isRecord, paperLinkAt, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
 import { InMemoryStudentDirectory, studentRecord } from '../src/lib/testing/in-memory-student-directory';
 import { requirePublishedForStudent, storedSetConfigOrNull } from '../src/lib/set-publication';
 import type { RoundDoc } from '../src/model/set-round';
@@ -740,11 +740,25 @@ describe('homework workspace route', { concurrency: false }, () => {
             state: 'open', startedAt: at(-HOUR / 2), closedAt: null, paperPids: [FILL_PID], total: 0, passed: false,
             issuedStatements: { [FILL_PID]: 'fill-edition' }, detail: {}, scoreRevision: config.revision }];
         const { body } = await readBody(student());
-        const image = `/p/${FILL_PID}/file/original.png?tid=${homeworkId}&issued=1`;
-        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.content`, `原内容 ![图](${image})`);
-        expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.config.template.surface[0].prompt`, `<img src="${image}">`);
+        const image = `/p/${FILL_PID}/file/original.png?tid=${homeworkId}&issued=1&paperVersion=`;
+        const readImage = (problems: unknown) => {
+            const problem = isRecord(problems) && problems[FILL_PID];
+            if (!isRecord(problem) || typeof problem.content !== 'string') throw new Error('missing homework statement');
+            const { content } = problem;
+            expect(content).to.include(`原内容 ![图](${image}`);
+            const link = paperLinkAt(content, content.indexOf('!['));
+            if (!link?.image) throw new Error('missing homework image');
+            const { url } = link;
+            expect(new URL(url, 'https://school.example').searchParams.get('paperVersion')).to.match(/^[a-f0-9]{64}$/);
+            expect(problems).to.have.nested.property(`${FILL_PID}.config.template.surface[0].prompt`, `<img src="${url}">`);
+            return url;
+        };
+        const original = readImage(body.workspaceProblems);
         expect(body.workspaceProblems).to.have.nested.property(`${FILL_PID}.title`, '原程序填空题');
         expect(JSON.stringify(body)).not.to.include('fill-edition');
+        expect(readImage((await readBody(student())).body.workspaceProblems)).to.equal(original);
+        storedRounds = [{ ...storedRounds[0], _id: new ObjectId(), roundNo: 2 }];
+        expect(readImage((await readBody(student())).body.workspaceProblems), 'same edition reissued in another round').not.to.equal(original);
     });
 
     it('uses code feedback for compiled program fills and objective feedback for text fills', async () => {

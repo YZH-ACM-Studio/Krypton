@@ -1,5 +1,5 @@
 import { isEqual, omit, pick, throttle } from 'lodash';
-import { effectiveProblemKind, homeworkKindRevealsVerdict, isRecord, normalizeSubtasks, readStoredSetConfig, type ProblemConfigFile } from '@hydrooj/common';
+import { effectiveProblemKind, homeworkKindRevealsVerdict, isRecord, letterLabel, normalizeSubtasks, readStoredSetConfig, type ProblemConfigFile } from '@hydrooj/common';
 import { readYamlCases } from '@hydrooj/common/cases';
 import { load as loadYaml } from 'js-yaml';
 import { Filter, ObjectId } from 'mongodb';
@@ -802,13 +802,15 @@ export class RecordListHandler extends ContestDetailBaseHandler {
             ? await legacyWorkspacePaper(tdoc, this.user._id, this.tsdoc) : null;
         const issuedPids = paper ? issuedProblemOrder(paper, studentContestProblemPids(tdoc, this.tsdoc)) : null;
         if (pid) {
-            if (typeof pid === 'string' && tdoc && /^[A-Z]$/.test(pid)) {
+            if (typeof pid === 'string' && tdoc && /^[A-Z]+$/.test(pid)) {
                 const visiblePids = virtualAttemptPids ?? issuedPids ?? await currentSetProblemPids(tdoc, this.user._id, canManageContest) ?? studentContestProblemPids(
                     tdoc,
                     this.tsdoc,
                     canManageContest,
                 );
-                pid = visiblePids[Number.parseInt(pid, 36) - 10];
+                const resolved = visiblePids.find((_pid, index) => letterLabel(index) === pid);
+                if (resolved === undefined) throw new ProblemNotFoundError(domainId, pid);
+                pid = resolved;
             }
             const pdoc = tdoc
                 ? await problem.get(domainId, pid)
@@ -1341,19 +1343,31 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
         const canRejudgeRecord = await canRejudgeOrCancelRecord(domainId, this.user, rdoc);
         const recordScoreAction = canRejudgeRecord ? await getRecordScoreAction(rdoc, true) : null;
         const virtualRecords = !!rdoc.virtualAttemptId;
+        const canManageContest = !!this.tdoc
+            && Boolean(detailContestAccess?.canView || this.user.own(this.tdoc, true) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST));
+        let navigation = this.tdoc ? await projectCurrentSetTdoc(this.tdoc, this.user._id, canManageContest, this.tsdoc) : this.tdoc;
+        let displayedProblem = pdoc;
+        if (this.tdoc?.setConfig && !canManageContest && !virtualRecords && rdoc.setRoundId && !rdoc.contestTeamId
+            && rdoc.uid === this.user._id && navigation.pids.includes(rdoc.pid)
+            && readStoredSetConfig(this.tdoc).settings.codePolicy !== 'acm') {
+            const { issuedRecordTitle } = require('../lib/issued-paper') as typeof import('../lib/issued-paper');
+            const title = await issuedRecordTitle(this.tdoc, rdoc.setRoundId, this.user._id, rdoc.pid);
+            if (title !== undefined) displayedProblem = { ...pdoc, title };
+        } else if (this.tdoc && !this.tdoc.setConfig && !virtualRecords && !canManageContest && this.tsdoc?.attend) {
+            const paper = await legacyWorkspacePaper(this.tdoc, this.user._id, this.tsdoc);
+            if (paper) {
+                const pids = issuedProblemOrder(paper, navigation.pids);
+                navigation = { ...navigation, pids };
+                const titled = await legacyProblemTitles(this.tdoc, paper, pids, { [pdoc.docId]: pdoc });
+                displayedProblem = titled[pdoc.docId];
+            }
+        }
         const responseBody = {
             udoc,
             recordStudent,
             rdoc: responseRdoc,
-            pdoc: await projectRecordProblem(this.tdoc, this.user, pdoc),
-            tdoc: this.tdoc
-                ? await projectCurrentSetTdoc(
-                      this.tdoc,
-                      this.user._id,
-                      Boolean(detailContestAccess?.canView || this.user.own(this.tdoc, true) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST)),
-                      this.tsdoc,
-                  )
-                : this.tdoc,
+            pdoc: await projectRecordProblem(this.tdoc, this.user, displayedProblem),
+            tdoc: navigation,
             postContestPracticeRecordAccess: this.postContestPracticeRecordAccess,
             practiceTid: this.postContestPracticeRecordAccess || virtualRecords ? this.tdoc?.docId : undefined,
             ...(virtualRecords

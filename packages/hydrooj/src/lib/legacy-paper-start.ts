@@ -59,10 +59,12 @@ export async function openLegacyPaperOnEntry(
     domainId: string, tdoc: Tdoc, tsdoc: { attend?: number; startAt?: Date; endAt?: Date } | null | undefined,
     uid: number, contest: Pick<typeof import('../model/contest'), 'isOngoing' | 'setStatus'>,
 ) {
-    if (!hasIndividualPaper(tdoc) || tdoc.rule === 'exam' || tsdoc?.attend !== 1 || tsdoc.startAt || !contest.isOngoing(tdoc)) return false;
+    if (!hasIndividualPaper(tdoc) || tdoc.rule === 'exam' || tsdoc?.attend !== 1 || !contest.isOngoing(tdoc)) return false;
     const duration = examPaperDurationMs(tdoc);
     if (tdoc.rule === 'homework' && duration !== null) return false;
-    const { startAt } = await startLegacyClock(domainId, tdoc, uid, contest.setStatus);
+    if (tdoc.rule !== 'homework' && tsdoc.startAt) return false;
+    const { startAt, wroteStart } = await startLegacyClock(domainId, tdoc, uid, contest.setStatus, tsdoc.startAt);
+    if (!wroteStart && tsdoc.startAt?.getTime() === startAt.getTime()) return false;
     tsdoc.startAt = startAt;
     if (duration !== null) tsdoc.endAt = new Date(Math.min(+tdoc.endAt, +startAt + duration));
     return true;
@@ -105,6 +107,7 @@ export function legacyPaperOrder(
 /** Two entry points can open the same homework or contest concurrently. Only the first write owns the paper. */
 export async function startLegacyClock(
     domainId: string, tdoc: Tdoc, uid: number, setStatus: typeof import('../model/contest').setStatus,
+    visitAt?: Date,
 ) {
     if (!hasIndividualPaper(tdoc)) {
         const startAt = new Date();
@@ -112,14 +115,17 @@ export async function startLegacyClock(
         return { startAt, wroteStart: true };
     }
     if (tdoc.domainId !== domainId || tdoc.rule === 'exam') throw new ValidationError('contest');
-    return withContestTeamReadBoundary(domainId, tdoc.docId, () => issueLegacyClock(domainId, tdoc, uid));
+    return withContestTeamReadBoundary(domainId, tdoc.docId, () => issueLegacyClock(domainId, tdoc, uid, visitAt));
 }
 
-async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number) {
+async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number, visitAt?: Date) {
     const document = require('../model/document') as typeof import('../model/document');
     const live = await document.get(domainId, document.TYPE_CONTEST, tdoc.docId);
     if (!live || !hasIndividualPaper(live) || live.rule !== tdoc.rule || live.pids.join(',') !== tdoc.pids.join(',')) {
         throw new ValidationError('pids', null, localizedErrorText`试卷已修改，请刷新后重新进入。`);
+    }
+    if (live.rule === 'homework' && examPaperDurationMs(live) !== examPaperDurationMs(tdoc)) {
+        throw new ValidationError('duration', null, localizedErrorText`作业个人限时已修改，请刷新后重新进入。`);
     }
     const checkedStart = () => {
         const now = new Date();
@@ -129,27 +135,44 @@ async function issueLegacyClock(domainId: string, tdoc: Tdoc, uid: number) {
     };
     checkedStart();
     const scope = { domainId, docType: document.TYPE_CONTEST, docId: tdoc.docId, uid, attend: 1 };
-    const unstarted = { ...scope, startAt: null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false } };
+    const readClock = async () => {
+        const current = await document.collStatus.findOne(scope, { projection: { startAt: 1 } });
+        if (!(current?.startAt instanceof Date) || !Number.isFinite(current.startAt.getTime())) {
+            throw new ValidationError('startAt', null, localizedErrorText`开卷状态已变化，请刷新后重新进入。`);
+        }
+        return { startAt: current.startAt, wroteStart: false };
+    };
+    // Older untimed homework recorded a visit without issuing a paper. Match that exact visit again at the write.
+    const unissued = { ...scope, startAt: visitAt ?? null, issuedStatements: { $exists: false }, issuedPaperPids: { $exists: false } };
+    const unanswered = { ...unissued, $nor: legacyStatusAnswerEvidence };
+    if (visitAt) {
+        if (live.rule !== 'homework' || examPaperDurationMs(live) !== null
+            || !(visitAt instanceof Date) || !Number.isFinite(visitAt.getTime())) {
+            throw new ValidationError('startAt');
+        }
+        if (!await document.collStatus.findOne(unanswered, { projection: { _id: 1 } })) return readClock();
+    }
     const previousAnswer = await hasLegacyAnswer(live, uid);
     if (!previousAnswer) {
         const issued = await captureLegacyPaper(domainId, live, live.pids);
         const startAt = checkedStart();
-        const result = await document.collStatus.updateOne(
-            { ...unstarted, $nor: legacyStatusAnswerEvidence }, { $set: { startAt, ...issued } },
-        );
-        if (result.matchedCount === 1) return { startAt, wroteStart: true };
+        const result = await document.collStatus.updateOne(unanswered, { $set: { startAt, ...issued } });
+        if (result.matchedCount === 1) {
+            if (visitAt) {
+                logger.info('homework issued domain=%s tid=%s uid=%d visit=%s start=%s',
+                    domainId, live.docId, uid, visitAt.toISOString(), startAt.toISOString());
+            }
+            return { startAt, wroteStart: true };
+        }
     }
     // A pre-existing answer has no provable statement edition. Retain only its visit time.
+    if (visitAt) return readClock();
     const startAt = checkedStart();
     const resumed = await document.collStatus.updateOne(
-        { ...unstarted, ...(previousAnswer ? {} : { $or: legacyStatusAnswerEvidence }) }, { $set: { startAt } },
+        { ...unissued, ...(previousAnswer ? {} : { $or: legacyStatusAnswerEvidence }) }, { $set: { startAt } },
     );
     if (resumed.matchedCount === 1) return { startAt, wroteStart: true };
-    const current = await document.collStatus.findOne(scope, { projection: { startAt: 1 } });
-    if (!(current?.startAt instanceof Date)) {
-        throw new ValidationError('startAt', null, localizedErrorText`开卷状态已变化，请刷新后重新进入。`);
-    }
-    return { startAt: current.startAt, wroteStart: false };
+    return readClock();
 }
 
 /** Participant-facing status deliberately omits edition keys. Read them only for the same personal start. */

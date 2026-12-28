@@ -17,6 +17,9 @@ let contestDoc: any = {
 };
 let recordRow: any = { _id: new ObjectId(), pid: 1, lang: 'cc', status: 1, score: 100, judgeAt: new Date(), time: 15, memory: 2048 };
 const settingLangs: Record<string, any> = { cc: { display: 'C++' } };
+const workspaceBridge: Pick<typeof import('../src/lib/workspace-files'), 'projectAndAbsolutizeStudentPdict'> = {
+    projectAndAbsolutizeStudentPdict: async (_handler, rows) => rows,
+};
 Module._load = function (name, parent, ...args) {
     if (parent?.filename.endsWith('/handler/set-practice.ts')) {
         if (name === '../service/server') return { Handler: class {}, route: () => () => {}, query: () => () => {}, Types: {} };
@@ -63,7 +66,7 @@ Module._load = function (name, parent, ...args) {
             };
         }
         if (name === '../lib/problem-attachment') return { sendProblemAttachment: async (_h, path) => reads.push(path) };
-        if (name === './paper') return { projectAndAbsolutizeStudentPdict: (_h, rows) => rows };
+        if (name === './paper') return workspaceBridge;
     }
     return original.call(this, name, parent, ...args);
 };
@@ -119,6 +122,34 @@ it('displays legacy objective questions in the read-only question group', async 
     const { workspace } = fake.response.body as any;
     assert.deepEqual(workspace.practice.submitPids, []);
     assert.equal(workspace.groups[0].kind, 'single');
+});
+it('routes absolute statement and choice images through the practice paper download', async (t) => {
+    const { projectAndAbsolutizeStudentPdict } = require('../src/lib/workspace-files') as typeof import('../src/lib/workspace-files');
+    t.mock.method(workspaceBridge, 'projectAndAbsolutizeStudentPdict', projectAndAbsolutizeStudentPdict);
+    t.mock.method(Module, '_load', (name: string, parent: NodeModule, isMain: boolean) => {
+        if (name === '../model/system') return { default: { get: () => 'https://oj.test/' } };
+        if (name === '../model/domain') return { default: { get: async () => ({ host: ['class.test:8443'] }) } };
+        return original.call(Module, name, parent, isMain);
+    });
+    const outside = '![外站](https://other.test/p/1/file/example.png)';
+    const source = 'https://oj.test/d/class/p/P501/file/example.png';
+    current = {
+        ...fixture, problemKind: 'single', pid: 'P501', content: `![题图](${source})`,
+        config: { type: 'objective', maxScore: 100, answers: { main: ['A', 100, {
+            kind: 'single', choices: ["<img src='//class.test:8443/p/1/file/example.png'>", outside],
+        }] } },
+    };
+    const base = `/d/class/sets/${tid}/practice/1/file/`;
+    const host = { ...fake, url: (name: string, params: { filename: string }) =>
+        name === 'set_practice_file' ? base + params.filename : `/${name}` };
+    await SetPracticeHandler.prototype.get.call(host, {}, tid);
+    const doc = host.response.body.workspaceProblems[1];
+    assert.equal(doc.content, `![题图](${base}example.png)`);
+    assert.deepEqual(doc.config.questions[0].choices, [`<img src='${base}example.png'>`, outside]);
+    assert.deepEqual(doc.config.options.main, doc.config.questions[0].choices);
+    assert.equal('answers' in doc.config, false);
+    await SetPracticeFileHandler.prototype.get.call(host, {}, tid, 1, 'example.png');
+    assert.equal(reads.at(-1), 'problem/class/1/additional_file/example.png');
 });
 it('filters practice workspace langs by tdoc, domain, validAs, hidden, and remote_judge restrictions', async () => {
     Object.assign(settingLangs, {

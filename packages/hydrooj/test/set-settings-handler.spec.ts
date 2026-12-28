@@ -40,14 +40,23 @@ Module._load = function load(request, parent, isMain) {
             Object.fromEntries(pids.map((pid) => [pid, { docId: pid, problemKind: 'programming', config: { type: 'default', maxScore: 100 } }])) } };
     }
     if (parent?.filename !== target) return originalLoad.call(this, request, parent, isMain);
-    if (request === './contest') return { scheduleContestUnhide: async (domain: string, tid: ObjectId, end: Date, pids: number[]) => { schedules.push({ domain, id: tid, end, pids }); } };
+    if (request === './contest') {
+        return {
+            async saveContestVisibility(_handler: unknown, doc: Tdoc, pids: number[], persist: (patch: Partial<Tdoc>) => Promise<ObjectId>,
+                window: { endAt: Date }) {
+                const tid = await persist({});
+                schedules.push({ domain: doc.domainId, id: tid, end: window.endAt, pids: doc.autoHideProblemPids ?? pids });
+                return tid;
+            },
+        };
+    }
     if (request === '../service/server') {
- return {
-        Handler: class {},
-        param: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
-        Types: { String: {} },
-    };
-}
+        return {
+            Handler: class {},
+            param: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
+            Types: { String: {} },
+        };
+    }
     if (request === '../lib/teach-access') {
         return {
             assertTeachManage: async () => current,
@@ -69,26 +78,26 @@ Module._load = function load(request, parent, isMain) {
     if (request === '../model/oplog') return { log: async () => undefined };
     if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
     if (request === '../model/contest') {
- return {
-        edit: async (_domain: string, _id: ObjectId, patch: Partial<Tdoc>, options?: { unset?: { setPoints?: true; setTargetScore?: true } }) => {
-            writes.push(patch);
-            current = { ...current, ...patch };
-            if (options?.unset?.setPoints) delete current.setPoints;
-            if (options?.unset?.setTargetScore) delete current.setTargetScore;
-        },
-        recalcStatus: async () => { recalcCalls += 1; if (failRecalc) throw new Error('fixture recalc failure'); },
-        recalcConfiguredSet: async () => {
-            recalcCalls += 1;
-            if (failRecalc) throw new Error('fixture recalc failure');
-            delete current.statusRecalcToken;
-        },
-    };
-}
+        return {
+            edit: async (_domain: string, _id: ObjectId, patch: Partial<Tdoc>, options?: { unset?: { setPoints?: true; setTargetScore?: true } }) => {
+                writes.push(patch);
+                current = { ...current, ...patch };
+                if (options?.unset?.setPoints) delete current.setPoints;
+                if (options?.unset?.setTargetScore) delete current.setTargetScore;
+            },
+            recalcStatus: async () => { recalcCalls += 1; if (failRecalc) throw new Error('fixture recalc failure'); },
+            recalcConfiguredSet: async () => {
+                recalcCalls += 1;
+                if (failRecalc) throw new Error('fixture recalc failure');
+                delete current.statusRecalcToken;
+            },
+        };
+    }
     if (request === '../model/document') {
- return { TYPE_CONTEST: 30, coll: { updateOne: async (filter: Partial<Tdoc>) => {
-        if (current.statusRecalcToken === filter.statusRecalcToken) delete current.statusRecalcToken;
-    } } };
-}
+        return { TYPE_CONTEST: 30, coll: { updateOne: async (filter: Partial<Tdoc>) => {
+            if (current.statusRecalcToken === filter.statusRecalcToken) delete current.statusRecalcToken;
+        } } };
+    }
     if (request === '../service/db') return { __esModule: true, default: { collection: () => ({ countDocuments: async () => rounds }) } };
     return originalLoad.call(this, request, parent, isMain);
 };

@@ -24,7 +24,12 @@ import {
     problemKindToSlug,
 } from '@hydrooj/common';
 import parser from '@hydrooj/utils/lib/search';
+import type { WorkspaceEdition } from '../lib/issued-workspace';
 import { attachmentVersionConflict, sendPaperAttachment, sendProblemAttachment } from '../lib/problem-attachment';
+import {
+    encodeStatementFilename, mapPaperLinks, mapStatementLanguages, paperAttachmentName, rewriteStatementDescriptors,
+    statementFileOrigins, statementFileSearch,
+} from '../lib/teach-paper-statement';
 import { projectWorkspaceFileUrls } from '../lib/workspace-files';
 import { Logger, randomstring, sortFiles, streamToBuffer } from '@hydrooj/utils/lib/utils';
 import type { Context } from '../context';
@@ -2623,6 +2628,13 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 throw new ValidationError('antiAiMarkers', null, localizedErrorText`防 AI 标记数据无效，请联系题目维护者`);
             }
         }
+        let navigation = this.tdoc ? await projectCurrentSetTdoc(this.tdoc, this.user._id, canManageContest, this.tsdoc) : this.tdoc;
+        // Practice keeps today's statement and files, but the letters still refer to the issued paper.
+        if (studentEntry && postContestPracticeActive && this.request.method === 'get' && hasIndividualPaper(this.tdoc)) {
+            const { legacyWorkspacePaper, issuedProblemOrder } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
+            const paper = await legacyWorkspacePaper(this.tdoc, this.user._id, this.tsdoc);
+            if (paper) navigation = { ...navigation, pids: issuedProblemOrder(paper, navigation.pids) };
+        }
         this.response.body = {
             pdoc: responsePdoc,
             udoc: this.udoc,
@@ -2639,7 +2651,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             title: this.pdoc.title,
             solutionCount: scnt,
             discussionCount: dcnt,
-            tdoc: this.tdoc ? await projectCurrentSetTdoc(this.tdoc, this.user._id, canManageContest, this.tsdoc) : this.tdoc,
+            tdoc: navigation,
             owner_udoc: tid && this.tdoc.owner !== this.pdoc.owner ? await user.getById(this.pdoc.domainId, this.tdoc.owner) : null,
             mode,
             postContestPracticeActive,
@@ -2760,48 +2772,43 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
 
     /** Apply the edition only to the student projection. Submission validation still reads the original problem. */
     protected async restoreStudentQuestion() {
-        if (!this.studentPaper) return;
-        const { restoreWorkspaceQuestion } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
+        if (!this.tdoc || this.virtualAttempt) return;
         const { pdoc } = this.response.body;
-        const navigation = { ...this.response.body.tdoc };
-        const views = await restoreWorkspaceQuestion(this.studentPaper, this.user._id, this.tsdoc, pdoc, navigation);
-        this.response.body.tdoc = navigation;
-        this.response.body.title = pdoc.title;
-        this.UiContext.extraTitleContent = pdoc.title;
-        return views;
+        let edition: WorkspaceEdition | undefined;
+        if (this.studentPaper) {
+            const { restoreWorkspaceQuestion } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
+            const navigation = { ...this.response.body.tdoc };
+            edition = await restoreWorkspaceQuestion(this.studentPaper, this.user._id, this.tsdoc, pdoc, navigation);
+            this.response.body.tdoc = navigation;
+            this.response.body.title = pdoc.title;
+            this.UiContext.extraTitleContent = pdoc.title;
+        }
+        const origins = edition?.views ? undefined : await statementFileOrigins(this.domain._id, [pdoc]);
+        projectWorkspaceFileUrls(this, pdoc, this.tdoc.docId, false, edition, origins);
     }
 
     private rewriteStandaloneFiles(tid?: ObjectId, pjax?: boolean) {
-        // Navigate to current additional file download
-        // e.g. ![img](file://a.jpg) will navigate to ![img](./pid/file/a.jpg)
+        const files = new Set(this.pdoc.additional_file?.map(({ name }) => name));
         const rewriteFileUrls = (source: string) => {
             const replacements: AntiAiMarkerSourceReplacement[] = [];
-            const content = source.replace(/file:\/\/([^ \n)\\"]+)/g, (str: string, fileinfo: string, offset: number) => {
-                let filename = fileinfo.split('?')[0]; // remove querystring
-                try {
-                    filename = decodeURIComponent(filename);
-                } catch (e) {}
-                if (!this.pdoc.additional_file?.find((i) => i.name === filename)) return str;
-                const extra = [...(tid ? [`tid=${tid}`] : []), ...(this.virtualAttempt ? ['virtual=1'] : [])];
-                const replacement = extra.length
-                    ? `./${this.pdoc.docId}/file/${fileinfo}${fileinfo.includes('?') ? '&' : '?'}${extra.join('&')}`
-                    : `./${this.pdoc.docId}/file/${fileinfo}`;
-                replacements.push({ start: offset, end: offset + str.length, replacementLength: replacement.length });
+            const content = mapPaperLinks(source, (url, offset) => {
+                if (!url.startsWith('file://')) return url;
+                const filename = paperAttachmentName(url, 'file://');
+                if (!filename || !files.has(filename)) return url;
+                const { query: search, hash } = statementFileSearch(url);
+                if (tid) search.set('tid', String(tid));
+                if (this.virtualAttempt) search.set('virtual', '1');
+                const replacement = `./${this.pdoc.docId}/file/${encodeStatementFilename(filename)}${search.size ? `?${search}` : ''}${hash}`;
+                replacements.push({ start: offset, end: offset + url.length, replacementLength: replacement.length });
                 return replacement;
             });
             return { content, replacements };
         };
-        if (!this.request.json || pjax) {
-            this.response.body.pdoc.content = rewriteFileUrls(this.response.body.pdoc.content).content;
-        }
-        const statementView = this.response.body.pdoc.programmingStatementView;
-        if (statementView) {
-            for (const section of ['background', 'description', 'input', 'output', 'hints']) {
-                if (statementView[section]?.content) statementView[section].content = rewriteFileUrls(statementView[section].content).content;
-            }
-            for (const item of statementView.examples?.items || []) {
-                if (item.note) item.note = rewriteFileUrls(item.note).content;
-            }
+        const { pdoc } = this.response.body;
+        const rewrite = (text: string) => rewriteFileUrls(text).content;
+        if (files.size) {
+            if (!this.request.json || pjax) pdoc.content = mapStatementLanguages(pdoc.content, rewrite);
+            rewriteStatementDescriptors(pdoc, rewrite);
         }
         const antiAiMarkerView = this.response.body.antiAiMarkerView;
         if (antiAiMarkerView) {
@@ -2834,10 +2841,8 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
     @query('tid', Types.ObjectId, true)
     @query('pjax', Types.Boolean)
     async get(...args: any[]) {
-        const views = await this.restoreStudentQuestion();
-        if (this.tdoc && !this.virtualAttempt) {
-            projectWorkspaceFileUrls(this, this.response.body.pdoc, this.tdoc.docId, false, views);
-        } else this.rewriteStandaloneFiles(args[1], args[2]);
+        if (this.tdoc && !this.virtualAttempt) await this.restoreStudentQuestion();
+        else this.rewriteStandaloneFiles(args[1], args[2]);
         this.response.body.page_name = this.tdoc
             ? this.tdoc.rule === 'homework'
                 ? 'homework_detail_problem'
@@ -3206,8 +3211,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             );
             throw new ValidationError('practiceContext', null, localizedErrorText`当前真实性训练只能使用题面内的 Krypton IDE 提交`);
         }
-        const views = await this.restoreStudentQuestion();
-        if (this.tdoc && !this.virtualAttempt) projectWorkspaceFileUrls(this, this.response.body.pdoc, this.tdoc.docId, false, views);
+        await this.restoreStudentQuestion();
         this.response.template = 'problem_submit.html';
         if (this.practicePageContext) this.response.body.practiceIntegrity = this.practicePageContext;
         if (inheritedPracticeEnforcementIsActive(this.practiceEnforcement)) this.response.body.practiceEnforcement = this.practiceEnforcement;
@@ -5314,19 +5318,21 @@ export class ProblemFileDownloadHandler extends ProblemDetailHandler {
     @param('noDisposition', Types.Boolean)
     @query('tid', Types.ObjectId, true)
     @query('issued', Types.Boolean, true)
-    async get({}, type = 'additional_file', filename: string, noDisposition = false, tid: ObjectId, issued = false) {
+    @query('paperVersion', Types.String, true)
+    async get({}, type = 'additional_file', filename: string, noDisposition = false, tid: ObjectId, issued = false, paperVersion?: string) {
         // During correction the ordinary question uses today's files. An original workspace URL can only require a stricter read.
-        if (issued && (!this.tdoc || this.tsdoc?.attend !== 1 || this.virtualAttempt || type !== 'additional_file')) {
+        const original = issued || paperVersion !== undefined;
+        if (original && (!this.tdoc || this.tsdoc?.attend !== 1 || this.virtualAttempt || type !== 'additional_file')) {
             throw new ValidationError('issued');
         }
-        const paper = issued ? this.tdoc : this.studentPaper;
+        const paper = original ? this.tdoc : this.studentPaper;
         if (type === 'additional_file' && paper) {
             const { domainId, docId: pid, reference } = this.pdoc;
             if (paper.domainId !== domainId || !paper.docId.equals(tid) || !paper.pids.includes(pid)) {
                 throw new ContestNotFoundError(domainId, tid);
             }
             const { workspaceFileEdition } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
-            const edition = await workspaceFileEdition(paper, this.user._id, this.tsdoc, pid, filename);
+            const edition = await workspaceFileEdition(paper, this.user._id, this.tsdoc, pid, filename, paperVersion);
             if (issued && !edition) throw attachmentVersionConflict(pid);
             const source = reference
                 ? await problem.get(reference.domainId, reference.pid, ['domainId', 'docId', 'additional_file'], true)

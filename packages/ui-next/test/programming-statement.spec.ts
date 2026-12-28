@@ -62,16 +62,16 @@ describe('p3.25 structured programming statement UI contract', () => {
     expect(editor).to.include('const statementLimits = data.programmingStatementLimits');
     expect(editor).to.include('limitsPreview={statementLimitsPreview}');
     expect(handler).to.include('this.response.body.programmingStatementLimits = programmingStatementLimits(rawPdoc.config)');
-    expect(handler).to.include('statementView[section].content = rewriteFileUrls(statementView[section].content)');
-    const legacyJsonGuard = handler.indexOf('if (!this.request.json || args[2]) {');
-    const legacyContentRewrite = handler.indexOf(
-      'this.response.body.pdoc.content = rewriteFileUrls(this.response.body.pdoc.content)',
-      legacyJsonGuard,
-    );
-    const structuredViewRewrite = handler.indexOf('const statementView = this.response.body.pdoc.programmingStatementView', legacyContentRewrite);
-    expect(legacyJsonGuard).to.be.greaterThan(-1);
-    expect(legacyContentRewrite).to.be.greaterThan(legacyJsonGuard);
-    expect(structuredViewRewrite).to.be.greaterThan(legacyContentRewrite);
-    expect(paper).to.include('absolutizeProgrammingStatementFileUrls(this, pdoc.programmingStatementView, pdoc, tid)');
+    const workspace = read('packages/hydrooj/src/lib/workspace-files.ts');
+    const statement = read('packages/hydrooj/src/lib/teach-paper-statement.ts');
+    // The JSON guard applies to legacy content only. Structured views must work on JSON responses too.
+    expect(handler).to.match(/if \(!this\.request\.json \|\| pjax\) pdoc\.content = mapStatementLanguages\(pdoc\.content, rewrite\);\s+rewriteStatementDescriptors\(pdoc, rewrite\);/);
+    expect(handler).to.include('projectWorkspaceFileUrls(this, pdoc, this.tdoc.docId, false, edition, origins)');
+    expect(paper).to.include('await projectAndAbsolutizeStudentPdict(this, pdict, tdoc.docId, false, edition)');
+    expect(workspace).to.include('projectWorkspaceFileUrls(handler, pdoc, tid, practice, edition, origins)');
+    expect(workspace).to.include('rewriteStatementDescriptors(pdoc, rewrite)');
+    expect(statement).to.include("view[key] = fields(view[key], ['content'])");
+    expect(statement).to.include("view.examples.items.map((item) => fields(item, ['note']))");
+    expect(statement).to.include('pdoc.programmingStatementView = view');
   });
 });

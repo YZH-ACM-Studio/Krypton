@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { createDraftConfig, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
 import { ObjectId, type Document } from 'mongodb';
-import { ValidationError } from '../src/error';
+import { ProblemNotFoundError, ValidationError } from '../src/error';
 import type { Tdoc } from '../src/interface';
 import { captureLegacyPaper } from '../src/lib/legacy-paper-start';
 
@@ -353,6 +354,89 @@ describe('issued paper navigation after a legacy reorder', () => {
             assert.equal(handler.response.body.pdict.P11.title, '原题名11');
             assert.deepEqual(reads, [{ ids: [issued.issuedStatements[11]], content: false }]);
             assert.doesNotMatch(JSON.stringify(handler.response.body), /issuedStatements|issuedPaperPids|原题面|hintOverrides/);
+        });
+    });
+});
+
+describe('issued contest labels across pages', () => {
+    it('rejects a letter beyond the visible draw without querying records for another problem', async () => {
+        await issueAndReorder('exam', true);
+        liveStatus = { ...clock, examPaperPids: [11] };
+        const records = page(RecordListHandler);
+        await assert.rejects(records.get(domainId, 1, 'AA', tid, false, false, String(uid)), ProblemNotFoundError);
+        assert.deepEqual(recordQueries, []);
+    });
+
+    it('reads the title from the submitted round after a retake and respects hidden problems', async () => {
+        await issueAndReorder('exam');
+        tdoc.setConfig = { ...createDraftConfig('exam'), publication: 'published' };
+        tdoc.setConfig.settings.retake.extra = 1;
+        for (const problems of ['hidden', 'view'] as const) {
+            tdoc.setConfig.settings.authorization = { defaults: { ...SET_DEFAULT_PERMISSIONS, problems }, groups: [] };
+            const detail = page(RecordDetailHandler);
+            const rid = new ObjectId();
+            await detail.prepare(domainId, rid);
+            await detail.get(domainId, rid);
+            const body = detail.response.body;
+            assert.equal(body.pdoc.title, problems === 'hidden' ? '题目不可见' : '原题名11');
+            assert.deepEqual(body.tdoc.pids, problems === 'hidden' ? [] : [12, 11]);
+            assert.deepEqual(reads, problems === 'hidden' ? [] : [{ ids: [issued.issuedStatements[11]], content: false }]);
+            assert.doesNotMatch(JSON.stringify(body), /issuedStatements|issuedPaperPids|原题面|新题面|hintOverrides/);
+        }
+    });
+
+    ([['oi', ProblemDetailHandler], ['ioi', ProblemSubmitHandler]] as const).forEach(([rule, Handler]) => {
+        it(`keeps the issued letter and current content when practising ${rule} after the contest`, async () => {
+            await issueAndReorder(rule);
+            tdoc.endAt = new Date(+startAt + 1_000);
+            const list = page(ContestProblemListHandler);
+            await list.get(domainId, tid);
+            assert.deepEqual(list.response.body.visiblePids, [11, 12]);
+            reads.length = 0;
+            const detail = page(Handler);
+            await detail._prepare(domainId, 11, tid);
+            if (Handler === ProblemSubmitHandler) await detail.prepare(domainId, tid);
+            await detail.get(domainId, tid);
+            await detail.after(domainId, tid);
+            const { tdoc: projected, pdoc, overrideNav, mode } = detail.response.body;
+            assert.equal(mode, 'correction');
+            assert.equal(pdoc.content, '新题面11');
+            assert.deepEqual(projected.pids, list.response.body.visiblePids);
+            assert.equal(overrideNav.find((item: Document) => item.name === 'problem_detail').displayName, 'A. 新题名11');
+            assert.deepEqual(reads, []);
+            assert.deepEqual(tdoc.pids, [12, 11]);
+        });
+    });
+
+    ['browser', 'client'].forEach((mode) => {
+        it(`filters AA by the issued order on the ${mode} record list`, async () => {
+            const pids = [...Array.from({ length: 26 }, (_, index) => index + 100), 11];
+            await issueAndReorder('oi', false, pids);
+            const workspace = page(mode === 'browser' ? ContestDetailHandler : routes.exam_mode_entry);
+            await workspace.get(domainId, tid);
+            const item = workspace.response.body.workspace.groups[0].items[26];
+            assert.equal(item.label, 'AA');
+            assert.equal(item.pid, 11);
+            const list = page(mode === 'browser' ? RecordListHandler : routes.exam_mode_record_list);
+            recordQueries.length = 0;
+            await list.get(domainId, 1, item.label, tid, false, false, String(uid));
+            assert.equal(recordQueries[0].pid, item.pid);
+            assert.equal(list.response.body.pdict[item.pid].title, '原题名11');
+        });
+
+        it(`restores the original title on the ${mode} record detail without reading statements`, async () => {
+            await issueAndReorder();
+            const detail = page(mode === 'browser' ? RecordDetailHandler : routes.exam_mode_record_detail);
+            const rid = new ObjectId();
+            if (mode === 'client') Object.assign(detail.args, { tid });
+            await detail.prepare(domainId, rid);
+            await detail.get(domainId, rid);
+            const body = detail.response.body;
+            assert.equal(body.pdoc.title, '原题名11');
+            assert.deepEqual(body.tdoc.pids, [11, 12]);
+            assert.deepEqual(reads, [{ ids: [issued.issuedStatements[11]], content: false }]);
+            assert.doesNotMatch(JSON.stringify(body), /issuedStatements|issuedPaperPids|原题面|新题面|hintOverrides/);
+            assert.deepEqual(tdoc.pids, [12, 11]);
         });
     });
 });

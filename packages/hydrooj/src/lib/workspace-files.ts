@@ -1,28 +1,33 @@
-import { isRecord } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
-import type { IssuedViews } from './issued-paper';
+import type { WorkspaceEdition } from './issued-workspace';
 import { projectStudentPdict } from './student-pdict';
-import { mapStatementLanguages, rewriteProblemFileLinks } from './teach-paper-statement';
+import {
+    encodeStatementFilename, mapStatementLanguages, rewriteProblemFileLinks, rewriteStatementDescriptors, statementFileOrigins, statementFileSearch,
+} from './teach-paper-statement';
 
 interface FileHost {
     url(name: string, params: Record<string, unknown>): string;
-    domain?: { _id: string };
+    domain: { _id: string };
 }
+
+type FileEdition = Pick<WorkspaceEdition, 'views' | 'paperVersion'>;
 
 /** The URL names the question on this paper. Only the download handler may resolve the underlying source and version. */
 export function projectWorkspaceFileUrls(
-    host: FileHost, pdoc: Record<string, unknown>, tid: ObjectId | string, practice = false, views?: IssuedViews,
+    host: FileHost, pdoc: Record<string, unknown>, tid: ObjectId | string | null, practice = false, edition?: FileEdition, origins?: readonly string[],
 ) {
     const docId = Number(pdoc.docId);
-    const issued = views?.get(docId);
+    const issued = edition?.views?.get(docId);
+    if (issued && !edition?.paperVersion) throw new TypeError('workspace_file_version_missing');
+    if (tid === null && (practice || edition?.paperVersion)) throw new TypeError('workspace_file_scope_invalid');
     const source = {
         docId,
-        domainId: host.domain?._id ?? (typeof pdoc.domainId === 'string' ? pdoc.domainId : undefined),
+        domainId: host.domain._id,
         displayPid: issued ? issued.displayPid : typeof pdoc.pid === 'string' ? pdoc.pid : undefined,
         attachments: issued?.fileEditions
             ? Array.from(issued.fileEditions.keys(), (name) => ({ name }))
             : Array.isArray(pdoc.additional_file) ? pdoc.additional_file : [],
-        origins: issued?.origins,
+        origins: issued?.origins ?? origins,
     };
     let base: string | undefined;
     const rewrite = (text: string) => rewriteProblemFileLinks(text, source, (url, filename) => {
@@ -34,54 +39,18 @@ export function projectWorkspaceFileUrls(
             if (!path.endsWith(placeholder)) throw new TypeError('workspace_file_route_invalid');
             base = path.slice(0, -placeholder.length);
         }
-        // Encode the decoded name once, including Markdown delimiters and HTML quotes.
-        const file = base + encodeURIComponent(filename).replace(/['()]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
-        const hash = url.indexOf('#');
-        const beforeHash = hash === -1 ? url : url.slice(0, hash);
-        const question = beforeHash.indexOf('?');
-        const query = new URLSearchParams(question === -1 ? '' : beforeHash.slice(question + 1));
-        for (const key of ['domainId', 'pid', 'filename', 'type', 'virtual', 'tid', 'issued']) query.delete(key);
-        if (!practice) query.set('tid', String(tid));
+        const file = base + encodeStatementFilename(filename);
+        const { query, hash } = statementFileSearch(url);
+        if (!practice && tid !== null) query.set('tid', String(tid));
         // After a contest, the original workspace and the correction page can coexist under the same tid.
         if (issued) query.set('issued', '1');
-        return file + (query.size ? `?${query}` : '') + (hash === -1 ? '' : url.slice(hash));
+        if (edition?.paperVersion) query.set('paperVersion', edition.paperVersion);
+        return file + (query.size ? `?${query}` : '') + hash;
     });
 
     // Issued descriptors may be shared by multiple views. Only change the response copy.
-    const fields = (item: Record<string, unknown>, keys: string[]) => {
-        const next = { ...item };
-        for (const key of keys) if (typeof item[key] === 'string') next[key] = rewrite(item[key]);
-        return next;
-    };
     if (typeof pdoc.content === 'string') pdoc.content = mapStatementLanguages(pdoc.content, rewrite);
-    if (isRecord(pdoc.programmingStatementView)) {
-        const view = { ...pdoc.programmingStatementView };
-        for (const key of ['background', 'description', 'input', 'output', 'hints']) {
-            if (isRecord(view[key])) view[key] = fields(view[key], ['content']);
-        }
-        if (isRecord(view.examples) && Array.isArray(view.examples.items)) {
-            view.examples = { ...view.examples, items: view.examples.items.map((item) => fields(item, ['note'])) };
-        }
-        pdoc.programmingStatementView = view;
-    }
-    if (isRecord(pdoc.config)) {
-        const config = { ...pdoc.config };
-        if (Array.isArray(config.questions)) {
-            config.questions = config.questions.map((question) => ({
-                ...fields(question, ['prompt']),
-                ...(question.choices ? { choices: question.choices.map(rewrite) } : {}),
-            }));
-        }
-        if (isRecord(config.options)) {
-            config.options = Object.fromEntries(Object.entries(config.options).map(([key, choices]) =>
-                [key, Array.isArray(choices) ? choices.map(rewrite) : choices]));
-        }
-        if (isRecord(config.template) && Array.isArray(config.template.surface)) {
-            config.template = { ...config.template, surface: config.template.surface.map((item) =>
-                item.type === 'region' ? fields(item, ['title', 'description', 'prompt']) : item) };
-        }
-        pdoc.config = config;
-    }
+    rewriteStatementDescriptors(pdoc, rewrite);
     if (issued) {
         delete pdoc.reference;
         delete pdoc.additional_file;
@@ -89,10 +58,12 @@ export function projectWorkspaceFileUrls(
     }
 }
 
-export function projectAndAbsolutizeStudentPdict(
-    handler: FileHost, pdict: Record<string | number, Record<string, unknown>>, tid: ObjectId | string, practice = false, views?: IssuedViews,
+export async function projectAndAbsolutizeStudentPdict(
+    handler: FileHost, pdict: Record<string | number, Record<string, unknown>>, tid: ObjectId | string | null, practice = false, edition?: FileEdition,
 ) {
-    const projected = projectStudentPdict(pdict, views);
-    for (const pdoc of Object.values(projected)) projectWorkspaceFileUrls(handler, pdoc, tid, practice, views);
+    const projected = projectStudentPdict(pdict, edition?.views);
+    const problems = Object.values(projected);
+    const origins = edition?.views ? undefined : await statementFileOrigins(handler.domain._id, problems);
+    for (const pdoc of problems) projectWorkspaceFileUrls(handler, pdoc, tid, practice, edition, origins);
     return projected;
 }

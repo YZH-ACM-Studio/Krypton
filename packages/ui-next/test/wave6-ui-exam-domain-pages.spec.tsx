@@ -453,11 +453,11 @@ describe('exam-mode pages', () => {
         previewMode: false,
         tdoc: {
           title: '程序设计竞赛',
-          pids: [501],
+          pids: Array.from({ length: 27 }, (_, index) => 501 + index),
           beginAt: '2026-12-24T07:00:00.000Z',
           endAt: '2026-12-24T11:00:00.000Z',
         },
-        pdict: { 501: { title: '矩阵乘法' } },
+        pdict: { 501: { title: '矩阵乘法' }, 527: { title: '最短路' } },
         tcdocs: [
           {
             _id: 'bc-1',
@@ -473,6 +473,7 @@ describe('exam-mode pages', () => {
             content: '矩阵元素范围是否包含负数？',
             reply: [{ _id: 'r2', content: '是的，请使用 64 位整数。' }],
           },
+          { _id: 'q-2', owner: 2, subject: '527', content: '有负边吗？' },
         ],
         examMode: {
           tid: 'cid-9',
@@ -490,6 +491,7 @@ describe('exam-mode pages', () => {
     expect(screen.getByRole('heading', { name: '公告与答疑' })).toBeInTheDocument();
     expect(screen.getByText('提交提问')).toBeInTheDocument();
     expect(screen.getAllByText('A. 矩阵乘法').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('AA. 最短路').length).toBeGreaterThan(0);
     expect(screen.getAllByText('比赛整体').length).toBeGreaterThan(0);
     await waitFor(() => {
       expect(screen.getByText('A 题样例 2 已更正。')).toBeInTheDocument();

@@ -48,7 +48,7 @@ import { FileInfo, type ProblemDict, ScoreboardConfig, ScoreboardRow, Tdoc } fro
 import { scoreboardLockView } from '../lib/contest-scoreboard-live';
 import { openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
 import type { IssuedViews } from '../lib/issued-paper';
-import { issuedProblemOrder, legacyWorkspacePaper, workspaceEdition } from '../lib/issued-workspace';
+import { issuedProblemOrder, legacyWorkspacePaper, workspaceEdition, type WorkspaceEdition } from '../lib/issued-workspace';
 import {
     concealHomeworkObjectiveFromStudent,
     loadHomeworkProblemKinds,
@@ -71,7 +71,9 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { assertSetBasicEdit, planSetPaperEdit } from '../lib/set-basic-edit';
 import { planFormHintOverrides } from '../lib/set-hint-overrides';
-import { assertLegacySettingsPaper, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit, planLegacyScoreEdit } from '../lib/legacy-paper-edit';
+import {
+    assertLegacySettingsPaper, competitionPaperRetryVersion, finishLegacyPaperRecalc, legacyPaperVersion, planLegacyPaperEdit, planLegacyScoreEdit,
+} from '../lib/legacy-paper-edit';
 import { rejectSetConfigError, setValidationError } from '../lib/set-config-error';
 import {
     allowsPostContestView,
@@ -121,7 +123,7 @@ import {
 } from '../lib/set-workspace';
 import { isContestGloballyEnded } from '../lib/virtual-contest';
 import { virtualContestService } from '../model/virtual-contest';
-import { withContestEditBoundary } from '../lib/contest-edit-boundary';
+import { withContestEditBoundary, withContestVisibilityBoundary } from '../lib/contest-edit-boundary';
 import { withContestTeamBoundary } from '../model/contest-team-gate';
 import {
     assertGroupsAttachable,
@@ -189,13 +191,7 @@ function assertContestAuthorizationGroupsInScope(
     }
 }
 
-type ProjectStudentPdict = (
-    handler: Handler,
-    pdict: Record<string | number, Record<string, unknown>>,
-    tid: ObjectId | string,
-    practice?: boolean,
-    views?: IssuedViews,
-) => Record<string, Record<string, unknown>>;
+type ProjectStudentPdict = typeof import('../lib/workspace-files').projectAndAbsolutizeStudentPdict;
 
 let projectStudentPdictForWorkspace: ProjectStudentPdict | null = null;
 let readWorkspaceCodeLangRange: (() => Record<string, string>) | null = null;
@@ -464,10 +460,10 @@ async function workspaceStudent(handler: { user: { _id: number; uname?: string }
 async function loadContestStatements(
     handler: Handler,
     authoritativeDomainId: string,
-    tdoc: Tdoc,
-    pids: number[],
-    views?: IssuedViews,
+    fileTid: ObjectId | null,
+    edition: WorkspaceEdition,
 ): Promise<{ problems: ReturnType<typeof workspaceProblemInput>[]; workspaceProblems: Record<string, Record<string, unknown>> }> {
+    const { pids, views } = edition;
     const raw: Record<number, any> = {};
     await Promise.all(pids.map(async (pid) => {
         const pdoc = await problem.get(authoritativeDomainId, pid, undefined, true);
@@ -475,7 +471,7 @@ async function loadContestStatements(
         pdoc.config = parseProblemConfigObject(pdoc);
         raw[pid] = pdoc;
     }));
-    const workspaceProblems = registeredProjectStudentPdict()(handler, raw, tdoc.docId, false, views);
+    const workspaceProblems = await registeredProjectStudentPdict()(handler, raw, fileTid, false, edition);
     const problems = pids.filter((pid) => raw[pid]).map((pid) => workspaceProblemInput(pid, raw[pid], views));
     return { problems, workspaceProblems };
 }
@@ -598,7 +594,9 @@ async function contestWorkspaceFields(
             handler.response.body.pids = edition.pids;
             handler.response.body.pdict = projectIssuedTitles(handler.response.body.pdict, edition.views);
         }
-        const loaded = await loadContestStatements(handler, authoritativeDomainId, handler.tdoc, edition.pids, edition.views);
+        // Without a formal round the public list uses the ordinary problem attachment permission check.
+        const fileTid = configuredEndedFallback ? null : handler.tdoc.docId;
+        const loaded = await loadContestStatements(handler, authoritativeDomainId, fileTid, edition);
         rows = loaded.problems;
         workspaceProblems = loaded.workspaceProblems;
     }
@@ -794,10 +792,9 @@ function serializedContestEdit(_target: unknown, _key: string, descriptor: Prope
         const tid = args[1] as ObjectId | null;
         if (!tid) return original.apply(this, args);
         const domainId = String(this.domain?._id);
-        return await withContestEditBoundary(domainId, tid, (waited) => withContestTeamBoundary(domainId, tid, async () => {
-            if (waited || this.args?.legacyPaperVersion !== undefined || this.tdoc.rule === 'exam' || storedSetConfigOrNull(this.tdoc)) {
-                this.tdoc = await contest.get(domainId, tid);
-            }
+        return await withContestEditBoundary(domainId, tid, () => withContestTeamBoundary(domainId, tid, async () => {
+            // A save or worker can finish after prepare() and before this request even joins the queue.
+            this.tdoc = await contest.get(domainId, tid);
             if (!this.tdoc) throw new ContestNotFoundError(domainId, tid);
             const editAccess = await resolveTeachCapabilitiesForContestDoc(domainId, this.user, this.tdoc);
             if (!editAccess.canEditContent) {
@@ -847,6 +844,7 @@ async function assertContainerProblemKinds(
 }
 
 async function assertCanPublishAutoHiddenProblems(domainId: string, pids: number[], actor: any) {
+    problem.assertProblemAclDomain(actor, domainId);
     const uniquePids = Array.from(new Set(pids));
     const pdict = await problem.getList(domainId, uniquePids, true, false, [...problem.PROJECTION_PUBLIC, 'pidNamespaceId'], true);
     const pdocs = uniquePids.map((pid) => pdict[pid]).filter(Boolean);
@@ -882,60 +880,129 @@ export async function autoUnhideContestProblem(domainId: string, contestId: Obje
     await problem.edit(domainId, pid, { hidden: false }, { autoUnhide: true });
 }
 
-async function preparePaperAutoHide(domainId: string, tdoc: Tdoc, pids: number[], actor: Handler['user']) {
-    const previous = new Set(tdoc.pids);
-    const tracked = Array.isArray(tdoc.autoHideProblemPids) ? tdoc.autoHideProblemPids : tdoc.autoHide ? tdoc.pids : [];
-    const pending = new Set(tdoc.autoHidePendingPids ?? []);
-    if (!tdoc.autoHide && !tracked.length && !pending.size) return null;
-    if (!(tdoc.endAt instanceof Date) || !Number.isFinite(tdoc.endAt.getTime())) throw new ValidationError('endAt');
-    const active = Boolean(tdoc.autoHide) && Date.now() <= tdoc.endAt.getTime();
-    const hideTargets = active ? pids.filter((pid) => !previous.has(pid) || pending.has(pid)) : [];
-    const selected = new Set(pids);
-    const unhideTargets = tracked.filter((pid) => !active || !selected.has(pid));
-    if (!hideTargets.length && !unhideTargets.length && !pending.size) return null;
-    if (!actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !actor.hasPerm(PERM.PERM_EDIT_PROBLEM)) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
-    await assertCanPublishAutoHiddenProblems(domainId, [...hideTargets, ...unhideTargets], actor);
-    const owned = new Set([...tracked, ...hideTargets]);
-    const scheduled = active ? pids.filter((pid) => owned.has(pid)) : [];
-    let progress = {
-        autoHidePendingPids: [...unhideTargets, ...hideTargets],
-        autoHideProblemPids: [...unhideTargets, ...scheduled],
-    };
-    // A stale schedule also reads these markers. Release each completed problem before touching the next one.
-    const acknowledge = async (pid: number) => {
-        const next = {
-            autoHidePendingPids: progress.autoHidePendingPids.filter((id) => id !== pid),
-            autoHideProblemPids: active && selected.has(pid)
-                ? progress.autoHideProblemPids
-                : progress.autoHideProblemPids.filter((id) => id !== pid),
-        };
-        const result = await document.coll.updateOne(
-            { domainId, docType: document.TYPE_CONTEST, docId: tdoc.docId, ...progress },
-            { $set: next },
-        );
-        if (result.matchedCount !== 1) {
-            throw new ValidationError('autoHide', null, localizedErrorText`题目 ${pid} 的隐藏或公开状态已变化，请刷新后核对。`);
-        }
-        progress = next;
-    };
+type VisibilityProgress = Required<Pick<Tdoc, 'autoHidePendingPids' | 'autoHideProblemPids'>>;
+
+function trackedAutoHideProblems(tdoc?: Tdoc): number[] {
+    return tdoc?.autoHideProblemPids ?? (tdoc?.autoHide ? tdoc.pids : []);
+}
+
+function visibilityProgress(domainId: string, tid: ObjectId, initial: VisibilityProgress, scheduled: number[]) {
+    let progress = initial;
+    const retained = new Set(scheduled);
     return {
-        pendingPatch: progress,
-        async finish() {
-            try {
-                if (active) await scheduleContestUnhide(domainId, tdoc.docId, tdoc.endAt, scheduled);
-                await unhideContestProblems(domainId, tdoc.docId, unhideTargets, 'paper-edit-unhide', actor._id, undefined, acknowledge);
-                for (const pid of hideTargets) {
-                    await problem.editAuthorized(domainId, pid, { hidden: true }, actor);
-                    await acknowledge(pid);
-                }
-                if (!active) await ScheduleModel.deleteMany(contestUnhideTask(domainId, tdoc.docId));
-            } catch (error) {
-                logger.error('Problem set paper visibility update failed domain=%s contest=%s actor=%d hide=%j unhide=%j pending=%j error=%o',
-                    domainId, tdoc.docId, actor._id, hideTargets, unhideTargets, progress.autoHidePendingPids, error);
-                throw error;
+        pending: () => progress.autoHidePendingPids,
+        async acknowledge(pid: number) {
+            const next = {
+                autoHidePendingPids: progress.autoHidePendingPids.filter((id) => id !== pid),
+                autoHideProblemPids: retained.has(pid) ? progress.autoHideProblemPids : progress.autoHideProblemPids.filter((id) => id !== pid),
+            };
+            const result = await document.coll.updateOne(
+                { domainId, docType: document.TYPE_CONTEST, docId: tid, ...progress },
+                { $set: next },
+            );
+            if (result.matchedCount !== 1) {
+                throw new ValidationError('autoHide', null, localizedErrorText`题目 ${pid} 的隐藏或公开状态已变化，请刷新后核对。`);
             }
+            progress = next;
         },
     };
+}
+
+async function startVisibilityRelease(domainId: string, tid: ObjectId, tdoc: Tdoc, pids: number[], deleting: boolean) {
+    const patch = { autoHidePendingPids: pids, autoHideProblemPids: pids };
+    const result = await document.coll.updateOne({
+        domainId, docType: document.TYPE_CONTEST, docId: tid, endAt: tdoc.endAt, pids: tdoc.pids,
+        autoHide: tdoc.autoHide ?? { $exists: false },
+        autoHidePendingPids: tdoc.autoHidePendingPids ?? { $exists: false },
+        autoHideProblemPids: tdoc.autoHideProblemPids ?? { $exists: false },
+    }, { $set: { ...patch, ...(deleting ? { autoHide: false } : {}) } });
+    if (result.matchedCount !== 1) {
+        throw new ValidationError('autoHide', null, localizedErrorText`比赛排期或显隐进度已变化，请刷新后核对。`);
+    }
+    return visibilityProgress(domainId, tid, patch, []);
+}
+
+/** Persist ownership with the paper, then acknowledge every release and hide before starting the next one. */
+export async function saveContestVisibility(
+    handler: Handler, tdoc: Tdoc | undefined, pids: number[],
+    persist: (patch: Partial<VisibilityProgress>) => Promise<ObjectId>,
+    window?: { autoHide: boolean; endAt: Date },
+): Promise<ObjectId> {
+    const domainId = String(handler.domain._id);
+    const autoHide = window?.autoHide ?? Boolean(tdoc?.autoHide);
+    const tracked = trackedAutoHideProblems(tdoc);
+    const pending = new Set(tdoc?.autoHidePendingPids ?? []);
+    if (!autoHide && !tdoc?.autoHide && !tracked.length && !pending.size) {
+        if (!window) return persist({});
+        const tid = await persist({ autoHidePendingPids: [], autoHideProblemPids: [] });
+        await ScheduleModel.deleteMany(contestUnhideTask(domainId, tid));
+        return tid;
+    }
+    const endAt = window?.endAt ?? tdoc?.endAt;
+    if (autoHide && (!(endAt instanceof Date) || !Number.isFinite(endAt.getTime()))) throw new ValidationError('endAt');
+    const previous = new Set(tdoc?.pids ?? []);
+    const selected = new Set(pids);
+    const targets = [...tracked, ...selected];
+    const save = async () => {
+        const now = Date.now();
+        const active = autoHide && now < endAt.getTime();
+        const wasActive = Boolean(tdoc?.autoHide && tdoc.endAt && now < tdoc.endAt.getTime());
+        const scheduleChanged = Boolean(autoHide && tdoc?.autoHide && tdoc.endAt?.getTime() !== endAt.getTime() && (active || wasActive));
+        const poolChanged = previous.size !== selected.size || pids.some((pid) => !previous.has(pid));
+        const hide = active ? [...selected].filter((pid) => !wasActive || !previous.has(pid) || pending.has(pid)) : [];
+        const unhide = tracked.filter((pid) => !active || !selected.has(pid));
+        if (!window && !hide.length && !unhide.length && !pending.size) return persist({});
+        if ((Boolean(tdoc?.autoHide) !== autoHide || scheduleChanged || pending.size || hide.length || unhide.length || poolChanged)
+            && !handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) handler.checkPerm(PERM.PERM_EDIT_PROBLEM);
+        if (active && pending.size && !wasActive) {
+            throw new ValidationError('autoHide', null, localizedErrorText`上一次自动公开尚未完成，请先保持当前结束状态并重试保存`);
+        }
+        const authorize = [...hide, ...unhide, ...(scheduleChanged ? tracked : [])];
+        if (authorize.length) await assertCanPublishAutoHiddenProblems(domainId, authorize, handler.user);
+        const owned = new Set([...tracked, ...hide]);
+        const scheduled = active ? [...selected].filter((pid) => owned.has(pid)) : [];
+        const patch = {
+            autoHidePendingPids: [...unhide, ...hide],
+            autoHideProblemPids: [...unhide, ...scheduled],
+        };
+        // New contests get their ID and initial team binding first. A rolled-back creation cannot keep a shared problem hidden.
+        const creating = !tdoc && hide.length > 0;
+        const initial = creating ? { ...patch, autoHideProblemPids: [] } : patch;
+        const tid = await persist(initial);
+        const finish = async () => {
+            const progress = visibilityProgress(domainId, tid, patch, scheduled);
+            let stage = 'claim';
+            try {
+                if (creating) {
+                    const claimed = await document.coll.updateOne(
+                        { domainId, docType: document.TYPE_CONTEST, docId: tid, autoHide, pids, endAt, ...initial },
+                        { $set: patch },
+                    );
+                    if (claimed.matchedCount !== 1) {
+                        throw new ValidationError('autoHide', null, localizedErrorText`新比赛的题目或排期已变化，请刷新后核对。`);
+                    }
+                }
+                stage = 'schedule';
+                if (active) await scheduleContestUnhide(domainId, tid, endAt, scheduled);
+                stage = 'unhide';
+                await unhideContestProblems(domainId, tid, unhide, stage, progress.acknowledge, handler.user._id);
+                stage = 'hide';
+                for (const pid of hide) {
+                    await problem.editAuthorized(domainId, pid, { hidden: true }, handler.user);
+                    await progress.acknowledge(pid);
+                }
+                stage = 'unschedule';
+                if (!active) await ScheduleModel.deleteMany(contestUnhideTask(domainId, tid));
+                return tid;
+            } catch (error) {
+                logger.error('Contest visibility update failed domain=%s contest=%s actor=%d stage=%s hide=%j unhide=%j pending=%j error=%o',
+                    domainId, tid, handler.user._id, stage, hide, unhide, progress.pending(), error);
+                throw error;
+            }
+        };
+        return tdoc ? finish() : withContestEditBoundary(domainId, tid, () => withContestVisibilityBoundary(domainId, targets, finish));
+    };
+    return tdoc ? withContestVisibilityBoundary(domainId, targets, save) : save();
 }
 
 function contestUnhideTask(domainId: string, tid: ObjectId | string) {
@@ -968,15 +1035,15 @@ async function unhideContestProblems(
     tid: ObjectId | string,
     pids: number[],
     stage: string,
+    onReleased: (pid: number) => Promise<void>,
     actor?: number,
-    onFailure?: (remainingPids: number[], error: unknown) => Promise<void>,
-    onReleased?: (pid: number) => Promise<void>,
 ): Promise<void> {
     const acknowledgedPids: number[] = [];
     try {
         for (const pid of pids) {
             const other = await document.coll.findOne({
                 domainId, docType: document.TYPE_CONTEST, docId: { $ne: tid }, autoHide: true, pids: pid, endAt: { $gt: new Date() },
+                $or: [{ autoHideProblemPids: { $exists: false } }, { autoHideProblemPids: pid }],
             }, { projection: { docId: 1 } });
             if (other) {
                 logger.info('Contest auto-unhide retained shared problem domain=%s contest=%s pid=%d other=%s stage=%s',
@@ -984,7 +1051,7 @@ async function unhideContestProblems(
             } else {
                 await autoUnhideContestProblem(domainId, tid, pid);
             }
-            if (onReleased) await onReleased(pid);
+            await onReleased(pid);
             acknowledgedPids.push(pid);
         }
     } catch (error) {
@@ -999,7 +1066,6 @@ async function unhideContestProblems(
             stage,
             error,
         );
-        if (onFailure) await onFailure(pids.slice(acknowledgedPids.length), error);
         throw error;
     }
 }
@@ -1041,31 +1107,18 @@ export async function runContestScheduleTask(doc: any): Promise<void> {
             return;
         }
         const targetPids = trackedPids || (Array.isArray(doc.pids) && doc.pids.length ? doc.pids : tdoc.pids);
-        await unhideContestProblems(doc.domainId, doc.tid, targetPids, 'worker-unhide', undefined, async (remainingPids, error) => {
-            const recoveryErrors: unknown[] = [];
+        await withContestVisibilityBoundary(doc.domainId, targetPids, async () => {
+            const progress = await startVisibilityRelease(doc.domainId, doc.tid, tdoc, targetPids, false);
             try {
-                await scheduleContestUnhide(doc.domainId, doc.tid, new Date(Date.now() + Time.minute), remainingPids);
-            } catch (scheduleError) {
-                recoveryErrors.push(scheduleError);
+                await unhideContestProblems(doc.domainId, doc.tid, targetPids, 'worker-unhide', progress.acknowledge);
+            } catch (error) {
+                try {
+                    await scheduleContestUnhide(doc.domainId, doc.tid, new Date(Date.now() + Time.minute), progress.pending());
+                } catch (scheduleError) {
+                    throw new AggregateError([error, scheduleError], `Contest ${doc.tid} auto-unhide retry could not be scheduled`);
+                }
+                throw error;
             }
-            try {
-                await document.set(doc.domainId, document.TYPE_CONTEST, doc.tid, {
-                    autoHidePendingPids: remainingPids,
-                    autoHideProblemPids: remainingPids,
-                });
-            } catch (markerError) {
-                recoveryErrors.push(markerError);
-            }
-            if (recoveryErrors.length) {
-                throw new AggregateError(
-                    [error, ...recoveryErrors],
-                    `Contest ${doc.tid} auto-unhide failed and its retry state could not be fully persisted`,
-                );
-            }
-        });
-        await document.set(doc.domainId, document.TYPE_CONTEST, doc.tid, {
-            autoHidePendingPids: [],
-            autoHideProblemPids: [],
         });
         await ScheduleModel.deleteMany(contestUnhideTask(doc.domainId, doc.tid));
     });
@@ -2040,7 +2093,8 @@ export class ContestEditHandler extends Handler {
         this.response.body = {
             rules,
             tdoc: this.tdoc,
-            ...(tid && !this.tdoc.setConfig ? { legacyPaperVersion: legacyPaperVersion(this.tdoc) } : {}),
+            ...(tid && !this.tdoc.setConfig
+                ? { legacyPaperVersion: legacyPaperVersion(this.tdoc), legacyPaperRetryVersion: competitionPaperRetryVersion(this.tdoc) } : {}),
             inviteCode: tid ? (this.tdoc._code ?? '') : '',
             pdict,
             duration: tid && this.tdoc.beginAt instanceof Date && this.tdoc.endAt instanceof Date
@@ -2072,6 +2126,26 @@ export class ContestEditHandler extends Handler {
     }
 
     @param('tid', Types.ObjectId)
+    @param('legacyPaperVersion', Types.String)
+    @param('savedPaperVersion', Types.String)
+    @serializedContestEdit
+    async postResumePaper(_domainId: string, tid: ObjectId, original: string, saved: string) {
+        const domainId = String(this.domain._id);
+        problem.assertProblemAclDomain(this.user, domainId);
+        const token = this.tdoc.statusRecalcToken;
+        if (!token || !original || original !== competitionPaperRetryVersion(this.tdoc) || saved !== legacyPaperVersion(this.tdoc)) {
+            throw new ValidationError('legacyPaperVersion', null, localizedErrorText`试卷或待处理状态已变化，请刷新后核对。`);
+        }
+        await saveContestVisibility(this, this.tdoc, this.tdoc.pids, async (visibility) => {
+            if (visibility.autoHidePendingPids) await contest.edit(domainId, tid, visibility);
+            return tid;
+        });
+        await finishLegacyPaperRecalc(contest, document, this.tdoc, this.user._id, token);
+        logger.info('Competition paper visibility resumed domain=%s contest=%s actor=%d', domainId, tid, this.user._id);
+        this.response.body = { tid, legacyPaperVersion: saved };
+    }
+
+    @param('tid', Types.ObjectId)
     @param('pids', Types.Content, true)
     @param('problemScores', Types.Content, true)
     @param('paperEdit', Types.Content, true)
@@ -2091,15 +2165,17 @@ export class ContestEditHandler extends Handler {
             if (patch.score || quotasChanged) {
                 await assertLegacyExamPaper(domainId, this.tdoc, pids, poolChanged, patch.score, quotas, parseExamPassScore(this.tdoc.examPassScore));
             }
-            const visibility = updateVisibility ? await preparePaperAutoHide(domainId, this.tdoc, pids, this.user) : null;
-            if (Object.keys(patch).length || unsetQuotas || visibility) {
-                await contest.edit(domainId, tid, { ...patch, ...visibility?.pendingPatch },
-                    unsetQuotas ? { unset: { examPaperQuotas: 1 } } : {});
-            }
-            if (visibility) await visibility.finish();
+            const persist = async (visibility: Partial<VisibilityProgress>) => {
+                if (Object.keys(patch).length || unsetQuotas || visibility.autoHidePendingPids) {
+                    await contest.edit(domainId, tid, { ...patch, ...visibility }, unsetQuotas ? { unset: { examPaperQuotas: 1 } } : {});
+                }
+                return tid;
+            };
+            if (updateVisibility) await saveContestVisibility(this, this.tdoc, pids, persist);
+            else await persist({});
             if (recalcToken) await finishLegacyPaperRecalc(contest, document, this.tdoc, this.user._id, recalcToken);
             logger.info('Legacy exam paper saved domain=%s contest=%s actor=%d fields=%j unsetQuotas=%s visibility=%s recalc=%s pending=%s',
-                domainId, tid, this.user._id, Object.keys(patch), unsetQuotas, Boolean(visibility), Boolean(recalcToken), pending);
+                domainId, tid, this.user._id, Object.keys(patch), unsetQuotas, updateVisibility, Boolean(recalcToken), pending);
             this.response.body = { tid, legacyPaperVersion: version, legacyPaperPending: pending };
             return;
         }
@@ -2109,10 +2185,11 @@ export class ContestEditHandler extends Handler {
             return;
         }
         const { patch, needsRecalc } = plan;
-        const visibility = await preparePaperAutoHide(domainId, this.tdoc, pids, this.user);
-        if (plan.audit) await oplog.add({ type: 'set.paper-score-change', stage: 'confirmed', ...plan.audit, time: new Date() });
-        await contest.edit(domainId, tid, { ...patch, ...visibility?.pendingPatch }, { confirmedPaperCorrection: Boolean(plan.audit) });
-        if (visibility) await visibility.finish();
+        await saveContestVisibility(this, this.tdoc, pids, async (visibility) => {
+            if (plan.audit) await oplog.add({ type: 'set.paper-score-change', stage: 'confirmed', ...plan.audit, time: new Date() });
+            await contest.edit(domainId, tid, { ...patch, ...visibility }, { confirmedPaperCorrection: Boolean(plan.audit) });
+            return tid;
+        });
         if (needsRecalc) await contest.recalcConfiguredSet({ ...this.tdoc, ...patch }, plan.changedPids);
         logger.info('Problem set paper updated domain=%s contest=%s actor=%d problems=%d', domainId, tid, this.user._id, pids.length);
         this.response.body = { tid, revision: plan.revision };
@@ -2404,10 +2481,7 @@ export class ContestEditHandler extends Handler {
             });
         }
         const previousPids = new Set(this.tdoc?.pids || []);
-        const pendingAutoHidePids = new Set(this.tdoc?.autoHidePendingPids || []);
-        const trackedAutoHidePids = new Set(
-            Array.isArray(this.tdoc?.autoHideProblemPids) ? this.tdoc.autoHideProblemPids : this.tdoc?.autoHide ? Array.from(previousPids) : [],
-        );
+
         // Only the versioned settings editor owns a configured set's window.
         // Audience and advanced forms include display defaults for unscheduled drafts.
         const legacyWindow = () => {
@@ -2418,40 +2492,12 @@ export class ContestEditHandler extends Handler {
             return { beginAt: beginAtMoment.toDate(), endAt };
         };
         const { beginAt, endAt } = setConfig ? this.tdoc : legacyWindow();
-        if (autoHide && !(endAt instanceof Date)) throw new ValidationError('endAt');
-        const now = Date.now();
-        const autoHideActive = endAt instanceof Date && now <= endAt.getTime();
-        const persistedAutoHideEndAt = this.tdoc?.endAt ? new Date(this.tdoc.endAt as any).getTime() : null;
-        const persistedAutoHideActive = !!this.tdoc?.autoHide && persistedAutoHideEndAt !== null && now <= persistedAutoHideEndAt;
+
         const previousSortedPids = Array.from(previousPids).sort((a, b) => a - b);
         const nextSortedPids = [...pids].sort((a, b) => a - b);
         const pidsChanged =
             previousSortedPids.length !== nextSortedPids.length || previousSortedPids.some((pid, index) => pid !== nextSortedPids[index]);
-        const autoHideScheduleChanged =
-            !!this.tdoc?.autoHide && autoHide && persistedAutoHideEndAt !== endAt.getTime() && (persistedAutoHideActive || autoHideActive);
-        const autoHideStateChanged =
-            !!this.tdoc &&
-            (!!this.tdoc.autoHide !== autoHide ||
-                ((!!this.tdoc.autoHide || autoHide) && (pidsChanged || persistedAutoHideActive !== (autoHide && autoHideActive))) ||
-                autoHideScheduleChanged);
-        const autoHideRecoveryRequired =
-            !!trackedAutoHidePids.size && (!autoHide || !autoHideActive || Array.from(trackedAutoHidePids).some((pid) => !pids.includes(pid)));
-        if ((!this.tdoc && autoHide) || autoHideStateChanged || pendingAutoHidePids.size || autoHideRecoveryRequired) {
-            if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) this.checkPerm(PERM.PERM_EDIT_PROBLEM);
-        }
-        const pendingNeedsUnhide = !!pendingAutoHidePids.size && !persistedAutoHideActive;
-        if (pendingNeedsUnhide && autoHide && autoHideActive) {
-            throw new ValidationError('autoHide', null, localizedErrorText`上一次自动公开尚未完成，请先保持当前结束状态并重试保存`);
-        }
-        const autoUnhideTargets = !autoHide || !autoHideActive ? Array.from(trackedAutoHidePids) : [];
-        const removedAutoHideTargets = autoHide && autoHideActive ? Array.from(trackedAutoHidePids).filter((pid) => !pids.includes(pid)) : [];
-        const autoHideTargets =
-            !autoUnhideTargets.length && autoHide && autoHideActive
-                ? Array.from(new Set(pids.filter((pid) => pendingAutoHidePids.has(pid) || !persistedAutoHideActive || !previousPids.has(pid))))
-                : [];
-        const prewriteAutoHideProblemPids =
-            autoHide && autoHideActive ? Array.from(new Set([...trackedAutoHidePids, ...pids])) : Array.from(trackedAutoHidePids);
-        const pendingAutoHideTargets = autoHide && autoHideActive ? autoHideTargets : autoUnhideTargets;
+
         const lockAt = setConfig ? this.tdoc.lockAt ?? null : lock ? moment(endAt).add(-lock, 'minutes').toDate() : null;
         if (!setConfig && lockAt && contestDuration) throw new ValidationError('lockAt', 'duration');
         const statusRecalcReasons: string[] = [];
@@ -2472,7 +2518,7 @@ export class ContestEditHandler extends Handler {
                 statusRecalcReasons.push('score');
             }
         }
-        const statusRecalcToken = statusRecalcReasons.length ? randomstring(24) : null;
+        let statusRecalcToken = statusRecalcReasons.length ? randomstring(24) : null;
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, this.tdoc?.pids);
         await assertContainerProblemKinds(authoritativeDomainId, setConfig ? 'exam' : teachTypeOfContestRule(rule), pids, this.tdoc?.pids ?? []);
         if (setConfig) {
@@ -2481,11 +2527,7 @@ export class ContestEditHandler extends Handler {
             await assertLegacyExamPaper(authoritativeDomainId, tid ? this.tdoc : undefined, pids, pidsChanged,
                 nextExamScores, nextExamPaperQuotas, nextExamPassScore, { rule, hidden });
         }
-        if (autoHideTargets.length) await assertCanPublishAutoHiddenProblems(authoritativeDomainId, autoHideTargets, this.user);
-        const actorUnhideTargets = Array.from(
-            new Set([...autoUnhideTargets, ...removedAutoHideTargets, ...(autoHideScheduleChanged ? Array.from(trackedAutoHidePids) : [])]),
-        );
-        if (actorUnhideTargets.length) await assertCanPublishAutoHiddenProblems(authoritativeDomainId, actorUnhideTargets, this.user);
+
         if (!creatingContest && !setConfig && rule === 'exam' && this.tdoc?.legacyDeadline?.late.enabled) {
             const onTimeAt = this.tdoc.legacyDeadline.late.onTimeAt;
             if (beginAt > onTimeAt || endAt <= onTimeAt) {
@@ -2503,128 +2545,92 @@ export class ContestEditHandler extends Handler {
         if (setConfig) rated = false;
 
         const unsetExamPaperQuotas = !setConfig && !creatingContest && nextExamPaperQuotas === null && this.tdoc.examPaperQuotas != null;
-        if (tid) {
-            const hints = setConfig ? undefined : await planFormHintOverrides(problem, this.tdoc, pids, rule);
-            await contest.edit(
-                authoritativeDomainId,
-                tid,
-                {
-                    rule,
-                    pids,
-                    ...(hints !== undefined ? { hintOverrides: hints } : {}),
-                    rated,
-                    ...(!setConfig ? { title, content, beginAt, endAt, duration: contestDuration } : {}),
+        tid = await saveContestVisibility(this, creatingContest ? undefined : this.tdoc, pids, async (visibility) => {
+            if (tid) {
+                const hints = setConfig ? undefined : await planFormHintOverrides(problem, this.tdoc, pids, rule);
+                if (statusRecalcToken && expectedPaperVersion && !setConfig && rule === this.tdoc.rule
+                    && visibility.autoHidePendingPids?.length && ['acm', 'oi'].includes(teachTypeOfContestRule(rule))) {
+                    const saved = legacyPaperVersion({
+                        rule, pids, score: nextExamScores ?? this.tdoc.score, hintOverrides: hints ?? this.tdoc.hintOverrides,
+                    });
+                    if (saved !== expectedPaperVersion) statusRecalcToken += `.paper.${expectedPaperVersion}.${saved}`;
+                }
+                await contest.edit(
+                    authoritativeDomainId,
+                    tid,
+                    {
+                        rule,
+                        pids,
+                        ...(hints !== undefined ? { hintOverrides: hints } : {}),
+                        rated,
+                        ...(!setConfig ? { title, content, beginAt, endAt, duration: contestDuration } : {}),
+                        participationMode: effectiveParticipationMode,
+                        vigilEnabled,
+                        entryMode,
+                        autoHide,
+                        ...visibility,
+                        ...(statusRecalcToken ? { statusRecalcToken } : {}),
+                        ...(nextExamPaperQuotas ? { examPaperQuotas: nextExamPaperQuotas } : {}),
+                        ...(nextExamScores ? { score: nextExamScores } : {}),
+                        ...(setConfig && statusRecalcReasons.includes('score') ? { setConfig: { ...setConfig, revision: setConfig.revision + 1 } } : {}),
+                    },
+                    {
+                        ...participationOptions,
+                        ...(unsetExamPaperQuotas ? { unset: { examPaperQuotas: 1 as const } } : {}),
+                    },
+                );
+            } else {
+                try {
+                    assertSetCreateAllowed(
+                        {
+                            privEditSystem: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+                            createHomework: this.user.hasPerm(PERM.PERM_CREATE_HOMEWORK),
+                            createExam: this.user.hasPerm(PERM.PERM_CREATE_CONTEST),
+                            createPractice: this.user.hasPerm(PERM.PERM_CREATE_TRAINING),
+                        },
+                        legacyRuleCreateKind(rule),
+                    );
+                } catch (error) {
+                    rejectSetConfigError('rule', error);
+                }
+                tid = await contest.add(authoritativeDomainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, {
+                    duration: contestDuration,
                     participationMode: effectiveParticipationMode,
                     vigilEnabled,
                     entryMode,
                     autoHide,
-                    autoHidePendingPids: pendingAutoHideTargets,
-                    autoHideProblemPids: prewriteAutoHideProblemPids,
-                    ...(statusRecalcToken ? { statusRecalcToken } : {}),
+                    ...visibility,
+                    ...(!setConfig && allowVirtual != null ? { allowVirtual } : {}),
+                    ...(!setConfig && allowPostContestPractice != null ? { allowPostContestPractice } : {}),
+                    ...(!setConfig && allowPostContestView != null ? { allowPostContestView } : {}),
+                    ...(!setConfig && allowPostContestSubmit != null ? { allowPostContestSubmit } : {}),
                     ...(nextExamPaperQuotas ? { examPaperQuotas: nextExamPaperQuotas } : {}),
                     ...(nextExamScores ? { score: nextExamScores } : {}),
-                    ...(setConfig && statusRecalcReasons.includes('score') ? { setConfig: { ...setConfig, revision: setConfig.revision + 1 } } : {}),
-                },
-                {
-                    ...participationOptions,
-                    ...(unsetExamPaperQuotas ? { unset: { examPaperQuotas: 1 as const } } : {}),
-                },
-            );
-        } else {
-            try {
-                assertSetCreateAllowed(
-                    {
-                        privEditSystem: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
-                        createHomework: this.user.hasPerm(PERM.PERM_CREATE_HOMEWORK),
-                        createExam: this.user.hasPerm(PERM.PERM_CREATE_CONTEST),
-                        createPractice: this.user.hasPerm(PERM.PERM_CREATE_TRAINING),
-                    },
-                    legacyRuleCreateKind(rule),
-                );
-            } catch (error) {
-                rejectSetConfigError('rule', error);
-            }
-            tid = await contest.add(authoritativeDomainId, title, content, this.user._id, rule, beginAt, endAt, pids, rated, {
-                duration: contestDuration,
-                participationMode: effectiveParticipationMode,
-                vigilEnabled,
-                entryMode,
-                autoHide,
-                autoHidePendingPids: pendingAutoHideTargets,
-                autoHideProblemPids: prewriteAutoHideProblemPids,
-                ...(!setConfig && allowVirtual != null ? { allowVirtual } : {}),
-                ...(!setConfig && allowPostContestPractice != null ? { allowPostContestPractice } : {}),
-                ...(!setConfig && allowPostContestView != null ? { allowPostContestView } : {}),
-                ...(!setConfig && allowPostContestSubmit != null ? { allowPostContestSubmit } : {}),
-                ...(nextExamPaperQuotas ? { examPaperQuotas: nextExamPaperQuotas } : {}),
-                ...(nextExamScores ? { score: nextExamScores } : {}),
-            });
-            if (requestedPlannedTeamBatchId) {
-                try {
-                    await contestTeamBatch.writeCreatedContestPlannedBatch(authoritativeDomainId, tid, requestedPlannedTeamBatchId, {
-                        user: this.user,
-                    });
-                } catch (error) {
+                });
+                if (requestedPlannedTeamBatchId) {
                     try {
-                        await contest.del(authoritativeDomainId, tid);
-                    } catch (cleanupError) {
-                        logger.error(
-                            'Contest planned team-batch create write cleanup failed domain=%s contest=%s actor=%s error=%o cleanupError=%o',
-                            authoritativeDomainId,
-                            tid,
-                            this.user._id,
-                            error,
-                            cleanupError,
-                        );
+                        await contestTeamBatch.writeCreatedContestPlannedBatch(authoritativeDomainId, tid, requestedPlannedTeamBatchId, {
+                            user: this.user,
+                        });
+                    } catch (error) {
+                        try {
+                            await contest.del(authoritativeDomainId, tid);
+                        } catch (cleanupError) {
+                            logger.error(
+                                'Contest planned team-batch create write cleanup failed domain=%s contest=%s actor=%s error=%o cleanupError=%o',
+                                authoritativeDomainId,
+                                tid,
+                                this.user._id,
+                                error,
+                                cleanupError,
+                            );
+                        }
+                        throw error;
                     }
-                    throw error;
                 }
             }
-        }
-        const task = contestUnhideTask(authoritativeDomainId, tid);
-        if (autoHideActive && autoHide) {
-            try {
-                await scheduleContestUnhide(authoritativeDomainId, tid, endAt, prewriteAutoHideProblemPids);
-            } catch (error) {
-                logger.error(
-                    'Contest unhide schedule update failed after contest persistence domain=%s contest=%s actor=%d authoritativeEndAt=%s stage=schedule-unhide error=%o',
-                    authoritativeDomainId,
-                    tid,
-                    this.user._id,
-                    endAt.toISOString(),
-                    error,
-                );
-                throw error;
-            }
-            if (removedAutoHideTargets.length) {
-                await unhideContestProblems(authoritativeDomainId, tid, removedAutoHideTargets, 'save-remove-problems', this.user._id);
-            }
-            const hiddenPids: number[] = [];
-            try {
-                for (const pid of autoHideTargets) {
-                    await problem.editAuthorized(authoritativeDomainId, pid, { hidden: true }, this.user);
-                    hiddenPids.push(pid);
-                }
-            } catch (error) {
-                const failedPid = autoHideTargets[hiddenPids.length];
-                logger.error(
-                    'Contest autoHide failed after contest persistence domain=%s contest=%s actor=%d acknowledged=%j failedPid=%s unattempted=%j stage=hide-problems error=%o',
-                    authoritativeDomainId,
-                    tid,
-                    this.user._id,
-                    hiddenPids,
-                    failedPid,
-                    autoHideTargets.slice(hiddenPids.length + 1),
-                    error,
-                );
-                throw error;
-            }
-        } else {
-            if (autoUnhideTargets.length) {
-                await unhideContestProblems(authoritativeDomainId, tid, autoUnhideTargets, 'save-unhide', this.user._id);
-            }
-            await ScheduleModel.deleteMany(task);
-        }
+            return tid;
+        }, { autoHide, endAt });
         // ── Krypton: Vigil anti-cheat normalization ─────
         //
         // Cross-field invariants (CLIENT_REQUIRED_CONTEST_DESIGN.md §5.1) for
@@ -2670,9 +2676,6 @@ export class ContestEditHandler extends Handler {
         const savedContest = await contest.edit(authoritativeDomainId, tid, {
             ...(creatingContest ? { assign: assign ?? [] } : assign !== undefined ? { assign } : {}),
             ...audience,
-            autoHide,
-            autoHidePendingPids: [],
-            autoHideProblemPids: autoHide && autoHideActive ? pids : [],
             ...(!setConfig ? { hidden, langs, lockAt, allowViewCode, allowPrint, keepScoreboardHidden } : {}),
             ...(lockBoundaryChanged ? { unlocked: false } : {}),
             ...(statusRecalcToken ? { statusRecalcToken } : {}),
@@ -2833,32 +2836,25 @@ export class ContestEditHandler extends Handler {
             }
         }
 
-        const trackedAutoHidePids = Array.isArray(this.tdoc?.autoHideProblemPids)
-            ? this.tdoc.autoHideProblemPids
-            : this.tdoc?.autoHide
-              ? this.tdoc.pids
-              : [];
-        if (trackedAutoHidePids.length) {
-            if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) this.checkPerm(PERM.PERM_EDIT_PROBLEM);
-            await assertCanPublishAutoHiddenProblems(authoritativeDomainId, trackedAutoHidePids, this.user);
-            await unhideContestProblems(authoritativeDomainId, tid, trackedAutoHidePids, 'delete-contest', this.user._id);
-        }
-        let ddocs;
-        try {
-            [ddocs] = await Promise.all([
-                discussion.getMulti(authoritativeDomainId, { parentType: document.TYPE_CONTEST, parentId: tid }).project({ _id: 1 }).toArray(),
-                contest.del(authoritativeDomainId, tid),
-            ]);
-        } catch (error) {
-            logger.error(
-                'Contest deletion failed after auto-hide cleanup domain=%s contest=%s actor=%s stage=delete-contest error=%o',
-                authoritativeDomainId,
-                tid,
-                this.user._id,
-                error,
-            );
-            throw error;
-        }
+        const tracked = trackedAutoHideProblems(this.tdoc);
+        const ddocs = await withContestVisibilityBoundary(authoritativeDomainId, tracked, async () => {
+            if (tracked.length) {
+                if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) this.checkPerm(PERM.PERM_EDIT_PROBLEM);
+                await assertCanPublishAutoHiddenProblems(authoritativeDomainId, tracked, this.user);
+                const progress = await startVisibilityRelease(authoritativeDomainId, tid, this.tdoc, tracked, true);
+                await unhideContestProblems(authoritativeDomainId, tid, tracked, 'delete-contest', progress.acknowledge, this.user._id);
+            }
+            try {
+                const discussions = await discussion.getMulti(authoritativeDomainId, { parentType: document.TYPE_CONTEST, parentId: tid })
+                    .project({ _id: 1 }).toArray();
+                await contest.del(authoritativeDomainId, tid);
+                return discussions;
+            } catch (error) {
+                logger.error('Contest deletion failed after auto-hide cleanup domain=%s contest=%s actor=%s stage=delete-contest error=%o',
+                    authoritativeDomainId, tid, this.user._id, error);
+                throw error;
+            }
+        });
         const tasks: any[] = ddocs.map((i) => discussion.del(authoritativeDomainId, i._id));
         await Promise.all(
             tasks.concat([

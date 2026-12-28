@@ -14,6 +14,32 @@ interface BoundaryState {
 }
 
 const contestEditBoundaryStates = new Map<string, BoundaryState>();
+const visibilityWrites = new Map<string, Promise<void>>();
+
+/** Reserve the whole set synchronously after the contest and team gates. Overlapping edits wait in arrival order. */
+export async function withContestVisibilityBoundary<T>(
+    domainId: string, pids: readonly number[], work: () => Promise<T>,
+): Promise<T> {
+    if (!pids.length) return work();
+    const keys = new Set(pids.map((pid) => `${domainId}:${pid}`));
+    const earlier = new Set<Promise<void>>();
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    for (const key of keys) {
+        const previous = visibilityWrites.get(key);
+        if (previous) earlier.add(previous);
+        visibilityWrites.set(key, done);
+    }
+    try {
+        if (earlier.size) await Promise.all(earlier);
+        return await work();
+    } finally {
+        for (const key of keys) {
+            if (visibilityWrites.get(key) === done) visibilityWrites.delete(key);
+        }
+        release();
+    }
+}
 
 function drainContestEditBoundary(key: string, state: BoundaryState) {
     if (state.activeWriter) return;

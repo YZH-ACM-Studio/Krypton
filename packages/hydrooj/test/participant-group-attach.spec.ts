@@ -348,7 +348,7 @@ function homeworkDocument(groupIds: unknown, extra: Partial<HomeworkDocument> = 
 }
 
 function contestDocument(groupIds: unknown, extra: Partial<ContestDocument> = {}): ContestDocument {
-    return {
+    const doc: ContestDocument = {
         docId: new ObjectId(),
         domainId,
         owner: teacherId,
@@ -366,6 +366,8 @@ function contestDocument(groupIds: unknown, extra: Partial<ContestDocument> = {}
         participationRevision: 0,
         ...extra,
     };
+    storedDocs.set(String(doc.docId), doc);
+    return doc;
 }
 
 function makeEditor(HandlerClass: new (...args: unknown[]) => Editor, user = restrictedHomeworkUser(), tdoc?: ContestDocument): Editor {
@@ -820,8 +822,6 @@ describe('Participant group attach', { concurrency: false }, () => {
             rule: 'exam',
             setConfig: draftConfig,
         } as unknown as Partial<ContestDocument>);
-        storedDocs.set(String(contest.docId), contest);
-
         // 1. audienceOnly=true rejects stray authorization.groups
         const errAudienceOnly = await rejection(() =>
             using(() => makeEditor(ContestEditHandler, restrictedContestUser(), contest).postUpdate({

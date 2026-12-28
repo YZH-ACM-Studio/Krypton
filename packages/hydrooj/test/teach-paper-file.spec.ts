@@ -187,6 +187,21 @@ describe('teacher paper attachments', () => {
         await download({ edition: ref, pid: '2', filename: libraryFile.name });
         assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
     });
+    it('pins both images when a Markdown title contains escaped quotes and closing parentheses', async () => {
+        statements = [
+            JSON.stringify({ zh: String.raw`![图](file://图.png "图 \"A)\"")`, en: String.raw`![图](file://图.png 'A \'B\'')` }),
+            String.raw`![参考图](file://figure.webp "图 \"A\"")`,
+        ];
+        const papers = await loadExportProblems(container as Tdoc, [1, 2], true, true);
+        for (const [pid, item] of papers) {
+            const base = `/teach/exam/${id}/paper/${pid}/edition/`;
+            const edition = item.statement.match(/\/edition\/([a-f0-9]{64})\/file\//)?.[1];
+            assert.ok(edition, item.statement);
+            assert.equal(item.statement, statements[pid - 1].replaceAll('file://', `${base}${edition}/file/`));
+            await download({ edition, pid: String(pid), filename: pid === 1 ? localFile.name : libraryFile.name });
+        }
+        assert.deepEqual(downloads, ['issued-blob', 'issued-blob']);
+    });
     it('binds legacy bare attachments inside parentheses without absorbing the closing delimiter', async () => {
         localFile.name = '图(1).png';
         statements = ['看图 (file://图(1).png)', initialStatements[1]];

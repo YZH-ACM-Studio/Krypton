@@ -12,6 +12,7 @@ import { parseProblemConfigObject, problemFingerprint } from '../lib/problem-con
 import { storedSetConfigOrNull } from '../lib/set-publication';
 import { PERM, PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
+import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import { markManualPending } from '../model/manual-grade';
 import { getDraftsForUser, markDraftSubmitted, upsertDraft } from '../model/paper-draft';
 import problem from '../model/problem';
@@ -125,10 +126,12 @@ class HomeworkDraftUpsertHandler extends HomeworkWorkspaceHandler {
         const config = parseProblemConfigObject(pdoc);
         if (config?.type !== 'objective') throw new ValidationError('pid');
         const answers = parseAnswers(answersJson);
-        await this.ensureHomeworkStarted();
-        const saved = await upsertDraft(domainId, tid, pid, this.user._id, {
-            answers,
-            problemFingerprint: problemFingerprint(config),
+        const saved = await withContestTeamReadBoundary(domainId, tid, async () => {
+            await this.ensureHomeworkStarted();
+            return upsertDraft(domainId, tid, pid, this.user._id, {
+                answers,
+                problemFingerprint: problemFingerprint(config),
+            });
         });
         this.response.body = { ok: true, updatedAt: saved.updatedAt };
     }

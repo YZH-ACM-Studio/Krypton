@@ -2453,6 +2453,19 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(attendCalls).to.equal(0);
     });
 
+    it('issues the bound client homework when only a previous untimed visit was recorded', async () => {
+        const tid = new ObjectId();
+        const doc = makeContest({ docId: tid, rule: 'homework', entryMode: 'client_required', ...runningWindow(), pids: [PROBLEM_PID] });
+        clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
+        const page = bindExamMode(makeUser(CLIENT_UID), doc, { attend: 1, startAt: at(-2 * HOUR) });
+        await page.get(DOMAIN, tid);
+        expect(currentStatus?.issuedPaperPids).to.deep.equal([PROBLEM_PID]);
+        expect(currentStatus?.issuedStatements).to.deep.equal({ [PROBLEM_PID]: `version-${PROBLEM_PID}` });
+        expect(currentStatus?.startAt!.getTime()).to.be.at.least(doc.beginAt.getTime());
+        expect(page.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.title`, 'Original sum');
+        expect(JSON.stringify(page.response.body)).not.to.include('issuedStatements');
+    });
+
     it('keeps an unstarted timed homework and a teacher preview out of bound client issuance', async () => {
         const tid = new ObjectId();
         const doc = makeContest({ docId: tid, rule: 'homework', entryMode: 'client_required', ...runningWindow(), pids: [PROBLEM_PID] });
@@ -2767,6 +2780,18 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(readWorkspace(handler.response.body)?.urls?.practice ?? '', 'practice url').to.match(/\?section=problems$/);
     });
 
+    it('scopes same-site links on a legacy contest without a statement archive', async () => {
+        const tid = new ObjectId();
+        const path = `/p/${PROBLEM_PID}/file/statement.png`;
+        problemDocs.set(PROBLEM_PID, { ...statementProblem(),
+            content: `![图](https://school.example${path}) ![图](https://course.example${path}) ![图](https://other.example${path})` });
+        const doc = makeContest({ docId: tid, rule: 'acm', ...runningWindow(), pids: [PROBLEM_PID] });
+        const page = bindDetail(makeUser(CLIENT_UID), doc, attendedStatus());
+        await page.get(DOMAIN, tid);
+        expect(page.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.content`,
+            `![图](${path}?tid=${tid}) ![图](${path}?tid=${tid}) ![图](https://other.example${path})`);
+    });
+
     it('absolutizes attended acm statements and leaves the problem url empty', async () => {
         const visibleTid = new ObjectId('64b00000000000000000a5ca');
         const visible = makeContest({
@@ -2847,20 +2872,21 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(typeof paperModule.projectAndAbsolutizeStudentPdict, 'paper export').to.equal('function');
     });
 
-    it('routes issued reference images through the exam question and tid even when the shell has no attachments', () => {
+    it('routes issued reference images through the exam question and tid even when the shell has no attachments', async () => {
         const tid = new ObjectId();
         const client = bindPaper(makeUser(CLIENT_UID), makeContest({ docId: tid, rule: 'exam', ...runningWindow() }), attendedStatus());
         const project = paperModule.projectAndAbsolutizeStudentPdict as typeof import('../src/handler/paper').projectAndAbsolutizeStudentPdict;
         const pdoc = { ...statementProblem(), pid: 'P5020', additional_file: [], problemKind: 'single',
             config: { type: 'objective', answers: { main: [SECRET_ANSWER, 100] } } };
-        const url = `/p/${PROBLEM_PID}/file/figure.png?tid=${tid}&issued=1`;
+        const paperVersion = 'b'.repeat(64);
+        const url = `/p/${PROBLEM_PID}/file/figure.png?tid=${tid}&issued=1&paperVersion=${paperVersion}`;
         const old = '![图](file://figure.png) ![图](/p/P5019/file/figure.png) ![图](/d/system/p/P5019/file/figure.png?tid=old#figure)';
         const views = new Map([[PROBLEM_PID, {
             displayPid: 'P5019', title: '原卷', kind: 'single' as const,
             view: { content: old, questions: [{ key: 'main', kind: 'single' as const, score: 100,
                 prompt: '![图](./P5019/file/figure.png)', choices: ['![图](file://figure.png)', '无'] }] },
         }]]);
-        const docs = project(client, { [PROBLEM_PID]: pdoc }, tid, false, views);
+        const docs = await project(client, { [PROBLEM_PID]: pdoc }, tid, false, { views, paperVersion });
         expect(docs[PROBLEM_PID].content).to.equal(`![图](${url}) ![图](${url}) ![图](${url}#figure)`);
         expect(docs[PROBLEM_PID].config).to.have.nested.property('questions[0].prompt', `![图](${url})`);
         expect(docs[PROBLEM_PID].config).to.have.nested.property('options.main[0]', `![图](${url})`);
@@ -2868,7 +2894,7 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(views.get(PROBLEM_PID)?.view.content).to.equal(old);
     });
 
-    it('preserves quoted and encoded file names in a bilingual issued exam statement', () => {
+    it('preserves quoted and encoded file names in a bilingual issued exam statement', async () => {
         const tid = new ObjectId();
         const client = bindPaper(makeUser(CLIENT_UID), makeContest({ docId: tid, rule: 'exam', ...runningWindow() }), attendedStatus());
         const project = paperModule.projectAndAbsolutizeStudentPdict as typeof import('../src/handler/paper').projectAndAbsolutizeStudentPdict;
@@ -2880,11 +2906,12 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         const views = new Map([[PROBLEM_PID, {
             displayPid: 'P5019', title: '原卷', kind: 'programming' as const, origins: ['https://school.example'], view: { content },
         }]]);
-        const docs = project(client, { [PROBLEM_PID]: { ...statementProblem() } }, tid, false, views);
+        const paperVersion = 'f'.repeat(64);
+        const docs = await project(client, { [PROBLEM_PID]: { ...statementProblem() } }, tid, false, { views, paperVersion });
         const path = `/p/${PROBLEM_PID}/file/${file}`;
         expect(JSON.parse(String(docs[PROBLEM_PID].content))).to.deep.equal({
-            zh: `<img src="${path}?width=80&tid=${tid}&issued=1">`,
-            en: `![chart](${path}?tid=${tid}&issued=1 "sample")\n![other](/d/other/p/P5019/file/${file})`,
+            zh: `<img src="${path}?width=80&tid=${tid}&issued=1&paperVersion=${paperVersion}">`,
+            en: `![chart](${path}?tid=${tid}&issued=1&paperVersion=${paperVersion} "sample")\n![other](/d/other/p/P5019/file/${file})`,
         });
     });
 
@@ -3139,6 +3166,37 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(handler.response.body).not.to.have.property('pdict');
         expect(handler.response.body.workspaceProblems, 'closed paper statements').to.deep.equal({});
         expect(handler.response.body).not.to.have.property('cells');
+    });
+
+    it('uses public attachment URLs only for listed problems after a configured contest without a personal round', async () => {
+        const tid = new ObjectId();
+        const config: SetConfig = { ...createDraftConfig('contest'), publication: 'published' };
+        config.settings.authorization = {
+            defaults: { problems: 'view', scoreboard: true, records: 'self', afterEnd: true },
+            groups: [],
+        };
+        const hidden = 22;
+        problemDocs.set(hidden, { ...statementProblem(), docId: hidden, pid: hidden, hidden: true });
+        problemDocs.set(PROBLEM_PID, { ...statementProblem(),
+            content: '![图](file://statement.png?width=50&tid=stale&issued=1&paperVersion=stale#plot)' });
+        const doc = makeContest({
+            docId: tid, rule: 'oi', entryMode: 'open', beginAt: at(-3 * HOUR), endAt: at(-HOUR),
+            allowPostContestView: true, pids: [PROBLEM_PID, hidden], setConfig: config,
+        });
+        const student = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+        const page = bindDetail(student, doc, null);
+        await page.__prepare(DOMAIN, tid);
+        await page.get(DOMAIN, tid);
+        expect(page.response.body.workspaceProblems).to.have.keys(String(PROBLEM_PID));
+        expect(readWorkspace(page.response.body)?.action?.canSubmit).to.equal(false);
+        expect(page.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.content`,
+            `![图](/p/${PROBLEM_PID}/file/statement.png?width=50#plot)`);
+
+        config.settings.authorization.defaults.afterEnd = false;
+        const closed = bindDetail(student, doc, null);
+        await closed.__prepare(DOMAIN, tid);
+        await closed.get(DOMAIN, tid);
+        expect(closed.response.body.workspaceProblems).to.deep.equal({});
     });
 
     it('opens in-place post-contest practice for attended configured contest students and keeps non-attendees read-only', async () => {

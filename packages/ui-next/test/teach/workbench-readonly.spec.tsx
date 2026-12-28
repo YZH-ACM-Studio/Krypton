@@ -596,4 +596,136 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     await user.click(delegatedBox);
     expect(delegatedBox).toBeChecked();
   });
+
+  it('drills from overview pass-rate page 2 into students roster and restores exact section and page on return (A86/Q40)', async () => {
+    const user = userEvent.setup();
+    const rosterCalls: string[] = [];
+    const poolProblems = Array.from({ length: 8 }, (_, index) => ({
+      docId: 5001 + index,
+      pid: `P${5001 + index}`,
+      title: `池内题 ${index + 1}`,
+      kind: 'single' as const,
+      score: 2,
+      hidden: false,
+      mine: true,
+      difficulty: 1,
+    }));
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(`/teach/exam/${CONTEST_ID}/exam-roster`)) {
+        rosterCalls.push(url);
+        return Response.json({
+          participationMode: 'individual',
+          rosterSource: 'groups',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-12-25T10:00:00.000Z',
+          contestEndAt: '2026-12-25T14:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: false,
+          canEditContent: false,
+          problemSummary: {
+            pid: 5007,
+            outcome: 'accepted',
+            acceptedCount: 3,
+            attemptedCount: 5,
+            totalAcceptedCount: 3,
+            totalAttemptedCount: 5,
+            matchedCount: 3,
+            detailUnavailable: null,
+          },
+          teamItems: [],
+          items: [
+            {
+              uid: 701,
+              uname: 'stu_701',
+              studentId: '2026701',
+              realName: '赵六',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: null,
+              entered: true,
+              firstEnteredAt: '2026-12-25T09:55:00.000Z',
+              entryStage: 'finished',
+              stage: 'handed_in',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'closed',
+              closeReason: 'student_hand_in',
+              startedAt: '2026-12-25T09:56:00.000Z',
+              baseDeadlineAt: '2026-12-25T14:00:00.000Z',
+              effectiveDeadlineAt: '2026-12-25T14:00:00.000Z',
+              problemOutcome: 'accepted',
+            },
+          ],
+        });
+      }
+      return Response.json({ error: { message: '不允许访问。' } }, { status: 403 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/teach/exam/${CONTEST_ID}`);
+
+    const payload: TeachWorkbenchPayload = {
+      ...readonlyViewerPayload({ canViewGrades: true, canViewRoster: true }),
+      container: {
+        ...readonlyViewerPayload().container,
+        type: 'exam',
+        rule: 'exam',
+        setPublication: 'published',
+        setPurpose: 'exam',
+        setCodePolicy: 'highest',
+      },
+      paper: {
+        problems: poolProblems,
+        stages: null,
+        examPaperQuotas: null,
+        drawPools: [{ id: 'pool-a', name: '专项题池', kind: 'single', count: 2, pids: poolProblems.map((p) => p.docId) }],
+      },
+      stats: {
+        participantCount: 5,
+        startedCount: 5,
+        finalizedCount: 4,
+        submittedCount: 5,
+        recordCount: 12,
+        audienceCount: 10,
+        problemStats: poolProblems.map((entry) => ({ docId: entry.docId, accepted: 3, attempted: 5 })),
+      },
+    };
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(payload)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+
+    // 1. Enter pool-a and navigate to page 2 (items 7-8)
+    await user.click(screen.getByRole('button', { name: /专项题池/ }));
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    expect(screen.getByText('7–8 / 8 道题')).toBeVisible();
+
+    // 2. Click problem 7's accepted count -> enters students roster filtered by pid 5007
+    await user.click(screen.getByRole('button', { name: '池内题 7 通过名单（3 人）' }));
+    expect(await screen.findByText('赵六')).toBeVisible();
+    expect(screen.getByRole('tab', { name: '学生与权限' })).toHaveAttribute('aria-selected', 'true');
+    expect(rosterCalls.some((u) => u.includes('pid=5007') && u.includes('problemStatus=accepted'))).toBe(true);
+    expect(window.location.search).not.toContain('赵六');
+    expect(window.location.search).not.toContain('2026701');
+
+    // 3. Return to overview -> restores EXACT pool-a AND page 2!
+    await user.click(screen.getByRole('button', { name: /返回概况页/ }));
+    expect(screen.getByRole('tab', { name: '概况' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('单选题 · 专项题池 · 8 抽 2')).toBeVisible();
+    expect(screen.getByText('7–8 / 8 道题')).toBeVisible();
+  });
 });

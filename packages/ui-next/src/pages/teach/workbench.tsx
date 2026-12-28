@@ -23,6 +23,7 @@ import { AdvancedTab } from './tabs/advanced';
 import { ManagementTab } from './tabs/management';
 import { GradesTab } from './tabs/grades';
 import { OverviewTab } from './tabs/overview';
+import type { PassRateProblemSelection, PassRateViewState } from './tabs/overview-pass-rates';
 import { ProblemsTab } from './tabs/problems';
 import { RecordsTab } from './tabs/records';
 import { SettingsContestTab } from './tabs/settings-contest';
@@ -31,6 +32,7 @@ import { SettingsPracticeTab } from './tabs/settings-practice';
 import { SetSettingsTab } from './tabs/set-advanced-settings';
 import { readCurrentWorkbench, type SavedSettings } from './tabs/set-settings-model';
 import { StudentsTab } from './tabs/students';
+import type { RosterProblemFilter } from './tabs/students-roster';
 import { postJson } from './api';
 import { teachSetTypeLabel } from './shared-preview-dialog';
 import { LegacySnapshotProvider, SharePanel, WorkbenchDirtyProvider, useWorkbenchDirty, useLegacySnapshot } from './settings-kit';
@@ -135,6 +137,14 @@ interface TeachTabProps {
   onLegacyAssignCleared?: () => void;
   onRefresh?: (payload: TeachWorkbenchPayload) => void;
   exportFilter?: { current: GradeFilter | null };
+  passRateViewState?: PassRateViewState;
+  onPassRateViewStateChange?: (state: PassRateViewState) => void;
+  onSelectProblemStat?: (selection: PassRateProblemSelection) => void;
+  problemFilter?: RosterProblemFilter | null;
+  onClearProblemFilter?: () => void;
+  onReturnToOverview?: () => void;
+  rosterGroupId?: string;
+  onRosterGroupIdChange?: (groupId: string) => void;
 }
 
 function namedList(names: readonly string[], empty: string): string {
@@ -235,8 +245,15 @@ function studentsSectionFromLocation(): 'roster' | 'config' | undefined {
 }
 
 function StudentsEntryTab(props: TeachTabProps) {
-  const initialSection = studentsSectionFromLocation();
-  return <StudentsTab {...props} initialSection={initialSection} />;
+  const initialSection = props.problemFilter ? 'roster' : studentsSectionFromLocation();
+  return (
+    <StudentsTab
+      {...props}
+      initialSection={initialSection}
+      initialGroupId={props.rosterGroupId}
+      onGroupIdChange={props.onRosterGroupIdChange}
+    />
+  );
 }
 
 function WorkbenchTab({ tab, ...props }: TeachTabProps & { tab: TeachTab }) {
@@ -390,6 +407,20 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
     const requested = tabFromLocation(container.type);
     return allowedTabs.includes(requested) ? requested : 'overview';
   });
+  const [passRateViewState, setPassRateViewState] = useState<PassRateViewState>({
+    sectionId: null,
+    summaryPage: 0,
+    detailPage: 0,
+  });
+  const [rosterProblemFilter, setRosterProblemFilter] = useState<RosterProblemFilter | null>(null);
+  const [rosterGroupId, setRosterGroupId] = useState('');
+  const canDrillProblemRoster = (
+    caps.canViewGrades
+    && caps.canViewRoster
+    && container.type !== 'practice'
+    && allowedTabs.includes('students')
+  );
+  const activeProblemFilter = canDrillProblemRoster ? rosterProblemFilter : null;
   const activeTab: TeachTab = allowedTabs.includes(tab) ? tab : 'overview';
   const tabRef = useRef(activeTab);
   const dirtyRef = useRef(dirtyTabs);
@@ -458,6 +489,7 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
         }
       }
       window.history.replaceState(null, '', domainPath(teachPath(container.type, container.id, next)));
+      if (next !== 'students') setRosterProblemFilter(null);
       setTab(next);
     } finally {
       switching.current = false;
@@ -493,6 +525,21 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
   }
   const onNavigateTab = (next: TeachTab) => {
     void chooseTab(next);
+  };
+  const handleSelectProblemStat = (selection: PassRateProblemSelection) => {
+    if (!canDrillProblemRoster) return;
+    setPassRateViewState(selection.viewState);
+    setRosterProblemFilter({
+      pid: selection.docId,
+      problemCode: selection.pid,
+      problemLabel: selection.title,
+      outcome: selection.filter,
+      fromOverview: true,
+    });
+    void chooseTab('students');
+  };
+  const handleReturnToOverview = () => {
+    void chooseTab('overview');
   };
   const roleBadgeLabel =
     caps.role === 'collaborator'
@@ -592,6 +639,14 @@ function WorkbenchView({ payload: initialPayload, generatedAt }: { payload: Teac
             onLegacyAssignCleared={onLegacyAssignCleared}
             onRefresh={refreshWorkbench}
             exportFilter={exportFilter}
+            passRateViewState={passRateViewState}
+            onPassRateViewStateChange={setPassRateViewState}
+            onSelectProblemStat={canDrillProblemRoster ? handleSelectProblemStat : undefined}
+            problemFilter={activeProblemFilter}
+            onClearProblemFilter={() => setRosterProblemFilter(null)}
+            onReturnToOverview={handleReturnToOverview}
+            rosterGroupId={rosterGroupId}
+            onRosterGroupIdChange={setRosterGroupId}
           />
         </WorkbenchSaveContext.Provider>
       )}

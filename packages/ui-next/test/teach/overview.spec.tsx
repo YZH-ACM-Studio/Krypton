@@ -99,6 +99,7 @@ interface Fixture {
   statsError?: string;
   canGrade?: boolean;
   canViewGrades?: boolean;
+  canViewRoster?: boolean;
   redemption?: string | null;
   ownerName?: string;
   setPublication?: 'draft' | 'published' | null;
@@ -232,6 +233,7 @@ function build(spec: Fixture): TeachWorkbenchPayload {
       canShare: true,
       canGrade,
       ...(spec.canViewGrades !== undefined ? { canViewGrades: spec.canViewGrades } : {}),
+      ...(spec.canViewRoster !== undefined ? { canViewRoster: spec.canViewRoster } : {}),
       canManageTeamBatches: false,
       isSystemAdmin: false,
       canPin: false,
@@ -1346,6 +1348,48 @@ describe('pass rates', () => {
     await userEvent.setup().click(within(panel).getByRole('button', { name: /含删题池/ }));
     expect(within(panel).getByText('P9601', { exact: true })).toBeInTheDocument();
     expect(within(panel).getByText('已删除旧题', { exact: true })).toBeInTheDocument();
+  });
+
+  it('disables zero counts and withholds drill-down buttons when canViewRoster is false (Q40/A86)', async () => {
+    const problems = [
+      problem(9701, '零通过题', 10, 'programming'),
+      problem(9702, '零尝试题', 10, 'programming'),
+    ];
+    const stats = [
+      { docId: 9701, accepted: 0, attempted: 4 },
+      { docId: 9702, accepted: 0, attempted: 0 },
+    ];
+    const onSelect = vi.fn<(selection: PassRateProblemSelection) => void>();
+
+    cleanup();
+    render(
+      <BootstrapProvider bootstrap={bootstrap()}>
+        <OverviewPassRates
+          payload={build({ type: 'exam', problems, problemStats: stats, canViewGrades: true, canViewRoster: true })}
+          onNavigateTab={vi.fn()}
+          onSelectProblemStat={onSelect}
+        />
+      </BootstrapProvider>,
+    );
+    const panel = panelByHeading('各题通过率');
+    expect(within(panel).getByRole('button', { name: '零通过题 通过名单（0 人）' })).toBeDisabled();
+    expect(within(panel).getByRole('button', { name: '零通过题 尝试名单（4 人）' })).toBeEnabled();
+    expect(within(panel).getByRole('button', { name: '零尝试题 尝试名单（0 人）' })).toBeDisabled();
+
+    // Without canViewRoster, even if onSelectProblemStat is supplied, drill-down buttons are NOT rendered!
+    cleanup();
+    render(
+      <BootstrapProvider bootstrap={bootstrap()}>
+        <OverviewPassRates
+          payload={build({ type: 'exam', problems, problemStats: stats, canViewGrades: true, canViewRoster: false })}
+          onNavigateTab={vi.fn()}
+          onSelectProblemStat={onSelect}
+        />
+      </BootstrapProvider>,
+    );
+    const noRosterPanel = panelByHeading('各题通过率');
+    expect(within(noRosterPanel).queryByRole('button', { name: /名单/ })).toBeNull();
+    expect(within(noRosterPanel).getByText('0 / 4', { exact: true })).toBeInTheDocument();
   });
 });
 

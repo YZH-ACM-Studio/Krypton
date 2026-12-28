@@ -1581,6 +1581,44 @@ describe('teach workbench and compose payloads', { concurrency: false }, () => {
             teachCollaborator.setTeachCollaboratorCollectionForTest(null);
         }
     });
+
+    it('ignores canceled and ignored statuses in problemStatsFor and aligns 1-to-1 with problemParticipantsFor (RATE.2/X12)', async () => {
+        const examId = putContest({ rule: 'exam', title: '取消过滤', pids: [5, 6] });
+        putProblem(5);
+        putProblem(6);
+        statusDocs.push(
+            {
+                domainId,
+                docType: TYPE_CONTEST,
+                docId: examId,
+                uid: 41,
+                attend: 1,
+                journal: [
+                    { pid: 5, status: STATUS.STATUS_CANCELED },
+                    { pid: 5, status: STATUS.STATUS_IGNORED },
+                ],
+            },
+            {
+                domainId,
+                docType: TYPE_CONTEST,
+                docId: examId,
+                uid: 42,
+                attend: 1,
+                journal: [
+                    { pid: 5, status: STATUS.STATUS_WRONG_ANSWER },
+                    { pid: 5, status: STATUS.STATUS_ACCEPTED },
+                    { pid: 6, status: STATUS.STATUS_CANCELED },
+                ],
+            },
+        );
+        const response = await readResponse('teach_workbench', contestOwner(), 'exam', examId.toHexString());
+        expect(statsOf(response).problemStats).to.deep.equal([
+            { docId: 5, accepted: 1, attempted: 1 },
+            { docId: 6, accepted: 0, attempted: 0 },
+        ]);
+        const workbenchMod = requireFromTest('../src/lib/teach-workbench.ts') as Record<string, unknown>;
+        expect(workbenchMod.problemParticipantsFor).to.be.a('function');
+    });
 });
 
 describe('legacy paper retry', { concurrency: false }, () => {

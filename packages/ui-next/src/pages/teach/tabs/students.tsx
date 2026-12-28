@@ -83,7 +83,9 @@ interface TeachTabProps {
   rosterRefreshSignal?: number;
   problemFilter?: RosterProblemFilter | null;
   onClearProblemFilter?: () => void;
+  onReturnToOverview?: () => void;
   initialGroupId?: string;
+  onGroupIdChange?: (groupId: string) => void;
 }
 
 interface StudentsDraft {
@@ -1274,7 +1276,18 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
 }
 
 export function StudentsTab(props: TeachTabProps) {
-  const { payload, initialSection, onManageStudent, selectedUid, rosterRefreshSignal, problemFilter, onClearProblemFilter, initialGroupId } = props;
+  const {
+    payload,
+    initialSection,
+    onManageStudent,
+    selectedUid,
+    rosterRefreshSignal,
+    problemFilter,
+    onClearProblemFilter,
+    onReturnToOverview,
+    initialGroupId,
+    onGroupIdChange,
+  } = props;
   const caps = effectiveTeachCapabilities(payload.capabilities);
   const { dirtyTabs } = useWorkbenchDirty();
   const isPractice = payload.container.type === 'practice';
@@ -1310,7 +1323,9 @@ export function StudentsTab(props: TeachTabProps) {
         refreshSignal={rosterRefreshSignal}
         problemFilter={problemFilter}
         onClearProblemFilter={onClearProblemFilter}
+        onReturnToOverview={onReturnToOverview}
         initialGroupId={initialGroupId}
+        onGroupIdChange={onGroupIdChange}
       />
     );
   }
@@ -1352,7 +1367,9 @@ export function StudentsTab(props: TeachTabProps) {
           refreshSignal={rosterRefreshSignal}
           problemFilter={problemFilter}
           onClearProblemFilter={onClearProblemFilter}
+          onReturnToOverview={onReturnToOverview}
           initialGroupId={initialGroupId}
+          onGroupIdChange={onGroupIdChange}
         />
       ) : payload.container.setPublication != null ? (
         <ConfiguredStudentsTab {...props} />

@@ -743,4 +743,462 @@ describe('students tab', () => {
     expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
     expect(requestedPaths).toEqual([`/teach/exam/${EXAM_ID}/exam-roster`]);
   });
+
+  it('fetches problem-filtered roster with pid/problemStatus/groupId, renders historical badge, detailUnavailable warning, and returns to overview without writing (RATE.2/X12)', async () => {
+    const user = userEvent.setup();
+    const seenUrls: string[] = [];
+    const postCalls: string[] = [];
+    installFetch(({ method, url }) => {
+      if (method !== 'GET') postCalls.push(url.pathname);
+      seenUrls.push(`${url.pathname}${url.search}`);
+      if (url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
+        return jsonResponse({
+          participationMode: 'individual',
+          rosterSource: 'groups',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-10-16T06:10:00.000Z',
+          contestEndAt: '2026-10-16T08:00:00.000Z',
+          totalCount: 2,
+          enteredCount: 2,
+          pausedCount: 0,
+          filteredCount: 2,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [{ id: 'g1', name: '计科一班' }],
+          canManageExamAnswers: true,
+          canEditContent: true,
+          problemSummary: {
+            pid: 101,
+            outcome: 'accepted',
+            acceptedCount: 2,
+            attemptedCount: 3,
+            totalAcceptedCount: 4,
+            totalAttemptedCount: 6,
+            matchedCount: 2,
+            detailUnavailable: {
+              code: 'incomplete_legacy_history',
+              message: '该题集包含历史迁移缺失记录，已保留可核实统计。',
+            },
+          },
+          teamItems: [],
+          items: [
+            {
+              uid: 301,
+              uname: 'stu_301',
+              studentId: '2026301',
+              realName: '当前名单生',
+              groupIds: ['g1'],
+              inExpectedRoster: true,
+              seat: null,
+              entered: true,
+              firstEnteredAt: '2026-10-16T06:01:00.000Z',
+              entryStage: 'finished',
+              stage: 'handed_in',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'closed',
+              closeReason: 'student_hand_in',
+              startedAt: '2026-10-16T06:01:00.000Z',
+              baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+              effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
+              problemOutcome: 'accepted',
+            },
+            {
+              uid: 302,
+              uname: 'stu_302',
+              studentId: '2026302',
+              realName: '历史退组生',
+              groupIds: ['g1'],
+              inExpectedRoster: false,
+              seat: null,
+              entered: true,
+              firstEnteredAt: null,
+              entryStage: 'finished',
+              stage: 'finished',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'closed',
+              closeReason: 'legacy_unknown',
+              startedAt: null,
+              baseDeadlineAt: null,
+              effectiveDeadlineAt: null,
+              problemOutcome: 'accepted',
+            },
+          ],
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const onReturnToOverview = vi.fn();
+    const onClearProblemFilter = vi.fn();
+    render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={EXAM_ID} enabled={false}>
+          <StudentsTab
+            payload={workbench('exam', EXAM_ID, 'exam', 'individual')}
+            onNavigateTab={() => undefined}
+            problemFilter={{ pid: 101, problemCode: 'P101', problemLabel: '二分查找', outcome: 'accepted', fromOverview: true }}
+            onClearProblemFilter={onClearProblemFilter}
+            onReturnToOverview={onReturnToOverview}
+            initialGroupId="g1"
+          />
+        </LegacySnapshotProvider>
+        <DialogHost />
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('当前名单生')).toBeVisible();
+    expect(screen.getByText('历史退组生')).toBeVisible();
+    expect(screen.getByText('已作答记录')).toBeVisible();
+    expect(screen.getByText(/当前按题目筛选：P101 二分查找/)).toBeVisible();
+    expect(screen.getByText(/通过 2 \/ 尝试 3 人/)).toBeVisible();
+    expect(screen.getByText(/历史迁移缺失记录/)).toBeVisible();
+    expect(seenUrls.some((u) => u.includes('pid=101') && u.includes('problemStatus=accepted') && u.includes('groupId=g1'))).toBe(true);
+    expect(window.location.search).not.toContain('当前名单生');
+    expect(window.location.search).not.toContain('2026301');
+
+    await user.click(screen.getByRole('button', { name: /返回概况页/ }));
+    expect(onReturnToOverview).toHaveBeenCalledTimes(1);
+    expect(postCalls).toEqual([]);
+  });
+
+  it('renders team rows by team count and clears stale results on filter switch, error, or permission loss (RATE.2/X12)', async () => {
+    let resolveSlow!: (response: Response) => void;
+    const slowPromise = new Promise<Response>((resolve) => { resolveSlow = resolve; });
+
+    installFetch(({ url }) => {
+      if (url.pathname === `/teach/acm/${ACM_ID}/exam-roster`) {
+        const pid = url.searchParams.get('pid');
+        if (pid === '201') return slowPromise;
+        if (pid === '202') {
+          return jsonResponse({
+            participationMode: 'team',
+            rosterSource: 'entered_only',
+            seatPlanMeta: null,
+            warning: null,
+            warningMessage: null,
+            serverNow: '2026-10-16T08:00:00.000Z',
+            contestEndAt: '2026-10-16T11:00:00.000Z',
+            totalCount: 2,
+            enteredCount: 2,
+            pausedCount: 0,
+            filteredCount: 2,
+            page: 1,
+            pageSize: 50,
+            totalPages: 1,
+            groups: [],
+            canManageExamAnswers: false,
+            canEditContent: true,
+            problemSummary: {
+              pid: 202,
+              outcome: 'accepted',
+              acceptedCount: 2,
+              attemptedCount: 3,
+              totalAcceptedCount: 2,
+              totalAttemptedCount: 3,
+              matchedCount: 2,
+              detailUnavailable: null,
+            },
+            items: [],
+            teamItems: [
+              {
+                teamId: '66d300000000000000000001',
+                name: '阿尔法队',
+                active: true,
+                inExpectedRoster: true,
+                memberCount: 3,
+                members: [
+                  { uid: 1, uname: 'u1', studentId: 'S1', realName: '甲', isCaptain: true },
+                  { uid: 2, uname: 'u2', studentId: 'S2', realName: '乙', isCaptain: false },
+                  { uid: 3, uname: 'u3', studentId: 'S3', realName: '丙', isCaptain: false },
+                ],
+                groupIds: [],
+                problemOutcome: 'accepted',
+              },
+              {
+                teamId: '66d300000000000000000002',
+                name: '历史停用队',
+                active: false,
+                inExpectedRoster: false,
+                memberCount: 2,
+                members: [],
+                groupIds: [],
+                problemOutcome: 'accepted',
+              },
+            ],
+          });
+        }
+        return hydroError('该题目不属于当前题目集。', 400);
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const teamPayload = workbench('acm', ACM_ID, 'acm', 'team');
+    const view = render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="acm" id={ACM_ID} enabled={false}>
+          <StudentsTab
+            payload={teamPayload}
+            onNavigateTab={() => undefined}
+            problemFilter={{ pid: 201, problemCode: 'A', problemLabel: '旧题', outcome: 'accepted' }}
+          />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+
+    // Switch immediately to pid 202 before slow pid 201 resolves
+    view.rerender(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="acm" id={ACM_ID} enabled={false}>
+          <StudentsTab
+            payload={teamPayload}
+            onNavigateTab={() => undefined}
+            problemFilter={{ pid: 202, problemCode: 'B', problemLabel: '新题', outcome: 'accepted' }}
+          />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('阿尔法队')).toBeVisible();
+    expect(screen.getByText('历史停用队')).toBeVisible();
+    expect(screen.getByText('历史作答队伍')).toBeVisible();
+    expect(screen.getByText('3 名队员')).toBeVisible();
+    expect(screen.getByText(/通过 2 \/ 尝试 3 队/)).toBeVisible();
+
+    // Now resolve the stale slow response for pid 201 -> MUST NOT overwrite pid 202!
+    resolveSlow(jsonResponse({
+      participationMode: 'team',
+      rosterSource: 'entered_only',
+      seatPlanMeta: null,
+      warning: null,
+      warningMessage: null,
+      serverNow: '2026-10-16T08:00:00.000Z',
+      contestEndAt: '2026-10-16T11:00:00.000Z',
+      totalCount: 1,
+      enteredCount: 1,
+      pausedCount: 0,
+      filteredCount: 1,
+      page: 1,
+      pageSize: 50,
+      totalPages: 1,
+      groups: [],
+      canManageExamAnswers: false,
+      canEditContent: true,
+      problemSummary: {
+        pid: 201,
+        outcome: 'accepted',
+        acceptedCount: 1,
+        attemptedCount: 1,
+        totalAcceptedCount: 1,
+        totalAttemptedCount: 1,
+        matchedCount: 1,
+        detailUnavailable: null,
+      },
+      items: [],
+      teamItems: [
+        {
+          teamId: '66d300000000000000000099',
+          name: '过期脏数据队',
+          active: true,
+          inExpectedRoster: true,
+          memberCount: 1,
+          members: [],
+          groupIds: [],
+          problemOutcome: 'accepted',
+        },
+      ],
+    }));
+    await waitFor(() => {
+      expect(screen.getByText('阿尔法队')).toBeVisible();
+    });
+    expect(screen.queryByText('过期脏数据队')).toBeNull();
+
+    // Switching to an invalid pid (400) clears previous restricted team rows immediately
+    view.rerender(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="acm" id={ACM_ID} enabled={false}>
+          <StudentsTab
+            payload={teamPayload}
+            onNavigateTab={() => undefined}
+            problemFilter={{ pid: 9999, problemCode: 'Z', problemLabel: '失效题', outcome: 'accepted' }}
+          />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+    expect(await screen.findByText(/该题目不属于当前题目集/)).toBeVisible();
+    expect(screen.queryByText('阿尔法队')).toBeNull();
+
+    // Reload valid pid 202, then revoke roster & grade permissions -> restricted rows cleared immediately
+    view.rerender(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="acm" id={ACM_ID} enabled={false}>
+          <StudentsTab
+            payload={teamPayload}
+            onNavigateTab={() => undefined}
+            problemFilter={{ pid: 202, problemCode: 'B', problemLabel: '新题', outcome: 'accepted' }}
+          />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+    expect(await screen.findByText('阿尔法队')).toBeVisible();
+
+    const revokedPayload: TeachWorkbenchPayload = {
+      ...teamPayload,
+      capabilities: {
+        canDelete: false,
+        canShare: false,
+        canGrade: false,
+        canManageTeamBatches: false,
+        isSystemAdmin: false,
+        canPin: false,
+        role: 'collaborator',
+        preset: 'verifier',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: true,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: false,
+        canEditContent: false,
+        canManageCollaborators: false,
+        canTransferOwner: false,
+        canGenerateCopyShareCode: false,
+        canGenerateCollabShareCode: false,
+        canSelfRevoke: true,
+      },
+    };
+    view.rerender(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="acm" id={ACM_ID} enabled={false}>
+          <StudentsTab
+            payload={revokedPayload}
+            onNavigateTab={() => undefined}
+            problemFilter={{ pid: 202, problemCode: 'B', problemLabel: '新题', outcome: 'accepted' }}
+          />
+        </LegacySnapshotProvider>
+      </WorkbenchDirtyProvider>,
+    );
+    expect(await screen.findByText(/当前账号没有查看考生名单的权限/)).toBeVisible();
+    expect(screen.queryByText('阿尔法队')).toBeNull();
+  });
+
+  it('allows edit_content-only collaborator to read plain exam roster while withholding problem filter', async () => {
+    const requestedUrls: string[] = [];
+    installFetch(({ url }) => {
+      requestedUrls.push(`${url.pathname}${url.search}`);
+      if (url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
+        return jsonResponse({
+          participationMode: 'individual',
+          rosterSource: 'groups',
+          seatPlanMeta: null,
+          warning: null,
+          warningMessage: null,
+          serverNow: '2026-10-16T06:10:00.000Z',
+          contestEndAt: '2026-10-16T08:00:00.000Z',
+          totalCount: 1,
+          enteredCount: 1,
+          pausedCount: 0,
+          filteredCount: 1,
+          page: 1,
+          pageSize: 50,
+          totalPages: 1,
+          groups: [],
+          canManageExamAnswers: false,
+          canEditContent: true,
+          problemSummary: null,
+          teamItems: [],
+          items: [
+            {
+              uid: 401,
+              uname: 'stu_401',
+              studentId: '2026401',
+              realName: '编辑协作者可见考生',
+              groupIds: [],
+              inExpectedRoster: true,
+              seat: null,
+              entered: true,
+              firstEnteredAt: '2026-10-16T06:01:00.000Z',
+              entryStage: 'answering',
+              stage: 'answering',
+              paused: false,
+              pausedAt: null,
+              controlVersion: 0,
+              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+              roundNo: 1,
+              roundState: 'open',
+              closeReason: null,
+              startedAt: '2026-10-16T06:01:00.000Z',
+              baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+              effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
+            },
+          ],
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const editContentOnlyPayload: TeachWorkbenchPayload = {
+      ...workbench('exam', EXAM_ID, 'exam', 'individual'),
+      capabilities: {
+        canDelete: false,
+        canShare: false,
+        canGrade: false,
+        canManageTeamBatches: false,
+        isSystemAdmin: false,
+        canPin: false,
+        role: 'collaborator',
+        preset: 'custom',
+        canViewGrades: false,
+        canViewRoster: false,
+        canViewCode: false,
+        canExportAnswers: false,
+        canExportStudentPapers: false,
+        canVerify: false,
+        canRejudgeRecords: false,
+        canOperateRuntime: false,
+        canManageExamAnswers: false,
+        canEditContent: true,
+        canManageCollaborators: false,
+        canTransferOwner: false,
+        canGenerateCopyShareCode: false,
+        canGenerateCollabShareCode: false,
+        canSelfRevoke: true,
+      },
+    };
+
+    render(
+      <WorkbenchDirtyProvider>
+        <LegacySnapshotProvider type="exam" id={EXAM_ID} enabled={false}>
+          <StudentsTab
+            payload={editContentOnlyPayload}
+            onNavigateTab={() => undefined}
+            initialSection="roster"
+            problemFilter={{ pid: 101, problemCode: 'P101', problemLabel: '禁止下钻题', outcome: 'accepted', fromOverview: true }}
+          />
+        </LegacySnapshotProvider>
+        <DialogHost />
+      </WorkbenchDirtyProvider>,
+    );
+
+    expect(await screen.findByText('编辑协作者可见考生')).toBeVisible();
+    expect(screen.queryByText(/当前账号没有查看考生名单的权限/)).toBeNull();
+    expect(screen.queryByText(/当前按题目筛选/)).toBeNull();
+    expect(requestedUrls).toHaveLength(1);
+    expect(requestedUrls[0]).toContain(`/teach/exam/${EXAM_ID}/exam-roster?`);
+    expect(requestedUrls[0]).not.toContain('pid=');
+    expect(requestedUrls[0]).not.toContain('problemStatus=');
+  });
 });

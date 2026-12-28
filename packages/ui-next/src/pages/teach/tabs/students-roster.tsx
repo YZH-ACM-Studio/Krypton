@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, RefreshCw, Search, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ChevronLeft, ChevronRight, RefreshCw, Search, Users, X } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -57,9 +57,46 @@ export interface TeachExamRosterItem {
   startedAt: string | null;
   baseDeadlineAt: string | null;
   effectiveDeadlineAt: string | null;
+  problemOutcome?: 'accepted' | 'attempted';
+}
+
+export interface TeachExamRosterTeamMember {
+  uid: number;
+  uname: string;
+  studentId: string;
+  realName: string;
+  isCaptain: boolean;
+}
+
+export interface TeachExamRosterTeamItem {
+  teamId: string;
+  name: string;
+  active: boolean;
+  inExpectedRoster: boolean;
+  memberCount: number;
+  members: TeachExamRosterTeamMember[];
+  groupIds: string[];
+  problemOutcome: 'accepted' | 'attempted';
+}
+
+export interface TeachExamRosterDetailUnavailable {
+  code: string;
+  message: string;
+}
+
+export interface TeachExamRosterProblemSummary {
+  pid: number;
+  outcome: 'accepted' | 'attempted';
+  acceptedCount: number;
+  attemptedCount: number;
+  totalAcceptedCount: number;
+  totalAttemptedCount: number;
+  matchedCount: number;
+  detailUnavailable: TeachExamRosterDetailUnavailable | null;
 }
 
 export interface TeachExamRosterPayload {
+  participationMode: 'individual' | 'team';
   rosterSource: TeachExamRosterSource;
   seatPlanMeta: {
     eventId: string;
@@ -81,13 +118,17 @@ export interface TeachExamRosterPayload {
   groups: Array<{ id: string; name: string }>;
   canManageExamAnswers: boolean;
   canEditContent: boolean;
+  problemSummary: TeachExamRosterProblemSummary | null;
   items: TeachExamRosterItem[];
+  teamItems: TeachExamRosterTeamItem[];
 }
 
 export interface RosterProblemFilter {
   pid: number;
+  problemCode?: string;
   problemLabel?: string;
   outcome?: 'attempted' | 'accepted';
+  fromOverview?: boolean;
 }
 
 export interface StudentsRosterViewProps {
@@ -102,8 +143,12 @@ export interface StudentsRosterViewProps {
   problemFilter?: RosterProblemFilter | null;
   /** RATE.2 hook: clears the problem filter. */
   onClearProblemFilter?: () => void;
+  /** RATE.2 hook: returns to overview while keeping section & page state intact. */
+  onReturnToOverview?: () => void;
   /** Optional initial group filter (e.g. carried from overview drill-down). */
   initialGroupId?: string;
+  /** RATE.2 hook: syncs selected groupId with parent workbench without saving it as audience scope. */
+  onGroupIdChange?: (groupId: string) => void;
 }
 
 const LOAD_FAILED = '本场考生名单加载失败，请稍后重试。';
@@ -241,6 +286,62 @@ function parseNetworkWait(value: unknown): TeachExamRosterItem['networkWait'] {
   };
 }
 
+function parseProblemOutcome(value: unknown, path: string): 'accepted' | 'attempted' {
+  if (value === 'accepted' || value === 'attempted') return value;
+  throw new TypeError(`exam_roster_invalid:${path}`);
+}
+
+function parseTeamItem(value: unknown, index: number): TeachExamRosterTeamItem {
+  if (!isPlainRecord(value)) throw new TypeError(`exam_roster_invalid:teamItems[${index}]`);
+  if (!Array.isArray(value.groupIds) || !value.groupIds.every((id): id is string => typeof id === 'string')) {
+    throw new TypeError(`exam_roster_invalid:teamItems[${index}].groupIds`);
+  }
+  if (!Array.isArray(value.members)) throw new TypeError(`exam_roster_invalid:teamItems[${index}].members`);
+  const members: TeachExamRosterTeamMember[] = value.members.map((member, memberIndex) => {
+    if (!isPlainRecord(member)) throw new TypeError(`exam_roster_invalid:teamItems[${index}].members[${memberIndex}]`);
+    return {
+      uid: readNonNegativeInt(member.uid, `teamItems[${index}].members[${memberIndex}].uid`),
+      uname: readString(member.uname, `teamItems[${index}].members[${memberIndex}].uname`),
+      studentId: readString(member.studentId, `teamItems[${index}].members[${memberIndex}].studentId`),
+      realName: readString(member.realName, `teamItems[${index}].members[${memberIndex}].realName`),
+      isCaptain: readBool(member.isCaptain, `teamItems[${index}].members[${memberIndex}].isCaptain`),
+    };
+  });
+  return {
+    teamId: readString(value.teamId, `teamItems[${index}].teamId`),
+    name: readString(value.name, `teamItems[${index}].name`),
+    active: readBool(value.active, `teamItems[${index}].active`),
+    inExpectedRoster: readBool(value.inExpectedRoster, `teamItems[${index}].inExpectedRoster`),
+    memberCount: readNonNegativeInt(value.memberCount, `teamItems[${index}].memberCount`),
+    members,
+    groupIds: value.groupIds,
+    problemOutcome: parseProblemOutcome(value.problemOutcome, `teamItems[${index}].problemOutcome`),
+  };
+}
+
+function parseProblemSummary(value: unknown): TeachExamRosterProblemSummary | null {
+  if (value === null || value === undefined) return null;
+  if (!isPlainRecord(value)) throw new TypeError('exam_roster_invalid:problemSummary');
+  let detailUnavailable: TeachExamRosterDetailUnavailable | null = null;
+  if (value.detailUnavailable !== null && value.detailUnavailable !== undefined) {
+    if (!isPlainRecord(value.detailUnavailable)) throw new TypeError('exam_roster_invalid:problemSummary.detailUnavailable');
+    detailUnavailable = {
+      code: readString(value.detailUnavailable.code, 'problemSummary.detailUnavailable.code'),
+      message: readString(value.detailUnavailable.message, 'problemSummary.detailUnavailable.message'),
+    };
+  }
+  return {
+    pid: readNonNegativeInt(value.pid, 'problemSummary.pid'),
+    outcome: parseProblemOutcome(value.outcome, 'problemSummary.outcome'),
+    acceptedCount: readNonNegativeInt(value.acceptedCount, 'problemSummary.acceptedCount'),
+    attemptedCount: readNonNegativeInt(value.attemptedCount, 'problemSummary.attemptedCount'),
+    totalAcceptedCount: readNonNegativeInt(value.totalAcceptedCount, 'problemSummary.totalAcceptedCount'),
+    totalAttemptedCount: readNonNegativeInt(value.totalAttemptedCount, 'problemSummary.totalAttemptedCount'),
+    matchedCount: readNonNegativeInt(value.matchedCount, 'problemSummary.matchedCount'),
+    detailUnavailable,
+  };
+}
+
 function parseRosterItem(value: unknown, index: number): TeachExamRosterItem {
   if (!isPlainRecord(value)) throw new TypeError(`exam_roster_invalid:items[${index}]`);
   if (!Array.isArray(value.groupIds) || !value.groupIds.every((id): id is string => typeof id === 'string')) {
@@ -258,6 +359,8 @@ function parseRosterItem(value: unknown, index: number): TeachExamRosterItem {
   } else if (roundStateRaw !== null && roundStateRaw !== undefined) {
     throw new TypeError(`exam_roster_invalid:items[${index}].roundState`);
   }
+  const outcomeRaw = value.problemOutcome;
+  const problemOutcome = outcomeRaw === undefined ? undefined : parseProblemOutcome(outcomeRaw, `items[${index}].problemOutcome`);
   return {
     uid: readNonNegativeInt(value.uid, `items[${index}].uid`),
     uname: readString(value.uname, `items[${index}].uname`),
@@ -280,6 +383,7 @@ function parseRosterItem(value: unknown, index: number): TeachExamRosterItem {
     startedAt: readNullableString(value.startedAt, `items[${index}].startedAt`),
     baseDeadlineAt: readNullableString(value.baseDeadlineAt, `items[${index}].baseDeadlineAt`),
     effectiveDeadlineAt: readNullableString(value.effectiveDeadlineAt, `items[${index}].effectiveDeadlineAt`),
+    ...(problemOutcome !== undefined ? { problemOutcome } : {}),
   };
 }
 
@@ -287,6 +391,17 @@ export function parseExamRosterPayload(raw: unknown): TeachExamRosterPayload {
   if (!isPlainRecord(raw)) throw new TypeError('exam_roster_invalid:root');
   if (!Array.isArray(raw.items)) throw new TypeError('exam_roster_invalid:items');
   if (!Array.isArray(raw.groups)) throw new TypeError('exam_roster_invalid:groups');
+  const participationModeRaw = raw.participationMode;
+  let participationMode: 'individual' | 'team' = 'individual';
+  if (participationModeRaw === 'individual' || participationModeRaw === 'team') {
+    participationMode = participationModeRaw;
+  } else if (participationModeRaw !== undefined) {
+    throw new TypeError('exam_roster_invalid:participationMode');
+  }
+  const teamItemsRaw = raw.teamItems;
+  if (teamItemsRaw !== undefined && !Array.isArray(teamItemsRaw)) {
+    throw new TypeError('exam_roster_invalid:teamItems');
+  }
   const groups = raw.groups.map((item, idx) => {
     if (!isPlainRecord(item)) throw new TypeError(`exam_roster_invalid:groups[${idx}]`);
     return {
@@ -305,6 +420,7 @@ export function parseExamRosterPayload(raw: unknown): TeachExamRosterPayload {
     };
   }
   return {
+    participationMode,
     rosterSource: readRosterSource(raw.rosterSource),
     seatPlanMeta,
     warning: readNullableString(raw.warning, 'warning'),
@@ -321,7 +437,9 @@ export function parseExamRosterPayload(raw: unknown): TeachExamRosterPayload {
     groups,
     canManageExamAnswers: readBool(raw.canManageExamAnswers, 'canManageExamAnswers'),
     canEditContent: readBool(raw.canEditContent, 'canEditContent'),
+    problemSummary: parseProblemSummary(raw.problemSummary),
     items: raw.items.map((item, idx) => parseRosterItem(item, idx)),
+    teamItems: Array.isArray(teamItemsRaw) ? teamItemsRaw.map((item, idx) => parseTeamItem(item, idx)) : [],
   };
 }
 
@@ -357,10 +475,18 @@ export function StudentsRosterView({
   refreshSignal = 0,
   problemFilter = null,
   onClearProblemFilter,
+  onReturnToOverview,
   initialGroupId = '',
+  onGroupIdChange,
 }: StudentsRosterViewProps) {
   const container = payload.container;
   const caps = effectiveTeachCapabilities(payload.capabilities);
+  const canReadRoster = caps.canViewRoster || caps.canManageExamAnswers || caps.canEditContent;
+  const canUseProblemFilter = caps.canViewGrades && caps.canViewRoster;
+  const effectiveProblemFilter = canUseProblemFilter ? problemFilter : null;
+  const activePid = effectiveProblemFilter?.pid ?? null;
+  const activeOutcome: 'accepted' | 'attempted' = effectiveProblemFilter?.outcome === 'accepted' ? 'accepted' : 'attempted';
+
   const [queryText, setQueryText] = useState('');
   const [groupId, setGroupId] = useState(initialGroupId);
   const [stage, setStage] = useState('all');
@@ -370,11 +496,16 @@ export function StudentsRosterView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<TeachExamRosterPayload | null>(null);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     setGroupId(initialGroupId);
     setPage(1);
   }, [initialGroupId]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [activePid, activeOutcome]);
 
   const requestPath = useMemo(() => {
     const params = new URLSearchParams();
@@ -382,44 +513,62 @@ export function StudentsRosterView({
     if (groupId) params.set('groupId', groupId);
     if (stage !== 'all') params.set('stage', stage);
     if (pausedFilter !== 'all') params.set('paused', pausedFilter);
+    if (activePid !== null) {
+      params.set('pid', String(activePid));
+      params.set('problemStatus', activeOutcome);
+    }
     params.set('page', String(page));
     params.set('pageSize', String(DEFAULT_PAGE_SIZE));
     return `/teach/${container.type}/${encodeURIComponent(container.id)}/exam-roster?${params.toString()}`;
-  }, [container.id, container.type, groupId, page, pausedFilter, queryText, stage]);
+  }, [activeOutcome, activePid, container.id, container.type, groupId, page, pausedFilter, queryText, stage]);
 
   useEffect(() => {
     const controller = new AbortController();
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
+    if (!canReadRoster) {
+      setData(null);
+      setError('当前账号没有查看考生名单的权限。');
+      setLoading(false);
+      return () => {
+        controller.abort();
+      };
+    }
     setLoading(true);
     setError(null);
+    setData(null);
     void getJson<unknown>(requestPath, LOAD_FAILED, { signal: controller.signal })
       .then((raw) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestSeqRef.current !== seq) return;
         try {
           setData(parseExamRosterPayload(raw));
         } catch {
+          setData(null);
           setError(INVALID_RESPONSE);
         }
         setLoading(false);
       })
       .catch((cause: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestSeqRef.current !== seq) return;
+        setData(null);
         setError(cause instanceof Error && cause.message ? cause.message : LOAD_FAILED);
         setLoading(false);
       });
     return () => {
       controller.abort();
     };
-  }, [refreshSignal, reloadNonce, requestPath]);
+  }, [canReadRoster, refreshSignal, reloadNonce, requestPath]);
 
   const hasActiveFilters = queryText.trim() !== '' || groupId !== '' || stage !== 'all' || pausedFilter !== 'all';
 
   const resetFilters = useCallback(() => {
     setQueryText('');
     setGroupId('');
+    onGroupIdChange?.('');
     setStage('all');
     setPausedFilter('all');
     setPage(1);
-  }, []);
+  }, [onGroupIdChange]);
 
   const groupOptions = useMemo(() => {
     const base: Array<{ value: string; label: string }> = [{ value: '', label: '全部用户组' }];
@@ -430,7 +579,9 @@ export function StudentsRosterView({
     return base;
   }, [data]);
 
-  const showManageAction = Boolean(onManageStudent && (data ? data.canManageExamAnswers : caps.canManageExamAnswers));
+  const isTeamMode = (data?.participationMode ?? container.participationMode) === 'team' && effectiveProblemFilter !== null;
+  const unitNoun = isTeamMode ? '队' : '人';
+  const showManageAction = Boolean(!isTeamMode && onManageStudent && (data ? data.canManageExamAnswers : caps.canManageExamAnswers));
 
   const columns = useMemo<Column<TeachExamRosterItem>[]>(() => {
     const cols: Column<TeachExamRosterItem>[] = [
@@ -443,7 +594,9 @@ export function StudentsRosterView({
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-medium text-fg">{row.realName || row.uname}</span>
               {!row.inExpectedRoster ? (
-                <Badge variant="soft" tone="info">名单外入场</Badge>
+                effectiveProblemFilter !== null
+                  ? <Badge variant="soft" tone="warning">已作答记录</Badge>
+                  : <Badge variant="soft" tone="info">名单外入场</Badge>
               ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle tabular">
@@ -466,6 +619,11 @@ export function StudentsRosterView({
         cell: (row) => (
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge variant="soft" tone={STAGE_TONE[row.stage]}>{STAGE_LABEL[row.stage]}</Badge>
+            {row.problemOutcome ? (
+              <Badge variant="soft" tone={row.problemOutcome === 'accepted' ? 'success' : 'neutral'}>
+                {row.problemOutcome === 'accepted' ? '本题已通过' : '本题已尝试'}
+              </Badge>
+            ) : null}
             {row.roundNo !== null ? (
               <span className="text-xs text-fg-subtle tabular">{`第 ${row.roundNo} 轮`}</span>
             ) : null}
@@ -519,7 +677,56 @@ export function StudentsRosterView({
       });
     }
     return cols;
-  }, [onManageStudent, selectedUid, showManageAction]);
+  }, [effectiveProblemFilter, onManageStudent, selectedUid, showManageAction]);
+
+  const teamColumns = useMemo<Column<TeachExamRosterTeamItem>[]>(() => [
+    {
+      key: 'team',
+      header: '队伍',
+      stackRole: 'title',
+      cell: (row) => (
+        <div className="flex flex-col gap-0.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-medium text-fg">{row.name}</span>
+            {!row.inExpectedRoster ? (
+              <Badge variant="soft" tone="warning">历史作答队伍</Badge>
+            ) : null}
+          </div>
+          <span className="font-mono text-xs text-fg-subtle tabular">{`队伍 #${row.teamId.slice(-6)}`}</span>
+        </div>
+      ),
+    },
+    {
+      key: 'members',
+      header: '队员',
+      stackRole: 'meta',
+      cell: (row) => (
+        <div className="flex flex-col gap-0.5">
+          <span className="text-xs font-medium text-fg tabular">{`${row.memberCount} 名队员`}</span>
+          {row.members.length > 0 ? (
+            <span className="text-xs text-fg-subtle">
+              {row.members.map((member) => `${member.realName || member.uname}${member.isCaptain ? '（队长）' : ''}`).join('、')}
+            </span>
+          ) : null}
+        </div>
+      ),
+    },
+    {
+      key: 'outcome',
+      header: '本题状态',
+      align: 'right',
+      cell: (row) => (
+        <Badge variant="soft" tone={row.problemOutcome === 'accepted' ? 'success' : 'neutral'}>
+          {row.problemOutcome === 'accepted' ? '本题已通过' : '本题已尝试'}
+        </Badge>
+      ),
+    },
+  ], []);
+
+  const problemDisplay = effectiveProblemFilter
+    ? `${effectiveProblemFilter.problemCode ? `${effectiveProblemFilter.problemCode} ` : ''}${effectiveProblemFilter.problemLabel ?? `题目 #${effectiveProblemFilter.pid}`}`
+    : '';
+  const outcomeLabel = activeOutcome === 'accepted' ? '已通过' : '已尝试';
 
   return (
     <div className="flex flex-col gap-4" data-slot="teach-exam-roster-view">
@@ -531,32 +738,55 @@ export function StudentsRosterView({
         </Alert>
       ) : null}
       {data?.warningMessage ? <Alert tone="warning">{data.warningMessage}</Alert> : null}
-      {problemFilter ? (
+      {effectiveProblemFilter ? (
         <Alert
           tone="info"
-          action={onClearProblemFilter ? (
-            <Button type="button" variant="ghost" size="sm" onClick={onClearProblemFilter}>
-              <X className="size-3.5" aria-hidden="true" />
-              清除题目筛选
-            </Button>
+          action={(onReturnToOverview || onClearProblemFilter) ? (
+            <>
+              {onReturnToOverview ? (
+                <Button type="button" variant="secondary" size="sm" onClick={onReturnToOverview}>
+                  <ArrowLeft className="size-3.5" aria-hidden="true" />
+                  返回概况页
+                </Button>
+              ) : null}
+              {onClearProblemFilter ? (
+                <Button type="button" variant="ghost" size="sm" onClick={onClearProblemFilter}>
+                  <X className="size-3.5" aria-hidden="true" />
+                  清除题目筛选
+                </Button>
+              ) : null}
+            </>
           ) : undefined}
         >
-          {`当前按题目筛选：${problemFilter.problemLabel ?? `题目 #${problemFilter.pid}`}`}
+          {data?.problemSummary
+            ? `当前按题目筛选：${problemDisplay} · ${outcomeLabel}（当前范围通过 ${data.problemSummary.acceptedCount} / 尝试 ${data.problemSummary.attemptedCount} ${unitNoun}）`
+            : `当前按题目筛选：${problemDisplay} · ${outcomeLabel}`}
         </Alert>
       ) : null}
+      {effectiveProblemFilter && data?.problemSummary?.detailUnavailable ? (
+        <Alert tone="warning">{data.problemSummary.detailUnavailable.message}</Alert>
+      ) : null}
       <Panel
-        title="考生名单"
-        description={data ? `${SOURCE_LABEL[data.rosterSource]} · 名单仅用于考务展示，不扩大考生入场与作答资格。` : '按本场排座、指定用户组与实际入场事实去重展示。'}
+        title={isTeamMode ? '队伍名单' : '考生名单'}
+        description={data
+          ? (isTeamMode
+            ? '按本场团队提交记录统计队伍名单，每支队伍仅计一次。'
+            : `${SOURCE_LABEL[data.rosterSource]} · 名单仅用于考务展示，不扩大考生入场与作答资格。`)
+          : '按本场排座、指定用户组与实际入场事实去重展示。'}
         actions={(
           <div className="flex flex-wrap items-center gap-2">
             {data ? (
-              <>
-                <Badge variant="outline">{`名单 ${data.totalCount} 人`}</Badge>
-                <Badge variant="soft" tone="info">{`已入场 ${data.enteredCount} 人`}</Badge>
-                {data.pausedCount > 0 ? (
-                  <Badge variant="soft" tone="danger">{`已暂停 ${data.pausedCount} 人`}</Badge>
-                ) : null}
-              </>
+              isTeamMode ? (
+                <Badge variant="outline">{`共 ${data.filteredCount} 队`}</Badge>
+              ) : (
+                <>
+                  <Badge variant="outline">{`名单 ${data.totalCount} 人`}</Badge>
+                  <Badge variant="soft" tone="info">{`已入场 ${data.enteredCount} 人`}</Badge>
+                  {data.pausedCount > 0 ? (
+                    <Badge variant="soft" tone="danger">{`已暂停 ${data.pausedCount} 人`}</Badge>
+                  ) : null}
+                </>
+              )
             ) : null}
             <Button
               type="button"
@@ -578,8 +808,8 @@ export function StudentsRosterView({
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-fg-subtle" aria-hidden="true" />
             <Input
               value={queryText}
-              aria-label="搜索考生"
-              placeholder="搜索姓名、学号、用户名、UID 或座位"
+              aria-label={isTeamMode ? '搜索队伍或队员' : '搜索考生'}
+              placeholder={isTeamMode ? '搜索队名、队号或队员姓名学号' : '搜索姓名、学号、用户名、UID 或座位'}
               className="pl-8"
               onChange={(event) => {
                 setQueryText(event.target.value);
@@ -595,33 +825,38 @@ export function StudentsRosterView({
                 options={groupOptions}
                 onValueChange={(next) => {
                   setGroupId(next);
+                  onGroupIdChange?.(next);
                   setPage(1);
                 }}
               />
             </div>
           ) : null}
-          <div className="w-full sm:w-40">
-            <SimpleSelect
-              ariaLabel="按作答状态筛选"
-              value={stage}
-              options={STAGE_OPTIONS}
-              onValueChange={(next) => {
-                setStage(next);
-                setPage(1);
-              }}
-            />
-          </div>
-          <div className="w-full sm:w-36">
-            <SimpleSelect
-              ariaLabel="按暂停状态筛选"
-              value={pausedFilter}
-              options={PAUSED_OPTIONS}
-              onValueChange={(next) => {
-                setPausedFilter(next);
-                setPage(1);
-              }}
-            />
-          </div>
+          {!isTeamMode ? (
+            <>
+              <div className="w-full sm:w-40">
+                <SimpleSelect
+                  ariaLabel="按作答状态筛选"
+                  value={stage}
+                  options={STAGE_OPTIONS}
+                  onValueChange={(next) => {
+                    setStage(next);
+                    setPage(1);
+                  }}
+                />
+              </div>
+              <div className="w-full sm:w-36">
+                <SimpleSelect
+                  ariaLabel="按暂停状态筛选"
+                  value={pausedFilter}
+                  options={PAUSED_OPTIONS}
+                  onValueChange={(next) => {
+                    setPausedFilter(next);
+                    setPage(1);
+                  }}
+                />
+              </div>
+            </>
+          ) : null}
           {hasActiveFilters ? (
             <Button type="button" size="sm" variant="ghost" onClick={resetFilters}>
               清空筛选
@@ -649,36 +884,59 @@ export function StudentsRosterView({
           </Alert>
         ) : (
           <>
-            <DataTable
-              columns={columns}
-              rows={data?.items ?? []}
-              rowKey={(row) => String(row.uid)}
-              loading={loading}
-              rowProps={(row) => ({
-                'data-uid': String(row.uid),
-                ...(selectedUid === row.uid ? { 'data-selected': 'true' } : {}),
-              })}
-              empty={(
-                <EmptyState
-                  compact
-                  icon={<Users />}
-                  title={hasActiveFilters ? '没有符合筛选条件的考生' : '本场暂无考生记录'}
-                  description={hasActiveFilters
-                    ? '调整搜索词或状态筛选条件后再试。'
-                    : data?.rosterSource === 'entered_only'
-                      ? '本场未发布排座也未限定用户组，考生进入候考或作答准备页后将自动出现在此名单中。'
-                      : '当前名单为空，待考生入场或发布排座后将在此显示。'}
-                  action={hasActiveFilters ? (
-                    <Button type="button" size="sm" variant="secondary" onClick={resetFilters}>
-                      清空筛选
-                    </Button>
-                  ) : undefined}
-                />
-              )}
-            />
+            {isTeamMode ? (
+              <DataTable
+                columns={teamColumns}
+                rows={data?.teamItems ?? []}
+                rowKey={(row) => row.teamId}
+                loading={loading}
+                rowProps={(row) => ({ 'data-team-id': row.teamId })}
+                empty={(
+                  <EmptyState
+                    compact
+                    icon={<Users />}
+                    title={hasActiveFilters ? '没有符合筛选条件的队伍' : '暂无匹配的队伍记录'}
+                    description={hasActiveFilters ? '调整搜索词或用户组筛选条件后再试。' : '当前范围内没有满足该题条件的队伍。'}
+                    action={hasActiveFilters ? (
+                      <Button type="button" size="sm" variant="secondary" onClick={resetFilters}>
+                        清空筛选
+                      </Button>
+                    ) : undefined}
+                  />
+                )}
+              />
+            ) : (
+              <DataTable
+                columns={columns}
+                rows={data?.items ?? []}
+                rowKey={(row) => String(row.uid)}
+                loading={loading}
+                rowProps={(row) => ({
+                  'data-uid': String(row.uid),
+                  ...(selectedUid === row.uid ? { 'data-selected': 'true' } : {}),
+                })}
+                empty={(
+                  <EmptyState
+                    compact
+                    icon={<Users />}
+                    title={hasActiveFilters || effectiveProblemFilter ? '没有符合筛选条件的考生' : '本场暂无考生记录'}
+                    description={hasActiveFilters || effectiveProblemFilter
+                      ? '调整搜索词、用户组或题目筛选条件后再试。'
+                      : data?.rosterSource === 'entered_only'
+                        ? '本场未发布排座也未限定用户组，考生进入候考或作答准备页后将自动出现在此名单中。'
+                        : '当前名单为空，待考生入场或发布排座后将在此显示。'}
+                    action={hasActiveFilters ? (
+                      <Button type="button" size="sm" variant="secondary" onClick={resetFilters}>
+                        清空筛选
+                      </Button>
+                    ) : undefined}
+                  />
+                )}
+              />
+            )}
             {data && data.totalPages > 1 ? (
               <div className="mt-4 flex items-center justify-between gap-3 border-t border-line-subtle pt-3 text-sm text-fg-subtle">
-                <span className="tabular">{`共 ${data.filteredCount} 人 · 第 ${data.page} / ${data.totalPages} 页`}</span>
+                <span className="tabular">{`共 ${data.filteredCount} ${unitNoun} · 第 ${data.page} / ${data.totalPages} 页`}</span>
                 <div className="flex items-center gap-2">
                   <Button
                     type="button"

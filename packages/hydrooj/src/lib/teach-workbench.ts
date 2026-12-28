@@ -576,10 +576,21 @@ async function paperProblems(
     });
 }
 
-interface AttemptFacts {
+export interface AttemptFacts {
     submitted: boolean;
     accepted: Set<number>;
     attempted: Set<number>;
+    hasUnattributedLegacy?: boolean;
+}
+
+export type ProblemParticipantUnit =
+    | { kind: 'user'; uid: number; facts: AttemptFacts }
+    | { kind: 'team'; teamId: string; facts: AttemptFacts };
+
+export interface ProblemParticipantBucket {
+    docId: number;
+    accepted: ProblemParticipantUnit[];
+    attempted: ProblemParticipantUnit[];
 }
 
 interface PersonFacts extends AttemptFacts {
@@ -619,17 +630,77 @@ function readJournal(raw: unknown, examJournal = false): Array<{ pid: number; st
     });
 }
 
+function isExcludedSubmissionStatus(status: number): boolean {
+    return status === STATUS.STATUS_CANCELED || status === STATUS.STATUS_IGNORED;
+}
+
 function factsFromJournal(journal: Array<{ pid: number; status: number }> | null, targetPids: ReadonlySet<number>): AttemptFacts {
     const accepted = new Set<number>();
     const attempted = new Set<number>();
+    let submitted = false;
+    let hasUnattributedLegacy = false;
     if (!journal?.length) return { submitted: false, accepted, attempted };
     for (const entry of journal) {
+        if (isExcludedSubmissionStatus(entry.status)) continue;
+        submitted = true;
+        if (entry.pid === 0) {
+            hasUnattributedLegacy = true;
+            continue;
+        }
         if (targetPids.has(entry.pid)) {
             attempted.add(entry.pid);
             if (entry.status === STATUS.STATUS_ACCEPTED) accepted.add(entry.pid);
         }
     }
-    return { submitted: true, accepted, attempted };
+    return {
+        submitted,
+        accepted,
+        attempted,
+        ...(hasUnattributedLegacy ? { hasUnattributedLegacy: true } : {}),
+    };
+}
+
+function mergeConfiguredDetailFacts(
+    attempt: AttemptFacts,
+    rawDetail: unknown,
+    targetPids: ReadonlySet<number>,
+): void {
+    if (rawDetail == null) return;
+    if (!isRecord(rawDetail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
+    for (const detail of Object.values(rawDetail)) {
+        if (!isRecord(detail) || !positiveInt(detail.pid) || typeof detail.status !== 'number') {
+            invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
+        }
+        if (detail.acceptedAt == null && detail.rid == null) continue;
+        if (isExcludedSubmissionStatus(detail.status)) continue;
+        attempt.submitted = true;
+        if (targetPids.has(detail.pid)) {
+            attempt.attempted.add(detail.pid);
+            if (detail.status === STATUS.STATUS_ACCEPTED) attempt.accepted.add(detail.pid);
+        }
+    }
+}
+
+export function extractContestAttemptFacts(
+    raw: Record<string, unknown>,
+    options: { configured: boolean; examJournal: boolean; targetPids: ReadonlySet<number> },
+): AttemptFacts {
+    const attempt = factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
+    if (options.configured) {
+        mergeConfiguredDetailFacts(attempt, raw.detail, options.targetPids);
+    }
+    return attempt;
+}
+
+export function extractTeamAttemptFacts(
+    raw: Record<string, unknown>,
+    options: { configured: boolean; targetPids: ReadonlySet<number> },
+): AttemptFacts {
+    const attempt = factsFromJournal(readJournal(raw.journal, false), options.targetPids);
+    if (options.configured) {
+        mergeConfiguredDetailFacts(attempt, raw.detail, options.targetPids);
+    }
+    return attempt;
 }
 
 interface StreamableCursor {
@@ -670,21 +741,12 @@ function collectContestPersonRow(
         if (readOptionalDate(raw.setRoundClosedAt, 'setRoundClosedAt')) facts.finalized = true;
     }
     if (options.needSubmissions) {
-        const attempt = factsFromJournal(readJournal(raw.journal, options.examJournal), options.targetPids);
-        if (options.configured && raw.detail != null) {
-            if (!isRecord(raw.detail)) invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
-            for (const detail of Object.values(raw.detail)) {
-                if (!isRecord(detail) || !positiveInt(detail.pid) || typeof detail.status !== 'number') {
-                    invalid('detail', localizedErrorText`题目集的成绩明细无效。`);
-                }
-                if (detail.acceptedAt == null && detail.rid == null) continue;
-                attempt.submitted = true;
-                if (options.targetPids.has(detail.pid)) {
-                    attempt.attempted.add(detail.pid);
-                    if (detail.status === STATUS.STATUS_ACCEPTED) attempt.accepted.add(detail.pid);
-                }
-            }
-        }
+        const attempt = extractContestAttemptFacts(raw, {
+            configured: options.configured,
+            examJournal: options.examJournal,
+            targetPids: options.targetPids,
+        });
+        if (attempt.hasUnattributedLegacy) facts.hasUnattributedLegacy = true;
         if (attempt.submitted) {
             facts.submitted = true;
             for (const pid of attempt.attempted) facts.attempted.add(pid);
@@ -736,22 +798,45 @@ function countWhere(people: Map<number, PersonFacts>, pick: (facts: PersonFacts)
     return count;
 }
 
-function problemStatsFor(pids: readonly number[], units: Iterable<AttemptFacts>): TeachProblemStat[] {
-    const acceptedCounts = new Map<number, number>();
-    const attemptedCounts = new Map<number, number>();
-    for (const facts of units) {
-        for (const pid of facts.attempted) attemptedCounts.set(pid, (attemptedCounts.get(pid) ?? 0) + 1);
-        for (const pid of facts.accepted) acceptedCounts.set(pid, (acceptedCounts.get(pid) ?? 0) + 1);
-    }
-    const seen = new Set<number>();
-    const stats: TeachProblemStat[] = [];
+export function problemParticipantsFor(
+    pids: readonly number[],
+    units: Iterable<ProblemParticipantUnit>,
+): Map<number, ProblemParticipantBucket> {
+    const buckets = new Map<number, ProblemParticipantBucket>();
     for (const docId of pids) {
-        if (seen.has(docId)) continue;
-        seen.add(docId);
+        if (!buckets.has(docId)) {
+            buckets.set(docId, { docId, accepted: [], attempted: [] });
+        }
+    }
+    const seenUnits = new Set<string>();
+    for (const unit of units) {
+        const key = unit.kind === 'user' ? `u:${unit.uid}` : `t:${unit.teamId}`;
+        if (seenUnits.has(key)) continue;
+        seenUnits.add(key);
+        for (const pid of unit.facts.attempted) {
+            buckets.get(pid)?.attempted.push(unit);
+        }
+        for (const pid of unit.facts.accepted) {
+            buckets.get(pid)?.accepted.push(unit);
+        }
+    }
+    return buckets;
+}
+
+export function problemStatsFor(pids: readonly number[], units: Iterable<AttemptFacts>): TeachProblemStat[] {
+    let syntheticIndex = 0;
+    const wrapped: ProblemParticipantUnit[] = [];
+    for (const facts of units) {
+        syntheticIndex += 1;
+        wrapped.push({ kind: 'user', uid: syntheticIndex, facts });
+    }
+    const buckets = problemParticipantsFor(pids, wrapped);
+    const stats: TeachProblemStat[] = [];
+    for (const bucket of buckets.values()) {
         stats.push({
-            docId,
-            accepted: acceptedCounts.get(docId) ?? 0,
-            attempted: attemptedCounts.get(docId) ?? 0,
+            docId: bucket.docId,
+            accepted: bucket.accepted.length,
+            attempted: bucket.attempted.length,
         });
     }
     return stats;
@@ -818,10 +903,17 @@ async function statsFor(
             collectContestPersonRow(people, raw, options);
         }),
         // A team journal contributes one counter, independent of the number of members.
-        needSubmissions && participationMode === 'team' && readRows(teamStatusColl.find({ domainId, contestId: id }).project({ journal: 1 }), (raw) => {
-            if (!isRecord(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
-            teamFacts.push(factsFromJournal(readJournal(raw.journal), targetPids));
-        }),
+        needSubmissions && participationMode === 'team' && readRows(
+            teamStatusColl.find({ domainId, contestId: id }).project({
+                teamId: 1,
+                journal: 1,
+                ...(configured ? { detail: 1 } : {}),
+            }),
+            (raw) => {
+                if (!isRecord(raw)) invalid('journal', localizedErrorText`提交记录无效。`);
+                teamFacts.push(extractTeamAttemptFacts(raw, { configured, targetPids }));
+            },
+        ),
         canReadSubmissionCounts ? record.coll.countDocuments({ domainId, contest: id }) : Promise.resolve(null),
     ]);
     if (statsError) return { stats: null, statsError };

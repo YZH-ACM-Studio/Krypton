@@ -28,7 +28,11 @@ import { Stat } from '@/components/ui/display';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { effectiveTeachCapabilities, type TeachAudienceSummary, type TeachContainerSummary, type TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperSummary } from '../paper';
-import { OverviewPassRates } from './overview-pass-rates';
+import {
+  OverviewPassRates,
+  type PassRateProblemSelection,
+  type PassRateViewState,
+} from './overview-pass-rates';
 
 const MISSING = '\u2014';
 const SUMMARY_PREFIX_SEP = ' \u00B7 ';
@@ -55,6 +59,9 @@ export interface ReadinessItem {
 interface TeachTabProps {
   payload: TeachWorkbenchPayload;
   onNavigateTab: (tab: TeachTab) => void;
+  passRateViewState?: PassRateViewState;
+  onPassRateViewStateChange?: (state: PassRateViewState) => void;
+  onSelectProblemStat?: (selection: PassRateProblemSelection) => void;
 }
 
 interface StatEntry {
@@ -414,9 +421,16 @@ function OverviewStatsPanel({
   );
 }
 
-export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
+export function OverviewTab({
+  payload,
+  onNavigateTab,
+  passRateViewState,
+  onPassRateViewStateChange,
+  onSelectProblemStat,
+}: TeachTabProps) {
   const bootstrap = useBootstrap();
   const caps = effectiveTeachCapabilities(payload.capabilities);
+  const canDrillToRoster = caps.canViewGrades && caps.canViewRoster && payload.container.type !== 'practice';
   const readiness = useMemo(() => readinessItems(payload), [payload]);
   const targets = useMemo(() => quickTargets(payload), [payload]);
   const info = useMemo(() => infoItems(payload.container, bootstrap.locale), [payload.container, bootstrap.locale]);
@@ -457,7 +471,13 @@ export function OverviewTab({ payload, onNavigateTab }: TeachTabProps) {
           </ul>
         </Panel>
         <OverviewStatsPanel payload={payload} generatedAt={bootstrap.generatedAt} />
-        <OverviewPassRates payload={payload} onNavigateTab={onNavigateTab} />
+        <OverviewPassRates
+          payload={payload}
+          onNavigateTab={onNavigateTab}
+          initialViewState={passRateViewState}
+          onViewStateChange={onPassRateViewStateChange}
+          onSelectProblemStat={canDrillToRoster ? onSelectProblemStat : undefined}
+        />
       </div>
       <aside className="flex flex-col gap-4">
         <Panel title="快捷入口">

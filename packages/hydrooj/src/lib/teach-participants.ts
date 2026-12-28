@@ -524,9 +524,47 @@ export interface TeachExamRosterItem {
     startedAt: string | null;
     baseDeadlineAt: string | null;
     effectiveDeadlineAt: string | null;
+    /** Present ONLY on problem-filtered roster queries (requires canViewGrades && canViewRoster). */
+    problemOutcome?: 'accepted' | 'attempted';
+}
+
+export interface TeachExamRosterTeamMember {
+    uid: number;
+    uname: string;
+    studentId: string;
+    realName: string;
+    isCaptain: boolean;
+}
+
+export interface TeachExamRosterTeamItem {
+    teamId: string;
+    name: string;
+    active: boolean;
+    inExpectedRoster: boolean;
+    memberCount: number;
+    members: TeachExamRosterTeamMember[];
+    groupIds: string[];
+    problemOutcome: 'accepted' | 'attempted';
+}
+
+export interface TeachExamRosterDetailUnavailable {
+    code: 'invalid_status' | 'incomplete_legacy_history' | 'legacy_unattributed_submissions';
+    message: string;
+}
+
+export interface TeachExamRosterProblemSummary {
+    pid: number;
+    outcome: 'accepted' | 'attempted';
+    acceptedCount: number;
+    attemptedCount: number;
+    totalAcceptedCount: number;
+    totalAttemptedCount: number;
+    matchedCount: number;
+    detailUnavailable: TeachExamRosterDetailUnavailable | null;
 }
 
 export interface TeachExamRosterPayload {
+    participationMode: ContestParticipationMode;
     rosterSource: TeachExamRosterSource;
     seatPlanMeta: {
         eventId: string;
@@ -548,7 +586,9 @@ export interface TeachExamRosterPayload {
     groups: Array<{ id: string; name: string }>;
     canManageExamAnswers: boolean;
     canEditContent: boolean;
+    problemSummary: TeachExamRosterProblemSummary | null;
     items: TeachExamRosterItem[];
+    teamItems: TeachExamRosterTeamItem[];
 }
 
 export interface TeachExamRosterQuery {
@@ -558,6 +598,8 @@ export interface TeachExamRosterQuery {
     paused?: string;
     page?: number | string;
     pageSize?: number | string;
+    pid?: number | string;
+    problemStatus?: string;
 }
 
 export interface TeachExamRosterDeps {
@@ -572,6 +614,12 @@ export interface TeachExamRosterDeps {
         uids?: readonly number[],
     ) => Promise<Map<number, import('../model/exam-control').ParticipantControlView>>;
     listRounds?: (domainId: string, tid: ObjectId) => Promise<import('../model/set-round').RoundDoc[]>;
+    listContestStatusRows?: (domainId: string, tid: ObjectId, configured: boolean) => Promise<Record<string, unknown>[]>;
+    listTeamStatusRows?: (domainId: string, tid: ObjectId, configured: boolean) => Promise<Record<string, unknown>[]>;
+    listContestTeams?: (
+        domainId: string,
+        tid: ObjectId,
+    ) => Promise<Array<Pick<import('../model/contest-team').ContestTeamDoc, 'teamId' | 'name' | 'captainUid' | 'memberUids' | 'active'>>>;
 }
 
 const EXAM_ROSTER_STATUS_PROJECTION = {
@@ -584,6 +632,112 @@ const EXAM_ROSTER_STATUS_PROJECTION = {
     effectiveDeadlineAt: 1,
     journal: 1,
 } as const;
+
+const PROBLEM_FILTER_STATUS_PROJECTION = {
+    ...EXAM_ROSTER_STATUS_PROJECTION,
+    setRoundId: 1,
+    setRoundClosedAt: 1,
+    detail: 1,
+} as const;
+
+const INCOMPLETE_LEGACY_MESSAGE = '该题集包含历史迁移缺失或已锁定的作答记录，无法按单题完整实证匹配全部名单，已保留可核实的统计数字。';
+const UNATTRIBUTED_LEGACY_MESSAGE = '该旧版考试存在未记录题号的历史提交，按单题筛选无法归属这些记录，已保留可核实的统计数字。';
+
+function hasNonEmptyQueryValue(value: unknown): boolean {
+    if (value === undefined || value === null) return false;
+    return String(value).trim().length > 0;
+}
+
+function parseProblemFilterQuery(
+    query: TeachExamRosterQuery,
+    tdoc: Tdoc,
+): { pid: number; outcome: 'accepted' | 'attempted'; targetPids: Set<number> } {
+    const rawPid = query.pid;
+    const pidText = typeof rawPid === 'number' ? String(rawPid) : typeof rawPid === 'string' ? rawPid.trim() : '';
+    const pid = /^\d+$/.test(pidText) ? Number(pidText) : Number.NaN;
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+        throw new ValidationError('pid', null, localizedErrorText`题目编号参数无效。`);
+    }
+    const statusText = typeof query.problemStatus === 'string' ? query.problemStatus.trim() : '';
+    if (statusText !== 'accepted' && statusText !== 'attempted') {
+        throw new ValidationError('problemStatus', null, localizedErrorText`题目状态筛选参数无效。`);
+    }
+    const containerPids = Array.isArray(tdoc.pids)
+        ? tdoc.pids.filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+        : [];
+    const targetPids = new Set(containerPids);
+    if (!targetPids.has(pid)) {
+        throw new ValidationError('pid', null, localizedErrorText`该题目不属于当前题目集，无法按此题筛选名单。`);
+    }
+    return { pid, outcome: statusText, targetPids };
+}
+
+async function loadProblemFilterStatusRowsDefault(
+    domainId: string,
+    tid: ObjectId,
+    configured: boolean,
+): Promise<Record<string, unknown>[]> {
+    let cursor = document.getMultiStatus(domainId, document.TYPE_CONTEST, { docId: tid, uid: { $gt: 0 } }) as unknown as StatusCursorLike;
+    if (typeof cursor.project === 'function') {
+        cursor = cursor.project(configured ? { ...PROBLEM_FILTER_STATUS_PROJECTION } : { ...EXAM_ROSTER_STATUS_PROJECTION });
+    }
+    const rows: unknown = await cursor.toArray();
+    if (!Array.isArray(rows)) invalidParticipants();
+    return rows.map((row) => {
+        if (!isRecord(row)) invalidParticipants();
+        return row;
+    });
+}
+
+async function loadTeamStatusRowsDefault(
+    domainId: string,
+    tid: ObjectId,
+    configured: boolean,
+): Promise<Record<string, unknown>[]> {
+    const { coll: teamStatusColl } = require('../model/contest-team-status') as typeof import('../model/contest-team-status');
+    let cursor = teamStatusColl.find({ domainId, contestId: tid }) as unknown as StatusCursorLike;
+    if (typeof cursor.project === 'function') {
+        cursor = cursor.project(configured ? { teamId: 1, journal: 1, detail: 1 } : { teamId: 1, journal: 1 });
+    }
+    const rows: unknown = await cursor.toArray();
+    if (!Array.isArray(rows)) invalidParticipants();
+    return rows.map((row) => {
+        if (!isRecord(row)) invalidParticipants();
+        return row;
+    });
+}
+
+async function loadContestTeamsDefault(
+    domainId: string,
+    tid: ObjectId,
+): Promise<Array<Pick<import('../model/contest-team').ContestTeamDoc, 'teamId' | 'name' | 'captainUid' | 'memberUids' | 'active'>>> {
+    const { coll: contestTeamColl } = require('../model/contest-team') as typeof import('../model/contest-team');
+    let cursor = contestTeamColl.find({ domainId, contestId: tid }) as unknown as StatusCursorLike;
+    if (typeof cursor.project === 'function') {
+        cursor = cursor.project({ teamId: 1, name: 1, captainUid: 1, memberUids: 1, active: 1 });
+    }
+    const rows: unknown = await cursor.toArray();
+    if (!Array.isArray(rows)) invalidParticipants();
+    return rows as Array<Pick<import('../model/contest-team').ContestTeamDoc, 'teamId' | 'name' | 'captainUid' | 'memberUids' | 'active'>>;
+}
+
+function hasIncompleteLegacyRounds(rounds: readonly import('../model/set-round').RoundDoc[]): boolean {
+    return rounds.some((round) => Boolean(round.legacy && (round.legacy.incompleteHistory || round.legacy.missingRounds > 0)));
+}
+
+function formatStatusValidationReason(error: ValidationError): string {
+    const [field, , reason]: unknown[] = error.params;
+    if (typeof field !== 'string' || typeof reason !== 'string') return '参与记录或提交明细无效，无法按题还原名单。';
+    if (field === 'startAt') return '学生的开卷时间无效。';
+    if (field === 'paperFinalizedAt' || field === 'setRoundClosedAt') return '学生的交卷时间无效。';
+    return reason;
+}
+
+function compareTeamItems(left: TeachExamRosterTeamItem, right: TeachExamRosterTeamItem): number {
+    const byName = left.name.localeCompare(right.name, 'zh-CN');
+    if (byName !== 0) return byName;
+    return left.teamId < right.teamId ? -1 : left.teamId > right.teamId ? 1 : 0;
+}
 
 const VALID_STAGE_FILTERS = new Set([
     'all',
@@ -699,7 +853,15 @@ export async function loadTeachExamRoster(
         throw new ValidationError('type', null, localizedErrorText`练习不包含本场考生名单。`);
     }
     const { doc, access } = await assertTeachView(domainId, actor, parsed, id);
-    if (!access.canManageExamAnswers && !access.canViewRoster && !access.canEditContent) {
+    const hasProblemQuery = hasNonEmptyQueryValue(query.pid) || hasNonEmptyQueryValue(query.problemStatus);
+    if (hasProblemQuery) {
+        if (!access.canViewGrades || !access.canViewRoster) {
+            throw localizeError(
+                new PermissionError(),
+                '按题查看学生名单需要同时具备本场成绩和花名册查看权限。',
+            );
+        }
+    } else if (!access.canManageExamAnswers && !access.canViewRoster && !access.canEditContent) {
         throw localizeError(new PermissionError(), '你没有查看本场考生名单的权限。');
     }
 
@@ -717,6 +879,8 @@ export async function loadTeachExamRoster(
     const pageSize = parseRosterPage(query.pageSize, 50, 200, 'pageSize');
 
     const tdoc = doc as Tdoc;
+    const participationMode = getParticipationMode(tdoc);
+    const problemFilter = hasProblemQuery ? parseProblemFilterQuery(query, tdoc) : null;
     const now = deps.now ?? new Date();
     const config = storedSetConfigOrNull(tdoc);
     const contestEndAt = contestFormalEndOrNull(tdoc);
@@ -733,12 +897,250 @@ export async function loadTeachExamRoster(
         });
     const listRounds = deps.listRounds ?? loadContestRoundsDefault;
 
-    const [seatRoster, controls, roundDocs, legacyStatuses] = await Promise.all([
+    if (problemFilter && participationMode === 'team') {
+        const workbench = require('./teach-workbench') as typeof import('./teach-workbench');
+        const listTeamStatuses = deps.listTeamStatusRows ?? loadTeamStatusRowsDefault;
+        const listTeams = deps.listContestTeams ?? loadContestTeamsDefault;
+        const [teamStatusRows, teamDocs, roundDocs] = await Promise.all([
+            listTeamStatuses(domainId, id, config !== null),
+            listTeams(domainId, id),
+            config ? listRounds(domainId, id) : Promise.resolve([]),
+        ]);
+
+        let detailUnavailable: TeachExamRosterDetailUnavailable | null = null;
+        const factsByTeamId = new Map<string, import('./teach-workbench').AttemptFacts>();
+        for (const row of teamStatusRows) {
+            try {
+                const rawTeamId = row.teamId;
+                const teamIdHex = rawTeamId instanceof ObjectId
+                    ? rawTeamId.toHexString()
+                    : typeof rawTeamId === 'string' && rawTeamId.trim()
+                        ? rawTeamId.trim()
+                        : null;
+                if (!teamIdHex) {
+                    throw new ValidationError('teamId', null, localizedErrorText`队伍记录缺少队伍标识。`);
+                }
+                const attempt = workbench.extractTeamAttemptFacts(row, {
+                    configured: config !== null,
+                    targetPids: problemFilter.targetPids,
+                });
+                const existing = factsByTeamId.get(teamIdHex);
+                if (existing) {
+                    if (attempt.submitted) existing.submitted = true;
+                    for (const pid of attempt.attempted) existing.attempted.add(pid);
+                    for (const pid of attempt.accepted) existing.accepted.add(pid);
+                } else {
+                    factsByTeamId.set(teamIdHex, attempt);
+                }
+            } catch (error) {
+                if (!(error instanceof ValidationError)) throw error;
+                detailUnavailable ??= { code: 'invalid_status', message: formatStatusValidationReason(error) };
+            }
+        }
+        if (!detailUnavailable && config && hasIncompleteLegacyRounds(roundDocs)) {
+            detailUnavailable = { code: 'incomplete_legacy_history', message: INCOMPLETE_LEGACY_MESSAGE };
+        }
+
+        const teamUnits: import('./teach-workbench').ProblemParticipantUnit[] = [];
+        for (const [teamIdHex, facts] of factsByTeamId.entries()) {
+            teamUnits.push({ kind: 'team', teamId: teamIdHex, facts });
+        }
+        const bucket = workbench.problemParticipantsFor([problemFilter.pid], teamUnits).get(problemFilter.pid);
+        const acceptedTeamIds = new Set(
+            (bucket?.accepted ?? []).map((unit) => (unit.kind === 'team' ? unit.teamId : '')).filter(Boolean),
+        );
+        const attemptedTeamIds = new Set(
+            (bucket?.attempted ?? []).map((unit) => (unit.kind === 'team' ? unit.teamId : '')).filter(Boolean),
+        );
+
+        const teamById = new Map<string, (typeof teamDocs)[number]>();
+        for (const team of teamDocs) {
+            const hex = team.teamId instanceof ObjectId ? team.teamId.toHexString() : String(team.teamId);
+            teamById.set(hex, team);
+        }
+
+        const memberUidSet = new Set<number>();
+        for (const teamIdHex of attemptedTeamIds) {
+            const team = teamById.get(teamIdHex);
+            if (!team) continue;
+            for (const uid of team.memberUids) {
+                if (Number.isSafeInteger(uid) && uid > 0) memberUidSet.add(uid);
+            }
+        }
+        const memberUids = [...memberUidSet];
+        const directory = studentDirectory();
+        const [unames, students, listedGroups] = await Promise.all([
+            memberUids.length ? loadUnames(domainId, memberUids) : Promise.resolve(new Map<number, string>()),
+            memberUids.length ? directory.findStudentsByUserIds(domainId, memberUids) : Promise.resolve({} as Record<string, StudentDirectoryStudent>),
+            memberUids.length ? directory.listUserGroups(domainId) : Promise.resolve([] as StudentDirectoryGroup[]),
+        ]);
+        const activeGroups = activeGroupNames(listedGroups);
+
+        const allAttemptedTeams: TeachExamRosterTeamItem[] = [...attemptedTeamIds].map((teamIdHex) => {
+            const docRow = teamById.get(teamIdHex);
+            const rawMemberUids = docRow ? docRow.memberUids.filter((uid) => Number.isSafeInteger(uid) && uid > 0) : [];
+            const teamGroupIds = new Set<string>();
+            const members: TeachExamRosterTeamMember[] = rawMemberUids.map((uid) => {
+                const identity = readStudent(students[String(uid)], activeGroups);
+                for (const gid of identity.groupIds) teamGroupIds.add(gid);
+                return {
+                    uid,
+                    uname: unames.get(uid) ?? `uid:${uid}`,
+                    studentId: identity.studentId,
+                    realName: identity.realName,
+                    isCaptain: docRow ? docRow.captainUid === uid : false,
+                };
+            });
+            return {
+                teamId: teamIdHex,
+                name: docRow?.name || `未找到队伍（${teamIdHex.slice(-6)}）`,
+                active: docRow?.active === true,
+                inExpectedRoster: docRow?.active === true,
+                memberCount: members.length,
+                members,
+                groupIds: [...teamGroupIds],
+                problemOutcome: acceptedTeamIds.has(teamIdHex) ? 'accepted' : 'attempted',
+            };
+        });
+        allAttemptedTeams.sort(compareTeamItems);
+
+        const referencedGroups = new Map<string, string>();
+        for (const team of allAttemptedTeams) {
+            for (const gid of team.groupIds) {
+                const name = activeGroups.get(gid);
+                if (name !== undefined) referencedGroups.set(gid, name);
+            }
+        }
+        const groups = [...referencedGroups.entries()].map(([gid, name]) => ({ id: gid, name })).sort(compareGroups);
+
+        const scopedAttempted = groupFilter
+            ? allAttemptedTeams.filter((team) => team.groupIds.includes(groupFilter))
+            : allAttemptedTeams;
+        const scopedAccepted = scopedAttempted.filter((team) => team.problemOutcome === 'accepted');
+        const scopedByOutcome = problemFilter.outcome === 'accepted' ? scopedAccepted : scopedAttempted;
+
+        const invalidData = detailUnavailable?.code === 'invalid_status';
+        const filteredTeams = invalidData ? [] : scopedByOutcome.filter((team) => {
+            if (!keyword) return true;
+            const fields = [
+                team.name,
+                team.teamId,
+                ...team.members.flatMap((member) => [String(member.uid), member.uname, member.realName, member.studentId]),
+            ];
+            return fields.some((field) => field.toLowerCase().includes(keyword));
+        });
+
+        const filteredCount = filteredTeams.length;
+        const totalPages = Math.max(1, Math.ceil(filteredCount / pageSize));
+        const safePage = Math.min(page, totalPages);
+        const start = (safePage - 1) * pageSize;
+        const pagedTeams = filteredTeams.slice(start, start + pageSize);
+
+        logger.info(
+            'teach exam problem roster domain=%s container=%s actor=%d mode=team pid=%d outcome=%s matched=%d filtered=%d page=%d',
+            domainId,
+            id.toHexString(),
+            actor._id,
+            problemFilter.pid,
+            problemFilter.outcome,
+            scopedByOutcome.length,
+            filteredCount,
+            safePage,
+        );
+
+        return {
+            participationMode: 'team',
+            rosterSource: 'entered_only',
+            seatPlanMeta: null,
+            warning: null,
+            warningMessage: null,
+            serverNow: now.toISOString(),
+            contestEndAt: contestEndAt ? contestEndAt.toISOString() : null,
+            totalCount: scopedByOutcome.length,
+            enteredCount: scopedByOutcome.length,
+            pausedCount: 0,
+            filteredCount,
+            page: safePage,
+            pageSize,
+            totalPages,
+            groups,
+            canManageExamAnswers: access.canManageExamAnswers,
+            canEditContent: access.canEditContent,
+            problemSummary: {
+                pid: problemFilter.pid,
+                outcome: problemFilter.outcome,
+                acceptedCount: invalidData ? 0 : scopedAccepted.length,
+                attemptedCount: invalidData ? 0 : scopedAttempted.length,
+                totalAcceptedCount: invalidData ? 0 : acceptedTeamIds.size,
+                totalAttemptedCount: invalidData ? 0 : attemptedTeamIds.size,
+                matchedCount: invalidData ? 0 : scopedByOutcome.length,
+                detailUnavailable,
+            },
+            items: [],
+            teamItems: pagedTeams,
+        };
+    }
+
+    const listProblemStatuses = deps.listContestStatusRows ?? loadProblemFilterStatusRowsDefault;
+    const [seatRoster, controls, roundDocs, legacyStatuses, problemStatusRows] = await Promise.all([
         resolveSeatRoster(domainId, id),
         listControls(domainId, id),
         config ? listRounds(domainId, id) : Promise.resolve([]),
         config ? Promise.resolve(new Map<number, Record<string, unknown>>()) : loadLegacyRosterStatusRows(domainId, id),
+        problemFilter ? listProblemStatuses(domainId, id, config !== null) : Promise.resolve([] as Record<string, unknown>[]),
     ]);
+
+    let problemDetailUnavailable: TeachExamRosterDetailUnavailable | null = null;
+    const matchedAcceptedUids = new Set<number>();
+    const matchedAttemptedUids = new Set<number>();
+
+    if (problemFilter) {
+        const workbench = require('./teach-workbench') as typeof import('./teach-workbench');
+        const factsByUid = new Map<number, import('./teach-workbench').AttemptFacts>();
+        let hasUnattributedLegacy = false;
+        const examJournal = tdoc.rule === 'exam';
+        for (const row of problemStatusRows) {
+            try {
+                if (row.uid === 0) continue;
+                const uid = readUid(row);
+                if (uid <= 0) continue;
+                const attempt = workbench.extractContestAttemptFacts(row, {
+                    configured: config !== null,
+                    examJournal,
+                    targetPids: problemFilter.targetPids,
+                });
+                if (attempt.hasUnattributedLegacy) hasUnattributedLegacy = true;
+                const existing = factsByUid.get(uid);
+                if (existing) {
+                    if (attempt.submitted) existing.submitted = true;
+                    for (const pid of attempt.attempted) existing.attempted.add(pid);
+                    for (const pid of attempt.accepted) existing.accepted.add(pid);
+                } else {
+                    factsByUid.set(uid, attempt);
+                }
+            } catch (error) {
+                if (!(error instanceof ValidationError)) throw error;
+                problemDetailUnavailable ??= { code: 'invalid_status', message: formatStatusValidationReason(error) };
+            }
+        }
+        if (!problemDetailUnavailable && config && hasIncompleteLegacyRounds(roundDocs)) {
+            problemDetailUnavailable = { code: 'incomplete_legacy_history', message: INCOMPLETE_LEGACY_MESSAGE };
+        } else if (!problemDetailUnavailable && hasUnattributedLegacy) {
+            problemDetailUnavailable = { code: 'legacy_unattributed_submissions', message: UNATTRIBUTED_LEGACY_MESSAGE };
+        }
+
+        const userUnits: import('./teach-workbench').ProblemParticipantUnit[] = [];
+        for (const [uid, facts] of factsByUid.entries()) {
+            userUnits.push({ kind: 'user', uid, facts });
+        }
+        const bucket = workbench.problemParticipantsFor([problemFilter.pid], userUnits).get(problemFilter.pid);
+        for (const unit of bucket?.accepted ?? []) {
+            if (unit.kind === 'user') matchedAcceptedUids.add(unit.uid);
+        }
+        for (const unit of bucket?.attempted ?? []) {
+            if (unit.kind === 'user') matchedAttemptedUids.add(unit.uid);
+        }
+    }
 
     const groupIds = audienceGroupIds(doc, parsed);
     const expectedUids = new Set<number>();
@@ -804,7 +1206,7 @@ export async function loadTeachExamRoster(
         if (hasLegacyFormalProgress(tdoc, status)) actualEnteredUids.add(uid);
     }
 
-    const allUids = [...new Set<number>([...expectedUids, ...actualEnteredUids])];
+    const allUids = [...new Set<number>([...expectedUids, ...actualEnteredUids, ...matchedAttemptedUids])];
     const directory = studentDirectory();
     const fullGroupVisibility = access.canViewRoster || access.canEditContent;
     const shouldLoadGroups = fullGroupVisibility ? (allUids.length > 0 || groupIds.length > 0) : groupIds.length > 0;
@@ -964,6 +1366,9 @@ export async function loadTeachExamRoster(
             startedAt: startedAt ? startedAt.toISOString() : null,
             baseDeadlineAt: baseDeadline ? baseDeadline.toISOString() : null,
             effectiveDeadlineAt: effectiveDeadline ? effectiveDeadline.toISOString() : null,
+            ...(problemFilter && matchedAttemptedUids.has(uid)
+                ? { problemOutcome: matchedAcceptedUids.has(uid) ? 'accepted' as const : 'attempted' as const }
+                : {}),
         };
     });
 
@@ -987,7 +1392,33 @@ export async function loadTeachExamRoster(
     }
     const groups = [...referencedGroups.entries()].map(([gid, name]) => ({ id: gid, name })).sort(compareGroups);
 
-    const filtered = allItems.filter((item) => {
+    const invalidProblemData = problemDetailUnavailable?.code === 'invalid_status';
+    let problemSummary: TeachExamRosterProblemSummary | null = null;
+    if (problemFilter) {
+        const attemptedInScope = invalidProblemData
+            ? []
+            : allItems.filter((item) => matchedAttemptedUids.has(item.uid) && (!groupFilter || item.groupIds.includes(groupFilter)));
+        const acceptedInScope = attemptedInScope.filter((item) => matchedAcceptedUids.has(item.uid));
+        problemSummary = {
+            pid: problemFilter.pid,
+            outcome: problemFilter.outcome,
+            acceptedCount: acceptedInScope.length,
+            attemptedCount: attemptedInScope.length,
+            totalAcceptedCount: invalidProblemData ? 0 : matchedAcceptedUids.size,
+            totalAttemptedCount: invalidProblemData ? 0 : matchedAttemptedUids.size,
+            matchedCount: problemFilter.outcome === 'accepted' ? acceptedInScope.length : attemptedInScope.length,
+            detailUnavailable: problemDetailUnavailable,
+        };
+    }
+
+    const filtered = invalidProblemData ? [] : allItems.filter((item) => {
+        if (problemFilter) {
+            if (problemFilter.outcome === 'accepted') {
+                if (!matchedAcceptedUids.has(item.uid)) return false;
+            } else if (!matchedAttemptedUids.has(item.uid)) {
+                return false;
+            }
+        }
         if (groupFilter && !item.groupIds.includes(groupFilter)) return false;
         if (stageFilter !== 'all') {
             if (stageFilter === 'finished') {
@@ -1020,11 +1451,13 @@ export async function loadTeachExamRoster(
     const items = filtered.slice(start, start + pageSize);
 
     logger.info(
-        'teach exam roster domain=%s container=%s actor=%d source=%s total=%d entered=%d paused=%d filtered=%d page=%d',
+        'teach exam roster domain=%s container=%s actor=%d source=%s pid=%s outcome=%s total=%d entered=%d paused=%d filtered=%d page=%d',
         domainId,
         id.toHexString(),
         actor._id,
         rosterSource,
+        problemFilter ? String(problemFilter.pid) : 'none',
+        problemFilter ? problemFilter.outcome : 'none',
         totalCount,
         enteredCount,
         pausedCount,
@@ -1033,6 +1466,7 @@ export async function loadTeachExamRoster(
     );
 
     return {
+        participationMode,
         rosterSource,
         seatPlanMeta,
         warning,
@@ -1049,6 +1483,8 @@ export async function loadTeachExamRoster(
         groups,
         canManageExamAnswers: access.canManageExamAnswers,
         canEditContent: access.canEditContent,
+        problemSummary,
         items,
+        teamItems: [],
     };
 }

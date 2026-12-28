@@ -33,6 +33,8 @@ class TeachExamRosterHandler extends Handler {
             paused: typeof rawQuery.paused === 'string' ? rawQuery.paused : undefined,
             page: typeof rawQuery.page === 'string' || typeof rawQuery.page === 'number' ? rawQuery.page : undefined,
             pageSize: typeof rawQuery.pageSize === 'string' || typeof rawQuery.pageSize === 'number' ? rawQuery.pageSize : undefined,
+            pid: typeof rawQuery.pid === 'string' || typeof rawQuery.pid === 'number' ? rawQuery.pid : undefined,
+            problemStatus: typeof rawQuery.problemStatus === 'string' ? rawQuery.problemStatus : undefined,
         });
     }
 }

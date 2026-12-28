@@ -445,6 +445,12 @@ export function OverviewPassRates({
   if (model.status === 'hidden') return null;
 
   const canOpenGrades = caps.canViewGrades || caps.canGrade || caps.canViewRoster;
+  const canDrillToRoster = Boolean(
+    onSelectProblemStat
+    && caps.canViewGrades
+    && caps.canViewRoster
+    && payload.container.type !== 'practice',
+  );
   const gradesAction = canOpenGrades ? (
     <Button type="button" variant="ghost" size="sm" onClick={() => onNavigateTab('grades')}>
       看成绩
@@ -697,13 +703,14 @@ export function OverviewPassRates({
                   ) : null}
                 </span>
               </span>
-              {onSelectProblemStat ? (
+              {canDrillToRoster && onSelectProblemStat ? (
                 <span className="flex w-20 shrink-0 items-center justify-end gap-1 text-xs whitespace-nowrap tabular sm:w-32">
                   <Button
                     type="button"
                     variant="link"
                     size="sm"
                     className="text-xs tabular"
+                    disabled={row.accepted <= 0}
                     aria-label={`${row.title} 通过名单（${row.accepted} ${model.unitNoun}）`}
                     onClick={() => onSelectProblemStat({
                       docId: row.docId,
@@ -721,6 +728,7 @@ export function OverviewPassRates({
                     variant="link"
                     size="sm"
                     className="text-xs tabular"
+                    disabled={row.attempted <= 0}
                     aria-label={`${row.title} 尝试名单（${row.attempted} ${model.unitNoun}）`}
                     onClick={() => onSelectProblemStat({
                       docId: row.docId,

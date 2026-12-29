@@ -46,6 +46,8 @@ export interface ResolvedTeachAccess {
     canRejudgeRecords: boolean;
     canOperateRuntime: boolean;
     canManageExamAnswers: boolean;
+    canAdjustClientPerformance: boolean;
+    canApproveOpenException: boolean;
     canEditContent: boolean;
     canManageCollaborators: boolean;
     canDelete: boolean;
@@ -137,6 +139,8 @@ function buildResolvedAccess(input: {
         canRejudgeRecords: has('rejudge_records'),
         canOperateRuntime: has('operate_runtime'),
         canManageExamAnswers: has('view_set') && has('manage_exam_answers'),
+        canAdjustClientPerformance: has('view_set') && has('adjust_client_performance'),
+        canApproveOpenException: has('view_set') && has('approve_open_exception'),
         canEditContent,
         canManageCollaborators,
         canDelete: input.canDelete,

@@ -126,6 +126,10 @@
 
 ## Vigil 客户端发布成本
 
+- 本轮统一升级后以独立的 `runtime_hello` v1 协商 GUI 和常驻服务能力。OJ 管理考试与授权，Vigil Server 按当前已认证连接编排操作，终端只执行随包内置的有限动作。配置、规则、提示和步骤优先由服务端维护。不得从客户端版本号、离线快照或另一个进程推断本连接的执行能力。
+- 三端协议变更须对照 `packages/common/tests/fixtures/vigil-runtime-v1.json` 与 Server、Client 的同名样本，更新真实生产者并在消费者验收。保留旧授权、在途操作与录像。历史命令公钥只核验本机、本活动、当前游标匹配的持久事实，不接受新命令或推进历史游标。
+- `adjust_client_performance` 与 `approve_open_exception` 分别授权调整本场性能和批准例外开卷。复用完整所有者与管理员判定。协作者按单场显式授予，预设、作答控制和分享码的初始勾选不包含这两项。
+
 - Windows 客户端部署成本极高：版本、完整 CI 包、下载站、母机安装、奥易推全场。能在 OJ 或 Vigil 服务端解决的，不要改客户端。
 - 登录排查用匿名 `trace` 串联同一次启动，用 `page` 区分页面。OJ 分别记录会话写入、Cookie 写入、工作台处理和模板渲染耗时。受跟踪的会话更新未命中时标记失败，停止回写 Cookie。只对客户端工作台记录渲染耗时并加载首屏探针，错误页不重复计时。页面报告等待、首屏、离开和分阶段错误，不记录原始链接、凭据、异常正文或答卷。现场验收以同机首次登录后能直接作答为准。
 - 任何客户端改动在写进代码之前先问两句：这个东西真的存在吗？真的能用吗？必须用将要打进安装包的那一份真实程序验证，不能只看参数字符串、假 ffmpeg 或文档里的旧选项。
@@ -636,13 +640,13 @@ schema v2 可显式声明 `training: null`，表示仅入题库；预检不查�
 - 本地组双向推送与墓碑：开启 `pushEnabled` 后，已同步学校的学校组及勾选 `syncToClassSignin: true` 的教师组按 `syncRevision` / `lastSyncedRevision` / `lastSyncStatus` / `lastSyncSkippedLocalCount` 异步推送（跳过无 `sourceBinding` 的本地学生并记录跳过人数），删除曾推送过的本地组写入 `userbind.classsignin_push_tombstones` 推送归档。
 - 前端与路由边界：`admin_userbind_classsignin.html`（`/admin/userbind/classsignin`）注册于 `packages/ui-next/src/pages/resolver.tsx`，控制台实现在 `packages/ui-next/src/pages/userbind/classsignin-panel.tsx`（保持 `userbind/index.tsx` 既有 9 个 `<ModuleWorkspace>` 契约不变）；`userbind/index.tsx` 与 `userbind/teacher-groups.tsx` 对同步相关可选字段做严格 `unknown` 收窄并按开关渲染，同步关闭或缺字段时 100% 保留原有界面与全部既有单测/设计门禁。
 
-## 安全边界、UI-Next 单轨与 Vigil 0.8.5 兼容协议
+## 安全边界、UI-Next 单轨与 Vigil 历史行为
 
 - **权威域与安全边界**：HTTP、API、OAuth、WebAuthn 与题目文件上传等请求统一以上下文 `domain._id` 为权威域；跨站请求或通过显式参数越权篡改 `domainId` 的一律 fail closed 拒绝。
 - **UI-Next 单轨与静态排行榜导出**：启用 `ui-next` 时跳过 `ui-default` 的 `TemplateService`、`builder` 及 `/legacy`、`/media` 注册（仅在早退前保留 `/manage/config/schema.json` 与 `/markdown`），`/wiki/help`、`/wiki/about`、`/set_theme` 由 `hydrooj` 接管；`/contest/:tid/scoreboard/html` 直接返回纯自包含静态 HTML 表格（不走 SPA 壳、不注入用户态）；`/client-required-notice` 仅展示客户端登录与联系监考员的纯文本指引，不再提供 `/userbind` 跳转按钮。
 - **Rating 与比赛规则约束**：基于 `setConfig`（`rule: 'contest'`）的新版题目集禁止开启 `rated`；系统仅允许旧版单域个人赛参与 Rating 重算与榜内统计，且严格按 `domainId` 隔离。
 - **托管题审核发布原子性**：`ProblemReviewPage` 合并为单表单与单次「确认并发布」提交；`postManagedPublish` 支持可选 `knowledgeNodeIds` 在同次发布 CAS 内原子更新知识导图节点，与 `postManagedReview` 均支持安全同域 `problem_review` `returnTo` 回跳以保留筛选与页码。
-- **Vigil 0.8.5 服务端兜底与路由下线**：Zero-client-release 策略下由 `Vigil/Server` 与 OJ 兼容现役 0.8.5 客户端：截屏按 `payload.event_id`/`command_id`/`captured_at` 关联并返回真实 `screenshot_id`；锁屏态拒发单发 `critical`（409）并在群发中跳过（`target_screen_locked`）；`show_message` 的 `pending` 状态提示已送达待确认；`client_event.severity` 统一规范映射；`/api/health` 加 1–2s DB ping 缓存并保持离线 Win10 校时兼容。已永久下线独立 Dashboard 废弃路由（`POST /api/clients/{client_id}/commands`、`POST /api/retention/cleanup`、`contest_ws`）及 P1.12 独立网络锁 MVP 5 路由（保留 `/network-lock/preflight` 与内部锁函数）。
+- **Vigil 0.8.5 时期的处理与路由下线** 由本轮统一升级取代旧包兼容目标。既有记录与路由行为继续保留。截屏按 `payload.event_id`/`command_id`/`captured_at` 关联并返回真实 `screenshot_id`；锁屏态拒发单发 `critical`（409）并在群发中跳过（`target_screen_locked`）；`show_message` 的 `pending` 状态提示已送达待确认；`client_event.severity` 统一规范映射；`/api/health` 加 1–2s DB ping 缓存并保持离线 Win10 校时兼容。已永久下线独立 Dashboard 废弃路由（`POST /api/clients/{client_id}/commands`、`POST /api/retention/cleanup`、`contest_ws`）及 P1.12 独立网络锁 MVP 5 路由（保留 `/network-lock/preflight` 与内部锁函数）。
 
 ## 标程与一键自检协议
 

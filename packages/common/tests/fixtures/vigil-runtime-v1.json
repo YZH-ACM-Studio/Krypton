@@ -1,0 +1,348 @@
+{
+  "schemaVersion": 1,
+  "producer": {
+    "action": "VigilServer",
+    "task": "Krypton",
+    "manifest": "KryptonVigilClient"
+  },
+  "now": "2026-12-30T08:00:00.000Z",
+  "manifest": {
+    "plane": "service",
+    "buildId": "vigil-x64-test",
+    "bootId": "boot-34",
+    "processId": "svc-14",
+    "connectionGen": 6,
+    "capabilities": [
+      {
+        "name": "vigil.prepare",
+        "version": 1,
+        "actions": [
+          "run_preflight",
+          "cancel_preflight"
+        ],
+        "available": true,
+        "limits": {
+          "maxSteps": 32,
+          "maxAttempts": 3,
+          "totalMs": 600000
+        }
+      },
+      {
+        "name": "vigil.evidence",
+        "version": 1,
+        "actions": [
+          "flush_evidence"
+        ],
+        "available": false,
+        "limits": {}
+      }
+    ],
+    "applied": {
+      "prepare": 4
+    }
+  },
+  "payload": {
+    "ref": {
+      "operationId": "prep-7",
+      "stepId": "run",
+      "commandId": "cmd-28",
+      "target": {
+        "domainId": "school",
+        "eventId": "657c951da351b10698151234",
+        "machineId": "ep_lab_01",
+        "bindingRev": 3
+      },
+      "plane": "service",
+      "capability": "vigil.prepare",
+      "version": 1,
+      "action": "run_preflight",
+      "revision": 5,
+      "deadlineAt": "2026-12-30T08:02:00.000Z"
+    },
+    "task": {
+      "taskId": "prep-7",
+      "target": {
+        "domainId": "school",
+        "eventId": "657c951da351b10698151234",
+        "machineId": "ep_lab_01",
+        "bindingRev": 3
+      },
+      "revision": 5,
+      "policyRev": 2,
+      "expiresAt": "2026-12-30T08:10:00.000Z",
+      "steps": [
+        {
+          "id": "cam",
+          "kind": "check",
+          "item": "cameraFrame",
+          "when": "always",
+          "attempts": 1,
+          "timeoutMs": 8000
+        },
+        {
+          "id": "hint",
+          "kind": "prompt",
+          "item": "cameraFrame",
+          "when": "failed",
+          "attempts": 1,
+          "timeoutMs": 30000,
+          "text": "请检查摄像头连接"
+        },
+        {
+          "id": "again",
+          "kind": "retry",
+          "item": "cameraFrame",
+          "when": "failed",
+          "attempts": 2,
+          "timeoutMs": 5000
+        }
+      ]
+    }
+  },
+  "receipt": {
+    "commandId": "cmd-28",
+    "revision": 5,
+    "stage": "applied",
+    "actualRevision": 5,
+    "at": "2026-12-30T08:00:15.000Z"
+  },
+  "variants": {
+    "changed": {
+      "domainId": "school",
+      "eventId": "657c951da351b10698151234",
+      "machineId": "ep_lab_01",
+      "bindingRev": 4
+    },
+    "expired": "2026-12-30T08:10:01.000Z",
+    "conflict": {
+      "taskId": "prep-7",
+      "target": {
+        "domainId": "school",
+        "eventId": "657c951da351b10698151234",
+        "machineId": "ep_lab_01",
+        "bindingRev": 3
+      },
+      "revision": 5,
+      "policyRev": 3,
+      "expiresAt": "2026-12-30T08:10:00.000Z",
+      "steps": [
+        {
+          "id": "cam",
+          "kind": "check",
+          "item": "cameraFrame",
+          "when": "always",
+          "attempts": 1,
+          "timeoutMs": 8000
+        },
+        {
+          "id": "hint",
+          "kind": "prompt",
+          "item": "cameraFrame",
+          "when": "failed",
+          "attempts": 1,
+          "timeoutMs": 30000,
+          "text": "请检查摄像头连接"
+        },
+        {
+          "id": "again",
+          "kind": "retry",
+          "item": "cameraFrame",
+          "when": "failed",
+          "attempts": 2,
+          "timeoutMs": 5000
+        }
+      ]
+    },
+    "missing": {
+      "plane": "service",
+      "buildId": "vigil-x64-test",
+      "bootId": "boot-34",
+      "processId": "svc-14",
+      "connectionGen": 6,
+      "capabilities": [
+        {
+          "name": "vigil.evidence",
+          "version": 1,
+          "actions": [
+            "flush_evidence"
+          ],
+          "available": false,
+          "limits": {}
+        }
+      ],
+      "applied": {
+        "prepare": 4
+      }
+    },
+    "reordered": {
+      "plane": "service",
+      "buildId": "vigil-x64-test",
+      "bootId": "boot-34",
+      "processId": "svc-14",
+      "connectionGen": 6,
+      "capabilities": [
+        {
+          "name": "vigil.evidence",
+          "version": 1,
+          "actions": [
+            "flush_evidence"
+          ],
+          "available": false,
+          "limits": {}
+        },
+        {
+          "name": "vigil.prepare",
+          "version": 1,
+          "actions": [
+            "run_preflight",
+            "cancel_preflight"
+          ],
+          "available": true,
+          "limits": {
+            "maxSteps": 32,
+            "maxAttempts": 3,
+            "totalMs": 600000
+          }
+        }
+      ],
+      "applied": {
+        "prepare": 4
+      }
+    }
+  },
+  "legacyPing": [
+    {
+      "name": "endpoint.status",
+      "version": 1,
+      "commands": [
+        "ping"
+      ]
+    },
+    {
+      "name": "exam.prelogin",
+      "version": 1,
+      "commands": [
+        "launch_prelogin"
+      ]
+    },
+    {
+      "name": "network.policy",
+      "version": 1,
+      "commands": [
+        "apply_network_policy",
+        "get_network_policy_status",
+        "stop_network_policy"
+      ]
+    },
+    {
+      "name": "network.policy.window",
+      "version": 1,
+      "commands": [
+        "adjust_network_policy_window",
+        "release_network_policy_window"
+      ]
+    },
+    {
+      "name": "exam.monitoring",
+      "version": 1,
+      "commands": [
+        "start_monitoring",
+        "get_monitoring_status",
+        "stop_monitoring"
+      ]
+    }
+  ],
+  "scenarios": {
+    "finish": {
+      "from": {
+        "operationId": "op-33",
+        "sessionId": "s1",
+        "bindingEpoch": 3,
+        "controlVersion": 7,
+        "answerRev": "answer1",
+        "editRev": "edit1",
+        "domainId": "school",
+        "tid": "t1",
+        "uid": 22,
+        "roundId": "r1",
+        "paperRev": "p4",
+        "mode": "regular"
+      },
+      "whenRequestLost": [
+        "pending",
+        "unknown",
+        "notDelivered",
+        "accepted"
+      ],
+      "whenResponseLost": [
+        "pending",
+        "unknown",
+        "accepted"
+      ],
+      "expectedHandIns": 1
+    },
+    "switch": {
+      "oldMachine": "ep_lab_01",
+      "newMachine": "ep_lab_12",
+      "oldEpoch": 3,
+      "newEpoch": 4,
+      "late": [
+        "old_recording",
+        "old_exception"
+      ],
+      "waitingUntil": [
+        "new_network",
+        "new_recording"
+      ],
+      "writableMachines": 1
+    },
+    "upload": {
+      "evidenceId": "grab-4",
+      "source": {
+        "eventId": "A",
+        "uid": 22,
+        "machineId": "ep_lab_01",
+        "sessionId": "s1",
+        "bindingEpoch": 3
+      },
+      "current": {
+        "eventId": "B",
+        "uid": 23,
+        "machineId": "ep_lab_01",
+        "sessionId": "s2",
+        "bindingEpoch": 4
+      },
+      "expectedOwner": 22,
+      "afterUncertainRestore": "unknown",
+      "expectedOriginals": 1
+    }
+  },
+  "envelope": {
+    "type": "command",
+    "schemaVersion": 1,
+    "protocolVersion": 1,
+    "endpointId": "ep_lab_01",
+    "activityId": "prep-7",
+    "commandId": "cmd-28",
+    "revision": 8,
+    "issuedAt": "2026-12-30T08:00:00.000Z",
+    "expiresAt": "2026-12-30T08:02:00.000Z",
+    "command": "run_preflight",
+    "capability": "vigil.prepare",
+    "capabilityVersion": 1,
+    "integrityProof": {
+      "algorithm": "ES256",
+      "keyId": "test-v1",
+      "signature": "MEYCIQCE3qV_MfNsdiU0HRA2xBid2SnH8EM4aKZNfX3fW5fQHQIhAK_mWUzlehqqfBAvD1q-u76hde038M7JYHT66WLxRbvS"
+    }
+  },
+  "canonicalSha256": "31f37bde0887678a8fd6e8ec29d0cc4af980eda5788f3468aa93a20a0e3c8ffd",
+  "testPublic": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpvOEA4nO8HqB3+c0BGnj895DKJdEmJPa2ATgmJjQviReVQGcLPYrRl/IJgqR/a39CgH0ekUvIrMWbCbqOvTnNQ==",
+  "fact": {
+    "item": "cameraFrame",
+    "state": "passed",
+    "measuredAt": "2026-12-30T08:00:14.000Z",
+    "validUntil": "2026-12-30T08:10:00.000Z",
+    "sourceRev": 2
+  }
+}

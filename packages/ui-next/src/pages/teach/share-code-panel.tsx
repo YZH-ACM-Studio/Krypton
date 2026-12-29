@@ -434,9 +434,9 @@ export function ShareCodePanel({
       setCollabPreset(firstAllowedPreset);
       setCollabCaps([...TEACH_COLLABORATOR_PRESETS[firstAllowedPreset]]);
     } else {
-      const fallbackCaps = TEACH_COLLABORATOR_CAPABILITIES.filter((cap) => cap === 'view_set' || (cap !== 'export_student_papers' && grantableSet.has(cap)));
-      setCollabPreset(fallbackCaps.includes('view_set') ? detectTeachCollaboratorPreset(fallbackCaps) : 'custom');
-      setCollabCaps(fallbackCaps.includes('view_set') ? fallbackCaps : ['view_set']);
+      // Match the direct grant editor. Every custom privilege requires a separate opt-in.
+      setCollabPreset('custom');
+      setCollabCaps(['view_set']);
     }
     setCollabSyncVerify(false);
     setAdvancedCapsOpen(false);

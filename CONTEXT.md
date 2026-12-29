@@ -12,6 +12,10 @@ _Avoid_: 用空 Contest 代替外部考试、把 Contest 当成所有终端能�
 安装在考试机上的 Windows 自启动服务，持有稳定机器身份并通过受限模块执行网络策略、终端控制和状态上报；它不承载教师 WebUI 或学生考试页面。
 _Avoid_: `KryptonVigilClient`、可远程执行任意命令的通用代理、动态 DLL 插件平台
 
+**运行能力清单（`VigilPackageFacts`）**
+
+学生 GUI 与常驻服务各自上报构建标识、开机与进程标识、连接代次、内置能力、可用状态、限制和已应用版本。按当前连接匹配具体动作。设备实际可用、成功取帧和录像就绪分别核实。运行协议的目标字段 `machineId` 填已登记的 `endpointId`，不下发硬件指纹。
+
 **终端（`Endpoint`）**:
 一台由稳定硬件 `machineId` 唯一派生 `endpointId`、并由 Endpoint Service 每次生成或恢复独立 CNG 凭据的考试机身份；`machineId` 决定身份归属，私钥证明当前连接。
 _Avoid_: 在线 WebSocket、共享客户端 token、把 `machineId` 本身当作私钥证明、依赖整盘还原保留 endpointId
@@ -179,7 +183,7 @@ _Avoid_: 复用 `ProblemDoc.schoolBank` 或 `problem.permits`、允许受赠者�
 _Avoid_: 同域全员可见的伪学校共享、请求路径静默回填历史二键文档、允许协作者开关学校共享
 
 **题目集协作者（`TeachCollaborator`）**:
-保存在 `teach.collaborators` 的题目集细粒度协作事实，统一覆盖作业、考试、比赛与练习，由 12 项原子能力与预设档位表达；删除题目集、开关学校共享与移交所有者始终锁死在所有者或域级管理员。
+保存在 `teach.collaborators` 的题目集细粒度协作事实，统一覆盖作业、考试、比赛与练习，由 `TEACH_COLLABORATOR_CAPABILITIES` 与预设档位表达。调整本场客户端性能、批准例外开卷、管理考生作答分别授权。删除题目集、开关学校共享与移交所有者沿用各自的所有权及管理权限判定。
 _Avoid_: 继续写入或散落依赖 `Tdoc.maintainer`/`verifiers`、把 `manager` 等同于可删题集或可管协作者
 
 **学生助教隔离（`StudentTaIsolation`）**:

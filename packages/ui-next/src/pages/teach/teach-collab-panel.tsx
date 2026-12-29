@@ -44,6 +44,8 @@ export const TEACH_COLLAB_CAPABILITY_LABELS: Readonly<Record<TeachCollaboratorCa
   rejudge_records: '本场重测与取消成绩',
   operate_runtime: '赛中运营与管理',
   manage_exam_answers: '管理考生作答',
+  adjust_client_performance: '调整本场客户端性能',
+  approve_open_exception: '批准例外开卷',
   edit_content: '编辑题集与题单',
   manage_collaborators: '管理协作者',
 };
@@ -60,6 +62,8 @@ const TEACH_CAPABILITY_DESCRIPTIONS: Readonly<Record<TeachCollaboratorCapability
   rejudge_records: '对本场正式提交记录执行单条重测、取消或恢复成绩。',
   operate_runtime: '管理本场公告、答疑、选手、打星、气球、打印、附件与队伍。',
   manage_exam_answers: '在本场查看考生名单与作答状态，执行单人暂停、恢复、调时及撤销主动交卷（不包含编辑题集、看成绩、看代码、速通分析或 Vigil 监考台访问权限）。',
+  adjust_client_performance: '在管理员允许的范围内调整本场的截图、补传和视频参数。',
+  approve_open_exception: '审核指定考生和设备未通过的检查项，批准本次开卷或恢复原卷。',
   edit_content: '修改题目集设置、时间、用户组、题单、分值与发布状态。',
   manage_collaborators: '添加、调整和移除权限范围内的其他协作者。',
 };

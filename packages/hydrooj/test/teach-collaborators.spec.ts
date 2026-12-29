@@ -899,6 +899,23 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         expect(mgrAccess.canManageCollaborators).to.equal(true);
         expect(mgrAccess.canManageExamAnswers).to.equal(false);
 
+        for (const actor of [ownerActor, adminActor, ownerWithoutSelfEdit, legacyMaintainerActor, liveActors.get(taUid)!, liveActors.get(managerUid)!]) {
+            const access = await resolveTeachCapabilities(domainId, actor, 'exam', contestADoc);
+            const full = actor === ownerActor || actor === adminActor;
+            expect(access.canAdjustClientPerformance).to.equal(full);
+            expect(access.canApproveOpenException).to.equal(full);
+        }
+        for (const cap of ['adjust_client_performance', 'approve_open_exception'] as const) {
+            grantByOwner.request = { body: { uid: viewerUid, capabilities: ['view_set', cap] } };
+            await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
+            const access = await resolveTeachCapabilities(domainId, legacyMaintainerActor, 'exam', contestADoc);
+            expect(access.canAdjustClientPerformance).to.equal(cap === 'adjust_client_performance');
+            expect(access.canApproveOpenException).to.equal(cap === 'approve_open_exception');
+            expect(access.canManageExamAnswers || access.canOperateRuntime || access.canViewCode).to.equal(false);
+            await assertTeachCapability(domainId, legacyMaintainerActor, 'exam', contestAId, cap);
+            await rejects(assertTeachCapability(domainId, legacyMaintainerActor, 'exam', contestBId, cap), { name: 'PermissionError' });
+        }
+
         // 3. Direct grant of view_set + manage_exam_answers ONLY grants manage_exam_answers on contestA, not contestB
         grantByOwner.request = { body: { uid: viewerUid, capabilities: ['view_set', 'manage_exam_answers'] } };
         await grantByOwner.post(domainId, 'exam', contestAId.toHexString());
@@ -906,6 +923,10 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         expect(viewerA.preset).to.equal('custom');
         expect(viewerA.canView).to.equal(true);
         expect(viewerA.canManageExamAnswers).to.equal(true);
+        expect(viewerA.canAdjustClientPerformance || viewerA.canApproveOpenException).to.equal(false);
+        await rejects(assertTeachCapability(domainId, legacyMaintainerActor, 'exam', contestAId, 'approve_open_exception'), {
+            name: 'PermissionError',
+        });
         expect(viewerA.canViewGrades).to.equal(false);
         expect(viewerA.canViewRoster).to.equal(false);
         expect(viewerA.canViewCode).to.equal(false);

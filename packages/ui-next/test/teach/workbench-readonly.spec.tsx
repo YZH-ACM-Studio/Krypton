@@ -348,7 +348,7 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({
       owner: { uid: 10, name: '张老师' },
       canManage: true,
-      grantableCapabilities: ['view_set', 'manage_collaborators', 'export_student_papers'],
+      grantableCapabilities: ['view_set', 'manage_collaborators', 'export_student_papers', 'adjust_client_performance', 'approve_open_exception'],
       canGrantSyncProblemVerify: false,
       collaborators: [],
     })));
@@ -359,6 +359,12 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     );
     await user.click(await screen.findByRole('button', { name: '添加协作者' }));
     await user.click(screen.getByRole('button', { name: /^展开细粒度权限/, expanded: false }));
+    const adjust = screen.getByRole('checkbox', { name: /调整本场客户端性能/ });
+    const approve = screen.getByRole('checkbox', { name: /批准例外开卷/ });
+    expect(adjust).not.toBeChecked();
+    await user.click(adjust);
+    expect(adjust).toBeChecked();
+    expect(approve).not.toBeChecked();
     const papers = screen.getByRole('checkbox', { name: /导出学生答卷/ });
     expect(papers).not.toBeChecked();
     expect(screen.getByRole('checkbox', { name: /导出带答案试卷/ })).toBeDisabled();

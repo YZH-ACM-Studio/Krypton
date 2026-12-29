@@ -325,7 +325,7 @@ describe('share code panel, share panel side-by-side layout & share claim page',
     const calls = installFetch((req) => {
       if (req.method === 'GET') {
         return jsonResponse({ ...sampleListPayload(), canGenerateCopy: false,
-          grantableCapabilities: ['view_set', 'manage_collaborators', 'export_student_papers'] });
+          grantableCapabilities: ['view_set', 'manage_collaborators', 'export_student_papers', 'adjust_client_performance', 'approve_open_exception'] });
       }
       return jsonResponse({ error: {
         name: 'PermissionError', errorCode: 'PERMISSION_DENIED', code: 403, status: 403, params: [], message: '当前无权生成此邀请码',
@@ -336,6 +336,8 @@ describe('share code panel, share panel side-by-side layout & share claim page',
     const form = within(await screen.findByRole('dialog', { name: '生成题目集分享码' }));
     if (uses > 1) await user.click(form.getByRole('button', { name: '限量多次' }));
     await user.click(form.getByRole('button', { name: /展开细粒度权限微调/ }));
+    expect(form.getByLabelText('调整本场客户端性能')).not.toBeChecked();
+    expect(form.getByLabelText('批准例外开卷')).not.toBeChecked();
     const check = form.getByLabelText('导出学生答卷');
     expect(check).not.toBeChecked();
     await user.click(check);

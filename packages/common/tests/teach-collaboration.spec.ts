@@ -103,3 +103,21 @@ describe('teach-collaboration manage_exam_answers contract (ROOM.1 / Q23 / A36)'
         )).to.equal(true);
     });
 });
+
+describe('Vigil controls require separate explicit grants', () => {
+    for (const cap of ['adjust_client_performance', 'approve_open_exception'] as const) {
+        it(`round-trips ${cap} without changing presets or delegating unrelated access`, () => {
+            expect(parseTeachCollaboratorCapability(cap)).to.equal(cap);
+            for (const capabilities of Object.values(TEACH_COLLABORATOR_PRESETS)) expect(capabilities).not.to.include(cap);
+            expect(() => normalizeTeachCollaboratorGrant({ capabilities: [cap] })).to.throw('teach_collaborator_view_set_required');
+            const grant = normalizeTeachCollaboratorGrant({ capabilities: [cap, 'view_set'] });
+            expect(grant).to.deep.equal({ preset: 'custom', capabilities: ['view_set', cap] });
+            expect(parseTeachShareCodeCollabConfig({ ...grant, syncProblemVerify: false }).capabilities).to.deep.equal(grant.capabilities);
+            const issuer = { isOwner: false, isAdmin: false, capabilities: [
+                'view_set', 'manage_collaborators', 'manage_exam_answers', 'operate_runtime',
+            ] as const };
+            expect(canGrantTeachShareCodeCapabilities(issuer, grant.capabilities)).to.equal(false);
+            expect(canGrantTeachShareCodeCapabilities({ ...issuer, capabilities: [...issuer.capabilities, cap] }, grant.capabilities)).to.equal(true);
+        });
+    }
+});

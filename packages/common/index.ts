@@ -32,3 +32,4 @@ export * from './teach-share-code';
 export * from './teach-student-export';
 export * from './teacher-capabilities';
 export * from './types';
+export * from './vigil-runtime';

@@ -447,7 +447,7 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
         }
         invalidateVigilLockoutCacheForUsers(input.domainId, [uid]);
         logger.info(
-            'Teach collaborator granted domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s manageExamAnswers=%s rev=1',
+            'Teach collaborator granted domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s manageExamAnswers=%s adjustPerformance=%s approveException=%s rev=1',
             input.domainId,
             input.docType,
             input.docId.toHexString(),
@@ -456,6 +456,8 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
             preset,
             String(input.syncProblemVerify),
             String(normalizedCapabilities.includes('manage_exam_answers')),
+            String(normalizedCapabilities.includes('adjust_client_performance')),
+            String(normalizedCapabilities.includes('approve_open_exception')),
         );
         return { doc, previous: null };
     }
@@ -506,7 +508,7 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
 
     invalidateVigilLockoutCacheForUsers(input.domainId, [uid]);
     logger.info(
-        'Teach collaborator updated domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s manageExamAnswers=%s rev=%d',
+        'Teach collaborator updated domain=%s docType=%d docId=%s uid=%d actor=%d preset=%s syncVerify=%s manageExamAnswers=%s adjustPerformance=%s approveException=%s rev=%d',
         input.domainId,
         input.docType,
         input.docId.toHexString(),
@@ -515,6 +517,8 @@ export async function upsertCollaborator(input: UpsertTeachCollaboratorInput): P
         preset,
         String(input.syncProblemVerify),
         String(normalizedCapabilities.includes('manage_exam_answers')),
+        String(normalizedCapabilities.includes('adjust_client_performance')),
+        String(normalizedCapabilities.includes('approve_open_exception')),
         updated.revision,
     );
     return { doc: updated, previous: existing };
@@ -583,13 +587,15 @@ export async function revokeCollaborator(input: RevokeTeachCollaboratorInput): P
 
     invalidateVigilLockoutCacheForUsers(input.domainId, [uid]);
     logger.info(
-        'Teach collaborator revoked domain=%s docType=%d docId=%s uid=%d actor=%d hadManageExamAnswers=%s rev=%d',
+        'Teach collaborator revoked domain=%s docType=%d docId=%s uid=%d actor=%d hadManageExamAnswers=%s hadAdjustPerformance=%s hadApproveException=%s rev=%d',
         input.domainId,
         input.docType,
         input.docId.toHexString(),
         uid,
         input.actorUid,
         String(Array.isArray(existing.capabilities) && existing.capabilities.includes('manage_exam_answers')),
+        String(Array.isArray(existing.capabilities) && existing.capabilities.includes('adjust_client_performance')),
+        String(Array.isArray(existing.capabilities) && existing.capabilities.includes('approve_open_exception')),
         updated.revision,
     );
     return { revoked: true, doc: updated, previous: existing };

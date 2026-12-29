@@ -34,7 +34,10 @@ import {
     hitsParticipantScope,
     isValidClientSessionForContest,
     listActiveSessionsForContest,
+    rebindVigilClientSessionContest,
     refreshActiveTeamSessionRoles,
+    resolveSessionScopeOverrideContestIds,
+    sessionHasScopeOverrideForContest,
 } from './src/helpers';
 import { enforceBoundClientHandler, getBrowserLockoutDecision, vigilGuardLockoutLayer } from './src/lockout';
 import { getLockoutCacheGeneration, invalidateLockoutCache } from './src/lockout-cache';
@@ -54,7 +57,10 @@ export {
     invalidateLockoutCache,
     isValidClientSessionForContest,
     listActiveSessionsForContest,
+    rebindVigilClientSessionContest,
     refreshActiveTeamSessionRoles,
+    resolveSessionScopeOverrideContestIds,
+    sessionHasScopeOverrideForContest,
 };
 
 /**
@@ -72,7 +78,10 @@ export const vigilGuardModel = {
     deleteClientSessionByVigilSessionId,
     isValidClientSessionForContest,
     listActiveSessionsForContest,
+    rebindVigilClientSessionContest,
     refreshActiveTeamSessionRoles,
+    resolveSessionScopeOverrideContestIds,
+    sessionHasScopeOverrideForContest,
     effectiveContestAccess,
     getBrowserLockoutDecision,
     getLockoutCacheGeneration,

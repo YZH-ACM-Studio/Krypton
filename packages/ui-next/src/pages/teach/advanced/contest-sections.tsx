@@ -60,7 +60,6 @@ const VIGIL_FIELDS = [
   'networkWhitelistPorts',
   'pauseOnDisconnect',
   'screenshotIntervalMs',
-  'exclusive',
   'clientLoginBlockBeforeMinutes',
   'clientLoginBlockAfterMinutes',
   'liveEnabled',
@@ -79,7 +78,6 @@ const VIGIL_FLAGS = [
   'lockdownMode',
   'networkLockdownMode',
   'pauseOnDisconnect',
-  'exclusive',
   'liveEnabled',
   'recordEnabled',
   'cameraEnabled',
@@ -131,7 +129,6 @@ const VIGIL_WHEN_DISABLED: ContestVigilFields = {
   networkWhitelistPorts: '',
   pauseOnDisconnect: false,
   screenshotIntervalMs: 60000,
-  exclusive: false,
   clientLoginBlockBeforeMinutes: 60,
   clientLoginBlockAfterMinutes: 30,
   liveEnabled: false,
@@ -426,7 +423,6 @@ function vigilFromForm(form: FormData, participationMode: ContestFormState['part
     networkWhitelistPorts: readText(form, 'networkWhitelistPorts', '附加端口'),
     pauseOnDisconnect: readFlag(form, 'pauseOnDisconnect'),
     screenshotIntervalMs: readCount(form, 'screenshotIntervalMs', 1000, '截图间隔'),
-    exclusive: readFlag(form, 'exclusive'),
     clientLoginBlockBeforeMinutes: readCount(form, 'clientLoginBlockBeforeMinutes', 0, '封锁开始'),
     clientLoginBlockAfterMinutes: readCount(form, 'clientLoginBlockAfterMinutes', 0, '考后封锁与缓冲'),
     liveEnabled: readFlag(form, 'liveEnabled'),
@@ -699,9 +695,6 @@ function VigilEntryForm({
           </FlagSwitch>
           <FlagSwitch name="pauseOnDisconnect" checked={vigil.pauseOnDisconnect} onCheckedChange={(checked) => update({ pauseOnDisconnect: checked })}>
             断线时暂停
-          </FlagSwitch>
-          <FlagSwitch name="exclusive" checked={vigil.exclusive} onCheckedChange={(checked) => update({ exclusive: checked })}>
-            锁定当前比赛工作台（不显示比赛切换器）
           </FlagSwitch>
         </div>
         <div className="space-y-3 rounded-md bg-surface-sunken p-4">

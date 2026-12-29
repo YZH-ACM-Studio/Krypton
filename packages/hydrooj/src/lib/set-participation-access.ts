@@ -15,9 +15,42 @@ import { isActiveTeachCollaboratorForContestDoc } from './teach-permissions';
 
 const logger = new Logger('set-access');
 
+export type ActiveClientSessionState = 'none' | 'bound' | 'unselected' | 'switched';
+
+interface ClientSessionSnapshot {
+    active?: unknown;
+    expiresAt?: unknown;
+    domainId?: unknown;
+    uid?: unknown;
+    contestId?: ObjectId | null;
+}
+
 interface ClientGate {
     clientSessionKeyFromSession(session: unknown): string;
     isValidClientSessionForContest(key: string, domainId: string, tid: ObjectId, uid: number): Promise<boolean>;
+    currentClientSession?(key: string): Promise<ClientSessionSnapshot | null>;
+}
+
+export function clientSessionMatchesContest(contestId: unknown, tid: ObjectId): boolean {
+    if (!contestId || typeof contestId !== 'object') return false;
+    const candidate = contestId as { equals?: (other: unknown) => boolean };
+    return typeof candidate.equals === 'function' && candidate.equals(tid) === true;
+}
+
+export function resolveActiveClientSessionState(
+    rawSession: unknown,
+    domainId: string,
+    uid: number,
+    tid: ObjectId,
+): ActiveClientSessionState {
+    if (!rawSession || typeof rawSession !== 'object') return 'none';
+    const doc = rawSession as ClientSessionSnapshot;
+    if (doc.active === false) return 'none';
+    if (doc.expiresAt instanceof Date && doc.expiresAt.getTime() < Date.now()) return 'none';
+    if (doc.domainId === domainId && doc.uid === uid && clientSessionMatchesContest(doc.contestId, tid)) {
+        return 'bound';
+    }
+    return doc.contestId == null ? 'unselected' : 'switched';
 }
 
 /** Title-only drafts stay editable; their student workspace needs an explicit time window. */
@@ -87,16 +120,29 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     const status = await contest.getStatus(domainId, tdoc.docId, uid);
     const guard = (global.Hydro.model as unknown as { vigilguard?: ClientGate }).vigilguard;
     const sessionKey = guard?.clientSessionKeyFromSession(handler.session) ?? '';
-    const needsClient = !staffOrCollaborator && contest.isClientRequired(tdoc) && (writing || await inActiveWindow());
-    const hasClient = !!sessionKey && !!guard
+    const rawClientSession = sessionKey && guard?.currentClientSession
+        ? await guard.currentClientSession(sessionKey)
+        : null;
+    const clientSessionState = resolveActiveClientSessionState(rawClientSession, domainId, uid, tdoc.docId);
+    const hasActiveClientSession = clientSessionState !== 'none';
+    const sessionCanMatchContest = !hasActiveClientSession || clientSessionState === 'bound';
+    const needsClientForContest = !staffOrCollaborator && contest.isClientRequired(tdoc) && (writing || await inActiveWindow());
+    const hasClient = !!sessionKey && !!guard && sessionCanMatchContest
         && await guard.isValidClientSessionForContest(sessionKey, domainId, tdoc.docId, uid);
+    const unmatchedClientSession = !staffOrCollaborator && hasActiveClientSession && !hasClient;
+    const requiresBoundClient = needsClientForContest || unmatchedClientSession;
     const perm = config.purpose === 'homework' ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST;
-    const clientOnlyView = needsClient && !hasClient && !writing && allowClientOnlyView;
-    if ((!staffOrCollaborator && !handler.user.hasPerm(perm) && !hasClient) || (needsClient && !hasClient && !clientOnlyView)) {
-        logger.info('round access denied domain=%s tid=%s uid=%d reason=%s', domainId, tdoc.docId, uid, needsClient ? 'client_required' : 'attend_permission');
+    const clientOnlyView = requiresBoundClient && !hasClient && !writing && allowClientOnlyView;
+    if ((!staffOrCollaborator && !handler.user.hasPerm(perm) && !hasClient) || (requiresBoundClient && !hasClient && !clientOnlyView)) {
+        const reason = unmatchedClientSession
+            ? (clientSessionState === 'unselected' ? 'client_session_unselected' : 'client_session_switched')
+            : needsClientForContest
+                ? 'client_required'
+                : 'attend_permission';
+        logger.info('round access denied domain=%s tid=%s uid=%d reason=%s', domainId, tdoc.docId, uid, reason);
         throw new PermissionError(perm);
     }
-    if (needsClient && contest.isClientFinished(status)) throw new ContestClientFinishedError();
+    if (needsClientForContest && contest.isClientFinished(status)) throw new ContestClientFinishedError();
     if (!staffOrCollaborator) {
         await assertSetAudience(domainId, tdoc, handler.user, config.purpose);
         if (writing && tdoc._code && !status?.attend) {
@@ -104,5 +150,5 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
         }
     }
     await assertCourseExamWatchGate({ domainId, user: handler.user, contest: tdoc });
-    return { status, sessionKey, hasClient, clientOnlyView };
+    return { status, sessionKey, hasClient, clientOnlyView, clientSessionState };
 }

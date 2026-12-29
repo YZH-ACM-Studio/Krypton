@@ -349,15 +349,29 @@ afterEach(() => {
 });
 
 describe('set workspace shell', () => {
-  it('replaces the back link with a lock in client mode', async () => {
-    const ws = workspace({
+  it('exposes clickable 返回考试入口 link in client mode when urls.back is set, and falls back to lock only when urls.back is null', async () => {
+    const clientWithBack = mount(workspace({
       mode: 'client',
       action: { canFinalize: true },
-      urls: { back: BACK_HREF, manage: null },
-    });
-    mount(ws);
+      urls: { back: '/exam-mode', manage: null },
+    }));
 
-    expect(document.querySelector(`a[href="${BACK_HREF}"]`)).toBeNull();
+    const backLink = screen.getByRole('link', { name: '返回考试入口' });
+    expect(backLink).toHaveAttribute('href', '/exam-mode');
+    expect(backLink.querySelector('svg.lucide-lock')).toBeNull();
+    expect(primaryButtons()).toHaveLength(1);
+    expect(primaryButtons()[0]).toHaveTextContent('交卷');
+    expect(screen.getByText('考试模式')).toBeInTheDocument();
+    clientWithBack.unmount();
+
+    // Anti-case: when client mode has no back URL, render non-clickable lock icon
+    mount(workspace({
+      mode: 'client',
+      action: { canFinalize: true },
+      urls: { back: null, manage: null },
+    }));
+
+    expect(screen.queryByRole('link', { name: '返回考试入口' })).toBeNull();
     const chip = examModeChip();
     const locks = [...document.querySelectorAll('svg.lucide-lock')];
     const backLocks = chip ? locks.filter((lock) => !chip.contains(lock)) : locks;
@@ -365,9 +379,6 @@ describe('set workspace shell', () => {
     for (const lock of locks) {
       expect(lock.closest('a')).toBeNull();
     }
-    expect(primaryButtons()).toHaveLength(1);
-    expect(primaryButtons()[0]).toHaveTextContent('交卷');
-    expect(screen.getByText('考试模式')).toBeInTheDocument();
   });
 
   it('links back to the list outside client mode', async () => {
@@ -554,10 +565,10 @@ describe('set workspace shell', () => {
       phase: 'answering',
       numbering: 'letter',
       paper: null,
-      urls: { overview: `/exam-mode/${TID}`, back: BACK_HREF, manage: null },
+      urls: { overview: `/exam-mode/${TID}`, back: '/exam-mode', manage: null },
     }));
     expect(screen.getByText('考试模式')).toBeInTheDocument();
-    expect(document.querySelector(`a[href="${BACK_HREF}"]`)).toBeNull();
+    expect(screen.getByRole('link', { name: '返回考试入口' })).toHaveAttribute('href', '/exam-mode');
   });
 
   it('omits a null student id without rendering the word null', async () => {

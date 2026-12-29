@@ -222,6 +222,8 @@ describe('exam-mode shell control poller, obscurePaper and domainPath', () => {
     // Problem list visible initially & links preserve /d/lab2/
     const problemLink = screen.getByRole('link', { name: /最短路径/ });
     expect(problemLink).toHaveAttribute('href', `/d/lab2/exam-mode/${TID}/problem/1001`);
+    const backSelectorLink = screen.getByRole('link', { name: /返回考试入口/ });
+    expect(backSelectorLink).toHaveAttribute('href', '/d/lab2/exam-mode');
 
     // 5s poll succeeds under /d/lab2/paper/:tid/round/control-status (exactly 1 poll!)
     await advance(5_000);
@@ -285,9 +287,16 @@ describe('exam-mode shell control poller, obscurePaper and domainPath', () => {
     expect(sendBtn).not.toBeDisabled();
   });
 
-  it('preserves /d/:domainId/ on exam entry links in ExamModeHomePage', () => {
+  it('preserves /d/:domainId/ on exam selection POST and admin preview links in ExamModeHomePage', async () => {
     setLocation('/d/lab2/exam-mode');
-    const bs: KryptonBootstrap = {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, status: 'bound', tid: TID, redirect: `/exam-mode/${TID}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const makeHomeBootstrap = (opts: { isAdmin?: boolean; hasClientSession?: boolean } = {}): KryptonBootstrap => ({
       appName: 'Krypton',
       siteName: 'Krypton OJ',
       theme: 'light',
@@ -316,6 +325,8 @@ describe('exam-mode shell control poller, obscurePaper and domainPath', () => {
       page: {
         templateName: 'exam_mode_home.html',
         data: {
+          isAdmin: opts.isAdmin ?? false,
+          hasClientSession: opts.hasClientSession ?? true,
           exams: [{
             _id: TID,
             docId: TID,
@@ -329,10 +340,34 @@ describe('exam-mode shell control poller, obscurePaper and domainPath', () => {
           user: { name: 'stu42', realName: '张三', studentId: '20260001' },
         },
       },
-    };
-    render(<BootstrapProvider bootstrap={bs}><ExamModeHomePage /></BootstrapProvider>);
-    const enterLink = screen.getByRole('link', { name: /进入考试/ });
-    expect(enterLink).toHaveAttribute('href', `/d/lab2/exam-mode/${TID}`);
+    });
+
+    try {
+      const studentView = render(
+        <BootstrapProvider bootstrap={makeHomeBootstrap({ isAdmin: false, hasClientSession: true })}>
+          <ExamModeHomePage />
+        </BootstrapProvider>,
+      );
+      const continueBtn = screen.getByRole('button', { name: /继续考试/ });
+      await act(async () => {
+        fireEvent.click(continueBtn);
+        await flushMicrotasks();
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0]?.[0])).toBe('/d/lab2/api/exam-mode/select');
+      expect(window.location.assign).toHaveBeenCalledWith(`/d/lab2/exam-mode/${TID}`);
+      studentView.unmount();
+
+      render(
+        <BootstrapProvider bootstrap={makeHomeBootstrap({ isAdmin: true, hasClientSession: false })}>
+          <ExamModeHomePage />
+        </BootstrapProvider>,
+      );
+      const previewLink = screen.getByRole('link', { name: /进入预览/ });
+      expect(previewLink).toHaveAttribute('href', `/d/lab2/exam-mode/${TID}`);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('wires exam-mode problem_submit.html to ExamControlContext: disables submit/self-test on pause & 15s disconnect and sends expectedControlVersion', async () => {

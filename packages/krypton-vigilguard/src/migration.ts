@@ -51,7 +51,6 @@ async function migrateV1(_ctx: Context): Promise<void> {
             if (!Number.isFinite((tdoc as any).screenshotIntervalMs)) update.screenshotIntervalMs = 60000;
             if ((tdoc as any).lockdownMode === undefined) update.lockdownMode = false;
             if ((tdoc as any).pauseOnDisconnect === undefined) update.pauseOnDisconnect = false;
-            if ((tdoc as any).exclusive === undefined) update.exclusive = false;
             if (!Number.isFinite((tdoc as any).clientLoginBlockBeforeMinutes)) {
                 update.clientLoginBlockBeforeMinutes = 60;
             }

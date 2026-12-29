@@ -22,7 +22,6 @@ export interface ContestVigilFields {
   networkWhitelistPorts: string;
   pauseOnDisconnect: boolean;
   screenshotIntervalMs: number;
-  exclusive: boolean;
   clientLoginBlockBeforeMinutes: number;
   clientLoginBlockAfterMinutes: number;
   liveEnabled: boolean;
@@ -217,7 +216,6 @@ const VIGIL_DEFAULTS: ContestVigilFields = {
   networkWhitelistPorts: '',
   pauseOnDisconnect: false,
   screenshotIntervalMs: 60000,
-  exclusive: false,
   clientLoginBlockBeforeMinutes: 60,
   clientLoginBlockAfterMinutes: 30,
   liveEnabled: true,
@@ -456,7 +454,6 @@ function readVigil(tdoc: Record<string, unknown> | null): ContestVigilFields {
     networkWhitelistPorts: readListText(tdoc.networkWhitelistPorts, 'networkWhitelistPorts'),
     pauseOnDisconnect: readBoolean(tdoc, 'pauseOnDisconnect', false),
     screenshotIntervalMs: readCountDefault(tdoc.screenshotIntervalMs, VIGIL_DEFAULTS.screenshotIntervalMs, 'screenshotIntervalMs'),
-    exclusive: readBoolean(tdoc, 'exclusive', false),
     clientLoginBlockBeforeMinutes: readCountDefault(
       tdoc.clientLoginBlockBeforeMinutes,
       VIGIL_DEFAULTS.clientLoginBlockBeforeMinutes,
@@ -1087,7 +1084,6 @@ export function contestFormBody(state: ContestFormState, audienceOnly = false): 
   body.set('networkWhitelistPorts', vigil.networkWhitelistPorts);
   body.set('pauseOnDisconnect', flag(vigil.pauseOnDisconnect));
   body.set('screenshotIntervalMs', String(vigil.screenshotIntervalMs));
-  body.set('exclusive', flag(vigil.exclusive));
   body.set('clientLoginBlockBeforeMinutes', String(vigil.clientLoginBlockBeforeMinutes));
   body.set('clientLoginBlockAfterMinutes', String(vigil.clientLoginBlockAfterMinutes));
   body.set('liveEnabled', flag(vigil.liveEnabled));

@@ -16,6 +16,7 @@ import type {
     ExamPreloginRetryPayload,
 } from '../model/exam-prelogin';
 import type { ExamPreloginEndpointReadiness, ExamPreloginEndpointSubject } from '../model/exam-prelogin-resolver';
+import type { VigilTeamCapabilities } from '../model/vigil-contest-role';
 import system from '../model/system';
 
 const logger = new Logger('vigil-bridge');
@@ -27,15 +28,65 @@ interface FetchOptions {
     retries?: number;
 }
 
-class VigilHttpError extends Error {
+export class VigilHttpError extends Error {
     constructor(
         readonly status: number,
         readonly retryable: boolean,
         readonly detail?: string | null,
+        readonly detailReason?: string | null,
+        readonly detailMessage?: string | null,
     ) {
         super(`Vigil request failed with HTTP ${status}`);
         this.name = 'VigilHttpError';
     }
+}
+
+function nonEmptyErrorString(value: unknown): string | null {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed || null;
+}
+
+function extractVigilHttpErrorDetail(errBody: unknown): {
+    detail: string | null;
+    detailReason: string | null;
+    detailMessage: string | null;
+} {
+    if (!errBody || typeof errBody !== 'object' || Array.isArray(errBody)) {
+        return { detail: null, detailReason: null, detailMessage: null };
+    }
+    const rec = errBody as Record<string, unknown>;
+    const rawDetail = rec.detail;
+    if (typeof rawDetail === 'string') {
+        const trimmed = rawDetail.trim() || null;
+        return { detail: trimmed, detailReason: trimmed, detailMessage: nonEmptyErrorString(rec.message) };
+    }
+    if (rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail)) {
+        const detailObj = rawDetail as Record<string, unknown>;
+        const detailReason = nonEmptyErrorString(detailObj.reason) ?? nonEmptyErrorString(detailObj.error);
+        const detailMessage = nonEmptyErrorString(detailObj.message);
+        return {
+            detail: detailReason ?? detailMessage ?? null,
+            detailReason,
+            detailMessage,
+        };
+    }
+    if (Array.isArray(rawDetail) && rawDetail.length > 0) {
+        const first = rawDetail[0] as Record<string, unknown> | undefined;
+        const detailMessage = first && typeof first === 'object' ? nonEmptyErrorString(first.msg) : null;
+        return {
+            detail: detailMessage ?? 'validation_error',
+            detailReason: 'validation_error',
+            detailMessage,
+        };
+    }
+    const detailReason = nonEmptyErrorString(rec.reason) ?? nonEmptyErrorString(rec.error);
+    const detailMessage = nonEmptyErrorString(rec.message);
+    return {
+        detail: detailReason ?? detailMessage ?? null,
+        detailReason,
+        detailMessage,
+    };
 }
 
 function localizedErrorTextFromMessage(message: string): LocalizedErrorText {
@@ -77,6 +128,9 @@ export interface VigilBridgeFailure {
     reason: 'vigil_configuration_invalid' | 'vigil_delivery_unknown' | 'vigil_http_rejected' | 'vigil_protocol_invalid';
     errorName: string;
     httpStatus?: number;
+    detail?: string | null;
+    detailReason?: string | null;
+    detailMessage?: string | null;
 }
 
 export function classifyVigilBridgeFailure(error: unknown): VigilBridgeFailure {
@@ -86,6 +140,9 @@ export function classifyVigilBridgeFailure(error: unknown): VigilBridgeFailure {
             reason: error.retryable ? 'vigil_delivery_unknown' : 'vigil_http_rejected',
             errorName: error.name,
             httpStatus: error.status,
+            ...(error.detail ? { detail: error.detail } : {}),
+            ...(error.detailReason ? { detailReason: error.detailReason } : {}),
+            ...(error.detailMessage ? { detailMessage: error.detailMessage } : {}),
         };
     }
     if (error instanceof VigilProtocolError) {
@@ -183,12 +240,12 @@ async function fetchWithRetry<T>(
                 return await consume(res, controller.signal);
             }
             let detail: string | null = null;
-            if (res.status === 409 && String(res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
+            let detailReason: string | null = null;
+            let detailMessage: string | null = null;
+            if (String(res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
                 try {
                     const errBody = await readVigilJson(res, controller.signal);
-                    if (errBody && typeof errBody === 'object' && typeof (errBody as { detail?: unknown }).detail === 'string') {
-                        detail = (errBody as { detail: string }).detail;
-                    }
+                    ({ detail, detailReason, detailMessage } = extractVigilHttpErrorDetail(errBody));
                 } catch {
                     await discardResponseBody(res, controller.signal);
                 }
@@ -198,9 +255,9 @@ async function fetchWithRetry<T>(
             }
             if (res.status >= 400 && res.status < 500) {
                 // Don't retry client errors.
-                throw new VigilHttpError(res.status, false, detail);
+                throw new VigilHttpError(res.status, false, detail, detailReason, detailMessage);
             }
-            lastError = new VigilHttpError(res.status, true);
+            lastError = new VigilHttpError(res.status, true, detail, detailReason, detailMessage);
         } catch (error: unknown) {
             const concrete = error instanceof Error ? error : new Error(String(error));
             if (concrete instanceof VigilHttpError && !concrete.retryable) throw concrete;
@@ -325,7 +382,7 @@ export interface OjContestPayload {
     networkWhitelistPorts?: number[];
     pauseOnDisconnect: boolean;
     screenshotIntervalMs: number;
-    exclusive: boolean;
+    exclusive?: boolean;
     clientLoginBlockBeforeMinutes?: number;
     clientLoginBlockAfterMinutes?: number;
     // Krypton: live media + 8-class event detection
@@ -339,7 +396,10 @@ export interface OjContestPayload {
 export async function pushExamToVigilStrict(payload: OjContestPayload): Promise<void> {
     await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/exam`, {
         method: 'POST',
-        body: payload,
+        body: {
+            ...payload,
+            exclusive: false,
+        },
     });
     logger.info('pushed exam %s to Vigil', payload.ojContestId);
 }
@@ -351,15 +411,37 @@ export async function deleteExamFromVigilStrict(ojContestId: string): Promise<vo
     logger.info('deleted exam %s from Vigil', ojContestId);
 }
 
-export async function closeSessionOnVigil(ojContestId: string, sessionId: string, closeReason: string): Promise<void> {
+export interface CloseSessionOnVigilOptions {
+    ojDomainId?: string;
+    throwOnError?: boolean;
+}
+
+export async function closeSessionOnVigil(
+    ojContestId: string,
+    sessionId: string,
+    closeReason: string,
+    options: CloseSessionOnVigilOptions = {},
+): Promise<void> {
+    const normalizedContestId = typeof ojContestId === 'string' ? ojContestId.trim() : '';
+    const normalizedDomainId = typeof options.ojDomainId === 'string' ? options.ojDomainId.trim() : '';
+    const url = normalizedContestId
+        ? `${baseUrl()}/api/integrations/oj/exam/${encodeURIComponent(normalizedContestId)}/close-session`
+        : `${baseUrl()}/api/integrations/oj/close-session`;
+    const body: Record<string, unknown> = {
+        sessionId,
+        closeReason,
+        ...(!normalizedContestId ? { ojContestId: '' } : {}),
+        ...(normalizedDomainId ? { ojDomainId: normalizedDomainId } : {}),
+    };
     try {
-        await fetchVigilVoid(`${baseUrl()}/api/integrations/oj/exam/${ojContestId}/close-session`, {
+        await fetchVigilVoid(url, {
             method: 'POST',
-            body: { sessionId, closeReason },
+            body,
         });
-        logger.info('closed Vigil session %s (reason=%s)', sessionId, closeReason);
-    } catch (e: any) {
-        logger.error('failed to close Vigil session %s: %s', sessionId, e.message);
+        logger.info('closed Vigil session %s (contest=%s reason=%s)', sessionId, normalizedContestId || 'unbound', closeReason);
+    } catch (e: unknown) {
+        logger.error('failed to close Vigil session %s: %s', sessionId, e instanceof Error ? e.message : String(e));
+        if (options.throwOnError) throw e;
     }
 }
 
@@ -1373,12 +1455,13 @@ export interface VerifiedVigilSession {
     valid: true;
     ojUserId: number;
     ojDomainId: string;
-    ojContestId: string;
+    ojContestId: string | null;
     machineId: string;
     clientProtocolVersion: number;
     clientVersion: string;
     isTemporary: boolean;
     scopeOverride: boolean;
+    scopeOverrideContestIds?: string[];
 }
 
 export type VigilAccessVerification = { valid: false } | VerifiedVigilSession;
@@ -1392,19 +1475,492 @@ export async function verifyAccessTokenWithVigil(sessionId: string, accessToken:
     });
     const malformed = 'Vigil token verification response was malformed.';
     const {
-        valid, ojUserId, ojContestId, ojDomainId = 'system', machineId = '', clientProtocolVersion = 0,
-        clientVersion = '', isTemporary = false, scopeOverride = false,
+        valid, ojUserId, ojContestId = null, ojDomainId = 'system', machineId = '', clientProtocolVersion = 0,
+        clientVersion = '', isTemporary = false, scopeOverride = false, scopeOverrideContestIds,
     } = bridgeRecord(raw, malformed);
     if (valid === false) return { valid: false };
+    let normalizedContestId: string | null;
+    if (ojContestId === null || ojContestId === '') {
+        normalizedContestId = null;
+    } else if (typeof ojContestId === 'string' && /^[a-f0-9]{24}$/i.test(ojContestId)) {
+        normalizedContestId = ojContestId;
+    } else {
+        throw new VigilProtocolError(malformed);
+    }
+    let normalizedOverrideContestIds: string[] | undefined;
+    if (scopeOverrideContestIds !== undefined) {
+        if (!Array.isArray(scopeOverrideContestIds)) throw new VigilProtocolError(malformed);
+        const deduped: string[] = [];
+        const seen = new Set<string>();
+        for (const item of scopeOverrideContestIds) {
+            if (typeof item !== 'string' || !/^[a-f0-9]{24}$/i.test(item)) {
+                throw new VigilProtocolError(malformed);
+            }
+            const lower = item.toLowerCase();
+            if (!seen.has(lower)) {
+                seen.add(lower);
+                deduped.push(item);
+            }
+        }
+        normalizedOverrideContestIds = deduped;
+    }
     if (
         valid !== true || typeof ojUserId !== 'number' || !Number.isSafeInteger(ojUserId) || ojUserId <= 0
-        || typeof ojContestId !== 'string' || !/^[a-f0-9]{24}$/i.test(ojContestId)
         || typeof ojDomainId !== 'string' || !ojDomainId
         || typeof clientProtocolVersion !== 'number' || !Number.isSafeInteger(clientProtocolVersion) || clientProtocolVersion < 0
         || typeof machineId !== 'string' || typeof clientVersion !== 'string'
         || typeof isTemporary !== 'boolean' || typeof scopeOverride !== 'boolean'
     ) throw new VigilProtocolError(malformed);
-    return { valid, ojUserId, ojDomainId, ojContestId, machineId, clientProtocolVersion, clientVersion, isTemporary, scopeOverride };
+    return {
+        valid,
+        ojUserId,
+        ojDomainId,
+        ojContestId: normalizedContestId,
+        machineId,
+        clientProtocolVersion,
+        clientVersion,
+        isTemporary,
+        scopeOverride,
+        ...(normalizedOverrideContestIds !== undefined ? { scopeOverrideContestIds: normalizedOverrideContestIds } : {}),
+    };
+}
+
+export interface VigilSelectContestPayload {
+    sessionId: string;
+    ojContestId: string;
+    ojUserId: number;
+    domainId: string;
+    machineId: string;
+    takeoverSessionId?: string | null;
+}
+
+export interface VigilSelectStatusQuery {
+    requestId: string;
+    sessionId: string;
+}
+
+export type VigilSelectTeamRole = 'captain' | 'member' | 'individual' | 'none';
+
+export type VigilSelectContestResult =
+    | {
+        status: 'bound';
+        sessionId: string;
+        ojContestId: string;
+        teamRole: VigilSelectTeamRole | null;
+        teamCapabilities: VigilTeamCapabilities | null;
+        participationMode?: 'individual' | 'team';
+        teamId?: string | null;
+        teamRevision?: number | null;
+        scopeOverride?: boolean;
+        message?: string | null;
+    }
+    | {
+        status: 'pending_approval';
+        requestId: string;
+        ojContestId?: string | null;
+        message?: string | null;
+    }
+    | {
+        status: 'takeover_required';
+        takeoverSessionId: string;
+        previousMachineId: string | null;
+        reason?: string | null;
+        ojContestId?: string | null;
+        message?: string | null;
+    }
+    | {
+        status: 'rejected';
+        reason: string;
+        message?: string | null;
+        requestId?: string | null;
+        waitUntil?: string | null;
+        ojContestId?: string | null;
+        httpStatus?: number;
+    };
+
+export interface VigilUnbindContestPayload {
+    sessionId: string;
+    ojDomainId: string;
+    expectedContestId: string;
+    ojUserId: number;
+    remainingContestIds?: string[];
+    allowEmptyRemaining?: boolean;
+}
+
+export type VigilUnbindContestResult =
+    | {
+        status: 'unbound';
+        sessionId: string;
+        previousContestId?: string | null;
+        message?: string | null;
+    }
+    | {
+        status: 'rejected';
+        reason: string;
+        message?: string | null;
+        sessionId?: string | null;
+        httpStatus?: number;
+    };
+
+const VIGIL_TEAM_CAPABILITY_KEYS = [
+    'canBrowseProblems',
+    'canViewTeamRecords',
+    'canEditCode',
+    'canRun',
+    'canSubmit',
+    'canUseVirtualPrint',
+    'canMinimize',
+] as const;
+
+function parseOptionalNullableText(value: unknown, malformed: string): string | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value !== 'string') throw new VigilProtocolError(malformed);
+    return value || null;
+}
+
+function parseOptionalContestHexId(value: unknown, malformed: string): string | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    if (typeof value !== 'string' || !/^[a-f0-9]{24}$/i.test(value)) throw new VigilProtocolError(malformed);
+    return value;
+}
+
+function parseOptionalTeamCapabilities(value: unknown, malformed: string): VigilTeamCapabilities | null {
+    if (value === undefined || value === null) return null;
+    const rec = bridgeRecord(value, malformed);
+    const keys = Object.keys(rec);
+    if (keys.length === 0) return null;
+    if (keys.length !== VIGIL_TEAM_CAPABILITY_KEYS.length) throw new VigilProtocolError(malformed);
+    for (const key of VIGIL_TEAM_CAPABILITY_KEYS) {
+        if (typeof rec[key] !== 'boolean') throw new VigilProtocolError(malformed);
+    }
+    return {
+        canBrowseProblems: rec.canBrowseProblems as boolean,
+        canViewTeamRecords: rec.canViewTeamRecords as boolean,
+        canEditCode: rec.canEditCode as boolean,
+        canRun: rec.canRun as boolean,
+        canSubmit: rec.canSubmit as boolean,
+        canUseVirtualPrint: rec.canUseVirtualPrint as boolean,
+        canMinimize: rec.canMinimize as boolean,
+    };
+}
+
+function parseVigilSelectContestResult(
+    raw: unknown,
+    expected: {
+        expectedSessionId?: string;
+        expectedContestId?: string;
+        expectedRequestId?: string;
+    } = {},
+): VigilSelectContestResult {
+    const malformed = 'Vigil contest selection response was malformed.';
+    const rec = bridgeRecord(raw, malformed);
+    const status = bridgeString(rec.status, malformed);
+    if (status === 'bound') {
+        const sessionId = bridgeString(rec.sessionId, malformed)!;
+        const ojContestId = bridgeString(rec.ojContestId, malformed)!;
+        if (!/^[a-f0-9]{24}$/i.test(ojContestId)) throw new VigilProtocolError(malformed);
+        if (expected.expectedSessionId && sessionId !== expected.expectedSessionId) {
+            throw new VigilProtocolError('Vigil contest selection session identity mismatch.');
+        }
+        if (expected.expectedContestId && ojContestId !== expected.expectedContestId) {
+            throw new VigilProtocolError('Vigil contest selection contest identity mismatch.');
+        }
+        let teamRole: VigilSelectTeamRole | null = null;
+        if (rec.teamRole !== undefined && rec.teamRole !== null && rec.teamRole !== '') {
+            if (
+                rec.teamRole !== 'captain'
+                && rec.teamRole !== 'member'
+                && rec.teamRole !== 'individual'
+                && rec.teamRole !== 'none'
+            ) {
+                throw new VigilProtocolError(malformed);
+            }
+            teamRole = rec.teamRole;
+        }
+        const teamCapabilities = parseOptionalTeamCapabilities(rec.teamCapabilities, malformed);
+        const result: Extract<VigilSelectContestResult, { status: 'bound' }> = {
+            status: 'bound',
+            sessionId,
+            ojContestId,
+            teamRole,
+            teamCapabilities,
+        };
+        if (rec.participationMode !== undefined) {
+            if (rec.participationMode !== 'individual' && rec.participationMode !== 'team') {
+                throw new VigilProtocolError(malformed);
+            }
+            result.participationMode = rec.participationMode;
+        }
+        const teamId = parseOptionalContestHexId(rec.teamId, malformed);
+        if (teamId !== undefined) result.teamId = teamId;
+        if (rec.teamRevision !== undefined) {
+            if (rec.teamRevision === null) {
+                result.teamRevision = null;
+            } else {
+                const rev = bridgeInteger(rec.teamRevision, malformed)!;
+                if (rev < 1) throw new VigilProtocolError(malformed);
+                result.teamRevision = rev;
+            }
+        }
+        if (rec.scopeOverride !== undefined) {
+            if (typeof rec.scopeOverride !== 'boolean') throw new VigilProtocolError(malformed);
+            result.scopeOverride = rec.scopeOverride;
+        }
+        const message = parseOptionalNullableText(rec.message, malformed);
+        if (message !== undefined) result.message = message;
+        return result;
+    }
+    if (status === 'pending_approval') {
+        const requestId = bridgeString(rec.requestId, malformed)!;
+        if (expected.expectedRequestId && requestId !== expected.expectedRequestId) {
+            throw new VigilProtocolError('Vigil contest selection request identity mismatch.');
+        }
+        const ojContestId = parseOptionalContestHexId(rec.ojContestId, malformed);
+        if (expected.expectedContestId && ojContestId && ojContestId !== expected.expectedContestId) {
+            throw new VigilProtocolError('Vigil contest selection contest identity mismatch.');
+        }
+        const message = parseOptionalNullableText(rec.message, malformed);
+        return {
+            status: 'pending_approval',
+            requestId,
+            ...(ojContestId !== undefined ? { ojContestId } : {}),
+            ...(message !== undefined ? { message } : {}),
+        };
+    }
+    if (status === 'takeover_required') {
+        const takeoverSessionId = bridgeString(rec.takeoverSessionId, malformed)!;
+        const previousMachineId = parseOptionalNullableText(rec.previousMachineId, malformed) ?? null;
+        const reason = parseOptionalNullableText(rec.reason, malformed);
+        const ojContestId = parseOptionalContestHexId(rec.ojContestId, malformed);
+        if (expected.expectedContestId && ojContestId && ojContestId !== expected.expectedContestId) {
+            throw new VigilProtocolError('Vigil contest selection contest identity mismatch.');
+        }
+        const message = parseOptionalNullableText(rec.message, malformed);
+        return {
+            status: 'takeover_required',
+            takeoverSessionId,
+            previousMachineId,
+            ...(reason !== undefined ? { reason } : {}),
+            ...(ojContestId !== undefined ? { ojContestId } : {}),
+            ...(message !== undefined ? { message } : {}),
+        };
+    }
+    if (status === 'rejected') {
+        const reason = bridgeString(rec.reason, malformed)!;
+        const requestId = parseOptionalNullableText(rec.requestId, malformed);
+        if (expected.expectedRequestId && requestId && requestId !== expected.expectedRequestId) {
+            throw new VigilProtocolError('Vigil contest selection request identity mismatch.');
+        }
+        const ojContestId = parseOptionalContestHexId(rec.ojContestId, malformed);
+        if (expected.expectedContestId && ojContestId && ojContestId !== expected.expectedContestId) {
+            throw new VigilProtocolError('Vigil contest selection contest identity mismatch.');
+        }
+        const message = parseOptionalNullableText(rec.message, malformed);
+        const waitUntil = parseOptionalNullableText(rec.waitUntil, malformed);
+        return {
+            status: 'rejected',
+            reason,
+            ...(message !== undefined ? { message } : {}),
+            ...(requestId !== undefined ? { requestId } : {}),
+            ...(waitUntil !== undefined ? { waitUntil } : {}),
+            ...(ojContestId !== undefined ? { ojContestId } : {}),
+        };
+    }
+    throw new VigilProtocolError(malformed);
+}
+
+function parseVigilUnbindContestResult(
+    raw: unknown,
+    expected: {
+        expectedSessionId: string;
+        expectedContestId: string;
+    },
+): VigilUnbindContestResult {
+    const malformed = 'Vigil contest unbind response was malformed.';
+    const rec = bridgeRecord(raw, malformed);
+    const status = bridgeString(rec.status, malformed);
+    if (status === 'unbound') {
+        const sessionId = bridgeString(rec.sessionId, malformed)!;
+        if (sessionId !== expected.expectedSessionId) {
+            throw new VigilProtocolError('Vigil contest unbind session identity mismatch.');
+        }
+        const previousContestId = parseOptionalContestHexId(rec.previousContestId, malformed);
+        if (previousContestId && previousContestId !== expected.expectedContestId) {
+            throw new VigilProtocolError('Vigil contest unbind contest identity mismatch.');
+        }
+        const message = parseOptionalNullableText(rec.message, malformed);
+        return {
+            status: 'unbound',
+            sessionId,
+            ...(previousContestId !== undefined ? { previousContestId } : {}),
+            ...(message !== undefined ? { message } : {}),
+        };
+    }
+    if (status === 'rejected') {
+        const reason = bridgeString(rec.reason, malformed)!;
+        const sessionId = parseOptionalNullableText(rec.sessionId, malformed);
+        if (sessionId && sessionId !== expected.expectedSessionId) {
+            throw new VigilProtocolError('Vigil contest unbind session identity mismatch.');
+        }
+        const message = parseOptionalNullableText(rec.message, malformed);
+        return {
+            status: 'rejected',
+            reason,
+            ...(message !== undefined ? { message } : {}),
+            ...(sessionId !== undefined ? { sessionId } : {}),
+        };
+    }
+    throw new VigilProtocolError(malformed);
+}
+
+function rejectedFromVigilClientHttpError(error: unknown): {
+    status: 'rejected';
+    reason: string;
+    message?: string | null;
+    httpStatus: number;
+} | null {
+    if (!(error instanceof VigilHttpError)) return null;
+    if (error.status < 400 || error.status >= 500 || !error.detailReason) return null;
+    return {
+        status: 'rejected',
+        reason: error.detailReason,
+        ...(error.detailMessage ? { message: error.detailMessage } : {}),
+        httpStatus: error.status,
+    };
+}
+
+export async function selectContestOnVigil(payload: VigilSelectContestPayload): Promise<VigilSelectContestResult> {
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+    const domainId = typeof payload.domainId === 'string' ? payload.domainId.trim() : '';
+    const machineId = typeof payload.machineId === 'string' ? payload.machineId.trim() : '';
+    if (
+        !sessionId
+        || !/^[a-f0-9]{24}$/i.test(payload.ojContestId)
+        || !Number.isSafeInteger(payload.ojUserId)
+        || payload.ojUserId <= 0
+        || !domainId
+        || !machineId
+        || (
+            payload.takeoverSessionId !== undefined
+            && payload.takeoverSessionId !== null
+            && (typeof payload.takeoverSessionId !== 'string' || !payload.takeoverSessionId.trim())
+        )
+    ) {
+        throw new TypeError('Invalid Vigil contest selection payload.');
+    }
+    let raw: unknown;
+    try {
+        raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/select-contest`, {
+            method: 'POST',
+            body: {
+                sessionId,
+                ojContestId: payload.ojContestId,
+                ojUserId: payload.ojUserId,
+                domainId,
+                machineId,
+                ...(payload.takeoverSessionId ? { takeoverSessionId: payload.takeoverSessionId.trim() } : {}),
+            },
+            retries: 1,
+            timeout: 15_000,
+        });
+    } catch (error) {
+        const rejected = rejectedFromVigilClientHttpError(error);
+        if (rejected) return rejected;
+        throw error;
+    }
+    return parseVigilSelectContestResult(raw, {
+        expectedSessionId: sessionId,
+        expectedContestId: payload.ojContestId,
+    });
+}
+
+export async function getSelectStatusOnVigil(query: VigilSelectStatusQuery): Promise<VigilSelectContestResult> {
+    const requestId = typeof query.requestId === 'string' ? query.requestId.trim() : '';
+    const sessionId = typeof query.sessionId === 'string' ? query.sessionId.trim() : '';
+    if (!requestId || !sessionId) {
+        throw new TypeError('Invalid Vigil contest selection status query.');
+    }
+    const params = new URLSearchParams({
+        requestId,
+        sessionId,
+    });
+    let raw: unknown;
+    try {
+        raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/select-status?${params.toString()}`, {
+            retries: 1,
+            timeout: 10_000,
+        });
+    } catch (error) {
+        const rejected = rejectedFromVigilClientHttpError(error);
+        if (rejected) return { ...rejected, requestId };
+        throw error;
+    }
+    return parseVigilSelectContestResult(raw, {
+        expectedSessionId: sessionId,
+        expectedRequestId: requestId,
+    });
+}
+
+export async function unbindContestOnVigil(payload: VigilUnbindContestPayload): Promise<VigilUnbindContestResult> {
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+    const ojDomainId = typeof payload.ojDomainId === 'string' ? payload.ojDomainId.trim() : '';
+    let remainingContestIds: string[] | undefined;
+    if (payload.remainingContestIds !== undefined) {
+        if (!Array.isArray(payload.remainingContestIds)) {
+            throw new TypeError('Invalid Vigil contest unbind payload.');
+        }
+        const deduped: string[] = [];
+        const seen = new Set<string>();
+        for (const item of payload.remainingContestIds) {
+            if (typeof item !== 'string' || !/^[a-f0-9]{24}$/i.test(item)) {
+                throw new TypeError('Invalid Vigil contest unbind payload.');
+            }
+            const lower = item.toLowerCase();
+            if (!seen.has(lower)) {
+                seen.add(lower);
+                deduped.push(item);
+            }
+        }
+        remainingContestIds = deduped;
+    }
+    if (payload.allowEmptyRemaining !== undefined && typeof payload.allowEmptyRemaining !== 'boolean') {
+        throw new TypeError('Invalid Vigil contest unbind payload.');
+    }
+    if (
+        !sessionId
+        || !ojDomainId
+        || !/^[a-f0-9]{24}$/i.test(payload.expectedContestId)
+        || !Number.isSafeInteger(payload.ojUserId)
+        || payload.ojUserId <= 0
+    ) {
+        throw new TypeError('Invalid Vigil contest unbind payload.');
+    }
+    let raw: unknown;
+    try {
+        raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/unbind-contest`, {
+            method: 'POST',
+            body: {
+                sessionId,
+                ojDomainId,
+                expectedContestId: payload.expectedContestId,
+                ojUserId: payload.ojUserId,
+                ...(remainingContestIds !== undefined ? { remainingContestIds } : {}),
+                ...(payload.allowEmptyRemaining !== undefined ? { allowEmptyRemaining: payload.allowEmptyRemaining } : {}),
+            },
+            retries: 1,
+            timeout: 15_000,
+        });
+    } catch (error) {
+        const rejected = rejectedFromVigilClientHttpError(error);
+        if (rejected) return { ...rejected, sessionId };
+        throw error;
+    }
+    return parseVigilUnbindContestResult(raw, {
+        expectedSessionId: sessionId,
+        expectedContestId: payload.expectedContestId,
+    });
 }
 
 export async function preflightExamPreloginOnVigil(subjects: ExamPreloginEndpointSubject[]): Promise<ExamPreloginEndpointReadiness[]> {

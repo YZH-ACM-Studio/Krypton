@@ -11,9 +11,12 @@
  *    md+: thin square icon rail. <md: bottom horizontally scrollable tabs.
  *    The items deep-link via hash (#overview / #problems / ...).
  */
+import { isRecord } from '@hydrooj/common';
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { Bell, ClipboardList, Code2, ListOrdered, MessageSquare, Monitor, Moon, Printer, Sun, Swords, Trophy, type LucideIcon } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
+import { fetchHydroResponse, formatHydroErrorResponse } from '@/lib/error-presenter';
 import { examModeTidFromPath } from '@/lib/exam-mode-path';
 import { examServerClock } from '@/lib/exam-server-clock';
 import { cn } from '@/lib/cn';
@@ -24,9 +27,112 @@ import { alertDialog } from '@/components/ui/dialog';
 import { Menu, type MenuItem } from '@/components/ui/menu';
 import { MiniTabs, type MiniTabItem } from '@/components/ui/mini-tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { ToastProvider } from '@/components/ui/toast';
+import { toast, ToastProvider } from '@/components/ui/toast';
 import { readTeamExamModeContext, TeamExamModeSummary } from '@/components/team-exam-mode';
 import { useRecordSocket } from '@/hooks/use-record-socket';
+
+export const EXAM_SELECT_FALLBACK_ERROR = '进入考试失败，请稍后重试或联系监考教师。';
+const CJK_RE = /[\u4E00-\u9FFF]/;
+
+const EXAM_SELECT_REASON_MESSAGES: Record<string, string> = {
+  client_session_required: '请通过监考客户端登录后再选择考试。',
+  invalid_contest_id: '考试编号无效。',
+  invalid_request_id: '缺少审批请求编号。',
+  invalid_takeover_session_id: '接管会话编号无效。',
+  invalid_selection_request: '选场请求参数无效，请刷新页面后重试。',
+  request_id_required: '缺少审批请求编号。',
+  contest_not_found: '未找到该考试或考试尚未开放。',
+  contest_not_published: '未找到该考试或考试尚未开放。',
+  contest_hidden: '未找到该考试或考试尚未开放。',
+  contest_unknown: '目标考试未同步到监考服务，请联系考务人员。',
+  contest_domain_mismatch: '目标考试不属于当前域。',
+  collaborator_cannot_attend: '你是本场考试的协作者，不能以正式学生身份参加。',
+  not_assigned: '你不在本场考试允许的参赛范围内。',
+  scope_miss: '你不在本场考试允许的参赛范围内。',
+  invitation_required: '本场考试需要邀请码，请先完成报名。',
+  course_exam_gate_blocked: '尚未满足本场考试的前置学习要求。',
+  student_finished: '你已完成本场考试交卷，无法再次进入。如需重进请联系监考老师重置。',
+  student_finish_pending: '你正在主动结束当前考试，请等待确认完成后再操作。',
+  contest_ended: '本场考试已结束，无法进入。',
+  not_in_window: '当前尚未到本场考试的入场时间，请稍候。',
+  outside_selector_horizon: '当前尚未到本场考试的入场时间，请稍候。',
+  contest_not_in_client_login_window: '尚未进入本场考试的客户端登录时间窗。',
+  active_team_required: '你尚未加入本场团队赛的有效队伍。',
+  team_batch_not_finalized: '本场团队赛分队尚未定版，请联系考务。',
+  team_role_mismatch: '队伍角色状态已变化，请刷新后重试。',
+  team_session_active_on_another_machine: '检测到你在另一台机器存在本场团队赛的活跃会话，请确认是否接管。',
+  temporary_user_contest_locked: '临时账号仅限参加获批的单场考试，不能切换到其他考试。',
+  client_protocol_too_old: '当前监考客户端版本过低，请更新后再进入本场团队赛。',
+  session_not_found: '客户端考试会话已失效，请重新登录监考客户端。',
+  session_not_active: '客户端考试会话已失效，请重新登录监考客户端。',
+  session_id_required: '客户端考试会话已失效，请重新登录监考客户端。',
+  session_rebind_failed: '客户端考试会话绑定失败，请重新登录监考客户端。',
+  session_owner_mismatch: '当前会话与登录账号不一致，请重新登录监考客户端。',
+  machine_mismatch: '当前会话与终端设备不一致，请重新登录监考客户端。',
+  session_domain_mismatch: '当前会话所属域与目标考试不一致。',
+  session_contest_mismatch: '当前会话已切换到其他考试场次，请刷新后重试。',
+  takeover_target_changed: '原机器会话状态已变化，请重新尝试进入考试。',
+  active_session_conflict: '检测到并发会话冲突，请稍后重试。',
+  request_not_found: '未找到对应的入场审批记录，请重新发起申请。',
+  request_session_mismatch: '审批记录与当前客户端会话不匹配，请重新发起申请。',
+  rejected_by_proctor: '监考教师已驳回你的入场申请，如有疑问请联系现场监考教师。',
+  rejected: '监考教师已驳回你的入场申请，如有疑问请联系现场监考教师。',
+  timed_out: '入场审批请求已超时，请重新点击进入考试。',
+  switch_endpoint_ineligible: '当前终端不符合本场考试准入或换机条件，请联系监考教师。',
+  switch_push_failed: '未能将场次切换同步到考试客户端，请检查客户端连接后重试。',
+  endpoint_school_mismatch: '当前终端所属学校与本场考试不匹配，请联系监考教师。',
+  endpoint_not_registered: '当前终端未在监考系统登记，请联系监考教师。',
+  endpoint_seat_binding_required: '当前终端未完成机位绑定，无法进入本场考试。',
+  endpoint_ineligible: '当前终端不符合本场考试准入条件，请联系监考教师。',
+  exam_network_execution_ambiguous: '当前考场网络锁活动存在冲突，请联系监考教师处理。',
+  endpoint_eligibility_unavailable: '暂时无法核验终端准入资格，请稍后重试。',
+  endpoint_seat_binding_unavailable: '暂时无法核验终端机位绑定状态，请稍后重试。',
+  exam_network_lock_unavailable: '考场网络锁服务暂时不可用，请稍后重试或联系监考教师。',
+  exam_network_lock_reconcile_failed: '单机网络锁同步失败，已阻断入场，请联系监考教师。',
+  contest_attend_failed: '自动报名本场考试失败，请联系考务。',
+  vigil_unavailable: '监考服务暂时不可用，请稍后重试或联系监考教师。',
+};
+
+function readExamSelectString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function resolveSafeExamRedirect(raw: unknown, fallbackPath: string): string {
+  const candidate = readExamSelectString(raw);
+  if (candidate && candidate.startsWith('/') && !candidate.startsWith('//')) {
+    return domainPath(candidate);
+  }
+  return domainPath(fallbackPath);
+}
+
+function formatWaitUntilHint(waitUntil: unknown): string {
+  const iso = readExamSelectString(waitUntil);
+  if (!iso) return '';
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return '';
+  try {
+    const formatted = new Date(parsed).toLocaleTimeString('zh-CN', { hour12: false });
+    return `（请于 ${formatted} 后重试）`;
+  } catch {
+    return '';
+  }
+}
+
+export function formatExamSelectErrorMessage(reason: unknown, message: unknown, waitUntil?: unknown): string {
+  const rawMessage = readExamSelectString(message);
+  const rawReason = readExamSelectString(reason);
+  const waitHint = formatWaitUntilHint(waitUntil);
+  if (rawMessage && CJK_RE.test(rawMessage)) {
+    return waitHint && !rawMessage.includes('重试') ? `${rawMessage}${waitHint}` : rawMessage;
+  }
+  if (rawReason) {
+    const mapped = EXAM_SELECT_REASON_MESSAGES[rawReason];
+    if (mapped) return `${mapped}${waitHint}`;
+  }
+  return `${EXAM_SELECT_FALLBACK_ERROR}${waitHint}`;
+}
 
 const THEME_TABS: MiniTabItem<ThemePreference>[] = [
   { value: 'light', label: null, ariaLabel: '亮色', icon: Sun },
@@ -52,7 +158,6 @@ interface ExamShellModeData {
     studentId?: string;
     realName?: string;
   };
-  exclusive?: boolean;
   switchContests?: unknown;
   tid?: unknown;
   title?: string;
@@ -302,15 +407,113 @@ function StudentBadge() {
   );
 }
 
-function ExamContestSwitcher({ exclusive, contests }: { exclusive: boolean; contests: ExamSwitchContest[] }) {
-  if (exclusive) return null;
+function ExamContestSwitcher({
+  contests,
+  selectorHref,
+  previewMode,
+}: {
+  contests: ExamSwitchContest[];
+  selectorHref: string;
+  previewMode: boolean;
+}) {
+  const [switchingTid, setSwitchingTid] = useState<string | null>(null);
+  const switchingRef = useRef(false);
+
+  const handleSwitchContest = useCallback(async (contest: ExamSwitchContest) => {
+    if (switchingRef.current) return;
+    switchingRef.current = true;
+    setSwitchingTid(contest.id);
+    const toastId = toast.loading(`正在切换到「${contest.title}」…`);
+    let navigating = false;
+    try {
+      const response = await fetchHydroResponse(
+        domainPath('/api/exam-mode/select'),
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tid: contest.id }),
+        },
+        EXAM_SELECT_FALLBACK_ERROR,
+      );
+      const rawText = await response.text();
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(rawText) as unknown;
+      } catch {
+        parsed = null;
+      }
+      const record = isRecord(parsed) ? parsed : null;
+      const status = record ? readExamSelectString(record.status) : null;
+
+      if (status === 'bound') {
+        navigating = true;
+        toast.dismiss(toastId);
+        window.location.assign(resolveSafeExamRedirect(record?.redirect, `/exam-mode/${contest.id}`));
+        return;
+      }
+
+      if (status === 'pending_approval') {
+        const requestId = readExamSelectString(record?.requestId);
+        navigating = true;
+        toast.info('进入该场考试需要监考教师审批，正在前往考试入口…', { id: toastId });
+        if (requestId) {
+          const sep = selectorHref.includes('?') ? '&' : '?';
+          window.location.assign(
+            `${selectorHref}${sep}pendingRequestId=${encodeURIComponent(requestId)}&pendingTid=${encodeURIComponent(contest.id)}`,
+          );
+        } else {
+          window.location.assign(selectorHref);
+        }
+        return;
+      }
+
+      if (status === 'takeover_required') {
+        navigating = true;
+        toast.info('需确认接管其他机器会话，正在前往考试入口…', { id: toastId });
+        window.location.assign(selectorHref);
+        return;
+      }
+
+      if (status === 'rejected') {
+        toast.error(formatExamSelectErrorMessage(record?.reason, record?.message, record?.waitUntil), { id: toastId });
+        return;
+      }
+
+      if (!response.ok) {
+        if (record && (record.reason !== undefined || record.message !== undefined)) {
+          toast.error(formatExamSelectErrorMessage(record.reason, record.message, record.waitUntil), { id: toastId });
+        } else {
+          toast.error(formatHydroErrorResponse(rawText, response.status, EXAM_SELECT_FALLBACK_ERROR), { id: toastId });
+        }
+        return;
+      }
+      toast.error('切换比赛失败，请前往考试入口重试。', { id: toastId });
+    } catch (error) {
+      const msg = error instanceof Error && CJK_RE.test(error.message) ? error.message : EXAM_SELECT_FALLBACK_ERROR;
+      toast.error(msg, { id: toastId });
+    } finally {
+      if (!navigating) {
+        switchingRef.current = false;
+        setSwitchingTid(null);
+      }
+    }
+  }, [selectorHref]);
+
   const items: (MenuItem | 'separator')[] = [
-    ...contests.map((contest) => ({ label: contest.title, href: `/exam-mode/${contest.id}` })),
+    ...contests.map((contest): MenuItem => (
+      previewMode
+        ? { label: contest.title, href: domainPath(`/exam-mode/${contest.id}`) }
+        : {
+            label: contest.title,
+            disabled: switchingTid !== null,
+            onSelect: () => { void handleSwitchContest(contest); },
+          }
+    )),
     ...(contests.length > 0 ? ['separator' as const] : []),
-    { label: '考试入口', href: '/exam-mode' },
+    { label: '考试入口', href: selectorHref },
   ];
   return (
-    <div className="hidden md:block">
     <Menu
       label="切换比赛"
       items={items}
@@ -320,8 +523,10 @@ function ExamContestSwitcher({ exclusive, contests }: { exclusive: boolean; cont
           type="button"
           variant="ghost"
           size="sm"
+          className="shrink-0 px-1.5 md:px-2.5"
           aria-label="切换比赛"
           aria-expanded={expanded}
+          loading={switchingTid !== null}
           onClick={onClick}
         >
           <Swords />
@@ -329,16 +534,30 @@ function ExamContestSwitcher({ exclusive, contests }: { exclusive: boolean; cont
         </Button>
       )}
     />
-    </div>
   );
 }
 
-function ExamTopBar({ title, subtitle, right }: { title?: string; subtitle?: ReactNode; right?: ReactNode }) {
+function ExamTopBar({
+  title,
+  subtitle,
+  right,
+  showSwitcher = true,
+}: {
+  title?: string;
+  subtitle?: ReactNode;
+  right?: ReactNode;
+  showSwitcher?: boolean;
+}) {
   const bs = useBootstrap();
-  const examMode = ((bs.page.data || {}) as ExamShellPageData).examMode || {};
-  const pathTid = typeof window === 'undefined' ? null : examModeTidFromPath(window.location.pathname);
-  const exclusive = examMode.exclusive === true;
+  const pageData = (bs.page.data || {}) as ExamShellPageData & { previewMode?: boolean };
+  const examMode = pageData.examMode || {};
+  const previewMode = examMode.previewMode === true || pageData.previewMode === true;
   const switchContests = readSwitchContests(examMode.switchContests);
+  const selectorHref = domainPath(
+    typeof examMode.urls?.selector === 'string' && examMode.urls.selector.trim()
+      ? examMode.urls.selector.trim()
+      : '/exam-mode',
+  );
   const { preference, setPreference } = useThemePreference(bs.theme);
   const brand = (
     <>
@@ -348,18 +567,19 @@ function ExamTopBar({ title, subtitle, right }: { title?: string; subtitle?: Rea
   );
   return (
     <header className="flex h-12 min-w-0 shrink-0 items-center gap-1 overflow-hidden border-b border-line bg-bg px-1.5 short:h-11 sm:gap-2 sm:px-3">
-      {exclusive ? (
-        <span className="flex shrink-0 items-center gap-1.5 font-semibold text-fg">{brand}</span>
-      ) : (
-        <a
-          href={pathTid ? `/exam-mode/${pathTid}` : '/exam-mode'}
-          aria-label="Krypton 考试"
-          className="flex shrink-0 items-center gap-1.5 rounded-md font-semibold text-fg outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        >
-          {brand}
-        </a>
-      )}
-      <ExamContestSwitcher exclusive={exclusive} contests={switchContests} />
+      <a
+        href={selectorHref}
+        aria-label="Krypton 考试"
+        className={cn(
+          'shrink-0 items-center gap-1.5 rounded-md font-semibold text-fg outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+          showSwitcher ? 'hidden sm:flex' : 'flex',
+        )}
+      >
+        {brand}
+      </a>
+      {showSwitcher ? (
+        <ExamContestSwitcher contests={switchContests} selectorHref={selectorHref} previewMode={previewMode} />
+      ) : null}
       <div className="mx-2 hidden h-5 w-px shrink-0 bg-line md:block" />
       <div className="min-w-0 flex-1 overflow-hidden">
         {title && <p className="min-w-0 truncate text-sm font-semibold text-fg">{title}</p>}
@@ -467,7 +687,7 @@ export function ExamHomeShell({ children }: { children: ReactNode }) {
   return (
     <ToastProvider>
       <div className="flex h-dvh min-w-0 flex-col bg-bg text-fg">
-        <ExamTopBar />
+        <ExamTopBar showSwitcher={false} />
         <ScrollArea className="min-w-0 flex-1" viewportClassName="p-4 sm:p-6 xl:p-8">
           {children}
         </ScrollArea>
@@ -525,14 +745,18 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
   const section: ExamSection = blockDiscussionPartition ? 'overview' : requestedSection;
   const title = examMode.title || tdoc.title || '考试';
   const givenUrls = examMode.urls || {};
+  const resolveExamUrl = (value: string | undefined, fallback: string) => {
+    const target = value || fallback;
+    return target === '#' ? '#' : domainPath(target);
+  };
   const urls = {
-    overview: givenUrls.overview || (tid ? `/exam-mode/${tid}` : '/exam-mode'),
-    problems: givenUrls.problems || (tid ? `/exam-mode/${tid}/problems` : '#'),
-    announcements: givenUrls.announcements || (tid ? `/exam-mode/${tid}/announcements` : '#'),
-    discussion: givenUrls.discussion || (tid ? `/exam-mode/${tid}/discussion` : '#'),
-    ranking: givenUrls.ranking || (tid ? `/exam-mode/${tid}/ranking` : '#'),
-    print: givenUrls.print || (tid ? `/exam-mode/${tid}/print` : '#'),
-    teamCodeSnapshots: givenUrls.teamCodeSnapshots,
+    overview: resolveExamUrl(givenUrls.overview, tid ? `/exam-mode/${tid}` : '/exam-mode'),
+    problems: resolveExamUrl(givenUrls.problems, tid ? `/exam-mode/${tid}/problems` : '#'),
+    announcements: resolveExamUrl(givenUrls.announcements, tid ? `/exam-mode/${tid}/announcements` : '#'),
+    discussion: resolveExamUrl(givenUrls.discussion, tid ? `/exam-mode/${tid}/discussion` : '#'),
+    ranking: resolveExamUrl(givenUrls.ranking, tid ? `/exam-mode/${tid}/ranking` : '#'),
+    print: resolveExamUrl(givenUrls.print, tid ? `/exam-mode/${tid}/print` : '#'),
+    teamCodeSnapshots: givenUrls.teamCodeSnapshots ? domainPath(givenUrls.teamCodeSnapshots) : undefined,
   };
   useEffect(() => {
     if (!blockDiscussionPartition) return;

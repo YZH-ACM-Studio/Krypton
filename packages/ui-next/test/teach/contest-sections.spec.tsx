@@ -40,7 +40,6 @@ const VIGIL_FIELD_NAMES = [
   'networkWhitelistPorts',
   'pauseOnDisconnect',
   'screenshotIntervalMs',
-  'exclusive',
   'clientLoginBlockBeforeMinutes',
   'clientLoginBlockAfterMinutes',
   'liveEnabled',
@@ -322,11 +321,13 @@ function updateBody(calls: RecordedCall[]): URLSearchParams | null {
 }
 
 describe('vigil entry section', () => {
-  it('keeps every vigil field name from the old contest form', () => {
+  it('keeps every active vigil field name and removes exclusive', () => {
     expect(existsSync(SECTION_FILE), SECTION_FILE).toBe(true);
     const source = readFileSync(SECTION_FILE, 'utf8');
     expect(source).toContain('function VigilEntrySection');
     for (const name of VIGIL_FIELD_NAMES) expect(source, name).toContain(name);
+    expect(source).not.toContain('exclusive');
+    expect(source).not.toContain('锁定当前比赛工作台');
   });
 
   it('hides the resync control from a teacher who is not a system admin', async () => {
@@ -403,8 +404,74 @@ describe('vigil entry section', () => {
     if (!body) throw new Error('missing contest update');
     expect(body.get('liveEnabled')).toBe('false');
     expect(body.get('cameraEnabled')).toBe('false');
+    expect(body.has('exclusive')).toBe(false);
     expect(body.get('title')).toBe(TITLE);
     expect(body.get('pids')).toBe(PIDS);
+  });
+
+  it('omits the removed exclusive switch and never submits exclusive while preserving lockdownMode and networkLockdownMode', async () => {
+    const raw = checkedSnapshot(contestEdit({
+      exclusive: true,
+      lockdownMode: true,
+      networkLockdownMode: true,
+      pauseOnDisconnect: false,
+    }));
+    const calls = installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    const lockdown = await screen.findByRole('switch', { name: '启用客户端锁屏 / 热键拦截' });
+    const networkLockdown = screen.getByRole('switch', { name: '启用网络锁' });
+    const pause = screen.getByRole('switch', { name: '断线时暂停' });
+    expect(lockdown).toBeChecked();
+    expect(networkLockdown).toBeChecked();
+    expect(screen.queryByRole('switch', { name: /锁定当前比赛工作台|锁定考试/ })).toBeNull();
+    expect(document.querySelector('input[name="exclusive"]')).toBeNull();
+
+    await user.click(pause);
+    await waitFor(() => expect(updateBody(calls)).not.toBeNull(), { timeout: 2500 });
+    const body = updateBody(calls);
+    if (!body) throw new Error('missing contest update');
+    expect(body.has('exclusive')).toBe(false);
+    expect(body.get('lockdownMode')).toBe('true');
+    expect(body.get('networkLockdownMode')).toBe('true');
+    expect(body.get('pauseOnDisconnect')).toBe('true');
+  });
+
+  it('never submits exclusive when turning Vigil off', async () => {
+    const raw = checkedSnapshot(contestEdit({
+      vigilEnabled: true,
+      entryMode: 'open',
+      exclusive: true,
+      lockdownMode: true,
+      networkLockdownMode: true,
+    }));
+    const calls = installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    await screen.findByText('启用 Vigil 反作弊');
+    const vigil = document.querySelector('input[name="vigilEnabled"]');
+    if (!(vigil instanceof HTMLInputElement)) throw new TypeError('missing vigil switch');
+    expect(vigil).toBeChecked();
+    await user.click(vigil);
+    await waitFor(() => expect(updateBody(calls)).not.toBeNull(), { timeout: 2500 });
+    const body = updateBody(calls);
+    if (!body) throw new Error('missing contest update');
+    expect(body.get('vigilEnabled')).toBe('false');
+    expect(body.get('lockdownMode')).toBe('false');
+    expect(body.get('networkLockdownMode')).toBe('false');
+    expect(body.has('exclusive')).toBe(false);
   });
 
   it('shows unified 考后封锁与缓冲（分钟） only for client_required and preserves explicit 0 without duplicating web buffer (Q15)', async () => {

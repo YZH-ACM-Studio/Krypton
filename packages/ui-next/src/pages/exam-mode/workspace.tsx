@@ -13,7 +13,7 @@
  * created" and disable any action button that would write data.
  */
 import { isRecord } from '@hydrooj/common';
-import { BookOpen, ChevronRight, Clock, Code, ListChecks, Lock, MessageCircle, Printer, Trophy, Users } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronRight, Clock, Code, ListChecks, Lock, MessageCircle, Printer, Trophy, Users } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { ExamHomeShell } from '@/components/layout/exam-shell';
 import { MarkdownView } from '@/components/markdown-renderer';
@@ -146,6 +146,9 @@ export function ContestWorkspaceContent() {
       ? (examMode as { enabled?: unknown; urls?: Record<string, string>; examControl?: unknown })
       : {};
   const urls = examModeRecord.urls || {};
+  const selectorHref = domainPath(
+    typeof urls.selector === 'string' && urls.selector.trim() ? urls.selector.trim() : '/exam-mode',
+  );
   const teamContext = readTeamExamModeContext(examMode);
   const adminPreview = previewMode || teamContext?.teamRole === 'admin_preview';
 
@@ -208,35 +211,43 @@ export function ContestWorkspaceContent() {
       ) : null}
 
       <Panel>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <Badge variant="outline" className="font-mono">
-            {ruleLabel}
-          </Badge>
-          {notStarted ? (
-            <span className="inline-flex items-center gap-1.5 text-sm text-fg">
-              <StatusDot tone="info" />
-              未开始
-            </span>
-          ) : null}
-          {inWindow ? (
-            <span className="inline-flex items-center gap-1.5 text-sm text-fg">
-              <StatusDot tone="success" pulse />
-              进行中
-            </span>
-          ) : null}
-          {supplementActive ? (
-            <span className="inline-flex items-center gap-1.5 text-sm text-fg">
-              <StatusDot tone="info" pulse />
-              补答中
-            </span>
-          ) : null}
-          {ended ? (
-            <span className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
-              <StatusDot />
-              已结束
-            </span>
-          ) : null}
-          {tdoc.entryMode === 'client_required' ? <Badge variant="outline">客户端强制</Badge> : null}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <Badge variant="outline" className="font-mono">
+              {ruleLabel}
+            </Badge>
+            {notStarted ? (
+              <span className="inline-flex items-center gap-1.5 text-sm text-fg">
+                <StatusDot tone="info" />
+                未开始
+              </span>
+            ) : null}
+            {inWindow ? (
+              <span className="inline-flex items-center gap-1.5 text-sm text-fg">
+                <StatusDot tone="success" pulse />
+                进行中
+              </span>
+            ) : null}
+            {supplementActive ? (
+              <span className="inline-flex items-center gap-1.5 text-sm text-fg">
+                <StatusDot tone="info" pulse />
+                补答中
+              </span>
+            ) : null}
+            {ended ? (
+              <span className="inline-flex items-center gap-1.5 text-sm text-fg-muted">
+                <StatusDot />
+                已结束
+              </span>
+            ) : null}
+            {tdoc.entryMode === 'client_required' ? <Badge variant="outline">客户端强制</Badge> : null}
+          </div>
+          <Button asChild variant="secondary" size="sm">
+            <a href={selectorHref}>
+              <ArrowLeft aria-hidden="true" />
+              返回考试入口
+            </a>
+          </Button>
         </div>
         <div className="mt-3 min-w-0 break-words">
           <h2 className="text-lg font-semibold">{tdoc.title}</h2>

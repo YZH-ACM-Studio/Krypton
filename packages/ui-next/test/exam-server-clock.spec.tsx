@@ -1,7 +1,7 @@
 import { Profiler } from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ExamHomeShell } from '@/components/layout/exam-shell';
+import { ExamDetailShell, ExamHomeShell } from '@/components/layout/exam-shell';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import {
   examServerClock,
@@ -189,7 +189,7 @@ describe('exam server clock', () => {
     expect(screen.getByRole('dialog', { name: '还剩 5 分钟' })).toBeInTheDocument();
   });
 
-  it('shows the contest switcher only when the workspace is not locked', () => {
+  it('always shows the contest switcher in ExamDetailShell even when legacy exclusive flag is present, and omits it in ExamHomeShell', () => {
     vi.useFakeTimers();
     vi.setSystemTime(SERVER);
     const open = render(
@@ -198,14 +198,22 @@ describe('exam server clock', () => {
         switchContests: [{ id: 'abc', title: '另一场比赛' }],
       })}
       >
-        <ExamHomeShell>考试</ExamHomeShell>
+        <ExamDetailShell section="overview" onSectionChange={() => {}}>考试</ExamDetailShell>
       </BootstrapProvider>,
     );
     expect(screen.getByRole('button', { name: '切换比赛' })).toBeInTheDocument();
     open.unmount();
 
-    render(
+    const legacy = render(
       <BootstrapProvider bootstrap={bootstrap(new Date(SERVER).toISOString(), 30 * 60_000, { exclusive: true })}>
+        <ExamDetailShell section="overview" onSectionChange={() => {}}>考试</ExamDetailShell>
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('button', { name: '切换比赛' })).toBeInTheDocument();
+    legacy.unmount();
+
+    render(
+      <BootstrapProvider bootstrap={bootstrap(new Date(SERVER).toISOString(), 30 * 60_000, { exclusive: false })}>
         <ExamHomeShell>考试</ExamHomeShell>
       </BootstrapProvider>,
     );

@@ -292,6 +292,8 @@ export interface ContestEditOptions {
     teamModeClearConfirmation?: string;
     now?: Date;
     unset?: {
+        exclusive?: true | '' | 1;
+        legacyDeadline?: true | '' | 1;
         setPoints?: true;
         setTargetScore?: true;
         examPaperQuotas?: true | '' | 1;
@@ -1113,7 +1115,6 @@ const homework = buildContestRule({
  *   - pauseOnDisconnect  : boolean             — clock pauses on network drop
  *   - screenshotIntervalMs : number            — Vigil periodic capture cadence
  *   - participantGroupIds: ObjectId[]          — userbind UserGroup ids
- *   - exclusive          : boolean             — hide contest picker on entry
  */
 const exam = buildContestRule(
     {
@@ -1233,6 +1234,22 @@ function _getStatusJournal(tsdoc) {
     return tsdoc.journal.sort((a, b) => a.rid.getTimestamp() - b.rid.getTimestamp());
 }
 
+function rejectAndStripExclusiveField(payload: Record<string, unknown> | null | undefined): void {
+    if (!payload || !Object.hasOwn(payload, 'exclusive')) return;
+    const raw = payload.exclusive;
+    if (
+        raw === true
+        || raw === 1
+        || (typeof raw === 'string' && !['', 'false', 'off', 'no', '0'].includes(raw.trim().toLowerCase()))
+    ) {
+        throw new ValidationError('exclusive', null, localizedErrorText`已移除「锁定考试」设置，不再支持开启锁定考试。`);
+    }
+    if (raw !== false && raw !== undefined && raw !== null && raw !== 0 && typeof raw !== 'string') {
+        throw new ValidationError('exclusive', null, localizedErrorText`已移除「锁定考试」设置，不再支持开启锁定考试。`);
+    }
+    delete payload.exclusive;
+}
+
 export async function add(
     domainId: string,
     title: string,
@@ -1247,8 +1264,10 @@ export async function add(
 ) {
     if (!RULES[rule]) throw new ValidationError('rule');
     if (beginAt >= endAt) throw new ValidationError('beginAt', 'endAt');
+    const sanitizedData: Record<string, unknown> = { ...(data as Record<string, unknown>) };
+    rejectAndStripExclusiveField(sanitizedData);
     const prepared = normalizeParticipationConfig({
-        ...data,
+        ...(sanitizedData as Partial<Tdoc>),
         domainId,
         content,
         owner,
@@ -1261,9 +1280,11 @@ export async function add(
         rated,
     });
     if (prepared.participationMode) prepared.participationRevision = 1;
+    delete (data as Record<string, unknown>).exclusive;
     Object.assign(data, prepared);
     RULES[rule].check(prepared);
     await bus.parallel('contest/before-add', prepared);
+    rejectAndStripExclusiveField(prepared as Record<string, unknown>);
     const docId = await document.add(domainId, content, owner, document.TYPE_CONTEST, null, null, null, {
         assign: [],
         ...prepared,
@@ -1425,6 +1446,7 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>,
 }
 
 async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions) {
+    rejectAndStripExclusiveField($set as Record<string, unknown>);
     if ($set.rule && $set.rule !== 'contest' && !RULES[$set.rule]) throw new ValidationError('rule');
     const current = await document.get(domainId, document.TYPE_CONTEST, tid);
     if (!current) throw new ContestNotFoundError(domainId, tid);
@@ -1493,6 +1515,7 @@ async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<T
     }
 
     await bus.parallel('contest/before-edit', current, $set);
+    rejectAndStripExclusiveField($set as Record<string, unknown>);
     if (next.rule === 'contest') {
         if (readStoredSetConfig(next).purpose !== 'contest') throw new ValidationError('rule');
     } else if (!RULES[next.rule]) {
@@ -1500,7 +1523,10 @@ async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<T
     } else {
         RULES[next.rule].check(next);
     }
-    const $unset = options.unset && Object.keys(options.unset).length ? options.unset : undefined;
+    const $unset = {
+        ...(options.unset || {}),
+        exclusive: '' as const,
+    } as Parameters<typeof document.set<typeof document.TYPE_CONTEST>>[4];
     let res: Tdoc;
     if (modeChanged) {
         await bus.parallel('document/set', domainId, document.TYPE_CONTEST, tid, $set, $unset);

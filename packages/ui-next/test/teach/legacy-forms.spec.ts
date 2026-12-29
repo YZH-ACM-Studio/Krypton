@@ -37,7 +37,6 @@ const VIGIL: ContestVigilFields = {
   networkWhitelistPorts: '',
   pauseOnDisconnect: false,
   screenshotIntervalMs: 60000,
-  exclusive: false,
   clientLoginBlockBeforeMinutes: 60,
   clientLoginBlockAfterMinutes: 30,
   liveEnabled: true,
@@ -338,8 +337,11 @@ describe('contest form body', () => {
     expect(names).toContain('plannedTeamBatchId');
     expect(names).toContain('examScores');
     for (const name of names) {
-      expect(body.has(name), name).toBe(name !== 'hintOverrides');
+      expect(body.has(name), name).toBe(name !== 'hintOverrides' && name !== 'exclusive');
     }
+    expect(body.has('exclusive')).toBe(false);
+    expect(body.get('lockdownMode')).toBe('false');
+    expect(body.get('networkLockdownMode')).toBe('false');
     expect(body.has('assign')).toBe(false);
     expect(body.get('operation')).toBe('update');
     expect(body.get('audienceOnly')).toBe('false');
@@ -374,6 +376,25 @@ describe('contest form body', () => {
   it('omits exam scores for acm even when scores are set', () => {
     const body = contestFormBody(contestState({ scores: { 8: 10, 9: 20 } }));
     expect(body.has('examScores')).toBe(false);
+  });
+
+  it('ignores legacy tdoc.exclusive and never serializes exclusive while keeping lockdownMode and networkLockdownMode', () => {
+    const parsed = parseContestSnapshot(editPayload(4, {
+      exclusive: true,
+      lockdownMode: true,
+      networkLockdownMode: true,
+    }));
+    expect('exclusive' in parsed.state.vigil).toBe(false);
+    expect(parsed.state.vigil.lockdownMode).toBe(true);
+    expect(parsed.state.vigil.networkLockdownMode).toBe(true);
+    const body = contestFormBody(parsed.state);
+    expect(body.has('exclusive')).toBe(false);
+    expect(body.get('lockdownMode')).toBe('true');
+    expect(body.get('networkLockdownMode')).toBe('true');
+
+    const created = parseContestSnapshot(createPayload(2, true), 'acm');
+    expect('exclusive' in created.state.vigil).toBe(false);
+    expect(contestFormBody(created.state).has('exclusive')).toBe(false);
   });
 
   it('sends live and camera flags even when they are false', () => {

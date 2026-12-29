@@ -87,6 +87,20 @@ interface ProgramFocus {
 
 type ProblemFocus = ObjectiveFocus | ProgramFocus;
 
+function resolveSafeSameOriginPath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
+  return domainPath(trimmed);
+}
+
+function resolveFinalizeRedirect(ws: SetWorkspace, result: Record<string, unknown> | undefined): string {
+  if (result && result.unboundToSelector === true) {
+    return resolveSafeSameOriginPath(result.redirect) ?? domainPath('/exam-mode');
+  }
+  return domainPath(sectionHref(ws, 'overview'));
+}
+
 function pageRecord(raw: unknown): Record<string, unknown> {
   if (!isRecord(raw)) throw new TypeError('page data must be an object');
   return raw;
@@ -1137,18 +1151,19 @@ export function SetWorkspacePage(): ReactElement {
           return;
         }
         setFinalizeUnsaved(false);
+        let result: Record<string, unknown>;
         if (ws.officialRound !== undefined) {
           if (!ws.officialRound) throw new Error('当前作答轮次已变化，请刷新页面。');
           const body: Record<string, unknown> = expectedControlVersion === undefined
             ? { roundId: ws.officialRound.id }
             : { roundId: ws.officialRound.id, expectedControlVersion };
-          await postJson(url, body, FINALIZE_FALLBACK);
+          result = await postJson(url, body, FINALIZE_FALLBACK);
         } else {
           const body = new URLSearchParams();
           if (expectedControlVersion !== undefined) body.set('expectedControlVersion', String(expectedControlVersion));
-          await postForm(url, body, FINALIZE_FALLBACK);
+          result = await postForm(url, body, FINALIZE_FALLBACK);
         }
-        window.location.assign(domainPath(sectionHref(ws, 'overview')));
+        window.location.assign(resolveFinalizeRedirect(ws, result));
       } catch (error) {
         triggerControlSync();
         finalizeLock.current = false;

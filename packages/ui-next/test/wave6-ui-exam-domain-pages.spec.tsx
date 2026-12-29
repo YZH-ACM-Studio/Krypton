@@ -339,7 +339,7 @@ describe('exam-mode pages', () => {
     expect(screen.getByText('3 题')).toBeInTheDocument();
     expect(screen.getByText('屏幕锁定')).toBeInTheDocument();
     expect(screen.getByText('人工审核')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /进入考试/ })).toHaveAttribute('href', '/exam-mode/exam-1');
+    expect(screen.getByRole('button', { name: /继续考试/ })).not.toBeDisabled();
     unmount();
 
     // Waiting state with upcoming exam hint

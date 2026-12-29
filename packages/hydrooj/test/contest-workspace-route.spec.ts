@@ -199,7 +199,7 @@ interface PaperModule {
 }
 
 interface ClientSession {
-    contestId: ObjectId;
+    contestId: ObjectId | null;
     domainId: string;
     uid: number;
 }
@@ -342,6 +342,7 @@ function handlerUrl(name: string, ...kwargsList: UrlArgs[]): string {
     }
     const routes: Record<string, (routeArgs: Record<string, string>) => string> = {
         training_main: () => '/problem-sets',
+        exam_mode_home: () => '/exam-mode',
         paper_layout: (routeArgs) => `/paper/${routeArgs.tid}`,
         contest_detail: (routeArgs) => `/contest/${routeArgs.tid}`,
         exam_mode_entry: (routeArgs) => `/exam-mode/${routeArgs.tid}`,
@@ -383,7 +384,7 @@ function handlerUrl(name: string, ...kwargsList: UrlArgs[]): string {
 
 function acmClientUrls(tid: string): Record<string, string | null> {
     return {
-        back: null,
+        back: '/exam-mode',
         manage: null,
         overview: `/exam-mode/${tid}`,
         problem: null,
@@ -414,7 +415,7 @@ function acmClientUrls(tid: string): Record<string, string | null> {
 function paperClientUrls(tid: string, lockKind: boolean, startAt: Date): Record<string, string | null> {
     const attempt = `?examAttempt=${startAt.getTime()}.0`;
     return {
-        back: null,
+        back: '/exam-mode',
         manage: null,
         overview: `/paper/${tid}`,
         problem: null,
@@ -1115,13 +1116,13 @@ function bindVigil(): void {
             return clientSession;
         },
         async effectiveContestAccess(_domainId: string, tdoc: ContestDoc) {
-            const bound = clientSession?.contestId.equals(tdoc.docId) === true;
+            const bound = clientSession?.contestId?.equals(tdoc.docId) === true;
             if (tdoc.entryMode === 'client_required' && !bound) return { ok: false, reason: 'client_only' };
             return { ok: true };
         },
         async isValidClientSessionForContest(key: string, domainId: string, tid: ObjectId, uid: number) {
             return key === 'bound-session' && clientSession?.domainId === domainId
-                && clientSession?.contestId.equals(tid) === true && clientSession?.uid === uid;
+                && clientSession?.contestId?.equals(tid) === true && clientSession?.uid === uid;
         },
     };
 }
@@ -1321,7 +1322,12 @@ async function checkWeightedClientPaper(configured: boolean) {
     expect(workspace?.groups?.[0]?.scoreEach).to.equal(maximum);
     expect(workspace?.groups?.[0]?.items?.[0]?.score).to.equal(maximum);
     if (!configured) expect(workspace?.groups?.[0]?.items?.[0]?.lastScore).to.equal(maximum);
-    expect(Object.keys(page.response.body).sort()).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
+    const bodyKeys = Object.keys(page.response.body).filter((key) => key !== 'examMode').sort();
+    expect(bodyKeys).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
+    if ('examMode' in page.response.body) {
+        const examMode = page.response.body.examMode as { urls?: { selector?: string } } | undefined;
+        expect(examMode?.urls?.selector).to.equal('/exam-mode');
+    }
     const problems = page.response.body.workspaceProblems as Record<string, unknown>;
     expect(problems).to.have.property(String(PROBLEM_PID));
     expect(problems[PROBLEM_PID]).not.to.have.property('reactions');
@@ -2632,7 +2638,12 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
             expect(workspace?.student).to.deep.equal({ name: 'Viewer', studentId: 'viewer-id' });
             expect(rankingReads).to.equal(0);
             expect(identityListReads).to.equal(0);
-            expect(Object.keys(page.response.body).sort()).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
+            const bodyKeys = Object.keys(page.response.body).filter((key) => key !== 'examMode').sort();
+    expect(bodyKeys).to.deep.equal(['langRange', 'tdoc', 'workspace', 'workspaceProblems']);
+    if ('examMode' in page.response.body) {
+        const examMode = page.response.body.examMode as { urls?: { selector?: string } } | undefined;
+        expect(examMode?.urls?.selector).to.equal('/exam-mode');
+    }
             const payload = JSON.stringify(page.response.body);
             for (const secret of ['Other student', 'private-id', 'invite-secret', SECRET_ANSWER]) expect(payload).not.to.include(secret);
         });

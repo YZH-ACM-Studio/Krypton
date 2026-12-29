@@ -9,8 +9,10 @@ import { requirePublishedForStudent } from '../src/lib/set-publication';
 import { usesAcmScoring } from '../src/model/contest-participation';
 
 const tid = new ObjectId();
+const otherTid = new ObjectId();
 const verified = { valid: true, ojUserId: 42, ojDomainId: 'course', ojContestId: tid.toHexString(), clientProtocolVersion: 2 };
 const contest = { docId: tid, domainId: 'course', entryMode: 'client_required', rule: 'acm', vigilEnabled: true };
+const launchState = { otherActiveContests: [] as Array<Record<string, unknown>> };
 const calls: string[] = [];
 const audit: string[] = [];
 const systemSets: Array<[string, unknown]> = [];
@@ -70,9 +72,10 @@ const attendance = {
 };
 
 class Handler {
+    domain?: { _id: string; host?: string | string[] };
     response: { status?: number; body?: unknown; redirect?: string } = {};
     session: Record<string, unknown> = {};
-    request = { ip: '127.0.0.1' };
+    request: { ip: string; host?: string } = { ip: '127.0.0.1' };
 }
 type EntryHandler = Handler & Record<'get' | 'post', (...args: unknown[]) => Promise<void>>;
 const routes = new Map<string, new () => EntryHandler>();
@@ -110,8 +113,33 @@ before(async () => {
             }
             if (request === '../model/contest') return model;
             if (request === '../model/contest-team') return teams;
-            if (request === '../service/db') return { __esModule: true, default: { collection: () => sessions } };
+            if (request === '../service/db') {
+                return {
+                    __esModule: true,
+                    default: {
+                        collection: (name: string) => {
+                            if (name === 'document') {
+                                return {
+                                    find: () => ({
+                                        limit() { return this; },
+                                        toArray: async () => launchState.otherActiveContests,
+                                    }),
+                                    findOne: async () => null,
+                                };
+                            }
+                            return sessions;
+                        },
+                    },
+                };
+            }
             if (request === '../lib/vigil-integration-attendance') return attendance;
+            if (request === '../model/exam-control') {
+                return {
+                    computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null }),
+                    getParticipantControl: async () => null,
+                    listParticipantControls: async () => new Map(),
+                };
+            }
             if (request === '../model/system') {
                 return {
                     __esModule: true,
@@ -123,7 +151,8 @@ before(async () => {
                     },
                 };
             }
-            if (['../model/document', '../service/student-directory', '../model/exam-network-execution'].includes(request)) return {};
+            if (request === '../model/document') return { TYPE_CONTEST: 30 };
+            if (['../service/student-directory', '../model/exam-network-execution'].includes(request)) return {};
         }
         return original.call(this, request, parent, main);
     };
@@ -209,9 +238,12 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
     describe(route, () => {
         let entry: EntryHandler;
         let reply: () => Response;
+        let unbindReply: ((body: Record<string, unknown>) => Response) | null;
+        let unbindBodies: Array<Record<string, unknown>>;
         let attempts: number;
-        async function run() {
+        async function run(configure?: (handler: EntryHandler) => void) {
             entry = new (routes.get(route)!)();
+            configure?.(entry);
             await entry[method]({}, 'test-session', 'one-shot');
             return entry.response;
         }
@@ -219,15 +251,29 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
         beforeEach(() => {
             calls.length = 0;
             audit.length = 0;
+            launchState.otherActiveContests = [];
             attempts = 0;
+            unbindReply = null;
+            unbindBodies = [];
             reply = () => Response.json(verified);
-            global.fetch = async () => {
+            global.fetch = async (url, init) => {
+                const urlStr = String(url);
+                if (urlStr.endsWith('/api/integrations/oj/unbind-contest')) {
+                    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+                    unbindBodies.push(body);
+                    if (unbindReply) return unbindReply(body);
+                    return Response.json({
+                        status: 'unbound',
+                        sessionId: body.sessionId,
+                        previousContestId: body.expectedContestId,
+                    });
+                }
                 attempts++;
                 return reply();
             };
         });
 
-        it('checks one contest snapshot before attendance and session binding', async (t) => {
+        it('preserves bound contestId and auto-attendance while still redirecting to domain /exam-mode', async (t) => {
             const update = t.mock.method(sessions, 'updateOne');
             const response = await run();
             expect(calls).to.deep.equal(['contest', 'status', `attend:course:${tid}:42`, 'bind']);
@@ -237,10 +283,45 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             const args = update.mock.calls[0].arguments as unknown[];
             expect(args[0]).to.deep.equal({ vigilSessionId: 'test-session' });
             expect(args[1]).to.have.property('$set').that.deep.includes({
-                sid: entry.session.sessionId, domainId: 'course', contestId: tid, uid: 42, active: true,
+                sid: entry.session.sessionId,
+                domainId: 'course',
+                contestId: tid,
+                uid: 42,
+                active: true,
+                participationMode: 'individual',
+                scopeOverride: false,
+                scopeOverrideContestId: null,
             });
             const redirect = method === 'get' ? response.redirect : (response.body as { redirect: string }).redirect;
-            expect(redirect).to.equal(`/exam-mode/${tid}`);
+            expect(redirect).to.equal('/d/course/exam-mode');
+        });
+
+        it('accepts empty or null ojContestId without single-contest checks and redirects to domain /exam-mode', async (t) => {
+            for (const emptyContestId of ['', null]) {
+                calls.length = 0;
+                reply = () => Response.json({ ...verified, ojDomainId: 'system', ojContestId: emptyContestId });
+                const update = t.mock.method(sessions, 'updateOne');
+                const response = await run((handler) => {
+                    handler.session.examContestId = tid.toHexString();
+                });
+                const redirect = method === 'get' ? response.redirect : (response.body as { redirect: string }).redirect;
+                expect(redirect).to.equal('/exam-mode');
+                expect(calls).to.deep.equal(['bind']);
+                expect(entry.session.examContestId).to.equal(undefined);
+                const setPayload = (update.mock.calls[0].arguments as Array<Record<string, any>>)[1].$set;
+                expect(setPayload.contestId).to.equal(null);
+                expect(setPayload.scopeOverride).to.equal(false);
+                expect(setPayload.scopeOverrideContestId).to.equal(null);
+                update.mock.restore();
+            }
+
+            reply = () => Response.json({ ...verified, ojDomainId: 'course', ojContestId: '' });
+            const customHostResponse = await run((handler) => {
+                handler.domain = { _id: 'course', host: 'course.oj.test' };
+                handler.request.host = 'course.oj.test';
+            });
+            const customRedirect = method === 'get' ? customHostResponse.redirect : (customHostResponse.body as { redirect: string }).redirect;
+            expect(customRedirect).to.equal('/exam-mode');
         });
 
         it('keeps a failed status read out of attendance and session binding', async (t) => {
@@ -263,23 +344,153 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             expect(calls).to.deep.equal([]);
         });
 
-        it('distinguishes invalid tokens from malformed replies', async () => {
+        it('distinguishes invalid tokens from malformed replies including invalid ojContestId', async () => {
             reply = () => Response.json({ valid: false });
             const invalid = await run();
             expect(invalid.status).to.equal(401);
             if (method === 'post') expect(invalid.body).to.deep.equal({ error: 'invalid token' });
+
             reply = () => Response.json({ ...verified, scopeOverride: 'false' });
+            expect((await run()).status).to.equal(503);
+            expect(calls).to.deep.equal([]);
+
+            reply = () => Response.json({ ...verified, ojContestId: 'not-a-24-hex-id' });
             expect((await run()).status).to.equal(503);
             expect(calls).to.deep.equal([]);
         });
 
-        it('honors scope decisions and checks active finish even for an override', async (t) => {
+        it('honors scopeOverride on bound launch with auto-attendance and rejects finished contest when no other active contest exists', async (t) => {
             t.mock.method(guard, 'hitsParticipantScope', async () => false);
             expect((await run()).status).to.equal(403);
             expect(audit).to.deep.equal(['vigilguard.scope_miss']);
-            reply = () => Response.json({ ...verified, scopeOverride: true });
+
+            // Temporary user with scopeOverride enters bound contest (auto-attends `_code` contest) and lands on /exam-mode
+            calls.length = 0;
+            reply = () => Response.json({ ...verified, isTemporary: true, scopeOverride: true });
+            const update = t.mock.method(sessions, 'updateOne');
+            const tempRes = await run();
+            const tempRedirect = method === 'get' ? tempRes.redirect : (tempRes.body as { redirect: string }).redirect;
+            expect(tempRedirect).to.equal('/d/course/exam-mode');
+            expect(calls).to.deep.equal(['contest', 'status', `attend:course:${tid}:42`, 'bind']);
+            const setPayload = (update.mock.calls[0].arguments as Array<Record<string, any>>)[1].$set;
+            expect(setPayload.contestId).to.be.instanceOf(ObjectId);
+            expect(setPayload.contestId.equals(tid)).to.equal(true);
+            expect(setPayload.scopeOverride).to.equal(true);
+            expect(setPayload.scopeOverrideContestId.equals(tid)).to.equal(true);
+            expect(setPayload.scopeOverrideContestIds).to.have.length(1);
+            expect(setPayload.scopeOverrideContestIds[0].equals(tid)).to.equal(true);
+
+            // Finished single contest rejects 403 even with scopeOverride
             t.mock.method(model, 'getStatus', async () => ({ clientFinishedAt: new Date() }));
             expect(JSON.stringify((await run()).body)).to.include('主动结束');
+            expect(entry.session).to.deep.equal({});
+        });
+
+        it('honors scopeOverrideContestIds per contest without cross-contest laundering or reconnect erasure', async (t) => {
+            // 1. Reconnect on contest A when Vigil reports scopeOverride=false + scopeOverrideContestIds=[A]: allowed & preserved
+            let scopeHits = false;
+            t.mock.method(guard, 'hitsParticipantScope', async () => scopeHits);
+            reply = () => Response.json({ ...verified, scopeOverride: false, scopeOverrideContestIds: [tid.toHexString()] });
+            const update = t.mock.method(sessions, 'updateOne');
+            const reconnectA = await run();
+            const redirectA = method === 'get' ? reconnectA.redirect : (reconnectA.body as { redirect: string }).redirect;
+            expect(redirectA).to.equal('/d/course/exam-mode');
+            const setA = (update.mock.calls[0].arguments as Array<Record<string, any>>)[1].$set;
+            expect(setA.scopeOverride).to.equal(true);
+            expect(setA.scopeOverrideContestIds.map((id: ObjectId) => id.toHexString())).to.deep.equal([tid.toHexString()]);
+
+            // 2. Reconnect on contest A when Vigil only grants scopeOverrideContestIds=[otherTid] and scope fails: STILL 403 scope_miss
+            audit.length = 0;
+            reply = () => Response.json({ ...verified, scopeOverride: false, scopeOverrideContestIds: [otherTid.toHexString()] });
+            const deniedB = await run();
+            expect(deniedB.status).to.equal(403);
+            expect(audit).to.deep.equal(['vigilguard.scope_miss']);
+
+            // 3. Reconnect on open contest A (hitsParticipantScope=true) with scopeOverrideContestIds=[otherTid]: preserves [otherTid] without laundering A
+            scopeHits = true;
+            update.mock.resetCalls();
+            const openA = await run();
+            const redirectOpenA = method === 'get' ? openA.redirect : (openA.body as { redirect: string }).redirect;
+            expect(redirectOpenA).to.equal('/d/course/exam-mode');
+            const setOpenA = (update.mock.calls[0].arguments as Array<Record<string, any>>)[1].$set;
+            expect(setOpenA.scopeOverride).to.equal(true);
+            expect(setOpenA.scopeOverrideContestIds.map((id: ObjectId) => id.toHexString())).to.deep.equal([otherTid.toHexString()]);
+
+            // 4. Reconnect on unbound shell (ojContestId="") with scopeOverrideContestIds=[otherTid]: preserves [otherTid]
+            reply = () => Response.json({ ...verified, ojContestId: '', scopeOverride: false, scopeOverrideContestIds: [otherTid.toHexString()] });
+            update.mock.resetCalls();
+            const unboundRes = await run();
+            const redirectUnbound = method === 'get' ? unboundRes.redirect : (unboundRes.body as { redirect: string }).redirect;
+            expect(redirectUnbound).to.equal('/d/course/exam-mode');
+            const setUnbound = (update.mock.calls[0].arguments as Array<Record<string, any>>)[1].$set;
+            expect(setUnbound.contestId).to.equal(null);
+            expect(setUnbound.scopeOverride).to.equal(true);
+            expect(setUnbound.scopeOverrideContestIds.map((id: ObjectId) => id.toHexString())).to.deep.equal([otherTid.toHexString()]);
+        });
+
+        it('unbinds on Vigil before falling back to unbound selector when bound contest A is finished and B is active; fails closed if unbind fails', async (t) => {
+            const now = Date.now();
+            launchState.otherActiveContests = [{
+                docId: otherTid,
+                domainId: 'course',
+                vigilEnabled: true,
+                rule: 'acm',
+                beginAt: new Date(now - 10 * 60_000),
+                endAt: new Date(now + 60 * 60_000),
+            }];
+            t.mock.method(model, 'getStatus', async (_d: string, qTid: ObjectId) => (
+                qTid.equals(tid) ? { clientFinishedAt: new Date(now - 60_000) } : null
+            ));
+            const update = t.mock.method(sessions, 'updateOne');
+            const response = await run((handler) => {
+                handler.session.examContestId = tid.toHexString();
+            });
+            const redirect = method === 'get' ? response.redirect : (response.body as { redirect: string }).redirect;
+            expect(redirect).to.equal('/d/course/exam-mode');
+            expect(calls).to.deep.equal(['contest', 'bind']);
+            expect(unbindBodies).to.deep.equal([{
+                sessionId: 'test-session',
+                ojDomainId: 'course',
+                expectedContestId: tid.toHexString(),
+                ojUserId: 42,
+                remainingContestIds: [otherTid.toHexString()],
+            }]);
+            expect(entry.session.examContestId).to.equal(undefined);
+            const setPayload = (update.mock.calls[0].arguments as Array<Record<string, any>>)[1].$set;
+            expect(setPayload.contestId).to.equal(null);
+            expect(setPayload.scopeOverride).to.equal(false);
+            expect(setPayload.scopeOverrideContestId).to.equal(null);
+
+            // Fail closed when Vigil rejects unbind-contest: must NOT write contestId=null or redirect
+            calls.length = 0;
+            audit.length = 0;
+            update.mock.resetCalls();
+            unbindReply = () => Response.json({ status: 'rejected', sessionId: 'test-session', reason: 'switch_push_failed' });
+            const rejectedRes = await run();
+            expect(rejectedRes.status).to.equal(403);
+            expect(update.mock.callCount()).to.equal(0);
+            expect(entry.session).to.deep.equal({});
+            expect(audit).to.deep.equal(['vigilguard.finished_launch_unbind_rejected']);
+
+            // Fail closed when Vigil unbind-contest returns 503
+            audit.length = 0;
+            unbindReply = () => new Response(JSON.stringify({ detail: { reason: 'switch_push_failed' } }), {
+                status: 503,
+                headers: { 'content-type': 'application/json' },
+            });
+            const err503Res = await run();
+            expect(err503Res.status).to.equal(403);
+            expect(update.mock.callCount()).to.equal(0);
+            expect(entry.session).to.deep.equal({});
+            expect(audit).to.deep.equal(['vigilguard.finished_launch_unbind_failed']);
+
+            // Temporary user NEVER calls unbind-contest or falls back to another contest
+            unbindBodies.length = 0;
+            unbindReply = null;
+            reply = () => Response.json({ ...verified, isTemporary: true, scopeOverride: true });
+            const tempFinished = await run();
+            expect(tempFinished.status).to.equal(403);
+            expect(unbindBodies).to.deep.equal([]);
             expect(entry.session).to.deep.equal({});
         });
 
@@ -321,14 +532,16 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             expect(calls).to.deep.equal([]);
         });
 
-        it('binds a configured ACM team using its saved contest rule', async (t) => {
+        it('binds a configured ACM team preserving team session attachment and still redirects to /exam-mode', async (t) => {
             const setConfig = createDraftConfig('contest');
             setConfig.publication = 'published';
             setConfig.settings.codePolicy = 'acm';
             t.mock.method(model, 'get', async () => ({ ...contest, rule: 'contest', setConfig, participationMode: 'team' }));
             const attach = t.mock.method(sessions, 'updateOne');
-            await run();
-            expect(entry.session).to.include({ uid: 42, examSessionId: 'test-session' });
+            const response = await run();
+            expect(entry.session).to.include({ uid: 42, examSessionId: 'test-session', examContestId: tid.toHexString() });
+            const redirect = method === 'get' ? response.redirect : (response.body as { redirect: string }).redirect;
+            expect(redirect).to.equal('/d/course/exam-mode');
             const args = attach.mock.calls[0].arguments as unknown[];
             expect(args[0]).to.include({ participationMode: 'team', active: true });
         });

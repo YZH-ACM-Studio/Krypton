@@ -685,7 +685,6 @@ export interface Tdoc extends Document {
     networkWhitelistPorts?: number[];
     pauseOnDisconnect?: boolean;
     screenshotIntervalMs?: number;
-    exclusive?: boolean;
     clientLoginBlockBeforeMinutes?: number;
     clientLoginBlockAfterMinutes?: number;
     /** Web-only post-exam buffer in minutes (default 0); client_required uses clientLoginBlockAfterMinutes. */
@@ -1148,7 +1147,8 @@ export interface VigilClientSessionDoc {
     sid: string;
     vigilSessionId: string;
     domainId: string;
-    contestId: ObjectId;
+    /** Bound contest id, or `null` while authenticated in the exam shell selector before choosing a contest. */
+    contestId: ObjectId | null;
     uid: number;
     machineId: string;
     active?: boolean;
@@ -1161,6 +1161,10 @@ export interface VigilClientSessionDoc {
     clientVersion?: string;
     isTemporary: boolean;
     scopeOverride: boolean;
+    /** Single contest authorized for `scopeOverride` (legacy/compat mirror of `scopeOverrideContestIds[0]`). */
+    scopeOverrideContestId?: ObjectId | null;
+    /** Authoritative per-contest allowlist for `scopeOverride` (prevents cross-contest bleed or loss on switch). */
+    scopeOverrideContestIds?: ObjectId[];
     createdAt: Date;
     expiresAt: Date;
     updatedAt?: Date;

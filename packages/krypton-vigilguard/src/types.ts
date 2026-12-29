@@ -8,11 +8,12 @@ import type { ObjectId } from 'hydrooj';
 
 /**
  * One row in `vigil.client_sessions`. Created by `/vigil-launch` after
- * Vigil approval, deleted by Vigil notify-session-closed or by the TTL
- * sweep (24h after `expiresAt`).
+ * Vigil approval, rebound in-place when selecting or switching contests
+ * inside the exam shell, and deleted by Vigil notify-session-closed or
+ * by the TTL sweep (24h after `expiresAt`).
  *
- * Single-contest binding: each Vigil session corresponds to exactly one
- * (domainId, contestId) pair — see DESIGN §8.1.
+ * A session may start unbound (`contestId: null`) inside the exam shell
+ * selector, or be bound to at most one `(domainId, contestId)` at a time.
  */
 export interface ClientSessionDoc {
     _id: ObjectId;
@@ -22,10 +23,12 @@ export interface ClientSessionDoc {
     vigilSessionId: string;
     domainId: string;
     /**
-     * Owning contest. Stored as an ObjectId — the request layer uses this to
-     * gate `/exam-mode/:tid`, `/contest/:tid/...` access.
+     * Owning contest. Stored as an ObjectId when bound to a specific contest,
+     * or `null` when authenticated in the exam shell selector before choosing
+     * a contest (or after unbinding back to the selector). Contest gates fail
+     * closed whenever `contestId === null`.
      */
-    contestId: ObjectId;
+    contestId: ObjectId | null;
     uid: number;
     machineId: string;
     /** False once another device takes authority for the same team user. */
@@ -50,9 +53,21 @@ export interface ClientSessionDoc {
     /**
      * True if Vigil approval explicitly granted scope-override (temp account
      * or human-decided override). When true the scope-hit check at the
-     * contest-access layer is skipped for THIS session only.
+     * contest-access layer is skipped for THIS session and its authorized
+     * contest only (`scopeOverrideContestId` / bound `contestId`).
      */
     scopeOverride: boolean;
+    /**
+     * Single contest authorized for `scopeOverride` (compat mirror of
+     * `scopeOverrideContestIds[0]`).
+     */
+    scopeOverrideContestId?: ObjectId | null;
+    /**
+     * Authoritative per-contest allowlist for `scopeOverride`. Switching away
+     * to another contest preserves these ids without bleeding override into
+     * non-listed contests or losing access when switching back.
+     */
+    scopeOverrideContestIds?: ObjectId[];
     createdAt: Date;
     /** Wall-clock expiry; TTL index drops the doc 24h after this. */
     expiresAt: Date;

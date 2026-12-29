@@ -66,7 +66,11 @@ import {
 } from '../lib/teach-permissions';
 import { storedSetConfigOrNull } from '../lib/set-publication';
 import { canUseSetCapability } from '../lib/set-permissions';
-import { assertSetPreviewWindow } from '../lib/set-participation-access';
+import {
+    assertSetPreviewWindow,
+    resolveActiveClientSessionState,
+    type ActiveClientSessionState,
+} from '../lib/set-participation-access';
 import { currentSetProblemPids, legacyProblemTitles, projectCurrentSetTdoc, projectIssuedTitles } from '../lib/set-problem-access';
 import {
     attachExamControlToWorkspace,
@@ -287,7 +291,7 @@ export function buildWorkspaceUrls(
     const roundPrefix = client || paper ? 'paper' : options.kind;
     const overview = url(options.overview, { tid });
     return {
-        back: client ? null : url('training_main'),
+        back: client ? url('exam_mode_home') : url('training_main'),
         manage: client || !options.canManage ? null : teachPath(options.teachType, tidHex),
         overview,
         problem: null,
@@ -1313,6 +1317,15 @@ function resolveRouteTidIfPresent(handler: Pick<Handler, 'request' | 'args'>, ti
     return routeTid;
 }
 
+function isTruthyExclusiveInput(raw: unknown): boolean {
+    if (raw === true || raw === 1) return true;
+    if (raw === false || raw === undefined || raw === null || raw === 0) return false;
+    if (typeof raw === 'string') {
+        return !['', 'false', 'off', 'no', '0'].includes(raw.trim().toLowerCase());
+    }
+    return true;
+}
+
 export class ContestDetailBaseHandler extends Handler {
     tdoc?: Tdoc;
     tsdoc?: any;
@@ -1321,6 +1334,8 @@ export class ContestDetailBaseHandler extends Handler {
     staffSchoolContestView = false;
     /** Browser GET of a running client-required contest: locked workspace, no problems. */
     clientOnlyView = false;
+    /** Active Vigil shell session binding state for the loaded contest. */
+    clientSessionState: ActiveClientSessionState = 'none';
 
     protected allowsClientOnlyView(): boolean {
         return false;
@@ -1334,6 +1349,7 @@ export class ContestDetailBaseHandler extends Handler {
     async __prepare(_domainId: string, tid: ObjectId) {
         this.staffSchoolContestView = false;
         this.clientOnlyView = false;
+        this.clientSessionState = 'none';
         tid = resolveRouteTidIfPresent(this, tid) as ObjectId;
         if (!tid) return; // ProblemDetailHandler also extends from ContestDetailBaseHandler
         const authoritativeDomainId = String(this.domain?._id);
@@ -1353,8 +1369,48 @@ export class ContestDetailBaseHandler extends Handler {
         if (this instanceof ContestDetailHandler && this.request.method === 'get') assertSetPreviewWindow(this.tdoc, contestManager);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
         const postContestPracticeEligible = await resolveCanUsePostContestPractice(this.tdoc, this.tsdoc, new Date(), { latch: false });
+        const isAdminBypass =
+            teachAccess.canView ||
+            this.user.own(this.tdoc, true) ||
+            this.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
+            this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const vg = (global as any).Hydro?.model?.vigilguard;
+        const sid = vg?.clientSessionKeyFromSession
+            ? vg.clientSessionKeyFromSession((this as any).session)
+            : (this as any).session?.sessionId || (this as any).session?._id || '';
+        const rawClientSession = !isAdminBypass && sid && vg?.currentClientSession
+            ? await vg.currentClientSession(sid)
+            : null;
+        this.clientSessionState = rawClientSession
+            ? resolveActiveClientSessionState(rawClientSession, authoritativeDomainId, this.user._id, tid)
+            : 'none';
+        const unmatchedClientSession = !isAdminBypass
+            && (this.clientSessionState === 'unselected' || this.clientSessionState === 'switched');
+        const isWriteRequest = String(this.request?.method || 'get').toLowerCase() !== 'get';
         if (this.tdoc.rule === 'homework') {
             await assertHomeworkAccessOrHide(authoritativeDomainId, this.tdoc, this.user);
+            if (unmatchedClientSession) {
+                const reason = this.clientSessionState === 'unselected' ? 'client_session_unselected' : 'client_session_switched';
+                if (this.allowsClientOnlyView() && !isWriteRequest) {
+                    this.clientOnlyView = true;
+                    logger.info(
+                        'contest client-only view domain=%s contest=%s uid=%d reason=%s',
+                        authoritativeDomainId,
+                        tid,
+                        this.user._id,
+                        reason,
+                    );
+                } else {
+                    logger.info(
+                        'contest access denied domain=%s contest=%s uid=%d reason=%s',
+                        authoritativeDomainId,
+                        tid,
+                        this.user._id,
+                        reason,
+                    );
+                    throw new ContestClientRequiredError();
+                }
+            }
         } else {
             if (!postContestPracticeEligible) {
                 await hideAssignRestrictedContest(authoritativeDomainId, this.tdoc, this.user);
@@ -1372,11 +1428,6 @@ export class ContestDetailBaseHandler extends Handler {
             // preview mode (DESIGN §11.3). Preview mode is signaled to the UI
             // via `this.response.body.previewMode` so the frontend can show a
             // banner; that gets set by the concrete handler that needs it.
-            const isAdminBypass =
-                teachAccess.canView ||
-                this.user.own(this.tdoc, true) ||
-                this.user.hasPerm(PERM.PERM_EDIT_CONTEST) ||
-                this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
             if (!isAdminBypass) {
                 // The client-required gate (must enter through the locked-down Vigil
                 // client) protects exam integrity only WHILE the contest is running.
@@ -1405,11 +1456,8 @@ export class ContestDetailBaseHandler extends Handler {
                 if (contest.isClientRequired(this.tdoc) && contest.isClientFinished(this.tsdoc) && await inActiveWindow()) {
                     throw new ContestClientFinishedError();
                 }
-                const vg = (global as any).Hydro?.model?.vigilguard;
+                let clientOnlyRequired = false;
                 if (vg?.effectiveContestAccess) {
-                    const sid = vg.clientSessionKeyFromSession
-                        ? vg.clientSessionKeyFromSession((this as any).session)
-                        : (this as any).session?.sessionId || (this as any).session?._id || '';
                     const result = await vg.effectiveContestAccess(authoritativeDomainId, this.tdoc, this.user._id, sid);
                     if (!result.ok) {
                         if (result.reason === 'scope_miss' && !postContestPracticeEligible) {
@@ -1431,18 +1479,32 @@ export class ContestDetailBaseHandler extends Handler {
                             }
                         }
                         if (result.reason === 'client_only' && await inActiveWindow()) {
-                            if (this.allowsClientOnlyView()) {
-                                this.clientOnlyView = true;
-                                logger.info(
-                                    'contest client-only view domain=%s contest=%s uid=%d',
-                                    authoritativeDomainId,
-                                    tid,
-                                    this.user._id,
-                                );
-                            } else {
-                                throw new ContestClientRequiredError();
-                            }
+                            clientOnlyRequired = true;
                         }
+                    }
+                }
+                if (clientOnlyRequired || (unmatchedClientSession && !this.staffSchoolContestView)) {
+                    const reason = unmatchedClientSession
+                        ? (this.clientSessionState === 'unselected' ? 'client_session_unselected' : 'client_session_switched')
+                        : 'client_only';
+                    if (this.allowsClientOnlyView() && !isWriteRequest) {
+                        this.clientOnlyView = true;
+                        logger.info(
+                            'contest client-only view domain=%s contest=%s uid=%d reason=%s',
+                            authoritativeDomainId,
+                            tid,
+                            this.user._id,
+                            reason,
+                        );
+                    } else {
+                        logger.info(
+                            'contest access denied domain=%s contest=%s uid=%d reason=%s',
+                            authoritativeDomainId,
+                            tid,
+                            this.user._id,
+                            reason,
+                        );
+                        throw new ContestClientRequiredError();
                     }
                 }
             }
@@ -2428,7 +2490,7 @@ export class ContestEditHandler extends Handler {
     @param('networkWhitelistPorts', Types.Content, true)
     @param('pauseOnDisconnect', Types.Boolean)
     @param('screenshotIntervalMs', Types.UnsignedInt, true)
-    @param('exclusive', Types.Boolean)
+    @param('exclusive', Types.Any, true)
     @param('clientLoginBlockBeforeMinutes', Types.UnsignedInt, true)
     @param('clientLoginBlockAfterMinutes', Types.UnsignedInt, true)
     // ── Krypton: live media + recording + event detection ───────────────
@@ -2491,7 +2553,7 @@ export class ContestEditHandler extends Handler {
         networkWhitelistPorts = '',
         pauseOnDisconnect = false,
         screenshotIntervalMs: number = null,
-        exclusive = false,
+        exclusive: unknown = undefined,
         clientLoginBlockBeforeMinutes: number = null,
         clientLoginBlockAfterMinutes: number = null,
         liveEnabled = true,
@@ -2516,6 +2578,13 @@ export class ContestEditHandler extends Handler {
         expectedPaperVersion?: string,
     ) {
         content = content ?? '';
+        const rawBodyExclusive = this.request?.body && typeof this.request.body === 'object' && !Array.isArray(this.request.body)
+            && Object.hasOwn(this.request.body, 'exclusive')
+            ? (this.request.body as Record<string, unknown>).exclusive
+            : undefined;
+        if (isTruthyExclusiveInput(exclusive) || isTruthyExclusiveInput(rawBodyExclusive)) {
+            throw new ValidationError('exclusive', null, localizedErrorText`已移除「锁定考试」设置，不再支持开启锁定考试。`);
+        }
         const creatingContest = !tid;
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
@@ -2898,7 +2967,6 @@ export class ContestEditHandler extends Handler {
             networkWhitelistPorts: networkPorts,
             pauseOnDisconnect,
             screenshotIntervalMs: shotMs,
-            exclusive,
             clientLoginBlockBeforeMinutes: beforeMin,
             clientLoginBlockAfterMinutes: afterMin,
             liveEnabled,

@@ -17,6 +17,7 @@ import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import {
   scheduleClockTarget,
   useClockDayNow,
@@ -224,7 +225,17 @@ function PreviewBanner({ href }: { href: string | null }) {
   );
 }
 
-function BackControl({ href, locked }: { href: string | null; locked: boolean }) {
+function BackControl({
+  href,
+  locked,
+  label,
+  showLabel = false,
+}: {
+  href: string | null;
+  locked: boolean;
+  label: string;
+  showLabel?: boolean;
+}) {
   if (locked) {
     return (
       <span className="inline-flex size-7 shrink-0 items-center justify-center text-fg-muted" aria-hidden>
@@ -233,9 +244,20 @@ function BackControl({ href, locked }: { href: string | null; locked: boolean })
     );
   }
   if (!href) return null;
+  const resolvedHref = domainPath(href);
+  if (showLabel) {
+    return (
+      <Button variant="ghost" size="sm" asChild className="shrink-0 px-1.5 sm:px-2">
+        <a href={resolvedHref} aria-label={label} title={label}>
+          <ArrowLeft />
+          <span className="hidden sm:inline">{label}</span>
+        </a>
+      </Button>
+    );
+  }
   return (
     <Button variant="ghost" size="sm" iconOnly asChild>
-      <a href={href} aria-label="返回题目集">
+      <a href={resolvedHref} aria-label={label}>
         <ArrowLeft />
       </a>
     </Button>
@@ -379,12 +401,18 @@ export function SetWorkspaceShell({
     setNoticeSeenAt(latestNoticeAt);
   }, [section, ws.tid, latestNoticeAt]);
 
+  const backHref = ws.urls.back && ws.urls.back.trim() ? ws.urls.back.trim() : null;
+  const clientMode = ws.mode === 'client';
+  const backLabel = clientMode ? '返回考试入口' : '返回题目集';
+
   return (
     <WorkspaceFrame
       title={ws.title}
       student={ws.student}
-      backHref={ws.urls.back}
-      locked={ws.mode === 'client'}
+      backHref={backHref}
+      backLabel={backLabel}
+      showBackLabel={clientMode && backHref !== null}
+      locked={clientMode && backHref === null}
       modeMark={<ModeMark ws={ws} />}
       banner={(
         <>
@@ -434,6 +462,8 @@ interface WorkspaceFrameProps {
   title: string;
   student: WsStudent;
   backHref: string | null;
+  backLabel?: string;
+  showBackLabel?: boolean;
   locked?: boolean;
   modeMark: ReactNode;
   actions?: ReactNode;
@@ -447,7 +477,7 @@ interface WorkspaceFrameProps {
 }
 
 export function WorkspaceFrame({
-  title, student, backHref, locked = false, modeMark, actions, banner, items, section,
+  title, student, backHref, backLabel = '返回题目集', showBackLabel = false, locked = false, modeMark, actions, banner, items, section,
   unread = false, column, onNavigate, children,
 }: WorkspaceFrameProps) {
   return (
@@ -467,7 +497,7 @@ export function WorkspaceFrame({
       {banner}
       <header className="flex h-12 min-w-0 shrink-0 items-center gap-2 overflow-hidden border-b border-line bg-surface px-2 short:h-11 sm:gap-2.5 sm:px-3">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <BackControl href={backHref} locked={locked} />
+          <BackControl href={backHref} locked={locked} label={backLabel} showLabel={showBackLabel} />
           <span className="min-w-0 truncate text-sm font-semibold">{title}</span>
           {modeMark}
         </div>

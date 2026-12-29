@@ -26,7 +26,7 @@ export async function syncContestMirror(domainId: string, tid: ObjectId, tdoc: T
         ...buildContestNetworkSyncPayload(tdoc),
         pauseOnDisconnect: !!tdoc.pauseOnDisconnect,
         screenshotIntervalMs: tdoc.screenshotIntervalMs || 60000,
-        exclusive: !!tdoc.exclusive,
+        exclusive: false,
         clientLoginBlockBeforeMinutes: tdoc.clientLoginBlockBeforeMinutes ?? 60,
         clientLoginBlockAfterMinutes: tdoc.clientLoginBlockAfterMinutes ?? 30,
         liveEnabled: tdoc.liveEnabled !== false,

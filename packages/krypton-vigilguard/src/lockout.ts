@@ -133,7 +133,7 @@ const BOUND_CLIENT_AUTHORITY = Symbol('krypton.vigilguard.bound-client-authority
 const BROWSER_LOCKOUT_REDIRECT = Symbol('krypton.vigilguard.browser-lockout-redirect');
 
 interface BoundClientAuthority {
-    contestId: string;
+    contestId: string | null;
     domainId: string;
     uid: number;
 }
@@ -216,6 +216,28 @@ function requestQueryValue(ctx: KoaContext, key: string): string {
     return value === undefined || value === null ? '' : String(value);
 }
 
+const EXAM_MODE_API_PATHS = new Set([
+    '/api/exam-mode/select',
+    '/api/exam-mode/select-status',
+]);
+
+function isExamModeSelectorPath(path: string): boolean {
+    return path === '/exam-mode' || path === '/exam-mode/';
+}
+
+function isExamModeApiPath(path: string): boolean {
+    return EXAM_MODE_API_PATHS.has(path);
+}
+
+function isCrossContestExamModeGet(ctx: KoaContext, domainId: string): boolean {
+    const requestDomainId = String((ctx as any).HydroContext?.domain?._id || '');
+    if (requestDomainId !== domainId) return false;
+    const method = String(ctx.request?.method || 'GET').toUpperCase();
+    if (method !== 'GET') return false;
+    const path = requestPathInsideDomain(ctx.request?.path || '', domainId);
+    return /^\/exam-mode\/[0-9a-f]{24}(?:\/.*)?$/i.test(path);
+}
+
 function isBoundClientWorkspacePath(path: string, contestId: string): boolean {
     const examPrefix = `/exam-mode/${contestId}`;
     const paperPrefix = `/paper/${contestId}`;
@@ -223,15 +245,21 @@ function isBoundClientWorkspacePath(path: string, contestId: string): boolean {
 }
 
 /**
- * A Vigil-bound Hydro session is authority for one exam workspace, not a
- * general OJ login. Keep the few legacy support endpoints explicit because
- * the exam UI still submits code and polls pretests through their canonical
- * handlers; each of those handlers independently verifies the same `tid`.
+ * A Vigil-bound Hydro session is authority for the exam shell selector and,
+ * once selected, at most one active exam workspace — never a general OJ login.
+ * Selector paths (`/exam-mode`, `/api/exam-mode/*`) and Vigil launch routes
+ * are allowed for valid client sessions regardless of whether `contestId` is
+ * `null` or bound, while NEVER being added to `WHITELIST_PATHS` so ordinary
+ * browsers cannot bypass `client_required` lockout.
  */
-function isBoundClientRequestAllowed(ctx: KoaContext, domainId: string, contestId: string): boolean {
+function isBoundClientRequestAllowed(ctx: KoaContext, domainId: string, contestId: string | null): boolean {
     const requestDomainId = String((ctx as any).HydroContext?.domain?._id || '');
+    const rawPath = ctx.request?.path || '';
+    if (isVigilSessionEntryPath(rawPath, requestDomainId || domainId)) return true;
     if (requestDomainId !== domainId) return false;
-    const path = requestPathInsideDomain(ctx.request?.path || '', domainId);
+    const path = requestPathInsideDomain(rawPath, domainId);
+    if (isExamModeSelectorPath(path) || isExamModeApiPath(path)) return true;
+    if (!contestId) return false;
     if (isBoundClientWorkspacePath(path, contestId)) return true;
 
     const method = String(ctx.request?.method || 'GET').toUpperCase();
@@ -252,21 +280,34 @@ function domainPath(domainId: string, path: string): string {
     return `/d/${encodeURIComponent(domainId)}${path}`;
 }
 
-function boundExamEntry(domainId: string, contestId: string): string {
-    return domainPath(domainId, `/exam-mode/${contestId}`);
+function examSelectorEntry(domainId: string): string {
+    return domainPath(domainId, '/exam-mode');
 }
 
-function safeClientFormReturnPath(path: string, domainId: string, contestId: string): string {
+function boundExamEntry(domainId: string, contestId: string | null): string {
+    return contestId ? domainPath(domainId, `/exam-mode/${contestId}`) : examSelectorEntry(domainId);
+}
+
+function safeClientFormReturnPath(path: string, domainId: string, contestId: string | null): string {
     const normalized = requestPathInsideDomain(path, domainId);
-    if (isBoundClientWorkspacePath(normalized, contestId)) return domainPath(domainId, normalized);
-    const submit = /^\/p\/([^/]+)\/submit$/.exec(normalized);
-    if (submit) return `${boundExamEntry(domainId, contestId)}/problem/${encodeURIComponent(submit[1])}`;
+    if (isExamModeSelectorPath(normalized)) return examSelectorEntry(domainId);
+    if (contestId) {
+        if (isBoundClientWorkspacePath(normalized, contestId)) return domainPath(domainId, normalized);
+        const submit = /^\/p\/([^/]+)\/submit$/.exec(normalized);
+        if (submit) return `${boundExamEntry(domainId, contestId)}/problem/${encodeURIComponent(submit[1])}`;
+    }
     return boundExamEntry(domainId, contestId);
 }
 
 function clientAuthority(session: ClientSessionDoc): BoundClientAuthority {
-    const contestId = session.contestId?.toHexString?.() || '';
-    if (!contestId || !session.domainId || !Number.isSafeInteger(session.uid)) {
+    if (!session.domainId || !Number.isSafeInteger(session.uid) || session.uid <= 0) {
+        throw new TypeError('Active Vigil client session has an invalid authority binding.');
+    }
+    if (session.contestId === null || session.contestId === undefined) {
+        return { contestId: null, domainId: session.domainId, uid: session.uid };
+    }
+    const contestId = typeof session.contestId.toHexString === 'function' ? session.contestId.toHexString() : '';
+    if (!contestId) {
         throw new TypeError('Active Vigil client session has an invalid contest binding.');
     }
     return { contestId, domainId: session.domainId, uid: session.uid };
@@ -288,11 +329,13 @@ export function enforceBoundClientHandler(handler: any): 'cleanup' | undefined {
     if (context && authority) {
         if (isBoundClientRequestAllowed(context, authority.domainId, authority.contestId)) return undefined;
 
-        const target = boundExamEntry(authority.domainId, authority.contestId);
+        const target = authority.contestId && isCrossContestExamModeGet(context, authority.domainId)
+            ? examSelectorEntry(authority.domainId)
+            : boundExamEntry(authority.domainId, authority.contestId);
         logger.warn(
             'Client route confinement denied domain=%s contest=%s actor=%d method=%s path=%s result=redirected target=%s',
             authority.domainId,
-            authority.contestId,
+            authority.contestId ?? 'unbound',
             authority.uid,
             context.request?.method || '-',
             context.request?.path || '-',
@@ -721,7 +764,7 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
             logger.warn(
                 'Client form error contained domain=%s contest=%s actor=%d path=%s status=%d result=redirected target=%s',
                 authority.domainId,
-                authority.contestId,
+                authority.contestId ?? 'unbound',
                 authority.uid,
                 ctx.request?.path || '-',
                 response.status,

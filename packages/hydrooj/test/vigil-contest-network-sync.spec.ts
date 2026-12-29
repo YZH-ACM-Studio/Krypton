@@ -112,6 +112,16 @@ test('D2: push sync (contest-sync) and lazy sync (VigilLookupStudentHandler) pro
             if (request === '../model/contest-team') return {};
             if (request === '../model/document') return { TYPE_CONTEST: 30 };
             if (request === '../lib/vigil-integration-attendance') return {};
+            if (request === '../lib/teach-permissions') {
+                return { resolveTeachCapabilitiesForContestDoc: async () => ({ canManageExamAnswers: false }), teachTypeForContestDoc: () => 'exam' };
+            }
+            if (request === '../model/exam-control') {
+                return {
+                    computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null }),
+                    getParticipantControl: async () => null,
+                    listParticipantControls: async () => new Map(),
+                };
+            }
             if (request === '../model/exam-network-execution') {
                 return { ExamNetworkExecutionError: class extends Error {}, examNetworkExecutionService: {} };
             }
@@ -161,6 +171,10 @@ test('D2: push sync (contest-sync) and lazy sync (VigilLookupStudentHandler) pro
             networkWhitelistIps: ['10.0.0.2', '10.0.0.3', '10.0.0.9'],
             networkWhitelistPorts: [80, 443, 8443, 8080],
         });
+        assert.equal(pushedPayloads[0].exclusive, false);
+        assert.equal(eligible[0].exclusive, false);
+        assert.equal(pushedPayloads[0].lockdownMode, true);
+        assert.equal(eligible[0].lockdownMode, true);
     } finally {
         global.fetch = originalFetch;
         Module._load = originalLoad;

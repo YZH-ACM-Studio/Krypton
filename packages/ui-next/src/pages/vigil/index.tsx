@@ -309,7 +309,15 @@ function SeverityBadge({ level }: { level: string }) {
 
 /* ─── Exam grouping helpers ─────────────────────────────────────────── */
 
-interface ExamGroup {
+export function normalizeContestId(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function isUnselectedShellSession(session: Pick<VigilExamSession, 'oj_contest_id'>): boolean {
+  return normalizeContestId(session.oj_contest_id) === '';
+}
+
+export interface ExamGroup {
   examId: string;
   sessions: VigilExamSession[];
   approvals: VigilApproval[];
@@ -323,7 +331,7 @@ interface ExamGroup {
   isActive: boolean;
 }
 
-interface LocalVigilContest {
+export interface LocalVigilContest {
   domainId: string;
   examId: string;
   title: string;
@@ -338,7 +346,11 @@ function sortExamGroups(a: ExamGroup, b: ExamGroup) {
   return (b.startedAt?.getTime() || 0) - (a.startedAt?.getTime() || 0);
 }
 
-function groupByExam(sessions: VigilExamSession[] | null, approvals: VigilApproval[] | null, events: VigilEvent[] | null): ExamGroup[] {
+export function groupByExam(
+  sessions: VigilExamSession[] | null,
+  approvals: VigilApproval[] | null,
+  events: VigilEvent[] | null,
+): ExamGroup[] {
   const map = new Map<string, ExamGroup>();
   const ensure = (examId: string): ExamGroup => {
     if (!map.has(examId)) {
@@ -355,9 +367,12 @@ function groupByExam(sessions: VigilExamSession[] | null, approvals: VigilApprov
     return map.get(examId)!;
   };
 
+  const sessionToExam = new Map<string, string>();
   for (const s of sessions || []) {
-    if (!s.oj_contest_id) continue;
-    const g = ensure(s.oj_contest_id);
+    const examId = normalizeContestId(s.oj_contest_id);
+    if (!examId) continue;
+    sessionToExam.set(s.id, examId);
+    const g = ensure(examId);
     g.sessions.push(s);
     const began = s.began_at ? parseVigilTimestamp(s.began_at) : null;
     if (began && (!g.startedAt || began < g.startedAt)) g.startedAt = began;
@@ -370,12 +385,11 @@ function groupByExam(sessions: VigilExamSession[] | null, approvals: VigilApprov
     }
   }
   for (const a of approvals || []) {
-    if (!a.oj_contest_id) continue;
-    ensure(a.oj_contest_id).approvals.push(a);
+    const examId = normalizeContestId(a.oj_contest_id);
+    if (!examId) continue;
+    ensure(examId).approvals.push(a);
   }
-  // Events bind to a session — map back via exam_session_id.
-  const sessionToExam = new Map<string, string>();
-  for (const s of sessions || []) sessionToExam.set(s.id, s.oj_contest_id || '');
+  // Events bind to a session — map back via exam_session_id (excluding unselected shell sessions).
   for (const e of events || []) {
     const examId = e.exam_session_id ? sessionToExam.get(e.exam_session_id) : null;
     if (!examId) continue;
@@ -385,11 +399,14 @@ function groupByExam(sessions: VigilExamSession[] | null, approvals: VigilApprov
   return Array.from(map.values()).sort(sortExamGroups);
 }
 
-function mergeLocalVigilContests(groups: ExamGroup[], contests: LocalVigilContest[]): ExamGroup[] {
+export function mergeLocalVigilContests(groups: ExamGroup[], contests: LocalVigilContest[]): ExamGroup[] {
   const map = new Map<string, ExamGroup>();
   for (const group of groups) {
-    map.set(group.examId, {
+    const examId = normalizeContestId(group.examId);
+    if (!examId) continue;
+    map.set(examId, {
       ...group,
+      examId,
       sessions: [...group.sessions],
       approvals: [...group.approvals],
       events: [...group.events],
@@ -397,20 +414,22 @@ function mergeLocalVigilContests(groups: ExamGroup[], contests: LocalVigilContes
   }
 
   for (const contest of contests || []) {
+    const examId = normalizeContestId(contest.examId);
+    if (!examId) continue;
     const begin = contest.beginAt ? new Date(contest.beginAt) : null;
-    const existing = map.get(contest.examId);
+    const existing = map.get(examId);
     if (existing) {
-      existing.localContest = contest;
+      existing.localContest = { ...contest, examId };
       existing.isActive = true;
       if (begin && (!existing.startedAt || begin < existing.startedAt)) existing.startedAt = begin;
       continue;
     }
-    map.set(contest.examId, {
-      examId: contest.examId,
+    map.set(examId, {
+      examId,
       sessions: [],
       approvals: [],
       events: [],
-      localContest: contest,
+      localContest: { ...contest, examId },
       startedAt: begin,
       endedAt: null,
       isActive: true,
@@ -431,10 +450,11 @@ function useContestNames(ids: string[]): { names: Map<string, string>; error: st
   const [names, setNames] = useState<Map<string, string>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  const cleanIds = useMemo(() => ids.map((id) => normalizeContestId(id)).filter(Boolean), [ids]);
   // Stable key so the effect only re-runs when the set of ids actually changes.
-  const key = ids.slice().sort().join(',');
+  const key = cleanIds.slice().sort().join(',');
   useEffect(() => {
-    if (!ids.length) {
+    if (!cleanIds.length) {
       setNames(new Map());
       setError(null);
       return undefined;
@@ -443,7 +463,7 @@ function useContestNames(ids: string[]): { names: Map<string, string>; error: st
     // Hydro's @param('ids', Types.CommaSeperatedArray) reads only the first
     // value of repeated form keys, so we must send the ids comma-joined.
     const form = new URLSearchParams();
-    form.set('ids', ids.join(','));
+    form.set('ids', cleanIds.join(','));
     fetchHydroResponse('/api/admin/vigil/resolve-contests', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
@@ -650,7 +670,11 @@ export function AdminVigilOverviewPage() {
 
 function VigilLiveOverviewPage() {
   const bs = useBootstrap();
-  const localContests = (bs.page.data as { activeVigilContests?: LocalVigilContest[] }).activeVigilContests || [];
+  const pageData = isRecord(bs.page.data) ? bs.page.data : null;
+  const localContests = useMemo(
+    () => (Array.isArray(pageData?.activeVigilContests) ? (pageData.activeVigilContests as LocalVigilContest[]) : []),
+    [pageData],
+  );
   const clientsQ = useVigilData<VigilClient[]>((signal) => fetchClients({ signal }));
   const sessionsQ = useVigilData<VigilExamSession[]>((signal) => fetchExamSessions(undefined, { signal }));
   const approvalsQ = useVigilData<VigilApproval[]>((signal) => fetchApprovals(undefined, true, { signal }));
@@ -659,6 +683,10 @@ function VigilLiveOverviewPage() {
   const offline = clientsQ.offlineErr || sessionsQ.offlineErr || approvalsQ.offlineErr || eventsQ.offlineErr;
   const pendingApprovals = approvalsQ.data?.filter((a) => a.status === 'pending') || [];
   const activeSessions = sessionsQ.data?.filter((s) => s.status === 'active') || [];
+  const unselectedActiveSessions = useMemo(
+    () => (sessionsQ.data || []).filter((s) => s.status === 'active' && isUnselectedShellSession(s)),
+    [sessionsQ.data],
+  );
 
   const groups = useMemo(
     () => mergeLocalVigilContests(groupByExam(sessionsQ.data, approvalsQ.data, eventsQ.data), localContests),
@@ -751,6 +779,20 @@ function VigilLiveOverviewPage() {
           )}
         </div>
       )}
+
+      {!listsSettling && unselectedActiveSessions.length > 0 ? (
+        <Panel
+          flush
+          title={`待选场会话（${unselectedActiveSessions.length}）`}
+          description="以下学生已进入考试客户端，尚未在考试壳内选定具体考试场次。"
+        >
+          <SessionsTable
+            sessions={unselectedActiveSessions}
+            proctorOjUserId={bs.user.id}
+            onChanged={retryAll}
+          />
+        </Panel>
+      ) : null}
 
       {listsSettling ? (
         <Panel flush title="已结束">
@@ -873,23 +915,108 @@ type StatusFilter = '' | VigilStudentStatus;
 const ALL_STATUSES: VigilStudentStatus[] = ['online', 'anomaly', 'offline', 'disconnected', 'locked', 'ended'];
 const PAGE_SIZE = 30;
 const APPROVALS_COALESCE_MS = 1500;
+const SWITCH_OUT_DEDUP_MS = 2000;
 const CARD_WALL_GRID_CLASS = 'grid w-full min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 3xl:grid-cols-6';
 
 function approvalMessageContestId(msg: VigilEventMessage): string | null {
   if (msg.type === 'approval_request') {
-    if (isRecord(msg.approval) && typeof msg.approval.oj_contest_id === 'string' && msg.approval.oj_contest_id) {
-      return msg.approval.oj_contest_id;
+    const candidates: unknown[] = [
+      isRecord(msg.approval) ? msg.approval.oj_contest_id : undefined,
+      msg.oj_contest_id,
+      msg.contestId,
+    ];
+    let sawEmptyString = false;
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string') continue;
+      const normalized = candidate.trim();
+      if (normalized) return normalized;
+      sawEmptyString = true;
     }
-    if (typeof msg.oj_contest_id === 'string' && msg.oj_contest_id) return msg.oj_contest_id;
-    if (typeof msg.contestId === 'string' && msg.contestId) return msg.contestId;
-    return null;
+    return sawEmptyString ? '' : null;
   }
   if (msg.type === 'approval_resolved') {
-    if (typeof msg.oj_contest_id === 'string' && msg.oj_contest_id) return msg.oj_contest_id;
-    if (typeof msg.contestId === 'string' && msg.contestId) return msg.contestId;
-    return null;
+    const candidates: unknown[] = [msg.oj_contest_id, msg.contestId];
+    let sawEmptyString = false;
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string') continue;
+      const normalized = candidate.trim();
+      if (normalized) return normalized;
+      sawEmptyString = true;
+    }
+    return sawEmptyString ? '' : null;
   }
   return null;
+}
+
+export interface ParsedSessionLifecycleEvent {
+  type: 'session_opened' | 'session_closed' | 'session_transferred';
+  sessionId: string;
+  contestId: string;
+  previousContestId: string;
+  newContestId: string;
+  machineId: string;
+  ojUserId: number | null;
+  reason: string;
+}
+
+export function parseSessionLifecycleMessage(msg: VigilEventMessage): ParsedSessionLifecycleEvent | null {
+  if (msg.type !== 'session_opened' && msg.type !== 'session_closed' && msg.type !== 'session_transferred') {
+    return null;
+  }
+  const payload = isRecord(msg.payload) ? msg.payload : {};
+  const ojUserId =
+    typeof payload.oj_user_id === 'number' && Number.isSafeInteger(payload.oj_user_id) && payload.oj_user_id > 0
+      ? payload.oj_user_id
+      : null;
+  const reasonRaw = typeof payload.reason === 'string'
+    ? payload.reason
+    : (typeof payload.close_reason === 'string' ? payload.close_reason : '');
+  return {
+    type: msg.type,
+    sessionId: typeof msg.sessionId === 'string' ? msg.sessionId.trim() : '',
+    contestId: normalizeContestId(payload.oj_contest_id),
+    previousContestId: normalizeContestId(payload.previous_contest_id),
+    newContestId: normalizeContestId(payload.new_contest_id),
+    machineId: typeof payload.machine_id === 'string' ? payload.machine_id.trim() : '',
+    ojUserId,
+    reason: reasonRaw.trim(),
+  };
+}
+
+function getSwitchOutTargetContestId(event: ParsedSessionLifecycleEvent, currentExamId: string): string {
+  if (event.newContestId && event.newContestId !== currentExamId) {
+    return event.newContestId;
+  }
+  if (event.contestId && event.contestId !== currentExamId) {
+    return event.contestId;
+  }
+  return '';
+}
+
+export function isSessionSwitchedOutOfExam(
+  event: ParsedSessionLifecycleEvent,
+  examId: string,
+  displayedStudents: readonly Pick<VigilStudentCardData, 'examSessionId'>[],
+): boolean {
+  const currentExamId = normalizeContestId(examId);
+  if (!currentExamId) return false;
+  if (event.newContestId === currentExamId) return false;
+  if (event.contestId === currentExamId) {
+    if (event.newContestId !== '') {
+      return true;
+    }
+    if (event.reason === 'contest_switched' || event.reason === 'contest_unbound') {
+      return true;
+    }
+    return false;
+  }
+  if (event.previousContestId === currentExamId) {
+    return true;
+  }
+  if (event.sessionId !== '' && displayedStudents.some((card) => card.examSessionId === event.sessionId)) {
+    return true;
+  }
+  return false;
 }
 
 function updateStudentCard(
@@ -922,12 +1049,13 @@ function updateStudentCard(
 
 export function AdminVigilExamDetailPage() {
   const bs = useBootstrap();
-  const examId = String((bs.page.data as { examId?: unknown }).examId || '');
-  const examTitle = (bs.page.data as { examTitle?: string | null }).examTitle;
+  const pageData = isRecord(bs.page.data) ? bs.page.data : null;
+  const examId = normalizeContestId(pageData?.examId);
+  const examTitle = typeof pageData?.examTitle === 'string' ? pageData.examTitle : null;
   // Contest config — needed for live-player URL + record-enabled UI gates.
   // Hydro injects this via page.data; the student list carries the same field
   // as a fallback for older OJ pages that did not expose it yet.
-  const pageRecordEnabled: unknown = (bs.page.data as { recordEnabled?: unknown }).recordEnabled;
+  const pageRecordEnabled: unknown = pageData?.recordEnabled;
 
   // ─── Toolbar state (URL-aware so refresh keeps the user's filter) ───
   const initialUrl = useMemo(() => new URL(window.location.href), []);
@@ -996,15 +1124,24 @@ export function AdminVigilExamDetailPage() {
   > | null>(null);
   const [controlMetaError, setControlMetaError] = useState<string | null>(null);
   const cachedProjectionsRef = useRef<Record<string, StudentControlProjectionPatch>>({});
+  const recentSwitchOutRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     cachedProjectionsRef.current = {};
+    recentSwitchOutRef.current.clear();
     setControlMeta(null);
     setControlMetaError(null);
     setSelection(null);
   }, [examId]);
 
   useEffect(() => {
+    if (!examId) {
+      setStudentResp(null);
+      setStudentsLoading(false);
+      setOfflineErr(null);
+      setStudentErr(null);
+      return undefined;
+    }
     const controller = new AbortController();
     const { signal } = controller;
     setStudentsLoading(true);
@@ -1040,9 +1177,10 @@ export function AdminVigilExamDetailPage() {
 
   // Refresh the rolling anomaly window even when no new events arrive.
   useEffect(() => {
+    if (!examId) return undefined;
     const id = setInterval(() => setReloadVer((v) => v + 1), 30000);
     return () => clearInterval(id);
-  }, []);
+  }, [examId]);
 
   const counters = studentResp?.counters;
   const totalPages = studentResp ? Math.max(1, Math.ceil(studentResp.total / PAGE_SIZE)) : 1;
@@ -1061,7 +1199,11 @@ export function AdminVigilExamDetailPage() {
 
   // ─── WS subscription: stream status / screenshot / event / command_result ──
   const showApprovals = secondary === 'approvals';
-  const approvalsQ = useVigilData((signal) => fetchApprovals(examId, showApprovals, { signal }), [examId, showApprovals]);
+  const approvalsQ = useVigilData(
+    (signal) => fetchApprovals(examId, showApprovals, { signal }),
+    [examId, showApprovals],
+    Boolean(examId),
+  );
   // Build the current subscription target list — what's on screen *now*.
   // Memo'd on the *joined* string so per-message WS deltas that rewrite
   // studentResp.items in-place don't thrash the subscription effect.
@@ -1079,7 +1221,7 @@ export function AdminVigilExamDetailPage() {
 
   // Fetch OJ-authoritative student control projections for visible UIDs and merge monotonically.
   useEffect(() => {
-    if (!studentUidsKey) return undefined;
+    if (!examId || !studentUidsKey) return undefined;
     const uids = studentUidsKey.split(',').map((raw) => Number(raw)).filter((n) => Number.isSafeInteger(n) && n > 0);
     if (uids.length === 0) return undefined;
     const controller = new AbortController();
@@ -1193,6 +1335,7 @@ export function AdminVigilExamDetailPage() {
   }
 
   function handleWsMessage(msg: VigilEventMessage) {
+    if (!examId) return;
     const networkUpdate = parseVigilNetworkWindowUpdate(msg);
     if (networkUpdate) {
       if (networkUpdate.contestId !== examId) return;
@@ -1274,12 +1417,75 @@ export function AdminVigilExamDetailPage() {
       if (msg.type === 'approval_resolved') queueStudentsReload();
       return;
     }
-    if (msg.type === 'session_opened' || msg.type === 'session_closed' || msg.type === 'session_transferred') {
-      if (msg.payload.oj_contest_id !== examId) return;
+    const sessionEvent = parseSessionLifecycleMessage(msg);
+    if (sessionEvent) {
+      const matchesCurrentExam = sessionEvent.contestId === examId;
+      const switchedOutOfCurrentExam = isSessionSwitchedOutOfExam(sessionEvent, examId, students);
+      if (!matchesCurrentExam && !switchedOutOfCurrentExam) return;
+
+      if (switchedOutOfCurrentExam) {
+        const targetContestId = getSwitchOutTargetContestId(sessionEvent, examId);
+        const dedupActor = sessionEvent.sessionId || sessionEvent.machineId;
+        if (dedupActor) {
+          const now = Date.now();
+          for (const [key, seenAt] of recentSwitchOutRef.current) {
+            if (now - seenAt >= SWITCH_OUT_DEDUP_MS) recentSwitchOutRef.current.delete(key);
+          }
+          const dedupKey = `${examId}\0${dedupActor}\0${targetContestId}`;
+          const prevSeenAt = recentSwitchOutRef.current.get(dedupKey);
+          if (prevSeenAt !== undefined && now - prevSeenAt < SWITCH_OUT_DEDUP_MS) {
+            return;
+          }
+          recentSwitchOutRef.current.set(dedupKey, now);
+        }
+        if (selection && sessionEvent.sessionId && selection.sessionId === sessionEvent.sessionId) {
+          setSelection(null);
+          toast.info(
+            targetContestId
+              ? '该考生已切换至其他考试场次，已关闭当前详情。'
+              : '该考生已离开当前考试场次，已关闭当前详情。',
+          );
+        } else if (
+          selection
+          && sessionEvent.machineId
+          && selectedStudent?.machineId === sessionEvent.machineId
+        ) {
+          setSelection(null);
+          toast.error('目标机位会话已变更，已关闭原考生详情，请重新核对目标考生与机位。');
+        }
+        queueStudentsReload();
+        return;
+      }
+
+      if (sessionEvent.type === 'session_opened') {
+        const reentryActors = new Set<string>();
+        if (sessionEvent.sessionId) reentryActors.add(sessionEvent.sessionId);
+        if (sessionEvent.machineId) reentryActors.add(sessionEvent.machineId);
+        if (reentryActors.size > 0) {
+          for (const key of recentSwitchOutRef.current.keys()) {
+            const parts = key.split('\0');
+            if (parts[0] === examId && parts[1] && reentryActors.has(parts[1])) {
+              recentSwitchOutRef.current.delete(key);
+            }
+          }
+        }
+      }
+
+      const sameMachine = Boolean(
+        sessionEvent.machineId && selectedStudent?.machineId === sessionEvent.machineId,
+      );
+      const sessionChanged = Boolean(
+        sessionEvent.sessionId && selection?.sessionId !== sessionEvent.sessionId,
+      );
+      const studentChanged = Boolean(
+        selectedStudent?.uid != null
+        && sessionEvent.ojUserId !== null
+        && selectedStudent.uid !== sessionEvent.ojUserId,
+      );
       if (
-        (msg.type === 'session_opened' || msg.type === 'session_transferred')
-        && selectedStudent?.machineId === msg.payload.machine_id
-        && selection?.sessionId !== msg.sessionId
+        (sessionEvent.type === 'session_opened' || sessionEvent.type === 'session_transferred')
+        && sameMachine
+        && (sessionChanged || studentChanged)
       ) {
         setSelection(null);
         toast.error('目标机位会话已变更，已关闭原考生详情，请重新核对目标考生与机位。');
@@ -1287,10 +1493,20 @@ export function AdminVigilExamDetailPage() {
       queueStudentsReload();
       return;
     }
-    if (!('contestId' in msg) || msg.contestId !== examId) return;
+    if (!('contestId' in msg) || normalizeContestId(msg.contestId) !== examId) return;
 
     if (msg.type === 'student_status_update') {
       if (!msg.examSessionId || !machineIdsOnPage.includes(msg.machineId)) {
+        queueStudentsReload();
+        return;
+      }
+      const displayedCard = students.find((card) => card.machineId === msg.machineId);
+      if (
+        displayedCard
+        && displayedCard.status === 'ended'
+        && displayedCard.examSessionId !== msg.examSessionId
+        && msg.status !== 'ended'
+      ) {
         queueStudentsReload();
         return;
       }
@@ -1324,8 +1540,10 @@ export function AdminVigilExamDetailPage() {
   }
 
   const { subscribeContest } = useVigilSocket({
+    enabled: Boolean(examId),
     onMessage: handleWsMessage,
     onReconnect: () => {
+      if (!examId) return;
       setReloadVer((v) => v + 1);
       approvalsQ.retry();
     },
@@ -1334,15 +1552,30 @@ export function AdminVigilExamDetailPage() {
   // The currently rendered cards can still belong to the previous page during a fetch.
   const displayedPage = studentResp?.page ?? page;
   useEffect(() => {
+    if (!examId) {
+      subscribeContest(null);
+      return;
+    }
     subscribeContest({ contestId: examId, page: displayedPage, pageSize: PAGE_SIZE, machineIds: machineIdsOnPage });
   }, [examId, displayedPage, machineIdsOnPage, subscribeContest]);
 
   const offline = offlineErr;
 
-  const examApprovals = useMemo(() => (approvalsQ.data || []).filter((a) => a.oj_contest_id === examId), [approvalsQ.data, examId]);
+  const examApprovals = useMemo(
+    () => (examId ? (approvalsQ.data || []).filter((a) => normalizeContestId(a.oj_contest_id) === examId) : []),
+    [approvalsQ.data, examId],
+  );
   const pendingCount = examApprovals.filter((a) => a.status === 'pending').length;
-  const sessionsQ = useVigilData((signal) => fetchExamSessions(examId, { signal }), [examId], secondary === 'sessions');
-  const recordingsQ = useVigilData((signal) => listContestRecordings(examId, { signal }), [examId], secondary === 'recordings');
+  const sessionsQ = useVigilData(
+    (signal) => fetchExamSessions(examId, { signal }),
+    [examId],
+    Boolean(examId) && secondary === 'sessions',
+  );
+  const recordingsQ = useVigilData(
+    (signal) => listContestRecordings(examId, { signal }),
+    [examId],
+    Boolean(examId) && secondary === 'recordings',
+  );
   const onSessionChanged = () => {
     sessionsQ.retry();
     approvalsQ.retry();
@@ -1352,7 +1585,7 @@ export function AdminVigilExamDetailPage() {
 
   return (
     <AdminPage
-      title={`反作弊 · ${examTitle || examId}`}
+      title={`反作弊 · ${examTitle || examId || '未指定考试'}`}
       requiredPriv={PRIV.PRIV_EDIT_SYSTEM}
       hideSidebar
       description={examTitle ? <span className="font-mono text-2xs text-fg-subtle">{examId}</span> : undefined}
@@ -1485,7 +1718,14 @@ export function AdminVigilExamDetailPage() {
           action={<Button size="sm" variant="secondary" onClick={approvalsQ.retry}>重试</Button>}
         />
       ) : null}
-      {studentsLoading && !studentResp ? (
+      {!examId ? (
+        <Panel>
+          <EmptyState
+            icon={<Users />}
+            title="未指定有效的考试场次，请返回总览重新选择。"
+          />
+        </Panel>
+      ) : studentsLoading && !studentResp ? (
         <CardWallSkeleton />
       ) : (offline || studentErr) && !studentResp ? null : !students.length ? (
         <Panel>
@@ -2294,7 +2534,11 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
 function ContestEvents({ examId }: { examId: string }) {
   const [cursors, setCursors] = useState<VigilEventCursor[]>([]);
   const before = cursors.at(-1);
-  const query = useVigilData(async (signal) => ({ before, ...await listContestEvents(examId, before, { signal }) }), [examId, before]);
+  const query = useVigilData(
+    async (signal) => ({ before, ...await listContestEvents(examId, before, { signal }) }),
+    [examId, before],
+    Boolean(examId),
+  );
   const data = query.data?.before === before ? query.data : null;
   const next = data?.next;
   return (

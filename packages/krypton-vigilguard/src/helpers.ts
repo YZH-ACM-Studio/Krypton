@@ -62,7 +62,7 @@ export interface PersistVigilClientSessionInput {
     sid: string;
     vigilSessionId: string;
     domainId: string;
-    contestId: ObjectId | string;
+    contestId: ObjectId | string | null;
     uid: number;
     machineId: string;
     clientProtocolVersion?: number;
@@ -70,13 +70,15 @@ export interface PersistVigilClientSessionInput {
     participationMode: 'individual' | 'team';
     isTemporary: boolean;
     scopeOverride: boolean;
+    scopeOverrideContestId?: ObjectId | string | null;
+    scopeOverrideContestIds?: ReadonlyArray<ObjectId | string | null | undefined> | null;
     now?: Date;
 }
 
 export interface ActivateVigilClientSessionInput {
     sessionId: string;
     domainId: string;
-    contestId: ObjectId | string;
+    contestId: ObjectId | string | null;
     uid: number;
     machineId: string;
     clientProtocolVersion: number;
@@ -91,7 +93,107 @@ export interface ActivateVigilClientSessionInput {
     now?: Date;
 }
 
+export interface RebindVigilClientSessionRoleInput {
+    participationMode: 'individual' | 'team';
+    teamId?: ObjectId | string | null;
+    role: 'captain' | 'member' | 'individual' | 'none';
+    teamRevision?: number | null;
+    capabilities?: ClientSessionDoc['capabilities'];
+}
+
+export interface RebindVigilClientSessionContestInput {
+    sid?: string;
+    vigilSessionId?: string;
+    domainId: string;
+    uid: number;
+    contestId: ObjectId | string | null;
+    expectedContestId?: ObjectId | string | null;
+    role?: RebindVigilClientSessionRoleInput | null;
+    scopeOverride?: boolean;
+    scopeOverrideContestId?: ObjectId | string | null;
+    /** Explicit per-contest scopeOverride allowlist replacement (e.g. for exact rollback). */
+    scopeOverrideContestIds?: ReadonlyArray<ObjectId | string | null | undefined> | null;
+    /** Grant scopeOverride for one additional contest while preserving existing allowed contests. */
+    grantScopeOverrideContestId?: ObjectId | string | null;
+    now?: Date;
+}
+
+export interface RebindVigilClientSessionContestResult {
+    rebound: boolean;
+    session: ClientSessionDoc | null;
+    previousContestId: ObjectId | null;
+    displacedCount: number;
+}
+
 const CLIENT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const OBJECT_ID_HEX_RE = /^[0-9a-f]{24}$/i;
+
+function normalizeOptionalContestId(value: ObjectId | string | null | undefined, label = 'contestId'): ObjectId | null {
+    if (value === null || value === undefined || value === '') return null;
+    if (value instanceof ObjectId) return value;
+    if (typeof value === 'string') {
+        if (!OBJECT_ID_HEX_RE.test(value)) {
+            throw new TypeError(`Invalid ${label}: ${value}`);
+        }
+        return new ObjectId(value);
+    }
+    throw new TypeError(`Invalid ${label}: expected ObjectId, 24-hex string, or null.`);
+}
+
+function deduplicateObjectIds(
+    values: ReadonlyArray<ObjectId | string | null | undefined>,
+    label = 'scopeOverrideContestIds',
+): ObjectId[] {
+    const seen = new Set<string>();
+    const result: ObjectId[] = [];
+    for (const raw of values) {
+        const oid = normalizeOptionalContestId(raw, label);
+        if (!oid) continue;
+        const hex = oid.toHexString();
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        result.push(oid);
+    }
+    return result;
+}
+
+function contestIdEquals(stored: ObjectId | null | undefined, expected: ObjectId | null | undefined): boolean {
+    if (!stored || !expected) return false;
+    return typeof (stored as { equals?: unknown }).equals === 'function' && stored.equals(expected);
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const err = error as { code?: unknown; codeName?: unknown };
+    return err.code === 11000 || err.codeName === 'DuplicateKey';
+}
+
+/**
+ * Canonical per-contest allowlist of contests for which `session` carries an
+ * approved `scopeOverride`. Supports modern `scopeOverrideContestIds`, single
+ * `scopeOverrideContestId`, and legacy single-contest docs without bleeding
+ * override across contests or honoring unscoped unbound rows.
+ */
+export function resolveSessionScopeOverrideContestIds(
+    session: Pick<ClientSessionDoc, 'scopeOverride' | 'scopeOverrideContestId' | 'scopeOverrideContestIds' | 'contestId'> | null | undefined,
+): ObjectId[] {
+    if (!session || session.scopeOverride !== true) return [];
+    if (Array.isArray(session.scopeOverrideContestIds)) {
+        return deduplicateObjectIds(session.scopeOverrideContestIds);
+    }
+    if (session.scopeOverrideContestId !== undefined) {
+        return session.scopeOverrideContestId ? deduplicateObjectIds([session.scopeOverrideContestId]) : [];
+    }
+    return session.contestId ? deduplicateObjectIds([session.contestId]) : [];
+}
+
+export function sessionHasScopeOverrideForContest(
+    session: Pick<ClientSessionDoc, 'scopeOverride' | 'scopeOverrideContestId' | 'scopeOverrideContestIds' | 'contestId'> | null | undefined,
+    contestId: ObjectId | null | undefined,
+): boolean {
+    if (!contestId) return false;
+    return resolveSessionScopeOverrideContestIds(session).some((id) => contestIdEquals(id, contestId));
+}
 
 // ── Participant scope check ───────────────────────────────────────────────
 
@@ -185,7 +287,7 @@ export async function assertActiveTeamSubmissionSession(
         !session ||
         session.domainId !== domainId ||
         session.uid !== uid ||
-        !session.contestId.equals(contestId) ||
+        !contestIdEquals(session.contestId, contestId) ||
         session.participationMode !== 'team' ||
         session.teamRole !== 'captain' ||
         !session.teamId?.equals(teamId) ||
@@ -213,7 +315,7 @@ export async function assertActiveTeamVirtualPrintSession(
         !session ||
         session.domainId !== domainId ||
         session.uid !== uid ||
-        !session.contestId.equals(contestId) ||
+        !contestIdEquals(session.contestId, contestId) ||
         session.participationMode !== 'team' ||
         session.teamRole !== 'captain' ||
         !session.teamId?.equals(teamId) ||
@@ -298,21 +400,53 @@ export async function refreshActiveTeamSessionRoles(
 
 export async function persistVigilClientSession(
     input: PersistVigilClientSessionInput,
-    coll: Pick<ClientSessionWriteCollection, 'updateOne'> = getClientSessionsColl(),
+    coll: Pick<ClientSessionWriteCollection, 'updateOne'>
+        & Partial<Pick<ClientSessionReadWriteCollection, 'findOne'>> = getClientSessionsColl(),
 ): Promise<void> {
+    const contestId = normalizeOptionalContestId(input.contestId);
+    if (contestId === null && input.participationMode === 'team') {
+        throw new TypeError('Unbound Vigil client session cannot use team participationMode.');
+    }
+    let existingOverrideIds: ObjectId[] = [];
+    if (typeof coll.findOne === 'function') {
+        const existing = await coll.findOne({ vigilSessionId: input.vigilSessionId });
+        if (existing && existing.domainId === input.domainId && existing.uid === input.uid) {
+            existingOverrideIds = resolveSessionScopeOverrideContestIds(existing);
+        }
+    }
+    const listOverrideIds = input.scopeOverrideContestIds !== undefined && input.scopeOverrideContestIds !== null
+        ? deduplicateObjectIds(input.scopeOverrideContestIds, 'scopeOverrideContestIds')
+        : [];
+    const singleOverrideId = normalizeOptionalContestId(input.scopeOverrideContestId, 'scopeOverrideContestId');
+    const currentContestOverrideIds =
+        input.scopeOverride && listOverrideIds.length === 0 && !singleOverrideId && contestId
+            ? [contestId]
+            : [];
+    const scopeOverrideContestIds = deduplicateObjectIds([
+        ...existingOverrideIds,
+        ...listOverrideIds,
+        ...(singleOverrideId ? [singleOverrideId] : []),
+        ...currentContestOverrideIds,
+    ]);
+    const effectiveScopeOverride = scopeOverrideContestIds.length > 0;
+    const scopeOverrideContestId = scopeOverrideContestIds[0] ?? null;
     const now = input.now ?? new Date();
     const binding = {
         sid: input.sid,
         machineId: input.machineId,
         clientProtocolVersion: input.clientProtocolVersion,
         clientVersion: input.clientVersion,
+        isTemporary: input.isTemporary,
+        scopeOverride: effectiveScopeOverride,
+        scopeOverrideContestId,
+        scopeOverrideContestIds,
         updatedAt: now,
         expiresAt: new Date(now.getTime() + CLIENT_SESSION_TTL_MS),
     };
     const identity = {
         vigilSessionId: input.vigilSessionId,
         domainId: input.domainId,
-        contestId: input.contestId instanceof ObjectId ? input.contestId : new ObjectId(input.contestId),
+        contestId,
         uid: input.uid,
         active: true,
         participationMode: input.participationMode,
@@ -324,10 +458,17 @@ export async function persistVigilClientSession(
         }
         return;
     }
+    const unboundReset = contestId === null
+        ? { teamId: null, teamRole: 'none' as const, teamRevision: null, capabilities: null }
+        : {};
     await coll.updateOne(
         { vigilSessionId: input.vigilSessionId },
         {
-            $set: { ...identity, ...binding, isTemporary: input.isTemporary, scopeOverride: input.scopeOverride },
+            $set: {
+                ...identity,
+                ...binding,
+                ...unboundReset,
+            },
             $setOnInsert: { createdAt: now },
         },
         { upsert: true },
@@ -338,21 +479,26 @@ export async function activateVigilClientSession(
     input: ActivateVigilClientSessionInput,
     coll: Pick<ClientSessionWriteCollection, 'updateOne' | 'updateMany'> = getClientSessionsColl(),
 ): Promise<void> {
-    const tid = input.contestId instanceof ObjectId ? input.contestId : new ObjectId(input.contestId);
+    const tid = normalizeOptionalContestId(input.contestId);
+    if (tid === null && input.role.participationMode === 'team') {
+        throw new TypeError('Unbound Vigil client session cannot use team participationMode.');
+    }
     const now = input.now ?? new Date();
     // Enforce single active session per (domain, contest, uid) across both
     // individual and team modes so a displaced machine loses OJ access immediately
     // even if it missed the WS close push while offline.
-    await coll.updateMany(
-        {
-            domainId: input.domainId,
-            contestId: tid,
-            uid: input.uid,
-            active: true,
-            vigilSessionId: { $ne: input.sessionId },
-        },
-        { $set: { active: false, updatedAt: now, expiresAt: now } },
-    );
+    if (tid !== null) {
+        await coll.updateMany(
+            {
+                domainId: input.domainId,
+                contestId: tid,
+                uid: input.uid,
+                active: true,
+                vigilSessionId: { $ne: input.sessionId },
+            },
+            { $set: { active: false, updatedAt: now, expiresAt: now } },
+        );
+    }
     await coll.updateOne(
         { vigilSessionId: input.sessionId },
         {
@@ -363,11 +509,11 @@ export async function activateVigilClientSession(
                 uid: input.uid,
                 machineId: input.machineId,
                 active: true,
-                participationMode: input.role.participationMode,
-                teamId: input.role.teamId ? new ObjectId(input.role.teamId) : null,
-                teamRole: input.role.role,
-                teamRevision: input.role.teamRevision ?? null,
-                capabilities: input.role.capabilities || null,
+                participationMode: tid === null ? 'individual' : input.role.participationMode,
+                teamId: tid === null ? null : (input.role.teamId ? normalizeOptionalContestId(input.role.teamId, 'teamId') : null),
+                teamRole: tid === null ? 'none' : input.role.role,
+                teamRevision: tid === null ? null : (input.role.teamRevision ?? null),
+                capabilities: tid === null ? null : (input.role.capabilities || null),
                 clientProtocolVersion: input.clientProtocolVersion,
                 clientVersion: input.clientVersion,
                 updatedAt: now,
@@ -377,11 +523,265 @@ export async function activateVigilClientSession(
                 sid: `vigil:${input.sessionId}`,
                 isTemporary: false,
                 scopeOverride: false,
+                scopeOverrideContestId: null,
+                scopeOverrideContestIds: [],
                 createdAt: now,
             },
         },
         { upsert: true },
     );
+}
+
+/**
+ * Atomically bind, switch, or unbind (`contestId: null`) an active
+ * `vigil.client_sessions` document in place without colliding with the unique
+ * `{ sid: 1 }` or `{ vigilSessionId: 1 }` indexes.
+ *
+ * Non-team rebinds execute the atomic CAS `updateOne` BEFORE deactivating any
+ * peer session on the target contest so a CAS miss can never evict another
+ * machine. Team rebinds also attempt optimistic CAS first and only displace
+ * conflicting peers upon a genuine `oneActiveTeamClientSession` duplicate-key
+ * conflict, re-checking CAS beforehand and restoring snapshotted peers if the
+ * follow-up CAS misses or throws.
+ */
+export async function rebindVigilClientSessionContest(
+    input: RebindVigilClientSessionContestInput,
+    coll: Pick<ClientSessionReadWriteCollection, 'findOne' | 'updateOne' | 'updateMany'>
+        & Partial<Pick<ClientSessionReadWriteCollection, 'find'>> = getClientSessionsColl(),
+): Promise<RebindVigilClientSessionContestResult> {
+    const sid = typeof input.sid === 'string' ? input.sid.trim() : '';
+    const vigilSessionId = typeof input.vigilSessionId === 'string' ? input.vigilSessionId.trim() : '';
+    if (!sid && !vigilSessionId) {
+        throw new TypeError('rebindVigilClientSessionContest requires sid or vigilSessionId.');
+    }
+    if (!input.domainId || typeof input.domainId !== 'string') {
+        throw new TypeError('rebindVigilClientSessionContest requires a non-empty domainId.');
+    }
+    if (!Number.isSafeInteger(input.uid) || input.uid <= 0) {
+        throw new TypeError('rebindVigilClientSessionContest requires a positive integer uid.');
+    }
+
+    const targetContestId = normalizeOptionalContestId(input.contestId);
+    const hasExpectedContestId = Object.hasOwn(input, 'expectedContestId')
+        && input.expectedContestId !== undefined;
+    const expectedContestId = hasExpectedContestId
+        ? normalizeOptionalContestId(input.expectedContestId, 'expectedContestId')
+        : undefined;
+
+    if (targetContestId === null && input.role?.participationMode === 'team') {
+        throw new TypeError('Unbound Vigil client session cannot use team participationMode.');
+    }
+
+    const now = input.now ?? new Date();
+    const lookupFilter: Record<string, unknown> = {};
+    if (sid) lookupFilter.sid = sid;
+    if (vigilSessionId) lookupFilter.vigilSessionId = vigilSessionId;
+
+    const existing = await coll.findOne(lookupFilter);
+    if (!existing) {
+        return { rebound: false, session: null, previousContestId: null, displacedCount: 0 };
+    }
+    if (existing.domainId !== input.domainId || existing.uid !== input.uid) {
+        return { rebound: false, session: null, previousContestId: null, displacedCount: 0 };
+    }
+    if (existing.active === false) {
+        return { rebound: false, session: null, previousContestId: null, displacedCount: 0 };
+    }
+    if (existing.expiresAt && existing.expiresAt.getTime() <= now.getTime()) {
+        return { rebound: false, session: null, previousContestId: null, displacedCount: 0 };
+    }
+
+    const previousContestId = existing.contestId ?? null;
+    if (hasExpectedContestId) {
+        const matchesExpected = expectedContestId === null
+            ? previousContestId === null
+            : contestIdEquals(previousContestId, expectedContestId);
+        if (!matchesExpected) {
+            return { rebound: false, session: existing, previousContestId, displacedCount: 0 };
+        }
+    }
+
+    const participationMode: 'individual' | 'team' = targetContestId !== null && input.role?.participationMode === 'team'
+        ? 'team'
+        : 'individual';
+    const teamId = participationMode === 'team'
+        ? normalizeOptionalContestId(input.role?.teamId ?? null, 'teamId')
+        : null;
+    const teamRole: NonNullable<ClientSessionDoc['teamRole']> = targetContestId === null
+        ? 'none'
+        : (input.role ? input.role.role : 'individual');
+    const teamRevision = participationMode === 'team' ? (input.role?.teamRevision ?? null) : null;
+    const capabilities = targetContestId === null ? null : (input.role?.capabilities ?? null);
+
+    const $set: Record<string, unknown> = {
+        contestId: targetContestId,
+        active: true,
+        participationMode,
+        teamId,
+        teamRole,
+        teamRevision,
+        capabilities,
+        updatedAt: now,
+        expiresAt: new Date(now.getTime() + CLIENT_SESSION_TTL_MS),
+    };
+
+    const existingOverrideIds = resolveSessionScopeOverrideContestIds(existing);
+    let nextOverrideIds: ObjectId[] | null = null;
+    if (input.scopeOverrideContestIds !== undefined) {
+        nextOverrideIds = input.scopeOverrideContestIds === null
+            ? []
+            : deduplicateObjectIds(input.scopeOverrideContestIds, 'scopeOverrideContestIds');
+        if (input.grantScopeOverrideContestId !== undefined) {
+            const granted = normalizeOptionalContestId(input.grantScopeOverrideContestId, 'grantScopeOverrideContestId');
+            if (granted) nextOverrideIds = deduplicateObjectIds([...nextOverrideIds, granted]);
+        }
+    } else if (input.grantScopeOverrideContestId !== undefined) {
+        const granted = normalizeOptionalContestId(input.grantScopeOverrideContestId, 'grantScopeOverrideContestId');
+        nextOverrideIds = granted
+            ? deduplicateObjectIds([...existingOverrideIds, granted])
+            : existingOverrideIds;
+    } else if (input.scopeOverride !== undefined || input.scopeOverrideContestId !== undefined) {
+        const explicitTarget = input.scopeOverrideContestId !== undefined
+            ? normalizeOptionalContestId(input.scopeOverrideContestId, 'scopeOverrideContestId')
+            : targetContestId;
+        if (input.scopeOverride === false) {
+            nextOverrideIds = explicitTarget
+                ? existingOverrideIds.filter((id) => !contestIdEquals(id, explicitTarget))
+                : existingOverrideIds;
+        } else {
+            nextOverrideIds = explicitTarget
+                ? deduplicateObjectIds([...existingOverrideIds, explicitTarget])
+                : existingOverrideIds;
+        }
+    } else if (
+        existing.scopeOverride === true
+        || existing.scopeOverrideContestIds !== undefined
+        || existing.scopeOverrideContestId !== undefined
+    ) {
+        nextOverrideIds = existingOverrideIds;
+    }
+
+    if (nextOverrideIds !== null) {
+        $set.scopeOverride = nextOverrideIds.length > 0;
+        $set.scopeOverrideContestIds = nextOverrideIds;
+        $set.scopeOverrideContestId = nextOverrideIds[0] ?? null;
+    }
+
+    const updateFilter: Record<string, unknown> = {
+        domainId: input.domainId,
+        uid: input.uid,
+        active: { $ne: false },
+        contestId: previousContestId,
+    };
+    if (existing.vigilSessionId) updateFilter.vigilSessionId = existing.vigilSessionId;
+    if (existing.sid) updateFilter.sid = existing.sid;
+    if (existing.expiresAt instanceof Date) updateFilter.expiresAt = { $gt: now };
+
+    const displaceFilter: Record<string, unknown> | null = targetContestId !== null
+        ? {
+            domainId: input.domainId,
+            contestId: targetContestId,
+            uid: input.uid,
+            active: { $ne: false },
+            ...(existing.vigilSessionId
+                ? { vigilSessionId: { $ne: existing.vigilSessionId } }
+                : existing.sid
+                    ? { sid: { $ne: existing.sid } }
+                    : {}),
+        }
+        : null;
+
+    let displacedCount = 0;
+    let matched = false;
+    let alreadyDisplaced = false;
+
+    try {
+        const result = await coll.updateOne(updateFilter, { $set });
+        matched = result.matchedCount === 1;
+    } catch (error) {
+        if (participationMode !== 'team' || !displaceFilter || !isDuplicateKeyError(error)) {
+            throw error;
+        }
+        // Genuine oneActiveTeamClientSession unique-index collision with another
+        // active team session for (domainId, targetContestId, uid).
+        const casProbe = await coll.updateOne(updateFilter, { $set: { updatedAt: now } });
+        if (casProbe.matchedCount !== 1) {
+            return { rebound: false, session: null, previousContestId, displacedCount: 0 };
+        }
+        const peerSnapshots: Array<{
+            vigilSessionId?: string;
+            sid?: string;
+            expiresAt: Date;
+            updatedAt?: Date;
+        }> = [];
+        if (typeof coll.find === 'function') {
+            const peers = await coll.find(displaceFilter).toArray();
+            for (const peer of peers) {
+                if (!peer || peer.active === false) continue;
+                peerSnapshots.push({
+                    ...(peer.vigilSessionId ? { vigilSessionId: peer.vigilSessionId } : {}),
+                    ...(peer.sid ? { sid: peer.sid } : {}),
+                    expiresAt: peer.expiresAt instanceof Date
+                        ? new Date(peer.expiresAt.getTime())
+                        : new Date(now.getTime() + CLIENT_SESSION_TTL_MS),
+                    ...(peer.updatedAt instanceof Date ? { updatedAt: new Date(peer.updatedAt.getTime()) } : {}),
+                });
+            }
+        }
+        const restorePeers = async () => {
+            for (const peer of peerSnapshots) {
+                const restoreFilter: Record<string, unknown> = {
+                    domainId: input.domainId,
+                    contestId: targetContestId,
+                    uid: input.uid,
+                    active: false,
+                    updatedAt: now,
+                };
+                if (peer.vigilSessionId) restoreFilter.vigilSessionId = peer.vigilSessionId;
+                else if (peer.sid) restoreFilter.sid = peer.sid;
+                else continue;
+                await coll.updateOne(restoreFilter, {
+                    $set: {
+                        active: true,
+                        expiresAt: peer.expiresAt,
+                        updatedAt: peer.updatedAt ?? now,
+                    },
+                });
+            }
+        };
+        const displaced = await coll.updateMany(displaceFilter, {
+            $set: { active: false, updatedAt: now, expiresAt: now },
+        });
+        displacedCount = displaced.modifiedCount || 0;
+        alreadyDisplaced = true;
+        try {
+            const retryResult = await coll.updateOne(updateFilter, { $set });
+            matched = retryResult.matchedCount === 1;
+        } catch (retryError) {
+            await restorePeers();
+            throw retryError;
+        }
+        if (!matched) {
+            await restorePeers();
+            return { rebound: false, session: null, previousContestId, displacedCount: 0 };
+        }
+    }
+
+    if (!matched) {
+        return { rebound: false, session: null, previousContestId, displacedCount: 0 };
+    }
+    if (displaceFilter && !alreadyDisplaced) {
+        const displaced = await coll.updateMany(displaceFilter, {
+            $set: { active: false, updatedAt: now, expiresAt: now },
+        });
+        displacedCount = displaced.modifiedCount || 0;
+    }
+    return {
+        rebound: true,
+        session: { ...existing, ...($set as Partial<ClientSessionDoc>) } as ClientSessionDoc,
+        previousContestId,
+        displacedCount,
+    };
 }
 
 export interface VigilClientSessionPriorSnapshot {
@@ -458,14 +858,16 @@ export async function deleteClientSessionByVigilSessionId(
 /**
  * Is `sid` a valid client session for accessing `contestId`? A session is
  * "valid for contest X" iff (a) the session is not expired and (b) its
- * `contestId` matches X (single-contest binding, DESIGN §8.1).
+ * `contestId` is non-null and matches X (single-contest binding, DESIGN §8.1).
+ * Unbound selector sessions (`contestId === null`) always fail closed.
  */
 export async function isValidClientSessionForContest(sid: string, domainId: string, contestId: ObjectId, uid?: number): Promise<boolean> {
+    if (!contestId) return false;
     const s = await currentClientSession(sid);
     if (!s) return false;
     if (s.domainId !== domainId) return false;
     if (uid != null && s.uid !== uid) return false;
-    return s.contestId.equals(contestId);
+    return contestIdEquals(s.contestId, contestId);
 }
 
 /**
@@ -473,6 +875,7 @@ export async function isValidClientSessionForContest(sid: string, domainId: stri
  * delete-contest pre-check and admin overview pages.
  */
 export async function listActiveSessionsForContest(domainId: string, contestId: ObjectId): Promise<ClientSessionDoc[]> {
+    if (!contestId) return [];
     return await getClientSessionsColl()
         .find({
             domainId,
@@ -515,12 +918,18 @@ export async function effectiveContestAccess(
     // (1) Scope hit (if scope is set)
     const scopeOk = await hitsParticipantScope(domainId, tdoc, uid);
     if (!scopeOk) {
-        // Temporary accounts with `scopeOverride` flag bypass scope —
-        // check the client session first.
+        // Temporary accounts / approved overrides bypass scope only when the
+        // session is actively bound to THIS contest AND authorized for it.
         if (sidForClientCheck) {
             const sess = await currentClientSession(sidForClientCheck);
-            if (sess && sess.uid === uid && sess.domainId === domainId && sess.contestId.equals(tdoc.docId) && sess.scopeOverride) {
-                // Scope override granted by Vigil approval (temp account).
+            if (
+                sess &&
+                sess.uid === uid &&
+                sess.domainId === domainId &&
+                contestIdEquals(sess.contestId, tdoc.docId) &&
+                sessionHasScopeOverrideForContest(sess, tdoc.docId)
+            ) {
+                // Scope override granted by Vigil approval for this contest.
             } else {
                 return { ok: false, reason: 'scope_miss' };
             }

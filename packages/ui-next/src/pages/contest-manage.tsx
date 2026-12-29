@@ -135,7 +135,6 @@ interface ContestDoc {
   networkLockdownMode?: boolean;
   networkLockdownFailurePolicy?: string;
   pauseOnDisconnect?: boolean;
-  exclusive?: boolean;
   liveEnabled?: boolean;
   cameraEnabled?: boolean;
   recordEnabled?: boolean;

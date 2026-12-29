@@ -29,7 +29,8 @@ describe('P3.19 paper structured submit contract', () => {
         expect(paperGate).not.to.include('PermissionError(PERM.PERM_ATTEND_CONTEST)');
         const examAccess = source.slice(source.indexOf('async function ensureExamModeAccess'), source.indexOf('async function redirectEndedProgrammingWorkspaceBeforeClientAccess'));
         expect(examAccess).to.include('await hideAssignRestrictedContest(domainId, tdoc, handler.user)');
-        expect(examAccess).to.include("result.reason === 'scope_miss' && !canUsePostContestPractice(tdoc, tsdoc)");
+        expect(examAccess).to.include('const postContestPracticeEligible = await resolveCanUsePostContestPractice(tdoc, tsdoc');
+        expect(examAccess).to.include("result.reason === 'scope_miss' && !postContestPracticeEligible");
         expect(examAccess).to.include('throw new ContestNotFoundError(domainId, tid)');
     });
 

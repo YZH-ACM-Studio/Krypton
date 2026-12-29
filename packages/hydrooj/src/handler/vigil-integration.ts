@@ -83,8 +83,10 @@ import {
     parseVigilSingleMachineWindowProjection,
     previewRecordingDelete,
     syncStudentPersonalDeadlineOnVigil,
+    unbindContestOnVigil,
     type VerifiedVigilSession,
     type VigilSingleMachineWindowExecutionStatus,
+    type VigilUnbindContestResult,
     verifyAccessTokenWithVigil,
     vigilProtocolLocalizedMessage,
 } from '../service/vigil-bridge';
@@ -954,7 +956,7 @@ interface VigilClientSessionWriteHelpers {
             sid: string;
             vigilSessionId: string;
             domainId: string;
-            contestId: ObjectId | string;
+            contestId: ObjectId | string | null;
             uid: number;
             machineId: string;
             clientProtocolVersion?: number;
@@ -962,6 +964,8 @@ interface VigilClientSessionWriteHelpers {
             participationMode: 'individual' | 'team';
             isTemporary: boolean;
             scopeOverride: boolean;
+            scopeOverrideContestId?: ObjectId | string | null;
+            scopeOverrideContestIds?: ReadonlyArray<ObjectId | string> | null;
             now?: Date;
         },
         coll?: Collection<VigilClientSessionDoc>,
@@ -1018,21 +1022,61 @@ function loadVigilClientSessionHelpers(): VigilClientSessionWriteHelpers {
     return cachedVigilClientSessionHelpers;
 }
 
-async function persistVigilClientSession(sid: string, result: VerifiedVigilSession, vigilSessionId: string, role: VigilContestRoleResolution) {
+function resolveVerifiedScopeOverrideContestIds(result: VerifiedVigilSession): ObjectId[] {
+    const out: ObjectId[] = [];
+    const seen = new Set<string>();
+    const pushHex = (raw: string | null | undefined) => {
+        if (!raw || !ObjectId.isValid(raw)) return;
+        const oid = new ObjectId(raw);
+        const hex = oid.toHexString();
+        if (!seen.has(hex)) {
+            seen.add(hex);
+            out.push(oid);
+        }
+    };
+    if (Array.isArray(result.scopeOverrideContestIds)) {
+        for (const item of result.scopeOverrideContestIds) pushHex(item);
+    }
+    if (result.scopeOverride && result.ojContestId) {
+        pushHex(result.ojContestId);
+    }
+    return out;
+}
+
+function verifiedHasScopeOverrideForContest(result: VerifiedVigilSession, tid: ObjectId): boolean {
+    if (result.scopeOverride) return true;
+    return resolveVerifiedScopeOverrideContestIds(result).some((id) => id.equals(tid));
+}
+
+async function persistVigilClientSession(
+    sid: string,
+    result: VerifiedVigilSession,
+    vigilSessionId: string,
+    boundContest: { contestId: ObjectId; role: VigilContestRoleResolution } | null,
+) {
     const clientSessionsColl = db.collection('vigil.client_sessions');
+    const contestId = boundContest ? boundContest.contestId : null;
+    const participationMode = boundContest ? boundContest.role.participationMode : 'individual';
+    const scopeOverrideContestIds = resolveVerifiedScopeOverrideContestIds(result);
+    const hasAnyOverride = scopeOverrideContestIds.length > 0;
+    const scopeOverrideContestId = contestId && hasAnyOverride && scopeOverrideContestIds.some((id) => id.equals(contestId))
+        ? contestId
+        : (scopeOverrideContestIds[0] ?? null);
     await loadVigilClientSessionHelpers().persistVigilClientSession(
         {
             sid,
             vigilSessionId,
             domainId: result.ojDomainId,
-            contestId: result.ojContestId,
+            contestId,
             uid: result.ojUserId,
             machineId: result.machineId,
             clientProtocolVersion: result.clientProtocolVersion,
             clientVersion: result.clientVersion,
-            participationMode: role.participationMode,
+            participationMode,
             isTemporary: result.isTemporary,
-            scopeOverride: result.scopeOverride,
+            scopeOverride: hasAnyOverride,
+            scopeOverrideContestId,
+            scopeOverrideContestIds,
         },
         clientSessionsColl,
     );
@@ -1534,7 +1578,7 @@ class VigilLookupStudentHandler extends VigilApiHandler {
                     ...buildContestNetworkSyncPayload(t),
                     pauseOnDisconnect: !!t.pauseOnDisconnect,
                     screenshotIntervalMs: t.screenshotIntervalMs || 60000,
-                    exclusive: !!t.exclusive,
+                    exclusive: false,
                     clientLoginBlockBeforeMinutes: t.clientLoginBlockBeforeMinutes ?? 60,
                     clientLoginBlockAfterMinutes: t.clientLoginBlockAfterMinutes ?? 30,
                     ...vigilMediaFields(t),
@@ -2029,6 +2073,168 @@ class VigilNotifySessionClosedHandler extends VigilApiHandler {
 
 // ─── POST /api/vigil/student-finish ──────────────────────────────────────
 
+function examModeSelectorUrl(handler: Handler, domainId: string): string {
+    const resolvedDomain = domainId || String((handler as any).domain?._id || (handler as any).args?.domainId || 'system');
+    if (typeof (handler as any).url === 'function') {
+        try {
+            const url = (handler as any).url('exam_mode_home', { domainId: resolvedDomain });
+            if (typeof url === 'string' && url.startsWith('/')) return url;
+        } catch {
+            // Fall through to deterministic path computation when router is not booted (unit tests).
+        }
+    }
+    if (!resolvedDomain || resolvedDomain === 'system') return '/exam-mode';
+    const domain = (handler as any).domain as { _id?: unknown; host?: string | string[] } | undefined;
+    const reqHost = (handler as any).request?.host;
+    const host = domain?.host;
+    const matchesCustomHost = Boolean(
+        reqHost
+        && String(domain?._id || (handler as any).args?.domainId || '') === resolvedDomain
+        && (Array.isArray(host) ? host.includes(reqHost) : Boolean(host) && reqHost === host),
+    );
+    if (matchesCustomHost) return '/exam-mode';
+    return `/d/${encodeURIComponent(resolvedDomain)}/exam-mode`;
+}
+
+function isPublishedVisibleVigilContest(tdoc: any, domainId: string, excludedTid: ObjectId): boolean {
+    if (!tdoc || tdoc.vigilEnabled !== true || tdoc.hidden === true) return false;
+    const docId = tdoc.docId instanceof ObjectId ? tdoc.docId : (ObjectId.isValid(String(tdoc.docId || '')) ? new ObjectId(String(tdoc.docId)) : null);
+    if (!docId || docId.equals(excludedTid)) return false;
+    if ((tdoc.domainId || 'system') !== domainId) return false;
+    const cfg = storedSetConfigOrNull(tdoc);
+    if (cfg && cfg.publication !== 'published') return false;
+    return true;
+}
+
+/**
+ * Bounded O(1)-batched probe used ONLY on `/vigil-launch` when the verified
+ * initial `ojContestId` is already `isClientFinished` for a non-temporary
+ * student. Returns remaining active/upcoming eligible Vigil contest IDs in the
+ * same domain so `/vigil-launch` can explicitly unbind on Vigil Server before
+ * landing in an unbound selector session (`contestId: null`).
+ */
+async function findOtherActiveVigilContestIdsForLaunch(
+    domainId: string,
+    finishedTid: ObjectId,
+    uid: number,
+    now: Date,
+): Promise<string[]> {
+    const docColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('document') as {
+        find?: (query: Record<string, unknown>) => {
+            limit?: (n: number) => { toArray?: () => Promise<any[]> };
+            toArray?: () => Promise<any[]>;
+        };
+    } | undefined;
+    if (!docColl || typeof docColl.find !== 'function') return [];
+
+    const nowMs = now.getTime();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const horizon = new Date(nowMs + dayMs);
+    const guard = (global as any).Hydro?.model?.vigilguard;
+    const userbind = (global as any).Hydro?.model?.userbind;
+
+    let candidates: any[] = [];
+    let preCheckedEligibility = false;
+    if (typeof userbind?.computeEligibleContests === 'function') {
+        const eligibleIds = (await userbind.computeEligibleContests(domainId, uid)) as ObjectId[];
+        const otherIds = (Array.isArray(eligibleIds) ? eligibleIds : []).filter(
+            (id) => id instanceof ObjectId && !id.equals(finishedTid),
+        );
+        if (!otherIds.length) return [];
+        const cursor = docColl.find({
+            domainId,
+            docType: document.TYPE_CONTEST,
+            docId: { $in: otherIds },
+            vigilEnabled: true,
+        });
+        const rawDocs = (await cursor?.toArray?.()) || [];
+        candidates = rawDocs.filter((doc) => {
+            if (!isPublishedVisibleVigilContest(doc, domainId, finishedTid)) return false;
+            const endMs = doc.endAt instanceof Date ? doc.endAt.getTime() : Number.NaN;
+            return Number.isFinite(endMs) && endMs > nowMs;
+        });
+        preCheckedEligibility = true;
+    } else {
+        const cursor = docColl.find({
+            domainId,
+            docType: document.TYPE_CONTEST,
+            vigilEnabled: true,
+            docId: { $ne: finishedTid },
+            endAt: { $gt: now },
+            beginAt: { $lte: horizon },
+        });
+        const limited = typeof cursor?.limit === 'function' ? cursor.limit(50) : cursor;
+        const rawDocs = (await limited?.toArray?.()) || [];
+        candidates = rawDocs.filter((doc) => {
+            if (!isPublishedVisibleVigilContest(doc, domainId, finishedTid)) return false;
+            const beginMs = doc.beginAt instanceof Date ? doc.beginAt.getTime() : Number.NaN;
+            const endMs = doc.endAt instanceof Date ? doc.endAt.getTime() : Number.NaN;
+            return Number.isFinite(beginMs) && Number.isFinite(endMs) && endMs > nowMs && beginMs <= nowMs + dayMs;
+        });
+    }
+    if (!candidates.length) return [];
+
+    const candidateTids = candidates.map((doc) => (doc.docId instanceof ObjectId ? doc.docId : new ObjectId(String(doc.docId))));
+    const statusByTid = new Map<string, Record<string, unknown> | null>();
+    if (typeof contestModel.getMultiStatus === 'function') {
+        const cursor = contestModel.getMultiStatus(domainId, { docId: { $in: candidateTids }, uid });
+        const rows = (cursor && typeof cursor.toArray === 'function' ? await cursor.toArray() : []) as Array<Record<string, unknown>>;
+        for (const row of rows) {
+            if (row?.docId !== undefined && row?.docId !== null) {
+                statusByTid.set(String(row.docId), row);
+            }
+        }
+    } else if (typeof contestModel.getStatus === 'function') {
+        for (const candidateTid of candidateTids) {
+            statusByTid.set(
+                candidateTid.toHexString(),
+                (await contestModel.getStatus(domainId, candidateTid, uid)) as Record<string, unknown> | null,
+            );
+        }
+    }
+
+    const remainingIds: string[] = [];
+    const seen = new Set<string>();
+    let cachedGroupNames: string[] | null = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+        const doc = candidates[i];
+        const candidateTid = candidateTids[i];
+        const candidateHex = candidateTid.toHexString();
+        if (seen.has(candidateHex)) continue;
+        const statusDoc = statusByTid.get(candidateHex) ?? null;
+        const finished = typeof contestModel.isClientFinished === 'function'
+            ? contestModel.isClientFinished(statusDoc as any)
+            : Boolean(statusDoc?.clientFinishedAt);
+        if (finished) continue;
+        if (doc._code && !statusDoc?.attend) continue;
+        if (!preCheckedEligibility) {
+            if (typeof contestModel.hasParticipantScope === 'function' && contestModel.hasParticipantScope(doc)) {
+                if (!guard?.hitsParticipantScope || !(await guard.hitsParticipantScope(domainId, doc, uid))) continue;
+            }
+            if (Array.isArray(doc.assign) && doc.assign.length > 0) {
+                if (typeof UserModel?.listGroup !== 'function') continue;
+                if (cachedGroupNames === null) {
+                    const groups = await UserModel.listGroup(domainId, uid);
+                    cachedGroupNames = (Array.isArray(groups) ? groups : []).map((g: any) => String(g?.name || ''));
+                }
+                const groupNames = cachedGroupNames;
+                if (!doc.assign.some((name: string) => groupNames.includes(name))) continue;
+            }
+            if (typeof contestModel.getParticipationMode === 'function' && contestModel.getParticipationMode(doc) === 'team') {
+                try {
+                    const role = await resolveRoleForContest(domainId, doc, uid);
+                    if (!role.eligible) continue;
+                } catch {
+                    continue;
+                }
+            }
+        }
+        seen.add(candidateHex);
+        remainingIds.push(candidateHex);
+    }
+    return remainingIds;
+}
+
 class VigilStudentFinishHandler extends VigilApiHandler {
     @param('sessionId', Types.String)
     @param('ojUserId', Types.Int)
@@ -2103,6 +2309,9 @@ class VigilStudentFinishHandler extends VigilApiHandler {
             await markFinished();
         }
 
+        // Qt Client's active finish button closes the Vigil session on Vigil Server;
+        // always delete the local client session here so OJ and Vigil never diverge.
+        // Multi-contest web paper submission unbinding lives in PaperFinalizeHandler.
         const deletedLocalClientSessions = await deleteLocalClientSession(sessionId);
         invalidateVigilLockoutForUser(domainId, ojUserId);
         const studentControl = await resolveVigilStudentControlProjection(domainId, tdoc, ojUserId, { machineId });
@@ -2187,6 +2396,21 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         }
         verified = result;
         const { ojDomainId: domainId, ojContestId: contestId, ojUserId: uid } = result;
+        const redirect = examModeSelectorUrl(handler, domainId);
+
+        if (!contestId) {
+            nextStage('bind');
+            const sid = randomBytes(16).toString('hex');
+            await persistVigilClientSession(sid, result, sessionId, null);
+            handler.session.sessionId = sid;
+            handler.session.examSessionId = sessionId;
+            delete handler.session.examContestId;
+            handler.session.uid = uid;
+            nextStage('redirect');
+            logExamLaunch(handler.session, sid, result.clientVersion, phases);
+            return { ok: true as const, redirect };
+        }
+
         nextStage('role');
         const tid = new ObjectId(contestId);
         const tdoc = await contestModel.get(domainId, tid);
@@ -2199,10 +2423,14 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
 
         nextStage('scope');
         const guard = (global as any).Hydro?.model?.vigilguard;
-        if (!guard?.hitsParticipantScope && contestModel.hasParticipantScope(tdoc)) {
+        if (!guard?.hitsParticipantScope && typeof contestModel.hasParticipantScope === 'function' && contestModel.hasParticipantScope(tdoc)) {
             throw new Error('Vigil participant scope service is unavailable');
         }
-        if (guard?.hitsParticipantScope && !(await guard.hitsParticipantScope(domainId, tdoc, uid)) && !result.scopeOverride) {
+        if (
+            guard?.hitsParticipantScope
+            && !(await guard.hitsParticipantScope(domainId, tdoc, uid))
+            && !verifiedHasScopeOverrideForContest(result, tid)
+        ) {
             const message = '你不在当前比赛允许的学校或用户组范围内。';
             await OplogModel.log(handler, 'vigilguard.scope_miss', { sessionId, ojContestId: contestId, uid, message });
             return entryFailure(403, 'scope_miss', '无权进入比赛', message);
@@ -2211,18 +2439,80 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         nextStage('status');
         const statusDoc = (await contestModel.getStatus(domainId, tid, uid)) as Record<string, unknown> | null;
         if (contestModel.isClientRequired(tdoc) && contestModel.isClientFinished(statusDoc as any)) {
-            return entryFailure(403, 'student_finished', '已主动结束', '你已在客户端主动结束本场比赛/考试，不能再次进入。请联系监考老师重置主动结束状态。');
+            const remainingContestIds = result.isTemporary
+                ? []
+                : await findOtherActiveVigilContestIdsForLaunch(domainId, tid, uid, new Date());
+            if (!remainingContestIds.length) {
+                return entryFailure(
+                    403,
+                    'student_finished',
+                    '已主动结束',
+                    '你已在客户端主动结束本场比赛/考试，不能再次进入。请联系监考老师重置主动结束状态。',
+                );
+            }
+            let unbindResult: VigilUnbindContestResult;
+            try {
+                unbindResult = await unbindContestOnVigil({
+                    sessionId,
+                    ojDomainId: domainId,
+                    expectedContestId: contestId,
+                    ojUserId: uid,
+                    remainingContestIds,
+                });
+            } catch (unbindError) {
+                await OplogModel.log(handler, 'vigilguard.finished_launch_unbind_failed', {
+                    sessionId,
+                    ojContestId: contestId,
+                    uid,
+                    remainingContestIds,
+                    ...classifyVigilBridgeFailure(unbindError),
+                });
+                return entryFailure(
+                    403,
+                    'student_finished',
+                    '已主动结束',
+                    '你已在客户端主动结束本场比赛/考试，且监考端未能解绑至考试选择页，不能再次进入。请联系监考老师处理。',
+                );
+            }
+            if (unbindResult.status !== 'unbound') {
+                await OplogModel.log(handler, 'vigilguard.finished_launch_unbind_rejected', {
+                    sessionId,
+                    ojContestId: contestId,
+                    uid,
+                    remainingContestIds,
+                    reason: unbindResult.reason,
+                    httpStatus: unbindResult.httpStatus ?? null,
+                });
+                return entryFailure(
+                    403,
+                    'student_finished',
+                    '已主动结束',
+                    '你已在客户端主动结束本场比赛/考试，且监考端拒绝解绑至考试选择页，不能再次进入。请联系监考老师处理。',
+                );
+            }
+            nextStage('bind');
+            const sid = randomBytes(16).toString('hex');
+            await persistVigilClientSession(sid, result, sessionId, null);
+            handler.session.sessionId = sid;
+            handler.session.examSessionId = sessionId;
+            delete handler.session.examContestId;
+            handler.session.uid = uid;
+            nextStage('redirect');
+            logExamLaunch(handler.session, sid, result.clientVersion, phases);
+            return { ok: true as const, redirect };
         }
+
         nextStage('attend');
         await ensureVigilContestParticipation(handler, domainId, contestId, uid);
 
         nextStage('bind');
         const sid = randomBytes(16).toString('hex');
-        await persistVigilClientSession(sid, result, sessionId, role);
+        await persistVigilClientSession(sid, result, sessionId, { contestId: tid, role });
         handler.session.sessionId = sid;
         handler.session.examSessionId = sessionId;
         handler.session.examContestId = contestId;
         handler.session.uid = uid;
+
         const studentControl = await resolveVigilStudentControlProjection(domainId, tdoc, uid, {
             preloadedStatus: statusDoc,
             machineId: result.machineId,
@@ -2260,9 +2550,10 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
                 });
             });
         }
+
         nextStage('redirect');
         logExamLaunch(handler.session, sid, result.clientVersion, phases);
-        return { ok: true as const, redirect: `/exam-mode/${contestId}`, role, studentControl };
+        return { ok: true as const, redirect, role, studentControl };
     } catch (error) {
         if (stage === 'role' && error instanceof UserFacingError && error.code < 500) {
             return entryFailure(403, 'role_resolution_failed', '无法确认比赛角色', '请联系考务确认比赛设置和参赛资格。');
@@ -2271,7 +2562,7 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         await OplogModel.log(handler, event, {
             sessionId,
             stage,
-            ojContestId: verified?.ojContestId,
+            ojContestId: verified?.ojContestId ?? null,
             uid: verified?.ojUserId,
             ...(stage === 'verify' ? classifyVigilBridgeFailure(error) : { error: error instanceof Error ? error.message : String(error) }),
         });

@@ -103,6 +103,8 @@ export interface StudentAnswerControlPanelProps {
 }
 
 interface PendingRetryAction {
+  targetKey: string;
+  targetUid: number;
   operationId: string;
   action: ExamControlAction;
   expectedControlVersion: number;
@@ -119,6 +121,22 @@ interface ReduceConfirmState {
 }
 
 const PRESET_MINUTES: readonly number[] = [5, 10, 15, 30];
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function readMonotonicNowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    const now = performance.now();
+    if (Number.isFinite(now)) return now;
+  }
+  return Date.now();
+}
+
+function computeAdvancingServerNowMs(serverNowIso: string, fetchedMonoMs: number): number {
+  const baseMs = Date.parse(serverNowIso);
+  if (!Number.isFinite(baseMs)) return Number.NaN;
+  const elapsed = readMonotonicNowMs() - fetchedMonoMs;
+  return baseMs + (Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0);
+}
 
 function parsePositiveIntMinutes(raw: string): number | null {
   const trimmed = raw.trim();
@@ -201,9 +219,26 @@ export function StudentAnswerControlPanel({
   const reduceInputId = useId();
   const reopenInputId = useId();
 
-  const [snapshot, setSnapshot] = useState<StudentControlSnapshot | null>(null);
+  const targetKey = `${contestId}:${contestType}:${student.uid}`;
+  const activeTargetKeyRef = useRef(targetKey);
+  activeTargetKeyRef.current = targetKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const [snapshotState, setSnapshotState] = useState<{
+    data: StudentControlSnapshot;
+    fetchedMonoMs: number;
+  } | null>(null);
+  const snapshot = snapshotState?.data ?? null;
+  const snapshotFetchedMonoMs = snapshotState?.fetchedMonoMs ?? null;
   const snapshotRef = useRef<StudentControlSnapshot | null>(null);
   snapshotRef.current = snapshot;
+  const [clockTick, setClockTick] = useState(0);
 
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -224,6 +259,7 @@ export function StudentAnswerControlPanel({
   const [reduceConfirm, setReduceConfirm] = useState<ReduceConfirmState | null>(null);
 
   const requestSeqRef = useRef(0);
+  const commandSeqRef = useRef(0);
   const supported = (
     contestType !== null
     && contestType !== 'practice'
@@ -234,6 +270,7 @@ export function StudentAnswerControlPanel({
   const actionsDisabled = submitting || !canManageExamAnswers || permissionRevoked || effectiveSessionBlocked || !supported;
 
   const commitSnapshotIfNewer = useCallback((incoming: StudentControlSnapshot, notifyParent: boolean) => {
+    if (!mountedRef.current || incoming.uid !== student.uid) return false;
     const current = snapshotRef.current;
     if (
       current
@@ -243,27 +280,38 @@ export function StudentAnswerControlPanel({
     ) {
       return false;
     }
+    const fetchedMonoMs = readMonotonicNowMs();
     snapshotRef.current = incoming;
-    setSnapshot(incoming);
+    setSnapshotState({ data: incoming, fetchedMonoMs });
     if (notifyParent) onStateSynced?.(incoming);
     return true;
-  }, [onStateSynced]);
+  }, [onStateSynced, student.uid]);
 
   const loadSnapshot = useCallback(async (signal?: AbortSignal) => {
     if (!canManageExamAnswers || !supported || !contestType) return;
     const seq = requestSeqRef.current + 1;
     requestSeqRef.current = seq;
+    const loadTargetKey = activeTargetKeyRef.current;
+    const loadTargetUid = student.uid;
     setLoading(true);
     setLoadError(null);
     try {
       const fresh = await fetchStudentControlSnapshot({
         type: contestType,
         id: contestId,
-        uid: student.uid,
+        uid: loadTargetUid,
         contestDomainId,
         signal,
       });
-      if (signal?.aborted || requestSeqRef.current !== seq) return;
+      if (
+        !mountedRef.current
+        || signal?.aborted
+        || requestSeqRef.current !== seq
+        || activeTargetKeyRef.current !== loadTargetKey
+        || fresh.uid !== loadTargetUid
+      ) {
+        return;
+      }
       commitSnapshotIfNewer(fresh, false);
       setPermissionRevoked(false);
       setPendingRetry(null);
@@ -279,9 +327,9 @@ export function StudentAnswerControlPanel({
       }
       setLoading(false);
     } catch (caught) {
-      if (signal?.aborted) return;
+      if (!mountedRef.current || signal?.aborted) return;
       if (caught !== null && typeof caught === 'object' && 'name' in caught && caught.name === 'AbortError') return;
-      if (requestSeqRef.current !== seq) return;
+      if (requestSeqRef.current !== seq || activeTargetKeyRef.current !== loadTargetKey) return;
       if (caught instanceof ExamControlRequestError && caught.kind === 'permission_denied') {
         setPermissionRevoked(true);
       }
@@ -292,8 +340,13 @@ export function StudentAnswerControlPanel({
 
   // Reset local state cleanly when switching target student or contest
   useEffect(() => {
+    requestSeqRef.current += 1;
+    commandSeqRef.current += 1;
     snapshotRef.current = null;
-    setSnapshot(null);
+    submittingRef.current = false;
+    setSnapshotState(null);
+    setLoading(false);
+    setSubmitting(false);
     setLoadError(null);
     setActionError(null);
     setActionNotice(null);
@@ -304,7 +357,7 @@ export function StudentAnswerControlPanel({
     setReduceExactBaseSelected(false);
     setReduceValidationError(null);
     setReduceConfirm(null);
-  }, [contestId, contestType, student.uid]);
+  }, [targetKey]);
 
   // Initial load when permitted & supported
   useEffect(() => {
@@ -337,8 +390,18 @@ export function StudentAnswerControlPanel({
     expectedRoundNoOverride?: number | null;
     summaryLabel: string;
   }) => {
+    const commandTargetKey = activeTargetKeyRef.current;
+    const commandTargetUid = student.uid;
     const current = snapshotRef.current;
-    if (!current || !contestType || submittingRef.current || actionsDisabled) return;
+    if (!current || current.uid !== commandTargetUid || !contestType || submittingRef.current || actionsDisabled) return;
+
+    const commandSeq = commandSeqRef.current + 1;
+    commandSeqRef.current = commandSeq;
+    const isStale = () => (
+      !mountedRef.current
+      || activeTargetKeyRef.current !== commandTargetKey
+      || commandSeqRef.current !== commandSeq
+    );
 
     const operationId = params.reuseOperationId ?? createExamControlOperationId();
     const expectedControlVersion = params.expectedControlVersionOverride ?? current.controlVersion;
@@ -356,7 +419,7 @@ export function StudentAnswerControlPanel({
         id: contestId,
         contestDomainId,
         operationId,
-        targetUid: student.uid,
+        targetUid: commandTargetUid,
         action: params.action,
         expectedControlVersion,
         expectedRoundNo,
@@ -365,20 +428,23 @@ export function StudentAnswerControlPanel({
         ...(boundSessionId ? { expectedSessionId: boundSessionId } : {}),
       });
 
+      if (isStale()) return;
+      const next = applyActionResponseToSnapshot(snapshotRef.current, response, actorUid, commandTargetUid);
+      if (!next) return;
       setPendingRetry(null);
       setReduceConfirm(null);
-      const next = applyActionResponseToSnapshot(snapshotRef.current, response, actorUid);
-      if (next) {
-        commitSnapshotIfNewer(next, true);
-      }
+      commitSnapshotIfNewer(next, true);
       const replaySuffix = response.result.idempotentReplay ? '（已幂等确认原操作，未重复生效）' : '';
       const message = `${params.summaryLabel}已生效${replaySuffix}。`;
       setActionNotice(message);
       toast.success(message);
     } catch (caught) {
+      if (isStale()) return;
       if (caught instanceof ExamControlRequestError) {
         if (caught.kind === 'network_unknown' && caught.retryableWithSameOperationId) {
           setPendingRetry({
+            targetKey: commandTargetKey,
+            targetUid: commandTargetUid,
             operationId,
             action: params.action,
             expectedControlVersion,
@@ -405,8 +471,10 @@ export function StudentAnswerControlPanel({
         setActionError(caught instanceof Error && caught.message ? caught.message : '作答控制操作提交失败，请核对当前状态后重试。');
       }
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      if (!isStale()) {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
   }, [
     actionsDisabled,
@@ -420,49 +488,73 @@ export function StudentAnswerControlPanel({
     surface,
   ]);
 
+  const getLiveServerNowMs = useCallback((): number => {
+    if (!snapshot || snapshotFetchedMonoMs === null) return Number.NaN;
+    return computeAdvancingServerNowMs(snapshot.timeSnapshot.serverNow, snapshotFetchedMonoMs);
+  }, [snapshot, snapshotFetchedMonoMs]);
+
+  useEffect(() => {
+    if (!snapshot?.timeSnapshot.effectiveDeadline || snapshotFetchedMonoMs === null) return undefined;
+    const effMs = Date.parse(snapshot.timeSnapshot.effectiveDeadline);
+    if (!Number.isFinite(effMs)) return undefined;
+    const nowMs = computeAdvancingServerNowMs(snapshot.timeSnapshot.serverNow, snapshotFetchedMonoMs);
+    if (!Number.isFinite(nowMs) || nowMs >= effMs) return undefined;
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, effMs - nowMs));
+    const timer = setTimeout(() => {
+      setClockTick((tick) => tick + 1);
+    }, delay);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [snapshot, snapshotFetchedMonoMs, clockTick]);
+
+  const liveServerNowMs = useMemo(() => {
+    void clockTick;
+    return getLiveServerNowMs();
+  }, [clockTick, getLiveServerNowMs]);
+
   const extendMinutes = parsePositiveIntMinutes(extendMinutesInput);
   const resumeExtendMinutes = parsePositiveIntMinutes(resumeExtendMinutesInput);
   const reopenMinutes = parsePositiveIntMinutes(reopenMinutesInput);
 
   const extendPreviewIso = useMemo(() => {
-    if (!snapshot?.timeSnapshot.effectiveDeadline || extendMinutes === null) return null;
+    if (!snapshot?.timeSnapshot.effectiveDeadline || extendMinutes === null || !Number.isFinite(liveServerNowMs)) return null;
     const res = computeExtendedDeadline({
       currentDeadline: new Date(snapshot.timeSnapshot.effectiveDeadline),
-      now: new Date(snapshot.timeSnapshot.serverNow),
+      now: new Date(liveServerNowMs),
       extendMinutes,
     });
     return res.ok ? res.deadline.toISOString() : null;
-  }, [extendMinutes, snapshot]);
+  }, [extendMinutes, liveServerNowMs, snapshot]);
 
   const resumeExtendPreviewIso = useMemo(() => {
-    if (!snapshot?.timeSnapshot.effectiveDeadline || resumeExtendMinutes === null) return null;
+    if (!snapshot?.timeSnapshot.effectiveDeadline || resumeExtendMinutes === null || !Number.isFinite(liveServerNowMs)) return null;
     const res = computeExtendedDeadline({
       currentDeadline: new Date(snapshot.timeSnapshot.effectiveDeadline),
-      now: new Date(snapshot.timeSnapshot.serverNow),
+      now: new Date(liveServerNowMs),
       extendMinutes: resumeExtendMinutes,
     });
     return res.ok ? res.deadline.toISOString() : null;
-  }, [resumeExtendMinutes, snapshot]);
+  }, [liveServerNowMs, resumeExtendMinutes, snapshot]);
 
   const reopenPreviewIso = useMemo(() => {
-    if (!snapshot || reopenMinutes === null) return null;
+    if (!snapshot || reopenMinutes === null || !Number.isFinite(liveServerNowMs)) return null;
     const anchor = snapshot.timeSnapshot.effectiveDeadline
       ? new Date(snapshot.timeSnapshot.effectiveDeadline)
-      : new Date(snapshot.timeSnapshot.serverNow);
+      : new Date(liveServerNowMs);
     const res = computeExtendedDeadline({
       currentDeadline: anchor,
-      now: new Date(snapshot.timeSnapshot.serverNow),
+      now: new Date(liveServerNowMs),
       extendMinutes: reopenMinutes,
     });
     return res.ok ? res.deadline.toISOString() : null;
-  }, [reopenMinutes, snapshot]);
+  }, [liveServerNowMs, reopenMinutes, snapshot]);
 
   const undoRequiresExtension = useMemo(() => {
     if (!snapshot?.timeSnapshot.effectiveDeadline) return true;
-    const nowMs = Date.parse(snapshot.timeSnapshot.serverNow);
     const effMs = Date.parse(snapshot.timeSnapshot.effectiveDeadline);
-    return !Number.isFinite(nowMs) || !Number.isFinite(effMs) || nowMs >= effMs;
-  }, [snapshot]);
+    return !Number.isFinite(liveServerNowMs) || !Number.isFinite(effMs) || liveServerNowMs >= effMs;
+  }, [liveServerNowMs, snapshot]);
 
   const handleRequestReduceConfirm = () => {
     if (!snapshot || !snapshot.timeSnapshot.baseDeadline || !snapshot.timeSnapshot.effectiveDeadline) return;
@@ -475,11 +567,16 @@ export function StudentAnswerControlPanel({
       setReduceValidationError('请填写有效的目标截止时间。');
       return;
     }
+    const nowMs = getLiveServerNowMs();
+    if (!Number.isFinite(nowMs)) {
+      setReduceValidationError('无法确认当前服务端时刻，请刷新状态后重试。');
+      return;
+    }
     const validation = validateReducedDeadline({
       baseDeadline: new Date(snapshot.timeSnapshot.baseDeadline),
       currentDeadline: new Date(snapshot.timeSnapshot.effectiveDeadline),
       targetDeadline: parsedTarget,
-      now: new Date(snapshot.timeSnapshot.serverNow),
+      now: new Date(nowMs),
       roundState: snapshot.roundState ?? 'closed',
     });
     if (!validation.ok) {
@@ -578,6 +675,12 @@ export function StudentAnswerControlPanel({
       </div>
     );
   }
+
+  const activePendingRetry = (
+    pendingRetry
+    && pendingRetry.targetKey === targetKey
+    && pendingRetry.targetUid === student.uid
+  ) ? pendingRetry : null;
 
   const vigilSyncView = snapshot ? describeVigilSync(snapshot.vigilSync) : null;
   const restrictions = snapshot ? describeRecoveryRestrictions(snapshot) : [];
@@ -774,7 +877,7 @@ export function StudentAnswerControlPanel({
           {/* Action Feedback / Pending Retry Banner */}
           {actionNotice ? <Alert tone="success">{actionNotice}</Alert> : null}
 
-          {pendingRetry ? (
+          {activePendingRetry ? (
             <Alert
               tone="warning"
               action={(
@@ -787,13 +890,13 @@ export function StudentAnswerControlPanel({
                     loading={submitting}
                     onClick={() => {
                       void executeCommand({
-                        action: pendingRetry.action,
-                        extendMinutes: pendingRetry.extendMinutes,
-                        targetDeadline: pendingRetry.targetDeadline,
-                        reuseOperationId: pendingRetry.operationId,
-                        expectedControlVersionOverride: pendingRetry.expectedControlVersion,
-                        expectedRoundNoOverride: pendingRetry.expectedRoundNo,
-                        summaryLabel: pendingRetry.summaryLabel,
+                        action: activePendingRetry.action,
+                        extendMinutes: activePendingRetry.extendMinutes,
+                        targetDeadline: activePendingRetry.targetDeadline,
+                        reuseOperationId: activePendingRetry.operationId,
+                        expectedControlVersionOverride: activePendingRetry.expectedControlVersion,
+                        expectedRoundNoOverride: activePendingRetry.expectedRoundNo,
+                        summaryLabel: activePendingRetry.summaryLabel,
                       });
                     }}
                   >
@@ -812,7 +915,7 @@ export function StudentAnswerControlPanel({
               )}
             >
               <span className="block">{actionError || '网络请求未能确认结果，原操作可能已在服务端生效。'}</span>
-              <span className="mt-1 block font-mono text-2xs text-fg-subtle">{`保留操作标识：${pendingRetry.operationId}`}</span>
+              <span className="mt-1 block font-mono text-2xs text-fg-subtle">{`保留操作标识：${activePendingRetry.operationId}`}</span>
             </Alert>
           ) : actionError && !permissionRevoked ? (
             <Alert
@@ -1138,6 +1241,14 @@ export function StudentAnswerControlPanel({
                     disabled={actionsDisabled}
                     loading={submitting}
                     onClick={() => {
+                      const effMs = snapshot.timeSnapshot.effectiveDeadline
+                        ? Date.parse(snapshot.timeSnapshot.effectiveDeadline)
+                        : Number.NaN;
+                      const nowMs = getLiveServerNowMs();
+                      if (!Number.isFinite(effMs) || !Number.isFinite(nowMs) || nowMs >= effMs) {
+                        setClockTick((tick) => tick + 1);
+                        return;
+                      }
                       void executeCommand({
                         action: 'undo_hand_in',
                         summaryLabel: '撤销交卷并恢复原卷',

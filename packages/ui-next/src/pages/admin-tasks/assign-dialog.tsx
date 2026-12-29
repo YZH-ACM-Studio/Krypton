@@ -265,6 +265,7 @@ interface PendingLostOperation {
   preview: TaskAssignPreviewResult;
   groupName: string;
   note: string;
+  httpStatus?: number;
 }
 
 export interface TaskAssignConfirmAddonContext {
@@ -839,6 +840,7 @@ export function AdminTaskAssignWorkspace({
       body.set('createGroup', 'true');
       body.set('groupName', activeGroupName);
       body.set('operationId', activeOperationId);
+      body.set('selectedUids', JSON.stringify(activePreview.selectedUids));
     }
 
     let resp: Response;
@@ -894,6 +896,22 @@ export function AdminTaskAssignWorkspace({
         throw new Error('确认前任务状态或名额已发生变化，请重新预检并核对名单。');
       }
       if (!resp.ok) {
+        if (wantsCreateGroup && activeOperationId && resp.status >= 500) {
+          setPendingLostOp({
+            operationId: activeOperationId,
+            selection: activeSelection,
+            preview: activePreview,
+            groupName: activeGroupName,
+            note: activeNote,
+            httpStatus: resp.status,
+          });
+          throw new Error(
+            await readHydroResponseError(
+              resp,
+              '分配并建组请求在服务端或网关异常中止，状态待核对。请点击「按原操作核对并重试」核对结果，不会重复建组。',
+            ),
+          );
+        }
         setPendingLostOp(null);
         throw new Error(await readHydroResponseError(resp, '确认分配任务失败，请稍后重试。'));
       }
@@ -1349,7 +1367,11 @@ export function AdminTaskAssignWorkspace({
           {pendingLostOp && (
             <Alert
               tone="warning"
-              title="分配并建组请求未收到响应，状态待核对"
+              title={
+                pendingLostOp.httpStatus
+                  ? `分配并建组请求服务端异常（HTTP ${pendingLostOp.httpStatus}），状态待核对`
+                  : '分配并建组请求未收到响应，状态待核对'
+              }
               action={
                 <Button
                   type="button"
@@ -1363,8 +1385,9 @@ export function AdminTaskAssignWorkspace({
                 </Button>
               }
             >
-              由于网络中断或超时未能收到确认结果，服务端可能已完成分配或已创建用户组「{pendingLostOp.groupName}」（原选中{' '}
-              {pendingLostOp.preview.selectedCount} 人）。点击「按原操作核对并重试」将沿用同一操作标识核对原结果，不会重复创建用户组。
+              {pendingLostOp.httpStatus
+                ? `服务端或上游网关返回 HTTP ${pendingLostOp.httpStatus}，服务端可能已完成分配或已创建用户组「${pendingLostOp.groupName}」（原选中 ${pendingLostOp.preview.selectedCount} 人）。点击「按原操作核对并重试」将沿用同一操作标识与锁定名单核对原结果，不会重复创建用户组。`
+                : `由于网络中断或超时未能收到确认结果，服务端可能已完成分配或已创建用户组「${pendingLostOp.groupName}」（原选中 ${pendingLostOp.preview.selectedCount} 人）。点击「按原操作核对并重试」将沿用同一操作标识与锁定名单核对原结果，不会重复创建用户组。`}
             </Alert>
           )}
           {partialFailure && (

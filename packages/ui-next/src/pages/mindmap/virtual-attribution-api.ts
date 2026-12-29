@@ -60,7 +60,7 @@ export function attributionOptionLabel(item: VirtualAttributionDisplay): string 
   return item.active ? item.name : `${item.name}（已停用）`;
 }
 
-export async function fetchVirtualAttributionsApi(activeOnly = false): Promise<{
+export async function fetchVirtualAttributionsApi(activeOnly = false, signal?: AbortSignal): Promise<{
   items: VirtualAttributionCatalogItem[];
   canManage: boolean;
 }> {
@@ -68,6 +68,7 @@ export async function fetchVirtualAttributionsApi(activeOnly = false): Promise<{
   const response = await fetchHydroResponse(domainPath(path), {
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
+    signal,
   }, '展示署名目录加载失败');
   if (!response.ok) {
     throw new Error(await readHydroResponseError(response, `展示署名目录加载失败（HTTP ${response.status}）`));

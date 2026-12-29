@@ -11,6 +11,7 @@ const {
     listAttachableGroups,
     parseGroupIdList,
 } = require('../../hydrooj/src/lib/user-group-attach');
+const { resolveStaffSchoolScope } = require('../../hydrooj/src/lib/staff-school-scope');
 const { withStudentDirectory } = require('../../hydrooj/src/service/student-directory');
 
 interface StudentDirectoryGroup {
@@ -289,6 +290,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
                 describeGroupRefs,
                 listAttachableGroups,
                 parseGroupIdList,
+                resolveStaffSchoolScope,
                 localizeError,
                 localizedErrorText,
             };

@@ -8,6 +8,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
+import { cn } from '@/lib/cn';
 import { getJson } from '../api';
 import { effectiveTeachCapabilities, type TeachWorkbenchPayload } from '../model';
 
@@ -155,6 +156,7 @@ export interface StudentsRosterViewProps {
 const LOAD_FAILED = '本场考生名单加载失败，请稍后重试。';
 const INVALID_RESPONSE = '服务器返回的考生名单数据格式无效，请刷新页面后重试。';
 const DEFAULT_PAGE_SIZE = 50;
+const SEARCH_DEBOUNCE_MS = 250;
 
 const STAGE_LABEL: Record<TeachExamRosterStage, string> = {
   not_entered: '未入场',
@@ -486,6 +488,7 @@ export function StudentsRosterView({
   onGroupIdChange,
 }: StudentsRosterViewProps) {
   const container = payload.container;
+  const containerKey = `${container.type}:${container.id}`;
   const caps = effectiveTeachCapabilities(payload.capabilities);
   const canReadRoster = caps.canViewRoster || caps.canManageExamAnswers || caps.canEditContent;
   const canUseProblemFilter = caps.canViewGrades && caps.canViewRoster;
@@ -494,6 +497,7 @@ export function StudentsRosterView({
   const activeOutcome: 'accepted' | 'attempted' = effectiveProblemFilter?.outcome === 'accepted' ? 'accepted' : 'attempted';
 
   const [queryText, setQueryText] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [groupId, setGroupId] = useState(initialGroupId);
   const [stage, setStage] = useState('all');
   const [pausedFilter, setPausedFilter] = useState('all');
@@ -501,8 +505,22 @@ export function StudentsRosterView({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [data, setData] = useState<TeachExamRosterPayload | null>(null);
+  const [dataState, setDataState] = useState<{ containerKey: string; payload: TeachExamRosterPayload } | null>(null);
   const requestSeqRef = useRef(0);
+
+  const data = dataState?.containerKey === containerKey ? dataState.payload : null;
+
+  useEffect(() => {
+    const trimmed = queryText.trim();
+    if (trimmed === debouncedQuery) return undefined;
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmed);
+      setPage(1);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [debouncedQuery, queryText]);
 
   useEffect(() => {
     setGroupId(initialGroupId);
@@ -515,7 +533,7 @@ export function StudentsRosterView({
 
   const requestPath = useMemo(() => {
     const params = new URLSearchParams();
-    if (queryText.trim()) params.set('q', queryText.trim());
+    if (debouncedQuery) params.set('q', debouncedQuery);
     if (groupId) params.set('groupId', groupId);
     if (stage !== 'all') params.set('stage', stage);
     if (pausedFilter !== 'all') params.set('paused', pausedFilter);
@@ -526,14 +544,14 @@ export function StudentsRosterView({
     params.set('page', String(page));
     params.set('pageSize', String(DEFAULT_PAGE_SIZE));
     return `/teach/${container.type}/${encodeURIComponent(container.id)}/exam-roster?${params.toString()}`;
-  }, [activeOutcome, activePid, container.id, container.type, groupId, page, pausedFilter, queryText, stage]);
+  }, [activeOutcome, activePid, container.id, container.type, debouncedQuery, groupId, page, pausedFilter, stage]);
 
   useEffect(() => {
     const controller = new AbortController();
     const seq = requestSeqRef.current + 1;
     requestSeqRef.current = seq;
     if (!canReadRoster) {
-      setData(null);
+      setDataState(null);
       setError('当前账号没有查看考生名单的权限。');
       setLoading(false);
       return () => {
@@ -542,33 +560,34 @@ export function StudentsRosterView({
     }
     setLoading(true);
     setError(null);
-    setData(null);
+    setDataState((prev) => (prev && prev.containerKey === containerKey ? prev : null));
     void getJson<unknown>(requestPath, LOAD_FAILED, { signal: controller.signal })
       .then((raw) => {
         if (controller.signal.aborted || requestSeqRef.current !== seq) return;
         try {
-          setData(parseExamRosterPayload(raw));
+          setDataState({ containerKey, payload: parseExamRosterPayload(raw) });
         } catch {
-          setData(null);
+          setDataState(null);
           setError(INVALID_RESPONSE);
         }
         setLoading(false);
       })
       .catch((cause: unknown) => {
         if (controller.signal.aborted || requestSeqRef.current !== seq) return;
-        setData(null);
+        setDataState(null);
         setError(cause instanceof Error && cause.message ? cause.message : LOAD_FAILED);
         setLoading(false);
       });
     return () => {
       controller.abort();
     };
-  }, [canReadRoster, refreshSignal, reloadNonce, requestPath]);
+  }, [canReadRoster, containerKey, refreshSignal, reloadNonce, requestPath]);
 
   const hasActiveFilters = queryText.trim() !== '' || groupId !== '' || stage !== 'all' || pausedFilter !== 'all';
 
   const resetFilters = useCallback(() => {
     setQueryText('');
+    setDebouncedQuery('');
     setGroupId('');
     onGroupIdChange?.('');
     setStage('all');
@@ -586,6 +605,8 @@ export function StudentsRosterView({
   }, [data]);
 
   const isTeamMode = (data?.participationMode ?? container.participationMode) === 'team' && effectiveProblemFilter !== null;
+  const initialLoading = loading && (data === null || (isTeamMode && data.problemSummary === null));
+  const refreshing = loading && !initialLoading;
   const unitNoun = isTeamMode ? '队' : '人';
   const supportsExamAnswerControl = (
     container.type !== 'practice'
@@ -806,6 +827,11 @@ export function StudentsRosterView({
                 </>
               )
             ) : null}
+            {refreshing ? (
+              <span role="status" aria-live="polite" className="text-xs text-fg-muted">
+                更新中…
+              </span>
+            ) : null}
             <Button
               type="button"
               size="sm"
@@ -815,7 +841,7 @@ export function StudentsRosterView({
                 setReloadNonce((count) => count + 1);
               }}
             >
-              <RefreshCw className="size-3.5" aria-hidden="true" />
+              <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} aria-hidden="true" />
               刷新名单
             </Button>
           </div>
@@ -831,7 +857,6 @@ export function StudentsRosterView({
               className="pl-8"
               onChange={(event) => {
                 setQueryText(event.target.value);
-                setPage(1);
               }}
             />
           </div>
@@ -901,13 +926,17 @@ export function StudentsRosterView({
             {error}
           </Alert>
         ) : (
-          <>
+          <div
+            aria-busy={loading || undefined}
+            data-refreshing={refreshing ? 'true' : undefined}
+            className={cn(refreshing && 'opacity-70 transition-opacity duration-(--dur-1) ease-(--ease-standard)')}
+          >
             {isTeamMode ? (
               <DataTable
                 columns={teamColumns}
                 rows={data?.teamItems ?? []}
                 rowKey={(row) => row.teamId}
-                loading={loading}
+                loading={initialLoading}
                 rowProps={(row) => ({ 'data-team-id': row.teamId })}
                 empty={(
                   <EmptyState
@@ -928,7 +957,7 @@ export function StudentsRosterView({
                 columns={columns}
                 rows={data?.items ?? []}
                 rowKey={(row) => String(row.uid)}
-                loading={loading}
+                loading={initialLoading}
                 rowProps={(row) => ({
                   'data-uid': String(row.uid),
                   ...(selectedUid === row.uid ? { 'data-selected': 'true' } : {}),
@@ -983,7 +1012,7 @@ export function StudentsRosterView({
                 </div>
               </div>
             ) : null}
-          </>
+          </div>
         )}
       </Panel>
     </div>

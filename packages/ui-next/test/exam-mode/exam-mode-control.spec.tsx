@@ -2,7 +2,13 @@ import { EditorView } from '@codemirror/view';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import type { StudentExamControlStatus } from '../../src/lib/exam-control-poller.ts';
+import {
+  isProblemControlReadOnly,
+  isProblemLockedBySupplement,
+  supplementLockedBannerInfo,
+  type ExamControlSnapshot,
+  type StudentExamControlStatus,
+} from '../../src/lib/exam-control-poller.ts';
 import { ExamContestPage } from '../../src/pages/exam-mode/contest.tsx';
 import { ExamModeHomePage } from '../../src/pages/exam-mode/index.tsx';
 
@@ -500,5 +506,251 @@ describe('exam-mode shell control poller, obscurePaper and domainPath', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('triggers reloadRequired when initial boot was obscured with empty problems and supplement mode clears obscurePaper (UI-03)', async () => {
+    const initialControl = makeControl({
+      controlVersion: 2,
+      roundState: 'closed',
+      closeReason: 'student_hand_in',
+      entryStage: 'supplement_answering',
+      supplementPids: [1002],
+      obscurePaper: true,
+      paused: false,
+      canWrite: false,
+      blockReason: 'exam_control_network_wait',
+      networkWait: {
+        waiting: true,
+        reason: 'switch_machine_lock_pending',
+        obscurePaper: true,
+        confirmedLockUntil: null,
+      },
+    });
+    let nextControl = initialControl;
+    transport.getJson.mockImplementation(async () => ({
+      ...nextControl,
+      serverNow: new Date(Date.now()).toISOString(),
+    }));
+
+    const base = makeExamContestBootstrap({ control: initialControl });
+    const baseData = base.page.data as Record<string, unknown>;
+    base.page.data = {
+      ...baseData,
+      pdict: {},
+    };
+
+    render(<BootstrapProvider bootstrap={base}><ExamContestPage /></BootstrapProvider>);
+    await act(async () => { await flushMicrotasks(); });
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    // Network lock confirms -> obscurePaper clears in supplement mode -> MUST reload to fetch problems!
+    nextControl = makeControl({
+      controlVersion: 3,
+      roundState: 'closed',
+      closeReason: 'student_hand_in',
+      entryStage: 'supplement_answering',
+      supplementPids: [1002],
+      obscurePaper: false,
+      paused: false,
+      canWrite: true,
+      blockReason: null,
+    });
+    await advance(5_000);
+    expect(window.location.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('locks original problems in exam-mode problem_detail.html during supplement mode while keeping supplement problems editable (UI-04)', async () => {
+    const supplementControl = makeControl({
+      controlVersion: 4,
+      roundState: 'closed',
+      closeReason: 'student_hand_in',
+      entryStage: 'supplement_answering',
+      supplementPids: [1002],
+      obscurePaper: false,
+      paused: false,
+      canWrite: true,
+      blockReason: null,
+    });
+    const suppSnap: ExamControlSnapshot = {
+      status: supplementControl,
+      disconnectedReadOnly: false,
+      unconfirmedMs: 0,
+      lastOjConfirmedMonoMs: 0,
+      lastPollError: null,
+      initialBootObscured: false,
+      reloadRequired: false,
+    };
+    expect(isProblemLockedBySupplement(suppSnap, 1001)).toBe(true);
+    expect(isProblemControlReadOnly(suppSnap, 1001)).toBe(true);
+    expect(supplementLockedBannerInfo(suppSnap, 1001)?.title).toContain('原题已锁定');
+    expect(isProblemLockedBySupplement(suppSnap, 1002)).toBe(false);
+    expect(isProblemControlReadOnly(suppSnap, 1002)).toBe(false);
+    expect(supplementLockedBannerInfo(suppSnap, 1002)).toBeNull();
+
+    transport.getJson.mockImplementation(async () => ({
+      ...supplementControl,
+      serverNow: new Date(Date.now()).toISOString(),
+    }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ rdocs: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+
+    try {
+      // 1. Original problem (docId=1001, NOT in supplementPids=[1002]) -> locked!
+      const origBoot = makeExamContestBootstrap({ template: 'problem_detail.html', control: supplementControl });
+      const origData = origBoot.page.data as Record<string, unknown>;
+      origBoot.page.data = {
+        ...origData,
+        pdoc: {
+          docId: 1001,
+          pid: 'P1001',
+          title: '原题最短路',
+          content: '## 题目描述\n原题内容\n```input1\n1\n```\n```output1\n1\n```',
+          problemKind: 'programming',
+          config: { type: 'default', time: '1000ms', memory: '256MB', langs: ['cc.cc17o2'] },
+        },
+        langRange: { 'cc.cc17o2': 'C++17' },
+        mode: 'contest',
+        canSubmitProblem: true,
+        examMode: {
+          ...(origData.examMode as Record<string, unknown>),
+          section: 'problems',
+          contentTemplate: 'problem_detail.html',
+        },
+      };
+
+      const view = render(<BootstrapProvider bootstrap={origBoot}><ExamContestPage /></BootstrapProvider>);
+      await act(async () => { await flushMicrotasks(); });
+
+      expect(screen.getByText(/补答模式：原题已锁定只读/)).toBeInTheDocument();
+      const detailSubmitBtn = screen.getByRole('button', { name: '提交' });
+      expect(detailSubmitBtn).toBeDisabled();
+
+      // Opening IDE mode on original problem MUST be readonly (no submit or pretest buttons)
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /IDE 模式/ }));
+        await flushMicrotasks();
+      });
+      expect(screen.getByText(/原题已锁定 · 只读/)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^提交(?!记录)/ })).toBeNull();
+      expect(screen.queryAllByRole('button', { name: /自测/ })).toHaveLength(0);
+      view.unmount();
+
+      // 2. Supplement problem (docId=1002, IN supplementPids=[1002]) -> editable & submittable!
+      const suppBoot = makeExamContestBootstrap({ template: 'problem_detail.html', control: supplementControl });
+      const suppData = suppBoot.page.data as Record<string, unknown>;
+      suppBoot.page.data = {
+        ...suppData,
+        pdoc: {
+          docId: 1002,
+          pid: 'P1002',
+          title: '追加补答题',
+          content: '## 题目描述\n追加题\n```input1\n1\n```\n```output1\n1\n```',
+          problemKind: 'programming',
+          config: { type: 'default', time: '1000ms', memory: '256MB', langs: ['cc.cc17o2'] },
+        },
+        langRange: { 'cc.cc17o2': 'C++17' },
+        mode: 'contest',
+        canSubmitProblem: true,
+        examMode: {
+          ...(suppData.examMode as Record<string, unknown>),
+          section: 'problems',
+          contentTemplate: 'problem_detail.html',
+        },
+      };
+
+      render(<BootstrapProvider bootstrap={suppBoot}><ExamContestPage /></BootstrapProvider>);
+      await act(async () => { await flushMicrotasks(); });
+
+      expect(screen.queryByText(/原题已锁定/)).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /IDE 模式/ }));
+        await flushMicrotasks();
+      });
+      expect(screen.getByRole('button', { name: /^提交(?!记录)/ })).not.toBeDisabled();
+      expect(screen.getAllByRole('button', { name: /自测/ }).length).toBeGreaterThan(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('locks original problems in exam-mode problem_submit.html during supplement mode while keeping supplement problems writable (UI-04)', async () => {
+    const supplementControl = makeControl({
+      controlVersion: 4,
+      roundState: 'closed',
+      closeReason: 'student_hand_in',
+      entryStage: 'supplement_answering',
+      supplementPids: [1002],
+      obscurePaper: false,
+      paused: false,
+      canWrite: true,
+      blockReason: null,
+    });
+    transport.getJson.mockImplementation(async () => ({
+      ...supplementControl,
+      serverNow: new Date(Date.now()).toISOString(),
+    }));
+
+    const buildSubmitBoot = (docId: number, pid: string, title: string) => {
+      const boot = makeExamContestBootstrap({ template: 'problem_submit.html', control: supplementControl });
+      const bootData = boot.page.data as Record<string, unknown>;
+      boot.page.data = {
+        ...bootData,
+        pdoc: {
+          docId,
+          pid,
+          title,
+          problemKind: 'program_fill',
+          structureRevision: 1,
+          config: {
+            type: 'program_fill',
+            mode: 'compiled',
+            template: {
+              lang: 'cc.cc17o2',
+              surface: [
+                { type: 'code', code: 'int mid = ' },
+                { type: 'region', id: 'r1', title: '第 1 空', prompt: '计算中点' },
+                { type: 'code', code: ';\n' },
+              ],
+            },
+          },
+        },
+        langRange: { 'cc.cc17o2': 'C++17' },
+        examMode: {
+          ...(bootData.examMode as Record<string, unknown>),
+          section: 'problems',
+          contentTemplate: 'problem_submit.html',
+        },
+      };
+      return boot;
+    };
+
+    // Original problem 1001 -> locked with banner, submit & self-test disabled, input disabled
+    const view = render(
+      <BootstrapProvider bootstrap={buildSubmitBoot(1001, 'P1001', '原题填空')}>
+        <ExamContestPage />
+      </BootstrapProvider>,
+    );
+    await act(async () => { await flushMicrotasks(); });
+
+    expect(screen.getByText(/补答模式：原题已锁定只读/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '提交' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '运行自测' })).toBeDisabled();
+    const regionInput = screen.getByRole('textbox', { name: /第 1 空/ });
+    expect(regionInput).toBeDisabled();
+    view.unmount();
+
+    // Supplement problem 1002 -> unlocked, no lock banner, submit & self-test enabled
+    render(
+      <BootstrapProvider bootstrap={buildSubmitBoot(1002, 'P1002', '追加填空')}>
+        <ExamContestPage />
+      </BootstrapProvider>,
+    );
+    await act(async () => { await flushMicrotasks(); });
+
+    expect(screen.queryByText(/原题已锁定/)).toBeNull();
+    expect(screen.getByRole('button', { name: '提交' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: '运行自测' })).not.toBeDisabled();
+    expect(screen.getByRole('textbox', { name: /第 1 空/ })).not.toBeDisabled();
   });
 });

@@ -974,7 +974,17 @@ export function AdminVigilExamDetailPage() {
   }, [page, queryDebounced, statusFilter, sortKey]);
 
   // ─── Student list (server-side paged) ───
-  const [studentResp, setStudentResp] = useState<VigilStudentListResponse | null>(null);
+  const [studentRespEntry, setStudentRespEntry] = useState<{ examId: string; resp: VigilStudentListResponse } | null>(null);
+  const studentResp = studentRespEntry?.examId === examId ? studentRespEntry.resp : null;
+  const setStudentResp = useCallback((
+    updater: VigilStudentListResponse | null | ((prev: VigilStudentListResponse | null) => VigilStudentListResponse | null),
+  ) => {
+    setStudentRespEntry((entry) => {
+      const prev = entry?.examId === examId ? entry.resp : null;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      return next ? { examId, resp: next } : null;
+    });
+  }, [examId]);
   const [selection, setSelection] = useState<{ sessionId: string; view: 'detail' | 'live' } | null>(null);
   const [studentsLoading, setStudentsLoading] = useState(true);
   const [studentErr, setStudentErr] = useState<string | null>(null);
@@ -989,6 +999,9 @@ export function AdminVigilExamDetailPage() {
 
   useEffect(() => {
     cachedProjectionsRef.current = {};
+    setControlMeta(null);
+    setControlMetaError(null);
+    setSelection(null);
   }, [examId]);
 
   useEffect(() => {
@@ -1023,7 +1036,7 @@ export function AdminVigilExamDetailPage() {
     return () => {
       controller.abort();
     };
-  }, [examId, page, queryDebounced, statusFilter, sortKey, reloadVer]);
+  }, [examId, page, queryDebounced, statusFilter, sortKey, reloadVer, setStudentResp]);
 
   // Refresh the rolling anomaly window even when no new events arrive.
   useEffect(() => {
@@ -1108,7 +1121,7 @@ export function AdminVigilExamDetailPage() {
     return () => {
       controller.abort();
     };
-  }, [examId, reloadVer, studentUidsKey]);
+  }, [examId, reloadVer, setStudentResp, studentUidsKey]);
 
   const handleControlStateSynced = useCallback((snapshot: StudentControlSnapshot) => {
     const key = String(snapshot.uid);
@@ -1139,7 +1152,7 @@ export function AdminVigilExamDetailPage() {
       });
       return changed ? { ...prev, items } : prev;
     });
-  }, []);
+  }, [setStudentResp]);
 
   // Coalesce a burst into one trailing refresh so its last event is included.
   const lastReloadAtRef = useRef(0);
@@ -1208,6 +1221,36 @@ export function AdminVigilExamDetailPage() {
     const controlUpdate = parseVigilStudentControlUpdate(msg);
     if (controlUpdate) {
       if (controlUpdate.contestId !== examId) return;
+      const uidKey = String(controlUpdate.uid);
+      const prevCached = cachedProjectionsRef.current[uidKey];
+      if (!prevCached || controlUpdate.controlVersion >= prevCached.controlVersion) {
+        const sameVersion = prevCached !== undefined && controlUpdate.controlVersion === prevCached.controlVersion;
+        const syncStatus = controlUpdate.deadlineSyncStatus
+          ?? (sameVersion ? prevCached.vigilSync?.syncStatus ?? null : null);
+        const nextVigilSync = syncStatus
+          ? {
+            ...(sameVersion && prevCached.vigilSync ? prevCached.vigilSync : {}),
+            syncStatus,
+            expectedControlVersion: controlUpdate.expectedControlVersion ?? controlUpdate.controlVersion,
+            sessionId: controlUpdate.examSessionId ?? (sameVersion ? prevCached.vigilSync?.sessionId ?? null : null),
+            machineId: controlUpdate.machineId ?? (sameVersion ? prevCached.vigilSync?.machineId ?? null : null),
+            clientConfirmed: controlUpdate.clientConfirmed === true || (sameVersion && prevCached.vigilSync?.clientConfirmed === true),
+            errorReason: controlUpdate.deadlineSyncError,
+          }
+          : (sameVersion ? prevCached.vigilSync ?? null : null);
+        cachedProjectionsRef.current[uidKey] = {
+          uid: controlUpdate.uid,
+          effectiveDeadlineAt: controlUpdate.personalEndAt,
+          baseDeadlineAt: controlUpdate.baseEndAt ?? prevCached?.baseDeadlineAt ?? null,
+          paused: controlUpdate.answerPaused,
+          controlVersion: controlUpdate.controlVersion,
+          roundNo: controlUpdate.roundNo !== null ? controlUpdate.roundNo : (prevCached?.roundNo ?? null),
+          closeReason: controlUpdate.roundCloseReason,
+          seatLabel: controlUpdate.seatLabel ?? prevCached?.seatLabel ?? null,
+          classroomName: prevCached?.classroomName ?? null,
+          vigilSync: nextVigilSync,
+        };
+      }
       setStudentResp((prev) => {
         if (!prev) return prev;
         let changed = false;

@@ -144,7 +144,11 @@ export function PaperPane({
           ) : null}
           {repairs.mixed.length ? <Alert tone="warning">{mixedPoolMessage(repairs.mixed)}</Alert> : null}
           {drawModeLocked ? (
-            <Alert tone="info">已有学生开卷，不能切换抽题方式。剔题时可一并调整抽题数，已发试卷不会重抽。</Alert>
+            <Alert tone="info">
+              {midExamStarted
+                ? '已有学生开卷，不能切换抽题方式。剔题时可一并调整抽题数，已发试卷不会重抽。'
+                : '已有学生开卷，不能切换抽题方式。剔题时可一并调整题池和抽题数，已发试卷不会重抽。'}
+            </Alert>
           ) : null}
           {shortages.length ? (
             <Alert tone="warning">

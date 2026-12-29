@@ -25,7 +25,11 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { useExamControlContext } from '@/lib/exam-control-poller';
+import {
+  isProblemLockedBySupplement,
+  supplementLockedBannerInfo,
+  useExamControlContext,
+} from '@/lib/exam-control-poller';
 import { readProblemSubmission, standaloneExamAttempt, UNCONFIRMED_SUBMISSION } from '@/lib/problem-submission';
 import { useBootstrap } from '@/lib/bootstrap';
 import { replaceRouteTokens } from '@/lib/format';
@@ -78,14 +82,16 @@ interface SubmitPageData {
 export function ProblemSubmitPage() {
   const bs = useBootstrap();
   const examControlCtx = useExamControlContext();
-  const controlReadOnly = examControlCtx?.controlReadOnly === true;
-  const expectedControlVersion = examControlCtx?.snapshot.status.controlVersion;
   const data = bs.page.data as SubmitPageData;
   const pdoc = data.pdoc || {};
   const tdoc = data.tdoc || null;
   const langRange: Record<string, string> = data.langRange || {};
   const config = pdoc.config || {};
   const pid = pdoc.pid || pdoc.docId || '';
+  const lockedBySupplement = isProblemLockedBySupplement(examControlCtx?.snapshot ?? null, pdoc.docId ?? pid);
+  const supplementLockBanner = supplementLockedBannerInfo(examControlCtx?.snapshot ?? null, pdoc.docId ?? pid);
+  const controlReadOnly = examControlCtx?.controlReadOnly === true || lockedBySupplement;
+  const expectedControlVersion = examControlCtx?.snapshot.status.controlVersion;
   const baseTitle = pdoc.title || String(pid);
   const canonicalProblemUrl = replaceRouteTokens(bs.urls.problemDetail, { PID: String(pdoc.docId || pid) });
   const examProblemUrl = data.examMode?.enabled && data.examMode.urls?.problem
@@ -429,6 +435,12 @@ export function ProblemSubmitPage() {
           </Button>
         }
       />
+
+      {supplementLockBanner ? (
+        <Alert tone={supplementLockBanner.tone} title={supplementLockBanner.title}>
+          {supplementLockBanner.detail}
+        </Alert>
+      ) : null}
 
       <Panel
         footer={

@@ -240,6 +240,28 @@ export function isControlErrorMessage(error: unknown): boolean {
   return error.message.includes('暂停') || error.message.includes('网络锁') || error.message.includes('作答状态已变更');
 }
 
+export function isSupplementModeActive(status: StudentExamControlStatus): boolean {
+  return status.roundState === 'closed'
+    && status.closeReason === 'student_hand_in'
+    && status.supplementPids.length > 0;
+}
+
+export function isProblemLockedBySupplement(
+  snapshot: ExamControlSnapshot | null,
+  pid: number | string | null | undefined,
+): boolean {
+  if (!snapshot) return false;
+  const st = snapshot.status;
+  if (!isSupplementModeActive(st)) return false;
+  const numericPid = typeof pid === 'number'
+    ? pid
+    : typeof pid === 'string' && /^\d+$/.test(pid.trim())
+      ? Number(pid.trim())
+      : Number.NaN;
+  if (!Number.isSafeInteger(numericPid) || numericPid <= 0) return true;
+  return !st.supplementPids.includes(numericPid);
+}
+
 export function isControlReadOnly(snapshot: ExamControlSnapshot | null): boolean {
   if (!snapshot) return false;
   const st = snapshot.status;
@@ -248,6 +270,26 @@ export function isControlReadOnly(snapshot: ExamControlSnapshot | null): boolean
     || st.networkWait.waiting
     || st.obscurePaper
     || (st.roundState === 'open' && !st.canWrite);
+}
+
+export function isProblemControlReadOnly(
+  snapshot: ExamControlSnapshot | null,
+  pid: number | string | null | undefined,
+): boolean {
+  return isControlReadOnly(snapshot) || isProblemLockedBySupplement(snapshot, pid);
+}
+
+export function supplementLockedBannerInfo(
+  snapshot: ExamControlSnapshot | null,
+  pid: number | string | null | undefined,
+): ExamControlBannerInfo | null {
+  if (!isProblemLockedBySupplement(snapshot, pid)) return null;
+  const count = snapshot?.status.supplementPids.length ?? 0;
+  return {
+    tone: 'info',
+    title: '补答模式：原题已锁定只读',
+    detail: `当前仅可补答教师考中追加的 ${count} 道新增题，原题不可编辑、自测或提交；请返回题单选择新增题作答。`,
+  };
 }
 
 export function controlBannerInfo(snapshot: ExamControlSnapshot | null): ExamControlBannerInfo | null {
@@ -501,7 +543,7 @@ export class ExamControlPoller {
       && !this.hasInitialProblems
       && !incoming.obscurePaper
       && !incoming.paused
-      && incoming.roundState === 'open'
+      && (incoming.roundState === 'open' || isSupplementModeActive(incoming))
     );
 
     this.snapshot = {

@@ -440,6 +440,7 @@ function LegacyComposeWorkspace({
     && container.setPublication === 'published'
     && startedCount > 0;
   const showLabAppendEntry = midExamStarted && midExamMeta?.linkedToExamEvent === true;
+  const labStructureLocked = showLabAppendEntry;
   const interactiveLocked = state.locked || saving || appendBusy;
   const canDrawPools = state.current.revision !== undefined && state.current.setCodePolicy !== undefined && state.current.setCodePolicy !== 'acm';
   const drawModeLocked = canDrawPools && startedCount > 0;
@@ -779,7 +780,7 @@ function LegacyComposeWorkspace({
       stageBankItems(items, clearSelection);
       return;
     }
-    if (midExamStarted) return;
+    if (labStructureLocked) return;
     const prev = projectedState();
     if (items.length === 0 || prev.locked) return;
     if (target.poolId && !canDropIntoPool(prev.current, target.poolId, items)) return;
@@ -842,11 +843,11 @@ function LegacyComposeWorkspace({
         stageBankItems([item], false);
         return;
       }
-      if (midExamStarted) return;
+      if (labStructureLocked) return;
       addBankItems([item], target, false);
       return;
     }
-    if (midExamStarted) return;
+    if (labStructureLocked) return;
     const docId = paperDragDocId(data);
     if (docId === null) {
       console.error('teach compose drag source is unknown', { id: String(event.active.id) });
@@ -1306,11 +1307,11 @@ function LegacyComposeWorkspace({
             <div className="min-h-0 w-full flex-1">
               <BankPane
                 type={container.setPublication != null ? 'exam' : container.type}
-                locked={appendMode ? appendBusy : (interactiveLocked || midExamStarted)}
+                locked={appendMode ? appendBusy : (interactiveLocked || labStructureLocked)}
                 inPaper={inPaper}
                 selection={selection}
                 pools={appendMode ? undefined : (state.current.draw ? state.current.pools : undefined)}
-                onSelectMany={canDrawPools && !midExamStarted ? (ids) => dispatch({ type: 'selectMany', ids }) : undefined}
+                onSelectMany={canDrawPools && !labStructureLocked ? (ids) => dispatch({ type: 'selectMany', ids }) : undefined}
                 onToggleSelect={(docId, on) => dispatch({ type: 'select', docId, on })}
                 onClearSelection={() => dispatch({ type: 'clearSelection' })}
                 onAdd={(items, poolId) => {
@@ -1333,7 +1334,7 @@ function LegacyComposeWorkspace({
                 state={paneState}
                 dispatch={dispatch}
                 drawModeLocked={drawModeLocked}
-                midExamStarted={midExamStarted}
+                midExamStarted={labStructureLocked}
                 midExamAppendStaged={appendMode ? {
                   items: stagedItems,
                   scored: paperIsScored(state.current),

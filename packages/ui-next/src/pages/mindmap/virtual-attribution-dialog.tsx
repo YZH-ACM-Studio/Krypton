@@ -1,5 +1,5 @@
 import { Ban, Pencil, Plus, Save, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -42,29 +42,31 @@ export function VirtualAttributionCatalogDialog({
   const [newName, setNewName] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const onCatalogChangeRef = useRef(onCatalogChange);
+  onCatalogChangeRef.current = onCatalogChange;
 
   useEffect(() => {
     if (!open) return undefined;
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
-    void fetchVirtualAttributionsApi(false)
+    void fetchVirtualAttributionsApi(false, controller.signal)
       .then((result) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setItems(result.items);
-        onCatalogChange?.(result.items);
+        onCatalogChangeRef.current?.(result.items);
       })
       .catch((cause: unknown) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setError(cause instanceof Error && cause.message ? cause.message : '展示署名目录加载失败');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [open, onCatalogChange]);
+  }, [open]);
 
   const handleCreate = async () => {
     const trimmed = newName.trim();
@@ -75,7 +77,7 @@ export function VirtualAttributionCatalogDialog({
       const result = await createVirtualAttributionApi(trimmed);
       setItems(result.items);
       setNewName('');
-      onCatalogChange?.(result.items);
+      onCatalogChangeRef.current?.(result.items);
       toast.success(`已新增展示署名「${result.item.name}」`);
     } catch (cause) {
       setError(cause instanceof Error && cause.message ? cause.message : '新增展示署名失败');
@@ -94,7 +96,7 @@ export function VirtualAttributionCatalogDialog({
       setItems(result.items);
       setEditingId(null);
       setEditingName('');
-      onCatalogChange?.(result.items);
+      onCatalogChangeRef.current?.(result.items);
       toast.success(`已更新展示署名名称为「${result.item.name}」`);
     } catch (cause) {
       setError(cause instanceof Error && cause.message ? cause.message : '重命名展示署名失败');
@@ -119,7 +121,7 @@ export function VirtualAttributionCatalogDialog({
     try {
       const result = await disableVirtualAttributionApi(item.id, item.revision);
       setItems(result.items);
-      onCatalogChange?.(result.items);
+      onCatalogChangeRef.current?.(result.items);
       toast.success(`已停用展示署名「${result.item.name}」`);
     } catch (cause) {
       setError(cause instanceof Error && cause.message ? cause.message : '停用展示署名失败');

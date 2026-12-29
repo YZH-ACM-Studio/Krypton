@@ -1146,13 +1146,157 @@ describe('mid-exam fixed problem append in compose page (ADD.1)', () => {
     return raw;
   }
 
-  it('hides mid-exam append entry when exam is NOT linked to a lab exam event (A61)', async () => {
-    renderCompose(configuredLabExamData({ linkedToExamEvent: false, startedCount: 3 }));
+  it('hides mid-exam append entry when exam is NOT linked to a lab exam event without falsely locking non-lab controls (A61/UI-05)', async () => {
+    bankItems = [programmingBankItem()];
+    const { user } = renderCompose(configuredLabExamData({ linkedToExamEvent: false, startedCount: 3 }));
     expect(await screen.findByText('机房期中考试')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '考中追加固定题' })).toBeNull();
-    // Physical removal is still disabled after students started, while 剔除 remains available
-    expect(screen.getByRole('button', { name: '移出 P0101' })).toBeDisabled();
+    // Non-lab sets must NOT trigger the Q32/Q33 lab structure lock
+    expect(screen.getByRole('button', { name: '移出 P0101' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '剔除' })).toBeEnabled();
+    await openBankItem(user, ADDED_PID);
+    expect(screen.getByRole('button', { name: `加入 ${ADDED_PID}` })).toBeEnabled();
+  });
+
+  it('allows non-lab started random-draw set to withdraw a faulty problem and replenish its pool from the bank (UI-05)', async () => {
+    bankItems = [programmingBankItem()];
+    const baseFetch = window.fetch;
+    const savedBodies: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      const rawBody = await requestBody(input, init);
+      if (url.pathname === `/contest/${EXAM_ID}/edit` && method === 'POST') {
+        savedBodies.push(rawBody);
+        return jsonResponse({ ok: true, revision: 3 });
+      }
+      return baseFetch(input, init);
+    }));
+
+    const nonLabDrawData: Record<string, unknown> = {
+      container: {
+        ...container({
+          type: 'exam',
+          id: EXAM_ID,
+          rule: 'contest',
+          title: '非机房随机抽题测验',
+          status: 'running',
+        }),
+        setPublication: 'published',
+        setPurpose: 'exam',
+        setCodePolicy: 'highest',
+        setSummary: '已发布随机抽题测验',
+      },
+      paper: {
+        revision: 2,
+        target: 100,
+        problems: [
+          paperProblem(FIRST_DOC, FIRST_PID, FIRST_TITLE, 'programming', 50),
+          paperProblem(SECOND_DOC, SECOND_PID, SECOND_TITLE, 'programming', 50),
+        ],
+        stages: null,
+        examPaperQuotas: null,
+        drawPools: [
+          { id: 'pool-prog', name: '编程池', kind: 'programming', count: 2, pids: [FIRST_DOC, SECOND_DOC] },
+        ],
+        drawRounds: 1,
+      },
+      examStartedCount: 1,
+      midExamAppend: {
+        linkedToExamEvent: false,
+        startedRoundCount: 1,
+        revision: 2,
+        eligible: false,
+        blockedReason: '只有关联了机房考试活动的题目集才允许在开卷后追加固定题。',
+        batches: [],
+        pendingBatch: null,
+      },
+      knowledgeOptions: [{ id: 'graph', mapId: 'algo', label: '算法知识图谱 / 图论' }],
+      canCreateObjective: true,
+    };
+    parseTeachComposePayload(nonLabDrawData);
+
+    const { user } = renderCompose(nonLabDrawData);
+    expect(await screen.findByText('非机房随机抽题测验')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '考中追加固定题' })).toBeNull();
+    // Draw mode toggle stays locked after students started
+    expect(screen.getByRole('switch', { name: '随机抽题' })).toBeDisabled();
+
+    // Withdraw faulty problem FIRST_PID -> pool becomes short by 1
+    const withdrawButtons = screen.getAllByRole('button', { name: /^剔除$/ });
+    await user.click(withdrawButtons[0]!);
+    expect(screen.getByText(/编程题「编程池」还缺 1 道/)).toBeInTheDocument();
+
+    // Bank stays unlocked so teacher can replenish the random pool with ADDED_PID
+    await openBankItem(user, ADDED_PID);
+    await user.click(screen.getByRole('checkbox', { name: `选择 ${ADDED_PID}` }));
+    await user.click(screen.getByRole('button', { name: /加入随机池/ }));
+    await user.click(await screen.findByRole('menuitem', { name: '编程池' }));
+
+    await waitFor(() => {
+      expect(screen.queryByText(/编程题「编程池」还缺 1 道/)).toBeNull();
+    });
+    const saveBtn = screen.getByRole('button', { name: '保存' });
+    expect(saveBtn).toBeEnabled();
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(1);
+    });
+    const params = new URLSearchParams(savedBodies[0]!);
+    const paperEdit = JSON.parse(params.get('paperEdit')!) as { excluded: number[]; pools: Array<{ id: string; pids: number[] }> };
+    expect(paperEdit.excluded).toEqual([FIRST_DOC]);
+    expect(paperEdit.pools[0]?.pids).toEqual([FIRST_DOC, SECOND_DOC, ADDED_DOC]);
+  });
+
+  it('unlocks bank and removal after confirming unlock on a non-lab running configured ACM set (UI-05)', async () => {
+    bankItems = [programmingBankItem()];
+    const nonLabAcmData: Record<string, unknown> = {
+      container: {
+        ...container({
+          type: 'exam',
+          id: EXAM_ID,
+          rule: 'contest',
+          title: '非机房 ACM 练习赛',
+          status: 'running',
+        }),
+        setPublication: 'published',
+        setPurpose: 'contest',
+        setCodePolicy: 'acm',
+        setSummary: '已发布 ACM 赛',
+      },
+      paper: {
+        hintRevision: 2,
+        problems: [paperProblem(PROGRAM_DOC, 'P0101', '走迷宫', 'programming', null)],
+        stages: null,
+        examPaperQuotas: null,
+      },
+      examStartedCount: 2,
+      midExamAppend: {
+        linkedToExamEvent: false,
+        startedRoundCount: 2,
+        revision: 2,
+        eligible: false,
+        blockedReason: '只有关联了机房考试活动的题目集才允许在开卷后追加固定题。',
+        batches: [],
+        pendingBatch: null,
+      },
+      knowledgeOptions: [{ id: 'graph', mapId: 'algo', label: '算法知识图谱 / 图论' }],
+      canCreateObjective: true,
+    };
+    parseTeachComposePayload(nonLabAcmData);
+
+    const { user } = renderCompose(nonLabAcmData);
+    expect(await screen.findByText('非机房 ACM 练习赛')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '仍要修改' }));
+    const dialog = await screen.findByRole('dialog', { name: UNLOCK_TITLE });
+    await user.click(within(dialog).getByRole('button', { name: '仍要修改' }));
+
+    expect(screen.getByRole('button', { name: '移出 P0101' })).toBeEnabled();
+    await openBankItem(user, ADDED_PID);
+    await user.click(screen.getByRole('button', { name: `加入 ${ADDED_PID}` }));
+    const paper = screen.getByRole('region', { name: '试卷' });
+    expect(within(paper).getByText('图的遍历')).toBeInTheDocument();
   });
 
   it('shows blocked warning and hides trigger when after-deadline open blocks mid-exam append (A61/§3.3)', async () => {

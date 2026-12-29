@@ -688,16 +688,17 @@ function EndSaveBanner({
   );
   const expectedControlVersion = controlSnapshot?.status.controlVersion;
 
+  const latestDeadlineRef = useRef(deadlineIso);
+  latestDeadlineRef.current = deadlineIso;
   const prevDeadlineRef = useRef(deadlineIso);
   useEffect(() => {
     if (prevDeadlineRef.current === deadlineIso) return;
     prevDeadlineRef.current = deadlineIso;
+    completedDeadlineRef.current = null;
     attemptedWindowKeyRef.current = null;
-    if (completedDeadlineRef.current !== deadlineIso) {
-      setEndSaveState('idle');
-      setEndSaveError('');
-      setRetryClosed(false);
-    }
+    setEndSaveState('idle');
+    setEndSaveError('');
+    setRetryClosed(false);
   }, [deadlineIso]);
 
   const hasPendingChanges = useCallback((): boolean => {
@@ -740,8 +741,10 @@ function EndSaveBanner({
           ? causes[0]
           : new Error(joined, { cause: causes });
       }
-      completedDeadlineRef.current = deadlineIso;
-      setEndSaveState('saved');
+      if (latestDeadlineRef.current === deadlineIso) {
+        completedDeadlineRef.current = deadlineIso;
+        setEndSaveState('saved');
+      }
     } catch (cause) {
       completedDeadlineRef.current = null;
       console.error('End of round save failed', { tid: ws.tid, round: ws.officialRound?.id, cause });

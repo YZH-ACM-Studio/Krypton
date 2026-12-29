@@ -1282,20 +1282,8 @@ async function resolveAssignSchoolScope(
 ): Promise<{ unrestricted: boolean; allowedSchoolIds: Set<string> | null }> {
     const unrestricted = typeof actor.hasPriv === 'function' && actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
     if (unrestricted) return { unrestricted: true, allowedSchoolIds: null };
-    if (typeof resolveStaffSchoolScope === 'function') {
-        const scope = await resolveStaffSchoolScope(domainId, actor, { schools: schools as any });
-        return { unrestricted: false, allowedSchoolIds: new Set(scope.map((id) => id.toHexString())) };
-    }
-    const existing = new Set(schools.map((s) => objectIdHex(s._id)));
-    const allowed = new Set<string>();
-    for (const id of actor.parentSchoolId || []) {
-        const hex = objectIdHex(id);
-        if (hex && existing.has(hex)) allowed.add(hex);
-    }
-    for (const school of schools) {
-        if (school.staffUids?.includes(actor._id)) allowed.add(objectIdHex(school._id));
-    }
-    return { unrestricted: false, allowedSchoolIds: allowed };
+    const scope = await resolveStaffSchoolScope(domainId, actor, { schools: schools as any });
+    return { unrestricted: false, allowedSchoolIds: new Set(scope.map((id) => id.toHexString())) };
 }
 
 async function batchGetUsers(domainId: string, uids: readonly number[]): Promise<Record<number, any>> {
@@ -1722,15 +1710,12 @@ function sameSortedUidList(left: readonly number[], right: readonly number[]): b
 }
 
 function computeOpRequestFingerprint(domainId: string, tid: ObjectId, selectedUids: readonly number[], groupName: string): string {
-    if (typeof computeAssignGroupRequestFingerprint === 'function') {
-        return computeAssignGroupRequestFingerprint({
-            domainId,
-            taskId: tid.toHexString(),
-            selectedUids,
-            groupName,
-        });
-    }
-    return `${domainId}:${tid.toHexString()}:${selectedUids.join(',')}:${groupName.trim()}`;
+    return computeAssignGroupRequestFingerprint({
+        domainId,
+        taskId: tid.toHexString(),
+        selectedUids,
+        groupName,
+    });
 }
 
 function verifyAssignGroupOpMatch(
@@ -2184,55 +2169,65 @@ export class AdminTasksAssignStudentSearchHandler extends Handler {
                     }
                 }
             }
-        } else {
-            if (/^[1-9]\d*$/.test(trimmed)) {
-                const numericUid = Number(trimmed);
-                if (Number.isSafeInteger(numericUid) && typeof UserModel.getById === 'function') {
-                    const exactUser = await UserModel.getById(domainId, numericUid);
-                    if (exactUser && exactUser._id === numericUid) addUid(numericUid);
+        } else if (!unrestricted) {
+            const numericUid = /^[1-9]\d*$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+            const hasNumericUid = Number.isSafeInteger(numericUid) && numericUid > 0;
+            const [directStudents, ...pages] = await Promise.all([
+                hasNumericUid ? batchGetStudentsByUids(domainId, [numericUid]) : Promise.resolve(new Map<number, any>()),
+                ...Array.from(allowedSchoolIds!).map((sid) =>
+                    userBindModel.listStudents(domainId, { schoolId: new ObjectId(sid), boundOnly: true, query: trimmed, limit: cap }),
+                ),
+            ]);
+            if (hasNumericUid) {
+                const direct = directStudents.get(numericUid);
+                const directSchoolHex = direct?.schoolId ? objectIdHex(direct.schoolId) : '';
+                if (direct && directSchoolHex && allowedSchoolIds!.has(directSchoolHex)) {
+                    addUid(numericUid);
+                    studentCache.set(numericUid, direct);
                 }
             }
-            if (typeof UserModel.getByUname === 'function') {
-                const exactByUname = await UserModel.getByUname(domainId, trimmed);
-                if (exactByUname?._id) addUid(exactByUname._id);
-            }
-            if (typeof UserModel.getPrefixList === 'function') {
-                const prefixMatches = await UserModel.getPrefixList(domainId, trimmed, cap);
-                for (const u of prefixMatches || []) {
-                    if (u?._id) addUid(u._id);
-                }
-            }
-            if ((UserModel as any).coll && typeof (UserModel as any).coll.find === 'function') {
-                const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const subMatches = await (UserModel as any).coll
-                    .find({ unameLower: { $regex: escaped, $options: 'i' } }, { projection: { _id: 1 } })
-                    .limit(cap)
-                    .toArray();
-                for (const u of subMatches || []) {
-                    if (u?._id) addUid(u._id);
-                }
-            }
-            if (unrestricted) {
-                const studentPage = await userBindModel.listStudents(domainId, { boundOnly: true, query: trimmed, limit: cap });
-                for (const st of studentPage.docs || []) {
+            for (const page of pages) {
+                for (const st of page.docs || []) {
                     if (st.boundUserId) {
                         addUid(st.boundUserId);
                         studentCache.set(st.boundUserId, st);
                     }
                 }
-            } else {
-                const pages = await Promise.all(
-                    Array.from(allowedSchoolIds!).map((sid) =>
-                        userBindModel.listStudents(domainId, { schoolId: new ObjectId(sid), boundOnly: true, query: trimmed, limit: cap }),
-                    ),
-                );
-                for (const page of pages) {
-                    for (const st of page.docs || []) {
-                        if (st.boundUserId) {
-                            addUid(st.boundUserId);
-                            studentCache.set(st.boundUserId, st);
-                        }
-                    }
+            }
+        } else {
+            const numericUid = /^[1-9]\d*$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+            const hasNumericUid = Number.isSafeInteger(numericUid) && numericUid > 0;
+            const [exactUser, exactByUname, prefixMatches, studentPage] = await Promise.all([
+                hasNumericUid && typeof UserModel.getById === 'function'
+                    ? UserModel.getById(domainId, numericUid)
+                    : Promise.resolve(null),
+                typeof UserModel.getByUname === 'function'
+                    ? UserModel.getByUname(domainId, trimmed)
+                    : Promise.resolve(null),
+                typeof UserModel.getPrefixList === 'function'
+                    ? UserModel.getPrefixList(domainId, trimmed, cap)
+                    : Promise.resolve([]),
+                userBindModel.listStudents(domainId, { boundOnly: true, query: trimmed, limit: cap }),
+            ]);
+            if (hasNumericUid && exactUser && exactUser._id === numericUid) addUid(numericUid);
+            if (exactByUname?._id) addUid(exactByUname._id);
+            for (const u of prefixMatches || []) {
+                if (u?._id) addUid(u._id);
+            }
+            for (const st of studentPage.docs || []) {
+                if (st.boundUserId) {
+                    addUid(st.boundUserId);
+                    studentCache.set(st.boundUserId, st);
+                }
+            }
+            if (orderedUids.length < cap && (UserModel as any).coll && typeof (UserModel as any).coll.find === 'function') {
+                const escapedLower = trimmed.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const subMatches = await (UserModel as any).coll
+                    .find({ unameLower: { $regex: escapedLower } }, { projection: { _id: 1 } })
+                    .limit(cap)
+                    .toArray();
+                for (const u of subMatches || []) {
+                    if (u?._id) addUid(u._id);
                 }
             }
         }
@@ -2333,7 +2328,7 @@ export class AdminTasksAssignHandler extends Handler {
         let assignableSchoolIds: string[] | undefined;
         if (unrestricted) {
             assignableSchoolIds = (schools as Array<{ _id: ObjectId }>).map((s) => objectIdHex(s._id));
-        } else if (typeof resolveStaffSchoolScope === 'function') {
+        } else {
             const scope = await resolveStaffSchoolScope(domainId, this.user, { schools: schools as any });
             assignableSchoolIds = scope.map((id) => id.toHexString());
         }
@@ -2388,6 +2383,7 @@ export class AdminTasksAssignHandler extends Handler {
     @param('createGroup', Types.Boolean, true)
     @param('groupName', Types.String, true)
     @param('operationId', Types.String, true)
+    @param('selectedUids', Types.Any, true)
     async postBatch(
         { domainId }: { domainId: string },
         tid: ObjectId,
@@ -2406,6 +2402,7 @@ export class AdminTasksAssignHandler extends Handler {
         createGroup?: boolean,
         groupName?: string,
         operationId?: string,
+        selectedUids?: unknown,
     ) {
         const task = await taskModel.getTask(domainId, tid);
         if (!task) throw taskNotFound();
@@ -2424,15 +2421,28 @@ export class AdminTasksAssignHandler extends Handler {
                 }
                 const normalizedOpId = parseAssignGroupOperationId(operationId);
                 const normalizedGroupName = parseAssignGroupName(groupName);
-                const parsedSelection = parseTaskAssignSelection(selection ?? {});
-                const expanded = await expandTaskAssignTargets(domainId, this.user, parsedSelection);
+                const parsedLockedUids = parseLockedSelectedUids(selectedUids);
 
                 await taskModel.withAssignGroupOpLock(domainId, normalizedOpId, async () => {
                     const existingOp = await taskModel.getAssignGroupOp(domainId, normalizedOpId);
                     if (existingOp) {
+                        let verifySelectedUids: number[] | undefined;
+                        if (parsedLockedUids !== null) {
+                            verifySelectedUids = parsedLockedUids;
+                        } else if (selection !== undefined) {
+                            const parsedSelection = parseTaskAssignSelection(selection);
+                            if (
+                                parsedSelection.groupIds.length === 0 &&
+                                parsedSelection.schoolIds.length === 0 &&
+                                parsedSelection.rawUids.length > 0
+                            ) {
+                                const expandedStatic = await expandTaskAssignTargets(domainId, this.user, parsedSelection);
+                                verifySelectedUids = expandedStatic.selectedUids;
+                            }
+                        }
                         const mismatchReasons = verifyAssignGroupOpMatch(existingOp, tid, this.user._id, {
                             groupName: normalizedGroupName,
-                            selectedUids: expanded.selectedUids,
+                            ...(verifySelectedUids !== undefined ? { selectedUids: verifySelectedUids } : {}),
                         });
                         if (mismatchReasons.length > 0) {
                             await respondAssignGroupOperationConflict(this, tid, normalizedOpId, mismatchReasons, wantsJson);
@@ -2441,6 +2451,9 @@ export class AdminTasksAssignHandler extends Handler {
                         await resumeAssignGroupOperation(this, domainId, task, existingOp, note || '', wantsJson);
                         return;
                     }
+
+                    const parsedSelection = parseTaskAssignSelection(selection ?? {});
+                    const expanded = await expandTaskAssignTargets(domainId, this.user, parsedSelection);
 
                     const fingerprint = (previewFingerprint || '').trim();
                     if (!fingerprint) {
@@ -2492,6 +2505,13 @@ export class AdminTasksAssignHandler extends Handler {
                                 expectation,
                                 skippedSignature: expanded.skippedSignature,
                                 beforeWrite: async () => {
+                                    if (parsedLockedUids !== null && !sameSortedUidList(parsedLockedUids, expanded.selectedUids)) {
+                                        throw new ValidationError(
+                                            'selectedUids',
+                                            null,
+                                            localizedErrorText`锁定参与人名单与当前预检名单不一致，请重新预检后再试。`,
+                                        );
+                                    }
                                     await taskModel.createPendingAssignGroupOp({
                                         domainId,
                                         operationId: normalizedOpId,

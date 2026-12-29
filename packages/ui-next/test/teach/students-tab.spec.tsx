@@ -1,7 +1,7 @@
 import { createDraftConfig, type TeachType } from '@hydrooj/common';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DialogHost } from '@/components/ui/dialog';
 import {
   contestFormBody,
@@ -14,6 +14,7 @@ import {
 import type { TeachWorkbenchPayload } from '@/pages/teach/model';
 import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '@/pages/teach/settings-kit';
 import { StudentsTab } from '@/pages/teach/tabs/students';
+import { StudentsRosterView } from '@/pages/teach/tabs/students-roster';
 
 const HOMEWORK_ID = '64b7c3a2e4b0f96d1a2c3d11';
 const ACM_ID = '64b7c3a2e4b0f96d1a2c3d22';
@@ -1496,4 +1497,210 @@ describe('students tab', () => {
     expect(screen.queryByRole('button', { name: '管理作答' })).toBeNull();
     expect(requestedUrls.some((u) => u.includes('/exam-control'))).toBe(false);
   });
+
+  it('debounces roster search input by 250ms instead of firing per keystroke (UI-08)', async () => {
+    vi.useFakeTimers();
+    try {
+      const requestedUrls: string[] = [];
+      installFetch(({ url }) => {
+        if (url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
+          requestedUrls.push(`${url.pathname}${url.search}`);
+          return jsonResponse({
+            participationMode: 'individual',
+            rosterSource: 'seat_plan',
+            seatPlanMeta: null,
+            warning: null,
+            warningMessage: null,
+            serverNow: '2026-10-16T06:10:00.000Z',
+            contestEndAt: '2026-10-16T08:00:00.000Z',
+            totalCount: 1,
+            enteredCount: 1,
+            pausedCount: 0,
+            filteredCount: 1,
+            page: 1,
+            pageSize: 50,
+            totalPages: 1,
+            groups: [{ id: 'g1', name: '计科一班' }],
+            canManageExamAnswers: true,
+            canEditContent: true,
+            problemSummary: null,
+            teamItems: [],
+            items: [
+              {
+                uid: 701,
+                uname: 'stu_701',
+                studentId: '2024010101',
+                realName: '防抖测试生',
+                groupIds: ['g1'],
+                inExpectedRoster: true,
+                seat: null,
+                entered: true,
+                firstEnteredAt: '2026-10-16T06:01:00.000Z',
+                entryStage: 'answering',
+                stage: 'answering',
+                paused: false,
+                pausedAt: null,
+                controlVersion: 0,
+                networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+                roundNo: 1,
+                roundState: 'open',
+                closeReason: null,
+                startedAt: '2026-10-16T06:01:00.000Z',
+                baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+                effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
+              },
+            ],
+          });
+        }
+        return hydroError('未知请求', 404);
+      });
+
+      render(<StudentsRosterView payload={workbench('exam', EXAM_ID, 'exam', 'individual')} />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(requestedUrls).toHaveLength(1);
+      expect(screen.getByText('防抖测试生')).toBeVisible();
+
+      const searchInput = screen.getByRole('textbox', { name: '搜索考生' });
+      const digits = '2024010101';
+      for (let i = 1; i <= digits.length; i += 1) {
+        fireEvent.change(searchInput, { target: { value: digits.slice(0, i) } });
+        act(() => {
+          vi.advanceTimersByTime(10);
+        });
+      }
+      // Still within 250ms of the last keystroke -> no search request fired yet
+      expect(requestedUrls).toHaveLength(1);
+
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(requestedUrls).toHaveLength(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(50);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(requestedUrls).toHaveLength(2);
+      expect(requestedUrls[1]).toContain('q=2024010101');
+      expect(requestedUrls[1]).toContain('page=1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps previous roster rows, group filter, and head counts mounted with light loading state during refetch, clearing only on container switch or error (UI-08)', async () => {
+    const user = userEvent.setup();
+    let resolveNext!: (response: Response) => void;
+    let callCount = 0;
+
+    const makeRosterResponse = (uid: number, name: string, totalCount: number) => jsonResponse({
+      participationMode: 'individual',
+      rosterSource: 'seat_plan',
+      seatPlanMeta: null,
+      warning: null,
+      warningMessage: null,
+      serverNow: '2026-10-16T06:10:00.000Z',
+      contestEndAt: '2026-10-16T08:00:00.000Z',
+      totalCount,
+      enteredCount: totalCount,
+      pausedCount: 0,
+      filteredCount: 1,
+      page: 1,
+      pageSize: 50,
+      totalPages: 1,
+      groups: [{ id: 'g1', name: '计科一班' }],
+      canManageExamAnswers: true,
+      canEditContent: true,
+      problemSummary: null,
+      teamItems: [],
+      items: [
+        {
+          uid,
+          uname: `stu_${uid}`,
+          studentId: `2026${uid}`,
+          realName: name,
+          groupIds: ['g1'],
+          inExpectedRoster: true,
+          seat: null,
+          entered: true,
+          firstEnteredAt: '2026-10-16T06:01:00.000Z',
+          entryStage: 'answering',
+          stage: 'answering',
+          paused: false,
+          pausedAt: null,
+          controlVersion: 0,
+          networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
+          roundNo: 1,
+          roundState: 'open',
+          closeReason: null,
+          startedAt: '2026-10-16T06:01:00.000Z',
+          baseDeadlineAt: '2026-10-16T08:00:00.000Z',
+          effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
+        },
+      ],
+    });
+
+    installFetch(({ url }) => {
+      if (url.pathname.endsWith('/exam-roster')) {
+        callCount += 1;
+        if (callCount === 1) return makeRosterResponse(801, '首批考生甲', 12);
+        return new Promise<Response>((resolve) => {
+          resolveNext = resolve;
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const examPayload = workbench('exam', EXAM_ID, 'exam', 'individual');
+    const view = render(<StudentsRosterView payload={examPayload} refreshSignal={0} />);
+
+    expect(await screen.findByText('首批考生甲')).toBeVisible();
+    expect(screen.getByText('名单 12 人')).toBeVisible();
+    expect(screen.getByRole('combobox', { name: '按用户组筛选' })).toBeVisible();
+
+    // Trigger refetch via refresh button -> previous table, group select, and head counts MUST stay mounted
+    await user.click(screen.getByRole('button', { name: '刷新名单' }));
+    await waitFor(() => {
+      expect(callCount).toBe(2);
+    });
+    expect(screen.getByText('首批考生甲')).toBeVisible();
+    expect(screen.getByText('名单 12 人')).toBeVisible();
+    expect(screen.getByRole('combobox', { name: '按用户组筛选' })).toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent(/更新中/);
+
+    // Complete refetch -> updates cleanly and hides light loading indicator
+    resolveNext(makeRosterResponse(802, '刷新后考生乙', 15));
+    expect(await screen.findByText('刷新后考生乙')).toBeVisible();
+    expect(screen.getByText('名单 15 人')).toBeVisible();
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // Switching container clears previous container's data immediately while loading new container
+    const otherPayload = workbench('exam', HOMEWORK_ID, 'exam', 'individual');
+    view.rerender(<StudentsRosterView payload={otherPayload} refreshSignal={0} />);
+    await waitFor(() => {
+      expect(callCount).toBe(3);
+    });
+    expect(screen.queryByText('刷新后考生乙')).toBeNull();
+    expect(screen.queryByText('名单 15 人')).toBeNull();
+
+    // Resolving new container shows new data; subsequent error clears data
+    resolveNext(makeRosterResponse(803, '新容器考生丙', 3));
+    expect(await screen.findByText('新容器考生丙')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: '刷新名单' }));
+    await waitFor(() => {
+      expect(callCount).toBe(4);
+    });
+    resolveNext(hydroError('服务端读取失败', 500));
+    expect(await screen.findByText('服务端读取失败')).toBeVisible();
+    expect(screen.queryByText('新容器考生丙')).toBeNull();
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });

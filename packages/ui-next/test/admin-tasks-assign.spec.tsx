@@ -1184,4 +1184,134 @@ describe('task.1: admin tasks assign page search, multi-source preview, capacity
     await waitFor(() => expect(screen.getByText(/操作冲突，未能完成提交/)).toBeInTheDocument());
     expect(screen.getByText(/不能携带不同名单复用/)).toBeInTheDocument();
   });
+
+  it('plg-02: sends locked selectedUids snapshot on createGroup commit/retry and preserves pendingLostOp across HTTP 5xx responses', async () => {
+    const user = userEvent.setup();
+    const seenParams: URLSearchParams[] = [];
+    let attempt = 0;
+    const createdGid = '67a100000000000000000777';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/assign-preview')) {
+        return jsonResponse({
+          taskId,
+          taskTitle: '寒假集训选拔任务',
+          taskIsActive: true,
+          assignMode: 'self_or_admin',
+          admissionMode: 'auto',
+          admissionQuota: null,
+          selectedUids: [102, 103],
+          selectedCount: 2,
+          duplicateInputCount: 0,
+          alreadyAdminCount: 0,
+          upgradeFromSelfClaimCount: 1,
+          alreadyParticipatingCount: 1,
+          newClaimCount: 1,
+          completedInSelectionCount: 1,
+          currentAssignments: 2,
+          maxAssignments: 10,
+          remainingCapacity: 8,
+          projectedAssignments: 3,
+          remainingAfterAssign: 7,
+          exceedsMaxAssignments: false,
+          overCapacityBy: 0,
+          participants: [],
+          participantsTruncated: false,
+          skippedTotal: 0,
+          skippedSummary: [],
+          skippedItems: [],
+          skippedItemsTruncated: false,
+          canCommit: true,
+          blockingReasons: [],
+          previewFingerprint: 'fp-5xx-retry',
+          expectedCurrentAssignments: 2,
+          expectedMaxAssignments: 10,
+          groupEligibility: {
+            canCreateGroupPrivilege: true,
+            allBound: true,
+            unboundCount: 0,
+            singleSchool: true,
+            schoolId: schoolA,
+            schoolName: '一中',
+            schoolCount: 1,
+            eligible: true,
+          },
+        });
+      }
+      if (url.endsWith(`/admin/tasks/${taskId}/assign`) && init?.method === 'POST') {
+        attempt++;
+        const params = new URLSearchParams(String(init.body || ''));
+        seenParams.push(params);
+        if (attempt === 1) {
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        if (attempt === 2) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return jsonResponse({
+          success: true,
+          taskId,
+          operationId: params.get('operationId'),
+          stage: 'group_created',
+          groupReused: true,
+          selectedUids: [102, 103],
+          total: 2,
+          created: 1,
+          upgraded: 1,
+          unchanged: 0,
+          currentAssignments: 3,
+          maxAssignments: 10,
+          remainingCapacity: 7,
+          createdGroup: {
+            _id: createdGid,
+            name: '网关5xx重查组',
+            schoolId: schoolA,
+            memberCount: 2,
+            url: `/admin/userbind/groups/${createdGid}`,
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    renderAssignPage({ admissionMode: 'auto', quota: null });
+    await user.type(screen.getByLabelText(/手动输入 UID/), '102, 103');
+    await user.click(screen.getByRole('button', { name: /预检名单/ }));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /同时创建用户组/ })).toBeInTheDocument());
+
+    await user.click(screen.getByRole('checkbox', { name: /同时创建用户组/ }));
+    const groupInput = screen.getByLabelText(/用户组名称/);
+    await user.clear(groupInput);
+    await user.type(groupInput, '网关5xx重查组');
+    await user.click(screen.getByRole('button', { name: /确认分配并建组（2 人）/ }));
+
+    // 502 must preserve pendingLostOp retry button instead of destroying retry context
+    await waitFor(() => expect(screen.getByRole('button', { name: /按原操作核对并重试/ })).toBeInTheDocument());
+
+    // Clicking retry gets 503 -> must STILL preserve pendingLostOp
+    await user.click(screen.getByRole('button', { name: /按原操作核对并重试/ }));
+    await waitFor(() => expect(attempt).toBe(2));
+    expect(screen.getByRole('button', { name: /按原操作核对并重试/ })).toBeInTheDocument();
+
+    // Clicking retry a 2nd time succeeds and reuses exact operationId + locked selectedUids snapshot
+    await user.click(screen.getByRole('button', { name: /按原操作核对并重试/ }));
+    await waitFor(() => expect(screen.getByText(/已核对并复用原操作创建的用户组/)).toBeInTheDocument());
+
+    expect(seenParams).toHaveLength(3);
+    const opId = seenParams[0].get('operationId');
+    expect(opId).toBeTruthy();
+    for (const params of seenParams) {
+      expect(params.get('operationId')).toBe(opId);
+      expect(params.get('selectedUids')).toBe(JSON.stringify([102, 103]));
+    }
+  });
+
+  it('ui-06: preserves explicit path-domain prefix on AdminTasksAssignPage navigation links', () => {
+    window.history.replaceState({}, '', `/d/cauc/admin/tasks/${taskId}/assign`);
+    renderAssignPage();
+
+    expect(screen.getByRole('link', { name: '编辑任务' })).toHaveAttribute('href', `/d/cauc/admin/tasks/${taskId}/edit`);
+    expect(screen.getByRole('link', { name: /返回列表/ })).toHaveAttribute('href', '/d/cauc/admin/tasks');
+  });
 });

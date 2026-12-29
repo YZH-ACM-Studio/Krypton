@@ -40,6 +40,7 @@ import { parsePracticeBar, PracticeBarStrip } from '@/components/practice-bar';
 import { ProgrammingStatementView, structuredStatementSamples, type ProgrammingStatementViewData } from '@/components/programming-statement';
 import { TeamCodeSendDialog, type TeamCodeBuffer } from '@/components/team-code-snapshots';
 import { readTeamExamModeContext } from '@/components/team-exam-mode';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { CompetitiveCompanionBridge } from '@/components/competitive-companion-bridge';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
@@ -56,7 +57,11 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { canSubmitProblemMode, getContestProblemStatus } from '@/lib/contest-exam-display';
 import { cn } from '@/lib/cn';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { useExamControlContext } from '@/lib/exam-control-poller';
+import {
+  isProblemLockedBySupplement,
+  supplementLockedBannerInfo,
+  useExamControlContext,
+} from '@/lib/exam-control-poller';
 import { replaceRouteTokens } from '@/lib/format';
 import { isTerminalJudgeStatus } from '@/lib/pretest-results';
 import { standaloneExamAttempt } from '@/lib/problem-submission';
@@ -1330,7 +1335,9 @@ export function ProblemDetailPage() {
   // Keep tid on the submit endpoint for correction authorization; the server
   // deliberately stores correction records without a contest id.
   const examControlCtx = useExamControlContext();
-  const controlReadOnly = examControlCtx?.controlReadOnly === true;
+  const lockedBySupplement = isProblemLockedBySupplement(examControlCtx?.snapshot ?? null, pdoc.docId ?? pid);
+  const supplementLockBanner = supplementLockedBannerInfo(examControlCtx?.snapshot ?? null, pdoc.docId ?? pid);
+  const controlReadOnly = examControlCtx?.controlReadOnly === true || lockedBySupplement;
   const expectedControlVersion = examControlCtx?.snapshot.status.controlVersion;
   const contestQS = tid ? (virtualContestActive ? `?tid=${tid}&virtual=1` : `?tid=${tid}`) : '';
   const baseSubmitUrl = practiceIntegrity
@@ -1377,7 +1384,7 @@ export function ProblemDetailPage() {
   const companionGroup = inContest && tdoc?.title ? `Krypton - ${tdoc.title}` : 'Krypton';
   const companionUrl = typeof window === 'undefined' ? problemUrl : window.location.href;
   const showCompanion = !examMode?.enabled;
-  const canSubmitBack = showCompanion && canSubmit && !isObjective && !isStructuredAnswer && !isSubjective && tdoc?.participationMode !== 'team';
+  const canSubmitBack = showCompanion && canSubmit && !controlReadOnly && !isObjective && !isStructuredAnswer && !isSubjective && tdoc?.participationMode !== 'team';
   const limitsElement = useMemo(() => <LimitsSection config={config} />, [config]);
   const renderStatement = (includeLegacyLimits: boolean) => {
     const statement = structuredStatement ? (
@@ -1599,6 +1606,11 @@ export function ProblemDetailPage() {
           blockExternalCode={practiceEnforcement.prohibitExternalCodeInjection}
           ideOnlySubmit={practiceEnforcement.removeIndependentSubmitForm}
         />
+        {supplementLockBanner ? (
+          <Alert tone={supplementLockBanner.tone} title={supplementLockBanner.title}>
+            {supplementLockBanner.detail}
+          </Alert>
+        ) : null}
 
         {showNoTestdataWarning ? <NoTestdataWarning /> : null}
 
@@ -1647,6 +1659,11 @@ export function ProblemDetailPage() {
                 : teamExamMode?.teamRole === 'admin_preview'
                   ? '管理员只读预览'
                   : '队员只读'}
+            </Badge>
+          ) : null}
+          {lockedBySupplement ? (
+            <Badge variant="soft" tone="info" size="sm" className="shrink-0">
+              原题已锁定 · 只读
             </Badge>
           ) : null}
         </Toolbar>
@@ -1758,6 +1775,11 @@ export function ProblemDetailPage() {
           contestUrl={contestUrl}
           virtualRemainingMs={virtualContestActive ? virtualRemainingMs : undefined}
         />
+      ) : null}
+      {supplementLockBanner ? (
+        <Alert tone={supplementLockBanner.tone} title={supplementLockBanner.title}>
+          {supplementLockBanner.detail}
+        </Alert>
       ) : null}
       {practiceBar ? <PracticeBarStrip bar={practiceBar} /> : null}
       <PracticeIntegrityNotice context={practiceIntegrity} problemUrl={problemUrl} />

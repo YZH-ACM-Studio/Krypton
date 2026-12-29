@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { ModuleWorkspace, type ModuleWorkspaceNavItem } from '@/components/management/module-workspace';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -283,7 +284,7 @@ export function AdminTasksListPage() {
       actions={
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="primary">
-            <a href="/admin/tasks/create">
+            <a href={domainPath('/admin/tasks/create')}>
               <Plus />
               新建任务
             </a>
@@ -319,7 +320,7 @@ export function AdminTasksListPage() {
                     <TableRow key={task._id}>
                       <TableCell>
                         <div className="space-y-0.5">
-                          <a href={`/admin/tasks/${task._id}/edit`} className="font-medium hover:underline">
+                          <a href={domainPath(`/admin/tasks/${task._id}/edit`)} className="font-medium hover:underline">
                             {task.title}
                           </a>
                           <p className="line-clamp-1 text-xs text-fg-subtle">{task.description || '暂无描述'}</p>
@@ -371,10 +372,10 @@ export function AdminTasksListPage() {
                       </TableCell>
                       <TableCell>
                         <TableActions>
-                          {task.admissionMode === 'quota' && <TableAction href={`/admin/tasks/${task._id}/candidates`}>候选池</TableAction>}
-                          <TableAction href={`/admin/tasks/${task._id}/stats`}>统计</TableAction>
-                          <TableAction href={`/admin/tasks/${task._id}/assign`}>分配</TableAction>
-                          <TableAction href={`/admin/tasks/${task._id}/edit`}>编辑</TableAction>
+                          {task.admissionMode === 'quota' && <TableAction href={domainPath(`/admin/tasks/${task._id}/candidates`)}>候选池</TableAction>}
+                          <TableAction href={domainPath(`/admin/tasks/${task._id}/stats`)}>统计</TableAction>
+                          <TableAction href={domainPath(`/admin/tasks/${task._id}/assign`)}>分配</TableAction>
+                          <TableAction href={domainPath(`/admin/tasks/${task._id}/edit`)}>编辑</TableAction>
                           <TableAction formAction="/admin/tasks" hidden={{ operation: 'clone', tid: task._id }} icon={Copy} hint="复制" />
                           <TableAction
                             formAction="/admin/tasks"
@@ -508,7 +509,7 @@ export function AdminTasksEditPage() {
       title={data.isEdit ? '编辑任务' : '新建任务'}
       actions={
         <Button asChild variant="secondary">
-          <a href="/admin/tasks">
+          <a href={domainPath('/admin/tasks')}>
             <ArrowLeft />
             返回列表
           </a>
@@ -766,7 +767,7 @@ export function AdminTasksEditPage() {
         <Panel>
           <div className="flex items-center justify-end gap-2">
             <Button asChild type="button" variant="secondary">
-              <a href="/admin/tasks">
+              <a href={domainPath('/admin/tasks')}>
                 <X />
                 取消
               </a>
@@ -1059,10 +1060,10 @@ export function AdminTasksAssignPage() {
       actions={
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="secondary">
-            <a href={`/admin/tasks/${data.task._id}/edit`}>编辑任务</a>
+            <a href={domainPath(`/admin/tasks/${data.task._id}/edit`)}>编辑任务</a>
           </Button>
           <Button asChild variant="secondary">
-            <a href="/admin/tasks">
+            <a href={domainPath('/admin/tasks')}>
               <ArrowLeft />
               返回列表
             </a>
@@ -1164,7 +1165,7 @@ export function AdminTasksStatsPage() {
         <div className="flex max-w-full flex-wrap gap-2">
           {data.task.admissionMode === 'quota' && (
             <Button asChild variant="secondary">
-              <a href={`/admin/tasks/${data.task._id}/candidates`}>
+              <a href={domainPath(`/admin/tasks/${data.task._id}/candidates`)}>
                 <Users />
                 候选池
               </a>
@@ -1184,7 +1185,7 @@ export function AdminTasksStatsPage() {
             </Button>
           </form>
           <Button asChild variant="secondary">
-            <a href={`/admin/tasks/${data.task._id}/stats?format=csv`}>
+            <a href={domainPath(`/admin/tasks/${data.task._id}/stats?format=csv`)}>
               <FileDown />
               导出 CSV
             </a>
@@ -1196,7 +1197,7 @@ export function AdminTasksStatsPage() {
             </Button>
           )}
           <Button asChild variant="secondary">
-            <a href="/admin/tasks">
+            <a href={domainPath('/admin/tasks')}>
               <ArrowLeft />
               返回列表
             </a>
@@ -1482,10 +1483,10 @@ export function AdminTasksCandidatesPage() {
             {data.task.quota != null ? ` / ${data.task.quota}` : ''}
           </Badge>
           <Button asChild variant="secondary">
-            <a href={`/admin/tasks/${data.task._id}/stats`}>统计</a>
+            <a href={domainPath(`/admin/tasks/${data.task._id}/stats`)}>统计</a>
           </Button>
           <Button asChild variant="secondary">
-            <a href="/admin/tasks">
+            <a href={domainPath('/admin/tasks')}>
               <ArrowLeft />
               返回
             </a>
@@ -1819,7 +1820,7 @@ function ExportCSV({ taskId, filter: _filter, label }: { taskId: string; filter:
   // narrow by status (TODO).
   return (
     <Button asChild size="sm" variant="secondary">
-      <a href={`/admin/tasks/${taskId}/stats?format=csv`}>
+      <a href={domainPath(`/admin/tasks/${taskId}/stats?format=csv`)}>
         <FileDown />
         {label}
       </a>
@@ -2335,7 +2336,7 @@ function CaccScoreTab({
               params.set('tab', 'cacc');
               if (yearText.trim()) params.set('year', yearText.trim());
               if (stageFilter) params.set('level', stageFilter);
-              window.location.assign(`/admin/tasks/scores?${params.toString()}`);
+              window.location.assign(domainPath(`/admin/tasks/scores?${params.toString()}`));
             }}
           >
             <FormField label="年份" className="w-24">

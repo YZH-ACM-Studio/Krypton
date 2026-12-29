@@ -97,6 +97,8 @@ export interface StudentControlSnapshot {
 export interface ExamControlActionResultJson {
   ok: boolean;
   action: ExamControlAction;
+  uid?: number;
+  targetUid?: number;
   operationId: string;
   appliedAt: string;
   controlVersion: number;
@@ -115,6 +117,7 @@ export interface ExamControlActionResultJson {
 
 export interface ExamControlActionResponse {
   ok: boolean;
+  targetUid?: number;
   result: ExamControlActionResultJson;
   /** Omitted (undefined) when server response did not include vigilSync; preserves previous snapshot sync state. */
   vigilSync?: ExamControlVigilSyncRecord | null;
@@ -485,12 +488,31 @@ export function parseStudentControlSnapshot(raw: unknown): StudentControlSnapsho
   };
 }
 
+function readOptionalPositiveUid(value: unknown, path: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new TypeError(`exam_control_action_resp_invalid:${path}`);
+  }
+  return value;
+}
+
 export function parseExamControlActionResponse(raw: unknown): ExamControlActionResponse {
   if (!isPlainRecord(raw)) throw new TypeError('exam_control_action_resp_invalid:root');
   if (!isPlainRecord(raw.result)) throw new TypeError('exam_control_action_resp_invalid:result');
   const r = raw.result;
   const action = r.action;
   if (!isExamControlAction(action)) throw new TypeError('exam_control_action_resp_invalid:result.action');
+  const topTargetUid = readOptionalPositiveUid(raw.targetUid, 'targetUid');
+  const topUid = readOptionalPositiveUid(raw.uid, 'uid');
+  const resultTargetUid = readOptionalPositiveUid(r.targetUid, 'result.targetUid');
+  const resultUid = readOptionalPositiveUid(r.uid, 'result.uid');
+  const candidateUids = [topTargetUid, topUid, resultTargetUid, resultUid].filter(
+    (uid): uid is number => uid !== undefined,
+  );
+  if (candidateUids.some((uid) => uid !== candidateUids[0])) {
+    throw new TypeError('exam_control_action_resp_invalid:targetUid_mismatch');
+  }
+  const resolvedTargetUid = candidateUids[0];
   const roundNoRaw = r.roundNo;
   const roundNo = roundNoRaw === null || roundNoRaw === undefined ? null : readNonNegativeInt(roundNoRaw, 'result.roundNo');
   const hasTopVigilSync = 'vigilSync' in raw && raw.vigilSync !== undefined;
@@ -511,9 +533,12 @@ export function parseExamControlActionResponse(raw: unknown): ExamControlActionR
     : undefined;
   return {
     ok: readBool(raw.ok, 'ok'),
+    ...(resolvedTargetUid !== undefined ? { targetUid: resolvedTargetUid } : {}),
     result: {
       ok: readBool(r.ok, 'result.ok'),
       action,
+      ...(resultUid !== undefined ? { uid: resultUid } : {}),
+      ...(resultTargetUid !== undefined ? { targetUid: resultTargetUid } : {}),
       operationId: readString(r.operationId, 'result.operationId'),
       appliedAt: readString(r.appliedAt, 'result.appliedAt'),
       controlVersion: readNonNegativeInt(r.controlVersion, 'result.controlVersion'),
@@ -735,11 +760,19 @@ export async function submitExamControlAction(
   }
 
   const raw = await parseJsonOrThrow(response, true);
+  let parsed: ExamControlActionResponse;
   try {
-    return parseExamControlActionResponse(raw);
+    parsed = parseExamControlActionResponse(raw);
   } catch {
     throw new ExamControlRequestError('network_unknown', NETWORK_UNKNOWN_MESSAGE, response.status, true);
   }
+  if (parsed.targetUid !== undefined && parsed.targetUid !== params.targetUid) {
+    throw new ExamControlRequestError('server', INVALID_PAYLOAD_MESSAGE, response.status, false);
+  }
+  return {
+    ...parsed,
+    targetUid: params.targetUid,
+  };
 }
 
 export async function fetchVigilExamStudentControls(
@@ -1042,8 +1075,24 @@ export function applyActionResponseToSnapshot(
   current: StudentControlSnapshot | null,
   response: ExamControlActionResponse,
   actorUid?: number | null,
+  requestTargetUid?: number | null,
 ): StudentControlSnapshot | null {
   if (!current) return null;
+  const responseTargetUid = response.targetUid ?? response.result.targetUid ?? response.result.uid ?? null;
+  const expectedTargetUid = requestTargetUid ?? responseTargetUid;
+  if (
+    expectedTargetUid === null
+    || !Number.isSafeInteger(expectedTargetUid)
+    || expectedTargetUid <= 0
+  ) {
+    return null;
+  }
+  if (responseTargetUid !== null && responseTargetUid !== expectedTargetUid) {
+    return null;
+  }
+  if (current.uid !== expectedTargetUid) {
+    return null;
+  }
   const r = response.result;
   if (!shouldAcceptControlVersion(current.controlVersion, r.controlVersion)) {
     return current;

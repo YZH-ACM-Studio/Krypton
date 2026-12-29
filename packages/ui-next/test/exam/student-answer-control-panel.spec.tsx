@@ -1,10 +1,12 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  applyActionResponseToSnapshot,
   createExamControlOperationId,
   examControlTargetPath,
   shouldAcceptControlVersion,
+  type ExamControlActionResponse,
   type StudentControlSnapshot,
 } from '@/lib/exam-control-api';
 import { StudentAnswerControlPanel } from '@/components/exam/student-answer-control-panel';
@@ -1182,5 +1184,310 @@ describe('studentAnswerControlPanel (shared across Workbench & Vigil)', () => {
 
     expect(screen.getByText('旧客户端不支持')).toBeVisible();
     expect(screen.queryByText('capability_not_supported')).toBeNull();
+  });
+
+  it('rejects mismatched or missing target uid in applyActionResponseToSnapshot (UI-02)', () => {
+    const snapB = makeSnapshot({ uid: 102, controlVersion: 0, paused: false });
+    const responseForA: ExamControlActionResponse = {
+      ok: true,
+      result: {
+        ok: true,
+        action: 'pause',
+        operationId: 'ec-for-a',
+        appliedAt: '2026-12-25T02:12:00.000Z',
+        controlVersion: 1,
+        entryStage: 'answering',
+        paused: true,
+        roundNo: 1,
+        closeReason: null,
+        timeSnapshot: snapB.timeSnapshot,
+        allowedActions: ['resume'],
+      },
+    };
+    const applyFn = applyActionResponseToSnapshot as (
+      current: StudentControlSnapshot | null,
+      response: ExamControlActionResponse,
+      actorUid?: number | null,
+      requestTargetUid?: number | null,
+    ) => StudentControlSnapshot | null;
+
+    // Request was sent for student A (101) while current snapshot is student B (102) -> MUST reject!
+    expect(applyFn(snapB, responseForA, 10, 101)).toBeNull();
+    // Missing requestTargetUid and missing response targetUid -> fail closed!
+    expect(applyFn(snapB, responseForA, 10)).toBeNull();
+    // Matching targetUid applies cleanly
+    const applied = applyFn(snapB, responseForA, 10, 102);
+    expect(applied).not.toBeNull();
+    expect(applied?.uid).toBe(102);
+    expect(applied?.paused).toBe(true);
+    expect(applied?.controlVersion).toBe(1);
+  });
+
+  it('isolates in-flight command response, submitting lock, and pendingRetry when switching students mid-flight (UI-02)', async () => {
+    const user = userEvent.setup();
+    const studentA = { ...DEFAULT_STUDENT, uid: 101, name: '考生甲', studentId: '20260101' };
+    const studentB = { ...DEFAULT_STUDENT, uid: 102, name: '考生乙', studentId: '20260102' };
+    const snapA = makeSnapshot({ uid: 101, controlVersion: 0, paused: false, allowedActions: ['pause'] });
+    const snapB = makeSnapshot({ uid: 102, controlVersion: 0, paused: false, allowedActions: ['pause'] });
+
+    let resolvePostA!: (res: Response) => void;
+    let rejectPostANetwork!: (err: unknown) => void;
+    let postACalls = 0;
+    const postedByUid: Array<{ targetUid: number; operationId: string }> = [];
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET') {
+        if (url.endsWith('/101')) return jsonRes(snapA);
+        if (url.endsWith('/102')) return jsonRes(snapB);
+        throw new Error(`unexpected GET ${url}`);
+      }
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const targetUid = Number(body.targetUid);
+      postedByUid.push({ targetUid, operationId: String(body.operationId) });
+      if (targetUid === 101) {
+        postACalls += 1;
+        if (postACalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolvePostA = resolve;
+          });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPostANetwork = reject;
+        });
+      }
+      return jsonRes({
+        ok: true,
+        result: {
+          ok: true,
+          action: 'pause',
+          operationId: body.operationId,
+          appliedAt: '2026-12-25T02:13:00.000Z',
+          controlVersion: 1,
+          entryStage: 'answering',
+          paused: true,
+          roundNo: 1,
+          closeReason: null,
+          timeSnapshot: snapB.timeSnapshot,
+          allowedActions: ['resume'],
+        },
+      });
+    }));
+
+    const onStateSynced = vi.fn();
+    const view = render(
+      <StudentAnswerControlPanel
+        surface="workbench"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        actorUid={10}
+        student={studentA}
+        canManageExamAnswers
+        onStateSynced={onStateSynced}
+      />,
+    );
+
+    expect(await screen.findByText('考生甲')).toBeVisible();
+    expect(await screen.findByText('v0')).toBeVisible();
+
+    // Start pause on student A (stays in-flight)
+    await user.click(screen.getByRole('button', { name: '暂停作答' }));
+    await waitFor(() => expect(postedByUid).toHaveLength(1));
+
+    // Switch to student B while student A's POST is still in-flight
+    view.rerender(
+      <StudentAnswerControlPanel
+        surface="workbench"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        actorUid={10}
+        student={studentB}
+        canManageExamAnswers
+        onStateSynced={onStateSynced}
+      />,
+    );
+
+    expect(await screen.findByText('考生乙')).toBeVisible();
+    // Student B's pause button MUST NOT be stuck disabled from student A's in-flight command!
+    const pauseBtnB = await screen.findByRole('button', { name: '暂停作答' });
+    expect(pauseBtnB).toBeEnabled();
+
+    // Now resolve student A's stale POST (v1, paused=true) -> MUST be discarded, NOT pollute student B!
+    await act(async () => {
+      resolvePostA(jsonRes({
+        ok: true,
+        result: {
+          ok: true,
+          action: 'pause',
+          operationId: postedByUid[0]!.operationId,
+          appliedAt: '2026-12-25T02:12:00.000Z',
+          controlVersion: 1,
+          entryStage: 'answering',
+          paused: true,
+          roundNo: 1,
+          closeReason: null,
+          timeSnapshot: snapA.timeSnapshot,
+          allowedActions: ['resume'],
+        },
+      }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('v0')).toBeVisible();
+    expect(screen.queryByText('已暂停')).toBeNull();
+    expect(onStateSynced).not.toHaveBeenCalled();
+
+    // Now switch back to A, start a 2nd in-flight POST that will fail with network_unknown, switch to B
+    view.rerender(
+      <StudentAnswerControlPanel
+        surface="workbench"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        actorUid={10}
+        student={studentA}
+        canManageExamAnswers
+        onStateSynced={onStateSynced}
+      />,
+    );
+    await screen.findByText('考生甲');
+    await user.click(await screen.findByRole('button', { name: '暂停作答' }));
+    await waitFor(() => expect(postedByUid).toHaveLength(2));
+
+    view.rerender(
+      <StudentAnswerControlPanel
+        surface="workbench"
+        contestId={CONTEST_ID}
+        contestType="exam"
+        actorUid={10}
+        student={studentB}
+        canManageExamAnswers
+        onStateSynced={onStateSynced}
+      />,
+    );
+    await screen.findByText('考生乙');
+
+    await act(async () => {
+      rejectPostANetwork(new TypeError('Failed to fetch'));
+      await Promise.resolve();
+    });
+
+    // Student B MUST NOT receive student A's pendingRetry banner or operationId!
+    expect(screen.queryByRole('button', { name: /按原操作重试/ })).toBeNull();
+    expect(screen.queryByText(/网络请求未能确认结果/)).toBeNull();
+  });
+
+  it('advances server clock with elapsed time for undoRequiresExtension and reduce_deadline validation (UI-10)', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchTimeIso = '2026-12-25T02:00:00.000Z'; // 10:00:00 CST
+      const deadlineIso = '2026-12-25T02:02:00.000Z'; // 10:02:00 CST
+      vi.setSystemTime(Date.parse(fetchTimeIso));
+
+      // Part 1: undo_hand_in becomes expired after drawer sits open 3 minutes
+      const handInSnap = makeSnapshot({
+        entryStage: 'finished',
+        roundNo: 1,
+        roundState: 'closed',
+        closeReason: 'student_hand_in',
+        timeSnapshot: {
+          serverNow: fetchTimeIso,
+          contestEndAt: deadlineIso,
+          postExamBufferMs: 1_800_000,
+          contestBufferEndAt: '2026-12-25T02:32:00.000Z',
+          baseDeadline: deadlineIso,
+          effectiveDeadline: deadlineIso,
+          browserUnlockAt: '2026-12-25T02:32:00.000Z',
+          remainingMs: 120_000,
+        },
+        allowedActions: ['undo_hand_in'],
+      });
+      vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => jsonRes(handInSnap)));
+
+      const { unmount } = render(
+        <StudentAnswerControlPanel
+          surface="workbench"
+          contestId={CONTEST_ID}
+          contestType="exam"
+          student={DEFAULT_STUDENT}
+          canManageExamAnswers
+        />,
+      );
+
+      await act(async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      // At 10:00:00 (< 10:02:00), direct undo without extension is shown
+      expect(screen.getByRole('button', { name: '撤销交卷并恢复原卷' })).toBeVisible();
+
+      // Advance 3 minutes -> live server clock is now 10:03:00 (> 10:02:00)
+      await act(async () => {
+        vi.advanceTimersByTime(180_000);
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+
+      // Must switch to requiring extension minutes instead of stale direct undo!
+      expect(screen.queryByRole('button', { name: '撤销交卷并恢复原卷' })).toBeNull();
+      expect(screen.getByRole('button', { name: /撤销交卷并延时/ })).toBeVisible();
+      unmount();
+
+      // Part 2: reduce_deadline rejects target earlier than live server clock even if > frozen serverNow
+      vi.setSystemTime(Date.parse(fetchTimeIso));
+      const reduceSnap = makeSnapshot({
+        entryStage: 'answering',
+        roundNo: 1,
+        roundState: 'open',
+        closeReason: null,
+        timeSnapshot: {
+          serverNow: fetchTimeIso, // 10:00:00 CST
+          contestEndAt: '2026-12-25T02:00:30.000Z', // 10:00:30 CST
+          postExamBufferMs: 1_800_000,
+          contestBufferEndAt: '2026-12-25T02:30:30.000Z',
+          baseDeadline: '2026-12-25T02:00:30.000Z', // 10:00:30 CST
+          effectiveDeadline: '2026-12-25T02:10:00.000Z', // 10:10:00 CST
+          browserUnlockAt: '2026-12-25T02:40:00.000Z',
+          remainingMs: 600_000,
+        },
+        allowedActions: ['reduce_deadline'],
+      });
+      const posted: unknown[] = [];
+      vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'GET') return jsonRes(reduceSnap);
+        posted.push(init?.body);
+        return jsonRes({ ok: true });
+      }));
+
+      render(
+        <StudentAnswerControlPanel
+          surface="workbench"
+          contestId={CONTEST_ID}
+          contestType="exam"
+          student={DEFAULT_STUDENT}
+          canManageExamAnswers
+        />,
+      );
+      await act(async () => {
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+
+      // Sit idle for 3 minutes -> live server clock is now 10:03:00 CST
+      await act(async () => {
+        vi.advanceTimersByTime(180_000);
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+
+      // Enter 10:01:00 CST (between D0=10:00:30 and D=10:10:00, > frozen 10:00:00, but < live 10:03:00!)
+      const input = screen.getByLabelText('目标截止时间');
+      fireEvent.change(input, { target: { value: '2026-12-25T10:01:00' } });
+      fireEvent.click(screen.getByRole('button', { name: '调减截止时间' }));
+
+      // Must reject client-side and NOT open confirmation dialog or POST
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByText(/调减后的截止时间必须晚于当前时间/)).toBeVisible();
+      expect(posted).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

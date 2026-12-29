@@ -966,3 +966,36 @@ it('disables physical removal, drag reorder, and pool structure edits once exam 
   await user.click(screen.getByRole('button', { name: '取消追加 P0099' }));
   expect(removedDocId).toBe(99);
 });
+
+it('keeps draw pool adjustment controls enabled for non-lab started sets (drawModeLocked without lab structure lock) (UI-05)', () => {
+  const paper: PaperState = {
+    ...paperOf({
+      type: 'exam',
+      draw: true,
+      items: [
+        problem({ docId: 11, pid: 'P0011', kind: 'single', title: '原单选甲', score: 5 }),
+        problem({ docId: 12, pid: 'P0012', kind: 'single', title: '替补单选乙', score: 5 }),
+      ],
+    }),
+    revision: 3,
+    setCodePolicy: 'highest',
+    pools: [{ id: 'pool-1', name: '基础池', kind: 'single', pids: [11, 12], count: 1 }],
+  };
+
+  render(
+    <DndContext>
+      <PaperPane
+        state={composeOf(paper, 'running')}
+        dispatch={() => undefined}
+        drawModeLocked
+        midExamStarted={false}
+      />
+    </DndContext>,
+  );
+
+  expect(screen.getByText(/剔题时可一并调整题池和抽题数/)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: '新建随机池' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '移除随机池 基础池' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: '移出 P0011' })).toBeEnabled();
+  expect(screen.getByRole('combobox', { name: 'P0011 所属区域' })).toBeEnabled();
+});

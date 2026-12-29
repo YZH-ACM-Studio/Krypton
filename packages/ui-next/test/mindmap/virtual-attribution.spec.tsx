@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -5,6 +6,7 @@ import { DialogHost } from '@/components/ui/dialog';
 import { ToastProvider } from '@/components/ui/toast';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
 import { AdminMindmapPage } from '@/pages/mindmap/admin';
+import type { VirtualAttributionCatalogItem } from '@/pages/mindmap/virtual-attribution-api';
 import { VirtualAttributionCatalogDialog } from '@/pages/mindmap/virtual-attribution-dialog';
 
 const VERSION = '2026-10-16T00:00:00.000Z';
@@ -72,7 +74,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('MAP.2 VirtualAttributionCatalogDialog & AdminMindmapPage integration (A71/X10)', () => {
+describe('map.2 VirtualAttributionCatalogDialog & AdminMindmapPage integration (A71/X10)', () => {
   it('creates, renames with expectedRevision, and disables attributions in VirtualAttributionCatalogDialog', async () => {
     const user = userEvent.setup();
     const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
@@ -227,5 +229,108 @@ describe('MAP.2 VirtualAttributionCatalogDialog & AdminMindmapPage integration (
       expect(posts[0].payload.nodeId).toBe('course-1');
       expect(posts[0].payload.virtualAttributionId).toBe(ATTR_ID);
     });
+  });
+
+  it('does not loop GET /api/virtual-attributions when parent passes an inline setState onCatalogChange callback (UI-01)', async () => {
+    let getCount = 0;
+    const catalogItems: VirtualAttributionCatalogItem[] = [
+      { id: ATTR_ID, name: '计算机学院教研室', active: true, revision: 1 },
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method || 'GET').toUpperCase();
+        if (method === 'GET' && url.includes('/api/virtual-attributions')) {
+          getCount += 1;
+          if (getCount > 10) {
+            return new Response(JSON.stringify({ error: { message: 'too many requests' } }), {
+              status: 429,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ items: catalogItems, canManage: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({}), { status: 404 });
+      }),
+    );
+
+    function ParentWithInlineCallback() {
+      const [options, setOptions] = useState<VirtualAttributionCatalogItem[]>([]);
+      return (
+        <>
+          <span data-testid="parent-count">{options.length}</span>
+          <VirtualAttributionCatalogDialog
+            open
+            onOpenChange={() => undefined}
+            onCatalogChange={(next) => setOptions(next.slice())}
+          />
+        </>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <DialogHost />
+        <ParentWithInlineCallback />
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByText('计算机学院教研室')).toBeInTheDocument();
+    expect(screen.getByTestId('parent-count')).toHaveTextContent('1');
+    // Allow microtasks/re-renders to settle and verify no extra GET requests are triggered
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(getCount).toBe(1);
+    expect(screen.getByRole('button', { name: '重命名 计算机学院教研室' })).toBeEnabled();
+  });
+
+  it('aborts in-flight GET /api/virtual-attributions via AbortController when dialog closes before response arrives (UI-01)', async () => {
+    let capturedSignal: AbortSignal | null | undefined;
+    let resolveFetch!: (response: Response) => void;
+    const pendingFetch = new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedSignal = init?.signal;
+        return pendingFetch;
+      }),
+    );
+
+    const onCatalogChange = vi.fn();
+    const view = render(
+      <ToastProvider>
+        <DialogHost />
+        <VirtualAttributionCatalogDialog open onOpenChange={() => undefined} onCatalogChange={onCatalogChange} />
+      </ToastProvider>,
+    );
+
+    await waitFor(() => {
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    view.rerender(
+      <ToastProvider>
+        <DialogHost />
+        <VirtualAttributionCatalogDialog open={false} onOpenChange={() => undefined} onCatalogChange={onCatalogChange} />
+      </ToastProvider>,
+    );
+
+    expect(capturedSignal?.aborted).toBe(true);
+    resolveFetch(
+      new Response(JSON.stringify({ items: [{ id: ATTR_ID, name: '滞后响应', active: true, revision: 1 }], canManage: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onCatalogChange).not.toHaveBeenCalled();
   });
 });

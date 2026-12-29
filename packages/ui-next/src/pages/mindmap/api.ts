@@ -59,7 +59,7 @@ export async function mutateMindmap(operation: 'create' | 'update' | 'move' | 'd
   const form = new URLSearchParams();
   form.set('operation', operation);
   form.set('payload', JSON.stringify(payload));
-  const response = await fetchHydroResponse('/admin/mindmap/nodes', {
+  const response = await fetchHydroResponse(domainPath('/admin/mindmap/nodes'), {
     method: 'POST',
     headers: { Accept: 'application/json' },
     body: form,
@@ -72,7 +72,7 @@ export async function mutateKnowledgeMap(operation: 'update', payload: Record<st
   const form = new URLSearchParams();
   form.set('operation', operation);
   form.set('payload', JSON.stringify(payload));
-  const response = await fetchHydroResponse('/admin/mindmap/maps', {
+  const response = await fetchHydroResponse(domainPath('/admin/mindmap/maps'), {
     method: 'POST',
     headers: { Accept: 'application/json' },
     body: form,
@@ -121,7 +121,7 @@ export async function saveCourseNodeAttribution(input: CourseNodeAttributionInpu
 
 export async function loadNodeProblems(mapId: string, nodeId: string, admin: boolean): Promise<PanelProblem[]> {
   const endpoint = admin ? '/api/mindmap/admin/node-problems' : '/api/mindmap/problems';
-  const response = await fetchHydroResponse(`${endpoint}?mapId=${encodeURIComponent(mapId)}&nodeId=${encodeURIComponent(nodeId)}`, {
+  const response = await fetchHydroResponse(domainPath(`${endpoint}?mapId=${encodeURIComponent(mapId)}&nodeId=${encodeURIComponent(nodeId)}`), {
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) throw await errorFromResponse(response, `关联题目加载失败（HTTP ${response.status}）`);
@@ -131,7 +131,7 @@ export async function loadNodeProblems(mapId: string, nodeId: string, admin: boo
 }
 
 export async function searchMindmapProblems(mapId: string, query: string, signal?: AbortSignal): Promise<ProblemOption[]> {
-  const response = await fetchHydroResponse(`/api/mindmap/admin/problems?mapId=${encodeURIComponent(mapId)}&q=${encodeURIComponent(query)}`, {
+  const response = await fetchHydroResponse(domainPath(`/api/mindmap/admin/problems?mapId=${encodeURIComponent(mapId)}&q=${encodeURIComponent(query)}`), {
     headers: { Accept: 'application/json' },
     signal,
   });

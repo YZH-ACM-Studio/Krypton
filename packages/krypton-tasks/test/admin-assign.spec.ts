@@ -82,6 +82,13 @@ let createGroupCalls = 0;
 let userGroupsColl: ReturnType<ReturnType<MongoClient['db']>['collection']>;
 let userGroupMemberships = new Map<number, Set<string>>();
 let groupFailHook: ((stage: string, info: Record<string, any>) => void | Promise<void>) | null = null;
+let userSearchCalls = {
+    getById: 0,
+    getByUname: 0,
+    getPrefixList: 0,
+    collFindQueries: [] as Array<Record<string, any>>,
+};
+let searchDelayHook: ((source: string) => Promise<void>) | null = null;
 let groupExportLib: {
     preflightGroupFromBoundUsersWithDependencies: (...args: any[]) => Promise<any>;
     createGroupFromBoundUsersWithDependencies: (...args: any[]) => Promise<any>;
@@ -108,7 +115,8 @@ function makeStudent(
     };
 }
 
-function rebuildDirectory() {
+function rebuildDirectory(opts: { omitGroupIds?: ObjectId[] } = {}) {
+    const omitted = new Set((opts.omitGroupIds || []).map((id) => id.toHexString()));
     directory = new InMemoryStudentDirectory({
         schools: [
             { _id: schoolA, domainId, name: '一中', staffUids: [20] },
@@ -126,7 +134,7 @@ function rebuildDirectory() {
                 teacherAttachable: true,
                 archivedAt: new Date('2026-01-02T00:00:00Z'),
             },
-        ],
+        ].filter((g) => !omitted.has(g._id.toHexString())),
         students: studentsList,
     });
 }
@@ -209,6 +217,7 @@ before(async () => {
             return directory.searchBoundStudents(d, query, limit);
         },
         async listStudents(d: string, filter: any = {}) {
+            if (searchDelayHook) await searchDelayHook('listStudents');
             let docs = studentsList.filter((s) => s.domainId === d);
             if (filter.schoolId) docs = docs.filter((s) => s.schoolId.equals(filter.schoolId));
             if (filter.groupId) docs = docs.filter((s) => s.groupIds.some((g) => g.equals(filter.groupId)));
@@ -413,10 +422,37 @@ before(async () => {
     };
 
     const UserModel = {
+        coll: {
+            find(query: Record<string, any>) {
+                userSearchCalls.collFindQueries.push(query);
+                let lim = 50;
+                const chain = {
+                    limit(n: number) {
+                        lim = n;
+                        return chain;
+                    },
+                    async toArray() {
+                        const expr = query?.unameLower;
+                        const pattern = typeof expr === 'object' && expr !== null ? String(expr.$regex ?? '') : '';
+                        const flags = typeof expr === 'object' && expr !== null && typeof expr.$options === 'string' ? expr.$options : '';
+                        const re = new RegExp(pattern, flags);
+                        return Array.from(usersById.values())
+                            .filter((u) => re.test(u.uname.toLowerCase()))
+                            .slice(0, lim)
+                            .map((u) => ({ _id: u._id }));
+                    },
+                };
+                return chain;
+            },
+        },
         async getById(_d: string, uid: number) {
+            userSearchCalls.getById++;
+            if (searchDelayHook) await searchDelayHook('getById');
             return usersById.get(uid) ?? null;
         },
         async getByUname(_d: string, uname: string) {
+            userSearchCalls.getByUname++;
+            if (searchDelayHook) await searchDelayHook('getByUname');
             const lower = uname.trim().toLowerCase();
             for (const u of usersById.values()) {
                 if (u.uname.toLowerCase() === lower) return u;
@@ -424,6 +460,8 @@ before(async () => {
             return null;
         },
         async getPrefixList(_d: string, prefix: string, limit = 50) {
+            userSearchCalls.getPrefixList++;
+            if (searchDelayHook) await searchDelayHook('getPrefixList');
             const lower = prefix.trim().toLowerCase();
             return Array.from(usersById.values())
                 .filter((u) => u.uname.toLowerCase().startsWith(lower))
@@ -554,6 +592,8 @@ beforeEach(async () => {
     createGroupCalls = 0;
     userGroupMemberships = new Map();
     groupFailHook = null;
+    userSearchCalls = { getById: 0, getByUname: 0, getPrefixList: 0, collFindQueries: [] };
+    searchDelayHook = null;
     checkResult = { completed: true, current: 1, target: 1 };
     usersById = new Map<number, FakeUser>([
         [2, { _id: 2, uname: 'root', priv: PRIV.PRIV_USER_PROFILE | PRIV.PRIV_EDIT_SYSTEM, role: 'root' }],
@@ -1348,7 +1388,7 @@ describe('TASK.2 / Q38 / A74–A76 / X11: one-shot group creation on assign & id
         tid: ObjectId,
         selection: Record<string, unknown>,
         snap: any,
-        opts: { note?: string; createGroup?: boolean; groupName?: string; operationId?: string } = {},
+        opts: { note?: string; createGroup?: boolean; groupName?: string; operationId?: string; selectedUids?: unknown } = {},
     ) {
         const assignHandler = makeHandler('admin_tasks_assign', actor, true);
         await withDir(() =>
@@ -1370,6 +1410,7 @@ describe('TASK.2 / Q38 / A74–A76 / X11: one-shot group creation on assign & id
                 opts.createGroup,
                 opts.groupName,
                 opts.operationId,
+                opts.selectedUids,
             ),
         );
         return assignHandler;
@@ -1835,5 +1876,245 @@ describe('TASK.2 / Q38 / A74–A76 / X11: one-shot group creation on assign & id
         const editedGroup = await userGroupsColl.findOne({ domainId, _id: op2.plannedGroupId });
         assert.equal(editedGroup?.name, '他人已改名');
         assert.equal(editedGroup?.syncRevision, 2);
+    });
+
+    it('PLG-02: lost-response retry resumes existing op even after dynamic source group mutates or disappears, while still rejecting tampered locked UIDs', async () => {
+        const tid = await createTaskDoc({ maxAssignments: 10 });
+        const root = makeActor(2, { systemAdmin: true });
+        const groupSel = { groupIds: [groupA1.toHexString()] };
+
+        // Preview groupA1 -> [101, 102, 104]
+        const snap = await previewFor(root, tid, groupSel);
+        assert.deepEqual(snap.selectedUids, [101, 102, 104]);
+
+        // Initial commit writes assignGroupOps(op-plg02-drift) + group (response assumed lost by client)
+        const first = await commitSelection(root, tid, groupSel, snap, {
+            createGroup: true,
+            groupName: '动态源组重试组',
+            operationId: 'op-plg02-drift',
+            selectedUids: JSON.stringify(snap.selectedUids),
+        });
+        assert.equal(first.response.status, 200);
+        const createdGroupId = first.response.body.createdGroup._id;
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+
+        // Mutate dynamic source group groupA1: add 103 before retry arrives!
+        studentsList.find((s) => s.boundUserId === 103)!.groupIds.push(groupA1);
+        rebuildDirectory();
+
+        // Retry with locked selectedUids snapshot -> must reconcile cleanly (200 groupReused), NOT 409 operation_conflict!
+        const retryWithSnapshot = await commitSelection(root, tid, groupSel, snap, {
+            createGroup: true,
+            groupName: '动态源组重试组',
+            operationId: 'op-plg02-drift',
+            selectedUids: JSON.stringify(snap.selectedUids),
+        });
+        assert.equal(retryWithSnapshot.response.status, 200);
+        assert.equal(retryWithSnapshot.response.body.success, true);
+        assert.equal(retryWithSnapshot.response.body.groupReused, true);
+        assert.equal(retryWithSnapshot.response.body.createdGroup._id, createdGroupId);
+        assert.deepEqual(retryWithSnapshot.response.body.selectedUids, [101, 102, 104]);
+
+        // Even if dynamic source group disappears (deleted) AND caller omits selectedUids, existingOp check precedes group expansion!
+        rebuildDirectory({ omitGroupIds: [groupA1] });
+        const retryAfterGroupDeleted = await commitSelection(root, tid, groupSel, snap, {
+            createGroup: true,
+            groupName: '动态源组重试组',
+            operationId: 'op-plg02-drift',
+        });
+        assert.equal(retryAfterGroupDeleted.response.status, 200);
+        assert.equal(retryAfterGroupDeleted.response.body.groupReused, true);
+        assert.equal(retryAfterGroupDeleted.response.body.createdGroup._id, createdGroupId);
+
+        // Tampering with locked selectedUids on retry must still be rejected as 409 operation_conflict
+        const tampered = await commitSelection(root, tid, groupSel, snap, {
+            createGroup: true,
+            groupName: '动态源组重试组',
+            operationId: 'op-plg02-drift',
+            selectedUids: JSON.stringify([101, 102, 103, 104]),
+        });
+        assert.equal(tampered.response.status, 409);
+        assert.equal(tampered.response.body.conflict.code, 'operation_conflict');
+        assert.equal(await userGroupsColl.countDocuments({ domainId }), 1);
+    });
+});
+
+describe('PLG-03 & PLG-04: student search performance & fail-fast static imports', () => {
+    it('PLG-03: skips all full-site UserModel scans for restricted teachers, uses lowercase-only unameLower regex only when needed, and parallelizes independent queries', async () => {
+        const tid = await createTaskDoc();
+        const teacherA = makeActor(20, { createTask: true, parentSchoolId: [schoolA] });
+        const root = makeActor(2, { systemAdmin: true });
+
+        // 1. Restricted teacher (!unrestricted) must NOT hit UserModel.getById / getByUname / getPrefixList / coll.find
+        userSearchCalls = { getById: 0, getByUname: 0, getPrefixList: 0, collFindQueries: [] };
+        const searchTeacher = makeHandler('admin_tasks_assign_students', teacherA, true);
+        await withDir(() => searchTeacher.get({ domainId }, tid, '2024', 20));
+        assert.ok(searchTeacher.response.body.results.some((r: any) => r.uid === 101));
+        assert.ok(!searchTeacher.response.body.results.some((r: any) => r.uid === 201));
+        assert.equal(userSearchCalls.getById, 0, 'restricted teacher must skip UserModel.getById');
+        assert.equal(userSearchCalls.getByUname, 0, 'restricted teacher must skip UserModel.getByUname');
+        assert.equal(userSearchCalls.getPrefixList, 0, 'restricted teacher must skip UserModel.getPrefixList');
+        assert.equal(userSearchCalls.collFindQueries.length, 0, 'restricted teacher must skip UserModel.coll.find');
+
+        // 2. System admin searching uppercase substring queries lowercase regex WITHOUT $options: "i"
+        userSearchCalls = { getById: 0, getByUname: 0, getPrefixList: 0, collFindQueries: [] };
+        const searchRoot = makeHandler('admin_tasks_assign_students', root, true);
+        await withDir(() => searchRoot.get({ domainId }, tid, 'UNBOUND', 20));
+        assert.deepEqual(searchRoot.response.body.results.map((r: any) => r.uid), [106]);
+        assert.equal(userSearchCalls.collFindQueries.length, 1);
+        assert.deepEqual(userSearchCalls.collFindQueries[0], { unameLower: { $regex: 'unbound' } });
+        assert.equal(Object.hasOwn(userSearchCalls.collFindQueries[0].unameLower, '$options'), false);
+
+        // 3. System admin skips substring coll.find when prefix matches already fill cap
+        usersById.set(301, { _id: 301, uname: 'pref_one', priv: PRIV.PRIV_USER_PROFILE, role: 'default' });
+        usersById.set(302, { _id: 302, uname: 'pref_two', priv: PRIV.PRIV_USER_PROFILE, role: 'default' });
+        userSearchCalls = { getById: 0, getByUname: 0, getPrefixList: 0, collFindQueries: [] };
+        await withDir(() => searchRoot.get({ domainId }, tid, 'pref_', 2));
+        assert.equal(searchRoot.response.body.results.length, 2);
+        assert.equal(userSearchCalls.collFindQueries.length, 0, 'must skip substring scan when prefix hits satisfy cap');
+
+        // 4. System admin runs independent queries (getByUname / getPrefixList / listStudents) concurrently via Promise.all
+        let inFlight = 0;
+        let peakInFlight = 0;
+        searchDelayHook = async () => {
+            inFlight++;
+            if (inFlight > peakInFlight) peakInFlight = inFlight;
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            inFlight--;
+        };
+        try {
+            await withDir(() => searchRoot.get({ domainId }, tid, 'alice', 20));
+        } finally {
+            searchDelayHook = null;
+        }
+        assert.ok(peakInFlight >= 2, `expected parallel independent queries via Promise.all, got peak concurrency ${peakInFlight}`);
+    });
+
+    it('PLG-04: fails fast instead of falling back when static imports resolveStaffSchoolScope or computeAssignGroupRequestFingerprint are missing', async () => {
+        const Module = require('node:module');
+        const handlerPath = require.resolve('../src/handler.ts');
+        const originalLoad = Module._load;
+        const savedCache = require.cache[handlerPath];
+        let isolatedMod: any;
+        try {
+            delete require.cache[handlerPath];
+            Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+                if (parent?.filename === handlerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            ...framework,
+                            PERM,
+                            PRIV,
+                            db,
+                            ObjectId,
+                            localizeError,
+                            localizedErrorText,
+                            ForbiddenError,
+                            NotFoundError,
+                            ValidationError,
+                            DocumentModel: { TYPE_CONTEST: 30, TYPE_TRAINING: 40, coll: {} },
+                            ProblemModel: {},
+                            UserModel: { getList: async () => ({}) },
+                            OplogModel: { log: async () => undefined },
+                            Handler: class {
+                                response: Record<string, any> = {};
+                                request: Record<string, any> = { headers: {} };
+                                checkPriv() {}
+                                url() {
+                                    return '/';
+                                }
+                            },
+                            param: () => () => undefined,
+                            assertGroupsAttachable,
+                            describeGroupRefs,
+                            listAttachableGroups,
+                            parseGroupIdList,
+                            requireAuthToken: async () => ({}),
+                            // Deliberately omit resolveStaffSchoolScope to assert fail-fast behavior
+                        };
+                    }
+                    if (request === '@hydrooj/krypton-userbind') {
+                        return {
+                            userBindModel: {
+                                listSchools: async () => [{ _id: schoolA, name: '一中', staffUids: [20] }],
+                                listStudents: async () => ({ docs: [], total: 0 }),
+                            },
+                        };
+                    }
+                    if (request === './model') {
+                        return {
+                            taskModel: {
+                                getTask: async (_d: string, id: ObjectId) => ({
+                                    _id: id,
+                                    domainId,
+                                    title: 't',
+                                    createdBy: 20,
+                                    isActive: true,
+                                    maxAssignments: null,
+                                    admissionMode: 'auto',
+                                    quota: null,
+                                }),
+                                withAssignGroupOpLock: async (_d: string, _op: string, fn: () => Promise<void>) => fn(),
+                                getAssignGroupOp: async (_d: string, opId: string) => ({
+                                    _id: new ObjectId(),
+                                    domainId,
+                                    operationId: opId,
+                                    requestFingerprint: 'deadbeef',
+                                    taskId: new ObjectId('67a1000000000000000000ff'),
+                                    selectedUids: [101],
+                                    groupName: 'g',
+                                    schoolId: schoolA,
+                                    stage: 'group_failed',
+                                    plannedGroupId: new ObjectId(),
+                                    createdGroupId: null,
+                                    createdGroupMemberCount: null,
+                                    assignedSummary: null,
+                                    errorReason: null,
+                                    errorCode: null,
+                                    actorUid: 2,
+                                    createdAt: new Date(),
+                                    updatedAt: new Date(),
+                                }),
+                            },
+                            TaskAssignConflictError: class extends Error {},
+                            TaskAssignGroupOpConflictError: class extends Error {},
+                            TaskAssignmentTransitionError: class extends Error {},
+                            // Deliberately omit computeAssignGroupRequestFingerprint to assert fail-fast behavior
+                        };
+                    }
+                    if (request === './presets') {
+                        return {
+                            createTaskBatchCache: () => ({}),
+                            isLivePreset: () => false,
+                            listTagAcCountOptions: async () => [],
+                            presetSummaries: () => [],
+                            validateTagAcCountGraph: async () => undefined,
+                        };
+                    }
+                }
+                return originalLoad.call(this, request, parent, isMain);
+            };
+            isolatedMod = require(handlerPath);
+        } finally {
+            Module._load = originalLoad;
+            if (savedCache) require.cache[handlerPath] = savedCache;
+            else delete require.cache[handlerPath];
+        }
+
+        // Calling student search as non-admin must throw TypeError instead of using duplicated fallback loop
+        const searchHandler = new isolatedMod.AdminTasksAssignStudentSearchHandler();
+        searchHandler.user = makeActor(20, { createTask: true, parentSchoolId: [schoolA] });
+        await assert.rejects(
+            () => searchHandler.get({ domainId }, new ObjectId('67a1000000000000000000ff'), '', 20),
+            (err: unknown) => err instanceof TypeError,
+        );
+
+        // Calling postRetryGroup must throw TypeError instead of computing incompatible plaintext fingerprint
+        const assignHandler = new isolatedMod.AdminTasksAssignHandler();
+        assignHandler.user = makeActor(2, { systemAdmin: true });
+        await assert.rejects(
+            () => assignHandler.postRetryGroup({ domainId }, new ObjectId('67a1000000000000000000ff'), 'op-failfast', 'g', JSON.stringify([101])),
+            (err: unknown) => err instanceof TypeError,
+        );
     });
 });

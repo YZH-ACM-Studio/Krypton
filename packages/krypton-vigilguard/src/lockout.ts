@@ -47,13 +47,12 @@ import {
     commitLockoutCache,
     getLockoutCacheGeneration,
     invalidateLockoutCache,
-    invalidateStudentLockoutCache,
     readLockoutCache,
     type LockoutCacheEntry,
 } from './lockout-cache';
 import type { ClientSessionDoc } from './types';
 
-export { getLockoutCacheGeneration, invalidateLockoutCache, invalidateStudentLockoutCache };
+export { getLockoutCacheGeneration, invalidateLockoutCache };
 
 interface LockoutDbLike {
     collection(name: string): {
@@ -412,70 +411,74 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
         return legacyGroupNamesPromise;
     };
 
-    for await (const t of cursor) {
-        const tdoc = t as any as Tdoc;
-        if (tdoc.owner === uid) continue;
-        // Per-contest collaborator exemption ONLY inside this single-contest loop.
-        // Never bypass global lockout middleware (L508-514) for collaborators, so a student TA
-        // helping on contest A is still locked out when taking client_required contest B.
-        const teachCollab = (globalThis as {
-            Hydro?: {
-                model?: {
-                    teachCollaborator?: {
-                        getCollaboratorStateForUser?: (
-                            domainId: string,
-                            docType: 30 | 40,
-                            docId: Tdoc['docId'],
-                            uid: number,
-                        ) => Promise<'active' | 'revoked' | 'none'>;
-                    };
+    interface LockoutContestCandidate {
+        tdoc: Tdoc;
+        setConfig: ReturnType<typeof storedSetConfigOrNull>;
+        participationMode: ReturnType<typeof contest.getParticipationMode>;
+        supportsPersonalDeadline: boolean;
+        blockStart: number;
+        baseBlockEnd: number;
+        afterBufferMs: number;
+    }
+
+    const teachCollab = (globalThis as {
+        Hydro?: {
+            model?: {
+                teachCollaborator?: {
+                    getCollaboratorStateForUser?: (
+                        domainId: string,
+                        docType: 30 | 40,
+                        docId: Tdoc['docId'],
+                        uid: number,
+                    ) => Promise<'active' | 'revoked' | 'none'>;
                 };
             };
-        }).Hydro?.model?.teachCollaborator;
+        };
+    }).Hydro?.model?.teachCollaborator;
+
+    const evaluateCandidate = async (
+        candidate: LockoutContestCandidate,
+        preloadedStatusOverride?: Record<string, unknown> | null,
+    ): Promise<void> => {
+        const {
+            tdoc,
+            setConfig,
+            participationMode,
+            supportsPersonalDeadline,
+            blockStart,
+            baseBlockEnd,
+        } = candidate;
+
+        // Per-contest collaborator exemption ONLY inside this single-contest check.
+        // Never bypass global lockout middleware for collaborators, so a student TA
+        // helping on contest A is still locked out when taking client_required contest B.
         if (typeof teachCollab?.getCollaboratorStateForUser === 'function') {
             const state = await teachCollab.getCollaboratorStateForUser(domainId, 30, tdoc.docId, uid);
-            if (state === 'active') continue;
-            if (state === 'none' && (tdoc.maintainer || []).includes(uid)) continue;
+            if (state === 'active') return;
+            if (state === 'none' && (tdoc.maintainer || []).includes(uid)) return;
         } else if ((tdoc.maintainer || []).includes(uid)) {
-            continue;
+            return;
         }
-        const setConfig = storedSetConfigOrNull(tdoc);
-        if (setConfig?.publication === 'draft') continue;
-
-        const window = contest.effectiveLockoutWindow(tdoc);
-        if (!window) continue;
-        const blockStart = window.blockStart.getTime();
-        const baseBlockEnd = window.blockEnd.getTime();
-        if (blockStart >= baseBlockEnd) continue;
-        // Personal extensions can extend blockEnd, never pull blockStart earlier,
-        // so out-of-window future contests remain zero-query pruned (PERF-358).
-        if (blockStart >= expiresAt) continue;
-        // Because personalBlockEnd >= baseBlockEnd, any already-found active lock
-        // ending at or before baseBlockEnd stays strictly sooner (and expires cache earlier).
-        if (best && now >= blockStart && baseBlockEnd >= best.blockEnd) continue;
-
-        const participationMode = contest.getParticipationMode(tdoc);
-        const supportsPersonalDeadline =
-            participationMode === 'individual' && (Boolean(setConfig) || tdoc.rule === 'exam');
-        if (now >= baseBlockEnd && !supportsPersonalDeadline) continue;
 
         const teamFinalizationPending = participationMode === 'team' && contest.isTeamBatchFinalizationPending(tdoc);
-        if (participationMode === 'team' && teamFinalizationPending) continue;
+        if (participationMode === 'team' && teamFinalizationPending) return;
 
         const team = participationMode === 'team' ? await contestTeam.getTeamByMember(domainId, tdoc.docId, uid) : null;
-        if (participationMode === 'team' && !team) continue;
+        if (participationMode === 'team' && !team) return;
 
         const hasExplicitParticipantScope = contest.hasParticipantScope(tdoc);
         const participantScopeMatches =
             participationMode === 'team' || !hasExplicitParticipantScope ? true : await matchesParticipantScope(tdoc);
-        if (participationMode === 'individual' && hasExplicitParticipantScope && !participantScopeMatches) continue;
+        if (participationMode === 'individual' && hasExplicitParticipantScope && !participantScopeMatches) return;
 
         const hasLegacyAssign = !!(tdoc as any).assign?.length;
         const legacyAssignMatches =
             participationMode === 'team' || !hasLegacyAssign ? true : await resolveLegacyAssignMatch(tdoc, loadLegacyGroupNames);
-        if (participationMode === 'individual' && hasLegacyAssign && !legacyAssignMatches) continue;
+        if (participationMode === 'individual' && hasLegacyAssign && !legacyAssignMatches) return;
 
-        let statusPromise: Promise<Record<string, unknown> | null> | null = null;
+        let statusPromise: Promise<Record<string, unknown> | null> | null = preloadedStatusOverride !== undefined
+            ? Promise.resolve(preloadedStatusOverride)
+            : null;
         const loadStatus = () => {
             if (!statusPromise) {
                 statusPromise = Promise.resolve(contest.getStatus(domainId, tdoc.docId, uid)) as Promise<Record<string, unknown> | null>;
@@ -500,12 +503,12 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
                 attended,
             })
         ) {
-            continue;
+            return;
         }
 
         if (now < blockStart) {
             expiresAt = Math.min(expiresAt, blockStart);
-            continue;
+            return;
         }
 
         let blockEnd = baseBlockEnd;
@@ -535,7 +538,7 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
             }
         }
 
-        if (now >= blockEnd) continue;
+        if (now >= blockEnd) return;
 
         expiresAt = Math.min(expiresAt, blockEnd);
         if (!best || blockEnd < best.blockEnd) {
@@ -544,6 +547,130 @@ async function computeLockoutDecision(domainId: string, uid: number): Promise<Lo
                 blockEnd,
                 title: tdoc.title,
             };
+        }
+    };
+
+    const pastConfigCandidates: LockoutContestCandidate[] = [];
+    const pastLegacyExamCandidates: LockoutContestCandidate[] = [];
+
+    for await (const t of cursor) {
+        const tdoc = t as any as Tdoc;
+        if (tdoc.owner === uid) continue;
+        const setConfig = storedSetConfigOrNull(tdoc);
+        if (setConfig?.publication === 'draft') continue;
+
+        const window = contest.effectiveLockoutWindow(tdoc);
+        if (!window) continue;
+        const blockStart = window.blockStart.getTime();
+        const baseBlockEnd = window.blockEnd.getTime();
+        if (blockStart >= baseBlockEnd) continue;
+        // Personal extensions can extend blockEnd, never pull blockStart earlier,
+        // so out-of-window future contests remain zero-query pruned (PERF-358).
+        if (blockStart >= expiresAt) continue;
+
+        const participationMode = contest.getParticipationMode(tdoc);
+        const supportsPersonalDeadline =
+            participationMode === 'individual' && (Boolean(setConfig) || tdoc.rule === 'exam');
+        const afterBufferMs = tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())
+            ? Math.max(0, baseBlockEnd - tdoc.endAt.getTime())
+            : 0;
+        const candidate: LockoutContestCandidate = {
+            tdoc,
+            setConfig,
+            participationMode,
+            supportsPersonalDeadline,
+            blockStart,
+            baseBlockEnd,
+            afterBufferMs,
+        };
+
+        // OJ-01: Keep the fast `now >= baseBlockEnd` early-exit out of the per-contest
+        // loop. Past-base contests that support personal deadlines are probed in bulk
+        // below with a single indexed `(domainId, uid, effectiveDeadlineAt > cutoff)`
+        // lookup so ordinary browser users never trigger N+1 queries across 7 days of
+        // ended exams when they hold no active extension.
+        if (now >= baseBlockEnd) {
+            if (!supportsPersonalDeadline) continue;
+            if (setConfig) pastConfigCandidates.push(candidate);
+            else if (tdoc.rule === 'exam') pastLegacyExamCandidates.push(candidate);
+            continue;
+        }
+
+        // Because personalBlockEnd >= baseBlockEnd, any already-found active lock
+        // ending at or before baseBlockEnd stays strictly sooner (and expires cache earlier).
+        if (best && now >= blockStart && baseBlockEnd >= best.blockEnd) continue;
+
+        await evaluateCandidate(candidate);
+    }
+
+    if (pastConfigCandidates.length > 0) {
+        const roundsColl = getOptionalRoundsColl();
+        if (roundsColl) {
+            const minCutoff = new Date(
+                Math.min(...pastConfigCandidates.map((cand) => now - cand.afterBufferMs)),
+            );
+            const probeCursor = roundsColl.find({
+                domainId,
+                tid: { $in: pastConfigCandidates.map((cand) => cand.tdoc.docId) },
+                participantKey: `u:${uid}`,
+                effectiveDeadlineAt: { $gt: minCutoff },
+            }) as {
+                project?: (spec: Record<string, 0 | 1>) => { toArray(): Promise<Array<{ tid?: unknown }>> };
+                toArray(): Promise<Array<{ tid?: unknown }>>;
+            };
+            const hitRows = typeof probeCursor.project === 'function'
+                ? await probeCursor.project({ _id: 0, tid: 1 }).toArray()
+                : await probeCursor.toArray();
+            if (hitRows.length > 0) {
+                const hitTidHexes = new Set(
+                    hitRows
+                        .map((row) => (row?.tid !== undefined && row?.tid !== null ? String(row.tid) : ''))
+                        .filter(Boolean),
+                );
+                for (const cand of pastConfigCandidates) {
+                    if (!hitTidHexes.has(String(cand.tdoc.docId))) continue;
+                    await evaluateCandidate(cand);
+                }
+            }
+        }
+    }
+
+    if (pastLegacyExamCandidates.length > 0) {
+        const statusColl = (document as unknown as {
+            collStatus?: {
+                find?: (filter: Record<string, unknown>) => {
+                    toArray(): Promise<Array<Record<string, unknown>>>;
+                };
+            };
+        }).collStatus;
+        if (statusColl && typeof statusColl.find === 'function') {
+            const minCutoff = new Date(
+                Math.min(...pastLegacyExamCandidates.map((cand) => now - cand.afterBufferMs)),
+            );
+            const matchedStatuses = await statusColl.find({
+                domainId,
+                docType: document.TYPE_CONTEST,
+                docId: { $in: pastLegacyExamCandidates.map((cand) => cand.tdoc.docId) },
+                uid,
+                effectiveDeadlineAt: { $gt: minCutoff },
+            }).toArray();
+            if (matchedStatuses.length > 0) {
+                const statusByDocId = new Map<string, Record<string, unknown>>();
+                for (const row of matchedStatuses) {
+                    if (row?.docId !== undefined && row?.docId !== null) {
+                        statusByDocId.set(String(row.docId), row);
+                    }
+                }
+                for (const cand of pastLegacyExamCandidates) {
+                    const preloaded = statusByDocId.get(String(cand.tdoc.docId));
+                    if (!preloaded) continue;
+                    await evaluateCandidate(cand, preloaded);
+                }
+            }
+        } else {
+            for (const cand of pastLegacyExamCandidates) {
+                await evaluateCandidate(cand);
+            }
         }
     }
     return { decision: best, expiresAt };

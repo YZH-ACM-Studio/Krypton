@@ -80,23 +80,6 @@ export type ExamTargetResolver = (input: ExamTargetResolverInput) => Promise<Exa
 export type ExamNetworkControlPlaneResolver = () => Promise<ExamNetworkControlPlane>;
 
 const REQUIRED_NETWORK_POLICY_COMMANDS = ['apply_network_policy', 'get_network_policy_status', 'stop_network_policy'] as const;
-export const REQUIRED_NETWORK_POLICY_WINDOW_COMMANDS = [
-    'adjust_network_policy_window',
-    'release_network_policy_window',
-] as const;
-
-/**
- * X17: Single-machine window adjustments require `network.policy.window@1` while
- * ordinary full-event preflight continues requiring only `network.policy@1`.
- */
-export function supportsNetworkPolicyWindowCapability(
-    capabilities: ReadonlyArray<{ name: string; version: number; commands: readonly string[] }> | null | undefined,
-): boolean {
-    if (!Array.isArray(capabilities)) return false;
-    const cap = capabilities.find((item) => item?.name === 'network.policy.window');
-    if (!cap || cap.version !== 1 || !Array.isArray(cap.commands)) return false;
-    return REQUIRED_NETWORK_POLICY_WINDOW_COMMANDS.every((cmd) => cap.commands.includes(cmd));
-}
 
 export interface ExamTargetRevision {
     revision: number;

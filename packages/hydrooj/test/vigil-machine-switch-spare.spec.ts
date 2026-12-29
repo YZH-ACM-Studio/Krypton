@@ -179,9 +179,24 @@ class MemoryColl<T extends Record<string, unknown>> {
         return { insertedId: copy._id };
     }
 
-    async updateOne(filter: Record<string, unknown>, update: { $set?: Record<string, unknown>; $unset?: Record<string, unknown> }) {
+    async updateOne(
+        filter: Record<string, unknown>,
+        update: { $set?: Record<string, unknown>; $setOnInsert?: Record<string, unknown>; $unset?: Record<string, unknown> },
+        options?: { upsert?: boolean },
+    ) {
         const idx = this.docs.findIndex((doc) => matchesFilter(doc, filter));
-        if (idx === -1) return { matchedCount: 0, modifiedCount: 0 };
+        if (idx === -1) {
+            if (!options?.upsert) return { matchedCount: 0, modifiedCount: 0 };
+            const inserted: Record<string, unknown> = { _id: new ObjectId(), ...cloneDoc(filter) };
+            if (update.$setOnInsert) {
+                for (const [k, v] of Object.entries(update.$setOnInsert)) setField(inserted, k, cloneDoc(v));
+            }
+            if (update.$set) {
+                for (const [k, v] of Object.entries(update.$set)) setField(inserted, k, cloneDoc(v));
+            }
+            this.docs.push(inserted as T);
+            return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+        }
         const target = this.docs[idx];
         if (update.$set) {
             for (const [k, v] of Object.entries(update.$set)) setField(target, k, cloneDoc(v));
@@ -190,6 +205,13 @@ class MemoryColl<T extends Record<string, unknown>> {
             for (const k of Object.keys(update.$unset)) unsetField(target, k);
         }
         return { matchedCount: 1, modifiedCount: 1 };
+    }
+
+    async deleteOne(filter: Record<string, unknown>) {
+        const idx = this.docs.findIndex((doc) => matchesFilter(doc, filter));
+        if (idx === -1) return { deletedCount: 0 };
+        this.docs.splice(idx, 1);
+        return { deletedCount: 1 };
     }
 
     async updateMany(
@@ -1350,9 +1372,9 @@ describe('LINK.3 — OJ machine switch, qualified spare machine verification & o
             // Intercept vigil.client_sessions writes to confirm sessionActivatedCount
             const sessionsColl = db.collection('vigil.client_sessions');
             const origUpdateOne = sessionsColl.updateOne.bind(sessionsColl);
-            sessionsColl.updateOne = async (filter, update) => {
+            sessionsColl.updateOne = async (filter, update, options) => {
                 sessionActivatedCount += 1;
-                return origUpdateOne(filter, update);
+                return origUpdateOne(filter, update, options);
             };
 
             // Case 1: contestModel.get fails on an active-network-lock contest -> fail closed 503 BEFORE activating session!
@@ -1370,8 +1392,26 @@ describe('LINK.3 — OJ machine switch, qualified spare machine verification & o
             assert.notEqual((h1.response.body as { ok?: boolean })?.ok, true);
             assert.equal(sessionActivatedCount, 0);
 
-            // Case 2: contestModel.get succeeds, session activates, then reconcile throws -> fail closed 503 + DB obscured!
+            // Case 1b (XSVC-04): frozen policy load fails -> fail closed 503 BEFORE activating session; M1 stays active!
             failContestGetOnCall = 0;
+            const h1b = makeHandler();
+            await h1b.post({
+                domainId: 'system',
+                sessionId: 'ses-fail-policy',
+                ojUserId: 1001,
+                tid: tid.toHexString(),
+                machineId: 'ep_spare_ok',
+                clientProtocolVersion: 2,
+                clientVersion: '1.0.0',
+            });
+            assert.equal(h1b.response.status, 503);
+            assert.equal((h1b.response.body as { error?: string })?.error, 'exam_network_lock_unavailable');
+            assert.equal(sessionActivatedCount, 0);
+            const m1AfterPolicyFail = await sessionsColl.findOne({ vigilSessionId: 'ses-ep12' });
+            assert.equal(m1AfterPolicyFail?.active, true);
+
+            // Case 2: policy load succeeds, session activates, then reconcile throws -> fail closed 503 + DB obscured + M1 session restored!
+            setPolicyLoader(async () => ({ policy: { hosts: ['oj.example.edu'], ips: ['10.0.0.10'], ports: [443] } }));
             reconcileShouldFail = true;
             await db.collection('contest.examControls').updateOne(
                 { domainId: 'system', tid, uid: 1001 },
@@ -1388,7 +1428,11 @@ describe('LINK.3 — OJ machine switch, qualified spare machine verification & o
                 clientVersion: '1.0.0',
             });
             assert.equal(h2.response.status, 503);
+            assert.equal((h2.response.body as { error?: string })?.error, 'exam_network_lock_reconcile_failed');
             assert.notEqual((h2.response.body as { ok?: boolean })?.ok, true);
+            assert.equal(await sessionsColl.findOne({ vigilSessionId: 'ses-fail-2' }), null);
+            const m1Restored = await sessionsColl.findOne({ vigilSessionId: 'ses-ep12' });
+            assert.equal(m1Restored?.active, true);
             const latchedCtrl = await examControl.getParticipantControl('system', tid, 1001);
             const latchedWait = examControl.computeEffectiveNetworkWait(latchedCtrl, ext1020, at0955);
             assert.equal(latchedWait.waiting, true);

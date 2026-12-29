@@ -484,9 +484,12 @@ export interface VigilExamNetworkProjectionItem {
         reason?: string;
         activityId?: string;
         policyRevision?: number;
+        windowRevision?: number;
+        baseHardEndAt?: string;
         permitRuleCount?: number;
         acknowledgedActivityId?: string;
         acknowledgedPolicyRevision?: number;
+        acknowledgedWindowRevision?: number;
         acknowledgedCommandId?: string;
         acknowledgedCommandRevision?: number;
     } | null;
@@ -816,6 +819,20 @@ function parseRevisionRef(value: unknown): VigilExamNetworkRevisionRef {
     return { id, revision, fingerprint };
 }
 
+function parseIsoUtcTimestamp(value: unknown, message: string): string {
+    const raw = bridgeString(value, message)!;
+    const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)$/.exec(raw);
+    if (!match) throw new VigilProtocolError(message);
+    const parsed = new Date(raw);
+    if (!Number.isFinite(parsed.getTime())) throw new VigilProtocolError(message);
+    const canonical = parsed.toISOString();
+    if (canonical.slice(0, 19) !== match[1]) throw new VigilProtocolError(message);
+    if (match[2] !== undefined && canonical.slice(20, 23) !== match[2].padEnd(3, '0').slice(0, 3)) {
+        throw new VigilProtocolError(message);
+    }
+    return canonical;
+}
+
 function parseNetworkState(value: unknown): VigilExamNetworkProjectionItem['networkPolicyState'] {
     if (value === null) return null;
     const state = bridgeRecord(value, 'Vigil network policy state was malformed.');
@@ -824,12 +841,15 @@ function parseNetworkState(value: unknown): VigilExamNetworkProjectionItem['netw
         'acknowledgedCommandId',
         'acknowledgedCommandRevision',
         'acknowledgedPolicyRevision',
+        'acknowledgedWindowRevision',
         'activityId',
+        'baseHardEndAt',
         'endpointId',
         'permitRuleCount',
         'policyRevision',
         'reason',
         'state',
+        'windowRevision',
     ]);
     if (Object.keys(state).some((key) => !allowed.has(key))) throw new VigilProtocolError('Vigil network policy state was malformed.');
     const parsed: NonNullable<VigilExamNetworkProjectionItem['networkPolicyState']> = {
@@ -838,8 +858,20 @@ function parseNetworkState(value: unknown): VigilExamNetworkProjectionItem['netw
     for (const key of ['reason', 'activityId', 'acknowledgedActivityId', 'acknowledgedCommandId'] as const) {
         if (state[key] !== undefined) parsed[key] = bridgeString(state[key], 'Vigil network policy state was malformed.')!;
     }
-    for (const key of ['policyRevision', 'permitRuleCount', 'acknowledgedPolicyRevision', 'acknowledgedCommandRevision'] as const) {
+    for (
+        const key of [
+            'policyRevision',
+            'windowRevision',
+            'permitRuleCount',
+            'acknowledgedPolicyRevision',
+            'acknowledgedWindowRevision',
+            'acknowledgedCommandRevision',
+        ] as const
+    ) {
         if (state[key] !== undefined) parsed[key] = bridgeInteger(state[key], 'Vigil network policy state was malformed.')!;
+    }
+    if (state.baseHardEndAt !== undefined) {
+        parsed.baseHardEndAt = parseIsoUtcTimestamp(state.baseHardEndAt, 'Vigil network policy state was malformed.');
     }
     return parsed;
 }

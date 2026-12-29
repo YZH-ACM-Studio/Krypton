@@ -1062,9 +1062,31 @@ describe('P2.9 file-collect lockout isolation', () => {
             collection(name: string) {
                 if (name !== 'contest.rounds') throw new Error(`unexpected collection ${name}`);
                 return {
-                    find(filter: { domainId: string; tid: ObjectId; participantKey: string }) {
-                        const rows = roundsByKey.get(`${filter.domainId}:${filter.tid.toHexString()}:${filter.participantKey}`) || [];
-                        return { toArray: async () => rows };
+                    find(filter: {
+                        domainId: string;
+                        tid: ObjectId | { $in: ObjectId[] };
+                        participantKey: string;
+                        effectiveDeadlineAt?: { $gt?: Date };
+                    }) {
+                        const tids = filter.tid instanceof ObjectId ? [filter.tid] : filter.tid.$in;
+                        const gt = filter.effectiveDeadlineAt?.$gt;
+                        const rows: Array<Record<string, unknown>> = [];
+                        for (const tid of tids) {
+                            const list = roundsByKey.get(`${filter.domainId}:${tid.toHexString()}:${filter.participantKey}`) || [];
+                            for (const row of list) {
+                                if (gt instanceof Date) {
+                                    const eff = row.effectiveDeadlineAt;
+                                    if (!(eff instanceof Date) || eff.getTime() <= gt.getTime()) continue;
+                                }
+                                rows.push({ ...row, tid });
+                            }
+                        }
+                        return {
+                            project() {
+                                return this;
+                            },
+                            toArray: async () => rows,
+                        };
                     },
                 };
             },
@@ -1193,9 +1215,31 @@ describe('P2.9 file-collect lockout isolation', () => {
             collection(name: string) {
                 if (name !== 'contest.rounds') throw new Error(`unexpected collection ${name}`);
                 return {
-                    find(filter: { domainId: string; tid: ObjectId; participantKey: string }) {
-                        const rows = roundsByKey.get(`${filter.domainId}:${filter.tid.toHexString()}:${filter.participantKey}`) || [];
-                        return { toArray: async () => rows };
+                    find(filter: {
+                        domainId: string;
+                        tid: ObjectId | { $in: ObjectId[] };
+                        participantKey: string;
+                        effectiveDeadlineAt?: { $gt?: Date };
+                    }) {
+                        const tids = filter.tid instanceof ObjectId ? [filter.tid] : filter.tid.$in;
+                        const gt = filter.effectiveDeadlineAt?.$gt;
+                        const rows: Array<Record<string, unknown>> = [];
+                        for (const tid of tids) {
+                            const list = roundsByKey.get(`${filter.domainId}:${tid.toHexString()}:${filter.participantKey}`) || [];
+                            for (const row of list) {
+                                if (gt instanceof Date) {
+                                    const eff = row.effectiveDeadlineAt;
+                                    if (!(eff instanceof Date) || eff.getTime() <= gt.getTime()) continue;
+                                }
+                                rows.push({ ...row, tid });
+                            }
+                        }
+                        return {
+                            project() {
+                                return this;
+                            },
+                            toArray: async () => rows,
+                        };
                     },
                 };
             },

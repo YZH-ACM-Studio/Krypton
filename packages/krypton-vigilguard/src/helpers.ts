@@ -384,6 +384,68 @@ export async function activateVigilClientSession(
     );
 }
 
+export interface VigilClientSessionPriorSnapshot {
+    vigilSessionId: string;
+    active: boolean;
+    expiresAt: Date;
+    machineId?: string;
+    updatedAt?: Date;
+}
+
+export async function rollbackActivatedVigilClientSession(
+    input: {
+        sessionId: string;
+        domainId: string;
+        contestId: ObjectId | string;
+        uid: number;
+        priorTargetSession?: VigilClientSessionPriorSnapshot | null;
+        priorActiveSessions: readonly VigilClientSessionPriorSnapshot[];
+        now?: Date;
+    },
+    coll: Pick<ClientSessionWriteCollection, 'updateOne' | 'deleteOne'> = getClientSessionsColl(),
+): Promise<{ restoredPriorCount: number }> {
+    const tid = input.contestId instanceof ObjectId ? input.contestId : new ObjectId(input.contestId);
+    const now = input.now ?? new Date();
+    // Remove or revert the failed new session first so restoring prior active
+    // sessions never violates oneActiveTeamClientSession.
+    if (input.priorTargetSession) {
+        await coll.updateOne(
+            { vigilSessionId: input.sessionId },
+            {
+                $set: {
+                    active: input.priorTargetSession.active,
+                    expiresAt: input.priorTargetSession.expiresAt,
+                    ...(input.priorTargetSession.machineId ? { machineId: input.priorTargetSession.machineId } : {}),
+                    updatedAt: input.priorTargetSession.updatedAt ?? now,
+                },
+            },
+        );
+    } else {
+        await coll.deleteOne({ vigilSessionId: input.sessionId });
+    }
+    let restoredPriorCount = 0;
+    for (const prior of input.priorActiveSessions) {
+        if (!prior.vigilSessionId || prior.vigilSessionId === input.sessionId) continue;
+        const result = await coll.updateOne(
+            {
+                vigilSessionId: prior.vigilSessionId,
+                domainId: input.domainId,
+                contestId: tid,
+                uid: input.uid,
+            },
+            {
+                $set: {
+                    active: true,
+                    expiresAt: prior.expiresAt,
+                    updatedAt: now,
+                },
+            },
+        );
+        if ((result.matchedCount ?? 0) > 0) restoredPriorCount += 1;
+    }
+    return { restoredPriorCount };
+}
+
 export async function deleteClientSessionByVigilSessionId(
     vigilSessionId: string,
     coll: Pick<ClientSessionWriteCollection, 'deleteOne'> = getClientSessionsColl(),

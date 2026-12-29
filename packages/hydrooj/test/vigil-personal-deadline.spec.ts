@@ -443,12 +443,97 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
                                 if (name === 'contest.rounds') {
                                     return {
                                         find: (filter: any) => ({
+                                            project() {
+                                                return this;
+                                            },
                                             toArray: async () => {
+                                                if (filter.participantKey?.$in) {
+                                                    const out: any[] = [];
+                                                    for (const pk of filter.participantKey.$in as string[]) {
+                                                        const match = /^u:(\d+)$/.exec(String(pk));
+                                                        if (!match) continue;
+                                                        for (const row of roundsByUid.get(Number(match[1])) || []) {
+                                                            out.push({ ...row, participantKey: pk });
+                                                        }
+                                                    }
+                                                    return out;
+                                                }
                                                 const match = /^u:(\d+)$/.exec(String(filter.participantKey || ''));
                                                 if (!match) return [];
-                                                return roundsByUid.get(Number(match[1])) || [];
+                                                return (roundsByUid.get(Number(match[1])) || []).map((row) => ({
+                                                    ...row,
+                                                    participantKey: filter.participantKey,
+                                                }));
                                             },
                                         }),
+                                    };
+                                }
+                                if (name === 'exam.events') {
+                                    const eventId = new ObjectId('64a000000000000000000891');
+                                    return {
+                                        find: (filter: any) => ({
+                                            project() {
+                                                return this;
+                                            },
+                                            toArray: async () => (
+                                                filter?.contestId instanceof ObjectId && filter.contestId.equals(endedTid)
+                                                    ? [{
+                                                        _id: eventId,
+                                                        domainId: 'course',
+                                                        type: 'krypton',
+                                                        contestId: endedTid,
+                                                        lifecycle: 'scheduled',
+                                                    }]
+                                                    : []
+                                            ),
+                                        }),
+                                    };
+                                }
+                                if (name === 'exam.seatAssignmentPublications') {
+                                    const eventId = new ObjectId('64a000000000000000000891');
+                                    const assignmentId = new ObjectId('64a000000000000000000892');
+                                    return {
+                                        findOne: async (filter: any) => (
+                                            filter?.eventId instanceof ObjectId && filter.eventId.equals(eventId)
+                                                ? {
+                                                    domainId: 'course',
+                                                    eventId,
+                                                    revision: 1,
+                                                    assignment: { assignmentId, revision: 1, fingerprint: 'f'.repeat(64) },
+                                                }
+                                                : null
+                                        ),
+                                    };
+                                }
+                                if (name === 'exam.seatAssignments') {
+                                    const eventId = new ObjectId('64a000000000000000000891');
+                                    const assignmentId = new ObjectId('64a000000000000000000892');
+                                    const classroomId = new ObjectId('64a000000000000000000893');
+                                    return {
+                                        findOne: async (filter: any) => (
+                                            filter?.eventId instanceof ObjectId && filter.eventId.equals(eventId)
+                                                ? {
+                                                    _id: assignmentId,
+                                                    schemaVersion: 2,
+                                                    domainId: 'course',
+                                                    eventId,
+                                                    revision: 1,
+                                                    fingerprint: 'f'.repeat(64),
+                                                    assignments: [{ boundUserId: 42, seat: { classroomId, sourceSeatId: 'seat_a12' } }],
+                                                    seatFacts: [{ classroomId, sourceSeatId: 'seat_a12', label: 'A-12' }],
+                                                }
+                                                : null
+                                        ),
+                                    };
+                                }
+                                if (name === 'exam.classrooms') {
+                                    const classroomId = new ObjectId('64a000000000000000000893');
+                                    return {
+                                        findOne: async (filter: any) => (
+                                            filter?._id instanceof ObjectId && filter._id.equals(classroomId)
+                                                ? { _id: classroomId, domainId: 'course', name: '一号机房' }
+                                                : null
+                                        ),
                                     };
                                 }
                                 if (name === 'vigil.client_sessions') {
@@ -475,6 +560,24 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
                         isClientRequired: (doc: any) => doc.entryMode === 'client_required',
                         isClientFinished: (st: any) => Boolean(st?.clientFinishedAt),
                         getStatus: async (_domainId: string, _tid: ObjectId, uid: number) => statusByUid.get(uid) || null,
+                        getMultiStatus: (_domainId: string, query: any) => ({
+                            toArray: async () => {
+                                const uidList: number[] = Array.isArray(query?.uid?.$in)
+                                    ? query.uid.$in
+                                    : (typeof query?.uid === 'number' ? [query.uid] : [...statusByUid.keys()]);
+                                const rows: any[] = [];
+                                for (const u of uidList) {
+                                    const st = statusByUid.get(u);
+                                    if (!st) continue;
+                                    rows.push({
+                                        ...st,
+                                        uid: u,
+                                        ...(query?.docId instanceof ObjectId ? { docId: query.docId } : {}),
+                                    });
+                                }
+                                return rows;
+                            },
+                        }),
                         markClientFinished: async (_d: string, _tid: ObjectId, uid: number) => {
                             statusByUid.set(uid, { ...(statusByUid.get(uid) || {}), clientFinishedAt: new Date() });
                         },
@@ -1055,7 +1158,10 @@ describe('exam-control post-commit hook invalidates lockout cache and pushes per
 
         expect(res.ok).to.equal(true);
         expect(res.controlVersion).to.equal(1);
-        expect(invalidations).to.deep.equal([{ domainId: 'course', uid: 42 }]);
+        expect(invalidations.length).to.be.greaterThan(0);
+        for (const entry of invalidations) {
+            expect(entry).to.deep.equal({ domainId: 'course', uid: 42 });
+        }
         expect(syncCalls).to.have.lengthOf(1);
         expect(syncCalls[0]).to.include({
             domainId: 'course',

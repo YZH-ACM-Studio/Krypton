@@ -63,11 +63,13 @@ import {
     computeEffectiveNetworkWait,
     getParticipantControl,
     latchMachineSwitchLockApplyFailed,
+    listParticipantControls,
     reconcileParticipantNetworkWindowProjection,
     reconcileStudentMachineSwitchNetworkLock,
     verifyContestSwitchEndpointEligibility,
     type ExamControlNetworkWindowRecord,
     type ExamControlVigilSyncRecord,
+    type ParticipantControlView,
 } from '../model/exam-control';
 import { buildVigilContestRoleResolution, type VigilContestRoleResolution } from '../model/vigil-contest-role';
 import system from '../model/system';
@@ -198,20 +200,133 @@ function contestSupportsExamAnswerControl(tdoc: any): boolean {
     return tdoc.rule === 'exam';
 }
 
+type RoundProjectionRow = LockoutRoundRecord & {
+    tid?: ObjectId;
+    participantKey?: string;
+    state?: 'open' | 'closed';
+    closeReason?: string | null;
+    closedAt?: Date | null;
+};
+
+const ROUND_PROJECTION_FIELDS = {
+    tid: 1,
+    participantKey: 1,
+    roundNo: 1,
+    state: 1,
+    startedAt: 1,
+    baseDeadlineAt: 1,
+    effectiveDeadlineAt: 1,
+    closeReason: 1,
+    closedAt: 1,
+} as const;
+
 async function loadOptionalRoundsForUser(
     domainId: string,
     tid: ObjectId,
     uid: number,
-): Promise<Array<LockoutRoundRecord & { state?: 'open' | 'closed'; closeReason?: string | null; closedAt?: Date | null }>> {
+): Promise<RoundProjectionRow[]> {
     const coll = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('contest.rounds') as {
-        find?: (query: Record<string, unknown>) => { toArray?: () => Promise<unknown[]> };
+        find?: (query: Record<string, unknown>) => {
+            project?: (spec: Record<string, 0 | 1>) => { toArray?: () => Promise<unknown[]> };
+            toArray?: () => Promise<unknown[]>;
+        };
     } | undefined;
     if (!coll || typeof coll.find !== 'function') return [];
     const cursor = coll.find({ domainId, tid, participantKey: `u:${uid}` });
-    if (!cursor || typeof cursor.toArray !== 'function') return [];
-    return (await cursor.toArray()) as Array<
-        LockoutRoundRecord & { state?: 'open' | 'closed'; closeReason?: string | null; closedAt?: Date | null }
-    >;
+    if (!cursor) return [];
+    const projected = typeof cursor.project === 'function' ? cursor.project(ROUND_PROJECTION_FIELDS) : cursor;
+    if (!projected || typeof projected.toArray !== 'function') return [];
+    return (await projected.toArray()) as RoundProjectionRow[];
+}
+
+async function loadOptionalRoundsForUsersBatch(
+    domainId: string,
+    tid: ObjectId,
+    uids: readonly number[],
+): Promise<Map<number, RoundProjectionRow[]>> {
+    const map = new Map<number, RoundProjectionRow[]>();
+    if (!uids.length) return map;
+    const coll = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('contest.rounds') as {
+        find?: (query: Record<string, unknown>) => {
+            project?: (spec: Record<string, 0 | 1>) => { toArray?: () => Promise<unknown[]> };
+            toArray?: () => Promise<unknown[]>;
+        };
+    } | undefined;
+    if (!coll || typeof coll.find !== 'function') return map;
+    const participantKeys = uids.map((uid) => `u:${uid}`);
+    const cursor = coll.find({ domainId, tid, participantKey: { $in: participantKeys } });
+    if (!cursor) return map;
+    const projected = typeof cursor.project === 'function' ? cursor.project(ROUND_PROJECTION_FIELDS) : cursor;
+    if (!projected || typeof projected.toArray !== 'function') return map;
+    const rows = (await projected.toArray()) as RoundProjectionRow[];
+    for (const row of rows) {
+        const match = /^u:(\d+)$/.exec(String(row?.participantKey || ''));
+        if (!match) continue;
+        const uid = Number(match[1]);
+        const bucket = map.get(uid);
+        if (bucket) bucket.push(row);
+        else map.set(uid, [row]);
+    }
+    return map;
+}
+
+async function loadContestStatusesBatch(
+    domainId: string,
+    tid: ObjectId,
+    uids: readonly number[],
+): Promise<Map<number, Record<string, unknown>>> {
+    const map = new Map<number, Record<string, unknown>>();
+    if (!uids.length) return map;
+    let rows: Array<Record<string, unknown>> = [];
+    if (typeof contestModel.getMultiStatus === 'function') {
+        const cursor = contestModel.getMultiStatus(domainId, { docId: tid, uid: { $in: [...uids] } });
+        if (cursor && typeof cursor.toArray === 'function') {
+            rows = (await cursor.toArray()) as Array<Record<string, unknown>>;
+        }
+    } else {
+        const statusColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('document.status') as {
+            find?: (query: Record<string, unknown>) => { toArray?: () => Promise<unknown[]> };
+        } | undefined;
+        if (statusColl && typeof statusColl.find === 'function') {
+            const cursor = statusColl.find({
+                domainId,
+                docType: document.TYPE_CONTEST,
+                docId: tid,
+                uid: { $in: [...uids] },
+            });
+            if (cursor && typeof cursor.toArray === 'function') {
+                rows = (await cursor.toArray()) as Array<Record<string, unknown>>;
+            }
+        }
+    }
+    for (const row of rows) {
+        const uid = Number(row?.uid);
+        if (Number.isSafeInteger(uid) && uid > 0) map.set(uid, row);
+    }
+    return map;
+}
+
+interface VigilSeatInfo {
+    seatLabel: string | null;
+    classroomName: string | null;
+    sourceSeatId: string | null;
+}
+
+function buildSeatByUidMap(
+    roster: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null | undefined,
+): Map<number, VigilSeatInfo> {
+    const seatByUid = new Map<number, VigilSeatInfo>();
+    if (roster?.status !== 'published') return seatByUid;
+    for (const entry of roster.entries) {
+        if (!seatByUid.has(entry.uid)) {
+            seatByUid.set(entry.uid, {
+                seatLabel: entry.seatLabel || entry.sourceSeatId || null,
+                classroomName: entry.classroomName || null,
+                sourceSeatId: entry.sourceSeatId || null,
+            });
+        }
+    }
+    return seatByUid;
 }
 
 async function tryLoadPublishedSeatRoster(
@@ -236,6 +351,180 @@ async function tryLoadPublishedSeatRoster(
     }
 }
 
+/**
+ * Targeted single-UID seat lookup (XSVC-06): reads only the student's matched
+ * assignment entry (`$elemMatch`) and at most one classroom document instead of
+ * rebuilding a 500-student roster across every classroom.
+ */
+async function tryLoadPublishedSeatForSingleUid(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+): Promise<VigilSeatInfo | null> {
+    const getColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection;
+    if (typeof getColl !== 'function') return null;
+    const eventsColl = getColl.call(db, 'exam.events') as {
+        find?: (query: Record<string, unknown>) => {
+            project?: (spec: Record<string, 0 | 1>) => { toArray?: () => Promise<unknown[]> };
+            toArray?: () => Promise<unknown[]>;
+        };
+    } | undefined;
+    const publicationsColl = getColl.call(db, 'exam.seatAssignmentPublications') as {
+        findOne?: (query: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
+        find?: (query: Record<string, unknown>) => {
+            limit?: (n: number) => { toArray?: () => Promise<unknown[]> };
+            toArray?: () => Promise<unknown[]>;
+        };
+    } | undefined;
+    const assignmentsColl = getColl.call(db, 'exam.seatAssignments') as {
+        findOne?: (
+            query: Record<string, unknown>,
+            options?: { projection?: Record<string, unknown> },
+        ) => Promise<Record<string, unknown> | null>;
+    } | undefined;
+    const classroomsColl = getColl.call(db, 'exam.classrooms') as {
+        findOne?: (
+            query: Record<string, unknown>,
+            options?: { projection?: Record<string, unknown> },
+        ) => Promise<Record<string, unknown> | null>;
+    } | undefined;
+    if (
+        !eventsColl || typeof eventsColl.find !== 'function'
+        || !publicationsColl || typeof publicationsColl.findOne !== 'function'
+        || !assignmentsColl || typeof assignmentsColl.findOne !== 'function'
+    ) {
+        return null;
+    }
+
+    const eventsCursor = eventsColl.find({
+        domainId,
+        type: 'krypton',
+        contestId: tid,
+        lifecycle: { $ne: 'archived' },
+    });
+    const projectedEvents = typeof eventsCursor?.project === 'function'
+        ? eventsCursor.project({ _id: 1, domainId: 1, type: 1, contestId: 1, lifecycle: 1 })
+        : eventsCursor;
+    const rawEvents = (projectedEvents && typeof projectedEvents.toArray === 'function'
+        ? await projectedEvents.toArray()
+        : []) as Array<Record<string, unknown>>;
+    const linkedEvents = rawEvents.filter((event) => (
+        event?.domainId === domainId
+        && event?.type === 'krypton'
+        && event?.contestId instanceof ObjectId
+        && event.contestId.equals(tid)
+        && event?.lifecycle !== 'archived'
+        && event?._id instanceof ObjectId
+    ));
+    if (linkedEvents.length !== 1) return null;
+
+    const eventId = linkedEvents[0]._id as ObjectId;
+    const publication = await publicationsColl.findOne({ domainId, eventId });
+    const pubAssignment = publication?.assignment as {
+        assignmentId?: ObjectId;
+        revision?: number;
+        fingerprint?: string;
+    } | undefined;
+    if (
+        !pubAssignment
+        || !(pubAssignment.assignmentId instanceof ObjectId)
+        || !Number.isSafeInteger(pubAssignment.revision)
+        || typeof pubAssignment.fingerprint !== 'string'
+    ) {
+        return null;
+    }
+
+    const assignment = await assignmentsColl.findOne(
+        {
+            domainId,
+            eventId,
+            revision: pubAssignment.revision,
+        },
+        {
+            projection: {
+                _id: 1,
+                schemaVersion: 1,
+                fingerprint: 1,
+                classroomId: 1,
+                layoutRevision: 1,
+                assignments: { $elemMatch: { boundUserId: uid } },
+                seatFacts: 1,
+            },
+        },
+    );
+    if (
+        !assignment
+        || !(assignment._id instanceof ObjectId)
+        || !assignment._id.equals(pubAssignment.assignmentId)
+        || assignment.fingerprint !== pubAssignment.fingerprint
+        || !Array.isArray(assignment.assignments)
+    ) {
+        return null;
+    }
+
+    const matchedRow = (assignment.assignments as Array<Record<string, unknown>>).find(
+        (row) => row?.boundUserId === uid,
+    );
+    if (!matchedRow) return null;
+
+    if (assignment.schemaVersion === 2) {
+        const seat = matchedRow.seat as { classroomId?: ObjectId; sourceSeatId?: string } | undefined;
+        if (!(seat?.classroomId instanceof ObjectId) || typeof seat.sourceSeatId !== 'string') return null;
+        const sourceSeatId = seat.sourceSeatId;
+        const seatFacts = Array.isArray(assignment.seatFacts)
+            ? (assignment.seatFacts as Array<{ classroomId?: ObjectId; sourceSeatId?: string; label?: string }>)
+            : [];
+        const fact = seatFacts.find(
+            (item) => item?.classroomId instanceof ObjectId && item.classroomId.equals(seat.classroomId!) && item.sourceSeatId === sourceSeatId,
+        );
+        const seatLabel = typeof fact?.label === 'string' && fact.label.trim() ? fact.label : sourceSeatId;
+        let classroomName: string | null = null;
+        if (classroomsColl && typeof classroomsColl.findOne === 'function') {
+            const room = await classroomsColl.findOne(
+                { domainId, _id: seat.classroomId },
+                { projection: { name: 1 } },
+            );
+            if (typeof room?.name === 'string' && room.name) classroomName = room.name;
+        }
+        return {
+            seatLabel: seatLabel || sourceSeatId || null,
+            classroomName,
+            sourceSeatId: sourceSeatId || null,
+        };
+    }
+
+    // Legacy v1 seat assignment
+    const sourceSeatId = typeof matchedRow.sourceSeatId === 'string' ? matchedRow.sourceSeatId : '';
+    const classroomId = assignment.classroomId instanceof ObjectId ? assignment.classroomId : null;
+    if (!sourceSeatId) return null;
+    let seatLabel = sourceSeatId;
+    let classroomName: string | null = null;
+    if (classroomId && classroomsColl && typeof classroomsColl.findOne === 'function') {
+        const room = await classroomsColl.findOne({ domainId, _id: classroomId });
+        if (room) {
+            if (typeof room.name === 'string' && room.name) classroomName = room.name;
+            try {
+                const classroomMod = require('../model/exam-classroom') as typeof import('../model/exam-classroom');
+                if (typeof classroomMod?.examClassroomService?.seat === 'function' && Number.isSafeInteger(assignment.layoutRevision)) {
+                    const resolved = classroomMod.examClassroomService.seat(
+                        room as unknown as import('../lib/classsignin-classroom-migration').ExamClassroomDoc,
+                        Number(assignment.layoutRevision),
+                        sourceSeatId,
+                    ).label;
+                    if (typeof resolved === 'string' && resolved.trim()) seatLabel = resolved;
+                }
+            } catch {
+                // Keep sourceSeatId when classroom layout metadata is unavailable.
+            }
+        }
+    }
+    return {
+        seatLabel: seatLabel || sourceSeatId || null,
+        classroomName,
+        sourceSeatId,
+    };
+}
+
 async function resolveSeatInfoForStudent(
     domainId: string,
     tid: ObjectId,
@@ -243,20 +532,26 @@ async function resolveSeatInfoForStudent(
     options: {
         machineId?: string;
         seatRoster?: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null;
+        seatByUid?: ReadonlyMap<number, VigilSeatInfo>;
     } = {},
-): Promise<{ seatLabel: string | null; classroomName: string | null; sourceSeatId: string | null }> {
-    const roster = options.seatRoster !== undefined
-        ? options.seatRoster
-        : await tryLoadPublishedSeatRoster(domainId, tid);
-    if (roster?.status === 'published') {
-        const matched = roster.entries.find((entry) => entry.uid === uid);
-        if (matched) {
-            return {
-                seatLabel: matched.seatLabel || matched.sourceSeatId || null,
-                classroomName: matched.classroomName || null,
-                sourceSeatId: matched.sourceSeatId || null,
-            };
+): Promise<VigilSeatInfo> {
+    if (options.seatByUid) {
+        const mapped = options.seatByUid.get(uid);
+        if (mapped) return mapped;
+    } else if (options.seatRoster !== undefined) {
+        if (options.seatRoster?.status === 'published') {
+            const matched = options.seatRoster.entries.find((entry) => entry.uid === uid);
+            if (matched) {
+                return {
+                    seatLabel: matched.seatLabel || matched.sourceSeatId || null,
+                    classroomName: matched.classroomName || null,
+                    sourceSeatId: matched.sourceSeatId || null,
+                };
+            }
         }
+    } else {
+        const single = await tryLoadPublishedSeatForSingleUid(domainId, tid, uid);
+        if (single) return single;
     }
     const machineId = options.machineId?.trim();
     if (machineId) {
@@ -279,21 +574,48 @@ async function resolveSeatInfoForStudent(
     return { seatLabel: null, classroomName: null, sourceSeatId: null };
 }
 
-async function loadOptionalParticipantControl(
-    domainId: string,
-    tid: ObjectId,
-    uid: number,
-) {
-    const ctrl = await getParticipantControl(domainId, tid, uid);
+interface ControlProjectionInput {
+    firstEnteredAt: Date | null;
+    paused: boolean;
+    controlVersion: number;
+    pendingReleaseEndpoints: string[];
+    networkWait: ParticipantControlView['networkWait'];
+    networkWindow: ExamControlNetworkWindowRecord | null;
+    vigilSync: ExamControlVigilSyncRecord | null;
+}
+
+function defaultControlProjectionInput(): ControlProjectionInput {
     return {
-        firstEnteredAt: ctrl.firstEnteredAt,
-        paused: ctrl.paused,
-        controlVersion: ctrl.controlVersion,
+        firstEnteredAt: null,
+        paused: false,
+        controlVersion: 0,
+        pendingReleaseEndpoints: [],
+        networkWait: { ...NO_NETWORK_WAIT },
+        networkWindow: null,
+        vigilSync: null,
+    };
+}
+
+function normalizeControlProjectionInput(ctrl: Partial<ParticipantControlView> | null | undefined): ControlProjectionInput {
+    if (!ctrl) return defaultControlProjectionInput();
+    return {
+        firstEnteredAt: ctrl.firstEnteredAt ?? null,
+        paused: Boolean(ctrl.paused),
+        controlVersion: Number(ctrl.controlVersion ?? 0),
         pendingReleaseEndpoints: ctrl.pendingReleaseEndpoints ?? [],
         networkWait: ctrl.networkWait ?? { ...NO_NETWORK_WAIT },
         networkWindow: ctrl.networkWindow ?? null,
         vigilSync: ctrl.vigilSync ?? null,
     };
+}
+
+async function loadOptionalParticipantControl(
+    domainId: string,
+    tid: ObjectId,
+    uid: number,
+): Promise<ControlProjectionInput> {
+    const ctrl = await getParticipantControl(domainId, tid, uid);
+    return normalizeControlProjectionInput(ctrl);
 }
 
 function serializeNetworkWindow(
@@ -336,46 +658,18 @@ function serializeVigilSync(record: ExamControlVigilSyncRecord | null): VigilStu
     };
 }
 
-export async function resolveVigilStudentControlProjection(
-    domainId: string,
+function computeStudentDeadlineSummary(
     tdoc: any,
-    uid: number,
-    options: {
-        now?: Date;
-        preloadedStatus?: Record<string, unknown> | null;
-        machineId?: string;
-        seatRoster?: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null;
-    } = {},
-): Promise<VigilStudentControlProjection> {
-    const now = options.now ?? new Date();
-    const tid = tdoc.docId instanceof ObjectId ? tdoc.docId : new ObjectId(String(tdoc.docId));
-    const resolvedDomainId = tdoc.domainId || domainId || 'system';
-    const contestEndAtDate = tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())
-        ? tdoc.endAt
-        : null;
-    const config = storedSetConfigOrNull(tdoc);
-    const formalEnd = contestEndAtDate
-        ? (config
-            ? formalSetEnd(config.settings.late, contestEndAtDate)
-            : (tdoc.legacyDeadline ? formalSetEnd(tdoc.legacyDeadline.late, contestEndAtDate) : contestEndAtDate))
-        : null;
-
-    const statusDoc = options.preloadedStatus !== undefined
-        ? options.preloadedStatus
-        : (typeof contestModel.getStatus === 'function'
-            ? ((await contestModel.getStatus(resolvedDomainId, tid, uid)) as Record<string, unknown> | null)
-            : null);
+    config: ReturnType<typeof storedSetConfigOrNull>,
+    formalEnd: Date | null,
+    contestEndAtDate: Date | null,
+    now: Date,
+    rounds: readonly RoundProjectionRow[],
+    statusDoc: Record<string, unknown> | null,
+) {
     const clientFinished = typeof contestModel.isClientFinished === 'function'
         ? contestModel.isClientFinished(statusDoc as any)
         : Boolean(statusDoc?.clientFinishedAt);
-
-    const [control, seat] = await Promise.all([
-        loadOptionalParticipantControl(resolvedDomainId, tid, uid),
-        resolveSeatInfoForStudent(resolvedDomainId, tid, uid, {
-            machineId: options.machineId,
-            seatRoster: options.seatRoster,
-        }),
-    ]);
 
     let baseDeadline: Date | null = formalEnd;
     let effectiveDeadline: Date | null = formalEnd;
@@ -384,7 +678,6 @@ export async function resolveVigilStudentControlProjection(
     let closeReason: string | null = null;
 
     if (config && formalEnd) {
-        const rounds = await loadOptionalRoundsForUser(resolvedDomainId, tid, uid);
         const latest = findLatestOpenedRound(rounds);
         if (latest) {
             roundNo = latest.roundNo;
@@ -427,6 +720,63 @@ export async function resolveVigilStudentControlProjection(
         }
     }
 
+    const canEnterAfterContestEnd = Boolean(
+        !clientFinished
+        && effectiveDeadline !== null
+        && now.getTime() < effectiveDeadline.getTime()
+        && (roundState === 'open' || (roundState === null && contestEndAtDate !== null && now.getTime() < contestEndAtDate.getTime())),
+    );
+
+    return {
+        clientFinished,
+        baseDeadline,
+        effectiveDeadline,
+        roundNo,
+        roundState,
+        closeReason,
+        canEnterAfterContestEnd,
+    };
+}
+
+function buildVigilStudentControlProjection(input: {
+    resolvedDomainId: string;
+    tid: ObjectId;
+    tdoc: any;
+    config: ReturnType<typeof storedSetConfigOrNull>;
+    formalEnd: Date | null;
+    contestEndAtDate: Date | null;
+    uid: number;
+    now: Date;
+    statusDoc: Record<string, unknown> | null;
+    rounds: readonly RoundProjectionRow[];
+    control: ControlProjectionInput;
+    seat: VigilSeatInfo;
+}): VigilStudentControlProjection {
+    const {
+        resolvedDomainId,
+        tid,
+        tdoc,
+        config,
+        formalEnd,
+        contestEndAtDate,
+        uid,
+        now,
+        statusDoc,
+        rounds,
+        control,
+        seat,
+    } = input;
+
+    const summary = computeStudentDeadlineSummary(
+        tdoc,
+        config,
+        formalEnd,
+        contestEndAtDate,
+        now,
+        rounds,
+        statusDoc,
+    );
+
     let browserUnlockAt: string | null = null;
     if (
         tdoc.entryMode === 'client_required'
@@ -435,46 +785,39 @@ export async function resolveVigilStudentControlProjection(
         && contestEndAtDate
         && tdoc.beginAt < contestEndAtDate
     ) {
-        const win = effectiveStudentLockoutWindow(tdoc, effectiveDeadline);
+        const win = effectiveStudentLockoutWindow(tdoc, summary.effectiveDeadline);
         browserUnlockAt = win ? win.blockEnd.toISOString() : null;
     }
 
-    const entryStage = roundState === 'open'
+    const entryStage = summary.roundState === 'open'
         ? 'answering'
-        : roundState === 'closed'
+        : summary.roundState === 'closed'
             ? 'closed'
             : (control.firstEnteredAt ? 'waiting' : 'not_entered');
 
-    const canEnterAfterContestEnd = Boolean(
-        !clientFinished
-        && effectiveDeadline !== null
-        && now.getTime() < effectiveDeadline.getTime()
-        && (roundState === 'open' || (roundState === null && contestEndAtDate !== null && now.getTime() < contestEndAtDate.getTime())),
-    );
-
     const dynamicNetworkWait = typeof computeEffectiveNetworkWait === 'function'
-        ? computeEffectiveNetworkWait(control, effectiveDeadline, now)
+        ? computeEffectiveNetworkWait(control, summary.effectiveDeadline, now)
         : control.networkWait;
 
     return {
         contestId: tid.toHexString(),
         domainId: resolvedDomainId,
         uid,
-        effectiveDeadlineAt: effectiveDeadline ? effectiveDeadline.toISOString() : null,
-        baseDeadlineAt: baseDeadline ? baseDeadline.toISOString() : null,
+        effectiveDeadlineAt: summary.effectiveDeadline ? summary.effectiveDeadline.toISOString() : null,
+        baseDeadlineAt: summary.baseDeadline ? summary.baseDeadline.toISOString() : null,
         contestEndAt: contestEndAtDate ? contestEndAtDate.toISOString() : null,
         browserUnlockAt,
         paused: control.paused,
         controlVersion: control.controlVersion,
-        roundNo,
-        roundState,
-        closeReason,
+        roundNo: summary.roundNo,
+        roundState: summary.roundState,
+        closeReason: summary.closeReason,
         entryStage,
-        clientFinished,
+        clientFinished: summary.clientFinished,
         seatLabel: seat.seatLabel,
         classroomName: seat.classroomName,
         sourceSeatId: seat.sourceSeatId,
-        canEnterAfterContestEnd,
+        canEnterAfterContestEnd: summary.canEnterAfterContestEnd,
         vigilSync: serializeVigilSync(control.vigilSync),
         networkWait: {
             waiting: dynamicNetworkWait.waiting,
@@ -488,6 +831,121 @@ export async function resolveVigilStudentControlProjection(
         },
         networkWindow: serializeNetworkWindow(control.networkWindow),
     };
+}
+
+function resolveContestDeadlineBounds(tdoc: any) {
+    const contestEndAtDate = tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())
+        ? tdoc.endAt
+        : null;
+    const config = storedSetConfigOrNull(tdoc);
+    const formalEnd = contestEndAtDate
+        ? (config
+            ? formalSetEnd(config.settings.late, contestEndAtDate)
+            : (tdoc.legacyDeadline ? formalSetEnd(tdoc.legacyDeadline.late, contestEndAtDate) : contestEndAtDate))
+        : null;
+    return { contestEndAtDate, config, formalEnd };
+}
+
+export async function resolveVigilStudentControlProjection(
+    domainId: string,
+    tdoc: any,
+    uid: number,
+    options: {
+        now?: Date;
+        preloadedStatus?: Record<string, unknown> | null;
+        preloadedRounds?: readonly RoundProjectionRow[];
+        machineId?: string;
+        seatRoster?: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null;
+        seatByUid?: ReadonlyMap<number, VigilSeatInfo>;
+    } = {},
+): Promise<VigilStudentControlProjection> {
+    const now = options.now ?? new Date();
+    const tid = tdoc.docId instanceof ObjectId ? tdoc.docId : new ObjectId(String(tdoc.docId));
+    const resolvedDomainId = tdoc.domainId || domainId || 'system';
+    const { contestEndAtDate, config, formalEnd } = resolveContestDeadlineBounds(tdoc);
+
+    const [statusDoc, rounds, control, seat] = await Promise.all([
+        options.preloadedStatus !== undefined
+            ? Promise.resolve(options.preloadedStatus)
+            : (typeof contestModel.getStatus === 'function'
+                ? ((contestModel.getStatus(resolvedDomainId, tid, uid)) as Promise<Record<string, unknown> | null>)
+                : Promise.resolve(null)),
+        options.preloadedRounds !== undefined
+            ? Promise.resolve([...options.preloadedRounds])
+            : (config && formalEnd ? loadOptionalRoundsForUser(resolvedDomainId, tid, uid) : Promise.resolve([])),
+        loadOptionalParticipantControl(resolvedDomainId, tid, uid),
+        resolveSeatInfoForStudent(resolvedDomainId, tid, uid, {
+            machineId: options.machineId,
+            seatRoster: options.seatRoster,
+            seatByUid: options.seatByUid,
+        }),
+    ]);
+
+    return buildVigilStudentControlProjection({
+        resolvedDomainId,
+        tid,
+        tdoc,
+        config,
+        formalEnd,
+        contestEndAtDate,
+        uid,
+        now,
+        statusDoc,
+        rounds,
+        control,
+        seat,
+    });
+}
+
+export async function resolveVigilStudentControlProjectionsBatch(
+    domainId: string,
+    tdoc: any,
+    uids: readonly number[],
+    options: {
+        now?: Date;
+        seatRoster?: import('../model/exam-roster-resolver').PublishedContestSeatRosterResult | null;
+    } = {},
+): Promise<Record<string, VigilStudentControlProjection>> {
+    const uniqueUids = Array.from(new Set(uids.filter((u) => Number.isSafeInteger(u) && u > 0)));
+    const result: Record<string, VigilStudentControlProjection> = {};
+    if (!uniqueUids.length) return result;
+
+    const now = options.now ?? new Date();
+    const tid = tdoc.docId instanceof ObjectId ? tdoc.docId : new ObjectId(String(tdoc.docId));
+    const resolvedDomainId = tdoc.domainId || domainId || 'system';
+    const { contestEndAtDate, config, formalEnd } = resolveContestDeadlineBounds(tdoc);
+
+    const [seatRoster, controlsMap, statusMap, roundsMap] = await Promise.all([
+        options.seatRoster !== undefined
+            ? Promise.resolve(options.seatRoster)
+            : tryLoadPublishedSeatRoster(resolvedDomainId, tid),
+        listParticipantControls(resolvedDomainId, tid, uniqueUids),
+        loadContestStatusesBatch(resolvedDomainId, tid, uniqueUids),
+        config && formalEnd
+            ? loadOptionalRoundsForUsersBatch(resolvedDomainId, tid, uniqueUids)
+            : Promise.resolve(new Map<number, RoundProjectionRow[]>()),
+    ]);
+
+    const seatByUid = buildSeatByUidMap(seatRoster);
+    const emptySeat: VigilSeatInfo = { seatLabel: null, classroomName: null, sourceSeatId: null };
+
+    for (const uid of uniqueUids) {
+        result[String(uid)] = buildVigilStudentControlProjection({
+            resolvedDomainId,
+            tid,
+            tdoc,
+            config,
+            formalEnd,
+            contestEndAtDate,
+            uid,
+            now,
+            statusDoc: statusMap.get(uid) ?? null,
+            rounds: roundsMap.get(uid) ?? [],
+            control: normalizeControlProjectionInput(controlsMap.get(uid)),
+            seat: seatByUid.get(uid) ?? emptySeat,
+        });
+    }
+    return result;
 }
 
 interface VigilClientSessionWriteHelpers {
@@ -522,6 +980,30 @@ interface VigilClientSessionWriteHelpers {
         },
         coll?: Collection<VigilClientSessionDoc>,
     ) => Promise<void>;
+    rollbackActivatedVigilClientSession: (
+        input: {
+            sessionId: string;
+            domainId: string;
+            contestId: ObjectId | string;
+            uid: number;
+            priorTargetSession?: {
+                vigilSessionId: string;
+                active: boolean;
+                expiresAt: Date;
+                machineId?: string;
+                updatedAt?: Date;
+            } | null;
+            priorActiveSessions: ReadonlyArray<{
+                vigilSessionId: string;
+                active: boolean;
+                expiresAt: Date;
+                machineId?: string;
+                updatedAt?: Date;
+            }>;
+            now?: Date;
+        },
+        coll?: Collection<VigilClientSessionDoc>,
+    ) => Promise<{ restoredPriorCount: number }>;
     deleteClientSessionByVigilSessionId: (
         vigilSessionId: string,
         coll?: Collection<VigilClientSessionDoc>,
@@ -604,6 +1086,40 @@ async function activateVigilClientSession(
             clientProtocolVersion,
             clientVersion,
             role,
+        },
+        coll,
+    );
+}
+
+async function rollbackActivatedVigilClientSession(
+    sessionId: string,
+    domainId: string,
+    contestId: string,
+    uid: number,
+    priorTargetSession: {
+        vigilSessionId: string;
+        active: boolean;
+        expiresAt: Date;
+        machineId?: string;
+        updatedAt?: Date;
+    } | null,
+    priorActiveSessions: ReadonlyArray<{
+        vigilSessionId: string;
+        active: boolean;
+        expiresAt: Date;
+        machineId?: string;
+        updatedAt?: Date;
+    }>,
+) {
+    const coll = db.collection('vigil.client_sessions');
+    return await loadVigilClientSessionHelpers().rollbackActivatedVigilClientSession(
+        {
+            sessionId,
+            domainId,
+            contestId,
+            uid,
+            priorTargetSession,
+            priorActiveSessions,
         },
         coll,
     );
@@ -874,6 +1390,9 @@ class VigilLookupStudentHandler extends VigilApiHandler {
             // Q3 / A03 / X14: Discover post-T Vigil contests where this specific student
             // holds an active personal deadline extension (`now < effectiveDeadlineAt`) so
             // they can re-login into a fresh session without altering global `contest.endAt`.
+            // XSVC-06: Pre-filter ended contests via batched rounds/status checks BEFORE
+            // querying participant controls or seat tables so unextended students never
+            // pay per-contest seat/control lookups across 7 days of ended exams.
             const postEndFilter: Record<string, unknown> = {
                 domainId: matchedDomainId,
                 docType: document.TYPE_CONTEST,
@@ -884,21 +1403,121 @@ class VigilLookupStudentHandler extends VigilApiHandler {
                 postEndFilter.docId = new ObjectId(requestedCid);
             }
             const postEndDocs = await db.collection('document').find(postEndFilter).toArray();
+            const postEndCandidates: any[] = [];
             for (const t of postEndDocs) {
                 if (t.vigilEnabled !== true) continue;
                 const hex = String(t.docId);
                 if (seenIds.has(hex)) continue;
                 if (!contestSupportsExamAnswerControl(t)) continue;
                 seenIds.add(hex);
-                candidateDocs.push({ tdoc: t, fromExtensionScan: true });
+                postEndCandidates.push(t);
             }
 
-            for (const { tdoc: t, fromExtensionScan } of candidateDocs) {
+            if (postEndCandidates.length > 0) {
+                const configPostEnd: any[] = [];
+                const legacyPostEnd: any[] = [];
+                for (const t of postEndCandidates) {
+                    if (storedSetConfigOrNull(t)) configPostEnd.push(t);
+                    else if (t.rule === 'exam') legacyPostEnd.push(t);
+                }
+
+                const roundsByTid = new Map<string, RoundProjectionRow[]>();
+                if (configPostEnd.length > 0) {
+                    const roundsColl = (db as { collection?: (name: string) => unknown } | undefined)?.collection?.('contest.rounds') as {
+                        find?: (query: Record<string, unknown>) => {
+                            project?: (spec: Record<string, 0 | 1>) => { toArray?: () => Promise<unknown[]> };
+                            toArray?: () => Promise<unknown[]>;
+                        };
+                    } | undefined;
+                    if (roundsColl && typeof roundsColl.find === 'function') {
+                        const configTids = configPostEnd.map((t) => (t.docId instanceof ObjectId ? t.docId : new ObjectId(String(t.docId))));
+                        const cursor = roundsColl.find({
+                            domainId: matchedDomainId,
+                            tid: { $in: configTids },
+                            participantKey: `u:${result.userId}`,
+                        });
+                        const projected = typeof cursor?.project === 'function' ? cursor.project(ROUND_PROJECTION_FIELDS) : cursor;
+                        const rows = (projected && typeof projected.toArray === 'function'
+                            ? await projected.toArray()
+                            : []) as RoundProjectionRow[];
+                        const fallbackSingleTidHex = configTids.length === 1 ? configTids[0].toHexString() : null;
+                        for (const row of rows) {
+                            const tidHex = row?.tid !== undefined && row?.tid !== null
+                                ? String(row.tid)
+                                : fallbackSingleTidHex;
+                            if (!tidHex) continue;
+                            const bucket = roundsByTid.get(tidHex);
+                            if (bucket) bucket.push(row);
+                            else roundsByTid.set(tidHex, [row]);
+                        }
+                    }
+                }
+
+                const statusByTid = new Map<string, Record<string, unknown> | null>();
+                const postEndTids = postEndCandidates.map((t) => (t.docId instanceof ObjectId ? t.docId : new ObjectId(String(t.docId))));
+                if (typeof contestModel.getMultiStatus === 'function') {
+                    const cursor = contestModel.getMultiStatus(matchedDomainId, {
+                        docId: { $in: postEndTids },
+                        uid: result.userId,
+                    });
+                    if (cursor && typeof cursor.toArray === 'function') {
+                        const rows = (await cursor.toArray()) as Array<Record<string, unknown>>;
+                        for (const row of rows) {
+                            if (row?.docId !== undefined && row?.docId !== null) {
+                                statusByTid.set(String(row.docId), row);
+                            }
+                        }
+                    }
+                } else if (typeof contestModel.getStatus === 'function') {
+                    for (const t of legacyPostEnd) {
+                        const tidObj = t.docId instanceof ObjectId ? t.docId : new ObjectId(String(t.docId));
+                        statusByTid.set(
+                            tidObj.toHexString(),
+                            (await contestModel.getStatus(t.domainId || matchedDomainId, tidObj, result.userId)) as Record<string, unknown> | null,
+                        );
+                    }
+                }
+
+                for (const t of postEndCandidates) {
+                    const tidObj = t.docId instanceof ObjectId ? t.docId : new ObjectId(String(t.docId));
+                    const tidHex = tidObj.toHexString();
+                    const { contestEndAtDate, config, formalEnd } = resolveContestDeadlineBounds(t);
+                    const preloadedRounds = config ? (roundsByTid.get(tidHex) ?? []) : [];
+                    if (config && preloadedRounds.length === 0) continue;
+                    const preloadedStatus = statusByTid.has(tidHex)
+                        ? (statusByTid.get(tidHex) ?? null)
+                        : (typeof contestModel.getStatus === 'function'
+                            ? ((await contestModel.getStatus(t.domainId || matchedDomainId, tidObj, result.userId)) as Record<string, unknown> | null)
+                            : null);
+                    const summary = computeStudentDeadlineSummary(
+                        t,
+                        config,
+                        formalEnd,
+                        contestEndAtDate,
+                        now,
+                        preloadedRounds,
+                        preloadedStatus,
+                    );
+                    if (!summary.canEnterAfterContestEnd) continue;
+                    candidateDocs.push({
+                        tdoc: t,
+                        fromExtensionScan: true,
+                        preloadedRounds,
+                        preloadedStatus,
+                    });
+                }
+            }
+
+            for (const { tdoc: t, fromExtensionScan, preloadedRounds, preloadedStatus } of candidateDocs) {
                 const studentControl = await resolveVigilStudentControlProjection(
                     t.domainId || matchedDomainId,
                     t,
                     result.userId,
-                    { now },
+                    {
+                        now,
+                        ...(preloadedRounds !== undefined ? { preloadedRounds } : {}),
+                        ...(preloadedStatus !== undefined ? { preloadedStatus } : {}),
+                    },
                 );
                 if (fromExtensionScan && !studentControl.canEnterAfterContestEnd) continue;
                 eligibleContests.push({
@@ -1087,11 +1706,56 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
                 };
                 return;
             }
+            // XSVC-04: Pre-load and verify the frozen network policy BEFORE calling
+            // `activateVigilClientSession` so a policy-store outage fails closed with 503
+            // without deactivating M1's active session or mutating examControls.
+            if (switchElig?.execution?.policyRef && switchElig.execution.schoolId) {
+                const netConfig = require('../model/exam-network-config') as typeof import('../model/exam-network-config');
+                if (typeof netConfig?.loadExamPolicyRevisionByFrozenRef === 'function') {
+                    try {
+                        await netConfig.loadExamPolicyRevisionByFrozenRef({
+                            domainId: resolvedDomainId,
+                            schoolId: switchElig.execution.schoolId,
+                            reference: switchElig.execution.policyRef,
+                        });
+                    } catch (policyLoadErr) {
+                        await OplogModel.log(this as any, 'vigil.session_opened_rejected', {
+                            sessionId,
+                            ojUserId,
+                            domainId: resolvedDomainId,
+                            tid,
+                            machineId,
+                            stage: 'active_network_lock_policy_load_failed',
+                            reason: policyLoadErr instanceof Error ? policyLoadErr.message : String(policyLoadErr),
+                        });
+                        this.response.status = 503;
+                        this.response.body = {
+                            error: 'exam_network_lock_unavailable',
+                            message: '无法读取本场网络锁策略，已阻断入场。',
+                        };
+                        return;
+                    }
+                }
+            }
         } else {
             tdocForProjection = await contestModel.get(resolvedDomainId, tidObj).catch(() => null);
         }
-        // Snapshot prior machineIds before activation updates vigil.client_sessions.
+        // Snapshot prior machineIds and active sessions before activation updates vigil.client_sessions.
         let previousMachineIds: string[] = [];
+        let priorActiveSessions: Array<{
+            vigilSessionId: string;
+            active: boolean;
+            expiresAt: Date;
+            machineId?: string;
+            updatedAt?: Date;
+        }> = [];
+        let priorTargetSession: {
+            vigilSessionId: string;
+            active: boolean;
+            expiresAt: Date;
+            machineId?: string;
+            updatedAt?: Date;
+        } | null = null;
         try {
             const priorSessions = await db
                 .collection('vigil.client_sessions')
@@ -1104,29 +1768,31 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
                         .filter((mid: string) => Boolean(mid) && mid !== machineId.trim()),
                 ),
             );
+            for (const row of priorSessions as Array<Record<string, unknown>>) {
+                const vigilSid = typeof row?.vigilSessionId === 'string' ? row.vigilSessionId : '';
+                if (!vigilSid) continue;
+                const expiresAt = row.expiresAt instanceof Date && !Number.isNaN(row.expiresAt.getTime())
+                    ? new Date(row.expiresAt.getTime())
+                    : new Date(Date.now() + 12 * 60 * 60 * 1000);
+                const snapshot = {
+                    vigilSessionId: vigilSid,
+                    active: row.active !== false,
+                    expiresAt,
+                    ...(typeof row.machineId === 'string' ? { machineId: row.machineId } : {}),
+                    ...(row.updatedAt instanceof Date ? { updatedAt: new Date(row.updatedAt.getTime()) } : {}),
+                };
+                if (vigilSid === sessionId) {
+                    priorTargetSession = snapshot;
+                } else if (row.active !== false) {
+                    priorActiveSessions.push(snapshot);
+                }
+            }
         } catch {
             previousMachineIds = [];
+            priorActiveSessions = [];
+            priorTargetSession = null;
         }
         await activateVigilClientSession(sessionId, resolvedDomainId, tid, ojUserId, machineId, clientProtocolVersion, clientVersion, role);
-        await OplogModel.log(this as any, 'vigil.session_opened', {
-            sessionId,
-            ojUserId,
-            domainId: resolvedDomainId,
-            tid,
-            machineId,
-            clientProtocolVersion,
-            clientVersion,
-            participationMode: role.participationMode,
-            teamId: role.teamId,
-            role: role.role,
-            teamRevision: role.teamRevision,
-        });
-        // Persist last-seen machine id on the user doc for convenience.
-        try {
-            await UserModel.coll.updateOne({ _id: ojUserId }, { $set: { vigilLastSeenMachineId: machineId, vigilLastSessionAt: new Date() } as any });
-        } catch {
-            /* best-effort */
-        }
         if (tdocForProjection && typeof reconcileStudentMachineSwitchNetworkLock === 'function') {
             try {
                 await reconcileStudentMachineSwitchNetworkLock({
@@ -1141,6 +1807,21 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
             } catch (switchError) {
                 const reason = switchError instanceof Error ? switchError.message : String(switchError);
                 if (hasActiveNetworkLock) {
+                    let restoredPriorCount = 0;
+                    let rollbackError: string | null = null;
+                    try {
+                        const rollback = await rollbackActivatedVigilClientSession(
+                            sessionId,
+                            resolvedDomainId,
+                            tid,
+                            ojUserId,
+                            priorTargetSession,
+                            priorActiveSessions,
+                        );
+                        restoredPriorCount = rollback.restoredPriorCount;
+                    } catch (err) {
+                        rollbackError = err instanceof Error ? err.message : String(err);
+                    }
                     if (typeof latchMachineSwitchLockApplyFailed === 'function') {
                         await latchMachineSwitchLockApplyFailed({
                             domainId: resolvedDomainId,
@@ -1163,6 +1844,8 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
                         machineId,
                         stage: 'switch_network_reconcile_failed',
                         reason,
+                        restoredPriorCount,
+                        ...(rollbackError ? { rollbackError } : {}),
                     });
                     this.response.status = 503;
                     this.response.body = {
@@ -1180,6 +1863,25 @@ class VigilNotifySessionOpenedHandler extends VigilApiHandler {
                     reason,
                 });
             }
+        }
+        await OplogModel.log(this as any, 'vigil.session_opened', {
+            sessionId,
+            ojUserId,
+            domainId: resolvedDomainId,
+            tid,
+            machineId,
+            clientProtocolVersion,
+            clientVersion,
+            participationMode: role.participationMode,
+            teamId: role.teamId,
+            role: role.role,
+            teamRevision: role.teamRevision,
+        });
+        // Persist last-seen machine id on the user doc only after switch reconciliation succeeds.
+        try {
+            await UserModel.coll.updateOne({ _id: ojUserId }, { $set: { vigilLastSeenMachineId: machineId, vigilLastSessionAt: new Date() } as any });
+        } catch {
+            /* best-effort */
         }
         const studentControl = tdocForProjection
             ? await resolveVigilStudentControlProjection(resolvedDomainId, tdocForProjection, ojUserId, { machineId })
@@ -1226,6 +1928,86 @@ class VigilStudentControlStateHandler extends VigilApiHandler {
             { machineId },
         );
         this.response.body = { ok: true, studentControl };
+    }
+}
+
+// ─── POST /api/vigil/student-control-states-batch ─────────────────────────
+
+const STUDENT_CONTROL_BATCH_MAX_UIDS = 1000;
+const STUDENT_CONTROL_BATCH_MAX_RAW_UIDS = 5000;
+
+class VigilStudentControlStatesBatchHandler extends VigilApiHandler {
+    async post(_args: any) {
+        const body = this.request?.body as Record<string, unknown> | undefined;
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            this.response.status = 400;
+            this.response.body = { error: 'invalid_student_control_batch_query' };
+            return;
+        }
+        const contestId = typeof body.contestId === 'string' ? body.contestId.trim() : '';
+        if (!ObjectId.isValid(contestId) || !Array.isArray(body.uids)) {
+            this.response.status = 400;
+            this.response.body = { error: 'invalid_student_control_batch_query' };
+            return;
+        }
+        if (body.uids.length > STUDENT_CONTROL_BATCH_MAX_RAW_UIDS) {
+            this.response.status = 400;
+            this.response.body = { error: 'student_control_batch_limit_exceeded' };
+            return;
+        }
+
+        const rawTargetDomain = body.targetDomainId;
+        const rawDomain = body.domainId;
+        let resolvedDomainId = typeof _args?.domainId === 'string' && _args.domainId ? _args.domainId : 'system';
+        if (rawTargetDomain !== undefined && rawTargetDomain !== null && rawTargetDomain !== '') {
+            if (typeof rawTargetDomain !== 'string' || !rawTargetDomain.trim()) {
+                this.response.status = 400;
+                this.response.body = { error: 'invalid_student_control_batch_query' };
+                return;
+            }
+            resolvedDomainId = rawTargetDomain.trim();
+        } else if (rawDomain !== undefined && rawDomain !== null && rawDomain !== '') {
+            if (typeof rawDomain !== 'string' || !rawDomain.trim()) {
+                this.response.status = 400;
+                this.response.body = { error: 'invalid_student_control_batch_query' };
+                return;
+            }
+            resolvedDomainId = rawDomain.trim();
+        }
+
+        const uniqueUidSet = new Set<number>();
+        for (const item of body.uids) {
+            const parsed = typeof item === 'number'
+                ? item
+                : (typeof item === 'string' && /^\d+$/.test(item.trim()) ? Number(item.trim()) : Number.NaN);
+            if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+                this.response.status = 400;
+                this.response.body = { error: 'invalid_student_control_batch_query' };
+                return;
+            }
+            uniqueUidSet.add(parsed);
+            if (uniqueUidSet.size > STUDENT_CONTROL_BATCH_MAX_UIDS) {
+                this.response.status = 400;
+                this.response.body = { error: 'student_control_batch_limit_exceeded' };
+                return;
+            }
+        }
+
+        const tid = new ObjectId(contestId);
+        const tdoc: any =
+            (await contestModel.get(resolvedDomainId, tid).catch(() => null))
+            || (await db.collection('document').findOne({ docType: document.TYPE_CONTEST, docId: tid }));
+        if (!tdoc) {
+            this.response.status = 404;
+            this.response.body = { error: 'contest_not_found' };
+            return;
+        }
+        const states = await resolveVigilStudentControlProjectionsBatch(
+            tdoc.domainId || resolvedDomainId,
+            tdoc,
+            Array.from(uniqueUidSet),
+        );
+        this.response.body = { ok: true, states };
     }
 }
 
@@ -1924,14 +2706,12 @@ class VigilAdminExamStudentControlsHandler extends Handler {
         if (requestedUids.size === 0 && seatRoster?.status === 'published') {
             for (const entry of seatRoster.entries) requestedUids.add(entry.uid);
         }
-        const byUid: Record<string, VigilStudentControlProjection> = {};
-        const now = new Date();
-        for (const uid of requestedUids) {
-            byUid[String(uid)] = await resolveVigilStudentControlProjection(contestDomainId, contest, uid, {
-                now,
-                seatRoster,
-            });
-        }
+        const byUid = await resolveVigilStudentControlProjectionsBatch(
+            contestDomainId,
+            contest,
+            Array.from(requestedUids),
+            { now: new Date(), seatRoster },
+        );
         this.response.body = {
             examId,
             contestDomainId,
@@ -2068,6 +2848,7 @@ export async function apply(ctx: Context) {
     ctx.Route('vigil_notify_session_opened', '/api/vigil/notify-session-opened', VigilNotifySessionOpenedHandler);
     ctx.Route('vigil_notify_session_closed', '/api/vigil/notify-session-closed', VigilNotifySessionClosedHandler);
     ctx.Route('vigil_student_control_state', '/api/vigil/student-control-state', VigilStudentControlStateHandler);
+    ctx.Route('vigil_student_control_states_batch', '/api/vigil/student-control-states-batch', VigilStudentControlStatesBatchHandler);
     ctx.Route('vigil_exam_network_projection', '/api/vigil/exam-network/projection', VigilExamNetworkProjectionHandler);
     ctx.Route(
         'vigil_exam_network_window_projection',

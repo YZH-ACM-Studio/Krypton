@@ -1,5 +1,5 @@
 import { expect } from 'chai';
-import { PERM } from '@hydrooj/common';
+import { createDraftConfig, PERM } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { beforeEach, describe, it } from 'node:test';
 
@@ -9,9 +9,12 @@ const contestId = new ObjectId('64a000000000000000000901');
 const contests: any[] = [];
 const attended = new Set<string>();
 const clientSessions = new Map<string, any>();
+const statusDocs: Array<Record<string, unknown>> = [];
 
 let clientSessionFindOneCalls = 0;
 let contestScanCount = 0;
+let statusFindCalls = 0;
+let getStatusCalls = 0;
 let beforeStatusReturn: ((attemptIndex: number) => Promise<void>) | null = null;
 let statusAttemptIndex = 0;
 
@@ -32,14 +35,20 @@ const clientSessionsColl = {
 };
 
 const contestModel = {
-    effectiveLockoutWindow: () => ({
-        blockStart: new Date(Date.now() - 60_000),
-        blockEnd: new Date(Date.now() + 60_000),
-    }),
+    effectiveLockoutWindow: (tdoc: any) => {
+        if (tdoc?.blockStart instanceof Date && tdoc?.blockEnd instanceof Date) {
+            return { blockStart: tdoc.blockStart, blockEnd: tdoc.blockEnd };
+        }
+        return {
+            blockStart: new Date(Date.now() - 60_000),
+            blockEnd: new Date(Date.now() + 60_000),
+        };
+    },
     getParticipationMode: () => 'individual',
     isTeamBatchFinalizationPending: () => false,
-    hasParticipantScope: () => false,
+    hasParticipantScope: (tdoc: any) => tdoc?.participantScopeMode === 'schools' || tdoc?.participantScopeMode === 'groups',
     getStatus: async (_domainId: string, tid: ObjectId, uid: number) => {
+        getStatusCalls += 1;
         statusAttemptIndex += 1;
         if (beforeStatusReturn) await beforeStatusReturn(statusAttemptIndex);
         return attended.has(`${tid.toHexString()}:${uid}`) ? { attend: 1 } : null;
@@ -55,6 +64,31 @@ const documentModel = {
                 async *[Symbol.asyncIterator]() {
                     for (const c of contests) yield c;
                 },
+            };
+        },
+    },
+    collStatus: {
+        find(filter: Record<string, any>) {
+            statusFindCalls += 1;
+            const matched = statusDocs.filter((row) => {
+                if (filter.domainId && row.domainId !== filter.domainId) return false;
+                if (filter.docType !== undefined && row.docType !== filter.docType) return false;
+                if (filter.uid !== undefined && row.uid !== filter.uid) return false;
+                if (filter.docId?.$in) {
+                    const list = filter.docId.$in as ObjectId[];
+                    if (!list.some((id) => id.equals(row.docId as ObjectId))) return false;
+                }
+                if (filter.effectiveDeadlineAt?.$gt instanceof Date) {
+                    const d = row.effectiveDeadlineAt;
+                    if (!(d instanceof Date) || d.getTime() <= filter.effectiveDeadlineAt.$gt.getTime()) return false;
+                }
+                return true;
+            });
+            return {
+                project() {
+                    return this;
+                },
+                toArray: async () => matched,
             };
         },
     },
@@ -117,8 +151,11 @@ describe('PERF-189 & PERF-190 vigilguard lockout cache and session lookup', () =
         contests.length = 0;
         attended.clear();
         clientSessions.clear();
+        statusDocs.length = 0;
         clientSessionFindOneCalls = 0;
         contestScanCount = 0;
+        statusFindCalls = 0;
+        getStatusCalls = 0;
         beforeStatusReturn = null;
         statusAttemptIndex = 0;
         lockoutCache.invalidateLockoutCache();
@@ -229,5 +266,196 @@ describe('PERF-189 & PERF-190 vigilguard lockout cache and session lookup', () =
         expect(contestScanCount).to.equal(3);
         expect(decision).to.include({ contestId: contestId.toHexString() });
         expect(lockoutCache.readLockoutCache('system', 20)).to.equal(null);
+    });
+
+    it('OJ-01: avoids per-contest N+1 queries across 7-day ended contests for unextended users while preserving active & buffer-window personal extensions', async () => {
+        const now = Date.now();
+        const publishedConfig = { ...createDraftConfig('exam'), publication: 'published' as const };
+        const configIds = Array.from({ length: 6 }, () => new ObjectId());
+        const legacyIds = Array.from({ length: 4 }, () => new ObjectId());
+        const roundRows: Array<Record<string, unknown>> = [];
+        let roundsFindCalls = 0;
+        let collabCalls = 0;
+        const origHydro = (globalThis as { Hydro?: unknown }).Hydro;
+
+        for (const cid of configIds) {
+            const endAt = new Date(now - 2 * 60 * 60_000); // ended 2h ago
+            contests.push({
+                _id: cid,
+                docId: cid,
+                domainId: 'system',
+                title: `已结束配置考试 ${cid.toHexString().slice(-4)}`,
+                owner: 2,
+                maintainer: [],
+                rule: 'exam',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                setConfig: publishedConfig,
+                beginAt: new Date(now - 4 * 60 * 60_000),
+                endAt,
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: new Date(now - 4.5 * 60 * 60_000),
+                blockEnd: new Date(endAt.getTime() + 10 * 60_000),
+                participantScopeMode: 'none',
+                assign: [],
+            });
+        }
+        for (const cid of legacyIds) {
+            const endAt = new Date(now - 3 * 60 * 60_000); // ended 3h ago
+            contests.push({
+                _id: cid,
+                docId: cid,
+                domainId: 'system',
+                title: `已结束旧版考试 ${cid.toHexString().slice(-4)}`,
+                owner: 2,
+                maintainer: [],
+                rule: 'exam',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                beginAt: new Date(now - 5 * 60 * 60_000),
+                endAt,
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: new Date(now - 5.5 * 60 * 60_000),
+                blockEnd: new Date(endAt.getTime() + 10 * 60_000),
+                participantScopeMode: 'none',
+                assign: [],
+            });
+        }
+
+        // Student 501: extended on configIds[0], currently in post-deadline buffer window (D = now - 4m, B = 10m -> blockEnd = now + 6m)
+        const bufferExtDeadline = new Date(now - 4 * 60_000);
+        roundRows.push({
+            domainId: 'system',
+            tid: configIds[0],
+            participantKey: 'u:501',
+            roundNo: 1,
+            state: 'open',
+            startedAt: new Date(now - 4 * 60 * 60_000),
+            baseDeadlineAt: new Date(now - 2 * 60 * 60_000),
+            effectiveDeadlineAt: bufferExtDeadline,
+            closedAt: null,
+        });
+        attended.add(`${configIds[0].toHexString()}:501`);
+
+        // Student 502: round 1 extended (closed) + round 2 unextended (open) -> latest round 2 applies (unlocked, Q20)
+        roundRows.push(
+            {
+                domainId: 'system',
+                tid: configIds[1],
+                participantKey: 'u:502',
+                roundNo: 1,
+                state: 'closed',
+                startedAt: new Date(now - 4 * 60 * 60_000),
+                baseDeadlineAt: new Date(now - 2 * 60 * 60_000),
+                effectiveDeadlineAt: new Date(now + 20 * 60_000),
+                closedAt: new Date(now - 3 * 60 * 60_000),
+            },
+            {
+                domainId: 'system',
+                tid: configIds[1],
+                participantKey: 'u:502',
+                roundNo: 2,
+                state: 'open',
+                startedAt: new Date(now - 3 * 60 * 60_000),
+                baseDeadlineAt: new Date(now - 2 * 60 * 60_000),
+                effectiveDeadlineAt: new Date(now - 2 * 60 * 60_000),
+                closedAt: null,
+            },
+        );
+        attended.add(`${configIds[1].toHexString()}:502`);
+
+        // Student 503: extended on legacyIds[0] (D = now + 15m, B = 10m -> blockEnd = now + 25m)
+        const legacyExtDeadline = new Date(now + 15 * 60_000);
+        statusDocs.push({
+            domainId: 'system',
+            docType: 30,
+            docId: legacyIds[0],
+            uid: 503,
+            attend: 1,
+            startAt: new Date(now - 5 * 60 * 60_000),
+            effectiveDeadlineAt: legacyExtDeadline,
+        });
+
+        (globalThis as { Hydro?: unknown }).Hydro = {
+            model: {
+                teachCollaborator: {
+                    getCollaboratorStateForUser: async () => {
+                        collabCalls += 1;
+                        return 'none';
+                    },
+                },
+            },
+        };
+        lockout.setLockoutDbForTest({
+            collection(name: string) {
+                if (name !== 'contest.rounds') throw new Error(`unexpected collection ${name}`);
+                return {
+                    find(filter: Record<string, any>) {
+                        roundsFindCalls += 1;
+                        const matched = roundRows.filter((row) => {
+                            if (filter.domainId && row.domainId !== filter.domainId) return false;
+                            if (filter.participantKey && row.participantKey !== filter.participantKey) return false;
+                            if (filter.tid instanceof ObjectId && !(row.tid as ObjectId).equals(filter.tid)) return false;
+                            if (filter.tid?.$in) {
+                                const list = filter.tid.$in as ObjectId[];
+                                if (!list.some((id) => id.equals(row.tid as ObjectId))) return false;
+                            }
+                            if (filter.effectiveDeadlineAt?.$gt instanceof Date) {
+                                const d = row.effectiveDeadlineAt;
+                                if (!(d instanceof Date) || d.getTime() <= filter.effectiveDeadlineAt.$gt.getTime()) return false;
+                            }
+                            return true;
+                        });
+                        return {
+                            project() {
+                                return this;
+                            },
+                            toArray: async () => matched,
+                        };
+                    },
+                };
+            },
+        });
+
+        try {
+            // 1. Ordinary unextended browser user (uid=500): ZERO collaborator calls, ZERO per-contest getStatus,
+            //    at most 1 lightweight $in probe on contest.rounds and 1 on document.status!
+            const d500 = await lockout.getBrowserLockoutDecision('system', 500);
+            expect(d500).to.equal(null);
+            expect(collabCalls).to.equal(0);
+            expect(getStatusCalls).to.equal(0);
+            expect(roundsFindCalls).to.equal(1);
+            expect(statusFindCalls).to.equal(1);
+
+            // 2. Extended student in buffer window D .. D + B (uid=501): ONLY the 1 hit contest is checked!
+            collabCalls = 0;
+            roundsFindCalls = 0;
+            statusFindCalls = 0;
+            getStatusCalls = 0;
+            const d501 = await lockout.getBrowserLockoutDecision('system', 501);
+            expect(d501?.contestId).to.equal(configIds[0].toHexString());
+            expect(d501?.blockEnd).to.equal(bufferExtDeadline.getTime() + 10 * 60_000);
+            expect(collabCalls).to.equal(1);
+
+            // 3. Retake student (uid=502): round 1 extended, round 2 unextended -> unlocked accurately!
+            collabCalls = 0;
+            const d502 = await lockout.getBrowserLockoutDecision('system', 502);
+            expect(d502).to.equal(null);
+            expect(collabCalls).to.equal(1);
+
+            // 4. Legacy extended student (uid=503): ONLY the 1 hit legacy exam is checked and locked!
+            collabCalls = 0;
+            getStatusCalls = 0;
+            const d503 = await lockout.getBrowserLockoutDecision('system', 503);
+            expect(d503?.contestId).to.equal(legacyIds[0].toHexString());
+            expect(d503?.blockEnd).to.equal(legacyExtDeadline.getTime() + 10 * 60_000);
+            expect(collabCalls).to.equal(1);
+            expect(getStatusCalls).to.equal(0);
+        } finally {
+            lockout.setLockoutDbForTest(null);
+            (globalThis as { Hydro?: unknown }).Hydro = origHydro;
+        }
     });
 });

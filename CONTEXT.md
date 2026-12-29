@@ -259,24 +259,24 @@ _Avoid_: 在可见 Markdown 中混入大量零宽 Unicode、污染代码编辑�
 _Avoid_: 一张卷子中的小题、泛称客观题
 
 **知识导图（`KnowledgeMap`）**:
-可独立隐藏或公开、由唯一根节点构成的一棵知识树；不同导图允许存在同名节点和相同普通标签，节点身份必须同时包含所属导图。
-_Avoid_: `_id:'global'` 单例导图、要求全站节点名或标签唯一
+多张独立导图（`kind: 'public' | 'teacher'`），每图拥有独立根节点与 `updatedAt` CAS；公共导图全局共享（三态 `draft` / `teachers_only` / `public`，可归属虚拟账号 `ownerUid`，仅 `PRIV_EDIT_SYSTEM || PRIV_MANAGE_PUBLIC_MINDMAP` 在 `/admin/mindmap` 管理），教师导图按 `(domainId, ownerUid)` 归属本域个人资产。
+_Avoid_: 全站唯一单树 `getMergedMap()`、50 人 `ownerUids` 共改公共树、在课程工作台原地改写公共导图
 
-**知识标签**:
-从知识导图节点选择并包含其带标签祖先的题目分类；结构化题的知识标签不能自由输入。
-_Avoid_: 自由标签、逗号分隔标签
+**双轨挂题指针与知识标签（`knowledgeNodeIds` / `problemDocIds`）**:
+公共导图通过 `ProblemDoc.knowledgeNodeIds` 规范挂载（可跨多张公共图，废除单 `knowledgeMapId`）并唯一推导全局 `ProblemDoc.tag`；教师导图节点仅存有序 `problemDocIds` 指针（上限 500、无全局 `tags`），读取端按调用者实时 ACL 过滤且不写 `ProblemDoc.tag`、不锁题库删题。
+_Avoid_: 保留单 `knowledgeMapId`、让教师节点写全局 `ProblemDoc.tag`、用未公开私题或教师指针锁死公共节点或删题
 
-**题目导图归属与知识节点引用（`knowledgeMapId + knowledgeNodeIds`）**:
-题目知识分类的联合事实源；一题只能引用 `knowledgeMapId` 所属导图中的一个或多个节点，服务端据此重新物化 `pdoc.tag` 供搜索，客户端不能跨图混选或直接写派生标签。
-_Avoid_: 只凭 `knowledgeNodeIds` 猜所属导图、跨图节点混选、把 `pdoc.tag` 当成第二个可编辑事实源
+**校内公开与全站公开公共节点硬门禁（`PublicMindmapGate`）**:
+开启学校题库（`ProblemDoc.schoolBank`）、`teach-share` 联动共享（仅自动共享本人非托管隐藏题）或公开到全站题库（`hidden: false`，含托管发布）强制要求至少挂载 1 个已发布公共导图（`public` / `teachers_only`）非根节点，且已共享/公开题禁止移除最后 1 个已发布公共节点；点对点 `problem.shareGrants` 豁免，未共享隐藏非托管私题允许 `knowledgeNodeIds: []`。
+_Avoid_: 允许无公共节点的孤岛 `schoolBank` 题、超管联动共享拉入他人或托管隐藏题、阻断私有题仅挂教师节点创建
 
-**课程导图绑定（`TrainingDoc.mindmapId`）**:
-课程对一张公开知识导图的可选引用，或对本课专属隐藏导图的绑定。只用于课程知识视图和「从导图生成章节」，不复制节点，也不限制章节可引用的题目。课程视图只高亮本课程内、当前用户可见且直接选择该图节点的题目。
-_Avoid_: 用公开导图生成章节、自动裁剪导图副本、阻止跨图或无节点题进入课程
+**课程导图绑定、CoW 派生与增量拉取（`TrainingDoc.mindmapId`）**:
+课程绑定已发布公共导图（只读跟随）或本人教师导图；首次自定义只读公共图时 CoW 派生个人导图并原子重映射章节 `sourceMindmapNodeId`，后续通过手动纯增量 Pull Diff 追加上游新增节点与可用题指针而不覆写本地改动。课程协管/`PERM_EDIT_COURSE` 对绑定他人教师导图仅只读查看、生成章节与一键克隆；学生端统一按本课章节内可见题投影；删课不删图，复制按 `mindmapCopyMode` 处理且跨教师复制强制剥离他人私图与章节来源。
+_Avoid_: 沿用废弃 `knowledgeCourseNodeId`、自动覆盖教师本地导图改动、跨教师复制保留他人私有导图引用
 
 **从导图生成章节**:
-课程编辑页的显式操作。只读本课专属导图：根的直接子节点按顺序成为章，其子节点成为小节，更深的节点写入小节正文。再次生成按 `sourceMindmapNodeId` 对齐，不删除已有视频、题目或收集的章节。
-_Avoid_: 把导图父子写成先修、用公开导图生成章节、静默覆盖老师改过的正文
+课程工作台对绑定导图（公共图或教师图）的显式操作：根的直接子节点按顺序成为章，其子节点成为小节，更深的节点写入小节正文。再次生成按 `sourceMindmapNodeId` 对齐（CoW 派生或克隆时同步重映射），不删除已有视频、题目或收集的章节。
+_Avoid_: 把导图父子写成先修、静默覆盖老师改过的正文、换绑或剥离导图时残留旧 `sourceMindmapNodeId`
 
 ## 程序填空
 
@@ -334,7 +334,7 @@ _Avoid_: 自动公开所有非答案行、完整评测模板、标准答案、�
 仅服务端和有权出题者可见、用于拼接与编译的完整代码；代码实现题的测试驱动、隐藏辅助代码和程序填空标准内容都属于该模板。
 _Avoid_: 学生起始代码、公开代码骨架
 
-## 考中作答控制、追加题目与虚拟署名
+## 考中作答控制、追加题目与虚拟账号
 
 **考中作答管理能力（`manage_exam_answers`）**:
 题目集协作者的独立单场原子能力，仅允许查看本场脱敏考生名单与执行暂停、恢复、延减截止、超时恢复及撤销主动交卷；所有预设、旧协作与旧分享码均不默认包含。
@@ -348,6 +348,6 @@ _Avoid_: 全场停锁重开、把服务端已发送写成客户端已生效、�
 仅对关联未归档本域机房考试活动的已发布配置化题集开放的批次化全场固定题追加机制；主动交卷且未过截止者在原轮内进入新增题补答模式，原卷题目绝对锁定不可写，强制交卷不开放补答。
 _Avoid_: 开卷后删除/替换/重抽已有随机卷、为补答新建轮次、将正式补答混同为自由补题
 
-**私人课程导图（`courseVisibility: 'private'`）与非登录虚拟署名（`VirtualAttribution`）**:
-`private` 课程节点仅系统管理员与负责教师可见并组卷（绑定课程维护者只读，学生仅见本课章节内授权子树）；`VirtualAttribution` 是不可登录的独立展示署名实体，不替代真实作者/`ownerUids`/权限或操作审计，按署名筛选须先做可见性裁剪。
-_Avoid_: 用可登录账号或 `vuser` 充当虚拟署名、按署名筛选绕过私人导图可见性边界
+**不可登录虚拟账号（`VirtualAccount`）**:
+取代未部署的 `VirtualAttribution`，是 `user` 集合中带独立正整数 UID（`> 2`）、`isVirtual: true`、`priv: 0`、保留邮箱域 `@virtual.krypton.invalid` 且不写入 `domain.user` 的真实归属主体，供公共导图 `ownerUid` 与经 `PRIV_EDIT_SYSTEM` 过户的题目 `owner` 使用（托管题在 `problem.permits(role='author')` 保留真实执笔教师）。全链路 fail-closed 禁止登录/认证/会话/令牌/私信/协作并排除出排名、花名册与任务候选人；`/user/:uid` 展示虚拟主页，`?virtualOwnerUid=` 筛选严格叠加在 ACL 之后。
+_Avoid_: 恢复 `krypton.virtualAttributions` 或负数 `vuser`、让虚拟账号登录/进入榜单或花名册、用虚拟 UID 伪造 `oplog` 操作人、按 `virtualOwnerUid` 绕过 ACL 探测真实教师私题

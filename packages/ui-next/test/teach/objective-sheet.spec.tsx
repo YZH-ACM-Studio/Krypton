@@ -17,7 +17,7 @@ const STEM_PLACEHOLDER = '支持 Markdown 和公式';
 const EMPTY_TITLE = '请填写题干';
 const GUARD = '这个类型不能加客观题';
 const SCORE_HINT = '默认用本组的每题分值。';
-const KNOWLEDGE_HINT = '选择这道题属于的知识点。';
+const KNOWLEDGE_HINT = '可选。私人隐藏题可暂不挂载公共知识点；公开到学校题库或全站题库时再补挂即可。';
 const BLANK_HINT = '学生答案与标准答案逐字比较，前后空格忽略。';
 const SINGLE_HINT = '选一个正确答案';
 const MULTI_HINT = '勾选全部正确答案';
@@ -28,7 +28,6 @@ const KIND_ORDER = ['判断题', '单选题', '多选题', '填空题'] as const
 const CREATE_FIELDS = [
   'content',
   'editorProblemKind',
-  'knowledgeMapId',
   'knowledgeNodeIds',
   'structuredConfig',
   'title',
@@ -450,7 +449,7 @@ describe('objective quick-create sheet', () => {
     expect(screen.getByRole('tab', { name: '单选题' })).toHaveAttribute('aria-selected', 'true');
     expect(stemControl()).toHaveAttribute('placeholder', STEM_PLACEHOLDER);
     expect(findLabel('题干').textContent ?? '').toContain('*');
-    expect(findLabel('知识点').textContent ?? '').toContain('*');
+    expect(findLabel('知识点').textContent ?? '').not.toContain('*');
     expect(screen.getByText(SINGLE_HINT)).toBeInTheDocument();
     expect(screen.getByText(SCORE_HINT)).toBeInTheDocument();
     expect(screen.getByText(KNOWLEDGE_HINT)).toBeInTheDocument();
@@ -477,7 +476,7 @@ describe('objective quick-create sheet', () => {
     expect(form.fields.title).toBe('下列说法正确的是');
     expect(form.fields.content).toBe(stem);
     expect(form.fields.editorProblemKind).toBe('single');
-    expect(form.fields.knowledgeMapId).toBe(STACK.mapId);
+    expect(form.fields.knowledgeMapId).toBeUndefined();
     expect(form.fields.knowledgeNodeIds).toBe(STACK.id);
     expectConfig(form, { options: ['甲', '乙'], answerIndex: 1 });
     await waitFor(() => expect(handle.onCreated).toHaveBeenCalledTimes(1));
@@ -509,7 +508,7 @@ describe('objective quick-create sheet', () => {
     expect(form.fields.title).toBe('栈空时 top 为 -1');
     expect(form.fields.content).toBe('栈空时 top 为 -1');
     expect(form.fields.editorProblemKind).toBe('true_false');
-    expect(form.fields.knowledgeMapId).toBe(STACK.mapId);
+    expect(form.fields.knowledgeMapId).toBeUndefined();
     expect(form.fields.knowledgeNodeIds).toBe(STACK.id);
     expectConfig(form, { answer: false });
     await waitFor(() => expect(handle.onCreated).toHaveBeenCalledTimes(1));
@@ -522,26 +521,32 @@ describe('objective quick-create sheet', () => {
     expectClosed(handle);
   });
 
-  it('shows an error and does not post without a knowledge point', async () => {
+  it('allows creating a private hidden objective problem without a public knowledge point', async () => {
     const user = userEvent.setup();
+    reply(successBody(51, 'single'));
     const missing = renderSheet({ defaultNodeId: null });
     expect(document.body.textContent ?? '').toContain(sheetDescription('单选题', null));
     expect(document.body.textContent ?? '').not.toContain('挂到知识点');
     expect(screen.queryAllByRole('alert')).toHaveLength(0);
     await prepareSingle(user, '队列的出队');
     await clickSave(user);
-    await expectNoPost();
-    expect(missing.onCreated).not.toHaveBeenCalled();
-    expect(missing.onOpenChange).not.toHaveBeenCalledWith(false);
+    const form = await postedForm();
+    expect(form.pathname).toBe('/problem/create/single');
+    expect(form.fields.knowledgeMapId).toBeUndefined();
+    expect(form.fields.knowledgeNodeIds).toBeUndefined();
+    await waitFor(() => expect(missing.onCreated).toHaveBeenCalledTimes(1));
+    expectClosed(missing);
     missing.unmount();
 
     captured.length = 0;
+    reply(successBody(52, 'single'));
     const unknown = renderSheet({ defaultNodeId: 'missing-node' });
     expect(document.body.textContent ?? '').not.toContain('挂到知识点');
     await prepareSingle(user, '队列的出队');
     await clickSave(user);
-    await expectNoPost();
-    expect(unknown.onCreated).not.toHaveBeenCalled();
+    const form2 = await postedForm();
+    expect(form2.fields.knowledgeNodeIds).toBeUndefined();
+    await waitFor(() => expect(unknown.onCreated).toHaveBeenCalledTimes(1));
   });
 
   it('shows only the objective guard for acm and oi', () => {
@@ -846,7 +851,7 @@ describe('objective quick-create sheet', () => {
     const form = await postedForm();
     expectCreate(form, '/problem/create/true-false');
     expect(form.fields.editorProblemKind).toBe('true_false');
-    expect(form.fields.knowledgeMapId).toBe(QUEUE.mapId);
+    expect(form.fields.knowledgeMapId).toBeUndefined();
     expect(form.fields.knowledgeNodeIds).toBe(QUEUE.id);
     expect(form.fields.title).toBe('切换后的判断');
     expectConfig(form, { answer: true });

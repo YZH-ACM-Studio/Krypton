@@ -3,6 +3,7 @@ import { DomainUserSearchOption, domainUserSearchLabel, loadDomainUsers, type Do
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { MultiSelect } from '@/components/ui/multi-select';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import type { CourseRecord } from './types';
 
@@ -58,7 +59,7 @@ export async function saveCourseAssignment(action: string, expectedOwner: number
     if (user._id === owner._id) continue;
     body.append('maintainer', String(user._id));
   }
-  const response = await fetchHydroResponse(action, {
+  const response = await fetchHydroResponse(domainPath(action), {
     method: 'POST',
     body,
     credentials: 'same-origin',
@@ -201,7 +202,7 @@ export function CourseAssignDialog({
           {owner ? (
             <CourseAssignForm
               domainId={domainId}
-              action={`/course/${tid}/edit`}
+              action={domainPath(`/course/${tid}/edit`)}
               expectedOwner={ownerId}
               initialOwner={owner}
               initialMaintainers={maintainers}

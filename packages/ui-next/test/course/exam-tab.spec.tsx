@@ -45,7 +45,6 @@ function pageData(exam: CourseExamBinding | null): CourseEditorPageData {
     canCreateQuiz: false,
     canCreatePractice: true,
     files: [],
-    mindmaps: [],
   };
   if (exam?.contestId) {
     data.courseExamContest = {

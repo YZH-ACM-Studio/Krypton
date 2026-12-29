@@ -538,6 +538,7 @@ function respondWithState(handler: Handler, uid: number, state: UserExternalRati
 export async function injectUserProfileExternalRating(handler: Handler): Promise<void> {
     const body = handler.response?.body;
     if (!isRecord(body)) return;
+    if (body.isVirtualAccount === true || (isRecord(body.udoc) && body.udoc.isVirtual === true)) return;
     const udoc = body.udoc;
     const uidRaw = isRecord(udoc) ? udoc._id : undefined;
     const uid = typeof uidRaw === 'number' ? uidRaw : Number(uidRaw);
@@ -670,6 +671,12 @@ export function applyHandlers(ctx: Context) {
     preferStaticUserExternalRatingRoute(ctx);
 
     ctx.on('handler/after/UserDetail#get', async (h) => {
+        if (
+            h.response?.body?.isVirtualAccount === true ||
+            (h.response?.body?.udoc as { isVirtual?: unknown } | undefined)?.isVirtual === true
+        ) {
+            return;
+        }
         await injectUserProfileExternalRating(h as Handler);
     });
     ctx.on('handler/after/DomainRank#get', async (h) => {

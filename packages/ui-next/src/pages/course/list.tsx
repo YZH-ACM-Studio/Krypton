@@ -9,6 +9,7 @@ import { Page, PageHeader, Toolbar } from '@/components/ui/page';
 import { Pagination } from '@/components/ui/pagination';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { formatPlainTextSummary } from '@/lib/format';
 import { CourseAssignDialog } from './assign';
 import { courseAssignsUserGroups, type CourseRecord } from './types';
@@ -61,7 +62,7 @@ function CourseCard({ course }: { course: CourseRecord }) {
   const summary = summaryOf(course);
   return (
     <a
-      href={`/course/${tid}`}
+      href={domainPath(`/course/${tid}`)}
       className="flex h-full w-full min-w-0 flex-col gap-3 rounded-lg border border-line bg-surface p-4 shadow-xs transition-[border-color,box-shadow] duration-(--dur-2) ease-(--ease-out) hover:border-line-strong hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
     >
       <div className="flex items-start gap-3">
@@ -98,7 +99,7 @@ function ManagedCourseRow({
   return (
     <div className="flex items-center gap-3 px-4 py-2.5 transition-[background-color] duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover">
       <a
-        href={`/course/${tid}`}
+        href={domainPath(`/course/${tid}`)}
         className="flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <CourseMark seed={tid} title={course.title || ''} className="size-8 text-sm" />
@@ -125,7 +126,7 @@ function ManagedCourseRow({
         </Button>
       ) : null}
       <Button asChild variant="ghost" size="sm" className="shrink-0">
-        <a href={`/course/${tid}/edit`}>
+        <a href={domainPath(`/course/${tid}/edit`)}>
           <Pencil strokeWidth={1.75} />
           编辑
         </a>
@@ -152,7 +153,7 @@ export function CoursePage() {
   const statuses = data.tsdict || {};
   const managedIds = new Set((data.managedIds || []).map(String));
   const q = data.q || '';
-  const paginationBase = q ? `/course?q=${encodeURIComponent(q)}` : '/course';
+  const paginationBase = domainPath(q ? `/course?q=${encodeURIComponent(q)}` : '/course');
   const canAssign = data.canAssign === true;
   const [assigning, setAssigning] = useState<CourseRecord | null>(null);
 
@@ -171,7 +172,7 @@ export function CoursePage() {
       {/* 课程列表没有「管理自己的用户组」数据，入口对能打开本页的人可见；没有权限时由 /user-groups 拒绝。 */}
       <div>
         <Button asChild variant="secondary" className="w-full sm:w-auto">
-          <a href="/user-groups">我的用户组</a>
+          <a href={domainPath('/user-groups')}>我的用户组</a>
         </Button>
       </div>
       <PageHeader
@@ -183,7 +184,7 @@ export function CoursePage() {
         )}
         actions={data.canCreate ? (
           <Button asChild variant="primary" className="w-full sm:w-auto">
-            <a href="/course/create">
+            <a href={domainPath('/course/create')}>
               <Plus />
               新建课程
             </a>
@@ -191,7 +192,7 @@ export function CoursePage() {
         ) : null}
       />
       <Toolbar>
-        <form method="get" action="/course" role="search" className="flex w-full min-w-0 flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+        <form method="get" action={domainPath('/course')} role="search" className="flex w-full min-w-0 flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
           <label className="min-w-0 sm:w-72">
             <span className="sr-only">搜索课程</span>
             <SearchInput name="q" defaultValue={q} placeholder="搜索名称" className="w-full" />
@@ -207,7 +208,7 @@ export function CoursePage() {
             title={q ? `没有匹配「${q}」的课程` : '还没有课程'}
             action={q ? (
               <Button asChild variant="secondary">
-                <a href="/course">清除搜索</a>
+                <a href={domainPath('/course')}>清除搜索</a>
               </Button>
             ) : null}
           />

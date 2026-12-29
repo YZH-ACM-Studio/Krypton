@@ -28,11 +28,12 @@ import { managedSourceFieldViews, type ManagedSourceMetaView, type ManagedSource
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { createRequestId } from '@/lib/request-id';
 import {
-  attributionOptionLabel,
-  readVirtualAttributionDisplayList,
-  type VirtualAttributionDisplay,
-} from './mindmap/virtual-attribution-api';
-import { VirtualAttributionCatalogDialog } from './mindmap/virtual-attribution-dialog';
+  fetchVirtualAccounts,
+  readVirtualAccountSummaryList,
+  virtualAccountHref,
+  virtualAccountOptionLabel,
+  type VirtualAccountSummary,
+} from './teach/api';
 
 const KIND_LABEL: Record<ProblemKind, string> = {
   programming: '编程题',
@@ -54,7 +55,7 @@ interface BankFilters {
   lifecycle?: 'active' | 'archived' | 'all';
   managedReview?: 'all' | 'pending';
   pidNamespaceId?: string;
-  virtualAttributionId?: string;
+  virtualOwnerUid?: string | number;
 }
 
 interface ProblemListDocument {
@@ -65,7 +66,7 @@ interface ProblemListDocument {
   archivedAt?: unknown;
   hidden?: boolean;
   owner?: string | number;
-  virtualAttributionId?: string;
+  virtualOwner?: VirtualAccountSummary | null;
   sourceMeta?: ManagedSourceMetaView;
   structureLockedAt?: unknown;
   structureRevision: number;
@@ -128,9 +129,9 @@ interface ProblemsPageData {
   sourceTemplateUrl?: string;
   canManagePidNamespaces?: boolean;
   canFilterOwner?: boolean;
-  virtualAttributionOptions?: VirtualAttributionDisplay[];
-  virtualAttributionsById?: Record<string, VirtualAttributionDisplay>;
-  canManageVirtualAttributions?: boolean;
+  virtualOwnerOptions?: unknown;
+  virtualOwnersByUid?: Record<string, VirtualAccountSummary>;
+  canManageVirtualAccounts?: boolean;
 }
 
 const BULK_VERIFIER_STATUSES = new Set(['applied', 'already-present', 'conflict-higher-role', 'failed'] as const);
@@ -223,7 +224,7 @@ function FilterFields({
   problemKinds,
   contestOptions,
   pidNamespaces,
-  virtualAttributionOptions,
+  virtualOwnerOptions,
   canFilterOwner,
   canReviewManaged,
   compact = false,
@@ -234,7 +235,7 @@ function FilterFields({
   problemKinds: Array<{ kind: ProblemKind; slug: string }>;
   contestOptions: Array<{ id: string; title: string; beginAt?: string | Date }>;
   pidNamespaces: Array<{ namespaceId: string; name: string; pidPattern: string }>;
-  virtualAttributionOptions: readonly VirtualAttributionDisplay[];
+  virtualOwnerOptions: readonly VirtualAccountSummary[];
   canFilterOwner: boolean;
   canReviewManaged: boolean;
   compact?: boolean;
@@ -286,18 +287,18 @@ function FilterFields({
           ]}
         />
       </label>
-      {virtualAttributionOptions.length > 0 ? (
+      {virtualOwnerOptions.length > 0 ? (
         <label className={wideClass}>
-          <span className="text-xs font-medium text-fg-subtle">展示署名</span>
+          <span className="text-xs font-medium text-fg-subtle">归属虚拟账号</span>
           <SimpleSelect
-            name="virtualAttributionId"
-            ariaLabel="展示署名"
-            defaultValue={filters.virtualAttributionId || ''}
+            name="virtualOwnerUid"
+            ariaLabel="归属虚拟账号"
+            defaultValue={filters.virtualOwnerUid ? String(filters.virtualOwnerUid) : ''}
             options={[
-              { value: '', label: '全部展示署名' },
-              ...virtualAttributionOptions.map((item) => ({
-                value: item.id,
-                label: attributionOptionLabel(item),
+              { value: '', label: '全部虚拟账号' },
+              ...virtualOwnerOptions.map((item) => ({
+                value: String(item.uid),
+                label: virtualAccountOptionLabel(item),
               })),
             ]}
           />
@@ -387,7 +388,7 @@ function FilterForm({
   problemKinds,
   contestOptions,
   pidNamespaces,
-  virtualAttributionOptions,
+  virtualOwnerOptions,
   canFilterOwner,
   canReviewManaged,
   compact = false,
@@ -399,7 +400,7 @@ function FilterForm({
   problemKinds: Array<{ kind: ProblemKind; slug: string }>;
   contestOptions: Array<{ id: string; title: string; beginAt?: string | Date }>;
   pidNamespaces: Array<{ namespaceId: string; name: string; pidPattern: string }>;
-  virtualAttributionOptions: readonly VirtualAttributionDisplay[];
+  virtualOwnerOptions: readonly VirtualAccountSummary[];
   canFilterOwner: boolean;
   canReviewManaged: boolean;
   compact?: boolean;
@@ -412,7 +413,7 @@ function FilterForm({
       problemKinds={problemKinds}
       contestOptions={contestOptions}
       pidNamespaces={pidNamespaces}
-      virtualAttributionOptions={virtualAttributionOptions}
+      virtualOwnerOptions={virtualOwnerOptions}
       canFilterOwner={canFilterOwner}
       canReviewManaged={canReviewManaged}
       compact={compact}
@@ -835,14 +836,55 @@ export function ProblemsPage() {
   const [selectedContributionPids, setSelectedContributionPids] = useState<Set<number>>(new Set());
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchMessage, setBatchMessage] = useState('');
-  const [attributionCatalogOpen, setAttributionCatalogOpen] = useState(false);
-  const [virtualAttributionOptions, setVirtualAttributionOptions] = useState<VirtualAttributionDisplay[]>(() =>
-    readVirtualAttributionDisplayList(data.virtualAttributionOptions),
-  );
-  const [virtualAttributionsById, setVirtualAttributionsById] = useState<Record<string, VirtualAttributionDisplay>>(
-    () => data.virtualAttributionsById || {},
-  );
-  const canManageVirtualAttributions = data.canManageVirtualAttributions === true;
+  const initialVirtualOwnerOptions = useMemo(() => {
+    try {
+      return readVirtualAccountSummaryList(data.virtualOwnerOptions);
+    } catch {
+      return [];
+    }
+  }, [data.virtualOwnerOptions]);
+  const [fetchedVirtualOwnerOptions, setFetchedVirtualOwnerOptions] = useState<VirtualAccountSummary[]>([]);
+  const canFilterVirtualOwner =
+    bs.user.canBrowseProblemBank === true ||
+    problemCreationCapabilities.canCreateAny ||
+    data.canManageVirtualAccounts === true ||
+    initialVirtualOwnerOptions.length > 0;
+  useEffect(() => {
+    if (!canFilterVirtualOwner) return undefined;
+    const controller = new AbortController();
+    fetchVirtualAccounts({ includeInactive: true, signal: controller.signal })
+      .then((items) => {
+        if (!controller.signal.aborted) setFetchedVirtualOwnerOptions(items);
+      })
+      .catch((caught: unknown) => {
+        if (controller.signal.aborted) return;
+        if (caught !== null && typeof caught === 'object' && 'name' in caught && caught.name === 'AbortError') return;
+        console.warn('problem bank virtual accounts fetch unavailable', { error: caught });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [canFilterVirtualOwner]);
+  const virtualOwnerOptions = useMemo(() => {
+    const merged: VirtualAccountSummary[] = [];
+    const seen = new Set<number>();
+    for (const list of [initialVirtualOwnerOptions, fetchedVirtualOwnerOptions]) {
+      for (const entry of list) {
+        if (seen.has(entry.uid)) continue;
+        seen.add(entry.uid);
+        merged.push(entry);
+      }
+    }
+    return merged;
+  }, [fetchedVirtualOwnerOptions, initialVirtualOwnerOptions]);
+  const virtualOwnersByUid = useMemo(() => {
+    const map: Record<string, VirtualAccountSummary> = { ...(data.virtualOwnersByUid || {}) };
+    for (const entry of virtualOwnerOptions) {
+      map[String(entry.uid)] = entry;
+    }
+    return map;
+  }, [data.virtualOwnersByUid, virtualOwnerOptions]);
+  const canManageVirtualAccounts = data.canManageVirtualAccounts === true;
   const filtersActive = Boolean(
     query ||
     filters.kind ||
@@ -853,7 +895,7 @@ export function ProblemsPage() {
     (filters.lifecycle && filters.lifecycle !== 'active') ||
     (filters.managedReview && filters.managedReview !== 'all') ||
     filters.pidNamespaceId ||
-    filters.virtualAttributionId ||
+    filters.virtualOwnerUid ||
     sort !== 'default',
   );
   const problemsBaseUrl = buildUrlWithQuery(bs.urls.problems, {
@@ -866,7 +908,7 @@ export function ProblemsPage() {
     lifecycle: filters.lifecycle === 'active' ? '' : filters.lifecycle,
     managedReview: filters.managedReview === 'all' ? '' : filters.managedReview,
     pidNamespaceId: filters.pidNamespaceId || '',
-    virtualAttributionId: filters.virtualAttributionId || '',
+    virtualOwnerUid: filters.virtualOwnerUid || '',
     sort: sort === 'default' ? '' : sort,
   });
 
@@ -893,10 +935,12 @@ export function ProblemsPage() {
         )}
         actions={(
           <>
-            {canManageVirtualAttributions ? (
-              <Button type="button" variant="secondary" onClick={() => setAttributionCatalogOpen(true)}>
-                <Tag />
-                管理展示署名
+            {canManageVirtualAccounts ? (
+              <Button asChild variant="secondary">
+                <a href={domainPath('/admin/accounts?accountType=virtual')}>
+                  <Tag />
+                  管理虚拟账号
+                </a>
               </Button>
             ) : null}
             {pdocs.some((pdoc) => canManageContributionsByDocId[String(pdoc.docId)]) ? (
@@ -947,7 +991,7 @@ export function ProblemsPage() {
           problemKinds={problemKinds}
           contestOptions={contestOptions}
           pidNamespaces={pidNamespaces}
-          virtualAttributionOptions={virtualAttributionOptions}
+          virtualOwnerOptions={virtualOwnerOptions}
           canFilterOwner={!!data.canFilterOwner}
           canReviewManaged={!!data.canReviewManaged}
         />
@@ -966,7 +1010,7 @@ export function ProblemsPage() {
             problemKinds={problemKinds}
             contestOptions={contestOptions}
             pidNamespaces={pidNamespaces}
-            virtualAttributionOptions={virtualAttributionOptions}
+            virtualOwnerOptions={virtualOwnerOptions}
             canFilterOwner={!!data.canFilterOwner}
             canReviewManaged={!!data.canReviewManaged}
             compact
@@ -1063,11 +1107,22 @@ export function ProblemsPage() {
                       </div>
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-fg-subtle">
                         <span>出题人 · {ownerNames[String(pdoc.owner)] || `UID ${pdoc.owner}`}</span>
-                        {pdoc.virtualAttributionId && virtualAttributionsById[String(pdoc.virtualAttributionId)] ? (
-                          <Badge variant="outline" size="sm">
-                            署名 · {virtualAttributionsById[String(pdoc.virtualAttributionId)].name}
-                          </Badge>
-                        ) : null}
+                        {(() => {
+                          const virtualOwner =
+                            pdoc.virtualOwner ||
+                            (pdoc.owner != null ? virtualOwnersByUid[String(pdoc.owner)] : undefined);
+                          if (!virtualOwner) return null;
+                          return (
+                            <a
+                              href={virtualAccountHref(virtualOwner.uid)}
+                              className="inline-flex items-center hover:underline"
+                            >
+                              <Badge variant="outline" size="sm">
+                                虚拟账号 · {virtualOwner.uname}
+                              </Badge>
+                            </a>
+                          );
+                        })()}
                         <span className="inline-flex items-center gap-1">
                           {pdoc.hidden ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
                           {pdoc.hidden ? '隐藏' : '已发布'}
@@ -1217,16 +1272,6 @@ export function ProblemsPage() {
         domainId={bs.domain?.id || 'system'}
         setBatchMessage={setBatchMessage}
       />
-      {canManageVirtualAttributions ? (
-        <VirtualAttributionCatalogDialog
-          open={attributionCatalogOpen}
-          onOpenChange={setAttributionCatalogOpen}
-          onCatalogChange={(items) => {
-            setVirtualAttributionOptions(items);
-            setVirtualAttributionsById(Object.fromEntries(items.map((item) => [item.id, item])));
-          }}
-        />
-      ) : null}
     </Page>
   );
 }

@@ -17,9 +17,11 @@ import { SaveBar } from '@/pages/teach/settings-kit';
 import { useChapterQuery } from './chapter-query';
 import {
   readCourseExam,
+  readCourseMindmapWorkspace,
   type ChapterDraft,
   type CourseExamBinding,
   type CourseFile,
+  type CourseMindmapWorkspace,
   type CourseRecord,
   type GroupRefView,
 } from './types';
@@ -116,14 +118,9 @@ function readFiles(value: unknown): CourseFile[] {
   });
 }
 
-function readMindmaps(value: unknown): CourseEditorPageData['mindmaps'] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) invalid('mindmaps');
-  return value.map((map, index) => {
-    const path = `mindmaps[${index}]`;
-    if (!isRecord(map) || map.visibility !== 'public') invalid(path);
-    return { _id: readString(map._id, path), title: readString(map.title, path), visibility: 'public' };
-  });
+function readMindmapWorkspace(value: unknown): CourseMindmapWorkspace | undefined {
+  if (value === undefined || value === null) return undefined;
+  return readCourseMindmapWorkspace(value);
 }
 
 function readUser(value: unknown, path: string): DomainUserOption {
@@ -176,22 +173,13 @@ function readCourse(value: unknown): CourseRecord {
   return course;
 }
 
-function readOwnedMindmap(value: unknown): CourseEditorPageData['courseOwnedMindmap'] {
-  if (value === undefined) return undefined;
-  if (!isRecord(value)) invalid('courseOwnedMindmap');
-  return {
-    _id: readString(value._id, 'courseOwnedMindmap._id'),
-    title: readString(value.title, 'courseOwnedMindmap.title'),
-    updatedAt: readString(value.updatedAt, 'courseOwnedMindmap.updatedAt'),
-  };
-}
-
 function parseCourseEditor(data: unknown): CourseEditorPageData {
   if (!isRecord(data) || data.page_name !== 'course_edit') invalid('page_name');
   const chapters = data.chapters;
   if (chapters !== undefined && typeof chapters !== 'string') invalid('chapters');
   const expectedOwner = data.expectedOwner;
   if (expectedOwner !== undefined && (typeof expectedOwner !== 'number' || !Number.isSafeInteger(expectedOwner))) invalid('expectedOwner');
+  const mindmapWorkspace = readMindmapWorkspace(data.mindmapWorkspace);
   return {
     page_name: 'course_edit',
     tdoc: readCourse(data.tdoc),
@@ -210,8 +198,7 @@ function parseCourseEditor(data: unknown): CourseEditorPageData {
       ? { maintainerUsers: data.maintainerUsers.map((user, index) => readUser(user, `maintainerUsers[${index}]`)) }
       : {}),
     files: readFiles(data.files),
-    mindmaps: readMindmaps(data.mindmaps),
-    ...(readOwnedMindmap(data.courseOwnedMindmap) ? { courseOwnedMindmap: readOwnedMindmap(data.courseOwnedMindmap) } : {}),
+    ...(mindmapWorkspace ? { mindmapWorkspace } : {}),
     courseExamContest: data.courseExamContest,
   };
 }
@@ -334,6 +321,9 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
   const [examRevision, setExamRevision] = useState(0);
   const [removalExam, setRemovalExam] = useState<CourseExamBinding | null>(null);
   const [mindmapHost, setMindmapHost] = useState<HTMLDivElement | null>(null);
+  const [liveMindmapWorkspace, setLiveMindmapWorkspace] = useState<CourseMindmapWorkspace | undefined>(
+    data.mindmapWorkspace,
+  );
   const savingRef = useRef(false);
   const revisionRef = useRef(0);
   const formRef = useRef<HTMLFormElement>(null);
@@ -378,6 +368,11 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
     },
     [markDirty],
   );
+
+  const syncServerChapters = useCallback((next: ChapterDraft[]) => {
+    if (next.length === 0) return;
+    setChapters(next);
+  }, []);
 
   const replaceChapter = useCallback(
     (next: ChapterDraft) => {
@@ -576,10 +571,18 @@ function CourseEditor({ data }: { data: CourseEditorPageData }) {
           onDirty={markDirty}
           active={tab === 'mindmap'}
           onChaptersReplaced={replaceChapters}
+          onChaptersSynced={syncServerChapters}
+          onWorkspaceChange={setLiveMindmapWorkspace}
           onOpenChapter={openMindmapChapter}
           editorHost={mindmapHost}
         />
-        <CourseSettingsTab data={data} dirty={dirty} onDirty={markDirty} active={tab === 'settings'} />
+        <CourseSettingsTab
+          data={data}
+          mindmapWorkspace={liveMindmapWorkspace}
+          dirty={dirty}
+          onDirty={markDirty}
+          active={tab === 'settings'}
+        />
       </form>
       {/* Outline buttons omit type. This host is outside the form so they cannot submit the course. */}
       <div ref={setMindmapHost} hidden={!mindmapLayout} className={mindmapLayout ? 'contents' : undefined} />

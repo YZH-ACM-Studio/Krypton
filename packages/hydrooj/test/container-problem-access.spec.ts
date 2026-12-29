@@ -13,33 +13,41 @@ const courseGroupA = new ObjectId();
 const courseGroupB = new ObjectId();
 let boundGroupIds: ObjectId[] = [];
 let boundGroupError: Error | null = null;
-let publicMindmaps: any[] = [];
-const publicMindmapSnapshots = new Map<string, any>();
-let courseOwnedMap: any = null;
-let courseOwnedSnapshot: any = null;
-const courseOwnedCalls: any[] = [];
-interface CourseNodeFixture {
-    id: string;
+interface V3MapFixture {
+    _id: ObjectId;
+    kind: 'public' | 'teacher';
     title: string;
+    description?: string;
+    rootNodeId: ObjectId;
+    layoutDirection: 'RIGHT' | 'DOWN';
     order: number;
-    visibility: 'public' | 'hidden';
-    ownerUids: number[];
+    publicVisibility?: 'draft' | 'teachers_only' | 'public';
+    ownerUid?: number | null;
+    domainId?: string;
+    sourcePublicMapId?: ObjectId | null;
+    sourcePublicMapSyncedAt?: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
 }
-interface SubtreeNodeFixture {
-    id: string;
-    courseId: string;
-    parentId: string;
-    title: string;
+interface V3NodeFixture {
+    _id: ObjectId;
+    mapId: ObjectId;
+    parentId: ObjectId | null;
+    topic: string;
+    description?: string;
     order: number;
-    problemIds: string[];
+    tags: string[];
+    problemDocIds?: number[];
+    sourcePublicNodeId?: ObjectId | null;
+    createdAt: Date;
+    updatedAt: Date;
 }
-let courseNodeRows: CourseNodeFixture[] = [];
-let subtreeRows: SubtreeNodeFixture[] = [];
+const v3Maps = new Map<string, V3MapFixture>();
+const v3NodesByMap = new Map<string, V3NodeFixture[]>();
+const mindmapDeleteCalls: string[] = [];
 let editFailuresRemaining = 0;
-let restoreOwnedMapOnCourseDelete: any = null;
-let hideOwnedMapReads = 0;
-let clobberMindmapAfterWrite: any = null;
 let mindmapAfterRead: any = null;
+let clobberMindmapAfterWrite: any = null;
 class CourseGroupDirectory extends InMemoryStudentDirectory {
     async findStudentByUserId(domainId: string, userId: number) {
         if (boundGroupError) throw boundGroupError;
@@ -48,117 +56,101 @@ class CourseGroupDirectory extends InMemoryStudentDirectory {
 }
 registerStudentDirectory(new CourseGroupDirectory());
 (global as any).Hydro.model.mindmap = {
-    async getPublicMap(id: unknown) {
-        return publicMindmaps.find((map) => String(map._id) === String(id)) || null;
+    async getMindmapById(id: unknown) {
+        return v3Maps.get(String(id)) || null;
     },
-    async getPublicSnapshot(id: unknown) {
-        calls.mindmapSnapshots.push(String(id));
-        return publicMindmapSnapshots.get(String(id)) || null;
+    async getPublicMindmap(id: unknown) {
+        const found = v3Maps.get(String(id));
+        return found?.kind === 'public' ? found : null;
     },
-    async listPublicMaps() {
-        return publicMindmaps;
+    async listAllNodes(mapId: unknown) {
+        calls.mindmapSnapshots.push(String(mapId));
+        return [...(v3NodesByMap.get(String(mapId)) || [])];
     },
-    async getCourseOwnedMap(domainId: string, courseId: unknown) {
-        if (hideOwnedMapReads > 0) {
-            hideOwnedMapReads -= 1;
-            return null;
-        }
-        if (!courseOwnedMap || courseOwnedMap.ownerDomainId !== domainId || String(courseOwnedMap.ownerCourseId) !== String(courseId)) return null;
-        return courseOwnedMap;
+    async listPublicMindmaps(opts?: { visibilities?: ReadonlyArray<string> }) {
+        const vis = opts?.visibilities;
+        return [...v3Maps.values()]
+            .filter((m) => m.kind === 'public' && (!vis || vis.includes(m.publicVisibility || 'public')))
+            .sort((left, right) => left.order - right.order || left._id.toHexString().localeCompare(right._id.toHexString()));
     },
-    async getCourseOwnedSnapshot() {
-        return courseOwnedSnapshot;
+    async listTeacherMindmaps(input: { domainId: string; actor: { _id: number } }) {
+        return [...v3Maps.values()]
+            .filter((m) => m.kind === 'teacher' && m.domainId === input.domainId && m.ownerUid === input.actor._id)
+            .sort((left, right) => right.updatedAt.getTime() - left.updatedAt.getTime());
     },
-    async createCourseOwnedMap(input: any) {
-        courseOwnedCalls.push(['create', input]);
-        const created = {
-            _id: new ObjectId(),
-            title: String(input?.title || ''),
-            visibility: 'hidden',
-            layoutDirection: 'RIGHT',
-            ownerDomainId: input?.domainId,
-            ownerCourseId: input?.courseId,
-            createdAt: NOW,
-            updatedAt: NOW,
-        };
-        courseOwnedMap = created;
-        return created;
+    canBindMindmapToCourse(
+        actor: { _id: number },
+        map: V3MapFixture | null | undefined,
+        domainId: string,
+        options?: { currentBoundMapId?: string | null },
+    ) {
+        if (!map) return false;
+        if (map.kind === 'public') return map.publicVisibility === 'public' || map.publicVisibility === 'teachers_only';
+        if (map.domainId !== domainId) return false;
+        if (map.ownerUid === actor._id) return true;
+        return Boolean(options?.currentBoundMapId && options.currentBoundMapId === map._id.toHexString());
     },
-    async updateCourseOwnedMap(input: unknown) {
-        courseOwnedCalls.push(['update', input]);
-        return courseOwnedMap;
+    canEditTeacherMindmap(actor: { _id: number }, map: V3MapFixture | null | undefined, domainId: string) {
+        return Boolean(map && map.kind === 'teacher' && map.domainId === domainId && map.ownerUid === actor._id);
     },
-    async deleteCourseOwnedMap(input: unknown) {
-        courseOwnedCalls.push(['delete', input]);
-        calls.sequence.push('map-delete');
-        const removed = courseOwnedMap;
-        courseOwnedMap = null;
-        return removed;
+    canForkPublicMindmap(_actor: unknown, map: V3MapFixture | null | undefined) {
+        return Boolean(map && map.kind === 'public' && (map.publicVisibility === 'public' || map.publicVisibility === 'teachers_only'));
     },
-    async createCourseOwnedNode(input: unknown) {
-        courseOwnedCalls.push(['create-node', input]);
-        return null;
+    canCloneTeacherMindmap(
+        actor: { _id: number },
+        map: V3MapFixture | null | undefined,
+        domainId: string,
+        options?: { boundToManagedCourse?: boolean },
+    ) {
+        if (!map || map.kind !== 'teacher' || map.domainId !== domainId) return false;
+        return map.ownerUid === actor._id || options?.boundToManagedCourse === true;
     },
-    async updateCourseOwnedNode(input: unknown) {
-        courseOwnedCalls.push(['update-node', input]);
-        return null;
+    canGenerateCourseChaptersFromMindmap(
+        actor: { _id: number },
+        map: V3MapFixture | null | undefined,
+        domainId: string,
+        options?: { isCourseManager?: boolean },
+    ) {
+        if (!map) return false;
+        if (map.kind === 'public') return map.publicVisibility === 'public' || map.publicVisibility === 'teachers_only';
+        return map.domainId === domainId && (map.ownerUid === actor._id || options?.isCourseManager === true);
     },
-    async moveCourseOwnedNode(input: unknown) {
-        courseOwnedCalls.push(['move-node', input]);
-        return null;
-    },
-    async deleteCourseOwnedNode(input: unknown) {
-        courseOwnedCalls.push(['delete-node', input]);
-    },
-    async listCourseNodes() {
-        return courseNodeRows
-            .map((row) => ({
-                id: row.id,
-                title: row.title,
-                order: row.order,
-                visibility: row.visibility,
-                ownerUids: row.ownerUids,
-            }))
-            .sort((left, right) => left.order - right.order || left.id.localeCompare(right.id));
-    },
-    async courseNodeOf(nodeId: unknown) {
-        const id = String(nodeId || '');
-        const course = courseNodeRows.find((row) => row.id === id);
-        if (course) return { id: course.id, title: course.title, ownerUids: course.ownerUids };
-        const child = subtreeRows.find((row) => row.id === id);
-        const owner = child && courseNodeRows.find((row) => row.id === child.courseId);
-        return owner ? { id: owner.id, title: owner.title, ownerUids: owner.ownerUids } : null;
-    },
-    canEditCourseSubtree(actor: { _id: number; hasPriv: (priv: number) => boolean }, course: CourseNodeFixture) {
-        return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || course.ownerUids.includes(actor._id);
-    },
-    async getMergedMap() {
+    async getMindmapSourceForCourse(input: { domainId: string; mapId: ObjectId | string }) {
+        const mapIdHex = String(input.mapId);
+        calls.mindmapSnapshots.push(mapIdHex);
+        const map = v3Maps.get(mapIdHex);
+        if (!map) return null;
+        if (map.kind === 'teacher' && map.domainId !== input.domainId) return null;
+        const rootHex = map.rootNodeId.toHexString();
+        const rawNodes = v3NodesByMap.get(mapIdHex) || [];
+        const rootNode = rawNodes.find((n) => n._id.toHexString() === rootHex);
         return {
-            _id: '64b0000000000000000000aa',
-            rootNodeId: '64b000000000000000000030',
-            visibility: 'public',
-            title: '全站知识导图',
+            kind: map.kind,
+            mapId: map._id.toHexString(),
+            title: map.title,
+            rootNodeId: rootHex,
+            ...(map.kind === 'public' ? { publicVisibility: map.publicVisibility } : {}),
+            ...(map.kind === 'teacher' ? { rootProblemDocIds: [...(rootNode?.problemDocIds || [])] } : {}),
+            nodes: rawNodes
+                .filter((n) => n._id.toHexString() !== rootHex)
+                .sort((left, right) => left.order - right.order || left._id.toHexString().localeCompare(right._id.toHexString()))
+                .map((n) => ({
+                    id: n._id.toHexString(),
+                    parentId: !n.parentId || n.parentId.toHexString() === rootHex ? null : n.parentId.toHexString(),
+                    title: n.topic,
+                    order: n.order,
+                    ...(n.description !== undefined ? { description: n.description } : {}),
+                    ...(map.kind === 'teacher' ? { problemDocIds: [...(n.problemDocIds || [])] } : {}),
+                })),
         };
     },
-    async listTeachKnowledgeSources() {
-        return courseNodeRows.map((course) => ({
-            courseId: course.id,
-            title: course.title,
-            hidden: course.visibility === 'hidden',
-            mapId: '64b0000000000000000000aa',
-            rootNodeId: course.id,
-            pinnedDocIds: [],
-            nodes: subtreeRows
-                .filter((row) => row.courseId === course.id)
-                .sort((left, right) => left.order - right.order || left.id.localeCompare(right.id))
-                .map((row) => ({
-                    id: row.id,
-                    parentId: row.parentId === course.id ? null : row.parentId,
-                    title: row.title,
-                    order: row.order,
-                    pinnedDocIds: row.problemIds.map(Number),
-                })),
-        }));
+    async deleteTeacherMindmap(input: { mapId: ObjectId | string }) {
+        mindmapDeleteCalls.push(String(input.mapId));
+        v3Maps.delete(String(input.mapId));
+        v3NodesByMap.delete(String(input.mapId));
+    },
+    remapCourseDagMindmapNodeIds(dag: any[]) {
+        return { dag, remappedCount: 0 };
     },
 };
 
@@ -433,7 +425,6 @@ const trainingStub = {
     async del(...args: any[]) {
         calls.trainingDeletes.push(args);
         calls.sequence.push('course-delete');
-        if (restoreOwnedMapOnCourseDelete) courseOwnedMap = restoreOwnedMapOnCourseDelete;
     },
     async setStatus(...args: any[]) {
         calls.trainingStatusWrites.push(args);
@@ -801,8 +792,6 @@ beforeEach(() => {
     calls.sequence.length = 0;
     calls.mindmapCas.length = 0;
     editFailuresRemaining = 0;
-    restoreOwnedMapOnCourseDelete = null;
-    hideOwnedMapReads = 0;
     clobberMindmapAfterWrite = null;
     mindmapAfterRead = null;
     usersById = {};
@@ -818,40 +807,90 @@ beforeEach(() => {
     contextualDoneByScope = new Map();
     boundGroupIds = [];
     boundGroupError = null;
-    publicMindmaps = [];
-    publicMindmapSnapshots.clear();
-    courseOwnedMap = null;
-    courseOwnedSnapshot = null;
-    courseOwnedCalls.length = 0;
-    courseNodeRows = [];
-    subtreeRows = [];
+    v3Maps.clear();
+    v3NodesByMap.clear();
+    mindmapDeleteCalls.length = 0;
 });
 
 const MAP_A = '64b000000000000000000001';
 const ROOT_A = '64b000000000000000000011';
 const NOW = new Date('2026-07-20T12:00:00.000Z');
 
-function publicMap(id = MAP_A) {
-    return {
-        _id: id,
-        title: id === MAP_A ? '算法' : '面向对象',
-        rootNodeId: id === MAP_A ? ROOT_A : '64b000000000000000000021',
-        visibility: 'public',
-        layoutDirection: 'RIGHT',
-        createdAt: NOW,
-        updatedAt: NOW,
-    };
+function seedV3Map(map: V3MapFixture, nodes: V3NodeFixture[]) {
+    v3Maps.set(map._id.toHexString(), map);
+    v3NodesByMap.set(map._id.toHexString(), nodes);
 }
 
 describe('P3.20 course mindmap binding and projection', () => {
-    const COURSE_NODE = '64b000000000000000000031';
-    const OTHER_COURSE = '64b000000000000000000032';
+    const PUBLIC_MAP = '64b000000000000000000031';
+    const PUBLIC_ROOT = '64b000000000000000000030';
+    const OTHER_PUBLIC_MAP = '64b000000000000000000032';
+    const OTHER_PUBLIC_ROOT = '64b000000000000000000033';
+    const DRAFT_MAP = '64b000000000000000000034';
+    const DRAFT_ROOT = '64b000000000000000000035';
+    const TEACHER_MAP = '64b000000000000000000036';
+    const TEACHER_ROOT = '64b000000000000000000037';
+    const OTHER_TEACHER_MAP = '64b000000000000000000038';
+    const OTHER_TEACHER_ROOT = '64b000000000000000000039';
     const NODE_ARRAY = '64b000000000000000000041';
     const NODE_LOOP = '64b000000000000000000042';
     const NODE_WHILE = '64b000000000000000000043';
     const NODE_OTHER = '64b000000000000000000044';
+    const TEACHER_NODE = '64b000000000000000000045';
     const PROBLEM_SET = '64b0000000000000000000c1';
-    const MERGED_ROOT = '64b000000000000000000030';
+
+    function makePublicMap(id: string, rootId: string, title: string, visibility: 'public' | 'teachers_only' | 'draft', order: number): V3MapFixture {
+        return {
+            _id: new ObjectId(id),
+            kind: 'public',
+            title,
+            rootNodeId: new ObjectId(rootId),
+            layoutDirection: 'RIGHT',
+            order,
+            publicVisibility: visibility,
+            ownerUid: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+        };
+    }
+
+    function makeTeacherMap(id: string, rootId: string, title: string, ownerUid: number): V3MapFixture {
+        return {
+            _id: new ObjectId(id),
+            kind: 'teacher',
+            title,
+            rootNodeId: new ObjectId(rootId),
+            layoutDirection: 'RIGHT',
+            order: 0,
+            domainId: 'system',
+            ownerUid,
+            sourcePublicMapId: null,
+            sourcePublicMapSyncedAt: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+        };
+    }
+
+    function makeNode(
+        id: string,
+        mapId: string,
+        parentId: string | null,
+        topic: string,
+        order: number,
+        problemDocIds?: number[],
+    ): V3NodeFixture {
+        return {
+            _id: new ObjectId(id),
+            mapId: new ObjectId(mapId),
+            parentId: parentId ? new ObjectId(parentId) : null,
+            topic,
+            order,
+            tags: [],
+            ...(problemDocIds !== undefined ? { problemDocIds } : {}),
+            createdAt: NOW,
+            updatedAt: NOW,
+        };
+    }
 
     function chaptersJson() {
         return JSON.stringify([{ _id: 1, title: '第一章', pids: [], tids: [] }]);
@@ -870,7 +909,6 @@ describe('P3.20 course mindmap binding and projection', () => {
 
     function bindCourseUrls(handler: { url: (name: string, args?: Record<string, unknown>) => string }) {
         handler.url = (name: string, args: Record<string, unknown> = {}) => {
-            if (name === 'mindmap_course_edit') return `/mindmap/${String(args.nodeId || '')}/edit`;
             if (name === 'course_edit') {
                 const query = args.query as { tab?: string } | undefined;
                 const suffix = query?.tab ? `?tab=${query.tab}` : '';
@@ -892,8 +930,10 @@ describe('P3.20 course mindmap binding and projection', () => {
         };
     }
 
-    it('does not load a bound course node during the ordinary chapter view', async () => {
-        courseNodeRows = [{ id: COURSE_NODE, title: '程序设计', order: 0, visibility: 'hidden', ownerUids: [] }];
+    it('does not load a bound mindmap during the ordinary chapter view', async () => {
+        seedV3Map(makePublicMap(PUBLIC_MAP, PUBLIC_ROOT, '程序设计', 'teachers_only', 0), [
+            makeNode(PUBLIC_ROOT, PUBLIC_MAP, null, '程序设计', 0),
+        ]);
         currentContainer = {
             domainId: 'system',
             docId: 'course',
@@ -903,7 +943,7 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
+            mindmapId: new ObjectId(PUBLIC_MAP),
             dag: [],
         };
         const handler = makeHandler(courseRoutes.course_detail);
@@ -933,13 +973,17 @@ describe('P3.20 course mindmap binding and projection', () => {
         expect(handler.response.body.chapters.map((chapter: { pids: number[] }) => chapter.pids)).to.deep.equal([[]]);
     });
 
-    it('writes a course node id and rejects an ordinary knowledge node', async () => {
-        courseNodeRows = [
-            { id: COURSE_NODE, title: '程序设计', order: 1, visibility: 'hidden', ownerUids: [42] },
-        ];
-        subtreeRows = [
-            { id: NODE_ARRAY, courseId: COURSE_NODE, parentId: COURSE_NODE, title: '数组', order: 0, problemIds: [] },
-        ];
+    it('writes a published public or own teacher mindmapId and rejects draft, other-teacher, or ordinary node ids', async () => {
+        seedV3Map(makePublicMap(PUBLIC_MAP, PUBLIC_ROOT, '程序设计', 'teachers_only', 1), [
+            makeNode(PUBLIC_ROOT, PUBLIC_MAP, null, '程序设计', 0),
+            makeNode(NODE_ARRAY, PUBLIC_MAP, PUBLIC_ROOT, '数组', 0),
+        ]);
+        seedV3Map(makePublicMap(DRAFT_MAP, DRAFT_ROOT, '草稿导图', 'draft', 2), [
+            makeNode(DRAFT_ROOT, DRAFT_MAP, null, '草稿导图', 0),
+        ]);
+        seedV3Map(makeTeacherMap(OTHER_TEACHER_MAP, OTHER_TEACHER_ROOT, '他人导图', 99), [
+            makeNode(OTHER_TEACHER_ROOT, OTHER_TEACHER_MAP, null, '他人导图', 0, []),
+        ]);
         const courseId = new ObjectId();
         currentContainer = {
             docId: courseId,
@@ -953,20 +997,27 @@ describe('P3.20 course mindmap binding and projection', () => {
         };
         const editor = makeHandler(courseRoutes.course_edit);
         editor.tdoc = currentContainer;
-        const written = await captureFailure(() => editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], COURSE_NODE));
+        const written = await captureFailure(() => editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], PUBLIC_MAP));
         expect(written).to.equal(null);
-        expect(calls.edit.at(-1)[2].knowledgeCourseNodeId.toHexString()).to.equal(COURSE_NODE);
-        expect(Object.hasOwn(calls.edit.at(-1)[2], 'mindmapId')).to.equal(false);
+        expect(calls.edit.at(-1)[2].mindmapId.toHexString()).to.equal(PUBLIC_MAP);
+        expect(calls.edit.at(-1)[3].knowledgeCourseNodeId).to.equal(1);
 
         calls.edit.length = 0;
-        const rejected = await captureFailure(() => editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], NODE_ARRAY));
-        expect(rejected?.name).to.equal('ValidationError');
-        expect(String(rejected?.message).includes('只能绑定课程节点')).to.equal(true);
+        const nodeRejected = await captureFailure(() => editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], NODE_ARRAY));
+        expect(nodeRejected?.name).to.equal('ValidationError');
+        expect(String(nodeRejected?.message).includes('只能绑定已发布的公共导图或本人的教师导图')).to.equal(true);
         expect(calls.edit).to.have.length(0);
 
-        const rootRejected = await captureFailure(() => editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], MERGED_ROOT));
-        expect(rootRejected?.name).to.equal('ValidationError');
-        expect(String(rootRejected?.message).includes('只能绑定课程节点')).to.equal(true);
+        const draftRejected = await captureFailure(() => editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], DRAFT_MAP));
+        expect(draftRejected?.name).to.equal('ValidationError');
+        expect(String(draftRejected?.message).includes('只能绑定已发布的公共导图或本人的教师导图')).to.equal(true);
+        expect(calls.edit).to.have.length(0);
+
+        const otherTeacherRejected = await captureFailure(() =>
+            editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], OTHER_TEACHER_MAP),
+        );
+        expect(otherTeacherRejected?.name).to.equal('ValidationError');
+        expect(calls.edit).to.have.length(0);
     });
 
     it('clears the binding when the saved value is empty', async () => {
@@ -979,23 +1030,24 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
+            mindmapId: new ObjectId(PUBLIC_MAP),
             dag: [{ _id: 1, title: '第一章', requireNids: [], pids: [], tids: [] }],
         };
         const editor = makeHandler(courseRoutes.course_edit);
         editor.tdoc = currentContainer;
         await editor.post('system', courseId, 'Course', '', chaptersJson(), '', '', [], '');
+        expect(calls.edit.at(-1)[3].mindmapId).to.equal(1);
         expect(calls.edit.at(-1)[3].knowledgeCourseNodeId).to.equal(1);
-        expect(Object.hasOwn(calls.edit.at(-1)[2], 'knowledgeCourseNodeId')).to.equal(false);
+        expect(Object.hasOwn(calls.edit.at(-1)[2], 'mindmapId')).to.equal(false);
     });
 
-    it('generates chapters from the bound subtree and rejects an unbound course', async () => {
-        courseNodeRows = [{ id: COURSE_NODE, title: '程序设计', order: 0, visibility: 'hidden', ownerUids: [42] }];
-        subtreeRows = [
-            { id: NODE_ARRAY, courseId: COURSE_NODE, parentId: COURSE_NODE, title: '数组', order: 0, problemIds: [] },
-            { id: NODE_LOOP, courseId: COURSE_NODE, parentId: COURSE_NODE, title: '循环', order: 1, problemIds: [] },
-            { id: NODE_WHILE, courseId: COURSE_NODE, parentId: NODE_LOOP, title: 'while', order: 0, problemIds: [] },
-        ];
+    it('generates chapters from the bound mindmap and rejects an unbound course', async () => {
+        seedV3Map(makePublicMap(PUBLIC_MAP, PUBLIC_ROOT, '程序设计', 'teachers_only', 0), [
+            makeNode(PUBLIC_ROOT, PUBLIC_MAP, null, '程序设计', 0),
+            makeNode(NODE_ARRAY, PUBLIC_MAP, PUBLIC_ROOT, '数组', 0),
+            makeNode(NODE_LOOP, PUBLIC_MAP, PUBLIC_ROOT, '循环', 1),
+            makeNode(NODE_WHILE, PUBLIC_MAP, NODE_LOOP, 'while', 0),
+        ]);
         const courseId = new ObjectId();
         currentContainer = {
             docId: courseId,
@@ -1011,10 +1063,10 @@ describe('P3.20 course mindmap binding and projection', () => {
         editor.tdoc = currentContainer;
         const missing = await captureFailure(() => editor.postGenerateChapters('system', courseId));
         expect(missing?.name).to.equal('ValidationError');
-        expect(String(missing?.message).includes('先绑定课程节点')).to.equal(true);
+        expect(String(missing?.message).includes('先绑定知识导图')).to.equal(true);
         expect(calls.edit).to.have.length(0);
 
-        currentContainer = { ...currentContainer, knowledgeCourseNodeId: new ObjectId(COURSE_NODE) };
+        currentContainer = { ...currentContainer, mindmapId: new ObjectId(PUBLIC_MAP) };
         editor.tdoc = currentContainer;
         const error = await captureFailure(() => editor.postGenerateChapters('system', courseId));
         expect(error).to.equal(null);
@@ -1023,15 +1075,15 @@ describe('P3.20 course mindmap binding and projection', () => {
         expect(dag[1].sections.map((section: { title: string }) => section.title)).to.deep.equal(['while']);
     });
 
-    it('shows chapter problems on the bound subtree and hides another course', async () => {
-        courseNodeRows = [
-            { id: COURSE_NODE, title: '程序设计', order: 0, visibility: 'hidden', ownerUids: [] },
-            { id: OTHER_COURSE, title: '操作系统', order: 1, visibility: 'public', ownerUids: [] },
-        ];
-        subtreeRows = [
-            { id: NODE_ARRAY, courseId: COURSE_NODE, parentId: COURSE_NODE, title: '数组', order: 0, problemIds: ['12'] },
-            { id: NODE_OTHER, courseId: OTHER_COURSE, parentId: OTHER_COURSE, title: '进程', order: 0, problemIds: [] },
-        ];
+    it('shows chapter problems on the bound mindmap and hides hidden or other-map problems', async () => {
+        seedV3Map(makePublicMap(PUBLIC_MAP, PUBLIC_ROOT, '程序设计', 'teachers_only', 0), [
+            makeNode(PUBLIC_ROOT, PUBLIC_MAP, null, '程序设计', 0),
+            makeNode(NODE_ARRAY, PUBLIC_MAP, PUBLIC_ROOT, '数组', 0),
+        ]);
+        seedV3Map(makePublicMap(OTHER_PUBLIC_MAP, OTHER_PUBLIC_ROOT, '操作系统', 'public', 1), [
+            makeNode(OTHER_PUBLIC_ROOT, OTHER_PUBLIC_MAP, null, '操作系统', 0),
+            makeNode(NODE_OTHER, OTHER_PUBLIC_MAP, OTHER_PUBLIC_ROOT, '进程', 0),
+        ]);
         trainingRows = [{
             domainId: 'system',
             docId: PROBLEM_SET,
@@ -1039,9 +1091,9 @@ describe('P3.20 course mindmap binding and projection', () => {
             dag: [{ _id: 1, title: '阶段', pids: [21] }],
         }];
         problemDocs.set(11, problem(11, '数组题', { knowledgeNodeIds: [new ObjectId(NODE_ARRAY)] }));
-        problemDocs.set(12, problem(12, '收录题'));
+        problemDocs.set(12, problem(12, '未挂载题'));
         problemDocs.set(13, problem(13, '隐藏题', { hidden: true, knowledgeNodeIds: [new ObjectId(NODE_ARRAY)] }));
-        problemDocs.set(14, problem(14, '别的课', { knowledgeNodeIds: [new ObjectId(NODE_OTHER)] }));
+        problemDocs.set(14, problem(14, '别的图', { knowledgeNodeIds: [new ObjectId(NODE_OTHER)] }));
         problemDocs.set(15, problem(15, '托管知识点', { managedAuthoring: { selectedMindmapNodeIds: [new ObjectId(NODE_ARRAY)] } }));
         problemDocs.set(21, problem(21, '题集题', { knowledgeNodeIds: [new ObjectId(NODE_ARRAY)] }));
         currentContainer = {
@@ -1053,7 +1105,7 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
+            mindmapId: new ObjectId(PUBLIC_MAP),
             dag: [{
                 _id: 1,
                 title: '第一章',
@@ -1066,7 +1118,18 @@ describe('P3.20 course mindmap binding and projection', () => {
         const viewed = await captureFailure(() => handler.get('forged-domain', 'course', 'mindmap'));
         expect(viewed).to.equal(null);
         const problems = handler.response.body.courseMindmap?.problems || [];
-        expect(problems.map((item: { docId: number }) => item.docId).sort((left: number, right: number) => left - right)).to.deep.equal([11, 12, 15, 21]);
+        expect(problems.map((item: { docId: number }) => item.docId).sort((left: number, right: number) => left - right)).to.deep.equal([11, 15, 21]);
+
+        // Bound teacher map projects explicit problemDocIds pointers while still hiding hidden problems from non-managers
+        seedV3Map(makeTeacherMap(TEACHER_MAP, TEACHER_ROOT, '教师导图', 7), [
+            makeNode(TEACHER_ROOT, TEACHER_MAP, null, '教师导图', 0, []),
+            makeNode(TEACHER_NODE, TEACHER_MAP, TEACHER_ROOT, '数组专题', 0, [12, 13]),
+        ]);
+        currentContainer = { ...currentContainer, mindmapId: new ObjectId(TEACHER_MAP) };
+        const teacherViewErr = await captureFailure(() => handler.get('forged-domain', 'course', 'mindmap'));
+        expect(teacherViewErr).to.equal(null);
+        const teacherProblems = handler.response.body.courseMindmap?.problems || [];
+        expect(teacherProblems.map((item: { docId: number }) => item.docId)).to.deep.equal([12]);
     });
 
     it('reports create_mindmap and delete_mindmap as missing operations', () => {
@@ -1079,11 +1142,16 @@ describe('P3.20 course mindmap binding and projection', () => {
         });
     });
 
-    it('publishes course nodes and the bound node on the editor', async () => {
-        courseNodeRows = [
-            { id: OTHER_COURSE, title: '操作系统', order: 0, visibility: 'public', ownerUids: [] },
-            { id: COURSE_NODE, title: '程序设计', order: 1, visibility: 'hidden', ownerUids: [42] },
-        ];
+    it('publishes mindmapWorkspace with available maps and capabilities on the editor', async () => {
+        seedV3Map(makePublicMap(OTHER_PUBLIC_MAP, OTHER_PUBLIC_ROOT, '操作系统', 'public', 0), [
+            makeNode(OTHER_PUBLIC_ROOT, OTHER_PUBLIC_MAP, null, '操作系统', 0),
+        ]);
+        seedV3Map(makePublicMap(PUBLIC_MAP, PUBLIC_ROOT, '程序设计', 'teachers_only', 1), [
+            makeNode(PUBLIC_ROOT, PUBLIC_MAP, null, '程序设计', 0),
+        ]);
+        seedV3Map(makeTeacherMap(TEACHER_MAP, TEACHER_ROOT, '我的导图', 42), [
+            makeNode(TEACHER_ROOT, TEACHER_MAP, null, '我的导图', 0, []),
+        ]);
         const courseId = new ObjectId();
         const course = {
             docId: courseId,
@@ -1093,35 +1161,40 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
+            mindmapId: new ObjectId(PUBLIC_MAP),
             dag: [],
         };
         currentContainer = course;
         const editor = makeHandler(courseRoutes.course_edit);
         editor.tdoc = course;
         await editor.get('system');
-        expect(editor.response.body.courseNodes).to.deep.equal([
-            { id: OTHER_COURSE, title: '操作系统', visibility: 'public', canEdit: false },
-            { id: COURSE_NODE, title: '程序设计', visibility: 'hidden', canEdit: true },
+        expect(editor.response.body.mindmapWorkspace.bindingState).to.equal('public_readonly');
+        expect(editor.response.body.mindmapWorkspace.boundMindmapId).to.equal(PUBLIC_MAP);
+        expect(editor.response.body.mindmapWorkspace.canEditStructure).to.equal(false);
+        expect(editor.response.body.mindmapWorkspace.canForkPublic).to.equal(true);
+        expect(editor.response.body.mindmapWorkspace.availablePublicMaps.map((m: { _id: string }) => m._id)).to.deep.equal([
+            OTHER_PUBLIC_MAP,
+            PUBLIC_MAP,
         ]);
-        expect(editor.response.body.boundCourseNode).to.deep.equal({ id: COURSE_NODE, title: '程序设计', canEdit: true });
-        expect(Object.hasOwn(editor.response.body, 'courseOwnedMindmap')).to.equal(false);
+        expect(editor.response.body.mindmapWorkspace.availableTeacherMaps.map((m: { _id: string }) => m._id)).to.deep.equal([TEACHER_MAP]);
 
-        const admin = makeHandler(courseRoutes.course_edit, makeUser({
-            hasPriv: (priv: number) => priv === PRIV.PRIV_USER_PROFILE || priv === PRIV.PRIV_EDIT_SYSTEM,
-        }));
-        admin.tdoc = course;
-        await admin.get('system');
-        expect(admin.response.body.courseNodes.map((node: { canEdit: boolean }) => node.canEdit)).to.deep.equal([true, true]);
+        const teacherOwned = makeHandler(courseRoutes.course_edit);
+        teacherOwned.tdoc = { ...course, mindmapId: new ObjectId(TEACHER_MAP) };
+        await teacherOwned.get('system');
+        expect(teacherOwned.response.body.mindmapWorkspace.bindingState).to.equal('teacher_owned');
+        expect(teacherOwned.response.body.mindmapWorkspace.canEditStructure).to.equal(true);
 
         const unbound = makeHandler(courseRoutes.course_edit);
-        unbound.tdoc = { ...course, knowledgeCourseNodeId: undefined };
+        unbound.tdoc = { ...course, mindmapId: undefined };
         await unbound.get('system');
-        expect(unbound.response.body.boundCourseNode).to.equal(null);
+        expect(unbound.response.body.mindmapWorkspace.bindingState).to.equal('unbound');
+        expect(unbound.response.body.mindmapWorkspace.boundMindmapId).to.equal(null);
     });
 
-    it('redirects the course mindmap route to the bound course node editor', async () => {
-        courseNodeRows = [{ id: COURSE_NODE, title: '程序设计', order: 0, visibility: 'hidden', ownerUids: [42] }];
+    it('redirects the course mindmap route to the course workbench mindmap tab', async () => {
+        seedV3Map(makePublicMap(PUBLIC_MAP, PUBLIC_ROOT, '程序设计', 'teachers_only', 0), [
+            makeNode(PUBLIC_ROOT, PUBLIC_MAP, null, '程序设计', 0),
+        ]);
         const courseId = new ObjectId();
         currentContainer = {
             docId: courseId,
@@ -1131,7 +1204,7 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
+            mindmapId: new ObjectId(PUBLIC_MAP),
             dag: [],
         };
         const bound = makeHandler(courseRoutes.course_mindmap_edit);
@@ -1139,9 +1212,9 @@ describe('P3.20 course mindmap binding and projection', () => {
         bindCourseUrls(bound);
         const boundError = await captureFailure(() => bound.get());
         expect(boundError).to.equal(null);
-        expect(bound.response.redirect).to.equal(`/mindmap/${COURSE_NODE}/edit`);
+        expect(bound.response.redirect).to.equal(`/course/${courseId.toHexString()}/edit?tab=mindmap`);
 
-        currentContainer = { ...currentContainer, knowledgeCourseNodeId: undefined };
+        currentContainer = { ...currentContainer, mindmapId: undefined };
         const unbound = makeHandler(courseRoutes.course_mindmap_edit);
         unbound.tdoc = currentContainer;
         bindCourseUrls(unbound);
@@ -1150,8 +1223,13 @@ describe('P3.20 course mindmap binding and projection', () => {
         expect(unbound.response.redirect).to.equal(`/course/${courseId.toHexString()}/edit?tab=mindmap`);
     });
 
-    it('does not copy the course node binding', async () => {
-        publicMindmaps = [publicMap()];
+    it('respects mindmapCopyMode and strips cross-teacher private mindmap on copy without copying legacy knowledgeCourseNodeId', async () => {
+        seedV3Map(makePublicMap(MAP_A, ROOT_A, '算法', 'public', 0), [
+            makeNode(ROOT_A, MAP_A, null, '算法', 0),
+        ]);
+        seedV3Map(makeTeacherMap(OTHER_TEACHER_MAP, OTHER_TEACHER_ROOT, '他人私有导图', 99), [
+            makeNode(OTHER_TEACHER_ROOT, OTHER_TEACHER_MAP, null, '他人私有导图', 0, []),
+        ]);
         const courseId = new ObjectId();
         const course = {
             docId: courseId,
@@ -1161,30 +1239,35 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            knowledgeCourseNodeId: new ObjectId(COURSE_NODE),
+            knowledgeCourseNodeId: new ObjectId(PUBLIC_MAP),
             mindmapId: new ObjectId(MAP_A),
             dag: [{ _id: 1, title: '第一章', requireNids: [], pids: [], tids: [] }],
         };
         currentContainer = course;
         const editor = makeHandler(courseRoutes.course_edit);
         editor.tdoc = course;
-        const error = await captureFailure(() => editor.postCopy('system', courseId));
-        expect(error).to.equal(null);
-        const extra = calls.add.at(-1)[7];
-        expect(extra.knowledgeCourseNodeId).to.equal(undefined);
-        expect(extra.mindmapId).to.equal(undefined);
+        const keepErr = await captureFailure(() => editor.postCopy('system', courseId));
+        expect(keepErr).to.equal(null);
+        expect(calls.add.at(-1)[7].knowledgeCourseNodeId).to.equal(undefined);
+        expect(calls.add.at(-1)[7].mindmapId.toHexString()).to.equal(MAP_A);
+
+        const stripErr = await captureFailure(() => editor.postCopy('system', courseId, 'none'));
+        expect(stripErr).to.equal(null);
+        expect(calls.add.at(-1)[7].mindmapId).to.equal(undefined);
+
+        const crossTeacherCourse = { ...course, mindmapId: new ObjectId(OTHER_TEACHER_MAP) };
+        currentContainer = crossTeacherCourse;
+        editor.tdoc = crossTeacherCourse;
+        const crossErr = await captureFailure(() => editor.postCopy('system', courseId));
+        expect(crossErr).to.equal(null);
+        expect(calls.add.at(-1)[7].mindmapId).to.equal(undefined);
     });
 
     it('does not delete a mindmap when the course is deleted', async () => {
         const courseId = new ObjectId();
-        const ownedId = new ObjectId();
-        courseOwnedMap = {
-            _id: ownedId,
-            title: '旧导图',
-            ownerDomainId: 'system',
-            ownerCourseId: courseId,
-            updatedAt: NOW,
-        };
+        seedV3Map(makeTeacherMap(TEACHER_MAP, TEACHER_ROOT, '教师导图', 42), [
+            makeNode(TEACHER_ROOT, TEACHER_MAP, null, '教师导图', 0, []),
+        ]);
         currentContainer = {
             docId: courseId,
             kind: 'course',
@@ -1193,12 +1276,13 @@ describe('P3.20 course mindmap binding and projection', () => {
             content: '',
             description: '',
             courseGroupIds: [],
-            mindmapId: ownedId,
+            mindmapId: new ObjectId(TEACHER_MAP),
             dag: [],
         };
         const editor = makeHandler(courseRoutes.course_edit);
         await editor.postDelete('system', courseId);
-        expect(courseOwnedCalls.filter((call) => call[0] === 'delete')).to.have.length(0);
+        expect(v3Maps.has(TEACHER_MAP)).to.equal(true);
+        expect(mindmapDeleteCalls).to.have.length(0);
     });
 
     it('refuses mindmap edits from a teacher who cannot edit the course', async () => {
@@ -1216,7 +1300,7 @@ describe('P3.20 course mindmap binding and projection', () => {
         const mindmap = makeHandler(courseRoutes.course_mindmap_edit);
         const denied = await captureFailure(() => mindmap.prepare('system', courseId));
         expect(denied?.name).to.equal('PermissionError');
-        expect(courseOwnedCalls).to.deep.equal([]);
+        expect(mindmapDeleteCalls).to.deep.equal([]);
     });
 });
 

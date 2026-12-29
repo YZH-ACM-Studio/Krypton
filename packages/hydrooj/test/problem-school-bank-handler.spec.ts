@@ -112,6 +112,7 @@ interface BankCall {
     actor: unknown;
     docIds: unknown;
     shared: unknown;
+    options?: unknown;
 }
 
 interface TraceStep {
@@ -191,17 +192,41 @@ const problemFacade = {
 };
 
 const schoolBankFacade = {
-    async setProblemSchoolBank(domainId: string, actor: unknown, docIds: unknown, shared: unknown) {
+    async setProblemSchoolBank(domainId: string, actor: unknown, docIds: unknown, shared: unknown, options?: unknown) {
         trace.push({ kind: 'set', domainId: String(domainId), user: actor });
         bankCalls.push({
             domainId: String(domainId),
             actor,
             docIds: Array.isArray(docIds) ? [...docIds] : docIds,
             shared,
+            ...(options !== undefined ? { options } : {}),
         });
         if (bankError) throw bankError;
         return bankResult;
     },
+    async listPublishedPublicMindmapNodeOptionsForSchoolBank() {
+        return [
+            {
+                id: '677100000000000000000001',
+                mapId: '677000000000000000000001',
+                mapTitle: '算法导图',
+                publicVisibility: 'public',
+                ownerUid: null,
+                parentId: '677100000000000000000099',
+                title: '动态规划',
+                topic: '动态规划',
+                pathText: '算法导图 / 动态规划',
+                label: '算法导图 / 动态规划',
+                tags: ['动态规划'],
+                ownTags: ['动态规划'],
+                inheritedTags: ['动态规划'],
+                depth: 1,
+                order: 1,
+            },
+        ];
+    },
+    PublicMindmapNodeRequiredError: requireFromTest('../src/lib/teach-fields.ts').PublicMindmapNodeRequiredError,
+    toPublicMindmapNodeRequiredEnvelope: requireFromTest('../src/lib/teach-fields.ts').toPublicMindmapNodeRequiredEnvelope,
 };
 
 function esModule(methods: Record<string, unknown>): Record<string, unknown> {
@@ -323,7 +348,10 @@ async function loadHandler(): Promise<HandlerConstructor> {
     const route = found.find((item) => item.name === ROUTE_NAME);
     if (!route || typeof route.Handler !== 'function') throw new TypeError('missing export problem_school_bank');
     expect(route.path).to.equal(ROUTE_PATH);
-    expect(found.map((item) => `${item.name} ${item.path}`)).to.deep.equal([`${ROUTE_NAME} ${ROUTE_PATH}`]);
+    expect(found.map((item) => `${item.name} ${item.path}`)).to.deep.equal([
+        `${ROUTE_NAME} ${ROUTE_PATH}`,
+        'problem_school_bank_public_nodes /problem/school-bank/public-nodes',
+    ]);
     cachedHandler = route.Handler;
     return route.Handler;
 }
@@ -366,7 +394,7 @@ beforeEach(() => {
 });
 
 describe('problem school bank handler', () => {
-    it('registers only the school bank post route', async () => {
+    it('registers both the school bank post route and public-nodes get route', async () => {
         const HandlerClass = await loadHandler();
         const handler = createHandler(HandlerClass, makeUser('teacher'));
         expect(typeof handler.get).to.equal('undefined');

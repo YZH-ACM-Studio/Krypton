@@ -18,6 +18,11 @@ const requireFromTest = createRequire(__filename);
 const hydroHost = global as unknown as { Hydro?: { model?: Record<string, unknown> } };
 hydroHost.Hydro ||= { model: {} };
 hydroHost.Hydro.model ||= {};
+hydroHost.Hydro.model.mindmap = {
+    async hasPublishedPublicMindmapNode() {
+        return true;
+    },
+};
 
 const DOMAIN = 'school-scope-domain';
 const TYPE_PROBLEM = 10;

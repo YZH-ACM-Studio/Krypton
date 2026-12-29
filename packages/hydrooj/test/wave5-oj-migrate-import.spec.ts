@@ -401,13 +401,17 @@ function createMockCursorDb(initial: MigrationSnapshot, databaseName = 'set_migr
     return { db, data, stats };
 }
 
-const resolveImportKnowledgeMap: typeof ProblemModel.resolveProgrammingKnowledgeMap = async () => ({
-    mapId: new ObjectId(),
-    mapTitle: 'Import test',
-    nodeIds: [],
-    nodePaths: [],
-    tags: [],
-});
+const resolveImportKnowledgeMap: typeof ProblemModel.resolveProgrammingKnowledgeMap = async () => {
+    const mapId = new ObjectId();
+    return {
+        mapId,
+        mapIds: [mapId],
+        mapTitle: 'Import test',
+        nodeIds: [],
+        nodePaths: [],
+        tags: [],
+    };
+};
 
 describe('wave5 import-hoj & import-qduoj extractZip cleanup', () => {
     for (const [label, applyPlugin, subdir] of [

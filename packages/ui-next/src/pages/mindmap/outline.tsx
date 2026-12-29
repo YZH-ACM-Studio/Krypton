@@ -40,6 +40,7 @@ interface OutlineProps {
   referenceCounts: Record<string, number>;
   /** A search from outside the outline: rows stay visible, and rows not in the set are dimmed. */
   emphasizedIds?: ReadonlySet<string>;
+  searchPlaceholder?: string;
   busy: boolean;
   onSelect: (id: string) => void;
   onExpandedChange: (next: Set<string>) => void;
@@ -251,7 +252,7 @@ export function MindmapOutline(props: OutlineProps) {
           <h2 className="text-sm font-semibold text-fg">结构大纲</h2>
           <p className="mt-0.5 text-xs text-fg-subtle">拖到节点中部成为子节点，拖到边缘调整顺序</p>
         </div>
-        <SearchInput value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索节点、说明或标签" size="sm" />
+        <SearchInput value={query} onChange={(event) => setQuery(event.target.value)} placeholder={props.searchPlaceholder ?? '搜索节点、说明或标签'} size="sm" />
         <div className="flex flex-wrap gap-1" aria-label="节点结构操作">
           <Button
             size="sm"

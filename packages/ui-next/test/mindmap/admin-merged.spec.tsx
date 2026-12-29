@@ -1,26 +1,28 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ToastProvider } from '@/components/ui/toast';
+import { PRIV } from '@/lib/perms';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { AdminMindmapPage } from '../../src/pages/mindmap/admin.tsx';
 
-const VERSION = '2026-10-16T00:00:00.000Z';
-const PUBLIC_DESCRIPTION = '出现在公开导图页，所有人可见，教师可用于组卷';
-const HIDDEN_DESCRIPTION = '只有管理员和负责教师能在导图页看到；其他教师组卷时仍能用';
-const PRIVATE_DESCRIPTION = '仅管理员和负责教师可见、管理并用于组卷；绑定课程维护者只读，学生仅在课内查看已授权内容';
-const TEACHER_HINT = '负责教师可以编辑这门课下面的知识点，不能改课程节点本身';
-const COLLECTED_HINT = '收录题：把不是挂在这个知识点上的题也算进来';
-const SAVE_LABEL = '保存课程节点设置';
-const VISIBILITY_GROUP = '可见性';
+const VERSION = '2026-12-29T00:00:00.000Z';
+const MAP_1 = '67e100000000000000000001';
+const MAP_2 = '67e100000000000000000002';
+const ROOT_1 = '67e100000000000000000011';
+const NODE_A = '67e100000000000000000012';
+const NODE_B = '67e100000000000000000013';
+const ROOT_2 = '67e100000000000000000021';
+const VIRTUAL_ACCOUNT = { uid: 101, uname: '算法课程组', bio: '公共教研组', active: true };
 
-function makeBootstrap(data: Record<string, unknown>): KryptonBootstrap {
+function makeBootstrap(data: Record<string, unknown>, priv: number = PRIV.PRIV_EDIT_SYSTEM | PRIV.PRIV_MANAGE_PUBLIC_MINDMAP): KryptonBootstrap {
   return {
     appName: 'Krypton',
     siteName: 'Krypton OJ',
     locale: 'zh_CN',
     theme: 'light',
     generatedAt: VERSION,
-    user: { id: 2, name: 'root', signedIn: true } as KryptonBootstrap['user'],
+    user: { id: 2, name: 'root', signedIn: true, priv } as KryptonBootstrap['user'],
     domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
     urls: { home: '/' } as KryptonBootstrap['urls'],
     udict: {},
@@ -28,354 +30,366 @@ function makeBootstrap(data: Record<string, unknown>): KryptonBootstrap {
   };
 }
 
-function node(
+function makePublicMap(
   id: string,
-  parentId: string | null,
+  title: string,
+  rootNodeId: string,
   order: number,
-  topic: string,
+  publicVisibility: 'draft' | 'teachers_only' | 'public',
   extra: Record<string, unknown> = {},
-): Record<string, unknown> {
+) {
   return {
     _id: id,
-    mapId: 'map-merged',
-    parentId,
-    topic,
-    tags: [],
-    problemIds: [],
+    kind: 'public',
+    title,
+    rootNodeId,
+    layoutDirection: 'RIGHT',
     order,
+    publicVisibility,
+    ownerUid: null,
     createdAt: VERSION,
     updatedAt: VERSION,
     ...extra,
   };
 }
 
-function pageData(): Record<string, unknown> {
-  const config = {
-    _id: 'map-merged',
-    title: '知识图谱',
-    rootNodeId: 'root',
-    visibility: 'public',
-    layoutDirection: 'RIGHT',
+function makeNode(
+  id: string,
+  mapId: string,
+  parentId: string | null,
+  order: number,
+  topic: string,
+  tags: string[] = [],
+) {
+  return {
+    _id: id,
+    mapId,
+    parentId,
+    topic,
+    tags,
+    order,
     createdAt: VERSION,
     updatedAt: VERSION,
   };
-  return {
-    nodes: [
-      node('root', null, 0, '知识图谱'),
-      node('course-programming', 'root', 1, '程序设计基础(I)', {
-        courseVisibility: 'public',
-        ownerUids: [3, 7],
-      }),
-      node('course-safety', 'root', 2, '实验室安全与防护', {
-        courseVisibility: 'hidden',
-        ownerUids: [],
-      }),
-      node('node-array', 'course-programming', 1, '一维数组'),
-    ],
-    config,
-    maps: [config],
-    referenceCounts: {},
-  };
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
+function adminData(): Record<string, unknown> {
+  const map1 = makePublicMap(MAP_1, '算法导图', ROOT_1, 1, 'public', {
+    ownerUid: VIRTUAL_ACCOUNT.uid,
+    virtualOwner: VIRTUAL_ACCOUNT,
   });
-}
-
-interface RecordedCall {
-  url: string;
-  init: RequestInit | undefined;
-}
-
-function savedRootSnapshot(data: Record<string, unknown>): Record<string, unknown> {
-  const nodes = data.nodes;
-  if (!Array.isArray(nodes)) return data;
+  const map2 = makePublicMap(MAP_2, '数据结构', ROOT_2, 2, 'teachers_only');
   return {
-    ...data,
-    nodes: nodes.map((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-      const record = item as Record<string, unknown>;
-      if (record._id !== 'root') return record;
-      return { ...record, topic: '知识图谱', updatedAt: '2026-10-16T00:00:01.000Z' };
-    }),
+    maps: [map1, map2],
+    activeMap: map1,
+    nodes: [
+      makeNode(ROOT_1, MAP_1, null, 0, '算法导图'),
+      makeNode(NODE_A, MAP_1, ROOT_1, 1, '动态规划', ['DP']),
+      makeNode(NODE_B, MAP_1, ROOT_1, 2, '图论', ['图论']),
+    ],
+    referenceCounts: { [ROOT_1]: 2, [NODE_A]: 2, [NODE_B]: 0 },
+    staleMapId: null,
+    virtualAccounts: [VIRTUAL_ACCOUNT],
   };
 }
 
-function installFetch(data: Record<string, unknown>, nodesSaveResponse?: Record<string, unknown>): RecordedCall[] {
-  const calls: RecordedCall[] = [];
-  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : String(input);
-    calls.push({ url, init });
-    if (url.includes('/api/users')) {
-      return Promise.resolve(jsonResponse([
-        { _id: 3, uname: 'teacher', displayName: '张老师' },
-        { _id: 7, uname: 'li', displayName: '李老师' },
-      ]));
-    }
-    if (url.includes('/api/mindmap/admin/problems')) {
-      return Promise.resolve(jsonResponse({
-        problems: [{ docId: 12, pid: 'P1001', title: '数组题', domainId: 'system', hidden: false }],
-      }));
-    }
-    if (url.includes('node-problems') || url.includes('/problems')) {
-      return Promise.resolve(jsonResponse({ problems: [] }));
-    }
-    if (nodesSaveResponse && init?.method === 'POST' && url.includes('/admin/mindmap/nodes')) {
-      return Promise.resolve(jsonResponse(nodesSaveResponse));
-    }
-    return Promise.resolve(jsonResponse(data));
-  }));
-  return calls;
+interface RecordedPost {
+  pathname: string;
+  operation: string | null;
+  payload: Record<string, unknown>;
 }
 
-function renderPage(data: Record<string, unknown> = pageData(), nodesSaveResponse?: Record<string, unknown>): RecordedCall[] {
-  const calls = installFetch(data, nodesSaveResponse);
-  render(
-    <BootstrapProvider bootstrap={makeBootstrap(data)}>
-      <AdminMindmapPage />
-    </BootstrapProvider>,
+function renderAdmin(
+  data: Record<string, unknown> = adminData(),
+  options: {
+    priv?: number;
+    deleteResponse?: Record<string, unknown>;
+  } = {},
+) {
+  const posts: RecordedPost[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(rawUrl, 'http://localhost');
+      const method = (init?.method || 'GET').toUpperCase();
+      if (method === 'POST') {
+        const params = new URLSearchParams(
+          init?.body instanceof URLSearchParams ? init.body.toString() : String(init?.body || ''),
+        );
+        const payload = JSON.parse(params.get('payload') || '{}') as Record<string, unknown>;
+        const operation = params.get('operation');
+        posts.push({ pathname: url.pathname, operation, payload });
+        if (url.pathname === '/admin/mindmap/maps' && operation === 'delete' && options.deleteResponse) {
+          return new Response(JSON.stringify({ ok: true, ...options.deleteResponse }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.pathname === '/admin/mindmap/migrate-node-problems') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              fromNodeId: payload.fromNodeId,
+              toNodeId: payload.toNodeId,
+              migratedCount: 2,
+              problems: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.pathname === '/admin/mindmap/node-problems') {
+          return new Response(
+            JSON.stringify({ ok: true, changed: true, docId: payload.docId, knowledgeNodeIds: [NODE_A], tag: ['DP'] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, ...data }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.pathname === '/api/mindmap/admin/node-problems') {
+        return new Response(
+          JSON.stringify({
+            problems: [
+              {
+                domainId: 'system',
+                docId: 101,
+                pid: 'P1101',
+                title: '最长上升子序列',
+                hidden: false,
+                inSchoolBank: false,
+                nSubmit: 5,
+                nAccept: 3,
+                difficulty: 2,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/mindmap/admin/problems') {
+        return new Response(
+          JSON.stringify({
+            problems: [{ domainId: 'system', docId: 202, pid: 'P1202', title: '最短路径', hidden: false }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }),
   );
-  return calls;
-}
 
-function outlineItem(topic: string): HTMLElement {
-  const found = screen.getAllByRole('treeitem').find((item) => item.textContent?.includes(topic));
-  if (!found) throw new Error(`outline is missing ${topic}`);
-  return found;
-}
-
-function requestPath(url: string): string {
-  return new URL(url, 'http://localhost').pathname;
-}
-
-function bodyText(body: BodyInit | null | undefined): string {
-  if (typeof body === 'string') return body;
-  if (body instanceof URLSearchParams) return body.toString();
-  if (body instanceof FormData) {
-    const params = new URLSearchParams();
-    for (const [key, value] of body.entries()) {
-      if (typeof value === 'string') params.append(key, value);
-    }
-    return params.toString();
-  }
-  return '';
-}
-
-function postedFields(init: RequestInit | undefined): Record<string, unknown> {
-  const text = bodyText(init?.body).trim();
-  if (text.startsWith('{')) {
-    const parsed: unknown = JSON.parse(text);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, unknown>;
-  }
-  const params = new URLSearchParams(text);
-  const fields: Record<string, unknown> = {};
-  const operation = params.get('operation');
-  if (operation) fields.operation = operation;
-  const payload = params.get('payload');
-  if (payload) {
-    const parsed: unknown = JSON.parse(payload);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      Object.assign(fields, parsed as Record<string, unknown>);
-    }
-  }
-  for (const [key, value] of params.entries()) {
-    if (key === 'payload' || key === 'operation') continue;
-    fields[key] = value;
-  }
-  return fields;
-}
-
-function findField(value: unknown, key: string): unknown {
-  if (!value || typeof value !== 'object') return undefined;
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = findField(item, key);
-      if (found !== undefined) return found;
-    }
-    return undefined;
-  }
-  const record = value as Record<string, unknown>;
-  if (Object.hasOwn(record, key)) return record[key];
-  for (const child of Object.values(record)) {
-    const found = findField(child, key);
-    if (found !== undefined) return found;
-  }
-  return undefined;
-}
-
-function numericIds(value: unknown): number[] {
-  if (!Array.isArray(value)) return [];
-  const ids: number[] = [];
-  for (const item of value) {
-    if (typeof item === 'number' && Number.isFinite(item)) ids.push(item);
-  }
-  return ids;
-}
-
-function visibilityRadio(name: string): HTMLInputElement {
-  const radio = screen.getByRole('radio', { name });
-  if (!(radio instanceof HTMLInputElement)) throw new Error(`${name} is not a radio input`);
-  return radio;
+  render(
+    <ToastProvider>
+      <BootstrapProvider bootstrap={makeBootstrap(data, options.priv)}>
+        <AdminMindmapPage />
+      </BootstrapProvider>
+    </ToastProvider>,
+  );
+  return posts;
 }
 
 afterEach(() => {
+  cleanup();
+  window.history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
 });
 
-describe('admin mindmap page on the merged tree', () => {
-  it('opens the inspector for the node selected in the preview', async () => {
+describe('public mindmap admin workspace (/admin/mindmap)', () => {
+  it('renders public map list, warning bar, virtual account admin link for system admins, and zero legacy ownerUids UI', async () => {
     const user = userEvent.setup();
-    renderPage();
-    const tabs = within(screen.getByRole('tablist', { name: '导图工作区面板' }));
-    await user.click(tabs.getByRole('tab', { name: '预览' }));
-    expect(tabs.getByRole('tab', { selected: true })).toHaveAccessibleName('预览');
+    renderAdmin();
+    expect(screen.getByText(/全站公共知识导图管理台/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /管理虚拟账号/ })).toHaveAttribute(
+      'href',
+      '/admin/accounts?accountType=virtual',
+    );
+    expect(screen.queryByText(/负责教师/)).toBeNull();
+    expect(screen.queryByText(/展示署名/)).toBeNull();
+    expect(screen.queryByText(/mindmap:merge-courses/)).toBeNull();
+    const list = screen.getByRole('complementary', { name: '公共导图列表' });
+    expect(within(list).getByText('算法导图')).toBeInTheDocument();
+    expect(within(list).getByText('数据结构')).toBeInTheDocument();
 
-    const preview = within(screen.getByRole('region', { name: '实时预览' }));
-    fireEvent.click(await preview.findByText('实验室安全与防护'));
-    expect(tabs.getByRole('tab', { selected: true })).toHaveAccessibleName('检查器');
-    const inspector = within(screen.getByRole('complementary', { name: '节点检查器' }));
-    expect(inspector.getByRole('textbox', { name: '名称' })).toHaveValue('实验室安全与防护');
+    // Create & Settings dialogs also point to /admin/accounts?accountType=virtual for PRIV_EDIT_SYSTEM
+    await user.click(screen.getByRole('button', { name: /新建公共导图/ }));
+    const createDialog = await screen.findByRole('dialog');
+    expect(within(createDialog).getByRole('link', { name: '管理虚拟账号' })).toHaveAttribute(
+      'href',
+      '/admin/accounts?accountType=virtual',
+    );
+    await user.click(within(createDialog).getByRole('button', { name: '取消' }));
+
+    await user.click(screen.getByRole('button', { name: /属性与发布/ }));
+    const settingsDialog = await screen.findByRole('dialog');
+    expect(within(settingsDialog).getByRole('link', { name: '管理虚拟账号' })).toHaveAttribute(
+      'href',
+      '/admin/accounts?accountType=virtual',
+    );
   });
 
-  it('does not offer creating a map', () => {
-    renderPage();
-    expect(screen.queryByRole('button', { name: /新建导图/ })).to.equal(null);
-    expect(screen.queryByRole('combobox', { name: '切换知识导图' })).to.equal(null);
+  it('hides all three 管理虚拟账号 links when user has PRIV_MANAGE_PUBLIC_MINDMAP without PRIV_EDIT_SYSTEM', async () => {
+    const user = userEvent.setup();
+    renderAdmin(adminData(), { priv: PRIV.PRIV_MANAGE_PUBLIC_MINDMAP });
+    expect(screen.queryByRole('link', { name: /管理虚拟账号/ })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /新建公共导图/ }));
+    const createDialog = await screen.findByRole('dialog');
+    expect(within(createDialog).queryByRole('link', { name: /管理虚拟账号/ })).toBeNull();
+    await user.click(within(createDialog).getByRole('button', { name: '取消' }));
+
+    await user.click(screen.getByRole('button', { name: /属性与发布/ }));
+    const settingsDialog = await screen.findByRole('dialog');
+    expect(within(settingsDialog).queryByRole('link', { name: /管理虚拟账号/ })).toBeNull();
   });
 
-  it('does not offer setting a map as the default', async () => {
+  it('syncs URL ?map= to the next map or clears it when deleting a public map', async () => {
     const user = userEvent.setup();
-    renderPage();
-    const settings = screen.queryByText('导图设置');
-    if (settings) await user.click(settings);
-    expect(screen.queryByText(/设为默认/)).to.equal(null);
-    expect(screen.queryByRole('switch', { name: '作为公开页默认导图' })).to.equal(null);
-  });
+    const map2 = makePublicMap(MAP_2, '数据结构', ROOT_2, 2, 'teachers_only');
 
-  it('shows course-node settings only for a course node', async () => {
-    const user = userEvent.setup();
-    renderPage();
-
-    expect(outlineItem('知识图谱').textContent).to.include('知识图谱');
-    expect(outlineItem('程序设计基础(I)').textContent).to.include('程序设计基础(I)');
-    expect(outlineItem('实验室安全与防护').textContent).to.include('实验室安全与防护');
-    expect(screen.queryByRole('radiogroup', { name: VISIBILITY_GROUP })).to.equal(null);
-
-    await user.click(outlineItem('程序设计基础(I)'));
-    expect(screen.getByRole('radiogroup', { name: VISIBILITY_GROUP })).not.to.equal(null);
-    expect(visibilityRadio('公开').checked).to.equal(true);
-    expect(visibilityRadio('隐藏').checked).to.equal(false);
-    expect(visibilityRadio('私人').checked).to.equal(false);
-    expect(screen.getByText(PUBLIC_DESCRIPTION)).not.to.equal(null);
-    expect(screen.getByText(HIDDEN_DESCRIPTION)).not.to.equal(null);
-    expect(screen.getByText(PRIVATE_DESCRIPTION)).not.to.equal(null);
-    expect(screen.getByText('负责教师')).not.to.equal(null);
-    expect(screen.getByText(TEACHER_HINT)).not.to.equal(null);
-    expect(screen.getByText('课程节点')).not.to.equal(null);
-    const save = screen.getByRole('button', { name: SAVE_LABEL });
-    expect(save.getAttribute('data-variant')).to.equal('secondary');
-    expect(save.getAttribute('data-size')).to.equal('sm');
-
-    await user.click(visibilityRadio('隐藏'));
-    expect(visibilityRadio('隐藏').checked).to.equal(true);
-    await user.click(visibilityRadio('私人'));
-    expect(visibilityRadio('私人').checked).to.equal(true);
-
-    await user.click(outlineItem('实验室安全与防护'));
-    expect(visibilityRadio('隐藏').checked).to.equal(true);
-    expect(screen.getByText(HIDDEN_DESCRIPTION)).not.to.equal(null);
-    expect(screen.getByText(TEACHER_HINT)).not.to.equal(null);
-
-    await user.click(within(outlineItem('程序设计基础(I)')).getByRole('button', { name: '展开节点' }));
-    await user.click(outlineItem('一维数组'));
-    expect(screen.getByRole('heading', { name: '一维数组' })).not.to.equal(null);
-    expect(screen.queryByRole('radiogroup', { name: VISIBILITY_GROUP })).to.equal(null);
-    expect(screen.queryByText('负责教师')).to.equal(null);
-    expect(screen.queryByText(TEACHER_HINT)).to.equal(null);
-    expect(screen.queryByRole('button', { name: SAVE_LABEL })).to.equal(null);
-  });
-
-  it('posts visibility (including private) and owner uids when saving course-node settings', async () => {
-    const user = userEvent.setup();
-    const calls = renderPage();
-    await user.click(outlineItem('程序设计基础(I)'));
-    await user.click(visibilityRadio('私人'));
-    await user.click(screen.getByRole('button', { name: SAVE_LABEL }));
+    // Case 1: Deleting MAP_1 while MAP_2 remains -> updates ?map=MAP_2
+    window.history.replaceState(null, '', `/admin/mindmap?map=${MAP_1}`);
+    renderAdmin(adminData(), {
+      deleteResponse: {
+        maps: [map2],
+        activeMap: map2,
+        nodes: [makeNode(ROOT_2, MAP_2, null, 0, '数据结构')],
+        referenceCounts: { [ROOT_2]: 0 },
+        staleMapId: null,
+        virtualAccounts: [VIRTUAL_ACCOUNT],
+      },
+    });
+    await user.click(screen.getByRole('button', { name: /属性与发布/ }));
+    const settingsDialog = await screen.findByRole('dialog');
+    await user.click(within(settingsDialog).getByRole('button', { name: /删除导图/ }));
+    const confirmDialog = await screen.findByRole('dialog');
+    await user.click(within(confirmDialog).getByRole('button', { name: /确认删除/ }));
 
     await waitFor(() => {
-      const posted = calls.find((call) => requestPath(call.url) === '/admin/mindmap/course-nodes');
-      expect(posted).not.to.equal(undefined);
+      expect(new URLSearchParams(window.location.search).get('map')).toBe(MAP_2);
     });
-    const posted = calls.find((call) => requestPath(call.url) === '/admin/mindmap/course-nodes');
-    expect(posted?.init?.method).to.equal('POST');
-    const fields = postedFields(posted?.init);
-    expect(findField(fields, 'operation')).to.equal('settings');
-    expect(findField(fields, 'visibility')).to.equal('private');
-    expect(numericIds(findField(fields, 'ownerUids')).slice().sort((left, right) => left - right)).to.deep.equal([3, 7]);
-  });
 
-  it('fails closed when a course node carries an unknown courseVisibility value', () => {
-    const data = pageData();
-    (data.nodes as Array<Record<string, unknown>>)[1].courseVisibility = 'internal';
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      expect(() => renderPage(data)).to.throw('课程公开状态无效');
-    } finally {
-      consoleError.mockRestore();
-    }
-  });
+    // Case 2: Deleting the last map -> clears ?map= completely
+    cleanup();
+    window.history.replaceState(null, '', `/admin/mindmap?map=${MAP_2}`);
+    renderAdmin(
+      {
+        maps: [map2],
+        activeMap: map2,
+        nodes: [makeNode(ROOT_2, MAP_2, null, 0, '数据结构')],
+        referenceCounts: { [ROOT_2]: 0 },
+        staleMapId: null,
+        virtualAccounts: [VIRTUAL_ACCOUNT],
+      },
+      {
+        deleteResponse: {
+          maps: [],
+          activeMap: null,
+          nodes: [],
+          referenceCounts: {},
+          staleMapId: null,
+          virtualAccounts: [VIRTUAL_ACCOUNT],
+        },
+      },
+    );
+    await user.click(screen.getByRole('button', { name: /属性与发布/ }));
+    const settingsDialog2 = await screen.findByRole('dialog');
+    await user.click(within(settingsDialog2).getByRole('button', { name: /删除导图/ }));
+    const confirmDialog2 = await screen.findByRole('dialog');
+    await user.click(within(confirmDialog2).getByRole('button', { name: /确认删除/ }));
 
-  it('saves a collected problem as its docId and shows the title', async () => {
-    const user = userEvent.setup();
-    const calls = renderPage();
-    await user.click(within(outlineItem('程序设计基础(I)')).getByRole('button', { name: '展开节点' }));
-    await user.click(outlineItem('一维数组'));
-    expect(screen.getByText(COLLECTED_HINT)).not.to.equal(null);
-    await user.type(screen.getByPlaceholderText('搜索 PID 或标题'), '数组');
-    await user.click(await screen.findByRole('button', { name: /数组题/ }));
-    expect(screen.getByText('数组题')).not.to.equal(null);
-    await user.click(screen.getByRole('button', { name: '保存节点' }));
     await waitFor(() => {
-      const posted = calls.find((call) => requestPath(call.url) === '/admin/mindmap/nodes' && call.init?.method === 'POST');
-      expect(posted).not.to.equal(undefined);
+      expect(new URLSearchParams(window.location.search).has('map')).toBe(false);
     });
-    const posted = calls.find((call) => requestPath(call.url) === '/admin/mindmap/nodes' && call.init?.method === 'POST');
-    const params = new URLSearchParams(bodyText(posted?.init?.body));
-    expect(params.get('operation')).to.equal('update');
-    const payload: unknown = JSON.parse(params.get('payload') || '{}');
-    const fields = payload && typeof payload === 'object' && !Array.isArray(payload)
-      ? (payload as Record<string, unknown>).fields
-      : undefined;
-    const problemIds = fields && typeof fields === 'object' && !Array.isArray(fields)
-      ? (fields as Record<string, unknown>).problemIds
-      : undefined;
-    expect(problemIds).to.deep.equal(['12']);
   });
 
-  it('shows the trimmed root name and a synced badge after saving', async () => {
+  it('creates a new public map with 3-state visibility and virtual account ownerUid', async () => {
     const user = userEvent.setup();
-    const data = pageData();
-    renderPage(data, savedRootSnapshot(data));
-    const name = screen.getByRole('textbox', { name: '名称' });
-    if (!(name instanceof HTMLInputElement)) throw new Error('name is not an input');
-    expect(name.value).to.equal('知识图谱');
-    await user.type(name, ' ');
-    expect(name.value).to.equal('知识图谱 ');
-    const save = screen.getByRole('button', { name: '保存节点' });
-    if (!(save instanceof HTMLButtonElement)) throw new Error('save node is not a button');
-    expect(save.disabled).to.equal(false);
-    await user.click(save);
+    const posts = renderAdmin();
+    await user.click(screen.getByRole('button', { name: /新建公共导图/ }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/导图名称/), '计算机网络');
+    await user.click(within(dialog).getByRole('radio', { name: /仅教师组卷/ }));
+    await user.click(within(dialog).getByRole('combobox', { name: '归属虚拟账号' }));
+    await user.click(screen.getByRole('option', { name: '算法课程组' }));
+    await user.click(within(dialog).getByRole('button', { name: '创建公共导图' }));
+
+    await waitFor(() => {
+      expect(posts.some((p) => p.pathname === '/admin/mindmap/maps' && p.operation === 'create')).toBe(true);
+    });
+    const created = posts.find((p) => p.pathname === '/admin/mindmap/maps' && p.operation === 'create');
+    expect(created?.payload).toMatchObject({
+      title: '计算机网络',
+      publicVisibility: 'teachers_only',
+      ownerUid: 101,
+    });
+  });
+
+  it('shows public protection on referenced nodes and migrates problems via /admin/mindmap/migrate-node-problems', async () => {
+    const user = userEvent.setup();
+    const posts = renderAdmin();
+    const outline = screen.getByRole('complementary', { name: '结构大纲' });
+    await user.click(within(outline).getByText('动态规划'));
+
     const inspector = screen.getByRole('complementary', { name: '节点检查器' });
+    expect(within(inspector).getByText(/2 道公共\/校本题保护中/)).toBeInTheDocument();
+    expect(await within(inspector).findByText('最长上升子序列')).toBeInTheDocument();
+
+    await user.click(within(inspector).getByRole('button', { name: /批量迁移题目/ }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('combobox', { name: '目标公共节点' }));
+    await user.click(screen.getByRole('option', { name: '图论' }));
+    await user.click(within(dialog).getByRole('button', { name: /确认批量迁移/ }));
+
     await waitFor(() => {
-      const savedName = within(inspector).getByRole('textbox', { name: '名称' });
-      if (!(savedName instanceof HTMLInputElement)) throw new Error('name is not an input');
-      expect(savedName.value).to.equal('知识图谱');
-      expect(within(inspector).getByText('已同步')).not.to.equal(null);
-      expect(within(inspector).queryByText('未保存')).to.equal(null);
+      expect(posts.some((p) => p.pathname === '/admin/mindmap/migrate-node-problems')).toBe(true);
+    });
+    const migrateCall = posts.find((p) => p.pathname === '/admin/mindmap/migrate-node-problems');
+    expect(migrateCall?.payload).toEqual({
+      fromNodeId: NODE_A,
+      toNodeId: NODE_B,
+    });
+  });
+
+  it('attaches and detaches problems via /admin/mindmap/node-problems', async () => {
+    const user = userEvent.setup();
+    const posts = renderAdmin();
+    const outline = screen.getByRole('complementary', { name: '结构大纲' });
+    await user.click(within(outline).getByText('动态规划'));
+
+    const inspector = screen.getByRole('complementary', { name: '节点检查器' });
+    await within(inspector).findByText('最长上升子序列');
+
+    await user.type(within(inspector).getByPlaceholderText('搜索题号或标题挂载到此节点'), '最短');
+    await user.click(await screen.findByRole('button', { name: /最短路径/ }));
+    await waitFor(() => {
+      expect(
+        posts.some(
+          (p) =>
+            p.pathname === '/admin/mindmap/node-problems' &&
+            p.operation === 'attach' &&
+            p.payload.nodeId === NODE_A &&
+            p.payload.docId === 202,
+        ),
+      ).toBe(true);
+    });
+
+    await user.click(within(inspector).getByRole('button', { name: '解绑题目 P1101' }));
+    await waitFor(() => {
+      expect(
+        posts.some(
+          (p) =>
+            p.pathname === '/admin/mindmap/node-problems' &&
+            p.operation === 'detach' &&
+            p.payload.nodeId === NODE_A &&
+            p.payload.docId === 101,
+        ),
+      ).toBe(true);
     });
   });
 });

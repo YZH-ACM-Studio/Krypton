@@ -103,7 +103,8 @@ export interface ProblemBatchPreflightProblem {
     sourceProblemCode: string;
     fingerprint: string;
     pid: string;
-    knowledgeMapId: string;
+    knowledgeMapId?: string;
+    knowledgeMapIds?: string[];
     state: 'new' | 'draft' | 'published';
     docId?: number;
 }

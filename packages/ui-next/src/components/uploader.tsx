@@ -21,6 +21,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Input } from '@/components/ui/input';
 import { MiniTabs } from '@/components/ui/mini-tabs';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, formatHydroErrorResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { fileUploaderAllowedMetaFields, isConfigYamlFilename } from '@/lib/file-uploader-meta';
 import { makeInitials } from '@/lib/format';
@@ -749,6 +750,7 @@ export function FileUploader({
   onUploadedRef.current = onUploaded;
   onBatchCompleteRef.current = onBatchComplete;
   const acceptKey = accept?.join('\0') ?? '';
+  const resolvedEndpoint = domainPath(endpoint);
 
   // Recreate when the destination changes. The course editor keeps one panel
   // and switches chapters; a frozen endpoint would keep posting to the first chapter.
@@ -763,7 +765,7 @@ export function FileUploader({
         allowedFileTypes: acceptKey ? acceptKey.split('\0') : undefined,
       },
     }).use(XHRUpload, {
-      endpoint,
+      endpoint: resolvedEndpoint,
       fieldName,
       method: 'POST',
       limit: uploadConcurrency,
@@ -836,7 +838,7 @@ export function FileUploader({
       setPreparingConfig(false);
       setItems([]);
     };
-  }, [acceptKey, endpoint, fieldName, maxFileSize, maxFiles, retryOnFailure, uploadConcurrency]);
+  }, [acceptKey, fieldName, maxFileSize, maxFiles, resolvedEndpoint, retryOnFailure, uploadConcurrency]);
 
   const ingest = useCallback(
     async (files: FileList | File[]) => {

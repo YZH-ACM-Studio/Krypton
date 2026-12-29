@@ -459,6 +459,8 @@ const UserModel = {
             uname: user.uname,
             loginat: user.loginat,
             priv: user.priv,
+            isVirtual: user.isVirtual === true,
+            _udoc: { ...user },
             role: typeof membership?.role === 'string' ? membership.role : 'default',
         };
     },
@@ -1322,5 +1324,28 @@ describe('teacher administration api', { concurrency: false }, () => {
             schoolsColl.updateOne = origUpdateOne;
             schoolsColl.updateMany = origUpdateMany;
         }
+    });
+
+    it('rejects setting a virtual account as teacher via requireAccount before writing role or school staff', async () => {
+        const virtualUid = 500;
+        await collection('user').insertOne({
+            _id: virtualUid,
+            uname: '算法课程组',
+            priv: 0,
+            isVirtual: true,
+            loginat: new Date(0),
+        });
+        const page = await openPage();
+        const err = await rejectionOf(() =>
+            submit(page, {
+                operation: 'set_teacher',
+                password: goodPassword,
+                uid: String(virtualUid),
+                schoolIds: fx.alpha.toHexString(),
+            }),
+        );
+        expect(err.name).to.equal('ValidationError');
+        expect(collection('domain.user').docs.some((doc) => doc.domainId === domainId && doc.uid === virtualUid)).to.equal(false);
+        expect(staffOf(fx.alpha)).to.not.include(virtualUid);
     });
 });

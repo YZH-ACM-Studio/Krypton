@@ -1796,6 +1796,44 @@ describe('contest autoHide canonical maintenance', () => {
         expect(calls.managedAutoReveals).to.deep.equal([{ domainId: 'system', docId: 11, contestId: 'contest-1' }]);
         expect(calls.problemEdits).to.deep.equal([]);
     });
+
+    it('fail-safe skips non-managed problems missing a published public mindmap node so subsequent contest problems still unhide', async () => {
+        problemDocs.set(11, { domainId: 'system', docId: 11, hidden: true, lockHidden: false });
+        problemDocs.set(12, { domainId: 'system', docId: 12, hidden: true, lockHidden: false });
+        currentContest = {
+            docId: 'contest-fail-safe',
+            domainId: 'system',
+            pids: [11, 12],
+            autoHide: true,
+            endAt: new Date(Date.now() - 60_000),
+            autoHidePendingPids: [11, 12],
+            autoHideProblemPids: [11, 12],
+        };
+        allowCanonicalProblemEdit = true;
+        const originalEdit = problemStub.edit;
+        problemStub.edit = async (...args: any[]) => {
+            calls.problemEdits.push(args);
+            if (args[1] === 11) {
+                const err = new Error('missing published public mindmap node');
+                err.name = 'PUBLIC_MINDMAP_NODE_REQUIRED';
+                throw err;
+            }
+            Object.assign(problemDocs.get(args[1]), args[2]);
+        };
+        try {
+            await contestModule.runContestScheduleTask({
+                domainId: 'system',
+                tid: 'contest-fail-safe',
+                operation: ['unhide'],
+            });
+            // Problem 11 stayed hidden without aborting; problem 12 unhid cleanly
+            expect(problemDocs.get(11).hidden).to.equal(true);
+            expect(problemDocs.get(12).hidden).to.equal(false);
+            expect(calls.problemEdits.map((call) => call[1])).to.deep.equal([11, 12]);
+        } finally {
+            problemStub.edit = originalEdit;
+        }
+    });
 });
 
 describe('permission error domain-join routing', () => {

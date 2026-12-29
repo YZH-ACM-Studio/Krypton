@@ -2,7 +2,15 @@ import { escapeRegExp, omit, pick, uniq } from 'lodash';
 import { LRUCache } from 'lru-cache';
 import { Collection, Filter, ObjectId } from 'mongodb';
 import { nanoid } from 'nanoid';
-import { AccountStateConflictError, localizedErrorText, LoginError, UserAlreadyExistError, UserNotFoundError, ValidationError } from '../error';
+import {
+    AccountStateConflictError,
+    ForbiddenError,
+    localizedErrorText,
+    LoginError,
+    UserAlreadyExistError,
+    UserNotFoundError,
+    ValidationError,
+} from '../error';
 import { Authenticator, BaseUserDict, FileInfo, GDoc, OwnerInfo, Udict, Udoc, VUdoc } from '../interface';
 import avatar from '../lib/avatar';
 import pwhash from '../lib/hash.hydro';
@@ -211,6 +219,8 @@ export class User {
     _files: FileInfo[];
     tfa: boolean;
     authn: boolean;
+    isVirtual: boolean;
+    virtualDisabledAt: Date | null;
     group: string[];
     [key: string]: any;
 
@@ -239,6 +249,8 @@ export class User {
         this.domains = udoc.domains || [];
         this.tfa = !!udoc.tfa;
         this.authn = !!udoc.authenticators?.length;
+        this.isVirtual = udoc.isVirtual === true;
+        this.virtualDisabledAt = udoc.virtualDisabledAt instanceof Date ? udoc.virtualDisabledAt : null;
         this.group = Array.isArray(dudoc.group) ? [...dudoc.group] : [];
         const load = (settings: Record<string, ReturnType<typeof setting.Setting>>, source: any) => {
             for (const key in settings) {
@@ -274,6 +286,9 @@ export class User {
     }
 
     async checkPassword(password: string) {
+        if (this.isVirtual || this._udoc?.isVirtual === true) {
+            throw new LoginError(this.uname);
+        }
         const h = global.Hydro.module.hash[this.hashType];
         if (!h) throw new Error('Unknown hash method');
         const result = await h(password, this._salt, this);
@@ -325,6 +340,18 @@ export function handleMailLower(mail: string) {
     const [n, d] = mail.trim().toLowerCase().split('@');
     const [name] = n.split('+');
     return `${name.replace(/\./g, '')}@${d === 'googlemail.com' ? 'gmail.com' : d}`;
+}
+
+const RESERVED_VIRTUAL_EMAIL_DOMAIN = 'virtual.krypton.invalid';
+
+function assertNotReservedVirtualEmail(mail: string): void {
+    const trimmed = String(mail || '').trim().toLowerCase();
+    const at = trimmed.lastIndexOf('@');
+    if (at <= 0) return;
+    const mailDomain = trimmed.slice(at + 1);
+    if (mailDomain === RESERVED_VIRTUAL_EMAIL_DOMAIN || mailDomain.endsWith(`.${RESERVED_VIRTUAL_EMAIL_DOMAIN}`)) {
+        throw new ValidationError('mail', null, localizedErrorText`该邮箱域名为系统保留域，不可用于普通账号`);
+    }
 }
 
 function normalizeScope(scope: bigint | string = PERM.PERM_ALL): bigint {
@@ -574,6 +601,7 @@ class UserModel {
 
     @ArgMethod
     static setEmail(uid: number, mail: string) {
+        assertNotReservedVirtualEmail(mail);
         return UserModel.setById(uid, { mail, mailLower: handleMailLower(mail) });
     }
 
@@ -581,10 +609,16 @@ class UserModel {
     static async setPassword(uid: number, password: string): Promise<Udoc> {
         const salt = randomstring();
         const res = await coll.findOneAndUpdate(
-            { _id: uid },
+            { _id: uid, isVirtual: { $ne: true } },
             { $set: { salt, hash: await pwhash(password, salt), hashType: 'hydro' } },
             { returnDocument: 'after' },
         );
+        if (!res) {
+            const existing = await coll.findOne({ _id: uid }, { projection: { isVirtual: 1 } });
+            if (existing?.isVirtual === true) {
+                throw new ForbiddenError(localizedErrorText`虚拟账号不支持设置密码`);
+            }
+        }
         deleteUserCache(res);
         return res;
     }
@@ -618,6 +652,7 @@ class UserModel {
             displayName: string;
         },
     ) {
+        assertNotReservedVirtualEmail(mail);
         let autoAlloc = false;
         if (typeof uid !== 'number') {
             const [udoc] = await coll.find({}).sort({ _id: -1 }).limit(1).toArray();
@@ -774,16 +809,24 @@ class UserModel {
     static async getPrefixList(domainId: string, prefix: string, limit: number = 50) {
         const $regex = `^${escapeRegExp(prefix.toLowerCase())}`;
         const [udocs, dudocs] = await Promise.all([
-            coll.find({ unameLower: { $regex } }).limit(limit).project({ _id: 1 }).toArray(),
+            coll.find({ unameLower: { $regex }, isVirtual: { $ne: true } }).limit(limit).project({ _id: 1 }).toArray(),
             domain.getMultiUserInDomain(domainId, { displayName: { $regex } }).limit(limit).project({ uid: 1 }).toArray(),
         ]);
         const uids = uniq([...udocs.map(({ _id }) => _id), ...dudocs.map(({ uid }) => uid)]);
         const loaded = await loadUsersByIds(domainId, uids);
-        return uids.map((_id) => loaded.get(_id) ?? null);
+        return uids
+            .map((_id) => loaded.get(_id) ?? null)
+            .filter((candidate) => candidate && !candidate.isVirtual && candidate._udoc?.isVirtual !== true);
     }
 
     @ArgMethod
     static async setPriv(uid: number, priv: number): Promise<Udoc> {
+        if (priv !== PRIV.PRIV_NONE) {
+            const existing = await coll.findOne({ _id: uid }, { projection: { isVirtual: 1 } });
+            if (existing?.isVirtual === true) {
+                throw new ForbiddenError(localizedErrorText`虚拟账号不可授予站点权限`);
+            }
+        }
         const res = await coll.findOneAndUpdate({ _id: uid }, { $set: { priv } }, { returnDocument: 'after' });
         deleteUserCache(res);
         return res;
@@ -835,12 +878,25 @@ class UserModel {
     }
 
     static async updateGroup(domainId: string, name: string, uids: number[]) {
+        const positiveUids = [...new Set(uids)].filter((id) => Number.isSafeInteger(id) && id > 0);
+        if (positiveUids.length && typeof coll?.findOne === 'function') {
+            const virtual = await coll.findOne({ _id: { $in: positiveUids }, isVirtual: true }, { projection: { _id: 1 } });
+            if (virtual) {
+                throw new ForbiddenError(localizedErrorText`虚拟账号不可加入用户组`);
+            }
+        }
         const res = await collGroup.updateOne({ domainId, name }, { $set: { uids } }, { upsert: true });
         deleteUserCache(domainId);
         return res;
     }
 
     static async addUserToGroup(domainId: string, name: string, uid: number) {
+        if (Number.isSafeInteger(uid) && uid > 0 && typeof coll?.findOne === 'function') {
+            const virtual = await coll.findOne({ _id: uid, isVirtual: true }, { projection: { _id: 1 } });
+            if (virtual) {
+                throw new ForbiddenError(localizedErrorText`虚拟账号不可加入用户组`);
+            }
+        }
         const res = await collGroup.updateOne({ domainId, name }, { $addToSet: { uids: uid } });
         if (res.matchedCount === 0) throw new ValidationError('group');
         if (res.modifiedCount > 0) {
@@ -877,6 +933,11 @@ export async function apply() {
                 key: { studentId: 1, realName: 1 },
                 name: 'studentIdentityLookup',
                 partialFilterExpression: { studentId: { $type: 'string' }, realName: { $type: 'string' } },
+            },
+            {
+                key: { isVirtual: 1, unameLower: 1, _id: 1 },
+                name: 'virtualAccountLookup',
+                partialFilterExpression: { isVirtual: true },
             },
         ),
         db.ensureIndexes(collV, { key: { unameLower: 1 }, name: 'uname', unique: true }, { key: { mailLower: 1 }, name: 'mail', unique: true }),

@@ -74,6 +74,7 @@ export async function main() {
     require('../src/commands/problem-tag-backfill').register(cli);
     require('../src/commands/mindmap-migrate-multi').register(cli);
     require('../src/commands/mindmap-merge-courses').register(cli);
+    require('../src/commands/mindmap-migrate-v3').register(cli);
     require('../src/commands/function-3049-migration').register(cli);
     require('../src/commands/problem-pid-namespace-migration').register(cli);
     require('../src/commands/classsignin-classroom-migration').register(cli);

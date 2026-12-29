@@ -58,7 +58,6 @@ function outlineNode(id: string, parentId: string | null, order: number, topic: 
     parentId,
     topic,
     tags: [],
-    problemIds: [],
     order,
     createdAt: '2026-07-16T00:00:00.000Z',
     updatedAt: '2026-07-16T00:00:00.000Z',

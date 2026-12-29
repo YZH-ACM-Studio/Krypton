@@ -17,6 +17,11 @@ import { compileProgrammingStatement, emptyProgrammingStatement } from '../src/l
 const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: {}, ui: {} };
 (global as any).Hydro.model ||= {};
+(global as any).Hydro.model.mindmap = {
+    async hasPublishedPublicMindmapNode(ids: unknown) {
+        return Array.isArray(ids) && ids.length > 0 && !ids.includes('invalid-node');
+    },
+};
 
 class TestValidationError extends Error {}
 class TestPermissionError extends Error {}
@@ -104,6 +109,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === '@hydrooj/common') {
         return {
             parseProblemKind: (value: unknown) => value,
+            isPureVerifierPermit: (row: { role?: unknown; roles?: unknown } | null | undefined) => {
+                if (!row) return false;
+                if (Array.isArray(row.roles)) return row.roles.length === 1 && row.roles[0] === 'verifier';
+                return row.role === 'verifier';
+            },
             ProblemConfigFile: class {},
         };
     }
@@ -151,6 +161,7 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     }
     if (request === '../lib/programming-statement' || request === '../lib/problem-testdata-upload') return originalLoad.call(this, request, parent, isMain);
     if (request === '../lib/problem-testdata-files') return originalLoad.call(this, request, parent, isMain);
+    if (request === '../lib/problem-tag-canonical' || request === '../lib/teach-fields') return originalLoad.call(this, request, parent, isMain);
     if (request === './setting') return { langs: { cc: {}, py: {} } };
     if (request === '../service/bus') {
         return {
@@ -732,7 +743,6 @@ describe('managed programming creation boundary', () => {
                 difficulty: 3,
                 pidNamespaceId: 'builtin:self',
                 sourceMeta: { template: 'self', year: new Date().getFullYear() },
-                knowledgeMapId: '507f1f77bcf86cd799439010',
                 mindmapNodeIds: [],
             });
             expect(createCalls[0][2]).to.equal(42);
@@ -1119,6 +1129,33 @@ describe('managed programming publication service seam', () => {
         expect(result).to.equal(null);
         expect(currentDraft.hidden).to.equal(true);
         expect(documentUpdateCalls).to.deep.equal([]);
+    });
+
+    it('keeps a confirmed managed problem hidden at contest end when it lacks a published public mindmap node', async () => {
+        currentDraft = {
+            ...publishedDoc,
+            hidden: true,
+            structureRevision: 3,
+            knowledgeNodeIds: ['invalid-node'],
+            managedAuthoring: { ...publishedDoc.managedAuthoring, selectedMindmapNodeIds: ['invalid-node'], metadataStatus: 'confirmed' },
+        };
+
+        const result = await ProblemModel.autoRevealConfirmedManagedProgrammingProblem({
+            domainId: 'system',
+            docId: 7,
+            contestId: 'contest-1',
+        });
+
+        expect(result).to.equal(null);
+        expect(currentDraft.hidden).to.equal(true);
+        expect(documentUpdateCalls).to.deep.equal([]);
+        expect(
+            logs.some(
+                (entry) =>
+                    entry[0] === 'warn' &&
+                    String(entry[1]).includes('missing-public-mindmap-node'),
+            ),
+        ).to.equal(true);
     });
 
     it('forwards an explicit hidden final state to the canonical persistence service', async () => {

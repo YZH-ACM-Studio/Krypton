@@ -1,5 +1,6 @@
 import { Filter, ObjectId } from 'mongodb';
 import type { Context } from '../context';
+import { ForbiddenError, localizedErrorText } from '../error';
 import { MessageDoc } from '../interface';
 import bus from '../service/bus';
 import db from '../service/db';
@@ -49,12 +50,49 @@ class MessageModel {
 
     @ArgMethod
     static async send(from: number, to: number | number[], content: string, flag: number = MessageModel.FLAG_UNREAD) {
-        if (!Array.isArray(to)) to = [to];
-        const base = { from, content, flag, to };
-        if (!to.length) return base;
+        const wasArray = Array.isArray(to);
+        const rawRecipients = wasArray ? to : [to];
+        const positiveIds = [...new Set(rawRecipients)].filter(
+            (id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
+        );
+        let recipients = rawRecipients;
+        if (positiveIds.length) {
+            const userColl = (user as { coll?: { find?: (...args: any[]) => any } })?.coll;
+            const dbUserColl = db.collection('user') as { find?: (...args: any[]) => any };
+            let virtualIds: number[] = [];
+            if (typeof userColl?.find === 'function') {
+                const docs = await userColl
+                    .find({ _id: { $in: positiveIds }, isVirtual: true }, { projection: { _id: 1 } })
+                    .toArray();
+                virtualIds = Array.isArray(docs) ? docs.map((doc: any) => doc._id) : [];
+            } else if (typeof dbUserColl?.find === 'function') {
+                const docs = await dbUserColl
+                    .find({ _id: { $in: positiveIds }, isVirtual: true }, { projection: { _id: 1 } })
+                    .toArray();
+                virtualIds = Array.isArray(docs) ? docs.map((doc: any) => doc._id) : [];
+            } else if (typeof (user as { getMulti?: (...args: any[]) => any })?.getMulti === 'function') {
+                const cursor = (user as any).getMulti({ _id: { $in: positiveIds }, isVirtual: true });
+                const docs =
+                    typeof cursor?.project === 'function'
+                        ? await cursor.project({ _id: 1, isVirtual: 1 }).toArray()
+                        : await cursor.toArray();
+                virtualIds = Array.isArray(docs)
+                    ? docs.filter((doc: any) => doc?.isVirtual === true).map((doc: any) => doc._id)
+                    : [];
+            }
+            if (virtualIds.length) {
+                if (!wasArray) {
+                    throw new ForbiddenError(localizedErrorText`虚拟账号不可接收私信或通知`);
+                }
+                const virtualSet = new Set(virtualIds);
+                recipients = rawRecipients.filter((uid) => !virtualSet.has(uid));
+            }
+        }
+        const base = { from, content, flag, to: recipients };
+        if (!recipients.length) return base;
         await MessageModel.coll.insertOne(base);
-        MessageModel.invalidateUnreadCache([from, ...to]);
-        bus.broadcast('user/message', to, base);
+        MessageModel.invalidateUnreadCache([from, ...recipients]);
+        bus.broadcast('user/message', recipients, base);
         return base;
     }
 

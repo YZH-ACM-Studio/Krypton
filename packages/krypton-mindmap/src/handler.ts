@@ -1,6 +1,9 @@
 /**
- * Routes for the merged knowledge graph: the public course browser, the
- * course-node editor, and the administrator workspace.
+ * Routes for the multi-map dual-track knowledge graph:
+ * 1. Public read-only browser (`/mindmap`, `/api/mindmap/problems`)
+ * 2. Public mindmap admin workspace (`/admin/mindmap`, `/api/mindmap/admin/*`)
+ * 3. Teacher personal mindmap workspace (`/teach/mindmaps`, `/teach/mindmaps/:mapId/edit`, `/api/mindmap/teacher/*`)
+ * 4. Explicit 410 tombstones for retired shared-subtree routes (`/mindmap/:nodeId/edit`, etc.)
  */
 import { Logger } from '@hydrooj/utils';
 import type { Context } from 'hydrooj';
@@ -10,58 +13,96 @@ import {
     NotFoundError,
     ObjectId,
     param,
+    PERM,
     PermissionError,
     PRIV,
     PrivilegeError,
     ProblemModel,
-    TrainingModel,
     Types,
 } from 'hydrooj';
 import {
-    assertCourseVisibility,
-    canEditCourseSubtree,
-    canReadCourseNodeEditor,
-    canReadCourseNodeProblems,
-    canSeeCourseNode,
-    getMergedMap,
-    setCourseNodeSettings,
-    setCourseNodeVirtualAttribution,
-    toCourseView,
-    type CourseNodeView,
-    type MindmapActor,
-    type MindmapVirtualAttribution,
-    type VirtualAttributionServiceClient,
-} from './course-nodes';
-import { ALGORITHM_KNOWLEDGE_MAP_TITLE } from './default-map';
+    canCloneTeacherMindmap,
+    canEditTeacherMindmap,
+    canManagePublicMindmaps,
+    canReadPublicMindmap,
+    canReadTeacherMindmap,
+    canUseTeacherMindmaps,
+    getManagePublicMindmapPriv,
+    hasValidActorId,
+    isSystemAdmin,
+} from './access';
+import { pickDefaultPublicMindmap } from './default-map';
 import { MindmapRequestError } from './error';
 import {
-    createNode,
-    deleteNode,
-    getKnowledgeMap,
-    getNodeReferenceCounts,
+    applyUpstreamPullDiff,
+    cloneTeacherMindmap,
+    forkPublicMindmapForTeacher,
+    previewUpstreamPullDiff,
+} from './fork-sync';
+import {
+    attachProblemToPublicNode,
+    cleanInvalidTeacherNodeProblems,
+    createPublicMindmap,
+    createPublicNode,
+    createTeacherMindmap,
+    createTeacherNode,
+    deletePublicMindmap,
+    deletePublicNode,
+    deleteTeacherMindmap,
+    deleteTeacherNode,
+    detachProblemFromPublicNode,
+    getMindmapById,
+    getPublicMindmap,
+    getPublicNodeReferenceCounts,
+    getTeacherMindmap,
     listAllNodes,
-    listProblemsForNode,
-    loadNodeProblemScope,
-    moveNode,
-    searchProblemsForAdmin,
-    updateKnowledgeMap,
-    updateNode,
-    type NodeMutationVersionUpdate,
+    listPublicMindmaps,
+    listPublicNodeProblems,
+    listTeacherMindmaps,
+    listTeacherNodeProblems,
+    loadNodeScope,
+    migratePublicNodeProblems,
+    movePublicNode,
+    moveTeacherNode,
+    removeTeacherNodeProblem,
+    reorderPublicMindmaps,
+    searchProblemsForPublicAdmin,
+    searchProblemsForTeacherSelection,
+    setTeacherNodeProblems,
+    addTeacherNodeProblems,
+    updatePublicMindmap,
+    updatePublicNode,
+    updateTeacherMindmap,
+    updateTeacherNode,
 } from './model';
-import type { KnowledgeMapDoc, MindmapNode } from './types';
+import {
+    canActorViewProblemDoc,
+    documentColl,
+    findSelectableProblemDocIds,
+    HYDRO_PROBLEM_DOCTYPE,
+    isTeacherMapBoundToManagedCourse,
+    listCatalogVirtualAccounts,
+    listCoursesBoundToMindmap,
+    parseOptionalVirtualOwnerUid,
+    resolveVirtualAccountsByUids,
+} from './problem-scope';
+import type {
+    MindmapActor,
+    MindmapNodeDoc,
+    MindmapVirtualAccountSummary,
+    PublicMindmapDoc,
+    TeacherMindmapDoc,
+} from './types';
 
 const logger = new Logger('krypton-mindmap.handler');
+const PERM_VIEW_BIT = (PERM as Record<string, bigint | undefined>)?.PERM_VIEW ?? (1n << 0n);
+const PRIV_VIEW_ALL_DOMAIN_BIT = (PRIV as Record<string, number | undefined>)?.PRIV_VIEW_ALL_DOMAIN ?? (1 << 11);
 
-interface ActorUser {
-    _id?: number;
-    hasPriv?: (...privileges: number[]) => boolean;
-}
-
-function actorOf(user: ActorUser | null | undefined): MindmapActor {
-    return {
-        _id: typeof user?._id === 'number' ? user._id : 0,
-        hasPriv: (...privileges: number[]) => (typeof user?.hasPriv === 'function' ? user.hasPriv(...privileges) === true : false),
-    };
+function actorOf(user: any): MindmapActor {
+    if (!user || typeof user !== 'object') {
+        return { _id: 0, hasPriv: () => false, hasPerm: () => false };
+    }
+    return user as MindmapActor;
 }
 
 function canExposeProblemMetadata(user: any, domainId: string): boolean {
@@ -79,268 +120,69 @@ function canExposeProblemMetadata(user: any, domainId: string): boolean {
     }
 }
 
-function serializeNode(node: MindmapNode) {
+function serializeNode(node: MindmapNodeDoc) {
     return {
-        ...node,
         _id: node._id.toHexString(),
         mapId: node.mapId.toHexString(),
         parentId: node.parentId ? node.parentId.toHexString() : null,
-        ...(node.virtualAttributionId ? { virtualAttributionId: node.virtualAttributionId.toHexString() } : {}),
-        ...(node.createdAt ? { createdAt: new Date(node.createdAt).toISOString() } : {}),
-        ...(node.updatedAt ? { updatedAt: new Date(node.updatedAt).toISOString() } : {}),
+        topic: node.topic,
+        ...(node.description !== undefined ? { description: node.description } : {}),
+        ...(node.color !== undefined ? { color: node.color } : {}),
+        ...(node.layoutSide !== undefined ? { layoutSide: node.layoutSide } : {}),
+        order: node.order,
+        tags: [...node.tags],
+        ...(node.sourcePublicNodeId !== undefined
+            ? { sourcePublicNodeId: node.sourcePublicNodeId ? node.sourcePublicNodeId.toHexString() : null }
+            : {}),
+        ...(node.problemDocIds !== undefined ? { problemDocIds: [...node.problemDocIds] } : {}),
+        createdAt: new Date(node.createdAt).toISOString(),
+        updatedAt: new Date(node.updatedAt).toISOString(),
     };
 }
 
-const ATTRIBUTION_HEX = /^[0-9a-fA-F]{24}$/;
-
-function virtualAttributionClient(): Partial<VirtualAttributionServiceClient> | undefined {
-    return (global as any).Hydro?.model?.virtualAttribution as Partial<VirtualAttributionServiceClient> | undefined;
-}
-
-async function resolveVirtualAttributions(ids: readonly string[]): Promise<Map<string, MindmapVirtualAttribution>> {
-    const unique = [...new Set(ids.filter(Boolean))];
-    if (!unique.length) return new Map();
-    const client = virtualAttributionClient();
-    if (typeof client?.getVirtualAttributionsByIds !== 'function') {
-        throw new TypeError('virtualAttribution service is unavailable');
-    }
-    return await client.getVirtualAttributionsByIds(unique);
-}
-
-async function listCatalogVirtualAttributions(): Promise<Array<MindmapVirtualAttribution & { revision?: number }>> {
-    const client = virtualAttributionClient();
-    if (typeof client?.listVirtualAttributions !== 'function') return [];
-    return await client.listVirtualAttributions();
-}
-
-function parseFilterVirtualAttributionId(raw: unknown): string | null {
-    if (raw === undefined || raw === null || raw === '') return null;
-    if (typeof raw !== 'string') throw new MindmapRequestError(localizedErrorText`展示署名编号无效`);
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    if (!ATTRIBUTION_HEX.test(trimmed)) throw new MindmapRequestError(localizedErrorText`展示署名编号无效`);
-    return trimmed.toLowerCase();
-}
-
-function serializeMap(config: KnowledgeMapDoc) {
-    return {
-        _id: config._id.toHexString(),
-        title: config.title,
-        rootNodeId: config.rootNodeId.toHexString(),
-        visibility: config.visibility,
-        layoutDirection: config.layoutDirection,
-        ...(config.createdAt ? { createdAt: new Date(config.createdAt).toISOString() } : {}),
-        ...(config.updatedAt ? { updatedAt: new Date(config.updatedAt).toISOString() } : {}),
-    };
-}
-
-function serializePublicNode(node: MindmapNode, exposeProblemMetadata: boolean) {
+function serializePublicBrowseNode(node: MindmapNodeDoc, exposeProblemMetadata: boolean) {
     const serialized = serializeNode(node);
     return {
         ...serialized,
-        problemIds: [] as string[],
         tags: exposeProblemMetadata ? serialized.tags : [],
     };
 }
 
-function nodeAndDescendants(nodes: MindmapNode[], rootHex: string): MindmapNode[] {
-    const children = new Map<string, MindmapNode[]>();
-    let root: MindmapNode | undefined;
-    for (const node of nodes) {
-        if (node._id.toHexString() === rootHex) root = node;
-        const parent = node.parentId?.toHexString();
-        if (!parent) continue;
-        const list = children.get(parent) ?? [];
-        list.push(node);
-        children.set(parent, list);
-    }
-    if (!root) throw new Error(`mindmap node missing node=${rootHex}`);
-    const selected = [root];
-    const seen = new Set<string>([rootHex]);
-    const stack = [...(children.get(rootHex) ?? [])];
-    while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) break;
-        const id = node._id.toHexString();
-        if (seen.has(id)) throw new Error(`mindmap cycle node=${id}`);
-        seen.add(id);
-        selected.push(node);
-        for (const child of children.get(id) ?? []) stack.push(child);
-    }
-    return selected;
-}
-
-interface PublicCourseView extends CourseNodeView {
-    mine: boolean;
-    canEdit: boolean;
-}
-
-function lowestPublicCourse<T extends CourseNodeView>(courses: T[]): T | undefined {
-    return courses.find((course) => course.visibility === 'public');
-}
-
-function defaultCourse(courses: PublicCourseView[]): PublicCourseView | undefined {
-    return courses.find((course) => course.title === '算法' || course.title === ALGORITHM_KNOWLEDGE_MAP_TITLE)
-        ?? courses.find((course) => course.mine)
-        ?? lowestPublicCourse(courses);
-}
-
-function boundCourseNodeId(value: unknown, domainId: string, uid: number): string {
-    if (value instanceof ObjectId) return value.toHexString();
-    throw new Error(`mindmap course binding knowledgeCourseNodeId is invalid domain=${domainId} uid=${uid}`);
-}
-
-/** Course-binding half of「我的」: owner or maintainer of a same-domain course tied to the node. */
-async function boundCourseNodeIds(domainId: string, uid: number): Promise<Set<string>> {
-    const ids = new Set<string>();
-    if (!Number.isSafeInteger(uid) || uid <= 0) return ids;
-    const rows = await TrainingModel.getMulti(domainId, {
-        kind: 'course',
-        knowledgeCourseNodeId: { $exists: true, $ne: null },
-        $or: [{ owner: uid }, { maintainer: uid }],
-    }).project({ knowledgeCourseNodeId: 1 }).toArray();
-    for (const row of rows) ids.add(boundCourseNodeId(row.knowledgeCourseNodeId, domainId, uid));
-    return ids;
-}
-
-async function mineCourseNodeIds(domainId: string, uid: number, courses: CourseNodeView[]): Promise<Set<string>> {
-    const ids = new Set<string>();
-    if (!Number.isSafeInteger(uid) || uid <= 0) return ids;
-    for (const course of courses) {
-        if (course.ownerUids.includes(uid)) ids.add(course.id);
-    }
-    for (const id of await boundCourseNodeIds(domainId, uid)) ids.add(id);
-    return ids;
-}
-
-function courseViewsFromNodes(map: KnowledgeMapDoc, nodes: MindmapNode[]): CourseNodeView[] {
-    return nodes
-        .filter((node) => node.parentId?.equals(map.rootNodeId))
-        .sort((left, right) => {
-            const order = Number(left.order || 0) - Number(right.order || 0);
-            return order || left._id.toHexString().localeCompare(right._id.toHexString());
-        })
-        .map(toCourseView);
-}
-
-function compareNodesByDbOrder(left: MindmapNode, right: MindmapNode): number {
-    const leftParent = left.parentId?.toHexString() ?? '';
-    const rightParent = right.parentId?.toHexString() ?? '';
-    if (leftParent !== rightParent) return leftParent < rightParent ? -1 : 1;
-    const order = Number(left.order || 0) - Number(right.order || 0);
-    if (order !== 0) return order;
-    return left._id.toHexString().localeCompare(right._id.toHexString());
-}
-
-function isMindmapNode(value: unknown): value is MindmapNode {
-    return Boolean(value && typeof value === 'object' && (value as { _id?: unknown })._id instanceof ObjectId);
-}
-
-async function adminSnapshot(
-    domainId: string,
-    requestedMapId?: ObjectId | string,
-    loadedMap?: KnowledgeMapDoc,
-    loadedNodes?: MindmapNode[],
-) {
-    const map = loadedMap ?? (await getMergedMap());
-    const requested = requestedMapId ? (typeof requestedMapId === 'string' ? requestedMapId : requestedMapId.toHexString()) : '';
-    const staleMapId = requested && requested !== map._id.toHexString() ? requested : null;
-    if (staleMapId) logger.error('Mindmap admin found unavailable map id map=%s', staleMapId);
-    const nodes = loadedNodes ?? (await listAllNodes(map._id, map));
-    const referenceCounts = await getNodeReferenceCounts(domainId, map._id, nodes, undefined, map);
-    const virtualAttributions = await listCatalogVirtualAttributions();
+function serializePublicMap(map: PublicMindmapDoc, virtualOwners?: ReadonlyMap<number, MindmapVirtualAccountSummary>) {
+    const ownerUid = map.ownerUid ?? null;
+    const virtualOwner = ownerUid !== null ? virtualOwners?.get(ownerUid) : undefined;
     return {
-        nodes: nodes.map(serializeNode),
-        config: serializeMap(map),
-        referenceCounts,
-        staleMapId,
-        ...(virtualAttributions.length ? { virtualAttributions } : {}),
+        _id: map._id.toHexString(),
+        kind: 'public' as const,
+        title: map.title,
+        ...(map.description !== undefined ? { description: map.description } : {}),
+        rootNodeId: map.rootNodeId.toHexString(),
+        layoutDirection: map.layoutDirection,
+        order: map.order,
+        publicVisibility: map.publicVisibility,
+        ownerUid,
+        ...(virtualOwner ? { virtualOwner } : {}),
+        createdAt: new Date(map.createdAt).toISOString(),
+        updatedAt: new Date(map.updatedAt).toISOString(),
     };
 }
 
-async function courseEditorSnapshot(
-    domainId: string,
-    course: CourseNodeView,
-    canEdit: boolean,
-    loadedMap?: KnowledgeMapDoc,
-    loadedNodes?: MindmapNode[],
-) {
-    const map = loadedMap ?? (await getMergedMap());
-    const nodes = loadedNodes ?? (await listAllNodes(map._id, map));
-    const subtree = nodeAndDescendants(nodes, course.id);
-    const counts = await getNodeReferenceCounts(
-        domainId,
-        map._id,
-        nodes,
-        subtree.map((node) => node._id),
-        map,
-    );
-    const referenceCounts: Record<string, number> = {};
-    for (const node of subtree) {
-        const id = node._id.toHexString();
-        const count = counts[id];
-        if (count === undefined) throw new Error(`mindmap reference count missing node=${id}`);
-        referenceCounts[id] = count;
-    }
-    const resolvedMap = course.virtualAttributionId ? await resolveVirtualAttributions([course.virtualAttributionId]) : new Map();
-    const resolvedAttr = course.virtualAttributionId ? resolvedMap.get(course.virtualAttributionId) : undefined;
-    const enrichedCourse: CourseNodeView = {
-        ...course,
-        ...(resolvedAttr ? { virtualAttribution: resolvedAttr } : {}),
-    };
-    const virtualAttributions = canEdit ? await listCatalogVirtualAttributions() : [];
+function serializeTeacherMap(map: TeacherMindmapDoc) {
     return {
-        courseNode: enrichedCourse,
-        nodes: subtree.map(serializeNode),
-        referenceCounts,
-        config: serializeMap(map),
-        canEdit,
-        ...(canEdit && virtualAttributions.length ? { virtualAttributions } : {}),
+        _id: map._id.toHexString(),
+        kind: 'teacher' as const,
+        domainId: map.domainId,
+        ownerUid: map.ownerUid,
+        title: map.title,
+        ...(map.description !== undefined ? { description: map.description } : {}),
+        rootNodeId: map.rootNodeId.toHexString(),
+        layoutDirection: map.layoutDirection,
+        order: map.order,
+        sourcePublicMapId: map.sourcePublicMapId ? map.sourcePublicMapId.toHexString() : null,
+        sourcePublicMapSyncedAt: map.sourcePublicMapSyncedAt ? new Date(map.sourcePublicMapSyncedAt).toISOString() : null,
+        createdAt: new Date(map.createdAt).toISOString(),
+        updatedAt: new Date(map.updatedAt).toISOString(),
     };
-}
-
-function courseNodeForEditor(nodeId: ObjectId, map: KnowledgeMapDoc, nodes: MindmapNode[]): CourseNodeView {
-    const courses = courseViewsFromNodes(map, nodes);
-    const course = courses.find((entry) => entry.id === nodeId.toHexString());
-    if (!course) throw new NotFoundError(localizedErrorText`课程节点`, nodeId.toHexString());
-    return course;
-}
-
-function denyCourseEditor(domainId: string, actorId: number, nodeId: string): never {
-    logger.warn('Mindmap course edit denied domain=%s actor=%d node=%s result=forbidden', domainId, actorId, nodeId);
-    throw new PermissionError();
-}
-
-function requireCourseEditor(
-    actor: MindmapActor,
-    nodeId: ObjectId,
-    domainId: string,
-    map: KnowledgeMapDoc,
-    nodes: MindmapNode[],
-): CourseNodeView {
-    const course = courseNodeForEditor(nodeId, map, nodes);
-    if (!canEditCourseSubtree(actor, course)) denyCourseEditor(domainId, actor._id, course.id);
-    return course;
-}
-
-/** D11 read-only: whoever may read a course editor snapshot may also list the problems under its nodes. */
-async function canReadCourseProblems(actor: MindmapActor, course: CourseNodeView, domainId: string): Promise<boolean> {
-    if (canSeeCourseNode(actor, course)) return true;
-    return canReadCourseNodeProblems(actor, course, await boundCourseNodeIds(domainId, actor._id));
-}
-
-/** Editors keep canEdit true. Course-binding owners and maintainers get the same snapshot read-only. */
-async function courseEditorAccess(
-    actor: MindmapActor,
-    nodeId: ObjectId,
-    domainId: string,
-    map: KnowledgeMapDoc,
-    nodes: MindmapNode[],
-): Promise<{ course: CourseNodeView; canEdit: boolean }> {
-    const course = courseNodeForEditor(nodeId, map, nodes);
-    if (canEditCourseSubtree(actor, course)) return { course, canEdit: true };
-    if (canReadCourseNodeEditor(actor, course, await boundCourseNodeIds(domainId, actor._id))) return { course, canEdit: false };
-    denyCourseEditor(domainId, actor._id, course.id);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -349,22 +191,41 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
     return prototype === Object.prototype || prototype === null;
 }
 
-function parsePayload(payload: string | undefined): Record<string, unknown> {
-    if (!payload) throw new MindmapRequestError(localizedErrorText`缺少操作数据`);
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(payload);
-    } catch {
-        throw new MindmapRequestError(localizedErrorText`操作数据不是有效 JSON`);
+function parsePayload(payload: string | undefined, fallbackBody?: Record<string, unknown>): Record<string, unknown> {
+    if (payload !== undefined && payload !== '') {
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(payload);
+        } catch {
+            throw new MindmapRequestError(localizedErrorText`操作数据不是有效 JSON`);
+        }
+        if (!isPlainObject(parsed)) throw new MindmapRequestError(localizedErrorText`操作数据必须是对象`);
+        return parsed;
     }
-    if (!isPlainObject(parsed)) throw new MindmapRequestError(localizedErrorText`操作数据必须是对象`);
-    return parsed;
+    if (fallbackBody && isPlainObject(fallbackBody)) {
+        const cleaned: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(fallbackBody)) {
+            if (key === 'operation' || key === 'payload' || key === '_csrf') continue;
+            cleaned[key] = value;
+        }
+        if (Object.keys(cleaned).length) return cleaned;
+    }
+    throw new MindmapRequestError(localizedErrorText`缺少操作数据`);
 }
 
 function requiredString(payload: Record<string, unknown>, field: string): string {
     const value = payload[field];
     if (typeof value !== 'string' || !value.trim()) throw new MindmapRequestError(localizedErrorText`${field} 必填`);
     return value;
+}
+
+function requiredPositiveInt(payload: Record<string, unknown>, field: string): number {
+    const raw = payload[field];
+    const parsed = typeof raw === 'string' && /^[1-9]\d*$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+    if (typeof parsed !== 'number' || !Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new MindmapRequestError(localizedErrorText`${field} 必须是正整数`);
+    }
+    return parsed;
 }
 
 function requiredDate(payload: Record<string, unknown>, field: string): Date {
@@ -379,109 +240,387 @@ function assertOnlyKeys(value: Record<string, unknown>, allowed: readonly string
     if (unknown.length) throw new MindmapRequestError(localizedErrorText`${label}包含不支持的字段：${unknown.join('、')}`);
 }
 
-function legacyBodyFields(body: Record<string, unknown>): string[] {
-    return Object.keys(body).filter((key) => !['operation', 'payload', '_csrf'].includes(key));
+async function resolveVirtualOwnersGracefully(uids: readonly number[]): Promise<Map<number, MindmapVirtualAccountSummary>> {
+    const unique = [...new Set(uids.filter((uid) => Number.isSafeInteger(uid) && uid > 0))];
+    if (!unique.length) return new Map();
+    return await resolveVirtualAccountsByUids(unique);
 }
 
-interface MutationFailure {
-    code?: number;
-    params?: unknown[];
-    mindmapMutationContext?: unknown;
-    stack?: string;
-    message?: string;
-}
-
-function asMutationFailure(error: unknown): MutationFailure {
-    if (!error || typeof error !== 'object') return { message: String(error) };
-    return error as MutationFailure;
-}
-
-interface PreloadedGraph {
-    map: KnowledgeMapDoc;
-    nodes: MindmapNode[];
-}
-
-interface MutateFinishContext {
-    mapId: string;
-    nextMap?: KnowledgeMapDoc;
-    nextNodes?: MindmapNode[];
-}
-
-function applyMutationToPreloaded(
-    preloaded: PreloadedGraph | undefined,
-    operation: 'create' | 'update' | 'move' | 'delete',
-    mutatedNode: unknown,
-    deletedNodeId: string | null,
-    versions: NodeMutationVersionUpdate,
-): { nextMap?: KnowledgeMapDoc; nextNodes?: MindmapNode[] } {
-    if (!preloaded) return {};
-    const nextMap = versions.mapUpdatedAt ? { ...preloaded.map, updatedAt: versions.mapUpdatedAt } : preloaded.map;
-    const withUpdatedParent = (list: MindmapNode[]): MindmapNode[] => {
-        if (!versions.parentId || !versions.parentUpdatedAt) return list;
-        return list.map((node) => (node._id.equals(versions.parentId!) ? { ...node, updatedAt: versions.parentUpdatedAt! } : node));
+async function buildAdminSnapshot(domainId: string, requestedMapId?: ObjectId | string | null) {
+    const maps = await listPublicMindmaps({ internalUnfiltered: true });
+    const ownerUids = maps.map((m) => m.ownerUid).filter((uid): uid is number => typeof uid === 'number' && uid > 0);
+    const [virtualOwners, virtualAccounts] = await Promise.all([
+        resolveVirtualOwnersGracefully(ownerUids),
+        listCatalogVirtualAccounts({ includeInactive: true }),
+    ]);
+    const requestedHex = requestedMapId
+        ? typeof requestedMapId === 'string'
+            ? requestedMapId
+            : requestedMapId.toHexString()
+        : '';
+    const activeMap = (requestedHex ? maps.find((m) => m._id.toHexString() === requestedHex) : undefined) ?? maps[0] ?? null;
+    const staleMapId = requestedHex && !activeMap ? requestedHex : null;
+    let nodes: MindmapNodeDoc[] = [];
+    let referenceCounts: Record<string, number> = {};
+    if (activeMap) {
+        nodes = await listAllNodes(activeMap._id, activeMap);
+        referenceCounts = await getPublicNodeReferenceCounts(domainId, activeMap._id, nodes, activeMap);
+    }
+    return {
+        maps: maps.map((m) => serializePublicMap(m, virtualOwners)),
+        activeMap: activeMap ? serializePublicMap(activeMap, virtualOwners) : null,
+        nodes: nodes.map(serializeNode),
+        referenceCounts,
+        staleMapId,
+        virtualAccounts,
     };
-    if (operation === 'create') {
-        if (!isMindmapNode(mutatedNode)) return {};
-        return {
-            nextMap,
-            nextNodes: [...withUpdatedParent(preloaded.nodes), mutatedNode].sort(compareNodesByDbOrder),
-        };
-    }
-    if (operation === 'update' || operation === 'move') {
-        if (!isMindmapNode(mutatedNode)) return {};
-        const nextNodes = withUpdatedParent(preloaded.nodes)
-            .map((node) => (node._id.equals(mutatedNode._id) ? mutatedNode : node))
-            .sort(compareNodesByDbOrder);
-        return { nextMap, nextNodes };
-    }
-    if (operation === 'delete') {
-        if (!deletedNodeId || !(versions.mapUpdatedAt instanceof Date) || !ObjectId.isValid(deletedNodeId)) return {};
-        const normalizedDeletedId = new ObjectId(deletedNodeId).toHexString();
-        return {
-            nextMap,
-            nextNodes: preloaded.nodes.filter((node) => node._id.toHexString() !== normalizedDeletedId),
-        };
-    }
-    return {};
 }
 
-async function mutateNodes(
-    handler: Handler,
-    operation: 'create' | 'update' | 'move' | 'delete',
-    payloadJson: string | undefined,
-    finish: (ctx: MutateFinishContext) => Promise<Record<string, unknown>>,
-    preloaded?: PreloadedGraph,
-): Promise<void> {
-    const domainId = String(handler.domain?._id);
-    const actor = actorOf(handler.user as ActorUser);
-    let payload: Record<string, unknown> = {};
-    let committed = false;
-    try {
-        const rawBody = (handler.request.body || {}) as Record<string, unknown>;
-        const legacyFields = legacyBodyFields(rawBody);
-        if (legacyFields.length) throw new MindmapRequestError(localizedErrorText`旧版写入字段已停用：${legacyFields.join('、')}`);
-        payload = parsePayload(payloadJson);
-        const mapId = requiredString(payload, 'mapId');
-        const expectedMapUpdatedAt = requiredDate(payload, 'expectedMapUpdatedAt');
-        let versionUpdate: NodeMutationVersionUpdate = {};
-        const preloadOptions = preloaded
+async function buildTeacherEditorSnapshot(
+    domainId: string,
+    map: TeacherMindmapDoc,
+    actor: MindmapActor,
+    boundToManagedCourse: boolean,
+) {
+    const [nodes, boundCourses, sourcePublicMap] = await Promise.all([
+        listAllNodes(map._id, map),
+        listCoursesBoundToMindmap(domainId, [map._id]),
+        map.sourcePublicMapId ? getPublicMindmap(map.sourcePublicMapId, { schemaChecked: true }) : Promise.resolve(null),
+    ]);
+    const canEdit = canEditTeacherMindmap(actor, map, domainId);
+    const canClone = canCloneTeacherMindmap(actor, map, domainId, { boundToManagedCourse });
+    const canSeeFullDetails = canEdit || isSystemAdmin(actor);
+    const isCourseAdmin = typeof actor.hasPerm === 'function' && actor.hasPerm(PERM.PERM_EDIT_COURSE) === true;
+
+    let visibleDocIds: Set<number> | null = null;
+    if (!canSeeFullDetails) {
+        const allDocIds = [...new Set(nodes.flatMap((node) => node.problemDocIds ?? []))];
+        visibleDocIds = new Set<number>();
+        if (allDocIds.length > 0) {
+            const [selectable, docs] = await Promise.all([
+                findSelectableProblemDocIds(domainId, actor, allDocIds),
+                documentColl
+                    .find({
+                        domainId,
+                        docType: HYDRO_PROBLEM_DOCTYPE,
+                        docId: { $in: allDocIds },
+                        archivedAt: { $exists: false },
+                    })
+                    .project({ domainId: 1, docId: 1, hidden: 1, archivedAt: 1, schoolBank: 1, owner: 1, authoringMode: 1 })
+                    .toArray(),
+            ]);
+            for (const doc of docs) {
+                if (selectable.has(doc.docId) || canActorViewProblemDoc(actor, doc, domainId)) {
+                    visibleDocIds.add(doc.docId);
+                }
+            }
+        }
+    }
+
+    const serializedNodes = nodes.map((node) => {
+        const serialized = serializeNode(node);
+        if (visibleDocIds !== null && serialized.problemDocIds !== undefined) {
+            serialized.problemDocIds = serialized.problemDocIds.filter((docId) => visibleDocIds!.has(docId));
+        }
+        return serialized;
+    });
+    const visibleBoundCourses = canSeeFullDetails || isCourseAdmin
+        ? boundCourses
+        : boundCourses.filter((c) => c.owner === actor._id || c.maintainer.includes(actor._id));
+    const visibleSourcePublicMap = sourcePublicMap && canReadPublicMindmap(actor, sourcePublicMap) ? sourcePublicMap : null;
+
+    return {
+        map: serializeTeacherMap(map),
+        nodes: serializedNodes,
+        canEdit,
+        canClone,
+        boundCourses: visibleBoundCourses.map((c) => ({ tid: c.docId.toHexString(), title: c.title })),
+        ...(visibleSourcePublicMap
             ? {
-                  loadedMap: preloaded.map,
-                  loadedNodes: preloaded.nodes,
-                  onVersions: (versions: NodeMutationVersionUpdate) => {
-                      versionUpdate = versions;
+                  sourcePublicMapSummary: {
+                      _id: visibleSourcePublicMap._id.toHexString(),
+                      title: visibleSourcePublicMap.title,
+                      publicVisibility: visibleSourcePublicMap.publicVisibility,
+                      updatedAt: visibleSourcePublicMap.updatedAt.toISOString(),
                   },
               }
-            : {};
-        let mutatedNode: unknown;
-        let deletedNodeId: string | null = null;
+            : {}),
+    };
+}
+
+/* ─── 1. Public Read-Only Routes ─── */
+
+class MindmapPage extends Handler {
+    noCheckPermView = true;
+
+    @param('map', Types.ObjectId, true)
+    @param('virtualOwnerUid', Types.String, true)
+    async get(_args: unknown, requestedMapId?: ObjectId, rawVirtualOwnerUid?: string) {
+        const domainId = String(this.domain?._id || '');
+        const filterVirtualOwnerUid = parseOptionalVirtualOwnerUid(rawVirtualOwnerUid, 'virtualOwnerUid');
+        // Security-first: `/mindmap` strictly shows ONLY `kind:'public', publicVisibility:'public'` maps (no drafts, no teachers_only, no teacher maps, no edit entry).
+        const allPublicMaps = await listPublicMindmaps({ visibilities: ['public'], internalUnfiltered: true });
+        const ownerUids = [
+            ...allPublicMaps.map((m) => m.ownerUid).filter((uid): uid is number => typeof uid === 'number' && uid > 0),
+            ...(filterVirtualOwnerUid !== null ? [filterVirtualOwnerUid] : []),
+        ];
+        const virtualOwners = await resolveVirtualOwnersGracefully(ownerUids);
+
+        const optionMap = new Map<number, MindmapVirtualAccountSummary>();
+        for (const map of allPublicMaps) {
+            if (typeof map.ownerUid === 'number' && map.ownerUid > 0) {
+                const summary = virtualOwners.get(map.ownerUid);
+                if (summary) optionMap.set(summary.uid, summary);
+            }
+        }
+        if (filterVirtualOwnerUid !== null) {
+            const requestedOwner = virtualOwners.get(filterVirtualOwnerUid);
+            if (requestedOwner) optionMap.set(requestedOwner.uid, requestedOwner);
+        }
+        const virtualAccountOptions = [...optionMap.values()].sort(
+            (left, right) => left.uname.localeCompare(right.uname, 'zh-CN') || left.uid - right.uid,
+        );
+
+        const filteredMaps =
+            filterVirtualOwnerUid !== null
+                ? allPublicMaps.filter((map) => map.ownerUid === filterVirtualOwnerUid)
+                : allPublicMaps;
+
+        const selected = requestedMapId
+            ? filteredMaps.find((map) => map._id.equals(requestedMapId))
+            : pickDefaultPublicMindmap(filteredMaps);
+        if (requestedMapId && !selected) {
+            throw new NotFoundError(localizedErrorText`公共导图`, requestedMapId.toHexString());
+        }
+
+        const exposeProblemMetadata = canExposeProblemMetadata(this.user, domainId);
+        const nodes = selected ? await listAllNodes(selected._id, selected) : [];
+
+        this.response.template = 'mindmap_main.html';
+        this.response.body = {
+            maps: filteredMaps.map((map) => serializePublicMap(map, virtualOwners)),
+            activeMap: selected ? serializePublicMap(selected, virtualOwners) : null,
+            nodes: nodes.map((node) => serializePublicBrowseNode(node, exposeProblemMetadata)),
+            ...(filterVirtualOwnerUid !== null ? { virtualOwnerUid: filterVirtualOwnerUid } : {}),
+            ...(virtualAccountOptions.length ? { virtualAccountOptions } : {}),
+        };
+    }
+}
+
+class ProblemsApi extends Handler {
+    @param('mapId', Types.ObjectId)
+    @param('nodeId', Types.ObjectId)
+    @param('includeStatus', Types.Boolean, true)
+    @param('includeDescendants', Types.Boolean, true)
+    async get(
+        _args: { domainId: string },
+        mapId: ObjectId,
+        nodeId: ObjectId,
+        includeStatus = false,
+        includeDescendants = true,
+    ) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const hasPerm = (perm: bigint) => typeof actor.hasPerm === 'function' && actor.hasPerm(perm) === true;
+        const canViewDomain = isSystemAdmin(actor) || actor.hasPriv(PRIV_VIEW_ALL_DOMAIN_BIT) || hasPerm(PERM_VIEW_BIT);
+        if (!canViewDomain) {
+            throw new PermissionError(PERM_VIEW_BIT);
+        }
+        const canViewProblems = isSystemAdmin(actor) || hasPerm(PERM.PERM_VIEW_PROBLEM);
+        if (!canViewProblems) {
+            throw new PermissionError(PERM.PERM_VIEW_PROBLEM);
+        }
+
+        const notFound = () => new NotFoundError(localizedErrorText`导图节点`, nodeId.toHexString());
+        const map = await getMindmapById(mapId);
+        if (!map) throw notFound();
+
+        if (map.kind === 'public') {
+            if (!canReadPublicMindmap(actor, map)) throw notFound();
+            const scope = await loadNodeScope(mapId, nodeId, map);
+            const problems = await listPublicNodeProblems(domainId, scope, {
+                mode: 'public',
+                includeHidden: false,
+                actor,
+                includeDescendants,
+            });
+            this.response.body = { problems };
+            return;
+        }
+
+        if (map.domainId !== domainId) throw notFound();
+        const boundToManagedCourse = await isTeacherMapBoundToManagedCourse(domainId, map._id, actor);
+        if (!canReadTeacherMindmap(actor, map, domainId, { boundToManagedCourse })) {
+            throw notFound();
+        }
+        const scope = await loadNodeScope(mapId, nodeId, map);
+        const editorMode = includeStatus === true && canEditTeacherMindmap(actor, map, domainId);
+        const problems = await listTeacherNodeProblems({
+            domainId,
+            actor,
+            scope,
+            mode: editorMode ? 'editor' : 'visible',
+            includeDescendants: editorMode ? false : includeDescendants,
+        });
+        this.response.body = { problems };
+    }
+}
+
+/* ─── 2. Public Mindmap Admin Routes (PRIV_EDIT_SYSTEM || PRIV_MANAGE_PUBLIC_MINDMAP) ─── */
+
+class PublicMindmapAdminBase extends Handler {
+    async init() {
+        await super.init();
+        const actor = actorOf(this.user);
+        if (canManagePublicMindmaps(actor)) return;
+        logger.warn(
+            'Mindmap admin access denied domain=%s actor=%s path=%s result=forbidden',
+            String(this.domain?._id),
+            String(this.user?._id ?? 'anonymous'),
+            this.request.path,
+        );
+        throw new PrivilegeError(getManagePublicMindmapPriv());
+    }
+}
+
+class AdminMindmapPage extends PublicMindmapAdminBase {
+    @param('map', Types.ObjectId, true)
+    async get(_args: unknown, mapId?: ObjectId) {
+        this.response.template = 'admin_mindmap.html';
+        this.response.body = await buildAdminSnapshot(String(this.domain?._id), mapId);
+    }
+}
+
+class AdminProblemSearchApi extends PublicMindmapAdminBase {
+    @param('q', Types.String, true)
+    async get(_args: unknown, q = '') {
+        this.response.body = {
+            problems: await searchProblemsForPublicAdmin(String(this.domain?._id), actorOf(this.user), q),
+        };
+    }
+}
+
+class AdminNodeProblemsApi extends PublicMindmapAdminBase {
+    @param('mapId', Types.ObjectId)
+    @param('nodeId', Types.ObjectId)
+    @param('includeDescendants', Types.Boolean, true)
+    async get(_args: unknown, mapId: ObjectId, nodeId: ObjectId, includeDescendants = false) {
+        const scope = await loadNodeScope(mapId, nodeId);
+        if (scope.map.kind !== 'public') throw new NotFoundError(localizedErrorText`公共导图`, mapId.toHexString());
+        const problems = await listPublicNodeProblems(String(this.domain?._id), scope, {
+            mode: 'admin',
+            includeHidden: true,
+            actor: actorOf(this.user),
+            includeDescendants,
+        });
+        this.response.body = { problems };
+    }
+}
+
+class AdminMutateMaps extends PublicMindmapAdminBase {
+    @param('payload', Types.String, true)
+    async postCreate(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['title', 'description', 'layoutDirection', 'order', 'publicVisibility', 'ownerUid'], '创建公共导图请求');
+        const { map } = await createPublicMindmap({
+            domainId,
+            actor,
+            title: payload.title,
+            description: payload.description,
+            layoutDirection: payload.layoutDirection,
+            order: payload.order,
+            publicVisibility: payload.publicVisibility,
+            ownerUid: payload.ownerUid,
+        });
+        this.response.body = { ok: true, ...(await buildAdminSnapshot(domainId, map._id)) };
+    }
+
+    @param('payload', Types.String, true)
+    async postUpdate(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['id', 'mapId', 'expectedUpdatedAt', 'fields'], '更新公共导图请求');
+        if (!isPlainObject(payload.fields)) throw new MindmapRequestError(localizedErrorText`fields 必须是对象`);
+        const mapId = requiredString(payload, payload.mapId ? 'mapId' : 'id');
+        const updated = await updatePublicMindmap({
+            domainId,
+            actor,
+            mapId,
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            patch: payload.fields,
+        });
+        this.response.body = { ok: true, ...(await buildAdminSnapshot(domainId, updated._id)) };
+    }
+
+    @param('payload', Types.String, true)
+    async postDelete(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['id', 'mapId', 'expectedUpdatedAt'], '删除公共导图请求');
+        const mapId = requiredString(payload, payload.mapId ? 'mapId' : 'id');
+        await deletePublicMindmap({
+            domainId,
+            actor,
+            mapId,
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+        });
+        this.response.body = { ok: true, ...(await buildAdminSnapshot(domainId)) };
+    }
+
+    @param('payload', Types.String, true)
+    async postReorder(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['orderedMapIds'], '排序公共导图请求');
+        if (!Array.isArray(payload.orderedMapIds)) throw new MindmapRequestError(localizedErrorText`orderedMapIds 必须是数组`);
+        await reorderPublicMindmaps({
+            domainId,
+            actor,
+            orderedMapIds: payload.orderedMapIds as string[],
+        });
+        this.response.body = { ok: true, ...(await buildAdminSnapshot(domainId)) };
+    }
+}
+
+class AdminMutateNodes extends PublicMindmapAdminBase {
+    @param('payload', Types.String, true)
+    async postCreate(_args: unknown, payloadJson?: string) {
+        await this.mutate('create', payloadJson);
+    }
+
+    @param('payload', Types.String, true)
+    async postUpdate(_args: unknown, payloadJson?: string) {
+        await this.mutate('update', payloadJson);
+    }
+
+    @param('payload', Types.String, true)
+    async postMove(_args: unknown, payloadJson?: string) {
+        await this.mutate('move', payloadJson);
+    }
+
+    @param('payload', Types.String, true)
+    async postDelete(_args: unknown, payloadJson?: string) {
+        await this.mutate('delete', payloadJson);
+    }
+
+    private async mutate(operation: 'create' | 'update' | 'move' | 'delete', payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        const mapId = requiredString(payload, 'mapId');
+        const expectedMapUpdatedAt = requiredDate(payload, 'expectedMapUpdatedAt');
         if (operation === 'create') {
             assertOnlyKeys(
                 payload,
-                ['mapId', 'expectedMapUpdatedAt', 'parentId', 'expectedParentUpdatedAt', 'topic', 'description', 'color', 'tags', 'problemIds'],
-                '创建请求',
+                ['mapId', 'expectedMapUpdatedAt', 'parentId', 'expectedParentUpdatedAt', 'topic', 'description', 'color', 'tags'],
+                '创建公共节点请求',
             );
-            mutatedNode = await createNode({
+            await createPublicNode({
                 domainId,
                 actor,
                 mapId,
@@ -492,13 +631,11 @@ async function mutateNodes(
                 description: payload.description,
                 color: payload.color,
                 tags: payload.tags,
-                problemIds: payload.problemIds,
-                ...preloadOptions,
             });
         } else if (operation === 'update') {
-            assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt', 'fields'], '更新请求');
+            assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt', 'fields'], '更新公共节点请求');
             if (!isPlainObject(payload.fields)) throw new MindmapRequestError(localizedErrorText`fields 必须是对象`);
-            mutatedNode = await updateNode({
+            await updatePublicNode({
                 domainId,
                 actor,
                 mapId,
@@ -506,21 +643,17 @@ async function mutateNodes(
                 id: requiredString(payload, 'id'),
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
                 patch: payload.fields,
-                ...preloadOptions,
             });
         } else if (operation === 'move') {
             assertOnlyKeys(
                 payload,
                 ['mapId', 'expectedMapUpdatedAt', 'id', 'newParentId', 'targetIndex', 'layoutSide', 'expectedUpdatedAt', 'expectedParentUpdatedAt'],
-                '移动请求',
+                '移动公共节点请求',
             );
             if (!Number.isSafeInteger(payload.targetIndex) || Number(payload.targetIndex) < 0) {
                 throw new MindmapRequestError(localizedErrorText`targetIndex 无效`);
             }
-            if (payload.layoutSide !== undefined && payload.layoutSide !== 'left' && payload.layoutSide !== 'right') {
-                throw new MindmapRequestError(localizedErrorText`layoutSide 无效`);
-            }
-            mutatedNode = await moveNode({
+            await movePublicNode({
                 domainId,
                 actor,
                 mapId,
@@ -531,397 +664,520 @@ async function mutateNodes(
                 layoutSide: payload.layoutSide as 'left' | 'right' | undefined,
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
                 expectedParentUpdatedAt: requiredDate(payload, 'expectedParentUpdatedAt'),
-                ...preloadOptions,
             });
-        } else if (operation === 'delete') {
-            assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt'], '删除请求');
-            deletedNodeId = requiredString(payload, 'id');
-            await deleteNode({
+        } else {
+            assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt'], '删除公共节点请求');
+            await deletePublicNode({
                 domainId,
                 actor,
                 mapId,
                 expectedMapUpdatedAt,
-                id: deletedNodeId,
+                id: requiredString(payload, 'id'),
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
-                ...preloadOptions,
             });
-        } else {
-            throw new MindmapRequestError(localizedErrorText`未知操作：${operation}`);
         }
-        committed = true;
-        const applied = applyMutationToPreloaded(preloaded, operation, mutatedNode, deletedNodeId, versionUpdate);
-        handler.response.body = { ok: true, ...(await finish({ mapId, ...applied })) };
-    } catch (error: unknown) {
-        const failure = asMutationFailure(error);
-        const code = typeof failure.code === 'number' ? failure.code : 500;
-        const problemList = failure.params?.[1];
-        const affectedProblems =
-            problemList && typeof problemList === 'object' && Array.isArray((problemList as { problems?: unknown }).problems)
-                ? (problemList as { problems: unknown[] }).problems.length
-                : 0;
-        const mutationContext = isPlainObject(failure.mindmapMutationContext) ? failure.mindmapMutationContext : {};
-        const fromParent = String(mutationContext.fromParent ?? '-');
-        const toParent = String(mutationContext.toParent ?? payload.newParentId ?? payload.parentId ?? '-');
-        const fromIndex = String(mutationContext.fromIndex ?? '-');
-        const toIndex = String(mutationContext.toIndex ?? payload.targetIndex ?? '-');
-        const expectedUpdatedAt = String(mutationContext.expectedUpdatedAt ?? payload.expectedUpdatedAt ?? '-');
-        const expectedParentUpdatedAt = String(mutationContext.expectedParentUpdatedAt ?? payload.expectedParentUpdatedAt ?? '-');
-        const format =
-            'Mindmap mutation failed domain=%s actor=%d map=%s operation=%s node=%s fromParent=%s toParent=%s fromIndex=%s toIndex=%s expectedUpdatedAt=%s expectedParentUpdatedAt=%s result=error committed=%s code=%d affectedProblems=%d error=%s';
-        const values = [
-            domainId,
-            actor._id,
-            String(payload.mapId || '-'),
-            operation,
-            String(payload.id || '-'),
-            fromParent,
-            toParent,
-            fromIndex,
-            toIndex,
-            expectedUpdatedAt,
-            expectedParentUpdatedAt,
-            committed ? 'yes' : 'no',
-            code,
-            affectedProblems,
-            failure.stack || failure.message || String(error),
-        ] as const;
-        if (code < 500) logger.warn(format, ...values);
-        else logger.error(format, ...values);
-        throw error;
+        this.response.body = { ok: true, ...(await buildAdminSnapshot(domainId, mapId)) };
     }
 }
 
-class MindmapPage extends Handler {
-    noCheckPermView = true;
-
-    @param('map', Types.ObjectId, true)
-    @param('course', Types.ObjectId, true)
-    @param('virtualAttributionId', Types.String, true)
-    async get(_args: unknown, mapId?: ObjectId, courseId?: ObjectId, rawVirtualAttributionId?: string) {
-        const map = await getMergedMap();
-        if (mapId && !map._id.equals(mapId)) {
-            this.response.redirect = '/mindmap';
-            return;
-        }
-        const filterAttributionId = parseFilterVirtualAttributionId(rawVirtualAttributionId);
-        const actor = actorOf(this.user as ActorUser);
-        const nodes = await listAllNodes(map._id, map);
-        // Security-first: apply course visibility BEFORE attribution resolution or filtering (A72/X10).
-        const visible = courseViewsFromNodes(map, nodes).filter((course) => canSeeCourseNode(actor, course));
-        const attributionIds = [
-            ...visible.map((course) => course.virtualAttributionId).filter((id): id is string => Boolean(id)),
-            ...(filterAttributionId ? [filterAttributionId] : []),
-        ];
-        const attributionMap = await resolveVirtualAttributions(attributionIds);
-        const optionMap = new Map<string, MindmapVirtualAttribution>();
-        for (const course of visible) {
-            if (!course.virtualAttributionId) continue;
-            const resolved = attributionMap.get(course.virtualAttributionId);
-            if (resolved) optionMap.set(resolved.id, resolved);
-        }
-        if (filterAttributionId) {
-            const requestedAttr = attributionMap.get(filterAttributionId);
-            if (requestedAttr) optionMap.set(requestedAttr.id, requestedAttr);
-        }
-        const virtualAttributionOptions = [...optionMap.values()].sort((left, right) =>
-            left.name.localeCompare(right.name, 'zh-CN') || left.id.localeCompare(right.id),
-        );
-        const filteredVisible = filterAttributionId
-            ? visible.filter((course) => course.virtualAttributionId === filterAttributionId)
-            : visible;
-        const mineIds = await mineCourseNodeIds(String(this.domain?._id), actor._id, filteredVisible);
-        const courses: PublicCourseView[] = filteredVisible.map((course) => {
-            const resolvedAttr = course.virtualAttributionId ? attributionMap.get(course.virtualAttributionId) : undefined;
-            return {
-                ...course,
-                ...(resolvedAttr ? { virtualAttribution: resolvedAttr } : {}),
-                mine: mineIds.has(course.id),
-                canEdit: canEditCourseSubtree(actor, course),
-            };
+class AdminMutateNodeProblems extends PublicMindmapAdminBase {
+    @param('payload', Types.String, true)
+    async postAttach(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['nodeId', 'docId'], '公共节点挂题请求');
+        const result = await attachProblemToPublicNode({
+            domainId,
+            actor,
+            nodeId: requiredString(payload, 'nodeId'),
+            docId: requiredPositiveInt(payload, 'docId'),
         });
-        const selected = courseId ? courses.find((course) => course.id === courseId.toHexString()) : defaultCourse(courses);
-        if (courseId && !selected) throw new NotFoundError(localizedErrorText`课程节点`, courseId.toHexString());
-        const exposeProblemMetadata = canExposeProblemMetadata(this.user, String(this.domain?._id || ''));
-        const root = nodes.find((node) => node._id.equals(map.rootNodeId));
-        if (!root) throw new Error(`mindmap root missing map=${map._id.toHexString()}`);
-        const visibleNodes = selected ? [root, ...nodeAndDescendants(nodes, selected.id).filter((node) => !node._id.equals(root._id))] : [root];
-        this.response.template = 'mindmap_main.html';
         this.response.body = {
-            config: serializeMap(map),
-            courses,
-            course: selected ? selected.id : null,
-            nodes: visibleNodes.map((node) => serializePublicNode(node, exposeProblemMetadata)),
-            ...(filterAttributionId ? { virtualAttributionId: filterAttributionId } : {}),
-            ...(virtualAttributionOptions.length ? { virtualAttributionOptions } : {}),
+            ok: true,
+            changed: result.changed,
+            docId: result.docId,
+            knowledgeNodeIds: result.knowledgeNodeIds.map((id) => id.toHexString()),
+            tag: result.tag,
+        };
+    }
+
+    @param('payload', Types.String, true)
+    async postDetach(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['nodeId', 'docId'], '公共节点卸题请求');
+        const result = await detachProblemFromPublicNode({
+            domainId,
+            actor,
+            nodeId: requiredString(payload, 'nodeId'),
+            docId: requiredPositiveInt(payload, 'docId'),
+        });
+        this.response.body = {
+            ok: true,
+            changed: result.changed,
+            docId: result.docId,
+            knowledgeNodeIds: result.knowledgeNodeIds.map((id) => id.toHexString()),
+            tag: result.tag,
         };
     }
 }
 
-class ProblemsApi extends Handler {
-    noCheckPermView = true;
-
-    @param('mapId', Types.ObjectId)
-    @param('nodeId', Types.ObjectId)
-    async get(_args: { domainId: string }, mapId: ObjectId, nodeId: ObjectId) {
+class AdminMigrateNodeProblems extends PublicMindmapAdminBase {
+    @param('payload', Types.String, true)
+    async post(_args: unknown, payloadJson?: string) {
         const domainId = String(this.domain?._id);
-        const scope = await loadNodeProblemScope(mapId, nodeId);
-        if (!scope.course || !(await canReadCourseProblems(actorOf(this.user as ActorUser), scope.course, domainId))) {
-            throw new NotFoundError(localizedErrorText`导图节点`, nodeId.toHexString());
-        }
-        const problems = await listProblemsForNode(domainId, scope);
-        this.response.body = { problems };
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['fromNodeId', 'toNodeId', 'scopeDomainId'], '批量迁移题目请求');
+        const result = await migratePublicNodeProblems(
+            requiredString(payload, 'fromNodeId'),
+            requiredString(payload, 'toNodeId'),
+            actor,
+            {
+                domainId,
+                ...(typeof payload.scopeDomainId === 'string' && payload.scopeDomainId.trim()
+                    ? { scopeDomainId: payload.scopeDomainId.trim() }
+                    : {}),
+            },
+        );
+        this.response.body = { ok: true, ...result };
     }
 }
 
-class AdminBase extends Handler {
+/* ─── 3. Teacher Personal Mindmap Routes ─── */
+
+class TeacherMindmapBase extends Handler {
     async init() {
         await super.init();
-        if (this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return;
-        logger.warn(
-            'Mindmap admin access denied domain=%s actor=%s path=%s result=forbidden',
-            String(this.domain?._id),
-            String(this.user?._id ?? 'anonymous'),
-            this.request.path,
+        const actor = actorOf(this.user);
+        if (!hasValidActorId(actor)) {
+            throw new PermissionError();
+        }
+    }
+}
+
+class TeachMindmapsPage extends TeacherMindmapBase {
+    async get() {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        if (!canUseTeacherMindmaps(actor)) throw new PermissionError();
+        const [myMaps, publicMaps] = await Promise.all([
+            listTeacherMindmaps({ domainId, actor }),
+            listPublicMindmaps({ actor, visibilities: ['public', 'teachers_only'] }),
+        ]);
+        const boundCourses = await listCoursesBoundToMindmap(
+            domainId,
+            myMaps.map((m) => m._id),
         );
-        throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
+        const coursesByMap = new Map<string, Array<{ tid: string; title: string }>>();
+        for (const course of boundCourses) {
+            const hex = course.mindmapId.toHexString();
+            const list = coursesByMap.get(hex) || [];
+            list.push({ tid: course.docId.toHexString(), title: course.title });
+            coursesByMap.set(hex, list);
+        }
+        const ownerUids = publicMaps.map((m) => m.ownerUid).filter((uid): uid is number => typeof uid === 'number' && uid > 0);
+        const virtualOwners = await resolveVirtualOwnersGracefully(ownerUids);
+
+        this.response.template = 'teach_mindmaps.html';
+        this.response.body = {
+            myMaps: myMaps.map((map) => ({
+                ...serializeTeacherMap(map),
+                boundCourses: coursesByMap.get(map._id.toHexString()) || [],
+            })),
+            publicMaps: publicMaps.map((map) => serializePublicMap(map, virtualOwners)),
+        };
     }
 }
 
-class AdminMindmapPage extends AdminBase {
-    @param('map', Types.ObjectId, true)
-    async get(_args: unknown, mapId?: ObjectId) {
-        this.response.template = 'admin_mindmap.html';
-        this.response.body = await adminSnapshot(String(this.domain?._id), mapId);
-    }
-}
-
-class AdminProblemSearchApi extends AdminBase {
+class TeachMindmapEditPage extends TeacherMindmapBase {
     @param('mapId', Types.ObjectId)
+    async get(_args: unknown, mapId: ObjectId) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const map = await getTeacherMindmap(domainId, mapId);
+        if (!map) throw new NotFoundError(localizedErrorText`教师导图`, mapId.toHexString());
+        const boundToManagedCourse = await isTeacherMapBoundToManagedCourse(domainId, map._id, actor);
+        if (!canReadTeacherMindmap(actor, map, domainId, { boundToManagedCourse })) {
+            throw new PermissionError();
+        }
+        this.response.template = 'teach_mindmap_edit.html';
+        this.response.body = await buildTeacherEditorSnapshot(domainId, map, actor, boundToManagedCourse);
+    }
+}
+
+class TeacherProblemSearchApi extends TeacherMindmapBase {
     @param('q', Types.String, true)
-    async get(_args: unknown, mapId: ObjectId, q = '') {
-        const map = await getKnowledgeMap(mapId);
-        if (!map) throw new NotFoundError(localizedErrorText`mindmap`, String(mapId));
-        this.response.body = { problems: await searchProblemsForAdmin(String(this.domain?._id), mapId, q) };
+    async get(_args: unknown, q = '') {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        if (!canUseTeacherMindmaps(actor)) throw new PermissionError();
+        this.response.body = { problems: await searchProblemsForTeacherSelection(domainId, actor, q) };
     }
 }
 
-class AdminNodeProblemsApi extends AdminBase {
-    @param('mapId', Types.ObjectId)
-    @param('nodeId', Types.ObjectId)
-    async get(_args: unknown, mapId: ObjectId, nodeId: ObjectId) {
-        const scope = await loadNodeProblemScope(mapId, nodeId);
-        const problems = await listProblemsForNode(String(this.domain?._id), scope, { includeHidden: true });
-        this.response.body = { problems };
+class TeacherMutateMapsApi extends TeacherMindmapBase {
+    @param('payload', Types.String, true)
+    async postCreate(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['title', 'description', 'layoutDirection', 'courseId'], '创建教师导图请求');
+        const { map } = await createTeacherMindmap({
+            domainId,
+            actor,
+            title: payload.title,
+            description: payload.description,
+            layoutDirection: payload.layoutDirection,
+            courseId: payload.courseId as string | undefined,
+        });
+        this.response.body = { ok: true, ...(await buildTeacherEditorSnapshot(domainId, map, actor, false)) };
+    }
+
+    @param('payload', Types.String, true)
+    async postFork(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['publicMapId', 'title', 'description', 'courseId'], '派生教师导图请求');
+        const result = await forkPublicMindmapForTeacher({
+            domainId,
+            actor,
+            publicMapId: requiredString(payload, 'publicMapId'),
+            title: payload.title,
+            description: payload.description,
+            courseId: payload.courseId as string | undefined,
+        });
+        this.response.body = {
+            ok: true,
+            nodeIdMap: result.nodeIdMap,
+            remappedChapters: result.remappedChapters,
+            truncatedNodeIds: result.truncatedNodeIds,
+            ...(await buildTeacherEditorSnapshot(domainId, result.map, actor, false)),
+        };
+    }
+
+    @param('payload', Types.String, true)
+    async postClone(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['sourceMapId', 'title', 'description', 'courseId'], '克隆教师导图请求');
+        const result = await cloneTeacherMindmap({
+            domainId,
+            actor,
+            sourceMapId: requiredString(payload, 'sourceMapId'),
+            title: payload.title,
+            description: payload.description,
+            courseId: payload.courseId as string | undefined,
+        });
+        this.response.body = {
+            ok: true,
+            nodeIdMap: result.nodeIdMap,
+            remappedChapters: result.remappedChapters,
+            skippedProblemCount: result.skippedProblemCount,
+            ...(await buildTeacherEditorSnapshot(domainId, result.map, actor, false)),
+        };
+    }
+
+    @param('payload', Types.String, true)
+    async postUpdate(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['id', 'mapId', 'expectedUpdatedAt', 'fields'], '更新教师导图请求');
+        if (!isPlainObject(payload.fields)) throw new MindmapRequestError(localizedErrorText`fields 必须是对象`);
+        const mapId = requiredString(payload, payload.mapId ? 'mapId' : 'id');
+        const updated = await updateTeacherMindmap({
+            domainId,
+            actor,
+            mapId,
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            patch: payload.fields,
+        });
+        this.response.body = { ok: true, ...(await buildTeacherEditorSnapshot(domainId, updated, actor, false)) };
+    }
+
+    @param('payload', Types.String, true)
+    async postDelete(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['id', 'mapId', 'expectedUpdatedAt'], '删除教师导图请求');
+        const mapId = requiredString(payload, payload.mapId ? 'mapId' : 'id');
+        await deleteTeacherMindmap({
+            domainId,
+            actor,
+            mapId,
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+        });
+        this.response.body = { ok: true, deletedMapId: mapId };
     }
 }
 
-class AdminMutateNodes extends AdminBase {
+class TeacherMutateNodesApi extends TeacherMindmapBase {
     @param('payload', Types.String, true)
-    async postCreate(_ctx: unknown, payload?: string) {
-        const domainId = String(this.domain?._id);
-        await mutateNodes(this, 'create', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
+    async postCreate(_args: unknown, payloadJson?: string) {
+        await this.mutate('create', payloadJson);
     }
 
     @param('payload', Types.String, true)
-    async postUpdate(_ctx: unknown, payload?: string) {
-        const domainId = String(this.domain?._id);
-        await mutateNodes(this, 'update', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
+    async postUpdate(_args: unknown, payloadJson?: string) {
+        await this.mutate('update', payloadJson);
     }
 
     @param('payload', Types.String, true)
-    async postMove(_ctx: unknown, payload?: string) {
-        const domainId = String(this.domain?._id);
-        await mutateNodes(this, 'move', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
+    async postMove(_args: unknown, payloadJson?: string) {
+        await this.mutate('move', payloadJson);
     }
 
     @param('payload', Types.String, true)
-    async postDelete(_ctx: unknown, payload?: string) {
-        const domainId = String(this.domain?._id);
-        await mutateNodes(this, 'delete', payload, ({ mapId, nextMap, nextNodes }) => adminSnapshot(domainId, mapId, nextMap, nextNodes));
+    async postDelete(_args: unknown, payloadJson?: string) {
+        await this.mutate('delete', payloadJson);
     }
-}
 
-class AdminMutateMaps extends AdminBase {
-    @param('payload', Types.String, true)
-    async postUpdate(_ctx: unknown, payloadJson?: string) {
+    private async mutate(operation: 'create' | 'update' | 'move' | 'delete', payloadJson?: string) {
         const domainId = String(this.domain?._id);
-        const actor = actorOf(this.user as ActorUser);
-        let payload: Record<string, unknown> = {};
-        try {
-            const legacyFields = legacyBodyFields((this.request.body || {}) as Record<string, unknown>);
-            if (legacyFields.length) throw new MindmapRequestError(localizedErrorText`旧版导图写入字段已停用：${legacyFields.join('、')}`);
-            payload = parsePayload(payloadJson);
-            assertOnlyKeys(payload, ['id', 'expectedUpdatedAt', 'fields'], '更新导图请求');
-            if (!isPlainObject(payload.fields)) throw new MindmapRequestError(localizedErrorText`fields 必须是对象`);
-            const updated = await updateKnowledgeMap({
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        const mapId = requiredString(payload, 'mapId');
+        const expectedMapUpdatedAt = requiredDate(payload, 'expectedMapUpdatedAt');
+        if (operation === 'create') {
+            assertOnlyKeys(
+                payload,
+                ['mapId', 'expectedMapUpdatedAt', 'parentId', 'expectedParentUpdatedAt', 'topic', 'description', 'color', 'tags', 'problemDocIds'],
+                '创建教师节点请求',
+            );
+            await createTeacherNode({
                 domainId,
                 actor,
+                mapId,
+                expectedMapUpdatedAt,
+                parentId: requiredString(payload, 'parentId'),
+                expectedParentUpdatedAt: requiredDate(payload, 'expectedParentUpdatedAt'),
+                topic: payload.topic,
+                description: payload.description,
+                color: payload.color,
+                tags: payload.tags,
+                problemDocIds: payload.problemDocIds,
+            });
+        } else if (operation === 'update') {
+            assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt', 'fields'], '更新教师节点请求');
+            if (!isPlainObject(payload.fields)) throw new MindmapRequestError(localizedErrorText`fields 必须是对象`);
+            await updateTeacherNode({
+                domainId,
+                actor,
+                mapId,
+                expectedMapUpdatedAt,
                 id: requiredString(payload, 'id'),
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
                 patch: payload.fields,
             });
-            this.response.body = { ok: true, ...(await adminSnapshot(domainId, updated._id.toHexString(), updated)) };
-        } catch (error: unknown) {
-            const failure = asMutationFailure(error);
-            const code = typeof failure.code === 'number' ? failure.code : 500;
-            const format = 'Mindmap map mutation failed domain=%s actor=%d map=%s operation=%s result=error code=%d error=%s';
-            const values = [domainId, actor._id, String(payload.id || '-'), 'update', code, failure.stack || failure.message || String(error)] as const;
-            if (code < 500) logger.warn(format, ...values);
-            else logger.error(format, ...values);
-            throw error;
-        }
-    }
-}
-
-class AdminCourseNodeSettings extends AdminBase {
-    @param('payload', Types.String, true)
-    async postSettings(_ctx: unknown, payloadJson?: string) {
-        const domainId = String(this.domain?._id);
-        const actor = actorOf(this.user as ActorUser);
-        let payload: Record<string, unknown> = {};
-        try {
-            const legacyFields = legacyBodyFields((this.request.body || {}) as Record<string, unknown>);
-            if (legacyFields.length) throw new MindmapRequestError(localizedErrorText`旧版课程节点写入字段已停用：${legacyFields.join('、')}`);
-            payload = parsePayload(payloadJson);
-            assertOnlyKeys(payload, ['nodeId', 'expectedUpdatedAt', 'visibility', 'ownerUids'], '课程节点设置');
-            const visibility = assertCourseVisibility(payload.visibility);
-            if (!Array.isArray(payload.ownerUids)) throw new MindmapRequestError(localizedErrorText`负责教师必须是数组`);
-            const saved = await setCourseNodeSettings({
-                actor,
-                nodeId: requiredString(payload, 'nodeId'),
-                expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
-                visibility,
-                ownerUids: payload.ownerUids as number[],
-            });
-            this.response.body = { ok: true, courseNode: saved, ...(await adminSnapshot(domainId)) };
-        } catch (error: unknown) {
-            const failure = asMutationFailure(error);
-            const code = typeof failure.code === 'number' ? failure.code : 500;
-            const format = 'Mindmap course node settings failed domain=%s actor=%d node=%s operation=settings result=error code=%d error=%s';
-            const values = [domainId, actor._id, String(payload.nodeId || '-'), code, failure.stack || failure.message || String(error)] as const;
-            if (code < 500) logger.warn(format, ...values);
-            else logger.error(format, ...values);
-            throw error;
-        }
-    }
-
-    @param('payload', Types.String, true)
-    async postAttribution(_ctx: unknown, payloadJson?: string) {
-        const domainId = String(this.domain?._id);
-        const actor = actorOf(this.user as ActorUser);
-        let payload: Record<string, unknown> = {};
-        try {
-            payload = parsePayload(payloadJson);
-            assertOnlyKeys(payload, ['nodeId', 'expectedUpdatedAt', 'virtualAttributionId'], '课程节点展示署名');
-            const saved = await setCourseNodeVirtualAttribution({
+        } else if (operation === 'move') {
+            assertOnlyKeys(
+                payload,
+                ['mapId', 'expectedMapUpdatedAt', 'id', 'newParentId', 'targetIndex', 'layoutSide', 'expectedUpdatedAt', 'expectedParentUpdatedAt'],
+                '移动教师节点请求',
+            );
+            if (!Number.isSafeInteger(payload.targetIndex) || Number(payload.targetIndex) < 0) {
+                throw new MindmapRequestError(localizedErrorText`targetIndex 无效`);
+            }
+            await moveTeacherNode({
                 domainId,
                 actor,
-                nodeId: requiredString(payload, 'nodeId'),
+                mapId,
+                expectedMapUpdatedAt,
+                id: requiredString(payload, 'id'),
+                newParentId: requiredString(payload, 'newParentId'),
+                targetIndex: Number(payload.targetIndex),
+                layoutSide: payload.layoutSide as 'left' | 'right' | undefined,
                 expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
-                virtualAttributionId: payload.virtualAttributionId ?? null,
+                expectedParentUpdatedAt: requiredDate(payload, 'expectedParentUpdatedAt'),
             });
-            this.response.body = { ok: true, courseNode: saved, ...(await adminSnapshot(domainId)) };
-        } catch (error: unknown) {
-            const failure = asMutationFailure(error);
-            const code = typeof failure.code === 'number' ? failure.code : 500;
-            const format = 'Mindmap course node attribution failed domain=%s actor=%d node=%s operation=attribution result=error code=%d error=%s';
-            const values = [domainId, actor._id, String(payload.nodeId || '-'), code, failure.stack || failure.message || String(error)] as const;
-            if (code < 500) logger.warn(format, ...values);
-            else logger.error(format, ...values);
-            throw error;
+        } else {
+            assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'id', 'expectedUpdatedAt'], '删除教师节点请求');
+            await deleteTeacherNode({
+                domainId,
+                actor,
+                mapId,
+                expectedMapUpdatedAt,
+                id: requiredString(payload, 'id'),
+                expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            });
         }
+        const fresh = await getTeacherMindmap(domainId, mapId, { schemaChecked: true });
+        if (!fresh) throw new NotFoundError(localizedErrorText`教师导图`, mapId);
+        this.response.body = { ok: true, ...(await buildTeacherEditorSnapshot(domainId, fresh, actor, false)) };
     }
 }
 
-class MindmapCourseAttributionHandler extends Handler {
-    @param('nodeId', Types.ObjectId)
+class TeacherMutateNodeProblemsApi extends TeacherMindmapBase {
     @param('payload', Types.String, true)
-    async post(_args: unknown, nodeId: ObjectId, payloadJson?: string) {
+    async postSet(_args: unknown, payloadJson?: string) {
         const domainId = String(this.domain?._id);
-        const actor = actorOf(this.user as ActorUser);
-        const map = await getMergedMap();
-        const nodes = await listAllNodes(map._id, map);
-        requireCourseEditor(actor, nodeId, domainId, map, nodes);
-        const payload = parsePayload(payloadJson);
-        assertOnlyKeys(payload, ['expectedUpdatedAt', 'virtualAttributionId'], '课程节点展示署名');
-        const saved = await setCourseNodeVirtualAttribution({
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'nodeId', 'expectedUpdatedAt', 'problemDocIds'], '设置节点题目请求');
+        const mapId = requiredString(payload, 'mapId');
+        const node = await setTeacherNodeProblems({
             domainId,
             actor,
-            nodeId: nodeId.toHexString(),
+            mapId,
+            expectedMapUpdatedAt: requiredDate(payload, 'expectedMapUpdatedAt'),
+            nodeId: requiredString(payload, 'nodeId'),
             expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
-            virtualAttributionId: payload.virtualAttributionId ?? null,
+            problemDocIds: payload.problemDocIds,
         });
-        this.response.body = { ok: true, ...(await courseEditorSnapshot(domainId, saved, true)) };
+        const fresh = await getTeacherMindmap(domainId, mapId, { schemaChecked: true });
+        this.response.body = {
+            ok: true,
+            node: serializeNode(node),
+            ...(fresh ? { map: serializeTeacherMap(fresh) } : {}),
+        };
     }
-}
 
-class MindmapCourseEditPage extends Handler {
-    @param('nodeId', Types.ObjectId)
-    async get(_args: unknown, nodeId: ObjectId) {
+    @param('payload', Types.String, true)
+    async postAdd(_args: unknown, payloadJson?: string) {
         const domainId = String(this.domain?._id);
-        const map = await getMergedMap();
-        const nodes = await listAllNodes(map._id, map);
-        const { course, canEdit } = await courseEditorAccess(actorOf(this.user as ActorUser), nodeId, domainId, map, nodes);
-        this.response.template = 'mindmap_course_edit.html';
-        this.response.body = await courseEditorSnapshot(domainId, course, canEdit, map, nodes);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'nodeId', 'expectedUpdatedAt', 'problemDocIds'], '添加节点题目请求');
+        const mapId = requiredString(payload, 'mapId');
+        const node = await addTeacherNodeProblems({
+            domainId,
+            actor,
+            mapId,
+            expectedMapUpdatedAt: requiredDate(payload, 'expectedMapUpdatedAt'),
+            nodeId: requiredString(payload, 'nodeId'),
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            problemDocIds: payload.problemDocIds,
+        });
+        const fresh = await getTeacherMindmap(domainId, mapId, { schemaChecked: true });
+        this.response.body = {
+            ok: true,
+            node: serializeNode(node),
+            ...(fresh ? { map: serializeTeacherMap(fresh) } : {}),
+        };
     }
-}
 
-class MindmapCourseNodes extends Handler {
-    @param('nodeId', Types.ObjectId)
     @param('payload', Types.String, true)
-    async postCreate(_args: unknown, nodeId: ObjectId, payload?: string) {
-        await this.mutate('create', nodeId, payload);
-    }
-
-    @param('nodeId', Types.ObjectId)
-    @param('payload', Types.String, true)
-    async postUpdate(_args: unknown, nodeId: ObjectId, payload?: string) {
-        await this.mutate('update', nodeId, payload);
-    }
-
-    @param('nodeId', Types.ObjectId)
-    @param('payload', Types.String, true)
-    async postMove(_args: unknown, nodeId: ObjectId, payload?: string) {
-        await this.mutate('move', nodeId, payload);
-    }
-
-    @param('nodeId', Types.ObjectId)
-    @param('payload', Types.String, true)
-    async postDelete(_args: unknown, nodeId: ObjectId, payload?: string) {
-        await this.mutate('delete', nodeId, payload);
-    }
-
-    private async mutate(operation: 'create' | 'update' | 'move' | 'delete', nodeId: ObjectId, payload?: string) {
+    async postRemove(_args: unknown, payloadJson?: string) {
         const domainId = String(this.domain?._id);
-        const map = await getMergedMap();
-        const nodes = await listAllNodes(map._id, map);
-        const course = requireCourseEditor(actorOf(this.user as ActorUser), nodeId, domainId, map, nodes);
-        await mutateNodes(
-            this,
-            operation,
-            payload,
-            async ({ nextMap, nextNodes }) => {
-                const freshMap = nextMap ?? (await getMergedMap());
-                const freshNodes = nextNodes ?? (await listAllNodes(freshMap._id, freshMap));
-                const fresh = courseViewsFromNodes(freshMap, freshNodes).find((entry) => entry.id === course.id);
-                if (fresh) return courseEditorSnapshot(domainId, fresh, true, freshMap, freshNodes);
-                return {
-                    courseNode: null,
-                    nodes: [],
-                    referenceCounts: {},
-                    config: serializeMap(freshMap),
-                };
-            },
-            { map, nodes },
-        );
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'nodeId', 'expectedUpdatedAt', 'docId'], '移除节点题目请求');
+        const mapId = requiredString(payload, 'mapId');
+        const node = await removeTeacherNodeProblem({
+            domainId,
+            actor,
+            mapId,
+            expectedMapUpdatedAt: requiredDate(payload, 'expectedMapUpdatedAt'),
+            nodeId: requiredString(payload, 'nodeId'),
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            docId: requiredPositiveInt(payload, 'docId'),
+        });
+        const fresh = await getTeacherMindmap(domainId, mapId, { schemaChecked: true });
+        this.response.body = {
+            ok: true,
+            node: serializeNode(node),
+            ...(fresh ? { map: serializeTeacherMap(fresh) } : {}),
+        };
+    }
+
+    @param('payload', Types.String, true)
+    async postReorder(_args: unknown, payloadJson?: string) {
+        await this.postSet(_args, payloadJson);
+    }
+
+    @param('payload', Types.String, true)
+    async postClean(_args: unknown, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['mapId', 'expectedMapUpdatedAt', 'nodeId', 'expectedUpdatedAt'], '清理失效题目请求');
+        const mapId = requiredString(payload, 'mapId');
+        const nodeId = payload.nodeId === 'all' ? 'all' : requiredString(payload, 'nodeId');
+        const { node, removedDocIds, updatedNodeIds } = await cleanInvalidTeacherNodeProblems({
+            domainId,
+            actor,
+            mapId,
+            expectedMapUpdatedAt: requiredDate(payload, 'expectedMapUpdatedAt'),
+            nodeId,
+            ...(nodeId !== 'all' ? { expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt') } : {}),
+        });
+        const fresh = await getTeacherMindmap(domainId, mapId, { schemaChecked: true });
+        this.response.body = {
+            ok: true,
+            ...(node ? { node: serializeNode(node) } : {}),
+            removedDocIds,
+            updatedNodeIds,
+            ...(fresh ? { map: serializeTeacherMap(fresh) } : {}),
+        };
+    }
+
+    @param('payload', Types.String, true)
+    async postCleanupInvalid(_args: unknown, payloadJson?: string) {
+        await this.postClean(_args, payloadJson);
     }
 }
 
-/** P2.2 remains a permanent explicit tombstone. */
-class AdminRebuildGoneHandler extends Handler {
+class TeacherUpstreamDiffApi extends TeacherMindmapBase {
+    @param('mapId', Types.ObjectId)
+    async get(_args: unknown, mapId: ObjectId) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const preview = await previewUpstreamPullDiff({ domainId, actor, teacherMapId: mapId });
+        this.response.body = preview;
+    }
+
+    @param('mapId', Types.ObjectId)
+    @param('payload', Types.String, true)
+    async post(_args: unknown, mapId: ObjectId, payloadJson?: string) {
+        const domainId = String(this.domain?._id);
+        const actor = actorOf(this.user);
+        const payload = parsePayload(payloadJson, this.request.body as Record<string, unknown>);
+        assertOnlyKeys(payload, ['expectedUpdatedAt', 'addPublicNodeIds', 'addProblemsByNodeId'], '应用上游增量更新请求');
+        const result = await applyUpstreamPullDiff({
+            domainId,
+            actor,
+            teacherMapId: mapId,
+            expectedUpdatedAt: requiredDate(payload, 'expectedUpdatedAt'),
+            addPublicNodeIds: payload.addPublicNodeIds as string[] | undefined,
+            addProblemsByNodeId: payload.addProblemsByNodeId as Record<string, number[]> | undefined,
+        });
+        this.response.body = {
+            ok: true,
+            addedNodeIds: result.addedNodes.map((n) => n._id.toHexString()),
+            updatedNodeIds: result.updatedNodeIds,
+            addedProblemCount: result.addedProblemCount,
+            ...(await buildTeacherEditorSnapshot(domainId, result.map, actor, false)),
+        };
+    }
+}
+
+/* ─── 4. Retired Legacy Route Tombstones (HTTP 410 Gone) ─── */
+
+const RETIRED_SHARED_SUBTREE_MESSAGE =
+    '共享导图子树编辑入口已下线：公共导图请前往 /admin/mindmap 管理，个人教学导图请前往 /teach/mindmaps 或课程工作台编辑。';
+
+class RetiredCourseSubtreeEditHandler extends Handler {
+    noCheckPermView = true;
+
+    async get() {
+        this.response.status = 410;
+        this.response.body = { error: RETIRED_SHARED_SUBTREE_MESSAGE, redirectHint: '/teach/mindmaps' };
+    }
+
     async post() {
-        if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
+        this.response.status = 410;
+        this.response.body = { error: RETIRED_SHARED_SUBTREE_MESSAGE, redirectHint: '/teach/mindmaps' };
+    }
+}
+
+class AdminRebuildGoneHandler extends PublicMindmapAdminBase {
+    async post() {
         this.response.status = 410;
         this.response.body = {
             error: 'rebuild 功能已下线（PLAN P2.2）：多级树由迁移脚本维护，从 problem.categories 重建会摧毁多级结构与挂题。',
@@ -930,16 +1186,32 @@ class AdminRebuildGoneHandler extends Handler {
 }
 
 export function applyHandlers(ctx: Context) {
+    // 1. Public read-only routes
     ctx.Route('mindmap_main', '/mindmap', MindmapPage);
-    ctx.Route('mindmap_course_edit', '/mindmap/:nodeId/edit', MindmapCourseEditPage);
-    ctx.Route('mindmap_course_attribution', '/mindmap/:nodeId/attribution', MindmapCourseAttributionHandler);
-    ctx.Route('mindmap_course_nodes', '/mindmap/:nodeId/nodes', MindmapCourseNodes);
     ctx.Route('mindmap_api_problems', '/api/mindmap/problems', ProblemsApi);
+
+    // 2. Public mindmap admin routes
     ctx.Route('admin_mindmap', '/admin/mindmap', AdminMindmapPage);
     ctx.Route('admin_mindmap_problem_search', '/api/mindmap/admin/problems', AdminProblemSearchApi);
     ctx.Route('admin_mindmap_node_problems', '/api/mindmap/admin/node-problems', AdminNodeProblemsApi);
-    ctx.Route('admin_mindmap_nodes', '/admin/mindmap/nodes', AdminMutateNodes);
     ctx.Route('admin_mindmap_maps', '/admin/mindmap/maps', AdminMutateMaps);
-    ctx.Route('admin_mindmap_course_nodes', '/admin/mindmap/course-nodes', AdminCourseNodeSettings);
+    ctx.Route('admin_mindmap_nodes', '/admin/mindmap/nodes', AdminMutateNodes);
+    ctx.Route('admin_mindmap_node_problems_mutate', '/admin/mindmap/node-problems', AdminMutateNodeProblems);
+    ctx.Route('admin_mindmap_migrate_node_problems', '/admin/mindmap/migrate-node-problems', AdminMigrateNodeProblems);
     ctx.Route('admin_mindmap_rebuild', '/admin/mindmap/rebuild', AdminRebuildGoneHandler);
+
+    // 3. Teacher personal mindmap routes
+    ctx.Route('teach_mindmaps', '/teach/mindmaps', TeachMindmapsPage);
+    ctx.Route('teach_mindmap_edit', '/teach/mindmaps/:mapId/edit', TeachMindmapEditPage);
+    ctx.Route('teacher_mindmap_problem_search', '/api/mindmap/teacher/problems', TeacherProblemSearchApi);
+    ctx.Route('teacher_mindmap_maps', '/api/mindmap/teacher/maps', TeacherMutateMapsApi);
+    ctx.Route('teacher_mindmap_nodes', '/api/mindmap/teacher/nodes', TeacherMutateNodesApi);
+    ctx.Route('teacher_mindmap_node_problems', '/api/mindmap/teacher/node-problems', TeacherMutateNodeProblemsApi);
+    ctx.Route('teacher_mindmap_upstream_diff', '/api/mindmap/teacher/:mapId/upstream-diff', TeacherUpstreamDiffApi);
+
+    // 4. Retired legacy shared-subtree edit tombstones (HTTP 410)
+    ctx.Route('mindmap_course_edit_gone', '/mindmap/:nodeId/edit', RetiredCourseSubtreeEditHandler);
+    ctx.Route('mindmap_course_nodes_gone', '/mindmap/:nodeId/nodes', RetiredCourseSubtreeEditHandler);
+    ctx.Route('mindmap_course_attribution_gone', '/mindmap/:nodeId/attribution', RetiredCourseSubtreeEditHandler);
+    ctx.Route('admin_mindmap_course_nodes_gone', '/admin/mindmap/course-nodes', RetiredCourseSubtreeEditHandler);
 }

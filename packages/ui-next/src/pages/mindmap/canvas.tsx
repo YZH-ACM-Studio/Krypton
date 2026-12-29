@@ -21,14 +21,17 @@ import { useColorMode } from '@/lib/use-color-mode';
 import { computeMindmapLayout, type MindmapNodeData } from './layout';
 import type { MindmapConfig, MindmapNode } from './types';
 
-/** Author-picked node colors, mapped onto semantic tones. Gray stays on surface. */
+/** Author-picked node colors, mapped onto semantic tones. Gray/slate stay on surface. */
 const NODE_TONE_STYLE: Record<string, { backgroundColor: string; borderColor: string }> = {
   sky: { backgroundColor: 'var(--info-soft)', borderColor: 'var(--info-line)' },
+  cyan: { backgroundColor: 'var(--info-soft)', borderColor: 'var(--info-line)' },
   blue: { backgroundColor: 'var(--info-soft)', borderColor: 'var(--info-line)' },
   green: { backgroundColor: 'var(--success-soft)', borderColor: 'var(--success-line)' },
+  emerald: { backgroundColor: 'var(--success-soft)', borderColor: 'var(--success-line)' },
   amber: { backgroundColor: 'var(--warning-soft)', borderColor: 'var(--warning-line)' },
   rose: { backgroundColor: 'var(--danger-soft)', borderColor: 'var(--danger-line)' },
   purple: { backgroundColor: 'var(--violet-soft)', borderColor: 'var(--violet-line)' },
+  violet: { backgroundColor: 'var(--violet-soft)', borderColor: 'var(--violet-line)' },
 };
 
 /** Saved color wins. Brand is only the fallback when a root has no saved color. */
@@ -39,7 +42,7 @@ export function rootNodeColor(node: { color?: string; isRoot?: boolean }): strin
 
 function nodeToneStyle(node: { color?: string; isRoot?: boolean }): { backgroundColor: string; borderColor: string } | undefined {
   const color = node.isRoot ? rootNodeColor(node) : node.color;
-  if (!color || color === 'gray' || color === 'brand') return undefined;
+  if (!color || color === 'gray' || color === 'slate' || color === 'brand') return undefined;
   return NODE_TONE_STYLE[color];
 }
 

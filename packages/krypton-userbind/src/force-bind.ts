@@ -2,6 +2,7 @@ export interface ForceBindSubject {
     uid: number;
     role: string;
     isTemporary: boolean;
+    isVirtual?: boolean;
     hasEditSystem: boolean;
     bound: boolean;
 }
@@ -61,6 +62,7 @@ export function pathIsForceBindAllowed(path: string): boolean {
 export function shouldForceBindSubject(subject: ForceBindSubject): boolean {
     return subject.uid > 0
         && !subject.isTemporary
+        && !subject.isVirtual
         && !subject.hasEditSystem
         && subject.role === 'default'
         && subject.bound === false;

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { after, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'chai';
+import { ObjectId } from 'mongodb';
 import { getLocalizedErrorMetadata, PermissionError, ValidationError, type HydroError } from '../src/error';
 
 // Load after the document stub is installed. A static import would bind the
@@ -109,11 +110,36 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const DEFAULT_PUBLIC_NODE_ID = new ObjectId('677100000000000000000001');
+const SECOND_PUBLIC_NODE_ID = new ObjectId('677100000000000000000002');
+const PUBLISHED_PUBLIC_NODES = new Set([DEFAULT_PUBLIC_NODE_ID.toHexString(), SECOND_PUBLIC_NODE_ID.toHexString()]);
+
 function ensureHydro() {
     const host = globalThis as unknown as { Hydro?: Record<string, unknown> };
     if (!host.Hydro) host.Hydro = {};
     const hydro = host.Hydro;
     if (!isRecord(hydro.model)) hydro.model = {};
+    (hydro.model as Record<string, unknown>).mindmap = {
+        async hasPublishedPublicMindmapNode(ids: unknown) {
+            if (!Array.isArray(ids) || !ids.length) return false;
+            return ids.some((id) => PUBLISHED_PUBLIC_NODES.has(id instanceof ObjectId ? id.toHexString() : String(id)));
+        },
+        async materializeKnowledgeMindmapTags(ids: unknown) {
+            const list = Array.isArray(ids) ? ids : [];
+            const unique = [...new Set(list.map((id) => (id instanceof ObjectId ? id.toHexString() : String(id))))].sort();
+            return {
+                nodeIds: unique.map((hex) => new ObjectId(hex)),
+                mapIds: [new ObjectId('677000000000000000000001')],
+                nodePaths: unique.map((hex) => ({
+                    id: hex,
+                    mapId: '677000000000000000000001',
+                    mapTitle: '算法导图',
+                    label: '算法导图 / 动态规划',
+                })),
+                tags: unique.length ? ['动态规划'] : [],
+            };
+        },
+    };
     if (!isRecord(hydro.ui)) hydro.ui = {};
     if (!isRecord(hydro.script)) hydro.script = {};
     if (!isRecord(hydro.error)) hydro.error = {};
@@ -146,6 +172,8 @@ const { PERM, PRIV } = requireFromTest('../src/model/builtin.ts') as {
 const infoCalls: unknown[][] = [];
 const problems: Record<string, unknown>[] = [];
 const writes: WriteCall[] = [];
+const emittedEvents: Array<{ event: string; args: unknown[] }> = [];
+const schoolBankOplogs: Record<string, unknown>[] = [];
 const moduleLoader = requireFromTest('node:module') as { _load: (request: string, parent: NodeModule | null, isMain: boolean) => unknown };
 const originalLoad = moduleLoader._load;
 const documentPath = requireFromTest.resolve('../src/model/document.ts');
@@ -169,26 +197,44 @@ class RecordingLogger {
 const sharedLogger = new RecordingLogger();
 
 function clone<T>(value: T): T {
-    return structuredClone(value);
+    if (value instanceof ObjectId) return new ObjectId(value.toHexString()) as T;
+    if (value instanceof Date) return new Date(value.getTime()) as T;
+    if (Array.isArray(value)) return value.map((item) => clone(item)) as T;
+    if (value && typeof value === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[key] = clone(item);
+        return out as T;
+    }
+    return value;
+}
+
+function valuesEqual(left: unknown, right: unknown): boolean {
+    if (left instanceof ObjectId && right instanceof ObjectId) return left.equals(right);
+    if (left instanceof Date && right instanceof Date) return left.getTime() === right.getTime();
+    if (Array.isArray(left) && Array.isArray(right)) {
+        return left.length === right.length && left.every((item, idx) => valuesEqual(item, right[idx]));
+    }
+    return Object.is(left, right);
 }
 
 function matchesValue(actual: unknown, expected: unknown): boolean {
-    if (!isRecord(expected) || expected instanceof Date) return Object.is(actual, expected);
+    if (Array.isArray(expected)) return valuesEqual(actual, expected);
+    if (!isRecord(expected) || expected instanceof Date || expected instanceof ObjectId) return valuesEqual(actual, expected);
     let sawOperator = false;
     let ok = true;
     if (Object.hasOwn(expected, '$in')) {
         sawOperator = true;
         const list = expected.$in;
-        ok = ok && Array.isArray(list) && list.some((item) => Object.is(item, actual));
+        ok = ok && Array.isArray(list) && list.some((item) => valuesEqual(item, actual));
     }
     if (Object.hasOwn(expected, '$nin')) {
         sawOperator = true;
         const list = expected.$nin;
-        ok = ok && Array.isArray(list) && !list.some((item) => Object.is(item, actual));
+        ok = ok && Array.isArray(list) && !list.some((item) => valuesEqual(item, actual));
     }
     if (Object.hasOwn(expected, '$ne')) {
         sawOperator = true;
-        ok = ok && !Object.is(actual, expected.$ne);
+        ok = ok && !valuesEqual(actual, expected.$ne);
     }
     if (Object.hasOwn(expected, '$exists')) {
         sawOperator = true;
@@ -196,9 +242,49 @@ function matchesValue(actual: unknown, expected: unknown): boolean {
     }
     if (Object.hasOwn(expected, '$eq')) {
         sawOperator = true;
-        ok = ok && Object.is(actual, expected.$eq);
+        ok = ok && valuesEqual(actual, expected.$eq);
     }
     return sawOperator && ok;
+}
+
+function setDocPath(doc: Record<string, unknown>, key: string, value: unknown): void {
+    if (!key.includes('.')) {
+        doc[key] = clone(value);
+        return;
+    }
+    const parts = key.split('.');
+    let cursor: Record<string, unknown> = doc;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+        const part = parts[i];
+        if (!isRecord(cursor[part])) cursor[part] = {};
+        cursor = cursor[part] as Record<string, unknown>;
+    }
+    cursor[parts[parts.length - 1]] = clone(value);
+}
+
+function unsetDocPath(doc: Record<string, unknown>, key: string): void {
+    if (!key.includes('.')) {
+        delete doc[key];
+        return;
+    }
+    const parts = key.split('.');
+    let cursor: Record<string, unknown> = doc;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+        const part = parts[i];
+        if (!isRecord(cursor[part])) return;
+        cursor = cursor[part] as Record<string, unknown>;
+    }
+    delete cursor[parts[parts.length - 1]];
+}
+
+function applyDocUpdate(doc: Record<string, unknown>, update: unknown): void {
+    if (!isRecord(update)) return;
+    if (isRecord(update.$set)) {
+        for (const [key, value] of Object.entries(update.$set)) setDocPath(doc, key, value);
+    }
+    if (isRecord(update.$unset)) {
+        for (const key of Object.keys(update.$unset)) unsetDocPath(doc, key);
+    }
 }
 
 function readPath(doc: Record<string, unknown>, key: string): unknown {
@@ -282,15 +368,28 @@ const documentStub = {
         },
         async updateMany(filter: unknown, update: unknown) {
             rememberWrite('updateMany', filter, update);
-            return { matchedCount: 0, modifiedCount: 0 };
+            let matchedCount = 0;
+            for (const doc of problems) {
+                if (matchesQuery(doc, filter)) {
+                    applyDocUpdate(doc, update);
+                    matchedCount += 1;
+                }
+            }
+            return { matchedCount, modifiedCount: matchedCount };
         },
         async updateOne(filter: unknown, update: unknown) {
             rememberWrite('updateOne', filter, update);
-            return { matchedCount: 0, modifiedCount: 0 };
+            const found = problems.find((doc) => matchesQuery(doc, filter));
+            if (!found) return { matchedCount: 0, modifiedCount: 0 };
+            applyDocUpdate(found, update);
+            return { matchedCount: 1, modifiedCount: 1 };
         },
         async findOneAndUpdate(filter: unknown, update: unknown) {
             rememberWrite('findOneAndUpdate', filter, update);
-            return null;
+            const found = problems.find((doc) => matchesQuery(doc, filter));
+            if (!found) return null;
+            applyDocUpdate(found, update);
+            return clone(found);
         },
         async bulkWrite(ops: unknown[]) {
             rememberWrite('bulkWrite', ops, ops);
@@ -361,6 +460,24 @@ function installLoadHook() {
     moduleLoader._load = function load(request: string, parent: NodeModule | null, isMain: boolean) {
         if (request === './problem-pid-namespace' || request === './problem-pid-namespace.ts') return pidNamespaceStub;
         if (request === './managed-problem-authoring' || request === './managed-problem-authoring.ts') return managedAuthoringStub;
+        if (isSchoolBankParent(parent) && (request === '../service/bus' || request === '../service/bus.ts')) {
+            return {
+                __esModule: true,
+                default: {
+                    emit(event: string, ...args: unknown[]) {
+                        emittedEvents.push({ event, args });
+                    },
+                },
+            };
+        }
+        if (isSchoolBankParent(parent) && (request === './oplog' || request === './oplog.ts')) {
+            return {
+                async add(entry: Record<string, unknown>) {
+                    schoolBankOplogs.push(clone(entry));
+                    return new ObjectId();
+                },
+            };
+        }
         if (isSchoolBankParent(parent) && (request === './problem' || request === './problem.ts')) {
             const edit = async (domainId: string, docId: number, $set?: unknown) => {
                 rememberWrite('problem.edit', { domainId, docId }, { $set });
@@ -542,11 +659,15 @@ function viewDoc(extra: Record<string, unknown> = {}): Record<string, unknown> {
 }
 
 function storeProblem(extra: Record<string, unknown>): void {
+    const isManaged = extra.authoringMode === 'managed';
+    const defaultNodeHex = DEFAULT_PUBLIC_NODE_ID.toHexString();
     problems.push({
         domainId: DOMAIN,
         docType: TYPE_PROBLEM,
         hidden: true,
         owner: 42,
+        knowledgeNodeIds: [defaultNodeHex],
+        ...(isManaged ? { managedAuthoring: { selectedMindmapNodeIds: [defaultNodeHex], metadataStatus: 'confirmed' } } : {}),
         ...extra,
     });
 }
@@ -1128,6 +1249,418 @@ describe('school bank writes', () => {
         const thrown = await capture(() => listSchoolBankDocIds(DOMAIN, [4]));
         expect(thrown instanceof TypeError).to.equal(true);
         expect(thrown instanceof Error && thrown.message).to.equal('problem_school_bank_invalid');
+    });
+
+    it('rejects enabling schoolBank when any problem lacks a published public mindmap node, and supports atomic mount', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        storeProblem({ docId: 21, pid: 'P21', knowledgeNodeIds: [] });
+        const missing = (await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [21], true))) as any;
+        expect(missing?.name).to.equal('PUBLIC_MINDMAP_NODE_REQUIRED');
+        expect(missing?.missingPublicNodeDocIds).to.deep.equal([21]);
+        expect(missing?.missingPublicNodePids).to.deep.equal(['P21']);
+        expect(writes.length).to.equal(0);
+
+        const mounted = await (setProblemSchoolBank as any)(DOMAIN, makeUser('creator'), [21], true, {
+            publicMindmapNodeIds: [SECOND_PUBLIC_NODE_ID.toHexString()],
+        });
+        expect(mounted.changed).to.deep.equal([21]);
+        expect(mounted.knowledgeNodeIds).to.deep.equal([SECOND_PUBLIC_NODE_ID.toHexString()]);
+        expect(mounted.tag).to.deep.equal(['动态规划']);
+        expect(writes.length).to.equal(1);
+        expect(
+            emittedEvents.some(
+                (entry) =>
+                    entry.event === 'problem/edit' &&
+                    (entry.args[0] as Record<string, unknown>)?.docId === 21 &&
+                    (entry.args[2] as Record<string, unknown>)?.actor === 42,
+            ),
+        ).to.equal(true);
+        expect(
+            schoolBankOplogs.some(
+                (entry) => entry.type === 'problem.school_bank.mount' && entry.problemId === 21 && entry.operator === 42,
+            ),
+        ).to.equal(true);
+    });
+
+    it('rejects codeEvaluationStatus draft and unconfirmed managed draft when sharing to schoolBank', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        problems.length = 0;
+        writes.length = 0;
+        storeProblem({ docId: 31, pid: 'P31', codeEvaluationStatus: 'draft' });
+        const codeDraftErr = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [31], true));
+        expect(codeDraftErr instanceof ValidationError).to.equal(true);
+        expect(writes.length).to.equal(0);
+
+        problems.length = 0;
+        writes.length = 0;
+        storeProblem({
+            docId: 32,
+            pid: 'P32',
+            owner: 9,
+            authoringMode: 'managed',
+            managedAuthoring: { selectedMindmapNodeIds: [DEFAULT_PUBLIC_NODE_ID.toHexString()], metadataStatus: 'draft' },
+        });
+        const managedDraftErr = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('admin'), [32], true));
+        expect(managedDraftErr instanceof ValidationError).to.equal(true);
+        expect(writes.length).to.equal(0);
+    });
+
+    it('rejects active aclWriteClaim and rolls back partial batch on concurrent knowledgeNodeIds CAS conflict', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        problems.length = 0;
+        writes.length = 0;
+        storeProblem({ docId: 41, aclWriteClaim: { requestId: 'req-1', state: 'active' } });
+        const locked = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [41], true));
+        expect(locked instanceof Error && locked.name === 'ProblemWriteLockedError').to.equal(true);
+        expect(writes.length).to.equal(0);
+
+        // Simulate concurrent clear of knowledgeNodeIds between read and write on one item of a 2-item batch
+        problems.length = 0;
+        writes.length = 0;
+        storeProblem({ docId: 42, knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID] });
+        storeProblem({ docId: 43, knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID] });
+        const host = globalThis as unknown as { Hydro: { model: { mindmap: Record<string, unknown> } } };
+        const prevBatch = host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes;
+        host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes = async (entries: ReadonlyArray<{ id: string }>) => {
+            // Concurrent writer clears doc 43's knowledgeNodeIds before updateMany commits
+            const target = problems.find((p) => p.docId === 43);
+            if (target) target.knowledgeNodeIds = [];
+            return new Set(entries.map((e) => e.id));
+        };
+        try {
+            const conflict = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [42, 43], true));
+            expect(conflict instanceof Error && conflict.name === 'ProblemStructureConflictError').to.equal(true);
+            // Partial update on 42 MUST be compensated so neither 42 nor 43 stays in schoolBank
+            expect(problems.find((p) => p.docId === 42)?.schoolBank).to.equal(undefined);
+            expect(problems.find((p) => p.docId === 43)?.schoolBank).to.equal(undefined);
+        } finally {
+            host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes = prevBatch;
+        }
+    });
+
+    it('rolls back partial batch unshare (shared=false) when another problem hits a concurrent write-lock CAS conflict', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        problems.length = 0;
+        writes.length = 0;
+        const t1 = sharedAt('2026-04-01T00:00:00.000Z');
+        const t2 = sharedAt('2026-04-02T00:00:00.000Z');
+        storeProblem({ docId: 44, schoolBank: { sharedBy: 7, sharedAt: t1 } });
+        storeProblem({ docId: 45, schoolBank: { sharedBy: 9, sharedAt: t2 } });
+
+        const origUpdateOne = documentStub.coll.updateOne;
+        let injected = false;
+        documentStub.coll.updateOne = async (filter: unknown, update: unknown) => {
+            if (!injected) {
+                injected = true;
+                // Concurrent writer acquires aclWriteClaim on P2 (45) between readProblems and unshare writes
+                const p2 = problems.find((p) => p.docId === 45);
+                if (p2) p2.aclWriteClaim = { requestId: 'req-concurrent', state: 'active' };
+            }
+            return origUpdateOne.call(documentStub.coll, filter, update);
+        };
+        try {
+            const conflict = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [44, 45], false));
+            expect(conflict instanceof Error && conflict.name === 'ProblemStructureConflictError').to.equal(true);
+            expect((conflict as { code?: unknown }).code).to.equal(409);
+            expect(writes.every((w) => w.method === 'updateOne')).to.equal(true);
+            const unsetWrites = writes.filter((w) => isRecord(w.update) && isRecord(w.update.$unset));
+            expect(unsetWrites.length).to.equal(2);
+            expect((unsetWrites[0]?.filter as Record<string, unknown>)['schoolBank.sharedAt']).to.deep.equal(t1);
+            expect((unsetWrites[0]?.filter as Record<string, unknown>)['schoolBank.sharedBy']).to.equal(7);
+            expect((unsetWrites[1]?.filter as Record<string, unknown>)['schoolBank.sharedAt']).to.deep.equal(t2);
+            expect((unsetWrites[1]?.filter as Record<string, unknown>)['schoolBank.sharedBy']).to.equal(9);
+            // Rollback must target ONLY P1 (44) which was actually unset by this request, never P2 (45)
+            const rollbackWrites = writes.filter((w) => isRecord(w.update) && isRecord(w.update.$set));
+            expect(rollbackWrites.length).to.equal(1);
+            expect((rollbackWrites[0]?.filter as Record<string, unknown>).docId).to.equal(44);
+            expect((rollbackWrites[0]?.filter as Record<string, unknown>).knowledgeNodeIds).to.deep.equal([
+                DEFAULT_PUBLIC_NODE_ID.toHexString(),
+            ]);
+            // P1 (44) must be completely restored with its original sharedBy/sharedAt, and P2 (45) untouched
+            expect(problems.find((p) => p.docId === 44)?.schoolBank).to.deep.equal({ sharedBy: 7, sharedAt: t1 });
+            expect(problems.find((p) => p.docId === 45)?.schoolBank).to.deep.equal({ sharedBy: 9, sharedAt: t2 });
+        } finally {
+            documentStub.coll.updateOne = origUpdateOne;
+        }
+    });
+
+    it('does not resurrect a concurrently unshared problem whose knowledgeNodeIds were cleared during partial batch unshare rollback', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        problems.length = 0;
+        writes.length = 0;
+        const t1 = sharedAt('2026-04-03T00:00:00.000Z');
+        const t2 = sharedAt('2026-04-04T00:00:00.000Z');
+        storeProblem({
+            docId: 46,
+            hidden: true,
+            knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID],
+            schoolBank: { sharedBy: 7, sharedAt: t1 },
+        });
+        storeProblem({
+            docId: 47,
+            hidden: true,
+            knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID],
+            schoolBank: { sharedBy: 9, sharedAt: t2 },
+        });
+
+        const origUpdateOne = documentStub.coll.updateOne;
+        let injected = false;
+        documentStub.coll.updateOne = async (filter: unknown, update: unknown) => {
+            if (!injected) {
+                injected = true;
+                // Concurrent Request A unshares P2 (47) and Request C clears P2.knowledgeNodeIds = []
+                // after Request B read [P1, P2] but before Request B executes its unshare writes.
+                const p2 = problems.find((p) => p.docId === 47);
+                if (p2) {
+                    delete p2.schoolBank;
+                    p2.knowledgeNodeIds = [];
+                }
+            }
+            return origUpdateOne.call(documentStub.coll, filter, update);
+        };
+        try {
+            const conflict = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [46, 47], false));
+            expect(conflict instanceof Error && conflict.name === 'ProblemStructureConflictError').to.equal(true);
+            expect((conflict as { code?: unknown }).code).to.equal(409);
+
+            // P1 (46) was unset by Request B and must be restored to its original schoolBank
+            const p1 = problems.find((p) => p.docId === 46);
+            expect(p1?.schoolBank).to.deep.equal({ sharedBy: 7, sharedAt: t1 });
+            expect(p1?.knowledgeNodeIds).to.deep.equal([DEFAULT_PUBLIC_NODE_ID]);
+
+            // P2 (47) was NOT modified by Request B and MUST NOT have schoolBank resurrected
+            const p2 = problems.find((p) => p.docId === 47);
+            expect(p2?.schoolBank).to.equal(undefined);
+            expect(p2?.knowledgeNodeIds).to.deep.equal([]);
+
+            // Compensation must only run for unsetRows ([46]) with knowledgeNodeCasFilter and never touch 47
+            const rollbackWrites = writes.filter((w) => isRecord(w.update) && isRecord(w.update.$set));
+            expect(rollbackWrites.length).to.equal(1);
+            const rollbackFilter = rollbackWrites[0]?.filter as Record<string, unknown>;
+            expect(rollbackFilter.docId).to.equal(46);
+            expect(rollbackFilter.knowledgeNodeIds).to.deep.equal([DEFAULT_PUBLIC_NODE_ID]);
+            expect(rollbackFilter.archivedAt).to.deep.equal({ $exists: false });
+            expect(rollbackFilter.aclWriteClaim).to.deep.equal({ $exists: false });
+            expect(rollbackFilter['schoolBank.sharedAt']).to.deep.equal({ $exists: false });
+        } finally {
+            documentStub.coll.updateOne = origUpdateOne;
+        }
+    });
+
+    it('stops unsharing immediately on first CAS miss and enforces knowledgeNodeCasFilter when rolling back unset rows', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        problems.length = 0;
+        writes.length = 0;
+        const t1 = sharedAt('2026-04-05T00:00:00.000Z');
+        const t2 = sharedAt('2026-04-06T00:00:00.000Z');
+        const t3 = sharedAt('2026-04-07T00:00:00.000Z');
+        storeProblem({
+            docId: 48,
+            hidden: true,
+            knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID],
+            schoolBank: { sharedBy: 7, sharedAt: t1 },
+        });
+        storeProblem({
+            docId: 49,
+            hidden: true,
+            knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID],
+            schoolBank: { sharedBy: 9, sharedAt: t2 },
+        });
+        storeProblem({
+            docId: 50,
+            hidden: true,
+            knowledgeNodeIds: [DEFAULT_PUBLIC_NODE_ID],
+            schoolBank: { sharedBy: 11, sharedAt: t3 },
+        });
+
+        const origUpdateOne = documentStub.coll.updateOne;
+        let step = 0;
+        documentStub.coll.updateOne = async (filter: unknown, update: unknown) => {
+            step += 1;
+            if (step === 1) {
+                // Before P1 unshare, P2 is concurrently unshared and cleared
+                const p2 = problems.find((p) => p.docId === 49);
+                if (p2) {
+                    delete p2.schoolBank;
+                    p2.knowledgeNodeIds = [];
+                }
+            } else if (step === 2) {
+                // After P1 was unset by step 1, another concurrent writer also clears P1.knowledgeNodeIds = []
+                const p1 = problems.find((p) => p.docId === 48);
+                if (p1) p1.knowledgeNodeIds = [];
+            }
+            return origUpdateOne.call(documentStub.coll, filter, update);
+        };
+        try {
+            const conflict = await capture(() => setProblemSchoolBank(DOMAIN, makeUser('creator'), [48, 49, 50], false));
+            expect(conflict instanceof Error && conflict.name === 'ProblemStructureConflictError').to.equal(true);
+            expect((conflict as { code?: unknown }).code).to.equal(409);
+
+            // P3 (50) must never be touched because the loop broke immediately on P2 (49)
+            expect(writes.some((w) => isRecord(w.filter) && w.filter.docId === 50)).to.equal(false);
+            expect(problems.find((p) => p.docId === 50)?.schoolBank).to.deep.equal({ sharedBy: 11, sharedAt: t3 });
+
+            // P2 (49) remains unshared with empty knowledgeNodeIds
+            expect(problems.find((p) => p.docId === 49)?.schoolBank).to.equal(undefined);
+            expect(problems.find((p) => p.docId === 49)?.knowledgeNodeIds).to.deep.equal([]);
+
+            // P1 (48) rollback fails its knowledgeNodeCasFilter instead of violating the published-node invariant
+            expect(problems.find((p) => p.docId === 48)?.schoolBank).to.equal(undefined);
+            expect(problems.find((p) => p.docId === 48)?.knowledgeNodeIds).to.deep.equal([]);
+        } finally {
+            documentStub.coll.updateOne = origUpdateOne;
+        }
+    });
+
+    it('drops pre-existing draft, deleted, and legacy root nodes during atomic mount while keeping published non-root nodes and valid tags', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        const draftNodeId = new ObjectId('677100000000000000000088');
+        const deletedNodeId = new ObjectId('677100000000000000000089');
+        const rootNodeId = new ObjectId('677100000000000000000090');
+
+        const host = globalThis as unknown as { Hydro: { model: { mindmap: Record<string, unknown> } } };
+        const prevMaterialize = host.Hydro.model.mindmap.materializeKnowledgeMindmapTags;
+        const prevBatch = host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes;
+        const calls: Array<{ ids: unknown; opts: Record<string, unknown> }> = [];
+
+        const makeConflict = (message: string, reason: string) => {
+            const err = new Error(message) as Error & { params: unknown[] };
+            err.name = 'MindmapConflictError';
+            err.params = [message, { reason, problems: [] }];
+            return err;
+        };
+
+        host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes = async (
+            entries: ReadonlyArray<{ id: string; knowledgeNodeIds?: ReadonlyArray<unknown> }>,
+        ) => {
+            const matched = new Set<string>();
+            for (const entry of entries) {
+                const list = entry.knowledgeNodeIds || [];
+                if (list.some((id) => PUBLISHED_PUBLIC_NODES.has(id instanceof ObjectId ? id.toHexString() : String(id)))) {
+                    matched.add(entry.id);
+                }
+            }
+            return matched;
+        };
+        host.Hydro.model.mindmap.materializeKnowledgeMindmapTags = async (ids: unknown, opts: Record<string, unknown> = {}) => {
+            calls.push({ ids, opts });
+            const list = Array.isArray(ids) ? ids.map((id) => (id instanceof ObjectId ? id.toHexString() : String(id))) : [];
+            if (list.includes(deletedNodeId.toHexString())) {
+                throw makeConflict('导图节点已删除', 'node-not-selectable');
+            }
+            if (list.includes(rootNodeId.toHexString())) {
+                throw makeConflict('公共导图根节点不能直接挂载题目', 'root-node-forbidden');
+            }
+            if (list.includes(draftNodeId.toHexString()) && (opts.requirePublished === true || opts.actor !== undefined)) {
+                throw makeConflict('草稿状态的公共导图节点不可用于已发布题目', 'map-not-published');
+            }
+            const unique = [...new Set(list)].sort();
+            const tagFor = (hex: string) => {
+                if (hex === draftNodeId.toHexString()) return '草稿标签';
+                if (hex === DEFAULT_PUBLIC_NODE_ID.toHexString()) return '图论';
+                return '动态规划';
+            };
+            return {
+                nodeIds: unique.map((hex) => new ObjectId(hex)),
+                mapIds: [new ObjectId('677000000000000000000001')],
+                nodePaths: unique.map((hex) => ({
+                    id: hex,
+                    mapId: '677000000000000000000001',
+                    mapTitle: '算法导图',
+                    label: `算法导图 / ${tagFor(hex)}`,
+                })),
+                tags: [...new Set(unique.map(tagFor))],
+            };
+        };
+
+        try {
+            // Case A: programming problem with pre-existing draft node + deleted node + root node + published node
+            problems.length = 0;
+            writes.length = 0;
+            emittedEvents.length = 0;
+            schoolBankOplogs.length = 0;
+            calls.length = 0;
+            storeProblem({
+                docId: 51,
+                pid: 'P51',
+                knowledgeNodeIds: [draftNodeId, deletedNodeId, rootNodeId, DEFAULT_PUBLIC_NODE_ID],
+                tag: ['自定义标签', '草稿标签', '图论'],
+            });
+
+            const progRes = await (setProblemSchoolBank as any)(DOMAIN, makeUser('creator'), [51], true, {
+                publicMindmapNodeIds: [SECOND_PUBLIC_NODE_ID.toHexString()],
+            });
+            expect(progRes.changed).to.deep.equal([51]);
+            expect(progRes.knowledgeNodeIds).to.deep.equal(
+                [DEFAULT_PUBLIC_NODE_ID.toHexString(), SECOND_PUBLIC_NODE_ID.toHexString()].sort(),
+            );
+            expect(progRes.tag).to.include('自定义标签');
+            expect(progRes.tag).to.include('图论');
+            expect(progRes.tag).to.include('动态规划');
+            expect(progRes.tag).to.not.include('草稿标签');
+            // Both requested validation and merged materialization enforce requirePublished: true
+            expect(calls[0]?.opts.requirePublished).to.equal(true);
+            expect(calls[0]?.opts.actor).to.not.equal(undefined);
+            expect(calls[1]?.opts.requirePublished).to.equal(true);
+            expect(problems.find((p) => p.docId === 51)?.schoolBank).to.not.equal(undefined);
+
+            // Case B: structured non-programming problem with ONLY legacy draft + deleted + root nodes
+            problems.length = 0;
+            writes.length = 0;
+            calls.length = 0;
+            storeProblem({
+                docId: 52,
+                pid: 'P52',
+                problemKind: 'single',
+                knowledgeNodeIds: [draftNodeId, deletedNodeId, rootNodeId],
+                tag: ['草稿标签'],
+            });
+
+            const structuredRes = await (setProblemSchoolBank as any)(DOMAIN, makeUser('creator'), [52], true, {
+                publicMindmapNodeIds: [SECOND_PUBLIC_NODE_ID.toHexString()],
+            });
+            expect(structuredRes.changed).to.deep.equal([52]);
+            expect(structuredRes.knowledgeNodeIds).to.deep.equal([SECOND_PUBLIC_NODE_ID.toHexString()]);
+            expect(structuredRes.tag).to.deep.equal(['动态规划']);
+            expect(calls[1]?.opts.requirePublished).to.equal(true);
+        } finally {
+            host.Hydro.model.mindmap.materializeKnowledgeMindmapTags = prevMaterialize;
+            host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes = prevBatch;
+        }
+    });
+
+    it('uses batch filterHasPublishedPublicMindmapNodes once for multi-problem shares and registers partial index in document.ts', async () => {
+        const { setProblemSchoolBank } = loadSchoolBank();
+        problems.length = 0;
+        writes.length = 0;
+        storeProblem({ docId: 61 });
+        storeProblem({ docId: 62 });
+        storeProblem({ docId: 63 });
+        let batchCalls = 0;
+        let singleCalls = 0;
+        const host = globalThis as unknown as { Hydro: { model: { mindmap: Record<string, unknown> } } };
+        const prevSingle = host.Hydro.model.mindmap.hasPublishedPublicMindmapNode;
+        const prevBatch = host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes;
+        host.Hydro.model.mindmap.hasPublishedPublicMindmapNode = async () => {
+            singleCalls += 1;
+            return true;
+        };
+        host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes = async (entries: ReadonlyArray<{ id: string }>) => {
+            batchCalls += 1;
+            return new Set(entries.map((e) => e.id));
+        };
+        try {
+            const res = shareResult(await setProblemSchoolBank(DOMAIN, makeUser('creator'), [61, 62, 63], true));
+            expect(sortedIds(res.changed)).to.deep.equal([61, 62, 63]);
+            expect(batchCalls).to.equal(1);
+            expect(singleCalls).to.equal(0);
+        } finally {
+            host.Hydro.model.mindmap.hasPublishedPublicMindmapNode = prevSingle;
+            host.Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes = prevBatch;
+        }
+        const docSource = readFileSync(path.join(path.dirname(__filename), '../src/model/document.ts'), 'utf8');
+        expect(docSource).to.include("name: 'problemSchoolBankSharedAt'");
+        expect(docSource).to.include("'schoolBank.sharedAt': 1");
     });
 });
 

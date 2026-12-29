@@ -45,8 +45,8 @@ function loadMindmapDb(createIndexImpl: (coll: string, keys: Record<string, unkn
     }
 }
 
-describe('ARCH-174: mindmap ensureIndexes shared promise & fail-fast async apply', () => {
-    it('shares a single in-flight promise across concurrent callers and retries after rejection', async () => {
+describe('mindmap ensureIndexes shared promise & fail-fast async apply', () => {
+    it('shares a single in-flight promise across concurrent callers for all 8 multi-map indexes and retries after rejection', async () => {
         let callCount = 0;
         let shouldFail = true;
         let releaseGate!: () => void;
@@ -61,10 +61,10 @@ describe('ARCH-174: mindmap ensureIndexes shared promise & fail-fast async apply
             return 'ok';
         });
 
-        // Two concurrent calls share 1 batch of 5 createIndex calls and both observe rejection.
+        // Two concurrent calls share 1 batch of 8 createIndex calls (3 maps + 5 nodes) and both observe rejection.
         const first = mindmapDb.ensureIndexes();
         const second = mindmapDb.ensureIndexes();
-        expect(callCount).to.equal(5);
+        expect(callCount).to.equal(8);
         releaseGate();
 
         const results = await Promise.allSettled([first, second]);
@@ -72,35 +72,64 @@ describe('ARCH-174: mindmap ensureIndexes shared promise & fail-fast async apply
         expect(results[1].status).to.equal('rejected');
         expect((results[0] as PromiseRejectedResult).reason.message).to.equal('index build failed');
 
-        // After rejection resets the cached promise, a retry succeeds and subsequent calls stay cached.
         shouldFail = false;
         gate = Promise.resolve();
         await mindmapDb.ensureIndexes();
-        expect(callCount).to.equal(10);
+        expect(callCount).to.equal(16);
 
         await mindmapDb.ensureIndexes();
-        expect(callCount).to.equal(10);
+        expect(callCount).to.equal(16);
     });
 
-    it('awaits ensureIndexes in async apply() and fails fast without registering handlers on failure', async () => {
+    it('awaits ensureIndexes in async apply(), fails fast on real index errors, and skips ensureIndexes on unmigrated DB so 503 fail-closed stays active', async () => {
         const originalLoad = Module._load;
         const prevIndex = require.cache[indexPath];
         const prevHydro = (globalThis as any).Hydro;
 
+        class FakeMigrationRequiredError extends Error {
+            name = 'MindmapMigrationRequiredError';
+            code = 503;
+        }
+
         let ensureImpl: () => Promise<void> = async () => undefined;
+        let schemaCheckImpl: () => Promise<void> = async () => undefined;
+        let ensureCalls = 0;
         let handlersApplied = 0;
         let migrationsInjected = 0;
+        const warnLogs: string[] = [];
 
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === indexPath) {
-                if (request === './src/db') return { ensureIndexes: () => ensureImpl() };
+                if (request === './src/db') {
+                    return {
+                        ensureIndexes: () => {
+                            ensureCalls += 1;
+                            return ensureImpl();
+                        },
+                        assertMindmapSchemaMigrated: () => schemaCheckImpl(),
+                        resetMindmapSchemaCheckCache: () => undefined,
+                    };
+                }
                 if (request === './src/handler') return { applyHandlers: () => { handlersApplied += 1; } };
                 if (request === './src/migration') return { migrationScripts: [] };
-                if (request === './src/model') return {};
-                if (request === './src/course-nodes') return {};
+                if (request === './src/model') return { filterHasPublishedPublicMindmapNodes: async () => new Set<string>() };
+                if (request === './src/access') return {};
+                if (request === './src/fork-sync') return {};
                 if (request === './src/teach-sources') return {};
+                if (request === './src/error') return { MindmapMigrationRequiredError: FakeMigrationRequiredError };
                 if (request === './src/types') return {};
                 if (request === 'hydrooj') return {};
+                if (request === '@hydrooj/utils') {
+                    return {
+                        Logger: class Logger {
+                            warn(msg: string) {
+                                warnLogs.push(msg);
+                            }
+
+                            info() {}
+                        },
+                    };
+                }
             }
             return originalLoad.call(this, request, parent, isMain);
         };
@@ -123,6 +152,7 @@ describe('ARCH-174: mindmap ensureIndexes shared promise & fail-fast async apply
         };
 
         try {
+            // 1. Migrated/empty DB + real index failure -> fail fast without registering handlers
             (globalThis as any).Hydro = { model: {} };
             ensureImpl = async () => {
                 throw new Error('mongo index conflict');
@@ -135,14 +165,32 @@ describe('ARCH-174: mindmap ensureIndexes shared promise & fail-fast async apply
             }
             expect(caught).to.be.instanceOf(Error);
             expect((caught as Error).message).to.equal('mongo index conflict');
+            expect(ensureCalls).to.equal(1);
             expect(handlersApplied).to.equal(0);
             expect(migrationsInjected).to.equal(0);
             expect((globalThis as any).Hydro.model.mindmap).to.equal(undefined);
 
-            ensureImpl = async () => undefined;
+            // 2. Unmigrated DB (assertMindmapSchemaMigrated throws 503) -> skip ensureIndexes (avoid code 85), warn, still register handlers for 503 fail-closed
+            (globalThis as any).Hydro = { model: {} };
+            ensureCalls = 0;
+            schemaCheckImpl = async () => {
+                throw new FakeMigrationRequiredError('migration required');
+            };
             await apply(fakeCtx);
+            expect(ensureCalls).to.equal(0);
+            expect(warnLogs.some((m) => m.includes('skipping startup ensureIndexes'))).to.equal(true);
             expect(handlersApplied).to.equal(1);
             expect(migrationsInjected).to.equal(1);
+            expect(typeof (globalThis as any).Hydro.model.mindmap.filterHasPublishedPublicMindmapNodes).to.equal('function');
+
+            // 3. Migrated/empty DB + ensureIndexes succeeds -> runs ensureIndexes and registers everything
+            (globalThis as any).Hydro = { model: {} };
+            schemaCheckImpl = async () => undefined;
+            ensureImpl = async () => undefined;
+            await apply(fakeCtx);
+            expect(ensureCalls).to.equal(1);
+            expect(handlersApplied).to.equal(2);
+            expect(migrationsInjected).to.equal(2);
             expect((globalThis as any).Hydro.model.mindmap).to.be.an('object');
         } finally {
             if (prevHydro === undefined) delete (globalThis as any).Hydro;

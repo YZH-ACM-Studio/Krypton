@@ -11,10 +11,12 @@ import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { getJson, postForm } from '@/pages/teach/api';
 import { CourseAssignForm } from '../assign';
+import { CourseCopyDialog } from '../copy-dialog';
 import { CourseFileRow } from '../course-file-row';
-import type { CourseFile, CourseRecord } from '../types';
+import type { CourseFile, CourseMindmapCopyMode, CourseMindmapWorkspace, CourseRecord } from '../types';
 import type { CourseEditorPageData } from './model';
 
 const DELETE_FORM_ID = 'course-settings-delete-form';
@@ -77,6 +79,7 @@ function formSnapshot(form: HTMLFormElement): string {
 
 export interface CourseSettingsTabProps {
   data: CourseEditorPageData;
+  mindmapWorkspace?: CourseMindmapWorkspace;
   dirty?: boolean;
   onDirty(): void;
   active: boolean;
@@ -84,10 +87,11 @@ export interface CourseSettingsTabProps {
 
 function areSettingsTabPropsEqual(prev: CourseSettingsTabProps, next: CourseSettingsTabProps): boolean {
   if (!prev.active && !next.active) {
-    return prev.data === next.data;
+    return prev.data === next.data && prev.mindmapWorkspace === next.mindmapWorkspace;
   }
   return (
     prev.data === next.data &&
+    prev.mindmapWorkspace === next.mindmapWorkspace &&
     prev.dirty === next.dirty &&
     prev.onDirty === next.onDirty &&
     prev.active === next.active
@@ -96,6 +100,7 @@ function areSettingsTabPropsEqual(prev: CourseSettingsTabProps, next: CourseSett
 
 function CourseSettingsTabImpl({
   data,
+  mindmapWorkspace,
   dirty,
   onDirty,
   active,
@@ -104,16 +109,18 @@ function CourseSettingsTabImpl({
   const course = data.tdoc;
   const courseId = courseIdOf(course);
   const saved = savedCourse(data, courseId);
-  const editAction = `/course/${courseId}/edit`;
-  const fileEndpoint = saved ? `/course/${courseId}/file` : '';
+  const editAction = domainPath(`/course/${courseId}/edit`);
+  const fileEndpoint = saved ? domainPath(`/course/${courseId}/file`) : '';
   const rootRef = useRef<HTMLDivElement>(null);
   const cleanSnapshot = useRef('');
   const [courseFiles, setCourseFiles] = useState<CourseFile[]>(data.files);
   const [fileError, setFileError] = useState('');
   const [copyError, setCopyError] = useState('');
   const [copying, setCopying] = useState(false);
+  const [copyDialogOpen, setCopyDialogOpen] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [localDirty, setLocalDirty] = useState(false);
+  const effectiveWorkspace = mindmapWorkspace ?? data.mindmapWorkspace;
 
   // Only capture a fallback baseline when used standalone without parent-managed `dirty`.
   useLayoutEffect(() => {
@@ -162,6 +169,22 @@ function CourseSettingsTabImpl({
     }
   };
 
+  const submitCopyCourse = async (mindmapCopyMode?: CourseMindmapCopyMode) => {
+    if (!saved || data.canCreate !== true || copying) return;
+    setCopyError('');
+    setCopying(true);
+    try {
+      const params = new URLSearchParams({ operation: 'copy' });
+      if (mindmapCopyMode) params.set('mindmapCopyMode', mindmapCopyMode);
+      const body = await postForm(editAction, params, '课程复制失败');
+      window.location.assign(domainPath(`/course/${readCopiedCourseId(body)}/edit`));
+    } catch (error) {
+      console.error(error);
+      setCopyError(errorText(error, '课程复制失败'));
+      setCopying(false);
+    }
+  };
+
   const copyCourse = async () => {
     if (!saved || data.canCreate !== true || copying) return;
     const form = rootRef.current?.closest('form');
@@ -170,16 +193,12 @@ function CourseSettingsTabImpl({
       setCopyError(SAVE_FIRST_COPY);
       return;
     }
-    setCopyError('');
-    setCopying(true);
-    try {
-      const body = await postForm(editAction, new URLSearchParams({ operation: 'copy' }), '课程复制失败');
-      window.location.assign(`/course/${readCopiedCourseId(body)}/edit`);
-    } catch (error) {
-      console.error(error);
-      setCopyError(errorText(error, '课程复制失败'));
-      setCopying(false);
+    if (effectiveWorkspace && effectiveWorkspace.bindingState !== 'unbound') {
+      setCopyError('');
+      setCopyDialogOpen(true);
+      return;
     }
+    await submitCopyCourse();
   };
 
   const deleteCourse = () => {
@@ -285,8 +304,8 @@ function CourseSettingsTabImpl({
                       <ul>
                         <CourseFileRow
                           name={file.name}
-                          downloadHref={`/course/${courseId}/file/${encodeURIComponent(file.name)}`}
-                          previewHref={`/course/${courseId}/file/${encodeURIComponent(file.name)}?preview=1`}
+                          downloadHref={domainPath(`/course/${courseId}/file/${encodeURIComponent(file.name)}`)}
+                          previewHref={domainPath(`/course/${courseId}/file/${encodeURIComponent(file.name)}?preview=1`)}
                         />
                       </ul>
                     </div>
@@ -351,6 +370,18 @@ function CourseSettingsTabImpl({
           )}
         </Panel>
       </div>
+      {saved && effectiveWorkspace && effectiveWorkspace.bindingState !== 'unbound' ? (
+        <CourseCopyDialog
+          open={copyDialogOpen}
+          courseTitle={deleteTitle}
+          bindingState={effectiveWorkspace.bindingState}
+          mindmapTitle={effectiveWorkspace.mindmap?.title}
+          submitting={copying}
+          error={copyError || null}
+          onOpenChange={setCopyDialogOpen}
+          onConfirm={(mode) => submitCopyCourse(mode)}
+        />
+      ) : null}
       {saved && typeof document !== 'undefined'
         ? createPortal(
             <form id={DELETE_FORM_ID} method="post" action={editAction}>

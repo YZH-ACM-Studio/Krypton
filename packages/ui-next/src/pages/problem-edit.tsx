@@ -3,10 +3,12 @@
  * difficulty, visibility, PID, with sidebar navigation and delete.
  */
 
-import { AlertCircle, Archive, ArrowRight, CheckCircle2, Download, Eye, EyeOff, Loader2, Lock, Save, Tag, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isRecord } from '@hydrooj/common';
+import { AlertCircle, Archive, ArrowRight, CheckCircle2, Download, Eye, EyeOff, Globe2, Loader2, Lock, Save, Tag, Trash2, UserRound } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
 import { type ContentValue, MarkdownEditor, type MarkdownEditorProps, MarkdownView } from '@/components/markdown-renderer';
+import { PublicMindmapNodePickerDialog } from '@/components/mindmap/public-node-picker-dialog';
 import { DomainUserSearchOption, type DomainUserOption, domainUserSearchLabel, loadDomainUsers } from '@/components/domain-user-search';
 import { ManagedProgrammingAuthorControl, ManagedProgrammingTrainingControl, ManagedReviewPanel } from '@/components/managed-programming-authority';
 import type { ManagedReviewPreview } from '@/components/managed-programming-authority';
@@ -35,6 +37,7 @@ import { Button } from '@/components/ui/button';
 import { confirmDialog, confirmFormSubmit, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
+import { MiniTabs } from '@/components/ui/mini-tabs';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
@@ -51,12 +54,15 @@ import { parseSelfCheckSummary } from '@/lib/problem-self-check';
 import { requiresLegacyProgrammingTagNormalization, type ProgrammingTagState } from '@/lib/programming-tag-state';
 import { toast } from '@/components/ui/toast';
 import {
-  attributionOptionLabel,
-  readOptionalVirtualAttributionDisplay,
-  readVirtualAttributionDisplayList,
-  type VirtualAttributionDisplay,
-} from './mindmap/virtual-attribution-api';
-import { VirtualAttributionCatalogDialog } from './mindmap/virtual-attribution-dialog';
+  fetchVirtualAccounts,
+  isPublicMindmapNodeRequiredError,
+  postSchoolBankSingle,
+  readOptionalVirtualAccountSummary,
+  readVirtualAccountSummaryList,
+  virtualAccountHref,
+  virtualAccountOptionLabel,
+  type VirtualAccountSummary,
+} from './teach/api';
 
 interface ManagedMindmapOption {
   id: string;
@@ -69,11 +75,17 @@ interface ManagedMindmapOption {
 interface KnowledgeMapOption {
   id: string;
   title: string;
-  visibility: 'hidden' | 'public';
+  visibility: 'hidden' | 'public' | 'teachers_only';
 }
 
 interface ProblemEditFile {
   name?: string;
+}
+
+interface ProblemOwnerSummary {
+  uid: number;
+  uname: string;
+  isVirtual: boolean;
 }
 
 interface ProblemEditDocument {
@@ -85,8 +97,9 @@ interface ProblemEditDocument {
   difficulty?: string | number;
   docId?: number;
   hidden?: boolean;
-  knowledgeMapId?: string | number;
   lockHidden?: boolean;
+  owner?: number;
+  schoolBank?: unknown;
   managedAuthoring?: {
     metadataStatus?: string;
     pendingTrainingPlacement?: {
@@ -179,15 +192,21 @@ interface ProblemEditPageData {
   managedContributionUdict?: Record<string, { _id: number; uname: string }>;
   selfCheckEnabled?: boolean;
   selfCheckSummary?: unknown;
-  canEditVirtualAttribution?: boolean;
-  canManageVirtualAttributions?: boolean;
-  virtualAttribution?: unknown;
-  virtualAttributionOptions?: unknown;
+  virtualOwner?: unknown;
+  ownerSummary?: unknown;
+  canTransferVirtualOwner?: boolean;
+  virtualOwnerOptions?: unknown;
+  inSchoolBank?: boolean;
+  schoolBank?: unknown;
+  canToggleSchoolBank?: boolean;
+  hasPublishedPublicNode?: boolean;
 }
 
 interface ProgrammingTagPreview {
-  knowledgeMapId: string;
-  knowledgeMapTitle: string;
+  knowledgeMapId?: string;
+  knowledgeMapIds?: string[];
+  knowledgeMapTitle?: string;
+  knowledgeMapTitles?: string[];
   sourceTags: string[];
   selectedNodeIds: string[];
   nextTags: string[];
@@ -197,13 +216,29 @@ interface ProgrammingTagPreview {
   fingerprint: string;
 }
 
+function readOwnerSummary(raw: unknown, fallbackOwner?: number, fallbackVirtualOwner?: VirtualAccountSummary | null): ProblemOwnerSummary | null {
+  if (isRecord(raw) && typeof raw.uid === 'number' && Number.isSafeInteger(raw.uid) && raw.uid > 0) {
+    return {
+      uid: raw.uid,
+      uname: typeof raw.uname === 'string' && raw.uname.trim() ? raw.uname.trim() : `UID ${raw.uid}`,
+      isVirtual: raw.isVirtual === true,
+    };
+  }
+  if (fallbackVirtualOwner) {
+    return { uid: fallbackVirtualOwner.uid, uname: fallbackVirtualOwner.uname, isVirtual: true };
+  }
+  if (typeof fallbackOwner === 'number' && Number.isSafeInteger(fallbackOwner) && fallbackOwner > 0) {
+    return { uid: fallbackOwner, uname: `UID ${fallbackOwner}`, isVirtual: false };
+  }
+  return null;
+}
+
 const difficultyOptions = DIFFICULTY_LEVELS.map((level) => ({ value: level.value === 0 ? '' : level.value, label: level.label }));
 
 const EMPTY_FILES: ProblemEditFile[] = [];
 const EMPTY_TAGS: string[] = [];
 const EMPTY_SOURCE_TEMPLATES: ManagedSourceTemplateConfig[] = [];
 const EMPTY_PID_NAMESPACES: PidNamespaceOption[] = [];
-const EMPTY_KNOWLEDGE_MAPS: KnowledgeMapOption[] = [];
 const EMPTY_MINDMAP_OPTIONS: ManagedMindmapOption[] = [];
 const EMPTY_TRAINING_OPTIONS: ManagedTrainingOptionView[] = [];
 const EMPTY_TRAINING_PLACEMENTS: ManagedTrainingPlacementView[] = [];
@@ -235,7 +270,6 @@ interface ControlledEditorSnapshot {
   sourceLevel: string;
   sourceRound: string;
   managedAuthorIds: number[];
-  knowledgeMapId: string | undefined;
   mindmapNodeIds: string[] | undefined;
   selectedTrainingId: string;
   selectedChapterId: string;
@@ -333,7 +367,6 @@ function sameControlledSnapshot(left: ControlledEditorSnapshot, right: Controlle
     left.sourceSeason === right.sourceSeason &&
     left.sourceLevel === right.sourceLevel &&
     left.sourceRound === right.sourceRound &&
-    left.knowledgeMapId === right.knowledgeMapId &&
     left.selectedTrainingId === right.selectedTrainingId &&
     left.selectedChapterId === right.selectedChapterId &&
     sameArray(left.managedAuthorIds, right.managedAuthorIds) &&
@@ -485,7 +518,6 @@ export function ProblemEditPage() {
   const canCorrectManagedPidNamespace = !isCreate && data.canCorrectManagedPidNamespace === true && pdoc.managedAuthoring?.metadataStatus === 'draft';
   const initialProgrammingTagState: ProgrammingTagState = data.programmingTagState || {
     mode: 'managed',
-    knowledgeMapId: String(pdoc.knowledgeMapId || ''),
     sourceTags: [],
     selectedNodeIds: (pdoc.managedAuthoring?.selectedMindmapNodeIds || []).map(String),
   };
@@ -506,71 +538,72 @@ export function ProblemEditPage() {
   const canPublish = !isCreate && capabilities.canPublish === true;
   const canDelete = !isCreate && capabilities.canDelete === true;
   const canArchive = !isCreate && capabilities.canArchive === true && !pdoc.archivedAt;
-  const canEditVirtualAttribution = !isCreate && data.canEditVirtualAttribution === true && !pdoc.archivedAt;
-  const canManageVirtualAttributions = data.canManageVirtualAttributions === true;
-  const initialVirtualAttribution = useMemo(() => {
+  const canTransferVirtualOwner = !isCreate && data.canTransferVirtualOwner === true && !pdoc.archivedAt;
+  const initialVirtualOwner = useMemo(() => {
     try {
-      return readOptionalVirtualAttributionDisplay(data.virtualAttribution);
+      return readOptionalVirtualAccountSummary(data.virtualOwner);
     } catch {
       return null;
     }
-  }, [data.virtualAttribution]);
-  const [savedVirtualAttribution, setSavedVirtualAttribution] = useState<VirtualAttributionDisplay | null>(
-    () => initialVirtualAttribution,
+  }, [data.virtualOwner]);
+  const [savedVirtualOwner, setSavedVirtualOwner] = useState<VirtualAccountSummary | null>(() => initialVirtualOwner);
+  const [ownerSummary, setOwnerSummary] = useState<ProblemOwnerSummary | null>(() =>
+    readOwnerSummary(data.ownerSummary, pdoc.owner, initialVirtualOwner),
   );
-  const [draftVirtualAttributionId, setDraftVirtualAttributionId] = useState<string>(
-    () => initialVirtualAttribution?.id ?? '',
-  );
-  const [virtualAttributionOptions, setVirtualAttributionOptions] = useState<VirtualAttributionDisplay[]>(() => {
+  const [virtualOwnerOptions, setVirtualOwnerOptions] = useState<VirtualAccountSummary[]>(() => {
     try {
-      return readVirtualAttributionDisplayList(data.virtualAttributionOptions);
+      return readVirtualAccountSummaryList(data.virtualOwnerOptions);
     } catch {
       return [];
     }
   });
-  const [virtualAttributionSaving, setVirtualAttributionSaving] = useState(false);
-  const [virtualAttributionError, setVirtualAttributionError] = useState<string | null>(null);
-  const [virtualAttributionCatalogOpen, setVirtualAttributionCatalogOpen] = useState(false);
+  const [transferMode, setTransferMode] = useState<'virtual' | 'user'>('virtual');
+  const [targetVirtualUid, setTargetVirtualUid] = useState<string>(() => (initialVirtualOwner ? String(initialVirtualOwner.uid) : ''));
+  const [targetRealUsers, setTargetRealUsers] = useState<DomainUserOption[]>([]);
+  const [transferSaving, setTransferSaving] = useState(false);
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [inSchoolBank, setInSchoolBank] = useState<boolean>(
+    () => data.inSchoolBank === true || Boolean(data.schoolBank) || Boolean(pdoc.schoolBank),
+  );
+  const [hasPublishedPublicNode, setHasPublishedPublicNode] = useState<boolean>(
+    () => data.hasPublishedPublicNode === true || initialProgrammingTagState.selectedNodeIds.length > 0,
+  );
+  const canToggleSchoolBank = !isCreate && data.canToggleSchoolBank === true && !pdoc.archivedAt && typeof pdoc.docId === 'number';
+  const [schoolBankSaving, setSchoolBankSaving] = useState(false);
+  const [schoolBankError, setSchoolBankError] = useState<string | null>(null);
+  const [schoolBankPickerOpen, setSchoolBankPickerOpen] = useState(false);
+  const [schoolBankPickerSubmitting, setSchoolBankPickerSubmitting] = useState(false);
+  const [schoolBankPickerError, setSchoolBankPickerError] = useState<string | null>(null);
+  const schoolBankSavingRef = useRef(false);
 
-  const saveProblemVirtualAttribution = async () => {
-    if (!canEditVirtualAttribution || virtualAttributionSaving) return;
-    setVirtualAttributionSaving(true);
-    setVirtualAttributionError(null);
-    try {
-      const targetUrl = domainPath(`${problemUrl}/virtual-attribution`);
-      const response = await fetchHydroResponse(
-        targetUrl,
-        {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            virtualAttributionId: draftVirtualAttributionId,
-            expectedVirtualAttributionId: savedVirtualAttribution?.id ?? '',
-          }),
-        },
-        '展示署名保存失败',
-      );
-      if (!response.ok) {
-        throw new Error(await readHydroResponseError(response, `展示署名保存失败（HTTP ${response.status}）`));
-      }
-      const body: unknown = await response.json();
-      const nextAttr =
-        body && typeof body === 'object' && !Array.isArray(body) && Object.hasOwn(body, 'virtualAttribution')
-          ? readOptionalVirtualAttributionDisplay((body as Record<string, unknown>).virtualAttribution)
-          : null;
-      setSavedVirtualAttribution(nextAttr);
-      setDraftVirtualAttributionId(nextAttr?.id ?? '');
-      toast.success(nextAttr ? `已设置展示署名为「${nextAttr.name}」` : '已清空展示署名');
-    } catch (cause) {
-      setVirtualAttributionError(cause instanceof Error && cause.message ? cause.message : '展示署名保存失败');
-    } finally {
-      setVirtualAttributionSaving(false);
-    }
-  };
+  useEffect(() => {
+    if (!canTransferVirtualOwner) return undefined;
+    const controller = new AbortController();
+    fetchVirtualAccounts({ includeInactive: false, signal: controller.signal })
+      .then((accounts) => {
+        if (controller.signal.aborted) return;
+        setVirtualOwnerOptions((current) => {
+          const seen = new Set<number>();
+          const merged: VirtualAccountSummary[] = [];
+          for (const list of [accounts, current]) {
+            for (const entry of list) {
+              if (seen.has(entry.uid)) continue;
+              seen.add(entry.uid);
+              merged.push(entry);
+            }
+          }
+          return merged;
+        });
+      })
+      .catch((caught: unknown) => {
+        if (controller.signal.aborted) return;
+        if (caught !== null && typeof caught === 'object' && 'name' in caught && caught.name === 'AbortError') return;
+        console.warn('virtual owner options fetch unavailable', { error: caught });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [canTransferVirtualOwner]);
   const canManageCollaborators = !isCreate && capabilities.canManageCollaborators === true;
   const canManageContributions = !isCreate && capabilities.canManageContributions === true;
   const canReviewManaged = managed && !isCreate && capabilities.canPublish === true;
@@ -612,15 +645,19 @@ export function ProblemEditPage() {
     typeof rawContent === 'string' || (rawContent && typeof rawContent === 'object' && !Array.isArray(rawContent))
       ? rawContent
       : String(rawContent || '');
+  const [persistedContent, setPersistedContent] = useState<ContentValue>(contentValue);
   const [draftContent, setDraftContent] = useState<ContentValue>(contentValue);
-  const persistedAntiAiMarkers = useMemo(() => readAntiAiMarkerDrafts(pdoc.antiAiMarkers), [pdoc.antiAiMarkers]);
+  const [persistedAntiAiMarkers, setPersistedAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => readAntiAiMarkerDrafts(pdoc.antiAiMarkers));
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
-  const structuredExisting = !isCreate && pdoc.statementFormat === 'structured-v1';
+  const [structuredExisting, setStructuredExisting] = useState(!isCreate && pdoc.statementFormat === 'structured-v1');
+  const [persistedProgrammingStatement, setPersistedProgrammingStatement] = useState<ProgrammingStatementCanonical | undefined>(
+    pdoc.programmingStatement,
+  );
   const legacyStatementPreview = data.legacyStatementPreview || null;
   const [convertingLegacy, setConvertingLegacy] = useState(data.legacyStatementConversionRequired === true);
   const [conversionUnclassified, setConversionUnclassified] = useState(String(legacyStatementPreview?.unclassified || ''));
   const [programmingStatement, setProgrammingStatement] = useState<ProgrammingStatementCanonical>(() => {
-    if (structuredExisting && pdoc.programmingStatement) return pdoc.programmingStatement;
+    if (!isCreate && pdoc.statementFormat === 'structured-v1' && pdoc.programmingStatement) return pdoc.programmingStatement;
     if (legacyStatementPreview?.statement) return legacyStatementPreview.statement;
     return emptyProgrammingStatement();
   });
@@ -700,11 +737,11 @@ export function ProblemEditPage() {
     },
     [problemUrl],
   );
+  const [persistedHidden, setPersistedHidden] = useState(isCreate || !!pdoc.hidden);
   const [hiddenValue, setHiddenValue] = useState(isCreate || !!pdoc.hidden);
   const [lockHiddenValue, setLockHiddenValue] = useState(!!pdoc.lockHidden);
   const sourceTemplates: ManagedSourceTemplateConfig[] = data.managedSourceTemplates || EMPTY_SOURCE_TEMPLATES;
   const pidNamespaces = data.pidNamespaces || EMPTY_PID_NAMESPACES;
-  const knowledgeMaps: KnowledgeMapOption[] = data.knowledgeMaps || EMPTY_KNOWLEDGE_MAPS;
   const mindmapOptions: ManagedMindmapOption[] = data.programmingMindmapOptions || data.managedMindmapOptions || EMPTY_MINDMAP_OPTIONS;
   const trainingOptions: ManagedTrainingOptionView[] = data.managedTrainingOptions || EMPTY_TRAINING_OPTIONS;
   const managedTrainingPlacements: ManagedTrainingPlacementView[] = data.managedTrainingPlacements || EMPTY_TRAINING_PLACEMENTS;
@@ -726,31 +763,25 @@ export function ProblemEditPage() {
   const [sourceRound, setSourceRound] = useState(String(pdoc.sourceMeta?.round || 1));
   const [selectedManagedAuthors, setSelectedManagedAuthors] = useState<DomainUserOption[]>([]);
   const [managedAuthorSearchError, setManagedAuthorSearchError] = useState('');
-  const initialKnowledgeMapId = String(
-    pdoc.knowledgeMapId || programmingTagState.knowledgeMapId || (knowledgeMaps.length === 1 ? knowledgeMaps[0].id : ''),
-  );
-  const [selectedKnowledgeMapId, setSelectedKnowledgeMapId] = useState(initialKnowledgeMapId);
-  const [persistedKnowledgeMapId, setPersistedKnowledgeMapId] = useState(initialKnowledgeMapId);
   const initialMindmapIds = useMemo(
     () => (isCreate ? (pdoc.managedAuthoring?.selectedMindmapNodeIds || []).map(String) : programmingTagState.selectedNodeIds || []),
     [isCreate, pdoc.managedAuthoring?.selectedMindmapNodeIds, programmingTagState.selectedNodeIds],
   );
   const mindmapOptionsById = useMemo(() => new Map(mindmapOptions.map((option) => [option.id, option])), [mindmapOptions]);
-  const selectedMapMindmapOptions = useMemo(
-    () => mindmapOptions.filter((option) => option.mapId === selectedKnowledgeMapId),
-    [mindmapOptions, selectedKnowledgeMapId],
-  );
   const [selectedMindmapNodes, setSelectedMindmapNodes] = useState<ManagedMindmapOption[]>(() =>
     initialMindmapIds.map((id) => mindmapOptionsById.get(id)).filter((option): option is ManagedMindmapOption => !!option),
   );
   const [persistedMindmapNodeIds, setPersistedMindmapNodeIds] = useState(initialMindmapIds);
   const selectedMindmapNodeIds = useMemo(() => selectedMindmapNodes.map((node) => node.id), [selectedMindmapNodes]);
-  const knowledgeMapSelectionChanged = selectedKnowledgeMapId !== persistedKnowledgeMapId;
   const mindmapSelectionChanged =
     selectedMindmapNodeIds.length !== persistedMindmapNodeIds.length ||
     selectedMindmapNodeIds.some((nodeId, index) => nodeId !== persistedMindmapNodeIds[index]);
-  const tagSelectionDirty = !isCreate && canEditTags && (knowledgeMapSelectionChanged || mindmapSelectionChanged);
-  const [tagPreview, setTagPreview] = useState<(ProgrammingTagPreview & { saveProblem?: () => Promise<void> }) | null>(null);
+  const tagSelectionDirty = !isCreate && canEditTags && mindmapSelectionChanged;
+  const requiresPublicNode = managed || !hiddenValue || inSchoolBank;
+  const persistedRequiresPublicNode = managed || !persistedHidden || inSchoolBank;
+  const [tagPreview, setTagPreview] = useState<
+    (ProgrammingTagPreview & { saveProblem?: () => Promise<void>; afterHiddenSave?: boolean }) | null
+  >(null);
   const [tagOperationState, setTagOperationState] = useState<'idle' | 'previewing' | 'applying' | 'saved' | 'error'>('idle');
   const [tagOperationError, setTagOperationError] = useState<ReactNode>('');
   const [selectedTrainingId, setSelectedTrainingId] = useState(String(pdoc.managedAuthoring?.pendingTrainingPlacement?.trainingId || ''));
@@ -786,7 +817,6 @@ export function ProblemEditPage() {
     sourceLevel,
     sourceRound,
     managedAuthorIds,
-    knowledgeMapId: isCreate ? selectedKnowledgeMapId : undefined,
     mindmapNodeIds: isCreate ? selectedMindmapNodeIds : undefined,
     selectedTrainingId,
     selectedChapterId,
@@ -805,6 +835,12 @@ export function ProblemEditPage() {
   const previousRevisionKey = useRef(editorRevisionKey);
   const [initialEditorKey] = useState(editorRevisionKey);
   const dirtyState = useFormDirtyState(formRef, editorRevisionKey);
+  const syncDirtyBaselineRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!syncDirtyBaselineRef.current) return;
+    syncDirtyBaselineRef.current = false;
+    dirtyState.markClean();
+  }, [dirtyState.markClean, persistedHidden, persistedStructureRevision]);
   const contentDirty = dirtyState.dirty || editorRevisionKey !== initialEditorKey;
   const navigationGuard = useUnsavedChangesGuard(
     (canEditContent && (contentDirty || saveState === 'saving')) || pendingImages > 0 || tagSelectionDirty || tagOperationState === 'applying',
@@ -899,18 +935,135 @@ export function ProblemEditPage() {
     [markDirty],
   );
 
-  const selectKnowledgeMap = useCallback(
-    (mapId: string) => {
-      if (mapId === selectedKnowledgeMapId) return;
-      setSelectedKnowledgeMapId(mapId);
-      setSelectedMindmapNodes([]);
-      setTagPreview(null);
-      setTagOperationError('');
-      setTagOperationState('idle');
-      if (isCreate) markDirty();
-    },
-    [isCreate, markDirty, selectedKnowledgeMapId],
-  );
+  const transferProblemVirtualOwner = async () => {
+    if (!canTransferVirtualOwner || transferSaving) return;
+    const targetUid =
+      transferMode === 'virtual'
+        ? Number(targetVirtualUid)
+        : targetRealUsers[0]?._id ?? 0;
+    if (!Number.isSafeInteger(targetUid) || targetUid <= 0) {
+      setTransferError(transferMode === 'virtual' ? '请选择目标虚拟账号。' : '请先搜索并选择目标真实用户。');
+      return;
+    }
+    setTransferSaving(true);
+    setTransferError(null);
+    try {
+      const targetUrl = domainPath(`${problemUrl}/virtual-owner`);
+      const response = await fetchHydroResponse(
+        targetUrl,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            targetUid,
+            ...(persistedStructureRevision != null ? { expectedRevision: persistedStructureRevision } : {}),
+          }),
+        },
+        '题目归属转移失败',
+      );
+      if (!response.ok) {
+        throw new Error(await readHydroResponseError(response, `题目归属转移失败（HTTP ${response.status}）`));
+      }
+      const body: unknown = await response.json();
+      if (!isRecord(body) || body.ok !== true || typeof body.owner !== 'number' || !Number.isSafeInteger(body.owner)) {
+        throw new Error('归属转移响应格式无效');
+      }
+      const nextVirtualOwner = readOptionalVirtualAccountSummary(body.virtualOwner);
+      const nextOwnerName = typeof body.ownerName === 'string' && body.ownerName.trim() ? body.ownerName.trim() : `UID ${body.owner}`;
+      setSavedVirtualOwner(nextVirtualOwner);
+      setOwnerSummary({
+        uid: body.owner,
+        uname: nextVirtualOwner ? nextVirtualOwner.uname : nextOwnerName,
+        isVirtual: nextVirtualOwner !== null,
+      });
+      if (nextVirtualOwner) {
+        setTargetVirtualUid(String(nextVirtualOwner.uid));
+      } else {
+        setTargetVirtualUid('');
+      }
+      setTargetRealUsers([]);
+      if (typeof body.structureRevision === 'number' && Number.isSafeInteger(body.structureRevision) && body.structureRevision > 0) {
+        setImageState((current) => ({ ...current, revision: body.structureRevision as number }));
+      }
+      toast.success(
+        nextVirtualOwner
+          ? `已将题目归属转移给虚拟账号「${nextVirtualOwner.uname}」`
+          : `已将题目归属转移给「${nextOwnerName}」`,
+      );
+    } catch (cause) {
+      setTransferError(cause instanceof Error && cause.message ? cause.message : '题目归属转移失败');
+    } finally {
+      setTransferSaving(false);
+    }
+  };
+
+  const toggleSchoolBank = async (next: boolean) => {
+    if (!canToggleSchoolBank || typeof pdoc.docId !== 'number' || schoolBankSavingRef.current) return;
+    setSchoolBankError(null);
+    if (next && !hasPublishedPublicNode && persistedMindmapNodeIds.length === 0) {
+      setSchoolBankPickerError(null);
+      setSchoolBankPickerOpen(true);
+      return;
+    }
+    schoolBankSavingRef.current = true;
+    setSchoolBankSaving(true);
+    const prev = inSchoolBank;
+    setInSchoolBank(next);
+    try {
+      await postSchoolBankSingle({ docId: pdoc.docId, enabled: next }, '公开到学校题库失败');
+      toast.success(next ? '已公开到学校题库' : '已取消公开到学校题库');
+    } catch (cause) {
+      setInSchoolBank(prev);
+      if (next && isPublicMindmapNodeRequiredError(cause)) {
+        setSchoolBankPickerError(null);
+        setSchoolBankPickerOpen(true);
+      } else {
+        const message = cause instanceof Error && cause.message ? cause.message : '公开到学校题库失败';
+        setSchoolBankError(message);
+        toast.error(message);
+      }
+    } finally {
+      schoolBankSavingRef.current = false;
+      setSchoolBankSaving(false);
+    }
+  };
+
+  const confirmSchoolBankMount = async (selectedNodeIds: string[]) => {
+    if (!canToggleSchoolBank || typeof pdoc.docId !== 'number' || schoolBankSavingRef.current) return;
+    schoolBankSavingRef.current = true;
+    setSchoolBankPickerSubmitting(true);
+    setSchoolBankPickerError(null);
+    setSchoolBankError(null);
+    try {
+      const result = await postSchoolBankSingle(
+        { docId: pdoc.docId, enabled: true, publicMindmapNodeIds: selectedNodeIds },
+        '公开到学校题库失败',
+      );
+      const nextNodeIds =
+        result.knowledgeNodeIds && result.knowledgeNodeIds.length > 0
+          ? result.knowledgeNodeIds
+          : [...new Set([...persistedMindmapNodeIds, ...selectedNodeIds])];
+      const nextNodes = nextNodeIds
+        .map((id) => mindmapOptionsById.get(id))
+        .filter((option): option is ManagedMindmapOption => Boolean(option));
+      if (nextNodes.length > 0) setSelectedMindmapNodes(nextNodes);
+      setPersistedMindmapNodeIds(nextNodeIds);
+      if (result.tag) setPersistedTags(result.tag);
+      setHasPublishedPublicNode(true);
+      setInSchoolBank(true);
+      setSchoolBankPickerOpen(false);
+      toast.success('已挂载公共导图节点并公开到学校题库');
+    } catch (cause) {
+      setSchoolBankPickerError(cause instanceof Error && cause.message ? cause.message : '公开到学校题库失败');
+    } finally {
+      schoolBankSavingRef.current = false;
+      setSchoolBankPickerSubmitting(false);
+    }
+  };
 
   const handleDownloadPackage = useCallback(async () => {
     if (isCreate || !problemUrl) return;
@@ -942,15 +1095,24 @@ export function ProblemEditPage() {
     }
   }, [additionalFiles, draftContent, isCreate, pdoc, persistedTags, problemUrl, testdataFiles]);
 
-  const requestTagNormalizationPreview = async (saveProblem?: () => Promise<void>) => {
+  const requestTagNormalizationPreview = async (
+    saveProblem?: () => Promise<void>,
+    options?: {
+      expectedRevision?: number;
+      persistedHiddenOverride?: boolean;
+      afterHiddenSave?: boolean;
+    },
+  ) => {
     setTagOperationError('');
-    if (!selectedKnowledgeMapId) {
-      setTagOperationError('请先选择所属知识导图。');
+    if (requiresPublicNode && !selectedMindmapNodeIds.length) {
+      setTagOperationError('已公开、托管或已开启「公开到学校题库」的题目至少需保留 1 个已发布公共知识导图节点。');
       setTagOperationState('error');
       return;
     }
-    if (!selectedMindmapNodeIds.length) {
-      setTagOperationError('请至少选择一个知识导图节点。');
+    const effectivePersistedHidden = options?.persistedHiddenOverride ?? persistedHidden;
+    const effectivePersistedRequiresPublicNode = managed || !effectivePersistedHidden || inSchoolBank;
+    if (effectivePersistedRequiresPublicNode && !selectedMindmapNodeIds.length) {
+      setTagOperationError('题目当前在服务器仍为公开状态，请点击「保存修改」先保存隐藏状态后再确认清空公共知识导图节点。');
       setTagOperationState('error');
       return;
     }
@@ -961,7 +1123,6 @@ export function ProblemEditPage() {
         credentials: 'same-origin',
         headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
         body: new URLSearchParams({
-          knowledgeMapId: selectedKnowledgeMapId,
           knowledgeNodeIds: selectedMindmapNodeIds.join(','),
         }),
       });
@@ -972,8 +1133,6 @@ export function ProblemEditPage() {
       const preview = body?.preview as ProgrammingTagPreview | undefined;
       if (
         !preview ||
-        typeof preview.knowledgeMapId !== 'string' ||
-        typeof preview.knowledgeMapTitle !== 'string' ||
         typeof preview.fingerprint !== 'string' ||
         !Array.isArray(preview.selectedNodeIds) ||
         !Array.isArray(preview.nextTags) ||
@@ -983,10 +1142,14 @@ export function ProblemEditPage() {
       ) {
         throw new Error('标签预览响应格式错误');
       }
-      if (body.structureRevision !== persistedStructureRevision) {
+      const revisionMismatch =
+        options?.expectedRevision !== undefined
+          ? body.structureRevision !== options.expectedRevision
+          : body.structureRevision !== persistedStructureRevision;
+      if (revisionMismatch) {
         throw new ProblemEditConflict('题目已更新，当前标签和题面修改仍保留。');
       }
-      setTagPreview({ ...preview, saveProblem });
+      setTagPreview({ ...preview, saveProblem, afterHiddenSave: options?.afterHiddenSave });
       setTagOperationState('idle');
     } catch (error) {
       console.error('Failed to preview programming tag normalization', error);
@@ -1000,17 +1163,20 @@ export function ProblemEditPage() {
     setTagOperationError('');
     setTagOperationState('applying');
     try {
+      const applyBody = new URLSearchParams({
+        knowledgeNodeIds: tagPreview.selectedNodeIds.join(','),
+        intent: 'normalize',
+        confirmed: 'true',
+        previewFingerprint: tagPreview.fingerprint,
+      });
+      if (tagPreview.knowledgeMapId) {
+        applyBody.set('knowledgeMapId', tagPreview.knowledgeMapId);
+      }
       const response = await fetchHydroResponse(`${problemUrl}/tags/apply`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: new URLSearchParams({
-          knowledgeMapId: tagPreview.knowledgeMapId,
-          knowledgeNodeIds: tagPreview.selectedNodeIds.join(','),
-          intent: 'normalize',
-          confirmed: 'true',
-          previewFingerprint: tagPreview.fingerprint,
-        }),
+        body: applyBody,
       });
       if (!response.ok) {
         throw new Error(await readHydroResponseError(response, response.status === 409 ? '预览已过期，请重新预览标签变化' : '标签规范化失败'));
@@ -1028,14 +1194,14 @@ export function ProblemEditPage() {
         .map((nodeId) => mindmapOptionsById.get(nodeId))
         .filter((option): option is ManagedMindmapOption => !!option);
       setPersistedTags([...tagPreview.nextTags]);
-      setSelectedKnowledgeMapId(tagPreview.knowledgeMapId);
-      setPersistedKnowledgeMapId(tagPreview.knowledgeMapId);
       setSelectedMindmapNodes(normalizedNodes);
       setPersistedMindmapNodeIds(normalizedNodeIds);
+      setHasPublishedPublicNode(normalizedNodeIds.length > 0);
       setProgrammingTagState({
         mode: 'converted',
-        knowledgeMapId: tagPreview.knowledgeMapId,
-        knowledgeMapTitle: tagPreview.knowledgeMapTitle,
+        ...(tagPreview.knowledgeMapId ? { knowledgeMapId: tagPreview.knowledgeMapId } : {}),
+        ...(tagPreview.knowledgeMapTitle ? { knowledgeMapTitle: tagPreview.knowledgeMapTitle } : {}),
+        ...(tagPreview.knowledgeMapIds ? { knowledgeMapIds: [...tagPreview.knowledgeMapIds] } : {}),
         sourceTags: [...tagPreview.sourceTags],
         selectedNodeIds: normalizedNodeIds,
       });
@@ -1090,7 +1256,7 @@ export function ProblemEditPage() {
     }
     // Send the formal title only when it was edited, so a stale page never writes back an older title.
     if (canSubmitManagedFormalTitle && String(fd.get('formalTitle') ?? '') === (pdoc.title || '')) fd.delete('formalTitle');
-    if (fd.get('hidden') !== null && fd.get('hidden') === String(!!pdoc.hidden)) fd.delete('hidden');
+    if (fd.get('hidden') !== null && fd.get('hidden') === String(persistedHidden)) fd.delete('hidden');
     if (fd.get('lockHidden') !== null && fd.get('lockHidden') === String(!!pdoc.lockHidden)) fd.delete('lockHidden');
     if (fd.get('difficulty') !== null && Number(fd.get('difficulty')) === Number(pdoc.difficulty || 0)) fd.delete('difficulty');
     if (!isCreate && canAssignManagedTraining) {
@@ -1121,9 +1287,9 @@ export function ProblemEditPage() {
         fd.set('conversionUnclassified', conversionUnclassified);
       }
     }
-    const persistedContentText = typeof contentValue === 'string' ? contentValue : JSON.stringify(contentValue);
+    const persistedContentText = typeof persistedContent === 'string' ? persistedContent : JSON.stringify(persistedContent);
     const contentChanged = structuredSave
-      ? convertingLegacy || JSON.stringify(programmingStatement) !== JSON.stringify(pdoc.programmingStatement)
+      ? convertingLegacy || JSON.stringify(programmingStatement) !== JSON.stringify(persistedProgrammingStatement)
       : contentText !== persistedContentText;
     const markerChanged = JSON.stringify(antiAiMarkers) !== JSON.stringify(persistedAntiAiMarkers);
     const statementChanged = markerChanged || contentChanged;
@@ -1139,6 +1305,7 @@ export function ProblemEditPage() {
     }
     // Legacy drafts also need the revision when changing their pending training chapter.
     if (!structuredSave && !statementChanged && !fd.has('trainingId')) fd.delete('expectedStructureRevision');
+    const sentExpectedStructureRevision = fd.has('expectedStructureRevision');
     const savedVersion = editVersion.current;
     if (!isCreate && statementChanged) {
       setSaveState('saving');
@@ -1146,6 +1313,16 @@ export function ProblemEditPage() {
       setSaveState('dirty');
       if (!confirmed) return;
     }
+    const hideBeforeClearingPublicNodes =
+      !isCreate &&
+      canEditContent &&
+      canToggleVisibility &&
+      !managed &&
+      !inSchoolBank &&
+      !persistedHidden &&
+      hiddenValue &&
+      selectedMindmapNodeIds.length === 0 &&
+      tagSelectionDirty;
     const submitContent = async () => {
       setSaveState('saving');
       try {
@@ -1169,6 +1346,60 @@ export function ProblemEditPage() {
         setSaveState('error');
       }
     };
+    if (hideBeforeClearingPublicNodes) {
+      setSaveState('saving');
+      let saved: { pid: string; destination: string };
+      try {
+        saved = await saveProblemForm(form, fd, 'programming');
+      } catch (error) {
+        console.error('Failed to save hidden state before clearing programming tags', error);
+        setSaveError(problemSaveError(error));
+        setSaveState('error');
+        return;
+      }
+      const expectedPostSaveRevision = sentExpectedStructureRevision
+        ? (persistedStructureRevision ?? 0) + 1
+        : persistedStructureRevision;
+      setPersistedHidden(true);
+      setPersistedContent(draftContent);
+      setPersistedAntiAiMarkers(antiAiMarkers);
+      if (structuredSave) {
+        setStructuredExisting(true);
+        setPersistedProgrammingStatement(programmingStatement);
+      }
+      if (sentExpectedStructureRevision) {
+        setImageState((current) => ({ ...current, revision: expectedPostSaveRevision }));
+      }
+      if (convertingLegacy) setConvertingLegacy(false);
+      const nextPersistedSnapshot: ControlledEditorSnapshot = {
+        ...currentControlledSnapshot,
+        convertingLegacy: false,
+      };
+      initialControlledSnapshotRef.current = nextPersistedSnapshot;
+      lastControlledSnapshotRef.current = nextPersistedSnapshot;
+      controlledRevisionRef.current = 0;
+      previousRevisionKey.current = '0';
+      syncDirtyBaselineRef.current = true;
+      dirtyState.markClean();
+      setSaveState('idle');
+      const finishAfterTagClear = async () => {
+        if (editVersion.current === savedVersion) {
+          dirtyState.markClean();
+          navigationGuard.allowNavigation();
+          setSaveState('saved');
+          window.location.assign(saved.destination);
+          return;
+        }
+        setSaveState('dirty');
+        dirtyState.recompute();
+      };
+      await requestTagNormalizationPreview(finishAfterTagClear, {
+        expectedRevision: expectedPostSaveRevision,
+        persistedHiddenOverride: true,
+        afterHiddenSave: true,
+      });
+      return;
+    }
     if (tagSelectionDirty) {
       await requestTagNormalizationPreview(submitContent);
       return;
@@ -1451,38 +1682,31 @@ export function ProblemEditPage() {
                       </div>
                     ) : null}
 
-                    <div className="grid gap-4 md:grid-cols-[minmax(12rem,0.45fr)_minmax(0,1fr)]">
-                      <div className="space-y-1.5">
-                        <label className="text-sm font-medium" htmlFor="programming-knowledge-map">
-                          所属知识导图
-                        </label>
-                        <SimpleSelect
-                          id="programming-knowledge-map"
-                          value={selectedKnowledgeMapId}
-                          onValueChange={selectKnowledgeMap}
-                          options={[
-                            ...(knowledgeMaps.length > 1 ? [{ value: '', label: '请选择所属导图' }] : []),
-                            ...knowledgeMaps.map((map) => ({ value: map.id, label: map.title })),
-                          ]}
-                          disabled={!canEditTags || tagOperationState === 'previewing' || tagOperationState === 'applying'}
-                        />
-                        <p className="text-xs text-fg-subtle">切换导图会清空当前节点选择，并在确认前展示完整增删差异。</p>
-                      </div>
-                      <div className="space-y-1.5">
-                        <label className="text-sm font-medium">算法知识点</label>
-                        <MultiSelect
-                          options={selectedMapMindmapOptions}
-                          value={selectedMindmapNodes}
-                          onChange={handleTagMindmapNodesChange}
-                          getKey={mindmapNodeKey}
-                          getLabel={mindmapNodeLabel}
-                          getDescription={mindmapNodeDescription}
-                          placeholder="按完整导图路径搜索，可多选"
-                          emptyText="没有可选的带标签节点"
-                          disabled={!selectedKnowledgeMapId || !canEditTags || tagOperationState === 'previewing' || tagOperationState === 'applying'}
-                        />
-                        <p className="text-xs text-fg-subtle">保存题目时会一起确认知识标签。</p>
-                      </div>
+                    <div className="space-y-1.5">
+                      <label className="text-sm font-medium">公共知识导图节点</label>
+                      <MultiSelect
+                        options={mindmapOptions}
+                        value={selectedMindmapNodes}
+                        onChange={handleTagMindmapNodesChange}
+                        getKey={mindmapNodeKey}
+                        getLabel={mindmapNodeLabel}
+                        getDescription={mindmapNodeDescription}
+                        placeholder="按完整导图路径搜索，可多选"
+                        emptyText="没有可选的公共知识导图节点"
+                        disabled={!canEditTags || tagOperationState === 'previewing' || tagOperationState === 'applying'}
+                      />
+                      <p className="text-xs text-fg-subtle">
+                        {requiresPublicNode
+                          ? '支持跨多个已发布公共导图选择节点；已公开、托管或已开启学校题库共享的题目至少需保留 1 个已发布公共节点。保存题目时会一起确认知识标签。'
+                          : persistedRequiresPublicNode && selectedMindmapNodes.length === 0
+                            ? '支持跨多个已发布公共导图选择节点；当前题目在服务器仍为公开状态，点击「保存修改」时将先保存隐藏状态，再确认清空公共节点。'
+                            : '支持跨多个已发布公共导图选择节点；当前为隐藏非托管私人题，允许保留 0 个公共节点。保存题目时会一起确认知识标签。'}
+                      </p>
+                      {requiresPublicNode && selectedMindmapNodes.length === 0 ? (
+                        <p role="alert" className="text-xs text-danger-fg">
+                          已公开、托管或已开启「公开到学校题库」的题目至少需保留 1 个已发布公共知识导图节点。
+                        </p>
+                      ) : null}
                     </div>
 
                     {tagOperationError ? (
@@ -1508,8 +1732,7 @@ export function ProblemEditPage() {
                         onClick={() => void requestTagNormalizationPreview()}
                         disabled={
                           pendingImages > 0 || Boolean(uploadConflict) ||
-                          !selectedMindmapNodes.length ||
-                          !selectedKnowledgeMapId ||
+                          ((requiresPublicNode || persistedRequiresPublicNode) && !selectedMindmapNodes.length) ||
                           tagOperationState === 'previewing' ||
                           tagOperationState === 'applying' ||
                           (!programmingTagNeedsNormalization && !tagSelectionDirty)
@@ -1689,39 +1912,20 @@ export function ProblemEditPage() {
                         </ManagedProgrammingAuthorControl>
                       </div>
 
-                      <div className="grid gap-4 md:grid-cols-[minmax(12rem,0.45fr)_minmax(0,1fr)]">
-                        <div className="space-y-1.5">
-                          <label className="text-sm font-medium" htmlFor="managed-knowledge-map">
-                            所属知识导图
-                          </label>
-                          <SimpleSelect
-                            id="managed-knowledge-map"
-                            name="knowledgeMapId"
-                            value={selectedKnowledgeMapId}
-                            onValueChange={selectKnowledgeMap}
-                            options={[
-                              ...(knowledgeMaps.length > 1 ? [{ value: '', label: '请选择所属导图' }] : []),
-                              ...knowledgeMaps.map((map) => ({ value: map.id, label: map.title })),
-                            ]}
-                          />
-                          <p className="text-xs text-fg-subtle">多张公开导图时必须明确选择；切换会清空已选节点。</p>
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="text-sm font-medium">算法知识点</label>
-                          <MultiSelect
-                            options={selectedMapMindmapOptions}
-                            value={selectedMindmapNodes}
-                            onChange={setSelectedMindmapNodes}
-                            getKey={mindmapNodeKey}
-                            getLabel={mindmapNodeLabel}
-                            getDescription={mindmapNodeDescription}
-                            name="mindmapNodeIds"
-                            placeholder="从当前导图选择，可多选"
-                            emptyText="当前导图没有可选的带标签节点"
-                            disabled={!selectedKnowledgeMapId}
-                          />
-                          <p className="text-xs text-fg-subtle">服务端会同时物化每个节点路径上所有带标签的祖先。</p>
-                        </div>
+                      <div className="space-y-1.5">
+                        <label className="text-sm font-medium">公共知识导图节点</label>
+                        <MultiSelect
+                          options={mindmapOptions}
+                          value={selectedMindmapNodes}
+                          onChange={setSelectedMindmapNodes}
+                          getKey={mindmapNodeKey}
+                          getLabel={mindmapNodeLabel}
+                          getDescription={mindmapNodeDescription}
+                          name="mindmapNodeIds"
+                          placeholder="从已发布的公共知识导图选择，支持跨导图多选"
+                          emptyText="没有可选的公共知识导图节点"
+                        />
+                        <p className="text-xs text-fg-subtle">支持跨多个公共知识导图选择节点；服务端会同时物化每个节点路径上所有带标签的祖先。</p>
                       </div>
 
                       <ManagedProgrammingTrainingControl allowed={canAssignManagedTraining}>
@@ -2025,6 +2229,28 @@ export function ProblemEditPage() {
                         <span className="min-w-0">锁定隐藏（比赛结束后不自动公开）</span>
                       </span>
                     </label>
+                    {canToggleSchoolBank ? (
+                      <div className="space-y-2 rounded-lg bg-surface-sunken px-3 py-2.5 sm:col-span-2">
+                        <label className="flex min-w-0 cursor-pointer items-center justify-between gap-2">
+                          <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-fg">
+                            <Globe2 className="size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
+                            <span className="min-w-0">公开到学校题库</span>
+                          </span>
+                          <Switch
+                            checked={inSchoolBank}
+                            disabled={schoolBankSaving || schoolBankPickerSubmitting}
+                            onCheckedChange={(next) => {
+                              void toggleSchoolBank(next);
+                            }}
+                            aria-label="公开到学校题库"
+                          />
+                        </label>
+                        <p className="text-xs text-fg-subtle">
+                          本域教师组卷可见，学生不可见；开启前需至少挂载 1 个已发布公共知识导图节点（若未挂载将自动弹窗引导选择）。
+                        </p>
+                        {schoolBankError ? <Alert tone="danger">{schoolBankError}</Alert> : null}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -2047,54 +2273,149 @@ export function ProblemEditPage() {
               </footer>
             ) : null}
           </form>
-            {canEditVirtualAttribution ? (
-              <Panel
-                title="展示署名（非登录）"
-                actions={
-                  canManageVirtualAttributions ? (
-                    <Button type="button" variant="ghost" size="sm" onClick={() => setVirtualAttributionCatalogOpen(true)}>
-                      <Tag />
-                      管理展示署名
-                    </Button>
-                  ) : undefined
-                }
-              >
+            {!canEditContent && canToggleSchoolBank ? (
+              <Panel title="公开到学校题库">
                 <div className="space-y-3">
+                  <label className="flex min-w-0 cursor-pointer items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-fg">
+                      <Globe2 className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                      <span>公开到学校题库</span>
+                    </span>
+                    <Switch
+                      checked={inSchoolBank}
+                      disabled={schoolBankSaving || schoolBankPickerSubmitting}
+                      onCheckedChange={(next) => {
+                        void toggleSchoolBank(next);
+                      }}
+                      aria-label="公开到学校题库"
+                    />
+                  </label>
                   <p className="text-xs text-fg-subtle">
-                    用于按教研室或课程组对外署名与筛选，不修改真实出题人、维护者及任何权限。
+                    本域教师组卷可见，学生不可见；开启前需至少挂载 1 个已发布公共知识导图节点。
                   </p>
-                  {virtualAttributionError ? <Alert tone="danger">{virtualAttributionError}</Alert> : null}
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <span className="block text-xs font-medium text-fg-subtle">展示署名</span>
-                      <SimpleSelect
-                        ariaLabel="展示署名"
-                        value={draftVirtualAttributionId}
-                        disabled={virtualAttributionSaving}
-                        onValueChange={setDraftVirtualAttributionId}
-                        options={[
-                          { value: '', label: '不设置（保留原出题人）' },
-                          ...virtualAttributionOptions
-                            .filter((item) => item.active || item.id === (savedVirtualAttribution?.id ?? ''))
-                            .map((item) => ({ value: item.id, label: attributionOptionLabel(item) })),
-                          ...(savedVirtualAttribution &&
-                          !virtualAttributionOptions.some((item) => item.id === savedVirtualAttribution.id)
-                            ? [{ value: savedVirtualAttribution.id, label: attributionOptionLabel(savedVirtualAttribution) }]
-                            : []),
-                        ]}
-                      />
-                    </div>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      disabled={virtualAttributionSaving || draftVirtualAttributionId === (savedVirtualAttribution?.id ?? '')}
-                      loading={virtualAttributionSaving}
-                      onClick={() => void saveProblemVirtualAttribution()}
-                      className="shrink-0"
-                    >
-                      保存展示署名
-                    </Button>
+                  {schoolBankError ? <Alert tone="danger">{schoolBankError}</Alert> : null}
+                </div>
+              </Panel>
+            ) : null}
+            {canTransferVirtualOwner ? (
+              <Panel
+                title="归属虚拟账号转移"
+                actions={(
+                  <Button asChild variant="ghost" size="sm">
+                    <a href={domainPath('/admin/accounts?accountType=virtual')}>
+                      <UserRound />
+                      管理虚拟账号
+                    </a>
+                  </Button>
+                )}
+              >
+                <div className="space-y-4">
+                  <p className="text-xs text-fg-subtle">
+                    仅系统管理员可将题目归属过户给启用中的虚拟账号或转回真实教师。托管题过户后仅变更题目归属主体（owner），原执笔作者权限（permits）保持不变。
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 rounded-md bg-surface-sunken px-3 py-2 text-xs text-fg-subtle">
+                    <span>当前归属：</span>
+                    {ownerSummary ? (
+                      ownerSummary.isVirtual ? (
+                        <>
+                          <Badge variant="outline" size="sm">虚拟账号</Badge>
+                          <a
+                            href={virtualAccountHref(ownerSummary.uid)}
+                            className="font-medium text-brand-fg hover:underline"
+                          >
+                            {ownerSummary.uname}
+                          </a>
+                          <span className="font-mono">（UID {ownerSummary.uid}）</span>
+                        </>
+                      ) : (
+                        <span className="font-medium text-fg">
+                          {ownerSummary.uname}（UID {ownerSummary.uid}）
+                        </span>
+                      )
+                    ) : (
+                      <span>未设置</span>
+                    )}
                   </div>
+                  {transferError ? <Alert tone="danger">{transferError}</Alert> : null}
+                  <MiniTabs<'virtual' | 'user'>
+                    size="sm"
+                    aria-label="归属转移目标类型"
+                    value={transferMode}
+                    onValueChange={(next) => {
+                      setTransferMode(next);
+                      setTransferError(null);
+                    }}
+                    items={[
+                      { value: 'virtual', label: '转给虚拟账号' },
+                      { value: 'user', label: '转给真实用户' },
+                    ]}
+                  />
+                  {transferMode === 'virtual' ? (
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <span className="block text-xs font-medium text-fg-subtle">目标虚拟账号</span>
+                        <SimpleSelect
+                          ariaLabel="目标虚拟账号"
+                          value={targetVirtualUid}
+                          disabled={transferSaving}
+                          onValueChange={setTargetVirtualUid}
+                          options={[
+                            { value: '', label: '请选择启用中的虚拟账号' },
+                            ...virtualOwnerOptions
+                              .filter((item) => item.active)
+                              .map((item) => ({
+                                value: String(item.uid),
+                                label: virtualAccountOptionLabel(item),
+                              })),
+                          ]}
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={
+                          transferSaving ||
+                          !targetVirtualUid ||
+                          Number(targetVirtualUid) === (savedVirtualOwner?.uid ?? ownerSummary?.uid ?? 0)
+                        }
+                        loading={transferSaving}
+                        onClick={() => void transferProblemVirtualOwner()}
+                        className="shrink-0"
+                      >
+                        转移归属
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <span className="block text-xs font-medium text-fg-subtle">目标真实用户</span>
+                        <MultiSelect<DomainUserOption>
+                          value={targetRealUsers}
+                          onChange={setTargetRealUsers}
+                          loadOptions={searchManagedAuthors}
+                          getKey={domainUserKey}
+                          getLabel={domainUserSearchLabel}
+                          renderChip={renderDomainUserChip}
+                          renderOption={renderDomainUserOption}
+                          maxItems={1}
+                          disabled={transferSaving}
+                          placeholder="输入 UID / 用户名 / 邮箱搜索真实教师"
+                          emptyText="没有找到域内用户"
+                          minHeight={44}
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={transferSaving || targetRealUsers.length === 0 || targetRealUsers[0]._id === ownerSummary?.uid}
+                        loading={transferSaving}
+                        onClick={() => void transferProblemVirtualOwner()}
+                        className="shrink-0"
+                      >
+                        转移归属
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </Panel>
             ) : null}
@@ -2176,20 +2497,25 @@ export function ProblemEditPage() {
           {tagPreview ? (
             <DialogBody className="space-y-5">
               <p className="text-sm leading-6 text-fg-muted">
-                {tagPreview.saveProblem ? '确认后先更新知识标签，再保存本页的题目修改。' : '请核对所选知识点和标签变化。'}
+                {tagPreview.afterHiddenSave
+                  ? '题目已设为隐藏，确认后将清空知识标签并完成保存。'
+                  : tagPreview.saveProblem
+                    ? '确认后先更新知识标签，再保存本页的题目修改。'
+                    : '请核对所选知识点和标签变化。'}
               </p>
-              <div className="grid gap-3 rounded-lg border border-line bg-surface-sunken px-4 py-3 text-sm sm:grid-cols-[1fr_auto_1fr] sm:items-center">
-                <div>
-                  <p className="text-xs text-fg-subtle">当前所属导图</p>
-                  <p className="mt-1 font-medium">
-                    {knowledgeMaps.find((map) => map.id === persistedKnowledgeMapId)?.title || programmingTagState.knowledgeMapTitle || '未设置'}
-                  </p>
-                </div>
-                <ArrowRight className="size-4 text-fg-subtle" aria-hidden="true" />
-                <div>
-                  <p className="text-xs text-fg-subtle">确认后所属导图</p>
-                  <p className="mt-1 font-medium">{tagPreview.knowledgeMapTitle}</p>
-                </div>
+              <div className="rounded-lg border border-line bg-surface-sunken px-4 py-3 text-sm">
+                <p className="text-xs text-fg-subtle">已选公共知识导图节点</p>
+                <p className="mt-1 font-medium">
+                  {tagPreview.selectedNodeIds.length > 0
+                    ? `共 ${tagPreview.selectedNodeIds.length} 个公共节点${
+                        tagPreview.knowledgeMapTitles?.length
+                          ? `（${tagPreview.knowledgeMapTitles.join('、')}）`
+                          : tagPreview.knowledgeMapTitle
+                            ? `（${tagPreview.knowledgeMapTitle}）`
+                            : ''
+                      }`
+                    : '未挂载公共节点（私人隐藏题）'}
+                </p>
               </div>
               <div className="grid gap-3 md:grid-cols-3">
                 {[
@@ -2244,11 +2570,18 @@ export function ProblemEditPage() {
       {statementAttachmentGuard.dialog}
       {navigationGuard.guardDialog}
       </ProblemEditorWorkspace>
-      {canManageVirtualAttributions ? (
-        <VirtualAttributionCatalogDialog
-          open={virtualAttributionCatalogOpen}
-          onOpenChange={setVirtualAttributionCatalogOpen}
-          onCatalogChange={(items) => setVirtualAttributionOptions(items)}
+      {canToggleSchoolBank ? (
+        <PublicMindmapNodePickerDialog
+          open={schoolBankPickerOpen}
+          onOpenChange={(nextOpen) => {
+            if (!schoolBankPickerSubmitting) setSchoolBankPickerOpen(nextOpen);
+          }}
+          problemTitle={String((managed && managedMetadataDraft && pdoc.managedAuthoring?.workingTitle) || pdoc.title || pid)}
+          initialSelectedNodeIds={selectedMindmapNodeIds}
+          confirmLabel="挂载并公开到学校题库"
+          submitting={schoolBankPickerSubmitting}
+          error={schoolBankPickerError}
+          onConfirm={confirmSchoolBankMount}
         />
       ) : null}
     </Page>

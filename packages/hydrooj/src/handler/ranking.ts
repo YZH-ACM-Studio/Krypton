@@ -16,6 +16,19 @@ import { studentDirectory, type StudentDirectoryStudent } from '../service/stude
 
 const logger = new Logger('ranking');
 
+function isVirtualUser(udoc: unknown): boolean {
+    if (!udoc || typeof udoc !== 'object') return false;
+    const candidate = udoc as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return candidate.isVirtual === true || candidate._udoc?.isVirtual === true;
+}
+
+async function listExcludedVirtualUids(): Promise<number[]> {
+    const virtualModel = (global as any).Hydro?.model?.virtualAccount;
+    if (typeof virtualModel?.listVirtualAccountUids !== 'function') return [];
+    const uids = await virtualModel.listVirtualAccountUids();
+    return Array.isArray(uids) ? uids.filter((uid): uid is number => typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0) : [];
+}
+
 interface DomainRankRow {
     uid: number;
     rp: number;
@@ -82,7 +95,10 @@ export class DomainRankHandler extends Handler {
         if (filters.groupId && !activeGroups.some((group) => group._id.toHexString() === filters.groupId
             && (!filters.schoolId || group.schoolId.toHexString() === filters.schoolId))) throw new ValidationError('groupId');
 
-        const eligibleFilter = { uid: { $gt: SUPERADMIN_UID }, rp: { $gt: 0 }, join: true };
+        const virtualUids = await listExcludedVirtualUids();
+        const eligibleUidFilter: Record<string, unknown> = { $gt: SUPERADMIN_UID };
+        if (virtualUids.length) eligibleUidFilter.$nin = virtualUids;
+        const eligibleFilter = { uid: eligibleUidFilter, rp: { $gt: 0 }, join: true };
         // Earlier RP snapshots counted root. A tie with root keeps its rank. Lower ranks move up one.
         const rootRowPromise = domain.collUser.findOne<{ rank?: number }>(
             { domainId, uid: SUPERADMIN_UID, rank: { $gt: 0 } },
@@ -99,7 +115,11 @@ export class DomainRankHandler extends Handler {
             // Fast path: paginate directly in MongoDB using { domainId: 1, rp: -1, uid: 1 }
             // and fetch user/student details strictly for the selected page (+ off-page self).
             const sortDirection = filters.order === 'asc' ? 1 : -1;
-            const wantsSelf = this.user._id > SUPERADMIN_UID && this.user.hasPriv(PRIV.PRIV_USER_PROFILE) && filters.order === 'desc';
+            const wantsSelf =
+                this.user._id > SUPERADMIN_UID
+                && !isVirtualUser(this.user)
+                && this.user.hasPriv(PRIV.PRIV_USER_PROFILE)
+                && filters.order === 'desc';
             const [rootRow, pageRows, totalCount, selfRow] = await Promise.all([
                 rootRowPromise,
                 domain.getMultiUserInDomain(domainId, eligibleFilter)
@@ -287,17 +307,20 @@ export class DomainRankHandler extends Handler {
         }
         const pageSize = Number(this.ctx.setting.get('pagination.ranking') || 20);
         if (!Number.isSafeInteger(pageSize) || pageSize < 1) throw new ValidationError('pagination.ranking');
-        const [{ users, updatedAt }, members] = await Promise.all([
+        const [{ users, updatedAt }, members, virtualUids] = await Promise.all([
             readPublicActivity(domainId),
             domain.getMultiUserInDomain(domainId, { uid: { $gt: SUPERADMIN_UID }, join: true }).project<{ uid: number }>({ uid: 1 }).toArray(),
+            listExcludedVirtualUids(),
         ]);
-        const { rows, earliest } = activityStandings(users, board, window, new Set(members.map((member) => member.uid)));
+        const virtualUidSet = new Set(virtualUids);
+        const eligibleMembers = new Set(members.map((member) => member.uid).filter((uid) => !virtualUidSet.has(uid)));
+        const { rows, earliest } = activityStandings(users, board, window, eligibleMembers);
         const pages = Math.ceil(rows.length / pageSize);
         if (page > Math.max(1, pages)) throw new ValidationError('page');
         const selected = rows.slice((page - 1) * pageSize, page * pageSize);
         const uids = selected.map((row) => row.uid);
         const [profiles, students] = await Promise.all([
-            user.getMulti({ _id: { $in: uids } }, ['_id', 'uname', 'avatar']).toArray(),
+            user.getMulti({ _id: { $in: uids }, isVirtual: { $ne: true } }, ['_id', 'uname', 'avatar']).toArray(),
             canFilterRanking && uids.length ? studentDirectory().findStudentsByUserIds(domainId, uids) : {},
         ]);
         const names = new Map(profiles.map((profile) => [profile._id, profile]));

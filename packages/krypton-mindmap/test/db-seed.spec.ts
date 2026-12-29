@@ -17,9 +17,13 @@ interface RecordedIndex {
 
 let nodes: any[] = [];
 let maps: any[] = [];
-let failDescendantInsert = true;
+let systemDocs: any[] = [];
+let systemFindOneCalls = 0;
+let nodesFindOneCalls = 0;
+let mapsFindOneCalls = 0;
 let failMapInsertAfterWrite = false;
 let failRootInsertAfterWrite = false;
+let failManyInsert = false;
 const indexCalls: RecordedIndex[] = [];
 
 function recordIndex(collection: string, keys: Record<string, unknown>, options?: Record<string, unknown>) {
@@ -33,21 +37,26 @@ function same(left: unknown, right: unknown): boolean {
     return left === right;
 }
 
-function isExistsOperator(value: unknown): value is { $exists: unknown } {
-    return Boolean(value)
-        && typeof value === 'object'
-        && !Array.isArray(value)
-        && !(value instanceof ObjectId)
-        && !(value instanceof Date)
-        && Object.hasOwn(value, '$exists');
+function isOp(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && !(value instanceof ObjectId) && !(value instanceof Date);
+}
+
+function matchesField(doc: Record<string, unknown>, key: string, expected: unknown): boolean {
+    const actual = doc[key];
+    if (!isOp(expected)) return same(actual, expected);
+    if ('$exists' in expected) {
+        const exists = Object.hasOwn(doc, key);
+        if (Boolean(expected.$exists) !== exists) return false;
+    }
+    if ('$nin' in expected && Array.isArray(expected.$nin)) {
+        if (expected.$nin.some((item) => same(actual, item))) return false;
+    }
+    return true;
 }
 
 function matches(document: Record<string, unknown>, filter: Record<string, unknown>): boolean {
-    return Object.entries(filter).every(([key, value]) => {
-        if (!isExistsOperator(value)) return same(document[key], value);
-        const exists = Object.hasOwn(document, key);
-        return value.$exists ? exists : !exists;
-    });
+    if (Array.isArray(filter.$or) && !filter.$or.some((part) => matches(document, part as Record<string, unknown>))) return false;
+    return Object.entries(filter).every(([key, value]) => key === '$or' || matchesField(document, key, value));
 }
 
 const nodesColl = {
@@ -60,15 +69,19 @@ const nodesColl = {
     async countDocuments(filter: Record<string, unknown>) {
         return nodes.filter((node) => matches(node, filter)).length;
     },
+    async findOne(filter: Record<string, unknown>) {
+        nodesFindOneCalls += 1;
+        return nodes.find((node) => matches(node, filter)) || null;
+    },
     async insertOne(node: any) {
         nodes.push(node);
         if (failRootInsertAfterWrite) throw new Error('simulated root insert acknowledgement loss');
         return { insertedId: node._id };
     },
     async insertMany(documents: any[]) {
-        if (failDescendantInsert) {
+        if (failManyInsert) {
             if (documents[0]) nodes.push(documents[0]);
-            throw new Error('simulated partial descendant insert');
+            throw new Error('simulated partial insertMany');
         }
         nodes.push(...documents);
         return { insertedCount: documents.length };
@@ -87,11 +100,8 @@ const mapsColl = {
     async estimatedDocumentCount() {
         return maps.length;
     },
-    find(filter: Record<string, unknown>) {
-        const rows = maps.filter((map) => matches(map, filter));
-        return { limit: (limit: number) => ({ toArray: async () => rows.slice(0, limit) }) };
-    },
     async findOne(filter: Record<string, unknown>) {
+        mapsFindOneCalls += 1;
         return maps.find((map) => matches(map, filter)) || null;
     },
     async insertOne(map: any) {
@@ -107,10 +117,31 @@ const mapsColl = {
     },
 };
 
+const systemColl = {
+    async findOne(filter: Record<string, unknown>) {
+        systemFindOneCalls += 1;
+        return systemDocs.find((doc) => matches(doc, filter)) || null;
+    },
+    async updateOne(filter: Record<string, unknown>, update: { $set?: Record<string, unknown>; $setOnInsert?: Record<string, unknown> }, options?: { upsert?: boolean }) {
+        const existing = systemDocs.find((doc) => matches(doc, filter));
+        if (existing) {
+            if (update.$set) Object.assign(existing, update.$set);
+            return { matchedCount: 1, modifiedCount: update.$set ? 1 : 0 };
+        }
+        if (options?.upsert) {
+            const created: Record<string, unknown> = { ...filter, ...(update.$setOnInsert || {}), ...(update.$set || {}) };
+            systemDocs.push(created);
+            return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
+        }
+        return { matchedCount: 0, modifiedCount: 0 };
+    },
+};
+
 const dbStub = {
     collection(name: string) {
         if (name === 'mindmap.nodes') return nodesColl;
         if (name === 'mindmap.maps') return mapsColl;
+        if (name === 'system') return systemColl;
         throw new Error(`unexpected collection ${name}`);
     },
 };
@@ -122,13 +153,7 @@ class Logger {
 
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename === errorPath && request === 'hydrooj') return require('../../../framework/framework');
-    if (parent?.filename === dbPath && request === 'hydrooj') {
-        return {
-            db: dbStub,
-            ObjectId,
-            SystemModel: { get: () => ({ 基础算法: ['二分'] }) },
-        };
-    }
+    if (parent?.filename === dbPath && request === 'hydrooj') return { db: dbStub, ObjectId };
     if (parent?.filename === dbPath && request === '@hydrooj/utils') return { Logger };
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -144,28 +169,63 @@ try {
 beforeEach(() => {
     nodes = [];
     maps = [];
+    systemDocs = [];
+    systemFindOneCalls = 0;
+    nodesFindOneCalls = 0;
+    mapsFindOneCalls = 0;
     indexCalls.length = 0;
-    failDescendantInsert = true;
     failMapInsertAfterWrite = false;
     failRootInsertAfterWrite = false;
+    failManyInsert = false;
+    mindmapDb.resetMindmapSchemaCheckCache();
 });
 
-describe('mindmap fresh-install seed compensation', () => {
-    it('cleans both collections when either initial insert commits before reporting failure', async () => {
+function hasKeys(call: RecordedIndex, keys: Record<string, number>): boolean {
+    return JSON.stringify(call.keys) === JSON.stringify(keys);
+}
+
+describe('mindmap multi-map indexes, rollback compensation, and fail-closed legacy detection', () => {
+    it('creates all 8 required multi-map dual-track indexes and retires legacy indexes', async () => {
+        await mindmapDb.ensureIndexes();
+        expect(indexCalls).to.have.lengthOf(8);
+        // maps (3)
+        expect(indexCalls.some((c) => c.collection === 'mindmap.maps' && hasKeys(c, { kind: 1, publicVisibility: 1, order: 1, _id: 1 }))).to.equal(true);
+        expect(indexCalls.some((c) => c.collection === 'mindmap.maps' && hasKeys(c, { kind: 1, domainId: 1, ownerUid: 1, updatedAt: -1 }))).to.equal(true);
+        expect(indexCalls.some((c) => c.collection === 'mindmap.maps' && hasKeys(c, { kind: 1, ownerUid: 1 }))).to.equal(true);
+        // nodes (5)
+        expect(indexCalls.some((c) => c.collection === 'mindmap.nodes' && hasKeys(c, { mapId: 1, parentId: 1, order: 1, _id: 1 }))).to.equal(true);
+        expect(indexCalls.some((c) => c.collection === 'mindmap.nodes' && hasKeys(c, { mapId: 1, tags: 1 }))).to.equal(true);
+        const rootIdx = indexCalls.find((c) => c.options.name === 'mindmap_one_root_per_map');
+        expect(rootIdx?.collection).to.equal('mindmap.nodes');
+        expect(rootIdx?.options.unique).to.equal(true);
+        expect((rootIdx?.options.partialFilterExpression as any)?.parentId).to.equal(null);
+        const srcIdx = indexCalls.find((c) => c.collection === 'mindmap.nodes' && hasKeys(c, { mapId: 1, sourcePublicNodeId: 1 }));
+        expect(srcIdx?.options.unique).to.equal(true);
+        expect(srcIdx?.options.partialFilterExpression).to.deep.equal({ sourcePublicNodeId: { $type: 'objectId' } });
+        expect(indexCalls.some((c) => c.collection === 'mindmap.nodes' && hasKeys(c, { mapId: 1, problemDocIds: 1 }))).to.equal(true);
+        // retired indexes absent
+        expect(indexCalls.some((c) => hasKeys(c, { visibility: 1, title: 1, _id: 1 }))).to.equal(false);
+        expect(indexCalls.some((c) => hasKeys(c, { coursePins: 1 }))).to.equal(false);
+    });
+
+    it('cleans both collections on insertMapWithRoot and insertMapWithNodes failure', async () => {
+        const now = new Date('2026-12-29T00:00:00.000Z');
         for (const failedWrite of ['map', 'root'] as const) {
             nodes = [];
             maps = [];
             failMapInsertAfterWrite = failedWrite === 'map';
             failRootInsertAfterWrite = failedWrite === 'root';
-            const now = new Date('2026-07-20T00:00:00.000Z');
             const mapId = new ObjectId();
             const rootId = new ObjectId();
             const map = {
                 _id: mapId,
-                title: 'Test',
+                kind: 'public' as const,
+                title: '算法',
                 rootNodeId: rootId,
-                visibility: 'hidden',
-                layoutDirection: 'RIGHT',
+                layoutDirection: 'RIGHT' as const,
+                order: 10,
+                publicVisibility: 'draft' as const,
+                ownerUid: null,
                 createdAt: now,
                 updatedAt: now,
             };
@@ -173,17 +233,15 @@ describe('mindmap fresh-install seed compensation', () => {
                 _id: rootId,
                 mapId,
                 parentId: null,
-                topic: 'Root',
+                topic: '算法',
                 tags: [],
-                problemIds: [],
                 order: 0,
                 createdAt: now,
                 updatedAt: now,
             };
-
             let failure: unknown;
             try {
-                await mindmapDb.insertMapWithRoot(map as any, root as any);
+                await mindmapDb.insertMapWithRoot(map, root);
             } catch (error) {
                 failure = error;
             }
@@ -192,54 +250,162 @@ describe('mindmap fresh-install seed compensation', () => {
             expect(nodes).to.deep.equal([]);
             expect(maps).to.deep.equal([]);
         }
+
+        // insertMapWithNodes rollback on partial insertMany failure
+        nodes = [];
+        maps = [];
+        failMapInsertAfterWrite = false;
+        failRootInsertAfterWrite = false;
+        failManyInsert = true;
+        const mapId = new ObjectId();
+        const rootId = new ObjectId();
+        const childId = new ObjectId();
+        const map = {
+            _id: mapId,
+            kind: 'teacher' as const,
+            domainId: 'system',
+            ownerUid: 7,
+            title: '教师图',
+            rootNodeId: rootId,
+            layoutDirection: 'RIGHT' as const,
+            order: 0,
+            sourcePublicMapId: null,
+            sourcePublicMapSyncedAt: null,
+            createdAt: now,
+            updatedAt: now,
+        };
+        let manyFailure: unknown;
+        try {
+            await mindmapDb.insertMapWithNodes(map, [
+                { _id: rootId, mapId, parentId: null, topic: '教师图', tags: [], sourcePublicNodeId: null, problemDocIds: [], order: 0, createdAt: now, updatedAt: now },
+                { _id: childId, mapId, parentId: rootId, topic: '第一章', tags: [], sourcePublicNodeId: null, problemDocIds: [], order: 10, createdAt: now, updatedAt: now },
+            ]);
+        } catch (error) {
+            manyFailure = error;
+        }
+        expect(manyFailure).to.be.instanceOf(Error);
+        expect(nodes).to.deep.equal([]);
+        expect(maps).to.deep.equal([]);
     });
 
-    it('seeds an empty library as one merged map and one root', async () => {
-        failDescendantInsert = false;
-        await mindmapDb.seedDefaultMapIfEmpty();
-        expect(maps.length).to.equal(1);
-        expect(nodes.length).to.equal(1);
-        const map = maps[0];
-        const root = nodes[0];
-        expect(root.parentId).to.equal(null);
-        expect(root.topic).to.equal('知识图谱');
-        expect(Object.hasOwn(root, 'coursePins')).to.equal(false);
-        expect(root.mapId.equals(map._id)).to.equal(true);
-        expect(Object.hasOwn(map, 'isDefault')).to.equal(false);
-        expect(Object.hasOwn(map, 'ownerDomainId')).to.equal(false);
-        expect(Object.hasOwn(map, 'ownerCourseId')).to.equal(false);
-        const merged = await mindmapDb.getMergedMap();
-        expect(merged._id.equals(map._id)).to.equal(true);
-        expect(merged.rootNodeId.equals(root._id)).to.equal(true);
+    it('fails closed with HTTP 503 MindmapMigrationRequiredError on legacy fields (including problemIds) and half-migrated DB missing v3 marker, and caches verified state', async () => {
+        const now = new Date('2026-12-29T00:00:00.000Z');
+        // Empty DB is valid and does not falsely cache before marker exists
+        await mindmapDb.assertMindmapSchemaMigrated();
+        await mindmapDb.verifyEmptyOrMigratedOnInstall();
+
+        // Missing kind on map
+        maps = [{ _id: new ObjectId(), title: '知识图谱', rootNodeId: new ObjectId(), visibility: 'public', layoutDirection: 'RIGHT', createdAt: now, updatedAt: now }];
+        let err: any;
+        try {
+            await mindmapDb.assertMindmapSchemaMigrated();
+        } catch (caught) {
+            err = caught;
+        }
+        expect(err?.name).to.equal('MindmapMigrationRequiredError');
+        expect(err?.code).to.equal(503);
+
+        // Clean map but node still carries courseVisibility, coursePins, OR legacy problemIds
+        maps = [
+            {
+                _id: new ObjectId(),
+                kind: 'public',
+                title: '算法',
+                rootNodeId: new ObjectId(),
+                layoutDirection: 'RIGHT',
+                order: 10,
+                publicVisibility: 'public',
+                ownerUid: null,
+                createdAt: now,
+                updatedAt: now,
+            },
+        ];
+        for (const legacyNode of [
+            { _id: new ObjectId(), mapId: maps[0]._id, parentId: maps[0].rootNodeId, topic: '旧课程', courseVisibility: 'public', tags: [], order: 1, createdAt: now, updatedAt: now },
+            { _id: new ObjectId(), mapId: maps[0]._id, parentId: maps[0].rootNodeId, topic: '旧节点', coursePins: [10], tags: [], order: 1, createdAt: now, updatedAt: now },
+            { _id: new ObjectId(), mapId: maps[0]._id, parentId: maps[0].rootNodeId, topic: '遗留problemIds节点', problemIds: ['1001'], tags: [], order: 1, createdAt: now, updatedAt: now },
+        ]) {
+            nodes = [legacyNode];
+            err = null;
+            try {
+                await mindmapDb.assertMindmapSchemaMigrated();
+            } catch (caught) {
+                err = caught;
+            }
+            expect(err?.name).to.equal('MindmapMigrationRequiredError');
+            expect(err?.code).to.equal(503);
+        }
+
+        // Half-migrated DB (Step 6-10 interrupted): clean v3 map + clean v3 node WITHOUT system v3 marker -> MUST throw 503!
+        nodes = [{ _id: maps[0].rootNodeId, mapId: maps[0]._id, parentId: null, topic: '算法', tags: [], order: 0, createdAt: now, updatedAt: now }];
+        err = null;
+        try {
+            await mindmapDb.assertMindmapSchemaMigrated();
+        } catch (caught) {
+            err = caught;
+        }
+        expect(err?.name).to.equal('MindmapMigrationRequiredError');
+        expect(err?.code).to.equal(503);
+
+        // Once system['mindmap.migration_v3_done'] with schemaVersion 3 is present, check passes AND caches positive state (0 DB queries on 2nd call)
+        systemDocs.push({ _id: mindmapDb.MINDMAP_V3_MARKER_ID, value: { schemaVersion: 3 } });
+        await mindmapDb.assertMindmapSchemaMigrated();
+
+        mapsFindOneCalls = 0;
+        nodesFindOneCalls = 0;
+        systemFindOneCalls = 0;
+        await mindmapDb.assertMindmapSchemaMigrated();
+        expect(mapsFindOneCalls).to.equal(0);
+        expect(nodesFindOneCalls).to.equal(0);
+        expect(systemFindOneCalls).to.equal(0);
+
+        // resetMindmapSchemaCheckCache forces re-check against DB
+        mindmapDb.resetMindmapSchemaCheckCache();
+        systemDocs = [];
+        err = null;
+        try {
+            await mindmapDb.assertMindmapSchemaMigrated();
+        } catch (caught) {
+            err = caught;
+        }
+        expect(err?.name).to.equal('MindmapMigrationRequiredError');
+        expect(err?.code).to.equal(503);
     });
-});
 
-function recordedName(call: RecordedIndex): string {
-    return typeof call.options.name === 'string' ? call.options.name : '';
-}
-
-function hasKeys(call: RecordedIndex, keys: Record<string, number>): boolean {
-    return JSON.stringify(call.keys) === JSON.stringify(keys);
-}
-
-describe('mindmap indexes for the merged knowledge graph', () => {
-    it('stops creating the retired default-map and per-course indexes', async () => {
-        await mindmapDb.ensureIndexes();
-        const retired = indexCalls.map(recordedName).filter((name) => name === 'mindmap_one_default_map' || name === 'mindmap_one_map_per_course');
-        expect(retired).to.deep.equal([]);
-        expect(indexCalls.some((call) => hasKeys(call, { isDefault: 1 }))).to.equal(false);
-        expect(indexCalls.some((call) => hasKeys(call, { ownerDomainId: 1, ownerCourseId: 1 }))).to.equal(false);
-        expect(indexCalls.some((call) => call.collection === 'mindmap.nodes' && hasKeys(call, { mapId: 1, parentId: 1, order: 1, _id: 1 }))).to.equal(true);
-        expect(indexCalls.some((call) => call.collection === 'mindmap.nodes' && hasKeys(call, { mapId: 1, tags: 1 }))).to.equal(true);
-        const rootIndex = indexCalls.find((call) => recordedName(call) === 'mindmap_one_root_per_map');
-        expect(rootIndex?.collection).to.equal('mindmap.nodes');
-        expect(rootIndex?.options.unique).to.equal(true);
-        const partial = rootIndex?.options.partialFilterExpression as { parentId?: unknown } | undefined;
-        expect(partial?.parentId).to.equal(null);
-        const legacyPinsIndex = indexCalls.find((call) => recordedName(call) === 'mindmap_legacy_course_pins');
-        expect(legacyPinsIndex?.collection).to.equal('mindmap.nodes');
-        expect(hasKeys(legacyPinsIndex!, { coursePins: 1 })).to.equal(true);
-        expect(legacyPinsIndex?.options.partialFilterExpression).to.deep.equal({ coursePins: { $exists: true } });
-        expect(indexCalls.some((call) => call.collection === 'mindmap.maps' && hasKeys(call, { visibility: 1, title: 1, _id: 1 }))).to.equal(true);
+    it('stamps fresh-install v3 marker on first v3 map write in an empty DB so subsequent checks pass and cache', async () => {
+        const now = new Date('2026-12-29T00:00:00.000Z');
+        const mapId = new ObjectId();
+        const rootId = new ObjectId();
+        await mindmapDb.insertMapWithRoot(
+            {
+                _id: mapId,
+                kind: 'public',
+                title: '全新空库第一张公共图',
+                rootNodeId: rootId,
+                layoutDirection: 'RIGHT',
+                order: 10,
+                publicVisibility: 'draft',
+                ownerUid: null,
+                createdAt: now,
+                updatedAt: now,
+            },
+            {
+                _id: rootId,
+                mapId,
+                parentId: null,
+                topic: '全新空库第一张公共图',
+                tags: [],
+                order: 0,
+                createdAt: now,
+                updatedAt: now,
+            },
+        );
+        expect(systemDocs.some((d) => d._id === mindmapDb.MINDMAP_V3_MARKER_ID && d.value?.schemaVersion === 3)).to.equal(true);
+        await mindmapDb.assertMindmapSchemaMigrated();
+        mapsFindOneCalls = 0;
+        nodesFindOneCalls = 0;
+        await mindmapDb.assertMindmapSchemaMigrated();
+        expect(mapsFindOneCalls).to.equal(0);
+        expect(nodesFindOneCalls).to.equal(0);
     });
 });

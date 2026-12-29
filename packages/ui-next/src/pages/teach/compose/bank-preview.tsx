@@ -4,15 +4,25 @@ import { ExternalLink, Plus, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import { MarkdownView } from '@/components/markdown-renderer';
+import { PublicMindmapNodePickerDialog } from '@/components/mindmap/public-node-picker-dialog';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
+import { domainPath } from '@/lib/domain-path';
 import { TEACH_KIND_LABEL, parseTeachBankPreview } from '../model';
 import type { TeachBankItem, TeachBankPreview, TeachObjectivePreview } from '../model';
-import { getJson, postJson, teachApi } from '../api';
+import {
+  getJson,
+  isPublicMindmapNodeRequiredError,
+  postSchoolBankSingle,
+  readBankPreviewItemMeta,
+  teachApi,
+  virtualAccountHref,
+  type TeachBankItemMeta,
+} from '../api';
 
 const SHARE_FALLBACK = '共享到学校题库失败';
 const PREVIEW_FALLBACK = '题目预览加载失败';
@@ -41,7 +51,7 @@ function placeLabel(item: TeachBankItem, courseTitle: string | null): string {
 
 function problemHref(item: TeachBankItem): string {
   const key = item.pid.trim() !== '' ? item.pid : String(item.docId);
-  return `/p/${encodeURIComponent(key)}`;
+  return domainPath(`/p/${encodeURIComponent(key)}`);
 }
 
 function limitsLine(limits: TeachBankPreview['limits']): string | null {
@@ -49,16 +59,6 @@ function limitsLine(limits: TeachBankPreview['limits']): string | null {
   if (limits.timeMs !== null) parts.push(`时间限制 ${limits.timeMs} ms`);
   if (limits.memoryMb !== null) parts.push(`内存限制 ${limits.memoryMb} MiB`);
   return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-function assertShareResult(payload: Record<string, unknown>, docId: number): void {
-  const changed = payload.changed;
-  const unchanged = payload.unchanged;
-  if (!Array.isArray(changed) || !Array.isArray(unchanged)) {
-    throw new TypeError('学校题库响应格式不正确');
-  }
-  const seen = [...changed, ...unchanged];
-  if (!seen.includes(docId)) throw new TypeError(`学校题库响应没有题目 ${docId}`);
 }
 
 function AnswerLine({ label, marked }: { label: string; marked: boolean }) {
@@ -130,6 +130,7 @@ function ObjectiveBlock({ preview }: { preview: TeachBankPreview }): JSX.Element
 export function BankPreview({
   type,
   item,
+  itemMeta,
   inPaper,
   locked,
   courseTitle,
@@ -137,11 +138,13 @@ export function BankPreview({
   onSchoolShared,
   onSharePending,
   onPreviewItem,
+  onPublicNodesMounted,
   onAdd,
   onClose,
 }: {
   type: TeachType;
   item: TeachBankItem;
+  itemMeta?: TeachBankItemMeta | null;
   inPaper: boolean;
   locked: boolean;
   courseTitle: string | null;
@@ -149,28 +152,36 @@ export function BankPreview({
   shareOverride?: boolean;
   onSchoolShared: (docId: number, shared: boolean, posted: boolean) => void;
   onSharePending: (docId: number, pending: boolean) => void;
-  onPreviewItem: (item: TeachBankItem) => void;
+  onPreviewItem: (item: TeachBankItem, meta?: TeachBankItemMeta | null) => void;
+  onPublicNodesMounted?: (docId: number) => void;
   onAdd: () => void;
   onClose: () => void;
 }): JSX.Element {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const [preview, setPreview] = useState<TeachBankPreview | null>(null);
+  const [previewMeta, setPreviewMeta] = useState<TeachBankItemMeta | null>(itemMeta ?? null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [shared, setShared] = useState(shareOverride ?? item.schoolShared);
   const [sharing, setSharing] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerSubmitting, setPickerSubmitting] = useState(false);
+  const [pickerError, setPickerError] = useState<string | null>(null);
   const confirmed = useRef(shareOverride ?? item.schoolShared);
   const sharingRef = useRef(false);
   const onSchoolSharedRef = useRef(onSchoolShared);
   const onSharePendingRef = useRef(onSharePending);
   const onPreviewItemRef = useRef(onPreviewItem);
+  const onPublicNodesMountedRef = useRef(onPublicNodesMounted);
   const shareOverrideRef = useRef(shareOverride);
   onSchoolSharedRef.current = onSchoolShared;
   onSharePendingRef.current = onSharePending;
   onPreviewItemRef.current = onPreviewItem;
+  onPublicNodesMountedRef.current = onPublicNodesMounted;
   shareOverrideRef.current = shareOverride;
   const shown = preview?.item ?? item;
+  const activeMeta = previewMeta ?? itemMeta ?? null;
   const place = placeLabel(shown, courseTitle);
   const meta = [TEACH_KIND_LABEL[shown.kind], sourceLabel(shown), place].filter((part) => part !== '').join(' · ');
   const limits = preview ? limitsLine(preview.limits) : null;
@@ -181,6 +192,10 @@ export function BankPreview({
     confirmed.current = next;
     setShared(next);
   }, [item.docId, item.schoolShared, shareOverride]);
+
+  useEffect(() => {
+    setPreviewMeta(itemMeta ?? null);
+  }, [item.docId, itemMeta]);
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -194,13 +209,13 @@ export function BankPreview({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || pickerOpen) return;
       event.preventDefault();
       onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, pickerOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -208,10 +223,11 @@ export function BankPreview({
     setError(null);
     setPreview(null);
     getPreview(type, item.docId)
-      .then((parsed) => {
+      .then(({ parsed, parsedMeta }) => {
         if (cancelled) return;
         setPreview(parsed);
-        onPreviewItemRef.current(parsed.item);
+        if (parsedMeta) setPreviewMeta(parsedMeta);
+        onPreviewItemRef.current(parsed.item, parsedMeta);
         if (sharingRef.current) return;
         const known = shareOverrideRef.current;
         const next = known ?? parsed.item.schoolShared;
@@ -236,23 +252,60 @@ export function BankPreview({
 
   async function toggleShare(next: boolean) {
     if (sharingRef.current) return;
+    if (next && activeMeta?.hasPublishedPublicNode === false) {
+      setPickerError(null);
+      setPickerOpen(true);
+      return;
+    }
     sharingRef.current = true;
     setSharing(true);
     setShared(next);
     onSharePendingRef.current(item.docId, true);
     try {
-      const payload = await postJson(teachApi.schoolBank, { docIds: [item.docId], shared: next }, SHARE_FALLBACK);
-      assertShareResult(payload, item.docId);
+      await postSchoolBankSingle({ docId: item.docId, enabled: next }, SHARE_FALLBACK);
       confirmed.current = next;
       onSchoolSharedRef.current(item.docId, next, true);
       toast.success(next ? '已共享到学校题库' : '已取消共享');
     } catch (caught) {
       console.error('teach bank share failed', { docId: item.docId, shared: next, error: caught });
       setShared(confirmed.current);
-      toast.error(messageOf(caught, SHARE_FALLBACK));
+      if (next && isPublicMindmapNodeRequiredError(caught)) {
+        setPickerError(null);
+        setPickerOpen(true);
+      } else {
+        toast.error(messageOf(caught, SHARE_FALLBACK));
+      }
     } finally {
       sharingRef.current = false;
       setSharing(false);
+      onSharePendingRef.current(item.docId, false);
+    }
+  }
+
+  async function confirmMountAndShare(selectedNodeIds: string[]) {
+    if (sharingRef.current) return;
+    sharingRef.current = true;
+    setPickerSubmitting(true);
+    setPickerError(null);
+    onSharePendingRef.current(item.docId, true);
+    try {
+      await postSchoolBankSingle(
+        { docId: item.docId, enabled: true, publicMindmapNodeIds: selectedNodeIds },
+        SHARE_FALLBACK,
+      );
+      confirmed.current = true;
+      setShared(true);
+      setPreviewMeta((current) => (current ? { ...current, hasPublishedPublicNode: true } : current));
+      onPublicNodesMountedRef.current?.(item.docId);
+      onSchoolSharedRef.current(item.docId, true, true);
+      setPickerOpen(false);
+      toast.success('已挂载公共导图节点并共享到学校题库');
+    } catch (caught) {
+      console.error('teach bank atomic share failed', { docId: item.docId, selectedNodeIds, error: caught });
+      setPickerError(messageOf(caught, SHARE_FALLBACK));
+    } finally {
+      sharingRef.current = false;
+      setPickerSubmitting(false);
       onSharePendingRef.current(item.docId, false);
     }
   }
@@ -265,7 +318,7 @@ export function BankPreview({
       tabIndex={-1}
       className="absolute inset-0 z-10 flex min-h-0 flex-col bg-surface-raised outline-none"
       onKeyDown={(event) => {
-        if (event.key !== 'Escape') return;
+        if (event.key !== 'Escape' || pickerOpen) return;
         event.stopPropagation();
         onClose();
       }}
@@ -278,6 +331,19 @@ export function BankPreview({
             {shown.title}
           </div>
           <p className="mt-1 text-xs text-fg-subtle">{meta}</p>
+          {activeMeta?.virtualOwner ? (
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-fg-subtle">
+              <span>归属虚拟账号：</span>
+              <a
+                href={virtualAccountHref(activeMeta.virtualOwner.uid)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-brand-fg hover:underline"
+              >
+                {activeMeta.virtualOwner.uname}
+              </a>
+            </div>
+          ) : null}
         </div>
         <Button ref={closeRef} type="button" variant="ghost" size="sm" iconOnly aria-label="关闭" onClick={onClose}>
           <X />
@@ -308,7 +374,7 @@ export function BankPreview({
             <Switch
               size="sm"
               checked={shared}
-              disabled={sharing}
+              disabled={sharing || pickerSubmitting}
               aria-label="共享到学校题库"
               onCheckedChange={(next) => {
                 void toggleShare(next);
@@ -325,15 +391,29 @@ export function BankPreview({
           </Button>
         )}
       </div>
+      <PublicMindmapNodePickerDialog
+        open={pickerOpen}
+        onOpenChange={(open) => {
+          if (!pickerSubmitting) setPickerOpen(open);
+        }}
+        problemTitle={`${shown.pid} ${shown.title}`}
+        confirmLabel="挂载并共享到学校题库"
+        submitting={pickerSubmitting}
+        error={pickerError}
+        onConfirm={confirmMountAndShare}
+      />
     </div>
   );
 }
 
-async function getPreview(type: TeachType, docId: number): Promise<TeachBankPreview> {
+async function getPreview(
+  type: TeachType,
+  docId: number,
+): Promise<{ parsed: TeachBankPreview; parsedMeta: TeachBankItemMeta | null }> {
   const raw = await getJson(teachApi.bankPreview(type, docId), PREVIEW_FALLBACK);
   const parsed = parseTeachBankPreview(raw);
   if (parsed.item.docId !== docId) {
     throw new TypeError(`题目预览 ${parsed.item.docId} 与 ${docId} 不一致`);
   }
-  return parsed;
+  return { parsed, parsedMeta: readBankPreviewItemMeta(raw) };
 }

@@ -1719,96 +1719,185 @@ describe('CORE-15: handlers call single-source-of-truth imports without typeof f
     });
 });
 
-describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger read and preserved on save', () => {
-    const mapId = new ObjectId('67a000000000000000000001');
-    const rootId = new ObjectId('67a000000000000000000002');
-    const publicCourseId = new ObjectId('67a000000000000000000003');
-    const privateCourseId = new ObjectId('67a000000000000000000004');
-    const privateCourse2Id = new ObjectId('67a000000000000000000005');
+describe('PLG-01: v3 public-only mindmap isolation on authoring, tagger, and problem edit handlers', () => {
+    const publicMapId = new ObjectId('67a000000000000000000001');
+    const publicRootId = new ObjectId('67a000000000000000000002');
+    const draftMapId = new ObjectId('67a000000000000000000003');
+    const draftRootId = new ObjectId('67a000000000000000000004');
+    const teacherMapId = new ObjectId('67a000000000000000000005');
+    const teacherRootId = new ObjectId('67a000000000000000000006');
     const publicLeaf1 = new ObjectId('67a000000000000000000011');
     const publicLeaf2 = new ObjectId('67a000000000000000000012');
-    const privateLeaf1 = new ObjectId('67a000000000000000000021');
-    const privateLeaf2 = new ObjectId('67a000000000000000000022');
+    const draftLeaf1 = new ObjectId('67a000000000000000000021');
+    const teacherLeaf1 = new ObjectId('67a000000000000000000022');
     const staleNodeId = new ObjectId('67a000000000000000000099');
     const stamp = new Date('2026-06-01T00:00:00.000Z');
 
-    const mapConfig = {
-        _id: mapId,
-        title: '全站知识图谱',
-        rootNodeId: rootId,
-        visibility: 'public' as const,
+    const publicMapConfig: {
+        _id: ObjectId;
+        kind: 'public';
+        publicVisibility: 'public' | 'teachers_only' | 'draft';
+        title: string;
+        rootNodeId: ObjectId;
+        order: number;
+        ownerUid: number | null;
+        updatedAt: Date;
+    } = {
+        _id: publicMapId,
+        kind: 'public',
+        publicVisibility: 'public',
+        title: '算法公共图谱',
+        rootNodeId: publicRootId,
+        order: 0,
+        ownerUid: null,
         updatedAt: stamp,
     };
+    const draftMapConfig: {
+        _id: ObjectId;
+        kind: 'public';
+        publicVisibility: 'public' | 'teachers_only' | 'draft';
+        title: string;
+        rootNodeId: ObjectId;
+        order: number;
+        ownerUid: number | null;
+        updatedAt: Date;
+    } = {
+        _id: draftMapId,
+        kind: 'public',
+        publicVisibility: 'draft',
+        title: '草稿公共图谱',
+        rootNodeId: draftRootId,
+        order: 1,
+        ownerUid: null,
+        updatedAt: stamp,
+    };
+    const teacherMapConfig = {
+        _id: teacherMapId,
+        kind: 'teacher' as const,
+        domainId: 'test',
+        ownerUid: 7,
+        title: '教师私有图谱',
+        rootNodeId: teacherRootId,
+        order: 0,
+        updatedAt: stamp,
+    };
+    const allMaps = [publicMapConfig, draftMapConfig, teacherMapConfig];
     const allNodes = [
-        { _id: rootId, mapId, parentId: null, topic: '知识图谱', tags: [], order: 0, updatedAt: stamp },
-        { _id: publicCourseId, mapId, parentId: rootId, topic: '算法', tags: [], courseVisibility: 'public' as const, ownerUids: [], order: 1, updatedAt: stamp },
-        { _id: privateCourseId, mapId, parentId: rootId, topic: '私人课A', tags: [], courseVisibility: 'private' as const, ownerUids: [7], order: 2, updatedAt: stamp },
-        { _id: privateCourse2Id, mapId, parentId: rootId, topic: '私人课B', tags: [], courseVisibility: 'private' as const, ownerUids: [8], order: 3, updatedAt: stamp },
-        { _id: publicLeaf1, mapId, parentId: publicCourseId, topic: '二分', tags: ['二分'], order: 1, updatedAt: stamp },
-        { _id: publicLeaf2, mapId, parentId: publicCourseId, topic: '贪心', tags: ['贪心'], order: 2, updatedAt: stamp },
-        { _id: privateLeaf1, mapId, parentId: privateCourseId, topic: '私有考点A', tags: ['私有标签A'], order: 1, updatedAt: stamp },
-        { _id: privateLeaf2, mapId, parentId: privateCourse2Id, topic: '私有考点B', tags: ['私有标签B'], order: 1, updatedAt: stamp },
+        { _id: publicRootId, mapId: publicMapId, parentId: null, topic: '算法公共图谱', tags: [], order: 0, updatedAt: stamp },
+        { _id: publicLeaf1, mapId: publicMapId, parentId: publicRootId, topic: '二分', tags: ['二分'], order: 1, updatedAt: stamp },
+        { _id: publicLeaf2, mapId: publicMapId, parentId: publicRootId, topic: '贪心', tags: ['贪心'], order: 2, updatedAt: stamp },
+        { _id: draftRootId, mapId: draftMapId, parentId: null, topic: '草稿公共图谱', tags: [], order: 0, updatedAt: stamp },
+        { _id: draftLeaf1, mapId: draftMapId, parentId: draftRootId, topic: '草稿考点', tags: ['草稿标签'], order: 1, updatedAt: stamp },
+        { _id: teacherRootId, mapId: teacherMapId, parentId: null, topic: '教师私有图谱', tags: [], problemDocIds: [], order: 0, updatedAt: stamp },
+        { _id: teacherLeaf1, mapId: teacherMapId, parentId: teacherRootId, topic: '私有考点', tags: [], problemDocIds: [], order: 1, updatedAt: stamp },
     ];
 
-    const owner7 = { _id: 7, hasPriv: () => false };
     const collaborator99 = { _id: 99, hasPriv: () => false };
     const admin1 = { _id: 1, hasPriv: (...p: number[]) => p.includes(PRIV.PRIV_EDIT_SYSTEM) };
 
     function makeMindmapService() {
-        const byId = new Map(allNodes.map((n) => [n._id.toHexString(), n]));
-        const canSee = (actor: any, course: any) =>
-            Boolean(actor && (actor.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM) || (course.ownerUids || []).includes(actor._id)));
+        const mapById = new Map(allMaps.map((m) => [m._id.toHexString(), m]));
+        const nodeById = new Map(allNodes.map((n) => [n._id.toHexString(), n]));
+        const isPublicManager = (actor: any) =>
+            Boolean(actor && (actor.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM) || actor.hasPriv?.(PRIV.PRIV_MANAGE_PUBLIC_MINDMAP)));
         const pathOf = (node: any) => {
             const path: any[] = [];
             let cur: any = node;
             while (cur) {
                 path.push(cur);
-                cur = cur.parentId ? byId.get(cur.parentId.toHexString()) : null;
+                cur = cur.parentId ? nodeById.get(cur.parentId.toHexString()) : null;
             }
             return path.reverse();
         };
         return {
-            getMergedMap: async () => mapConfig,
-            getPublicSnapshot: async (_id?: any, opts: any = {}) => {
-                if (opts.includeHiddenCourses && opts.includePrivateCourses) {
-                    return { config: mapConfig, nodes: allNodes };
-                }
-                const visible = allNodes.filter((n) => {
-                    const p = pathOf(n);
-                    if (p.length >= 2 && p[1].courseVisibility === 'private') {
-                        return canSee(opts.actor, p[1]);
-                    }
-                    return true;
-                });
-                return { config: mapConfig, nodes: visible };
+            listPublicMindmaps: async (opts: any = {}) => {
+                const vis = opts.visibilities as string[] | undefined;
+                return allMaps.filter((m) => m.kind === 'public' && (!vis || vis.includes(m.publicVisibility)));
             },
-            materialize: async (_mId: any, nodeIds: string[], opts: any = {}) => {
+            listPublishedPublicNodeOptions: async (opts: any = {}) => {
+                const includeDraft = opts.includeDraft === true && isPublicManager(opts.actor);
+                const allowedVis = opts.onlyPublic ? ['public'] : includeDraft ? ['public', 'teachers_only', 'draft'] : ['public', 'teachers_only'];
+                const out: any[] = [];
+                for (const node of allNodes) {
+                    const m = mapById.get(node.mapId.toHexString());
+                    if (!m || m.kind !== 'public' || !allowedVis.includes(m.publicVisibility)) continue;
+                    const p = pathOf(node);
+                    const depth = p.length - 1;
+                    out.push({
+                        id: node._id.toHexString(),
+                        mapId: m._id.toHexString(),
+                        mapTitle: m.title,
+                        publicVisibility: m.publicVisibility,
+                        ownerUid: m.ownerUid,
+                        parentId: node.parentId ? node.parentId.toHexString() : null,
+                        topic: node.topic,
+                        label: p.map((x) => x.topic).join(' / '),
+                        tags: [...node.tags],
+                        depth,
+                        order: node.order,
+                    });
+                }
+                return out;
+            },
+            getPublicMindmapSnapshot: async (id: any, opts: any = {}) => {
+                const m = mapById.get(String(id));
+                if (!m || m.kind !== 'public') return null;
+                if (m.publicVisibility === 'draft' && !isPublicManager(opts.actor)) return null;
+                return { config: m, nodes: allNodes.filter((n) => n.mapId.equals(m._id)) };
+            },
+            hasPublishedPublicMindmapNode: async (nodeIds: unknown) => {
+                if (!Array.isArray(nodeIds)) return false;
+                return nodeIds.some((raw) => {
+                    const node = nodeById.get(String(raw));
+                    const m = node ? mapById.get(node.mapId.toHexString()) : null;
+                    return Boolean(m && m.kind === 'public' && (m.publicVisibility === 'public' || m.publicVisibility === 'teachers_only'));
+                });
+            },
+            materializeKnowledgeMindmapTags: async (nodeIds: string[], opts: any = {}) => {
                 const tags: string[] = [];
                 const kept: ObjectId[] = [];
-                const nodePaths: Array<{ id: string; label: string }> = [];
-                const pathVersion: Array<{ id: string; parentId: string | null; topic: string; updatedAt: string }> = [];
-                for (const id of nodeIds) {
-                    const node = byId.get(id);
+                const keptMapIds = new Set<string>();
+                const nodePaths: Array<{ id: string; mapId: string; mapTitle: string; label: string }> = [];
+                const pathVersion: Array<{ id: string; mapId: string; parentId: string | null; topic: string; updatedAt: string }> = [];
+                for (const rawId of nodeIds) {
+                    const id = String(rawId);
+                    const node = nodeById.get(id);
                     if (!node) {
                         const err = new Error(`node ${id} missing`);
                         err.name = 'MindmapConflictError';
                         throw err;
                     }
-                    const p = pathOf(node);
-                    if (p.length >= 2 && p[1].courseVisibility === 'private' && opts.actor !== undefined) {
-                        if (!canSee(opts.actor, p[1])) {
-                            if (opts.filterUnauthorizedPrivate) continue;
-                            const err = new Error(`node ${id} unauthorized private`);
-                            err.name = 'MindmapConflictError';
-                            throw err;
-                        }
+                    const m = mapById.get(node.mapId.toHexString());
+                    if (!m || m.kind !== 'public') {
+                        const err = new Error(`node ${id} teacher-map-forbidden`);
+                        err.name = 'MindmapConflictError';
+                        throw err;
                     }
+                    if (opts.requirePublished === true && m.publicVisibility === 'draft') {
+                        const err = new Error(`node ${id} map-not-published`);
+                        err.name = 'MindmapConflictError';
+                        throw err;
+                    }
+                    if (m.publicVisibility === 'draft' && opts.actor !== undefined && !isPublicManager(opts.actor)) {
+                        if (opts.filterUnauthorized) continue;
+                        const err = new Error(`node ${id} unauthorized draft`);
+                        err.name = 'MindmapConflictError';
+                        throw err;
+                    }
+                    const p = pathOf(node);
                     kept.push(new ObjectId(id));
-                    nodePaths.push({ id, label: p.slice(1).map((x) => x.topic).join(' / ') });
+                    keptMapIds.add(m._id.toHexString());
+                    nodePaths.push({
+                        id,
+                        mapId: m._id.toHexString(),
+                        mapTitle: m.title,
+                        label: p.map((x) => x.topic).join(' / '),
+                    });
                     for (const part of p) {
                         if (opts.includePathVersion && !pathVersion.some((v) => v.id === part._id.toHexString())) {
                             pathVersion.push({
                                 id: part._id.toHexString(),
+                                mapId: m._id.toHexString(),
                                 parentId: part.parentId ? part.parentId.toHexString() : null,
                                 topic: part.topic,
                                 updatedAt: part.updatedAt.toISOString(),
@@ -1820,8 +1909,7 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                     }
                 }
                 return {
-                    mapId,
-                    mapTitle: mapConfig.title,
+                    mapIds: [...keptMapIds].sort().map((id) => new ObjectId(id)),
                     nodeIds: kept,
                     nodePaths,
                     tags,
@@ -1831,7 +1919,7 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
         };
     }
 
-    it('managed-problem-authoring partitions private nodes, preserves them in materialize/preview/canonicalize, and rejects newly injected unauthorized private nodes', async () => {
+    it('managed-problem-authoring rejects teacher/unauthorized-draft nodes in materialize/preview/canonicalize under v3 public-only model', async () => {
         const prevHydro = global.Hydro;
         global.Hydro = {
             ...(prevHydro ?? { module: {}, ui: {} }),
@@ -1858,91 +1946,75 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
         );
 
         try {
-            // (1) Partition: masks unauthorized privateLeaf1, keeps publicLeaf1 AND keeps genuinely deleted staleNodeId!
+            // (1) Partition compatibility projection: v3 ProblemDoc only holds public mindmap nodes, never private teacher nodes
             const part99 = await mod.partitionKnowledgeNodeIdsForActor(
-                mapId,
-                [publicLeaf1.toHexString(), privateLeaf1.toHexString(), staleNodeId.toHexString()],
+                publicMapId,
+                [publicLeaf1.toHexString(), staleNodeId.toHexString()],
                 collaborator99,
             );
             expect(part99.visibleNodeIds).to.deep.equal([publicLeaf1.toHexString(), staleNodeId.toHexString()].sort());
-            expect(part99.preservedPrivateNodeIds).to.deep.equal([privateLeaf1.toHexString()]);
+            expect(part99.preservedPrivateNodeIds).to.deep.equal([]);
 
-            // Owner & admin see everything with nothing masked
-            const part7 = await mod.partitionKnowledgeNodeIdsForActor(mapId, [publicLeaf1, privateLeaf1], owner7);
-            expect(part7.preservedPrivateNodeIds).to.deep.equal([]);
-            expect(part7.visibleNodeIds).to.deep.equal([publicLeaf1.toHexString(), privateLeaf1.toHexString()].sort());
-
-            const part1 = await mod.partitionKnowledgeNodeIdsForActor(mapId, [publicLeaf1, privateLeaf1], admin1);
-            expect(part1.preservedPrivateNodeIds).to.deep.equal([]);
-
-            // (2) materializeKnowledgeMindmapTags with preserveUnauthorizedPrivateFrom:
-            // Collaborator 99 updates visible selection [publicLeaf1] -> [publicLeaf2] while privateLeaf1 is preserved!
+            // (2) materializeKnowledgeMindmapTags accepts published public nodes and rejects unauthorized draft & teacher map nodes
             const mat = await mod.materializeKnowledgeMindmapTags([publicLeaf2.toHexString()], {
                 required: true,
-                requireMap: true,
-                requirePublicMap: true,
-                knowledgeMapId: mapId,
+                requirePublished: true,
                 actor: collaborator99,
-                preserveUnauthorizedPrivateFrom: [publicLeaf1, privateLeaf1],
             });
-            expect(mat.nodeIds.map(String)).to.deep.equal([publicLeaf2.toHexString(), privateLeaf1.toHexString()].sort());
-            expect(mat.tags).to.include('贪心');
-            expect(mat.tags).to.include('私有标签A');
+            expect(mat.nodeIds.map(String)).to.deep.equal([publicLeaf2.toHexString()]);
+            expect(mat.mapIds.map(String)).to.deep.equal([publicMapId.toHexString()]);
+            expect(mat.tags).to.deep.equal(['贪心']);
 
-            // Even on a private-only problem, collaborator 99 submitting [] preserves privateLeaf1 without failing `required: true`!
-            const matPrivateOnly = await mod.materializeKnowledgeMindmapTags([], {
-                required: true,
-                requireMap: true,
-                requirePublicMap: true,
-                knowledgeMapId: mapId,
-                actor: collaborator99,
-                preserveUnauthorizedPrivateFrom: [privateLeaf1],
-            });
-            expect(matPrivateOnly.nodeIds.map(String)).to.deep.equal([privateLeaf1.toHexString()]);
-            expect(matPrivateOnly.tags).to.deep.equal(['私有标签A']);
-
-            // Collaborator 99 trying to inject ANOTHER unauthorized private node (privateLeaf2) MUST be rejected!
+            // Collaborator 99 trying to inject an unauthorized draft public map node MUST be rejected
             await assert.rejects(
-                () => mod.materializeKnowledgeMindmapTags([publicLeaf2.toHexString(), privateLeaf2.toHexString()], {
+                () => mod.materializeKnowledgeMindmapTags([publicLeaf2.toHexString(), draftLeaf1.toHexString()], {
                     required: true,
-                    requireMap: true,
-                    requirePublicMap: true,
-                    knowledgeMapId: mapId,
                     actor: collaborator99,
-                    preserveUnauthorizedPrivateFrom: [publicLeaf1, privateLeaf1],
                 }),
                 (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
             );
 
-            // Owner 7 intentionally removing privateLeaf1 DOES remove it!
-            const matOwnerRemove = await mod.materializeKnowledgeMindmapTags([publicLeaf2.toHexString()], {
-                required: true,
-                requireMap: true,
-                requirePublicMap: true,
-                knowledgeMapId: mapId,
-                actor: owner7,
-                preserveUnauthorizedPrivateFrom: [publicLeaf1, privateLeaf1],
-            });
-            expect(matOwnerRemove.nodeIds.map(String)).to.deep.equal([publicLeaf2.toHexString()]);
-            expect(matOwnerRemove.tags).to.deep.equal(['贪心']);
+            // Even system admin cannot mount a teacher personal mindmap node onto ProblemDoc.knowledgeNodeIds
+            await assert.rejects(
+                () => mod.materializeKnowledgeMindmapTags([teacherLeaf1.toHexString()], {
+                    required: true,
+                    actor: admin1,
+                }),
+                (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
+            );
 
-            // (3) previewProgrammingTagNormalization preserves existing unauthorized privateLeaf1 and derived tag!
+            // Admin can materialize draft node when requirePublished is false, but requirePublished: true rejects draft
+            const matAdminDraft = await mod.materializeKnowledgeMindmapTags([draftLeaf1.toHexString()], {
+                required: true,
+                requirePublished: false,
+                actor: admin1,
+            });
+            expect(matAdminDraft.tags).to.deep.equal(['草稿标签']);
+            await assert.rejects(
+                () => mod.materializeKnowledgeMindmapTags([draftLeaf1.toHexString()], {
+                    required: true,
+                    requirePublished: true,
+                    actor: admin1,
+                }),
+                (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
+            );
+
+            // (3) previewProgrammingTagNormalization updates public node selection and rejects unauthorized draft nodes
             const preview99 = await mod.previewProgrammingTagNormalization({
                 domainId: 'test',
                 docId: 500,
-                currentTags: ['二分', '私有标签A'],
-                currentKnowledgeMapId: mapId,
-                currentKnowledgeNodeIds: [publicLeaf1, privateLeaf1],
-                targetKnowledgeMapId: mapId,
+                currentTags: ['二分'],
+                currentKnowledgeMapId: publicMapId,
+                currentKnowledgeNodeIds: [publicLeaf1],
+                targetKnowledgeMapId: publicMapId,
                 selectedNodeIds: [publicLeaf2.toHexString()],
                 actor: collaborator99,
             });
-            expect(preview99.selectedNodeIds.map(String)).to.deep.equal([publicLeaf2.toHexString(), privateLeaf1.toHexString()].sort());
-            expect(preview99.nextTags).to.include('贪心');
-            expect(preview99.nextTags).to.include('私有标签A');
+            expect(preview99.selectedNodeIds.map(String)).to.deep.equal([publicLeaf2.toHexString()]);
+            expect(preview99.nextTags).to.deep.equal(['贪心']);
             expect(preview99.removedTags).to.deep.equal(['二分']);
 
-            // (4) canonicalizeManagedDraftMindmapPatch preserves unauthorized privateLeaf1 and rejects privateLeaf2
+            // (4) canonicalizeManagedDraftMindmapPatch canonicalizes public nodes and rejects draft/teacher nodes for collaborator
             const patch: any = {
                 managedAuthoring: {
                     metadataStatus: 'draft',
@@ -1952,23 +2024,36 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
             const canonicalized = await mod.canonicalizeManagedDraftMindmapPatch(
                 {
                     authoringMode: 'managed',
-                    knowledgeMapId: mapId,
-                    managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf1, privateLeaf1] } as any,
+                    knowledgeMapId: publicMapId,
+                    managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf1] } as any,
                 },
                 patch,
                 collaborator99,
             );
-            expect(canonicalized).to.deep.equal([publicLeaf2.toHexString(), privateLeaf1.toHexString()].sort());
+            expect(canonicalized).to.deep.equal([publicLeaf2.toHexString()]);
 
             await assert.rejects(
                 () => mod.canonicalizeManagedDraftMindmapPatch(
                     {
                         authoringMode: 'managed',
-                        knowledgeMapId: mapId,
-                        managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf1, privateLeaf1] } as any,
+                        knowledgeMapId: publicMapId,
+                        managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf1] } as any,
                     },
-                    { managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf2, privateLeaf2] } as any },
+                    { managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf2, draftLeaf1] } as any },
                     collaborator99,
+                ),
+                (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
+            );
+
+            await assert.rejects(
+                () => mod.canonicalizeManagedDraftMindmapPatch(
+                    {
+                        authoringMode: 'managed',
+                        knowledgeMapId: publicMapId,
+                        managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [publicLeaf1] } as any,
+                    },
+                    { managedAuthoring: { metadataStatus: 'draft', selectedMindmapNodeIds: [teacherLeaf1] } as any },
+                    admin1,
                 ),
                 (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
             );
@@ -1978,7 +2063,7 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
         }
     });
 
-    it('tagger GET masks unauthorized private node IDs and POST /api/tagger/apply matches masked expectedKnowledgeNodeIds', async () => {
+    it('tagger GET exposes canonical public knowledgeNodeIds and POST /api/tagger/apply enforces expectedKnowledgeNodeIds CAS', async () => {
         const prevHydro = global.Hydro;
         const mindmapSvc = makeMindmapService();
         global.Hydro = {
@@ -1995,10 +2080,10 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
             pid: 'P500',
             owner: 7,
             title: 'Test Problem',
-            tag: ['二分', '私有标签A'],
+            tag: ['二分'],
             content: 'desc',
-            knowledgeMapId: mapId,
-            knowledgeNodeIds: [publicLeaf1, privateLeaf1],
+            knowledgeMapId: publicMapId,
+            knowledgeNodeIds: [publicLeaf1],
             structureRevision: 1,
         };
         let appliedPayload: any = null;
@@ -2059,12 +2144,13 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                                 return cursor;
                             },
                             previewProgrammingTagNormalization: async (_input: any) => ({
-                                knowledgeMapId: mapId,
-                                knowledgeMapTitle: mapConfig.title,
+                                knowledgeMapId: publicMapId,
+                                knowledgeMapIds: [publicMapId],
+                                knowledgeMapTitle: publicMapConfig.title,
                                 sourceTags: [],
-                                selectedNodeIds: [publicLeaf2, privateLeaf1],
-                                nextTags: ['贪心', '私有标签A'],
-                                retainedTags: ['私有标签A'],
+                                selectedNodeIds: [publicLeaf2],
+                                nextTags: ['贪心'],
+                                retainedTags: [],
                                 addedTags: ['贪心'],
                                 removedTags: ['二分'],
                                 fingerprint: 'fp-merged',
@@ -2073,9 +2159,9 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                                 appliedPayload = input;
                                 return {
                                     preview: {
-                                        knowledgeMapId: mapId,
-                                        selectedNodeIds: [publicLeaf2, privateLeaf1],
-                                        nextTags: ['贪心', '私有标签A'],
+                                        knowledgeMapId: publicMapId,
+                                        selectedNodeIds: [publicLeaf2],
+                                        nextTags: ['贪心'],
                                     },
                                 };
                             },
@@ -2100,21 +2186,32 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
             await aHandler.prepare();
             await aHandler.post({}, [{
                 docId: 500,
-                expectedTag: ['二分', '私有标签A'],
-                knowledgeMapId: mapId.toHexString(),
+                expectedTag: ['二分'],
+                knowledgeMapId: publicMapId.toHexString(),
                 knowledgeNodeIds: [publicLeaf2.toHexString()],
-                expectedKnowledgeMapId: mapId.toHexString(),
+                expectedKnowledgeMapId: publicMapId.toHexString(),
                 expectedKnowledgeNodeIds: [publicLeaf1.toHexString()],
             }]);
             expect(aHandler.response.body.results).to.deep.equal([{ docId: 500, ok: true }]);
             expect(appliedPayload.previewFingerprint).to.equal('fp-merged');
+
+            // Stale expectedKnowledgeNodeIds must fail closed with canonical_conflict
+            await aHandler.post({}, [{
+                docId: 500,
+                expectedTag: ['二分'],
+                knowledgeMapId: publicMapId.toHexString(),
+                knowledgeNodeIds: [publicLeaf2.toHexString()],
+                expectedKnowledgeMapId: publicMapId.toHexString(),
+                expectedKnowledgeNodeIds: [publicLeaf2.toHexString()],
+            }]);
+            expect(aHandler.response.body.results).to.deep.equal([{ docId: 500, ok: false, error: 'canonical_conflict' }]);
         } finally {
             restore();
             global.Hydro = prevHydro;
         }
     });
 
-    it('ProblemEditHandler GET masks unauthorized private node IDs and POST/tag handlers preserve them without leaking', async () => {
+    it('ProblemEditHandler GET/POST and tag handlers enforce v3 public mindmap & virtual-account contracts', async () => {
         const prevHydro = global.Hydro;
         global.Hydro = {
             ...(prevHydro ?? { module: {}, ui: {} }),
@@ -2150,26 +2247,26 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
             title: 'Single Choice Problem',
             content: 'Pick one',
             problemKind: 'single',
-            tag: ['二分', '私有标签A'],
-            knowledgeMapId: mapId,
-            knowledgeNodeIds: [publicLeaf1, privateLeaf1],
+            tag: ['二分'],
+            knowledgeMapId: publicMapId,
+            knowledgeNodeIds: [publicLeaf1],
             structureRevision: 1,
             config: {
                 type: 'objective',
                 questions: [{ id: 'q1', kind: 'single', options: ['A', 'B'], answer: 'A', score: 10 }],
             },
         };
-        const programmingPrivateOnlyPdoc: any = {
+        const programmingPdoc: any = {
             domainId: 'test',
             docId: 601,
             pid: 'P601',
             owner: 7,
-            title: 'Private Only Programming',
+            title: 'Public Node Programming',
             content: 'Solve it',
             problemKind: 'programming',
-            tag: ['私有标签A'],
-            knowledgeMapId: mapId,
-            knowledgeNodeIds: [privateLeaf1],
+            tag: ['二分'],
+            knowledgeMapId: publicMapId,
+            knowledgeNodeIds: [publicLeaf1],
             structureRevision: 1,
             config: '',
         };
@@ -2223,6 +2320,23 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                         mutateSourceTemplate: async () => ({}),
                     };
                 }
+                if (request === '../model/virtual-account') {
+                    return {
+                        getVirtualAccountByUid: async () => null,
+                        getVirtualAccountsByUids: async () => new Map(),
+                        isVirtualAccountDoc: () => false,
+                        listVirtualAccounts: async () => [],
+                        parseVirtualAccountUid: () => null,
+                        toVirtualAccountSummary: (v: any) => v,
+                    };
+                }
+                if (request === '../model/problem-school-bank') {
+                    return {
+                        canToggleProblemSchoolBank: () => false,
+                        getProblemSchoolBank: async () => null,
+                        listSchoolBankDocIds: async () => new Set(),
+                    };
+                }
                 if (request === '../model/problem') {
                     const pModel = {
                         STAT_QUERY: {},
@@ -2245,9 +2359,8 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                         canPublishProblem: () => false,
                         canArchiveProblem: () => false,
                         canCloneProblem: () => false,
-                        canEditProblemVirtualAttribution: () => false,
                         getCapabilityAuthorized: async (_d: string, pid: number) =>
-                            (pid === 600 ? structuredPdoc : programmingPrivateOnlyPdoc),
+                            (pid === 600 ? structuredPdoc : programmingPdoc),
                         assertProgrammingTagNormalizationUnlocked: async () => undefined,
                         saveStructuredProblemMetadata: async (input: any) => {
                             savedMetadataCall = input;
@@ -2258,17 +2371,17 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                                 domainId: input.domainId,
                                 docId: input.pid,
                                 problemKind: 'programming',
-                                structureRevision: programmingPrivateOnlyPdoc.structureRevision,
-                                currentTags: programmingPrivateOnlyPdoc.tag,
-                                currentKnowledgeMapId: programmingPrivateOnlyPdoc.knowledgeMapId,
-                                currentKnowledgeNodeIds: programmingPrivateOnlyPdoc.knowledgeNodeIds,
+                                structureRevision: programmingPdoc.structureRevision,
+                                currentTags: programmingPdoc.tag,
+                                currentKnowledgeMapId: programmingPdoc.knowledgeMapId,
+                                currentKnowledgeNodeIds: programmingPdoc.knowledgeNodeIds,
                                 targetKnowledgeMapId: input.targetKnowledgeMapId,
                                 selectedNodeIds: input.selectedNodeIds,
                                 actor: input.user,
                             });
                             expect(preview.fingerprint).to.equal(input.previewFingerprint);
                             return {
-                                pdoc: { ...programmingPrivateOnlyPdoc, knowledgeNodeIds: preview.selectedNodeIds, tag: preview.nextTags },
+                                pdoc: { ...programmingPdoc, knowledgeNodeIds: preview.selectedNodeIds, tag: preview.nextTags },
                                 preview,
                             };
                         },
@@ -2292,19 +2405,10 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                 }
                 if (request === '../model/record') return { __esModule: true, default: { STAT_QUERY: { time: 1 } } };
                 if (request === '../model/setting') return { SETTINGS_BY_KEY: { codeLang: { range: { cpp: 'C++' } } }, langs: {} };
-                if (request === '../model/virtual-attribution') {
-                    return {
-                        getVirtualAttributionById: async () => null,
-                        getVirtualAttributionsByIds: async () => new Map(),
-                        listVirtualAttributions: async () => [],
-                        parseVirtualAttributionId: () => '',
-                        toVirtualAttributionDisplay: (v: any) => v,
-                    };
-                }
                 if (request === '../lib/set-student-state') {
                     return { parseOptionalExpectedControlVersion: () => undefined };
                 }
-                if (request === '../model/builtin' || request === '../lib/problem-tag-canonical') return undefined;
+                if (request === '../model/builtin' || request === '../lib/problem-tag-canonical' || request === '../lib/teach-fields') return undefined;
                 if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../service/') || request === './problem-reference') {
                     return new Proxy({}, {
                         get: (_t, k) => {
@@ -2319,11 +2423,9 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
         );
 
         try {
-            // (1) Dedicated structured problem edit GET: collaborator 99 must NOT see privateLeaf1 in pdoc.knowledgeNodeIds!
             const editStructured = new (problemHandlerIso.mod.ProblemEditHandler as any)();
             editStructured.pdoc = structuredPdoc;
             editStructured.canEditLoadedProblem = true;
-            // Patch problem.get used by requireStableCapabilityProblem -> return structuredPdoc via ProblemModel stub
             const pModel = requireFromTest('../src/model/problem.ts');
             await withCachedStub('../src/model/problem-access.ts', {
                 canEditProblemReferenceSolution: () => false,
@@ -2331,30 +2433,28 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                 canViewProblemData: () => false,
                 canViewProblemSelfCheck: () => false,
             }, async () => {
-                // (1a) Dedicated structured problem GET: pdoc.knowledgeNodeIds masks privateLeaf1 -> [publicLeaf1]!
+                // (1a) Dedicated structured problem GET projects canonical public node + virtualOwner/schoolBank fields
                 editStructured.response.body = { pdoc: structuredPdoc };
                 await editStructured.get();
                 expect(editStructured.response.body.pdoc.knowledgeNodeIds.map(String)).to.deep.equal([publicLeaf1.toHexString()]);
-                expect(structuredPdoc.knowledgeNodeIds.map(String)).to.deep.equal([publicLeaf1.toHexString(), privateLeaf1.toHexString()]);
+                expect(editStructured.response.body.virtualOwner).to.equal(null);
+                expect(editStructured.response.body.hasPublishedPublicNode).to.equal(true);
 
-                // (1b) Programming private-only problem GET: pdoc.knowledgeNodeIds masked to [], mode stays 'converted'!
+                // (1b) Programming problem GET projects canonical public node and mode='converted'
                 const editProg = new (problemHandlerIso.mod.ProblemEditHandler as any)();
-                editProg.pdoc = programmingPrivateOnlyPdoc;
+                editProg.pdoc = programmingPdoc;
                 editProg.canEditLoadedProblem = false;
-                editProg.response.body = { pdoc: programmingPrivateOnlyPdoc };
+                editProg.response.body = { pdoc: programmingPdoc };
                 await editProg.get();
-                expect(editProg.response.body.pdoc.knowledgeNodeIds).to.deep.equal([]);
+                expect(editProg.response.body.pdoc.knowledgeNodeIds.map(String)).to.deep.equal([publicLeaf1.toHexString()]);
                 expect(editProg.response.body.programmingTagState.mode).to.equal('converted');
-                expect(editProg.response.body.programmingTagState.selectedNodeIds).to.deep.equal([]);
+                expect(editProg.response.body.programmingTagState.selectedNodeIds).to.deep.equal([publicLeaf1.toHexString()]);
 
-                // Original pdoc must remain unmutated!
-                expect(programmingPrivateOnlyPdoc.knowledgeNodeIds.map(String)).to.deep.equal([privateLeaf1.toHexString()]);
-
-                // (2) Structured problem metadataOnly POST: collaborator 99 saves [publicLeaf2], privateLeaf1 MUST be preserved!
+                // (2) Structured problem metadataOnly POST: saves valid public node, rejects unauthorized draft/teacher nodes
                 editStructured.request.body = {
                     metadataOnly: 'true',
                     title: 'Single Choice Problem',
-                    knowledgeMapId: mapId.toHexString(),
+                    knowledgeMapId: publicMapId.toHexString(),
                     knowledgeNodeIds: publicLeaf2.toHexString(),
                 };
                 await editStructured.post(
@@ -2365,7 +2465,7 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                     undefined,
                     false,
                     undefined,
-                    mapId.toHexString(),
+                    publicMapId.toHexString(),
                     [publicLeaf2.toHexString()],
                     0,
                     undefined,
@@ -2375,37 +2475,85 @@ describe('PLG-01: unauthorized private mindmap nodes are masked on edit/tagger r
                     true,
                 );
                 expect(savedMetadataCall).to.not.equal(null);
-                expect(savedMetadataCall.metadata.knowledgeNodeIds.map(String)).to.deep.equal(
-                    [publicLeaf2.toHexString(), privateLeaf1.toHexString()].sort(),
-                );
-                expect(savedMetadataCall.metadata.tag).to.include('贪心');
-                expect(savedMetadataCall.metadata.tag).to.include('私有标签A');
+                expect(savedMetadataCall.metadata.knowledgeNodeIds.map(String)).to.deep.equal([publicLeaf2.toHexString()]);
+                expect(savedMetadataCall.metadata.tag).to.deep.equal(['贪心']);
 
-                // (3) Programming tag preview & apply: HTTP response MUST mask privateLeaf1 while persistence preserves it!
+                await assert.rejects(
+                    () => editStructured.post(
+                        'test',
+                        600,
+                        'Single Choice Problem',
+                        undefined,
+                        undefined,
+                        false,
+                        undefined,
+                        draftMapId.toHexString(),
+                        [draftLeaf1.toHexString()],
+                        0,
+                        undefined,
+                        undefined,
+                        undefined,
+                        undefined,
+                        true,
+                    ),
+                    (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
+                );
+
+                // (2b) Even a site admin editing a public structured problem MUST be rejected if mixing a draft node (requirePublished: true)
+                const prevUser = editStructured.user;
+                editStructured.user = admin1;
+                try {
+                    await assert.rejects(
+                        () => editStructured.post(
+                            'test',
+                            600,
+                            'Single Choice Problem',
+                            undefined,
+                            undefined,
+                            false,
+                            undefined,
+                            publicMapId.toHexString(),
+                            [publicLeaf1.toHexString(), draftLeaf1.toHexString()],
+                            0,
+                            undefined,
+                            undefined,
+                            undefined,
+                            undefined,
+                            true,
+                        ),
+                        (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
+                    );
+                } finally {
+                    editStructured.user = prevUser;
+                }
+
+                // (3) Programming tag preview & apply: updates [publicLeaf1] -> [publicLeaf2] and rejects unauthorized draft node
                 const previewHandler = new (problemHandlerIso.mod.ProblemProgrammingTagPreviewHandler as any)();
-                previewHandler.pdoc = programmingPrivateOnlyPdoc;
+                previewHandler.pdoc = programmingPdoc;
                 previewHandler.request.body = {
-                    knowledgeMapId: mapId.toHexString(),
+                    knowledgeMapId: publicMapId.toHexString(),
                     knowledgeNodeIds: publicLeaf2.toHexString(),
                 };
-                await previewHandler.post('test', 601, mapId.toHexString(), [publicLeaf2.toHexString()]);
+                await previewHandler.post('test', 601, publicMapId.toHexString(), [publicLeaf2.toHexString()]);
                 expect(previewHandler.response.body.preview.selectedNodeIds).to.deep.equal([publicLeaf2.toHexString()]);
-                expect(previewHandler.response.body.preview.nextTags).to.include('私有标签A');
-                const pathIds = (previewHandler.response.body.preview.mindmapPathVersion || []).map((v: any) => v.id);
-                expect(pathIds).to.not.include(privateLeaf1.toHexString());
-                expect(pathIds).to.not.include(privateCourseId.toHexString());
+                expect(previewHandler.response.body.preview.nextTags).to.deep.equal(['贪心']);
                 lastPreviewFingerprint = previewHandler.response.body.preview.fingerprint;
 
+                await assert.rejects(
+                    () => previewHandler.post('test', 601, draftMapId.toHexString(), [draftLeaf1.toHexString()]),
+                    (err: unknown) => err instanceof ManagedProblemMetadataConflictError,
+                );
+
                 const applyHandler = new (problemHandlerIso.mod.ProblemProgrammingTagApplyHandler as any)();
-                applyHandler.pdoc = programmingPrivateOnlyPdoc;
+                applyHandler.pdoc = programmingPdoc;
                 applyHandler.request.body = {
-                    knowledgeMapId: mapId.toHexString(),
+                    knowledgeMapId: publicMapId.toHexString(),
                     knowledgeNodeIds: publicLeaf2.toHexString(),
                     intent: 'normalize',
                     confirmed: 'true',
                     previewFingerprint: lastPreviewFingerprint,
                 };
-                await applyHandler.post('test', 601, mapId.toHexString(), [publicLeaf2.toHexString()], 'normalize', true, lastPreviewFingerprint);
+                await applyHandler.post('test', 601, publicMapId.toHexString(), [publicLeaf2.toHexString()], 'normalize', true, lastPreviewFingerprint);
                 expect(applyHandler.response.body.programmingTagState.selectedNodeIds).to.deep.equal([publicLeaf2.toHexString()]);
                 void pModel;
             });

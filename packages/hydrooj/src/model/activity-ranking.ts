@@ -276,7 +276,15 @@ export async function resolvePublicActivity(domainId: string, items: Candidate[]
 }
 
 export async function readPublicActivity(domainId: string) {
-    const { items, updatedAt } = await candidates(domainId);
+    const [{ items, updatedAt }, virtualUids] = await Promise.all([
+        candidates(domainId),
+        typeof (global as any).Hydro?.model?.virtualAccount?.listVirtualAccountUids === 'function'
+            ? (global as any).Hydro.model.virtualAccount.listVirtualAccountUids()
+            : Promise.resolve([]),
+    ]);
     const users = await resolvePublicActivity(domainId, items, new Date(), db.collection('document'), db.collection('contest.rounds'));
+    if (Array.isArray(virtualUids)) {
+        for (const uid of virtualUids) users.delete(uid);
+    }
     return { users, updatedAt };
 }

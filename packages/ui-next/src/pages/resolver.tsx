@@ -47,6 +47,7 @@ const loadSudo = () => import('@/pages/sudo');
 const loadSystemManage = () => import('@/pages/system-manage');
 const loadTasks = () => import('@/pages/tasks');
 const loadLegacyRedirect = () => import('@/pages/teach/legacy-redirect');
+const loadTeachMindmaps = () => import('@/pages/teach/mindmaps');
 const loadTraining = () => import('@/pages/training');
 const loadUserbind = () => import('@/pages/userbind');
 const loadUserbindClasssignin = () => import('@/pages/userbind/classsignin-panel');
@@ -117,7 +118,6 @@ const CourseDetailPage = lazyPage(loadCourse, 'CourseDetailPage');
 const CourseEditPage = lazyPage(loadCourse, 'CourseEditPage');
 const CoursePage = lazyPage(loadCourse, 'CoursePage');
 const CourseVideoStatsPage = lazyPage(loadCourse, 'CourseVideoStatsPage');
-const CourseNodeMindmapEditPage = lazyPage(() => import('@/pages/course/mindmap-editor'), 'CourseNodeMindmapEditPage');
 const DiscussionCreatePage = lazyPage(loadDiscussionManage, 'DiscussionCreatePage');
 const DiscussionEditPage = lazyPage(loadDiscussionManage, 'DiscussionEditPage');
 const DiscussionDetailPage = lazyPage(loadDiscussions, 'DiscussionDetailPage');
@@ -148,6 +148,8 @@ const HomeworkFilesPage = lazyPage(() => import('@/pages/homework-manage'), 'Hom
 const ManualGradingPage = lazyPage(() => import('@/pages/manual-grading'), 'ManualGradingPage');
 const MindmapPage = lazyPage(() => import('@/pages/mindmap'), 'MindmapPage');
 const AdminMindmapPage = lazyPage(() => import('@/pages/mindmap/admin'), 'AdminMindmapPage');
+const TeachMindmapsPage = lazyPage(loadTeachMindmaps, 'TeachMindmapsPage');
+const TeachMindmapEditPage = lazyPage(loadTeachMindmaps, 'TeachMindmapEditPage');
 const DomainsPage = lazyPage(() => import('@/pages/misc'), 'DomainsPage');
 const MyVerifyInboxPage = lazyPage(() => import('@/pages/permits/inbox'), 'MyVerifyInboxPage');
 const FpsImportPage = lazyPage(loadPluginPages, 'FpsImportPage');
@@ -487,8 +489,9 @@ const PAGE_MAP: Record<string, PageComponent> = {
 
   // krypton-mindmap
   'mindmap_main.html': MindmapPage,
-  'mindmap_course_edit.html': CourseNodeMindmapEditPage,
   'admin_mindmap.html': AdminMindmapPage,
+  'teach_mindmaps.html': TeachMindmapsPage,
+  'teach_mindmap_edit.html': TeachMindmapEditPage,
 
   // auth-token admin (Krypton access tokens)
   'admin_authtoken.html': AdminAuthTokenPage,

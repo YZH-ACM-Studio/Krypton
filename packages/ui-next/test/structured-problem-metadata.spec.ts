@@ -157,7 +157,7 @@ describe('p3.16 structured metadata and unsaved-navigation contracts', () => {
     expect(create).to.include('args.knowledgeNodeIds = meta.knowledgeNodeIds ?? []');
     expect(create.match(/canonicalizeStructuredKnowledgePatch\(/g)).to.have.length(2);
     expect(create).to.include("requireKnowledgePair: problemKind !== 'programming' || meta.knowledgeNodeIds !== undefined");
-    expect(create).to.include("allowEmptyKnowledgeNodes: problemKind === 'programming' || codeEvaluationStatus === 'draft'");
+    expect(create).to.include('allowEmptyKnowledgeNodes: true');
     expect(clone).to.include('cloneKnowledge = await materializeKnowledgeMindmapTags(original.knowledgeNodeIds ?? [], {');
     expect(clone).to.include('cloneKnowledge?.tags ?? original.tag');
     expect(access.match(/canonicalizeStructuredKnowledgePatch\(/g)).to.have.length(2);

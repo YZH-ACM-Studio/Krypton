@@ -1,4 +1,5 @@
 import { isRecord } from '@hydrooj/common';
+import { isPublicMindmapNodeRequiredError, toPublicMindmapNodeRequiredEnvelope } from '../lib/teach-fields';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import { loadTeachShareState, updateTeachShare } from '../model/teach-share';
 import { Handler, param, Types } from '../service/server';
@@ -31,7 +32,16 @@ class TeachShareHandler extends Handler {
         const type = teachRouteType(typeRaw);
         const id = teachRouteId(idRaw);
         this.response.template = null;
-        this.response.body = await updateTeachShare(domainId, this.user, type, id, readSharePostPayload(this));
+        try {
+            this.response.body = await updateTeachShare(domainId, this.user, type, id, readSharePostPayload(this));
+        } catch (error) {
+            if (isPublicMindmapNodeRequiredError(error)) {
+                this.response.status = 409;
+                this.response.body = toPublicMindmapNodeRequiredEnvelope(error);
+                return;
+            }
+            throw error;
+        }
     }
 }
 

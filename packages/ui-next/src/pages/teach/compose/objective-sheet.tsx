@@ -46,14 +46,13 @@ const SINGLE_ANSWER = '请选择一个正确答案。';
 const MULTI_ANSWER = '至少勾选一个正确答案。';
 const EMPTY_BLANK = '请填写标准答案。';
 const BAD_SCORE = '分值必须是 1 到 1000 的整数。';
-const EMPTY_NODE = '请选择知识点。';
 const BAD_PID = '服务器返回的题号不是数字。';
 const OBJECTIVE_GUARD = '这个类型不能加客观题';
 const OWNED = '题目归你所有，进「我的题目」，默认不共享。';
 const SINGLE_HINT = '选一个正确答案';
 const MULTI_HINT = '勾选全部正确答案';
 const SCORE_HINT = '默认用本组的每题分值。';
-const KNOWLEDGE_HINT = '选择这道题属于的知识点。';
+const KNOWLEDGE_HINT = '可选。私人隐藏题可暂不挂载公共知识点；公开到学校题库或全站题库时再补挂即可。';
 const BLANK_HINT = '学生答案与标准答案逐字比较，前后空格忽略。';
 const STEM_PLACEHOLDER = '支持 Markdown 和公式';
 
@@ -75,7 +74,6 @@ interface ReadyCreate {
   title: string;
   content: string;
   score: number | null;
-  mapId: string;
   nodeId: string;
   main: Record<string, unknown>;
 }
@@ -274,17 +272,13 @@ function ObjectiveForm({
         return { ok: false, message: paperPoints ? '卷内满分须在 0.01 到 1000 分之间，最多两位小数。' : BAD_SCORE };
       }
     }
-    if (!selectedNode || selectedNode.id.trim() === '' || selectedNode.mapId.trim() === '') {
-      return { ok: false, message: EMPTY_NODE };
-    }
     return {
       ok: true,
       value: {
         title,
         content: stem,
         score: parsedScore,
-        mapId: selectedNode.mapId,
-        nodeId: selectedNode.id,
+        nodeId: selectedNode?.id.trim() ?? '',
         main,
       },
     };
@@ -311,8 +305,9 @@ function ObjectiveForm({
       const body = new URLSearchParams();
       body.set('title', ready.value.title);
       body.set('content', ready.value.content);
-      body.set('knowledgeMapId', ready.value.mapId);
-      body.set('knowledgeNodeIds', ready.value.nodeId);
+      if (ready.value.nodeId !== '') {
+        body.set('knowledgeNodeIds', ready.value.nodeId);
+      }
       body.set('editorProblemKind', activeKind);
       body.set('structuredConfig', JSON.stringify({ main: ready.value.main }));
       const response = await postForm(`/problem/create/${problemKindToSlug(activeKind)}`, body, CREATE_FALLBACK);
@@ -468,13 +463,16 @@ function ObjectiveForm({
               />
             </FormField>
           ) : null}
-          <FormField label="知识点" htmlFor={knowledgeId} required hint={KNOWLEDGE_HINT}>
+          <FormField label="知识点" htmlFor={knowledgeId} hint={KNOWLEDGE_HINT}>
             <SimpleSelect
               id={knowledgeId}
               value={nodeId}
               onValueChange={setNodeId}
-              placeholder="选择知识点"
-              options={knowledgeOptions.map((option) => ({ value: option.id, label: option.label }))}
+              placeholder="暂不选择知识点（可选）"
+              options={[
+                { value: '', label: '暂不选择知识点' },
+                ...knowledgeOptions.map((option) => ({ value: option.id, label: option.label })),
+              ]}
             />
           </FormField>
         </div>

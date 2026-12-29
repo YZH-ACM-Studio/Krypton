@@ -34,7 +34,6 @@ const LOAD_MANAGED_CONTAINER_EXACT_PATHS = new Set([
     '/problem-contributions',
     '/api/problem',
     '/api/mindmap',
-    '/mindmap',
     '/discuss',
     '/teach',
     '/permits',
@@ -46,7 +45,6 @@ const LOAD_MANAGED_CONTAINER_PREFIXES = [
     '/problem-contributions/',
     '/api/problem/',
     '/api/mindmap/',
-    '/mindmap/',
     '/discuss/',
     '/teach/',
     '/teach-api/',
@@ -79,12 +77,12 @@ export function shouldSkipProblemAclPreload(rawPath: string | undefined): boolea
  * Opt-in gate for full-domain managed-container preloading.
  *
  * Only routes that directly read `user._managedContainerPids` via
- * `ProblemModel.canViewBy` (problem detail/bank, discussions, mindmap,
+ * `ProblemModel.canViewBy` (problem detail/bank, discussions, `/api/mindmap/*`,
  * teacher bank, permits) opt in to eager preloading. All other routes
  * (`/record`, `/contest`, `/announce`, `/ranking`, `/tasks`, `/collect`,
- * `/exam-mode`, `/user/*`, `/`, etc.) either never read `_managedContainerPids`
- * or resolve individual problems lazily through `getViewableAuthorized` /
- * `getListViewableAuthorized`.
+ * `/exam-mode`, `/mindmap`, `/admin/mindmap`, `/user/*`, `/`, etc.) either
+ * never read `_managedContainerPids` or resolve individual problems lazily
+ * through `getViewableAuthorized` / `getListViewableAuthorized`.
  */
 export function shouldSkipManagedContainerPreload(rawPath: string | undefined): boolean {
     if (!rawPath) return false;

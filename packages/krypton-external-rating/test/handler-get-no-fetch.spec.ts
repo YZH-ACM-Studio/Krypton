@@ -491,4 +491,34 @@ describe('krypton-external-rating GET inject never fetches', { concurrency: fals
         expect(historyFindFilters).to.deep.equal([]);
         expect(emptyHandler.response.body.externalRatingHistory).to.deep.equal({ codeforces: [], nowcoder: [] });
     });
+
+    it('returns early without querying or injecting externalRating fields on virtual account profiles', async () => {
+        const virtualUid = 500;
+        historyFindFilters.length = 0;
+
+        // Plain virtual udoc without .serialize(), flagged via isVirtualAccount
+        const byFlag = profileHandler(strangerUser());
+        byFlag.response.body = {
+            isVirtualAccount: true,
+            udoc: { _id: virtualUid, uname: '算法课程组', role: 'virtual', isVirtual: true },
+        };
+        await injectApi.injectUserProfileExternalRating(byFlag);
+        expect(historyFindFilters).to.deep.equal([]);
+        expect(byFlag.response.body).to.not.have.property('externalRating');
+        expect(byFlag.response.body).to.not.have.property('externalRatingBound');
+        expect(byFlag.response.body).to.not.have.property('externalRatingHistory');
+        expect(byFlag.response.body).to.not.have.property('viewerIsSelf');
+        expect(byFlag.response.body).to.not.have.property('viewerIsTeacher');
+
+        // Flagged via udoc.isVirtual alone
+        const byUdoc = profileHandler(strangerUser());
+        byUdoc.response.body = {
+            udoc: { _id: virtualUid, uname: '算法课程组', isVirtual: true },
+        };
+        await injectApi.injectUserProfileExternalRating(byUdoc);
+        expect(historyFindFilters).to.deep.equal([]);
+        expect(byUdoc.response.body).to.not.have.property('externalRating');
+        expect(byUdoc.response.body).to.not.have.property('externalRatingBound');
+        expect(byUdoc.response.body).to.not.have.property('externalRatingHistory');
+    });
 });

@@ -52,6 +52,7 @@ interface FakeUser {
     priv: number;
     role: string;
     parentSchoolId?: ObjectId[];
+    isVirtual?: boolean;
 }
 
 interface FakeStudent {
@@ -436,10 +437,11 @@ before(async () => {
                         const pattern = typeof expr === 'object' && expr !== null ? String(expr.$regex ?? '') : '';
                         const flags = typeof expr === 'object' && expr !== null && typeof expr.$options === 'string' ? expr.$options : '';
                         const re = new RegExp(pattern, flags);
+                        const excludeVirtual = query?.isVirtual?.$ne === true;
                         return Array.from(usersById.values())
-                            .filter((u) => re.test(u.uname.toLowerCase()))
+                            .filter((u) => re.test(u.uname.toLowerCase()) && (!excludeVirtual || u.isVirtual !== true))
                             .slice(0, lim)
-                            .map((u) => ({ _id: u._id }));
+                            .map((u) => ({ _id: u._id, ...(u.isVirtual ? { isVirtual: true } : {}) }));
                     },
                 };
                 return chain;
@@ -1962,8 +1964,17 @@ describe('PLG-03 & PLG-04: student search performance & fail-fast static imports
         await withDir(() => searchRoot.get({ domainId }, tid, 'UNBOUND', 20));
         assert.deepEqual(searchRoot.response.body.results.map((r: any) => r.uid), [106]);
         assert.equal(userSearchCalls.collFindQueries.length, 1);
-        assert.deepEqual(userSearchCalls.collFindQueries[0], { unameLower: { $regex: 'unbound' } });
+        assert.deepEqual(userSearchCalls.collFindQueries[0], { unameLower: { $regex: 'unbound' }, isVirtual: { $ne: true } });
         assert.equal(Object.hasOwn(userSearchCalls.collFindQueries[0].unameLower, '$options'), false);
+
+        // 2b. Virtual accounts matching substring do not crowd out real students under .limit(cap)
+        usersById.set(501, { _id: 501, uname: 'x_crowd_v1', priv: 0, role: 'guest', isVirtual: true });
+        usersById.set(502, { _id: 502, uname: 'x_crowd_v2', priv: 0, role: 'guest', isVirtual: true });
+        usersById.set(503, { _id: 503, uname: 'x_crowd_real', priv: PRIV.PRIV_USER_PROFILE, role: 'default' });
+        userSearchCalls = { getById: 0, getByUname: 0, getPrefixList: 0, collFindQueries: [] };
+        await withDir(() => searchRoot.get({ domainId }, tid, 'crowd', 2));
+        assert.deepEqual(searchRoot.response.body.results.map((r: any) => r.uid), [503]);
+        assert.deepEqual(userSearchCalls.collFindQueries[0], { unameLower: { $regex: 'crowd' }, isVirtual: { $ne: true } });
 
         // 3. System admin skips substring coll.find when prefix matches already fill cap
         usersById.set(301, { _id: 301, uname: 'pref_one', priv: PRIV.PRIV_USER_PROFILE, role: 'default' });

@@ -430,7 +430,7 @@ beforeEach(() => {
     });
     installAclLoader();
     (global as any).Hydro.model.mindmap = {
-        async getPublicSnapshot(mapIdInput: unknown, options: { actor?: unknown } = {}) {
+        async getPublicMindmapSnapshot(mapIdInput: unknown, options: { actor?: unknown } = {}) {
             const mapId = String(mapIdInput || '');
             calls.mindmapLists.push({ mapId, options });
             const matchedMap = mindmapMaps.find((map) => map.id === mapId && map.visibility === 'public');
@@ -439,11 +439,15 @@ beforeEach(() => {
             return {
                 config: {
                     _id: matchedMap.id,
+                    kind: 'public',
                     title: matchedMap.title,
-                    visibility: matchedMap.visibility,
+                    publicVisibility: 'public',
                 },
                 nodes: mindmapDocs.filter((node) => !mapId || String(node.mapId) === mapId),
             };
+        },
+        async hasPublishedPublicMindmapNode(ids: unknown) {
+            return Array.isArray(ids) && ids.length > 0;
         },
     };
 });
@@ -700,7 +704,7 @@ describe('auto tagger read context', () => {
 
         expect(handler.response.body).to.deep.equal({
             domainId: 'system',
-            knowledgeMap: { id: MAP_A, title: '算法', visibility: 'public' },
+            knowledgeMap: { id: MAP_A, title: '算法', visibility: 'public', publicVisibility: 'public' },
             nodes: [
                 { id: ROOT_A, mapId: MAP_A, parentId: null, topic: '算法', tags: [] },
                 { id: NODE_A, mapId: MAP_A, parentId: ROOT_A, topic: '数学', tags: ['共享标签'] },

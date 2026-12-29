@@ -425,25 +425,40 @@ describe('perf-055: mindmap memoization, stable collapse/expand sets, and in-pla
     expect(spies.fitViewCalls).toBe(fitCallsAfterMount);
   });
 
-  it('memoizes readPublicMindmapPage in MindmapPage so selecting nodes does not trigger ELK re-layout', async () => {
+  function samplePublicMap() {
+    return {
+      _id: 'map-1',
+      kind: 'public' as const,
+      title: '算法导图',
+      rootNodeId: 'root',
+      layoutDirection: 'RIGHT' as const,
+      order: 1,
+      publicVisibility: 'public' as const,
+      ownerUid: null,
+      createdAt: VERSION,
+      updatedAt: VERSION,
+    };
+  }
+
+  it('memoizes readPublicMindmapPageData in MindmapPage so selecting nodes does not trigger ELK re-layout', async () => {
     setMatchMedia(true);
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ problems: [] })));
-    let coursesReads = 0;
-    const rawCourses = [{ id: 'c1', title: '算法', order: 1, visibility: 'public', ownerUids: [], mine: false, canEdit: false }];
+    let mapsReads = 0;
+    const activeMap = samplePublicMap();
+    const rawMaps = [activeMap];
     const pageData: Record<string, unknown> = {
-      config: sampleConfig(),
-      course: 'c1',
+      activeMap,
       nodes: [
-        makeMindNode('root', null, 0, '知识图谱'),
-        makeMindNode('c1', 'root', 1, '算法'),
-        makeMindNode('n1', 'c1', 1, '最短路'),
+        makeMindNode('root', null, 0, '算法导图'),
+        makeMindNode('n1', 'root', 1, '最短路'),
       ],
+      virtualAccountOptions: [],
     };
-    Object.defineProperty(pageData, 'courses', {
+    Object.defineProperty(pageData, 'maps', {
       enumerable: true,
       get: () => {
-        coursesReads += 1;
-        return rawCourses;
+        mapsReads += 1;
+        return rawMaps;
       },
     });
 
@@ -457,7 +472,7 @@ describe('perf-055: mindmap memoization, stable collapse/expand sets, and in-pla
       expect(document.querySelector('.react-flow__node[data-id="n1"]')).not.toBeNull();
     });
     const layoutAfterMount = spies.layoutCalls;
-    const readsAfterMount = coursesReads;
+    const readsAfterMount = mapsReads;
 
     fireEvent.click(document.querySelector('.react-flow__node[data-id="n1"]')!);
     await waitFor(() => {
@@ -466,19 +481,22 @@ describe('perf-055: mindmap memoization, stable collapse/expand sets, and in-pla
     fireEvent.change(screen.getAllByPlaceholderText('搜索题号或标题')[0], { target: { value: 'P1' } });
 
     expect(spies.layoutCalls).toBe(layoutAfterMount);
-    expect(coursesReads).toBe(readsAfterMount);
+    expect(mapsReads).toBe(readsAfterMount);
   });
 
   it('lazily initializes AdminMindmapPage snapshot and avoids ELK re-layout on already-expanded selection', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ problems: [] })));
     let nodesReads = 0;
+    const activeMap = samplePublicMap();
     const rawNodes = [
-      makeMindNode('root', null, 0, '知识图谱'),
-      makeMindNode('c1', 'root', 1, '算法', { courseVisibility: 'public', ownerUids: [] }),
+      makeMindNode('root', null, 0, '算法导图'),
+      makeMindNode('c1', 'root', 1, '动态规划'),
     ];
     const pageData: Record<string, unknown> = {
-      config: sampleConfig(),
+      maps: [activeMap],
+      activeMap,
       referenceCounts: {},
+      virtualAccountOptions: [],
     };
     Object.defineProperty(pageData, 'nodes', {
       enumerable: true,
@@ -501,7 +519,7 @@ describe('perf-055: mindmap memoization, stable collapse/expand sets, and in-pla
     const readsAfterMount = nodesReads;
     expect(layoutAfterMount).toBe(1);
 
-    fireEvent.change(screen.getByRole('textbox', { name: '导图名称' }), { target: { value: '知识图谱 2' } });
+    fireEvent.change(screen.getByRole('textbox', { name: '名称' }), { target: { value: '算法导图 2' } });
     fireEvent.click(document.querySelector('.react-flow__node[data-id="c1"]')!);
 
     expect(nodesReads).toBe(readsAfterMount);

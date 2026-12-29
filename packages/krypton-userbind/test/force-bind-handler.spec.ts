@@ -168,6 +168,9 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
         const framework = require('@hydrooj/framework');
 
         let boundStudent: Record<string, unknown> | null = null;
+        let findStudentCalls = 0;
+        let addSchoolStaffCalls = 0;
+        const usersById = new Map<number, Record<string, unknown>>();
         let pendingCountCalls = 0;
         let bindByRosterOrQueueOutcome: Record<string, unknown> = {
             kind: 'bound',
@@ -202,7 +205,9 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
             PRIV,
             PERM: {},
             ObjectId,
-            UserModel: {},
+            UserModel: {
+                getById: async (_d: string, uid: number) => usersById.get(uid) ?? null,
+            },
             OplogModel: { log: async () => new ObjectId() },
             SystemModel: {},
         };
@@ -216,7 +221,14 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
         };
 
         const mockModel = {
-            findStudentByUserId: async () => boundStudent,
+            findStudentByUserId: async () => {
+                findStudentCalls += 1;
+                return boundStudent;
+            },
+            getSchool: async () => null,
+            addSchoolStaff: async () => {
+                addSchoolStaffCalls += 1;
+            },
             bindByRosterOrQueue: async () => bindByRosterOrQueueOutcome,
         };
 
@@ -378,6 +390,72 @@ describe('force-bind handler before-prepare pre-gating (F29)', () => {
             await afterHook(adminAfter);
             expect(pendingCountCalls).to.equal(1);
             expect(adminAfter.response.body.pendingBindingRequests).to.equal(3);
+
+            // 8) handler/after/UserDetail#get returns early on virtual accounts without calling udoc.serialize() or userbind
+            const userDetailAfter = hooks.get('handler/after/UserDetail#get')!;
+            expect(userDetailAfter).to.be.a('function');
+            findStudentCalls = 0;
+            const virtualDetailByFlag: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE },
+                response: {
+                    body: {
+                        isVirtualAccount: true,
+                        udoc: { _id: 500, uname: '算法课程组', role: 'virtual', isVirtual: true },
+                    },
+                },
+            };
+            await userDetailAfter(virtualDetailByFlag);
+            expect(findStudentCalls).to.equal(0);
+            expect(virtualDetailByFlag.response.body).to.not.have.property('studentBinding');
+
+            const virtualDetailByUdoc: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE },
+                response: {
+                    body: {
+                        udoc: { _id: 500, uname: '算法课程组', isVirtual: true },
+                    },
+                },
+            };
+            await userDetailAfter(virtualDetailByUdoc);
+            expect(findStudentCalls).to.equal(0);
+            expect(virtualDetailByUdoc.response.body).to.not.have.property('studentBinding');
+
+            // Regular user still runs udoc.serialize(h) and attaches studentBinding
+            const regularDetail: any = {
+                args: { domainId: 'system' },
+                domain: { _id: 'system' },
+                user: { _id: 100, hasPriv: (p: number) => p === PRIV.PRIV_USER_PROFILE },
+                response: {
+                    body: {
+                        udoc: {
+                            _id: 100,
+                            serialize: () => ({ _id: 100, uname: 'alice', studentId: 'legacy-leak' }),
+                        },
+                    },
+                },
+            };
+            await userDetailAfter(regularDetail);
+            expect(findStudentCalls).to.equal(1);
+            expect(regularDetail.response.body.udoc).to.deep.equal({ _id: 100, uname: 'alice' });
+            expect(regularDetail.response.body.studentBinding).to.be.an('object');
+
+            // 9) AdminSchoolDetailHandler.postAddStaff rejects virtual accounts fail-closed
+            const AdminSchoolDetailHandler = byName.get('admin_userbind_school_detail')!.cls;
+            usersById.set(500, { _id: 500, uname: '算法课程组', isVirtual: true, _udoc: { isVirtual: true } });
+            const schoolDetail = new AdminSchoolDetailHandler();
+            schoolDetail.user = { _id: 2, hasPriv: (p: number) => p === PRIV.PRIV_EDIT_SYSTEM };
+            let addStaffErr: unknown = null;
+            try {
+                await schoolDetail.postAddStaff({ domainId: 'system' }, schoolId, 500);
+            } catch (error) {
+                addStaffErr = error;
+            }
+            expect((addStaffErr as { name?: string })?.name).to.equal('ValidationError');
+            expect(addSchoolStaffCalls).to.equal(0);
         } finally {
             (global as any).Hydro = previousHydro;
         }

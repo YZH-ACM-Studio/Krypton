@@ -22,6 +22,7 @@ import {
     ManagedProblemMetadataConflictError,
     NotFoundError,
     PermissionError,
+    PrivilegeError,
     ProblemIsReferencedError,
     ProblemContributionConflictError,
     ProblemDataActiveContainerError,
@@ -72,7 +73,7 @@ import bus, { parallelAllSettled } from '../service/bus';
 import db from '../service/db';
 import { ArrayKeys, MaybeArray, NumberKeys, Projection } from '../typeutils';
 import { buildProjection } from '../utils';
-import { PERM, STATUS } from './builtin';
+import { PERM, PRIV, STATUS } from './builtin';
 import {
     assertCodeEvaluationFileMutation,
     assertCodeEvaluationLifecyclePatch,
@@ -192,12 +193,11 @@ import { langs } from './setting';
 import SystemModel from './system';
 import UserModel from './user';
 import {
-    getVirtualAttributionById,
-    parseVirtualAttributionId,
-    requireAssignableVirtualAttribution,
-    toVirtualAttributionDisplay,
-    type VirtualAttributionDisplay,
-} from './virtual-attribution';
+    assertProblemHasPublishedPublicMindmapNode,
+    hasProblemPublishedPublicMindmapNode,
+    isProblemInSchoolBankDoc,
+} from '../lib/teach-fields';
+import type { VirtualAccountSummary } from './virtual-account';
 
 export interface ProblemDoc extends Document {}
 export type Field = keyof ProblemDoc;
@@ -973,7 +973,6 @@ interface ProblemImportOptions {
     actorUser: ProblemAclUser;
     keepOriginalAuthor?: boolean;
     delSource?: boolean;
-    knowledgeMapId?: unknown;
 }
 
 interface ProblemCreateOptions {
@@ -995,7 +994,7 @@ interface ProblemCreateOptions {
 }
 
 interface TrustedProgrammingCreateOptions {
-    knowledgeMapId: NonNullable<ProblemDoc['knowledgeMapId']>;
+    knowledgeMapId?: ProblemDoc['knowledgeMapId'];
     knowledgeNodeIds?: ProblemDoc['knowledgeNodeIds'];
     difficulty?: number;
 }
@@ -1018,9 +1017,7 @@ export class ProblemModel {
 
     static resolveProgrammingKnowledgeMap(knowledgeMapId?: unknown) {
         return materializeKnowledgeMindmapTags([], {
-            allowSolePublicMap: !knowledgeMapId,
-            requireMap: true,
-            requirePublicMap: true,
+            required: false,
             knowledgeMapId,
         });
     }
@@ -1081,7 +1078,6 @@ export class ProblemModel {
         'origStat',
         'statementFormat',
         'programmingStatement',
-        'virtualAttributionId',
     ];
 
     /** Internal fields exposed only after the stable editor ACL read. */
@@ -1106,7 +1102,6 @@ export class ProblemModel {
         'knowledgeNodeIds',
         'managedAuthoring',
         'structureRevision',
-        'virtualAttributionId',
     ];
 
     static isProblemBankAdmin(user: ProblemAclUser) {
@@ -1171,18 +1166,6 @@ export class ProblemModel {
 
     static canEditProblemMetadata(user: ProblemAclUser, pdoc: ProblemDoc) {
         return canEditProblemMetadataAccess(user, pdoc);
-    }
-
-    /** Display attribution follows actual metadata maintenance eligibility (excluding temporary tag-only contributions). */
-    static canEditProblemVirtualAttribution(user: ProblemAclUser, pdoc: ProblemDoc): boolean {
-        if (!canEditProblemMetadataAccess(user, pdoc)) return false;
-        if (!user._tagContributionPids?.has(pdoc.docId)) return true;
-        const withoutTagContribution = Object.assign(
-            Object.create(Object.getPrototypeOf(user)),
-            user,
-            { _tagContributionPids: undefined },
-        ) as ProblemAclUser;
-        return canEditProblemMetadataAccess(withoutTagContribution, pdoc);
     }
 
     static canEditProblemData(user: ProblemAclUser, pdoc: ProblemDoc) {
@@ -1387,16 +1370,12 @@ export class ProblemModel {
         if (problemKind === 'programming') {
             const knowledge = await materializeKnowledgeMindmapTags(meta.knowledgeNodeIds ?? [], {
                 required: false,
-                requireMap: true,
-                allowSolePublicMap: !meta.knowledgeMapId,
-                requirePublicMap: true,
-                knowledgeMapId: meta.knowledgeMapId,
+                field: 'knowledgeNodeIds',
             });
-            args.knowledgeMapId = knowledge.mapId;
+            if (knowledge.mapId) args.knowledgeMapId = knowledge.mapId;
             if (meta.knowledgeNodeIds !== undefined) args.knowledgeNodeIds = knowledge.nodeIds;
         }
         if (problemKind !== 'programming') {
-            args.knowledgeMapId = meta.knowledgeMapId;
             args.knowledgeNodeIds = meta.knowledgeNodeIds ?? [];
             try {
                 args.config = (
@@ -1410,17 +1389,16 @@ export class ProblemModel {
                 logger.error('Structured problem create rejected domain=%s pid=%d kind=%s revision=1 error=%o', domainId, docId, problemKind, error);
                 throw error;
             }
+            // Newly created non-managed problems are always hidden and not in schoolBank,
+            // so `knowledgeNodeIds: []` is allowed (Q6 private authoring relaxation).
             await canonicalizeStructuredKnowledgePatch(
-                { problemKind, codeEvaluationStatus },
+                { problemKind, hidden: true, codeEvaluationStatus },
                 args,
                 {},
                 { domainId, pid: docId, actor: owner, operation: 'create' },
                 'request',
-                { requireKnowledgePair: true, allowEmptyKnowledgeNodes: codeEvaluationStatus === 'draft' },
+                { requireKnowledgePair: true, allowEmptyKnowledgeNodes: true },
             );
-            if (codeEvaluationStatus !== 'draft' && !args.knowledgeNodeIds?.length) {
-                throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`完成配置的题目必须选择至少一个知识节点`);
-            }
         }
         const managedProgrammingSnapshot =
             problemKind === 'programming' && programmingCreateAuthority === managedProgrammingCreateAuthority ? cloneDeep(args) : null;
@@ -1446,19 +1424,16 @@ export class ProblemModel {
         if (args.hidden !== true) throw new ValidationError('hidden', null, localizedErrorText`创建钩子不能公开尚未完成创建流程的题目`);
         assertCodeEvaluationStatusInvariant(problemKind, args.config, args.codeEvaluationStatus);
         await canonicalizeStructuredKnowledgePatch(
-            { problemKind, tag: originalCreateTags, authoringMode: args.authoringMode, codeEvaluationStatus },
+            { problemKind, hidden: true, tag: originalCreateTags, authoringMode: args.authoringMode, codeEvaluationStatus },
             args,
             {},
             { domainId, pid: docId, actor: owner, operation: 'create' },
             'after-hook',
             {
                 requireKnowledgePair: problemKind !== 'programming' || meta.knowledgeNodeIds !== undefined,
-                allowEmptyKnowledgeNodes: problemKind === 'programming' || codeEvaluationStatus === 'draft',
+                allowEmptyKnowledgeNodes: true,
             },
         );
-        if (problemKind !== 'programming' && codeEvaluationStatus !== 'draft' && !args.knowledgeNodeIds?.length) {
-            throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`完成配置的题目必须选择至少一个知识节点`);
-        }
         const result = await document.add(domainId, content, owner, document.TYPE_PROBLEM, docId, null, null, args, {
             onPrepared: (prepared) => hooks.onAllocated?.(docId, prepared._id),
         });
@@ -1890,6 +1865,7 @@ export class ProblemModel {
                     hidden: 1,
                     lockHidden: 1,
                     archivedAt: 1,
+                    knowledgeNodeIds: 1,
                     managedAuthoring: 1,
                     structureRevision: 1,
                     structureLockedAt: 1,
@@ -1936,6 +1912,18 @@ export class ProblemModel {
             );
             return null;
         }
+        const knowledgeNodeIds = resolveProblemKnowledgeNodeIds(pdoc, `problem ${input.domainId}/${input.docId}`);
+        const hasPublishedPublicNode = await hasProblemPublishedPublicMindmapNode(knowledgeNodeIds);
+        if (!hasPublishedPublicNode) {
+            logger.warn(
+                'Contest managed auto-reveal skipped missing published public mindmap node domain=%s contest=%s pid=%d nodeCount=%d stage=preflight result=missing-public-mindmap-node',
+                input.domainId,
+                contestId,
+                input.docId,
+                knowledgeNodeIds.length,
+            );
+            return null;
+        }
         assertStructureRevision(pdoc.structureRevision);
         const requestId = `contest-auto-unhide:${contestId}:${input.docId}:${pdoc.structureRevision}`;
         await OplogModel.add({
@@ -1966,7 +1954,8 @@ export class ProblemModel {
             { returnDocument: 'after' },
         )) as ProblemDoc | null;
         if (!revealed) throw new ProblemStructureConflictError(input.docId);
-        bus.emit('problem/edit', revealed, requestId, { hidden: true });
+        const revealPrevState: { hidden?: boolean; actor?: number } = { hidden: true, actor: 0 };
+        bus.emit('problem/edit', revealed, requestId, revealPrevState);
         await OplogModel.add({
             type: 'problem.managed.contest-unhide',
             domainId: input.domainId,
@@ -2280,9 +2269,6 @@ export class ProblemModel {
                         );
                         const knowledge = await materializeKnowledgeMindmapTags(current.managedAuthoring.selectedMindmapNodeIds, {
                             required: false,
-                            requireMap: true,
-                            requirePublicMap: true,
-                            knowledgeMapId: current.knowledgeMapId,
                             field: 'knowledgeNodeIds',
                         });
                         const sourceTags = deriveManagedSourceTags(allocation.sourceMeta, await listManagedSourceTemplates(input.domainId));
@@ -2314,10 +2300,10 @@ export class ProblemModel {
                                     pidNamespaceId: allocation.namespaceId,
                                     sourceMeta: allocation.sourceMeta,
                                     tag: tags,
-                                    knowledgeMapId: knowledge.mapId,
                                     knowledgeNodeIds: knowledge.nodeIds,
                                     'managedAuthoring.selectedMindmapNodeIds': knowledge.nodeIds,
                                 },
+                                $unset: { knowledgeMapId: '' },
                                 $inc: { structureRevision: 1 },
                             },
                             { returnDocument: 'after' },
@@ -2348,7 +2334,8 @@ export class ProblemModel {
                             allocation.namespaceId,
                             claim.requestId,
                         );
-                        bus.emit('problem/edit', updated, claim.requestId, { hidden: true });
+                        const correctionPrevState: { hidden?: boolean; actor?: number } = { hidden: true, actor: claim.actor };
+                        bus.emit('problem/edit', updated, claim.requestId, correctionPrevState);
                         return updated;
                     } catch (error) {
                         const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -2562,7 +2549,15 @@ export class ProblemModel {
                                       },
                                   }
                                 : pdoc;
-                        prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc, input.user);
+                        prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc, input.user, {
+                            requirePublished: input.finalHidden !== true,
+                        });
+                        if (input.finalHidden !== true) {
+                            await assertProblemHasPublishedPublicMindmapNode(prepared.selectedMindmapNodeIds, {
+                                docId: input.docId,
+                                pid: pdoc.pid,
+                            });
+                        }
                     } catch (error) {
                         const validation = managedValidationContext(pdoc.sourceMeta, pdoc.managedAuthoring?.pendingTrainingPlacement);
                         logger.warn(
@@ -2729,7 +2724,8 @@ export class ProblemModel {
         const context = finalization as NonNullable<typeof finalization>;
         const verifierCleanupRequestId = `${context.requestId}:clear-verifiers`;
         try {
-            await parallelAllSettled('problem/edit', published, context.requestId);
+            const publishPrevState: { hidden?: boolean; actor?: number } = { hidden: true, actor: input.actor };
+            await parallelAllSettled('problem/edit', published, context.requestId, publishPrevState);
         } catch (error) {
             incompleteStages.push('edit-observers');
             logger.error(
@@ -2874,9 +2870,8 @@ export class ProblemModel {
         content: string,
         owner: number,
         tag: string[] = [],
-        options: TrustedProgrammingCreateOptions,
+        options: TrustedProgrammingCreateOptions = {},
     ) {
-        if (!options.knowledgeMapId) throw new ValidationError('knowledgeMapId');
         return ProblemModel.add(
             domainId,
             pid,
@@ -2886,7 +2881,7 @@ export class ProblemModel {
             tag,
             {
                 problemKind: 'programming',
-                knowledgeMapId: options.knowledgeMapId,
+                ...(options.knowledgeMapId ? { knowledgeMapId: options.knowledgeMapId } : {}),
                 ...(options.knowledgeNodeIds !== undefined ? { knowledgeNodeIds: options.knowledgeNodeIds } : {}),
                 ...(options.difficulty ? { difficulty: options.difficulty } : {}),
             },
@@ -2897,13 +2892,7 @@ export class ProblemModel {
 
     /** Fixed bootstrap-only exception for a fresh system domain. */
     static async createBuiltinWelcomeProblem(content: string) {
-        const knowledge = await materializeKnowledgeMindmapTags([], {
-            allowSolePublicMap: true,
-            requireMap: true,
-            requirePublicMap: true,
-        });
         return ProblemModel.addTrustedProgrammingProblem('system', 'P1000', 'A+B Problem', content, 1, ['系统测试'], {
-            knowledgeMapId: knowledge.mapId,
             knowledgeNodeIds: [],
         });
     }
@@ -2950,7 +2939,7 @@ export class ProblemModel {
         domainId: string;
         pid: number;
         user: ProblemAclUser;
-        targetKnowledgeMapId: unknown;
+        targetKnowledgeMapId?: unknown;
         selectedNodeIds: unknown;
         previewFingerprint: string;
     }) {
@@ -2983,6 +2972,7 @@ export class ProblemModel {
                             knowledgeMapId: 1,
                             knowledgeNodeIds: 1,
                             hidden: 1,
+                            schoolBank: 1,
                             structureRevision: 1,
                             structureLockedAt: 1,
                             archivedAt: 1,
@@ -2992,6 +2982,8 @@ export class ProblemModel {
                 if (!current) throw new Error(`problem write claim ownership lost before tag normalization: ${claim.requestId}`);
                 const problemKind = current.problemKind === undefined ? 'programming' : parseProblemKind(current.problemKind);
                 if (current.archivedAt) throw new ValidationError('archivedAt', null, localizedErrorText`已归档题目不能修改标签`);
+                const requiresPublishedPublicNode = current.hidden !== true || isProblemInSchoolBankDoc(current);
+                const allowEmpty = !requiresPublishedPublicNode && current.authoringMode !== 'managed';
                 const preview = await previewProgrammingTagNormalization({
                     domainId: input.domainId,
                     docId: input.pid,
@@ -3003,7 +2995,16 @@ export class ProblemModel {
                     targetKnowledgeMapId: input.targetKnowledgeMapId,
                     selectedNodeIds: input.selectedNodeIds,
                     actor: input.user,
+                    allowEmpty,
+                    requirePublished: requiresPublishedPublicNode,
                 });
+                if (requiresPublishedPublicNode) {
+                    await assertProblemHasPublishedPublicMindmapNode(preview.selectedNodeIds, {
+                        docId: input.pid,
+                        pid: current.pid,
+                        message: localizedErrorText`已公开或已共享到学校题库的题目至少需要保留 1 个已发布公共知识导图节点`,
+                    });
+                }
                 if (preview.fingerprint !== input.previewFingerprint) {
                     logger.warn(
                         'Programming tag normalization rejected domain=%s pid=%s docId=%d actor=%d stage=confirm result=stale-preview oldTagCount=%d sourceTagCount=%d selectedNodeCount=%d addedTagCount=%d removedTagCount=%d revision=%s',
@@ -3022,11 +3023,10 @@ export class ProblemModel {
                 }
                 const tagPatch: Record<string, unknown> = {
                     tag: preview.nextTags,
-                    knowledgeMapId: preview.knowledgeMapId,
                     knowledgeNodeIds: preview.selectedNodeIds,
                     ...(current.authoringMode === 'managed' ? { 'managedAuthoring.selectedMindmapNodeIds': preview.selectedNodeIds } : {}),
                 };
-                const result = await commitProblemWriteClaimUpdate(claim, tagPatch as Partial<ProblemDoc>, {}, 'tag', {
+                const result = await commitProblemWriteClaimUpdate(claim, tagPatch as Partial<ProblemDoc>, { knowledgeMapId: '' }, 'tag', {
                     expectedTag: current.tag || [],
                 });
                 if (!result) throw new ProblemTagConflictError(input.pid);
@@ -3052,12 +3052,13 @@ export class ProblemModel {
                     operator: input.user._id,
                     problemId: input.pid,
                     requestId: claim.requestId,
-                    knowledgeMapId: preview.knowledgeMapId,
+                    knowledgeMapIds: (preview.knowledgeMapIds || []).map((id) => id.toHexString()),
                     selectedNodeIds: preview.selectedNodeIds,
                     result: 'success',
                     time: new Date(),
                 } as any);
-                bus.emit('problem/edit', result, claim.requestId, { hidden: current.hidden });
+                const tagPrevState: { hidden?: boolean; actor?: number } = { hidden: current.hidden, actor: claim.actor };
+                bus.emit('problem/edit', result, claim.requestId, tagPrevState);
                 return { pdoc: result, preview };
             },
             { capability: 'tag' },
@@ -3065,31 +3066,74 @@ export class ProblemModel {
     }
 
     /**
-     * Attach or clear the optional non-login display attribution on a problem.
-     * Preserves owner, maintainer, permits, contributions, pidNamespaceId, sourceMeta, and content untouched.
+     * Transfer problem ownership (`pdoc.owner`) to an assignable virtual account
+     * or back to a valid active real account. Strictly `PRIV_EDIT_SYSTEM` only.
+     * For managed problems (`authoringMode: 'managed'`), preserves `problem.permits(role='author')`.
      */
-    static async setVirtualAttribution(input: {
-        domainId: string;
-        pid: number;
-        user: ProblemAclUser;
-        virtualAttributionId: unknown;
-        expectedVirtualAttributionId?: unknown;
-        expectedStructureRevision?: number;
-    }): Promise<{ pdoc: ProblemDoc; virtualAttribution: VirtualAttributionDisplay | null }> {
-        const nextId = parseVirtualAttributionId(input.virtualAttributionId);
-        const hasExpectedAttr = input.expectedVirtualAttributionId !== undefined;
-        const expectedAttrId = hasExpectedAttr ? parseVirtualAttributionId(input.expectedVirtualAttributionId, 'expectedVirtualAttributionId') : null;
+    static async setVirtualOwner(
+        domainId: string,
+        docId: number,
+        input: {
+            targetUid: number | string;
+            actor: ProblemAclUser;
+            expectedRevision?: number;
+        },
+    ): Promise<{
+        pdoc: ProblemDoc;
+        owner: number;
+        ownerName: string;
+        virtualOwner: VirtualAccountSummary | null;
+        structureRevision: number | null;
+    }> {
+        if (!input?.actor || !input.actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+            throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
+        }
+        const rawTargetUid =
+            typeof input.targetUid === 'string' && /^[1-9]\d*$/.test(input.targetUid.trim())
+                ? Number(input.targetUid.trim())
+                : input.targetUid;
+        if (typeof rawTargetUid !== 'number' || !Number.isSafeInteger(rawTargetUid) || rawTargetUid < 2) {
+            throw new ValidationError('targetUid', null, localizedErrorText`目标归属账号 UID 无效`);
+        }
+        if (input.expectedRevision !== undefined) {
+            assertStructureRevision(input.expectedRevision);
+        }
+
+        const virtualAccountModel =
+            ((global as any).Hydro?.model?.virtualAccount as typeof import('./virtual-account').default | undefined) ||
+            (require('./virtual-account') as typeof import('./virtual-account')).default;
+        const targetUser = (await db.collection('user').findOne(
+            { _id: rawTargetUid },
+            { projection: { _id: 1, uname: 1, priv: 1, isVirtual: 1, virtualDisabledAt: 1, bio: 1, isTemporary: 1 } },
+        )) as { _id: number; uname?: string; priv?: number; isVirtual?: boolean; isTemporary?: boolean } | null;
+        if (!targetUser) {
+            throw new ValidationError('targetUid', null, localizedErrorText`目标归属账号不存在`);
+        }
+        let virtualOwner: VirtualAccountSummary | null = null;
+        if (virtualAccountModel.isVirtualAccountDoc(targetUser)) {
+            const view = await virtualAccountModel.requireAssignableVirtualAccount(rawTargetUid, 'targetUid');
+            virtualOwner = virtualAccountModel.toVirtualAccountSummary(view);
+        } else {
+            if (targetUser.isTemporary === true) {
+                throw new ValidationError('targetUid', null, localizedErrorText`临时考试账号不能作为题目归属账号`);
+            }
+            const priv = typeof targetUser.priv === 'number' ? targetUser.priv : 0;
+            if ((priv & PRIV.PRIV_USER_PROFILE) === 0) {
+                throw new ValidationError('targetUid', null, localizedErrorText`目标真实账号不可用或已被禁用`);
+            }
+        }
+
         return await ProblemModel.withAuthorizedWriteClaim(
-            input.domainId,
-            input.pid,
-            input.user,
-            'virtual-attribution-set',
+            domainId,
+            docId,
+            input.actor,
+            'problem-virtual-owner',
             async (claim) => {
                 const current = await document.coll.findOne(
                     {
-                        domainId: input.domainId,
+                        domainId,
                         docType: document.TYPE_PROBLEM,
-                        docId: input.pid,
+                        docId,
                         'aclWriteClaim.requestId': claim.requestId,
                         'aclWriteClaim.actor': claim.actor,
                         'aclWriteClaim.operation': claim.operation,
@@ -3102,98 +3146,82 @@ export class ProblemModel {
                             docId: 1,
                             pid: 1,
                             owner: 1,
-                            maintainer: 1,
-                            authoringMode: 1,
                             hidden: 1,
-                            pidNamespaceId: 1,
-                            managedAuthoring: 1,
+                            authoringMode: 1,
                             archivedAt: 1,
                             structureRevision: 1,
-                            virtualAttributionId: 1,
                         },
                     },
                 );
-                if (!current) throw new Error(`problem write claim ownership lost before virtual attribution write: ${claim.requestId}`);
-                if (!ProblemModel.canEditProblemVirtualAttribution(input.user, current as ProblemDoc)) {
-                    throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
-                }
+                if (!current) throw new Error(`problem write claim ownership lost before virtual-owner transfer: ${claim.requestId}`);
                 if (current.archivedAt) {
-                    throw new ValidationError('archivedAt', null, localizedErrorText`已归档题目不能修改展示署名`);
+                    throw new ValidationError('archivedAt', null, localizedErrorText`已归档题目不能转移归属`);
                 }
-                if (input.expectedStructureRevision !== undefined && current.structureRevision !== input.expectedStructureRevision) {
-                    throw new ProblemStructureConflictError(input.pid);
-                }
-                const currentId = current.virtualAttributionId instanceof ObjectId ? current.virtualAttributionId : null;
-                if (hasExpectedAttr) {
-                    const expectedHex = expectedAttrId ? expectedAttrId.toHexString() : null;
-                    const actualHex = currentId ? currentId.toHexString() : null;
-                    if (expectedHex !== actualHex) {
-                        throw new ValidationError(
-                            'expectedVirtualAttributionId',
-                            null,
-                            localizedErrorText`题目展示署名已被其他操作修改，请刷新后重试`,
-                        );
+                const hasNumericRevision = typeof current.structureRevision === 'number' && Number.isSafeInteger(current.structureRevision);
+                if (hasNumericRevision) {
+                    if (input.expectedRevision === undefined) {
+                        throw new ValidationError('expectedRevision', null, localizedErrorText`缺少题目版本号，请刷新页面后重试`);
                     }
+                    if (current.structureRevision !== input.expectedRevision) {
+                        throw new ProblemStructureConflictError(docId);
+                    }
+                } else if (input.expectedRevision !== undefined) {
+                    throw new ProblemStructureConflictError(docId);
                 }
-                const unchanged =
-                    (currentId === null && nextId === null) ||
-                    (currentId !== null && nextId !== null && currentId.equals(nextId));
-                if (unchanged) {
-                    const resolved = currentId ? await getVirtualAttributionById(currentId) : null;
-                    return {
-                        pdoc: current as ProblemDoc,
-                        virtualAttribution: resolved ? toVirtualAttributionDisplay(resolved) : null,
-                    };
-                }
-                let resolvedDisplay: VirtualAttributionDisplay | null = null;
-                if (nextId) {
-                    const assignable = await requireAssignableVirtualAttribution(nextId);
-                    resolvedDisplay = toVirtualAttributionDisplay(assignable);
-                }
+
                 const filter: Record<string, unknown> = {
-                    domainId: input.domainId,
+                    domainId,
                     docType: document.TYPE_PROBLEM,
-                    docId: input.pid,
+                    docId,
+                    owner: current.owner,
+                    archivedAt: { $exists: false },
                     'aclWriteClaim.requestId': claim.requestId,
                     'aclWriteClaim.actor': claim.actor,
                     'aclWriteClaim.operation': claim.operation,
                     'aclWriteClaim.capability': claim.capability,
                     'aclWriteClaim.state': 'active',
-                    archivedAt: { $exists: false },
-                    ...(currentId ? { virtualAttributionId: currentId } : { virtualAttributionId: { $exists: false } }),
-                    ...(input.expectedStructureRevision !== undefined ? { structureRevision: input.expectedStructureRevision } : {}),
+                    ...(hasNumericRevision
+                        ? { structureRevision: input.expectedRevision }
+                        : { structureRevision: { $exists: false } }),
                 };
-                const update = nextId ? { $set: { virtualAttributionId: nextId } } : { $unset: { virtualAttributionId: '' as const } };
+                const update: Record<string, unknown> = {
+                    $set: { owner: rawTargetUid },
+                    ...(hasNumericRevision ? { $inc: { structureRevision: 1 } } : {}),
+                };
                 const updated = await document.coll.findOneAndUpdate(filter, update, { returnDocument: 'after' });
-                if (!updated) {
-                    throw new ValidationError(
-                        'expectedVirtualAttributionId',
-                        null,
-                        localizedErrorText`题目展示署名已被其他操作修改，请刷新后重试`,
-                    );
-                }
+                if (!updated) throw new ProblemStructureConflictError(docId);
+
                 await OplogModel.add({
-                    type: 'problem.virtual-attribution.set',
-                    domainId: input.domainId,
-                    operator: input.user._id,
-                    problemId: input.pid,
+                    type: 'problem.virtual_owner',
+                    domainId,
+                    operator: input.actor._id,
+                    problemId: docId,
                     requestId: claim.requestId,
-                    before: currentId ? currentId.toHexString() : null,
-                    after: nextId ? nextId.toHexString() : null,
+                    beforeOwner: current.owner,
+                    afterOwner: rawTargetUid,
+                    targetIsVirtual: Boolean(virtualOwner),
                     result: 'success',
                     time: new Date(),
                 } as any);
                 logger.info(
-                    'Problem virtual attribution updated domain=%s pid=%s docId=%d actor=%d before=%s after=%s result=success',
-                    input.domainId,
+                    'Problem virtual owner updated domain=%s pid=%s docId=%d actor=%d beforeOwner=%d afterOwner=%d targetIsVirtual=%s result=success',
+                    domainId,
                     current.pid || `P${current.docId}`,
                     current.docId,
-                    input.user._id,
-                    currentId ? currentId.toHexString() : 'none',
-                    nextId ? nextId.toHexString() : 'none',
+                    input.actor._id,
+                    current.owner,
+                    rawTargetUid,
+                    Boolean(virtualOwner),
                 );
-                bus.emit('problem/edit', updated, claim.requestId, { hidden: current.hidden });
-                return { pdoc: updated as ProblemDoc, virtualAttribution: resolvedDisplay };
+                const transferPrevState: { hidden?: boolean; actor?: number } = { hidden: current.hidden, actor: claim.actor };
+                bus.emit('problem/edit', updated, claim.requestId, transferPrevState);
+                return {
+                    pdoc: updated as ProblemDoc,
+                    owner: rawTargetUid,
+                    ownerName: String(targetUser.uname || `UID ${rawTargetUid}`),
+                    virtualOwner,
+                    structureRevision: typeof updated.structureRevision === 'number' ? updated.structureRevision : null,
+                };
             },
             { capability: 'metadata' },
         );
@@ -3344,6 +3372,8 @@ export class ProblemModel {
                         'programmingStatement',
                         'knowledgeMapId',
                         'knowledgeNodeIds',
+                        'hidden',
+                        'schoolBank',
                     ]),
                 ].map((field) => [field, 1]),
             );
@@ -3405,7 +3435,7 @@ export class ProblemModel {
             const effectiveSet = Object.fromEntries(
                 Object.entries(input.$set).filter(([field, value]) => !isEqual(before[field], value)),
             ) as Partial<ProblemDoc>;
-            const canonicalKnowledgeFields = ['tag', 'knowledgeMapId', 'knowledgeNodeIds'] as const;
+            const canonicalKnowledgeFields = ['tag', 'knowledgeNodeIds'] as const;
             const suppliesCanonicalKnowledge = canonicalKnowledgeFields.every((field) => Object.hasOwn(input.$set, field));
             const changesCanonicalKnowledge = canonicalKnowledgeFields.some((field) => !isEqual(before[field], input.$set[field]));
             if (suppliesCanonicalKnowledge && changesCanonicalKnowledge) {
@@ -3447,7 +3477,7 @@ export class ProblemModel {
         const problemKind = parseProblemKind(input.problemKind);
         const lifecycle = await document.coll.findOne(
             { domainId: input.domainId, docType: document.TYPE_PROBLEM, docId: input.pid },
-            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, problemKind: 1, codeEvaluationStatus: 1, config: 1, title: 1, pid: 1, hidden: 1, difficulty: 1, lockHidden: 1, tag: 1, knowledgeMapId: 1, knowledgeNodeIds: 1, pidNamespaceId: 1, managedAuthoring: 1 } },
+            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, problemKind: 1, codeEvaluationStatus: 1, config: 1, title: 1, pid: 1, hidden: 1, schoolBank: 1, difficulty: 1, lockHidden: 1, tag: 1, knowledgeMapId: 1, knowledgeNodeIds: 1, pidNamespaceId: 1, managedAuthoring: 1 } },
         );
         if (!lifecycle) throw new ProblemNotFoundError(input.domainId, input.pid);
         if (parseProblemKind(lifecycle.problemKind) !== problemKind) throw new ValidationError('problemKind');
@@ -3474,11 +3504,6 @@ export class ProblemModel {
             throw error;
         }
         const completing = input.completeCodeEvaluationDraft === true;
-        const editsKnowledge =
-            !!input.metadata && ['tag', 'knowledgeMapId', 'knowledgeNodeIds'].some((field) => Object.hasOwn(input.metadata!, field));
-        if (editsKnowledge && !input.metadata?.knowledgeNodeIds?.length) {
-            throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`完成配置或显式标签编辑必须选择至少一个知识节点`);
-        }
         const $set = {
             ...input.metadata,
             content: input.content,
@@ -3538,15 +3563,6 @@ export class ProblemModel {
                     assertCodeEvaluationStatusInvariant(problemKind, nextConfig, before.codeEvaluationStatus);
                     if (before.codeEvaluationStatus === 'draft') {
                         if (completing) {
-                            const effectiveKnowledgeMapId = input.metadata?.knowledgeMapId ?? before.knowledgeMapId;
-                            const effectiveKnowledgeNodeIds = input.metadata?.knowledgeNodeIds ?? before.knowledgeNodeIds;
-                            if (!effectiveKnowledgeMapId || !effectiveKnowledgeNodeIds?.length) {
-                                throw new ValidationError(
-                                    'knowledgeNodeIds',
-                                    null,
-                                    localizedErrorText`完成配置或显式标签编辑必须选择至少一个知识节点`,
-                                );
-                            }
                             assertProblemReadyForUseWithTrace(
                                 {
                                     ...before,
@@ -3714,7 +3730,8 @@ export class ProblemModel {
                 });
                 if (!result) throw new ProblemStructureConflictError(input.pid);
                 await syncUnstartedSetRawMaxForProblem(input.domainId, input.pid);
-                bus.emit('problem/edit', result, claim.requestId, { hidden: before.hidden });
+                const casesPrevState: { hidden?: boolean; actor?: number } = { hidden: before.hidden, actor: claim.actor };
+                bus.emit('problem/edit', result, claim.requestId, casesPrevState);
                 await OplogModel.add({
                     type: 'problem.structure.cases.save',
                     domainId: input.domainId,
@@ -3745,13 +3762,9 @@ export class ProblemModel {
     }): Promise<ProblemDoc> {
         const problemKind = parseProblemKind(input.problemKind);
         if (problemKind === 'programming') throw new ValidationError('problemKind');
-        const editsKnowledge = ['tag', 'knowledgeMapId', 'knowledgeNodeIds'].some((field) => Object.hasOwn(input.metadata, field));
-        if (editsKnowledge && !input.metadata.knowledgeNodeIds?.length) {
-            throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`显式标签编辑必须选择至少一个知识节点`);
-        }
         const preliminary = await document.coll.findOne(
             { domainId: input.domainId, docType: document.TYPE_PROBLEM, docId: input.pid },
-            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, hidden: 1, pidNamespaceId: 1, managedAuthoring: 1 } },
+            { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, hidden: 1, schoolBank: 1, pidNamespaceId: 1, managedAuthoring: 1 } },
         );
         if (!preliminary) throw new ProblemNotFoundError(input.domainId, input.pid);
         const changesHidden = Object.hasOwn(input.metadata, 'hidden') && input.metadata.hidden !== preliminary.hidden;
@@ -4287,6 +4300,7 @@ export class ProblemModel {
                     structureLockedAt: 1,
                     archivedAt: 1,
                     hidden: 1,
+                    schoolBank: 1,
                     authoringMode: 1,
                     tag: 1,
                     knowledgeMapId: 1,
@@ -4365,6 +4379,14 @@ export class ProblemModel {
         const publishes = publishesProblemPatch($set as Record<string, unknown>, $unset);
         if (current.archivedAt && publishes) throw new ValidationError('hidden');
         if (publishes) {
+            const effectiveKnowledgeIds = Object.hasOwn($set, 'knowledgeNodeIds')
+                ? $set.knowledgeNodeIds
+                : resolveProblemKnowledgeNodeIds(current, `problem ${domainId}/${_id}`);
+            await assertProblemHasPublishedPublicMindmapNode(effectiveKnowledgeIds, {
+                docId: _id,
+                pid: current.pid,
+                message: localizedErrorText`公开到题库前至少需要挂载 1 个已发布公共知识导图节点`,
+            });
             assertPublishableProblem({
                 domainId,
                 docId: _id,
@@ -4440,8 +4462,11 @@ export class ProblemModel {
         if (Object.hasOwn($set, 'config') || Object.hasOwn($unset, 'config')) {
             await syncUnstartedSetRawMaxForProblem(domainId, _id);
         }
-        if (options.waitForObservers) await bus.parallel('problem/edit', result, undefined, { hidden: current.hidden });
-        else bus.emit('problem/edit', result, undefined, { hidden: current.hidden });
+        const editPrevState: { hidden?: boolean; actor?: number } = options.autoUnhide
+            ? { hidden: current.hidden, actor: 0 }
+            : { hidden: current.hidden };
+        if (options.waitForObservers) await bus.parallel('problem/edit', result, undefined, editPrevState);
+        else bus.emit('problem/edit', result, undefined, editPrevState);
         return result;
     }
 
@@ -5061,6 +5086,7 @@ export class ProblemModel {
                     structureLockedAt: 1,
                     archivedAt: 1,
                     hidden: 1,
+                    schoolBank: 1,
                     authoringMode: 1,
                     managedAuthoring: 1,
                     knowledgeMapId: 1,
@@ -5241,6 +5267,14 @@ export class ProblemModel {
         const publishes = publishesProblemPatch($set as Record<string, unknown>, $unset);
         if (current.archivedAt && publishes) throw new ValidationError('hidden');
         if (publishes) {
+            const effectiveKnowledgeIds = Object.hasOwn($set, 'knowledgeNodeIds')
+                ? $set.knowledgeNodeIds
+                : resolveProblemKnowledgeNodeIds(current, `problem ${domainId}/${_id}`);
+            await assertProblemHasPublishedPublicMindmapNode(effectiveKnowledgeIds, {
+                docId: _id,
+                pid: current.pid,
+                message: localizedErrorText`公开到题库前至少需要挂载 1 个已发布公共知识导图节点`,
+            });
             assertPublishableProblem({
                 domainId,
                 docId: _id,
@@ -5364,7 +5398,16 @@ export class ProblemModel {
         if (Object.hasOwn($set, 'config') || Object.hasOwn($unset, 'config')) {
             await syncUnstartedSetRawMaxForProblem(domainId, _id);
         }
-        bus.emit('problem/edit', result, claim.requestId, { hidden: current.hidden });
+        const claimPrevState: { hidden?: boolean; actor?: number } = { hidden: current.hidden, actor: claim.actor };
+        if (current.authoringMode !== 'managed' && current.hidden === true && result.hidden === false) {
+            if (typeof parallelAllSettled === 'function') {
+                await parallelAllSettled('problem/edit', result, claim.requestId, claimPrevState);
+            } else {
+                await bus.parallel('problem/edit', result, claim.requestId, claimPrevState);
+            }
+        } else {
+            bus.emit('problem/edit', result, claim.requestId, claimPrevState);
+        }
         return result;
     }
 
@@ -5715,10 +5758,8 @@ export class ProblemModel {
         if (DEDICATED_STRUCTURED_PROBLEM_KINDS.has(problemKind)) {
             try {
                 cloneKnowledge = await materializeKnowledgeMindmapTags(original.knowledgeNodeIds ?? [], {
-                    required: true,
-                    knowledgeMapId: original.knowledgeMapId,
-                    requireMap: true,
-                    requirePublicMap: true,
+                    required: false,
+                    field: 'knowledgeNodeIds',
                 });
                 logger.info(
                     'Problem clone knowledge canonicalized domain=%s pid=%d target=%s actor=%s kind=%s nodes=%d tags=%d stage=clone-materialize result=allowed',
@@ -6698,7 +6739,6 @@ export class ProblemModel {
             throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
         }
         const operator = actorUser._id;
-        const importKnowledge = await ProblemModel.resolveProgrammingKnowledgeMap(options.knowledgeMapId);
         let delSource = options.delSource;
         let problems: string[];
         const ddoc = await DomainModel.get(domainId);
@@ -6915,7 +6955,6 @@ export class ProblemModel {
                                     : 1,
                             pidNamespaceId: importSource.pidNamespaceId,
                             sourceMeta: legacyImportSourceMeta(importSource, new Date().getFullYear()),
-                            knowledgeMapId: importKnowledge.mapId,
                             mindmapNodeIds: [],
                             ...(importedAuthorUid !== operator ? { authorUid: importedAuthorUid } : {}),
                         },

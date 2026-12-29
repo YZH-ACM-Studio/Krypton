@@ -115,6 +115,12 @@ function contestNotFound() {
     return localizeError(new NotFoundError('比赛不存在'), '比赛不存在');
 }
 
+function isVirtualAccount(user: unknown): boolean {
+    if (!user || typeof user !== 'object') return false;
+    const rec = user as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return rec.isVirtual === true || rec._udoc?.isVirtual === true;
+}
+
 function isFullProblemCollaboratorManager(user: any, pdoc: any): boolean {
     if (ProblemModel.canMaintainProblem(user, pdoc)) return true;
     if (pdoc.authoringMode === 'managed' && typeof ProblemModel.canAuthorProblem === 'function') {
@@ -456,6 +462,9 @@ class ProblemPermitGrantHandler extends Handler {
         const targets = await UserModel.getList(domainId, targetUids);
         for (const targetUid of targetUids) {
             if (!targets[targetUid]) throw new ValidationError('uid', null, localizedErrorText`目标用户 ${targetUid} 不存在`);
+            if (isVirtualAccount(targets[targetUid])) {
+                throw new ValidationError('uid', null, localizedErrorText`不能给虚拟账号授予题目权限`);
+            }
             if (pdoc.authoringMode !== 'managed' && targetUid === pdoc.owner) {
                 throw new ValidationError('uid', null, localizedErrorText`不能给作者自己授权`);
             }
@@ -811,6 +820,9 @@ class ProblemContributionHandler extends Handler {
         }
         const target = await UserModel.getById(domainId, uid);
         if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
+        if (isVirtualAccount(target)) {
+            throw new ValidationError('uid', null, localizedErrorText`不能给虚拟账号分配贡献任务`);
+        }
         const pdoc = await loadPermitProblem(domainId, pid, this.user);
         const mutationId = deriveContributionMutationId(requestId, 'problem-contribution-assign', domainId, pdoc.docId, uid, scope);
         const requiredScopeCapabilities = contributionScopeCapabilities([scope as ProblemContributionScope]);
@@ -1001,6 +1013,9 @@ class ProblemContributionBulkHandler extends Handler {
         const expectedRevisions = parseExpectedContributionRevisions(expectedRevisionsRaw, pids);
         const target = await UserModel.getById(domainId, uid);
         if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
+        if (isVirtualAccount(target)) {
+            throw new ValidationError('uid', null, localizedErrorText`不能给虚拟账号分配协作或验题任务`);
+        }
         await ProblemModel.refreshProblemAcl(this.user, domainId);
         ProblemModel.assertProblemAclDomain(this.user, domainId);
 
@@ -1470,6 +1485,9 @@ class ContestVerifierAddHandler extends Handler {
             }
             const target = await UserModel.getById(domainId, uid);
             if (!target) throw new ValidationError('uid', null, localizedErrorText`目标用户不存在`);
+            if (isVirtualAccount(target)) {
+                throw new ValidationError('uid', null, localizedErrorText`不能将虚拟账号添加为比赛验题人`);
+            }
             if (uid === tdoc.owner) {
                 throw new ValidationError('uid', null, localizedErrorText`不能给比赛作者自己授权`);
             }
@@ -1892,6 +1910,9 @@ class ProblemCollaboratorsHandler extends Handler {
         const targets = await UserModel.getList(domainId, targetUids);
         for (const targetUid of targetUids) {
             if (!targets[targetUid]) throw new ValidationError('uid', null, localizedErrorText`目标用户 ${targetUid} 不存在`);
+            if (isVirtualAccount(targets[targetUid])) {
+                throw new ValidationError('uid', null, localizedErrorText`不能给虚拟账号授予题目协作权限`);
+            }
             if (!managed && targetUid === pdoc.owner) {
                 throw new ValidationError('uid', null, localizedErrorText`不能给作者自己授权`);
             }

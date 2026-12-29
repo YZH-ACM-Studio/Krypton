@@ -4,12 +4,13 @@ import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
 import {
-    getVirtualAttributionById,
-    getVirtualAttributionsByIds,
-    listVirtualAttributions,
-    parseVirtualAttributionId,
-    toVirtualAttributionDisplay,
-} from '../model/virtual-attribution';
+    getVirtualAccountByUid,
+    getVirtualAccountsByUids,
+    isVirtualAccountDoc,
+    listVirtualAccounts,
+    parseVirtualAccountUid,
+    toVirtualAccountSummary,
+} from '../model/virtual-account';
 import * as fsPromises from 'node:fs/promises';
 import { basename } from 'path';
 import { PassThrough, Writable } from 'stream';
@@ -52,6 +53,7 @@ import {
     ContestNotLiveError,
     FileLimitExceededError,
     FileTooLargeError,
+    ForbiddenError,
     HackFailedError,
     InvalidOperationError,
     ManagedProblemMetadataConflictError,
@@ -59,6 +61,7 @@ import {
     NoProblemError,
     NotFoundError,
     PermissionError,
+    PrivilegeError,
     ProblemAlreadyExistError,
     ProblemAlreadyUsedByContestError,
     ProblemConfigError,
@@ -182,7 +185,12 @@ import {
     canViewProblemSelfCheck,
     type ProblemAclUser,
 } from '../model/problem-access';
-import { listSchoolBankDocIds } from '../model/problem-school-bank';
+import {
+    canToggleProblemSchoolBank,
+    getProblemSchoolBank,
+    listSchoolBankDocIds,
+} from '../model/problem-school-bank';
+import { hasProblemPublishedPublicMindmapNode } from '../lib/teach-fields';
 import {
     classifyLegacyProgrammingTags,
     type DraftTrainingChange,
@@ -535,8 +543,7 @@ async function programmingTagEditorState(
     hasPreservedPrivateNodes = false,
 ) {
     const knowledgeMapId = pdoc.knowledgeMapId ? String(pdoc.knowledgeMapId) : '';
-    const scopedOptions = mindmapOptions.filter((option) => option.mapId === knowledgeMapId);
-    const classification = classifyLegacyProgrammingTags(pdoc.tag || [], scopedOptions, await listManagedSourceTemplates(pdoc.domainId));
+    const classification = classifyLegacyProgrammingTags(pdoc.tag || [], mindmapOptions, await listManagedSourceTemplates(pdoc.domainId));
     const knowledgeMapTitle = maps.find((map) => map.id === knowledgeMapId)?.title || '';
     const selectedNodeIds = resolveProblemKnowledgeNodeIds(pdoc, `problem ${pdoc.domainId}/${pdoc.docId}`);
     if (pdoc.authoringMode === 'managed') {
@@ -568,29 +575,15 @@ async function programmingTagEditorState(
 
 async function programmingTagPreviewResponse(
     preview: Awaited<ReturnType<typeof previewProgrammingTagNormalization>>,
-    actor: Parameters<typeof partitionKnowledgeNodeIdsForActor>[2],
+    _actor: Parameters<typeof partitionKnowledgeNodeIdsForActor>[2],
 ) {
-    const rawSelected = preview.selectedNodeIds.map(String);
-    const partitioned = rawSelected.length
-        ? await partitionKnowledgeNodeIdsForActor(preview.knowledgeMapId, rawSelected, actor)
-        : null;
-    const selectedNodeIds = partitioned?.visibleNodeIds ?? rawSelected;
-    let mindmapPathVersion = preview.mindmapPathVersion;
-    if (Array.isArray(mindmapPathVersion) && mindmapPathVersion.length && partitioned?.preservedPrivateNodeIds?.length) {
-        const pathPartition = await partitionKnowledgeNodeIdsForActor(
-            preview.knowledgeMapId,
-            mindmapPathVersion.map((entry) => entry.id),
-            actor,
-        );
-        if (pathPartition?.preservedPrivateNodeIds?.length) {
-            const hiddenSet = new Set(pathPartition.preservedPrivateNodeIds);
-            mindmapPathVersion = mindmapPathVersion.filter((entry) => !hiddenSet.has(entry.id));
-        }
-    }
+    const selectedNodeIds = preview.selectedNodeIds.map(String);
+    const knowledgeMapIds = (preview.knowledgeMapIds || (preview.knowledgeMapId ? [preview.knowledgeMapId] : [])).map(String);
     return {
         ...preview,
-        ...(mindmapPathVersion !== undefined ? { mindmapPathVersion } : {}),
-        knowledgeMapId: String(preview.knowledgeMapId),
+        ...(preview.mindmapPathVersion !== undefined ? { mindmapPathVersion: preview.mindmapPathVersion } : {}),
+        knowledgeMapId: preview.knowledgeMapId ? String(preview.knowledgeMapId) : '',
+        knowledgeMapIds,
         selectedNodeIds,
     };
 }
@@ -1014,7 +1007,6 @@ const PROBLEM_TAG_WORKSPACE_PROJECTION = [
     'managedAuthoring.metadataStatus',
     'managedAuthoring.workingTitle',
     'managedAuthoring.selectedMindmapNodeIds',
-    'virtualAttributionId',
 ] as any;
 
 function problemWorkspaceProjection(
@@ -1202,7 +1194,7 @@ export class ProblemMainHandler extends Handler {
     @param('managedReview', Types.Range(['all', 'pending']), true)
     @param('pidNamespaceId', Types.String, true)
     @param('contest', Types.ObjectId, true)
-    @param('virtualAttributionId', Types.String, true)
+    @param('virtualOwnerUid', Types.String, true)
     async get(
         _domainId: string,
         page = 1,
@@ -1219,7 +1211,7 @@ export class ProblemMainHandler extends Handler {
         managedReview: 'all' | 'pending' = 'all',
         pidNamespaceId = '',
         contestId: ObjectId = null,
-        virtualAttributionId = '',
+        virtualOwnerUid = '',
     ) {
         const domainId = String(this.domain?._id);
         await problem.refreshProblemAcl(this.user, domainId);
@@ -1271,11 +1263,19 @@ export class ProblemMainHandler extends Handler {
                   .next()
             : null;
         if (contestId && !selectedContest) throw new ContestNotFoundError(domainId, contestId);
-        const parsedVirtualAttributionId = parseVirtualAttributionId(virtualAttributionId);
+        const parsedVirtualOwnerUid = parseVirtualAccountUid(virtualOwnerUid, 'virtualOwnerUid');
+        let resolvedVirtualOwnerUid: number | null = null;
+        if (parsedVirtualOwnerUid !== null) {
+            const virtualTarget = await getVirtualAccountByUid(parsedVirtualOwnerUid);
+            if (!virtualTarget) {
+                throw new ValidationError('virtualOwnerUid', null, localizedErrorText`虚拟账号不存在`);
+            }
+            resolvedVirtualOwnerUid = virtualTarget.uid;
+        }
         const filterParts: Filter<ProblemDoc>[] = [problemBankScope];
         if (selectedContest) filterParts.push({ docId: { $in: selectedContest.pids || [] } });
         if (pidNamespaceId) filterParts.push({ pidNamespaceId });
-        if (parsedVirtualAttributionId) filterParts.push({ virtualAttributionId: parsedVirtualAttributionId });
+        if (resolvedVirtualOwnerUid !== null) filterParts.push({ owner: resolvedVirtualOwnerUid });
         if (kindSlug) {
             const problemKind = parseProblemKindSlug(kindSlug);
             filterParts.push(
@@ -1411,14 +1411,14 @@ export class ProblemMainHandler extends Handler {
                 ? await listManagedTrainingOptions(domainId)
                 : [];
         const pidNamespaces = quick ? [] : (await listPidNamespaces(domainId)).map(pidNamespaceClientOption);
-        const [virtualAttributionOptions, pageVirtualAttributionMap] = quick
+        const [virtualAccountOptions, pageVirtualOwnerMap] = quick
             ? [[], new Map()]
             : await Promise.all([
-                  listVirtualAttributions(),
-                  getVirtualAttributionsByIds(pdocs.map((pdoc) => pdoc.virtualAttributionId)),
+                  listVirtualAccounts({ includeInactive: true }),
+                  getVirtualAccountsByUids(pdocs.map((pdoc) => pdoc.owner)),
               ]);
-        const virtualAttributionsById = Object.fromEntries(
-            [...pageVirtualAttributionMap.entries()].map(([id, view]) => [id, toVirtualAttributionDisplay(view)]),
+        const virtualOwnersByUid = Object.fromEntries(
+            [...pageVirtualOwnerMap.entries()].map(([uid, view]) => [uid, toVirtualAccountSummary(view)]),
         );
         const contestOptions =
             quick || !contestAccessFilter
@@ -1454,11 +1454,11 @@ export class ProblemMainHandler extends Handler {
                 managedReview,
                 pidNamespaceId,
                 contest: contestId?.toHexString() || '',
-                virtualAttributionId: parsedVirtualAttributionId?.toHexString() || '',
+                virtualOwnerUid: resolvedVirtualOwnerUid !== null ? String(resolvedVirtualOwnerUid) : '',
             },
-            virtualAttributionOptions: virtualAttributionOptions.map(toVirtualAttributionDisplay),
-            virtualAttributionsById,
-            canManageVirtualAttributions: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+            virtualOwnerOptions: virtualAccountOptions.map(toVirtualAccountSummary),
+            virtualOwnersByUid,
+            canManageVirtualAccounts: this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
             contestOptions: contestOptions.map((tdoc) => ({
                 id: tdoc.docId.toHexString(),
                 title: tdoc.title,
@@ -2495,7 +2495,6 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             delete this.pdoc.knowledgeMapId;
             delete this.pdoc.knowledgeNodeIds;
             delete this.pdoc.reactions;
-            delete this.pdoc.virtualAttributionId;
         }
         let ddoc = this.domain;
         if (this.pdoc.reference) {
@@ -2569,62 +2568,54 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 );
             }
         }
-        let knowledgeMapVisible = true;
-        if (!tid && this.pdoc.knowledgeMapId && !problem.isProblemBankAdmin(this.user)) {
-            const publicMaps = await listKnowledgeMapsForProblemSelection();
-            knowledgeMapVisible = publicMaps.some((map) => map.id === String(this.pdoc.knowledgeMapId));
-            if (!knowledgeMapVisible) {
-                logger.warn(
-                    'Hidden knowledge map redacted from problem detail domain=%s pid=%d map=%s actor=%d stage=detail result=redacted',
-                    this.pdoc.domainId,
-                    this.pdoc.docId,
-                    this.pdoc.knowledgeMapId,
-                    this.user._id,
-                );
-            }
-        }
         [this.psdoc, this.udoc] = await Promise.all([
             problem.getStatus(this.pdoc.domainId, this.pdoc.docId, this.user._id),
-            user.getById(this.pdoc.domainId, this.pdoc.owner),
+            tid ? Promise.resolve(null) : user.getById(this.pdoc.domainId, this.pdoc.owner),
         ]);
-        const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeDetail, virtualAttribution] = await Promise.all([
+        const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeDetail, virtualOwner] = await Promise.all([
             solution.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             discussion.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
-            tid ? Promise.resolve(this.udoc ? [this.udoc] : []) : problemAuthorUsers(this.pdoc, this.udoc),
+            tid ? Promise.resolve([]) : problemAuthorUsers(this.pdoc, this.udoc),
             tid ? Promise.resolve([]) : problemDataContributorUsers(this.pdoc),
-            !tid && this.pdoc.knowledgeMapId && knowledgeMapVisible
+            !tid && this.knowledgeNodeIdsForDetail.length
                 ? materializeKnowledgeMindmapTags(this.knowledgeNodeIdsForDetail, {
-                      knowledgeMapId: this.pdoc.knowledgeMapId,
-                      requireMap: true,
+                      required: false,
                       actor: this.user,
-                      filterUnauthorizedPrivate: true,
+                      filterUnauthorized: true,
                   })
-                      .then((knowledge) => ({
-                          view:
-                              knowledge.nodePaths.length || !this.knowledgeNodeIdsForDetail.length
-                                  ? {
-                                        id: String(knowledge.mapId),
-                                        title: knowledge.mapTitle,
-                                        nodes: knowledge.nodePaths,
-                                    }
-                                  : null,
-                          visibleNodeIds: knowledge.nodeIds,
-                      }))
+                      .then((knowledge) => {
+                          if (!knowledge.nodePaths.length) return { view: null, visibleNodeIds: [] };
+                          const distinctMaps = new Map<string, { id: string; title: string }>();
+                          for (const pathItem of knowledge.nodePaths) {
+                              if (!distinctMaps.has(pathItem.mapId)) {
+                                  distinctMaps.set(pathItem.mapId, { id: pathItem.mapId, title: pathItem.mapTitle });
+                              }
+                          }
+                          const maps = [...distinctMaps.values()];
+                          return {
+                              view: {
+                                  id: maps[0]?.id || '',
+                                  title: maps[0]?.title || '',
+                                  maps,
+                                  nodes: knowledge.nodePaths,
+                              },
+                              visibleNodeIds: knowledge.nodeIds,
+                          };
+                      })
                       .catch((error) => {
                           if (!isStaleKnowledgeMapError(error)) throw error;
                           logger.warn(
-                              'Stale knowledge map omitted from problem detail domain=%s pid=%d map=%s actor=%d stage=detail result=omitted error=%o',
+                              'Stale knowledge map omitted from problem detail domain=%s pid=%d actor=%d stage=detail result=omitted error=%o',
                               this.pdoc.domainId,
                               this.pdoc.docId,
-                              this.pdoc.knowledgeMapId,
                               this.user._id,
                               error,
                           );
                           return null;
                       })
                 : Promise.resolve(null),
-            !tid && this.pdoc.virtualAttributionId
-                ? getVirtualAttributionById(this.pdoc.virtualAttributionId).then((view) => (view ? toVirtualAttributionDisplay(view) : null))
+            !tid
+                ? getVirtualAccountByUid(this.pdoc.owner).then((view) => (view ? toVirtualAccountSummary(view) : null))
                 : Promise.resolve(null),
         ]);
         const knowledgeMapView = knowledgeDetail?.view ?? null;
@@ -2681,10 +2672,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         } else {
             delete responsePdoc.reactions;
         }
-        if (!knowledgeMapVisible) {
-            delete responsePdoc.knowledgeMapId;
-            delete responsePdoc.knowledgeNodeIds;
-        } else if (knowledgeDetail && this.knowledgeNodeIdsForDetail.length) {
+        if (knowledgeDetail && this.knowledgeNodeIdsForDetail.length) {
             if (knowledgeDetail.visibleNodeIds.length) {
                 responsePdoc.knowledgeNodeIds = knowledgeDetail.visibleNodeIds;
             } else {
@@ -2761,13 +2749,24 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             const paper = await legacyWorkspacePaper(this.tdoc, this.user._id, this.tsdoc);
             if (paper) navigation = { ...navigation, pids: issuedProblemOrder(paper, navigation.pids) };
         }
+        const ownerUdoc = tid && this.tdoc.owner !== this.pdoc.owner ? await user.getById(this.pdoc.domainId, this.tdoc.owner) : null;
+        const canEditProblem =
+            this.canEditLoadedProblem ||
+            problem.canEditProblemData(this.user, this.pdoc) ||
+            problem.canEditProblemTags(this.user, this.pdoc) ||
+            problem.canEditProblemMetadata(this.user, this.pdoc) ||
+            problem.canManageProblemCollaborators(this.user, this.pdoc) ||
+            problem.canManageProblemContributions(this.user, this.pdoc);
+        if (tid && !canManageContest) {
+            delete (responsePdoc as Partial<ProblemDoc>).owner;
+        }
         this.response.body = {
             pdoc: responsePdoc,
-            udoc: this.udoc,
+            udoc: tid ? null : this.udoc,
             authorUdocs,
             dataContributorUdocs,
-            virtualAttribution,
-            knowledgeMapView,
+            virtualOwner: tid ? null : virtualOwner,
+            knowledgeMapView: tid ? null : knowledgeMapView,
             psdoc: !tid
                 ? ordinaryProgramming
                     ? this.psdoc
@@ -2779,7 +2778,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             solutionCount: scnt,
             discussionCount: dcnt,
             tdoc: navigation,
-            owner_udoc: tid && this.tdoc.owner !== this.pdoc.owner ? await user.getById(this.pdoc.domainId, this.tdoc.owner) : null,
+            owner_udoc: ownerUdoc,
             mode,
             postContestPracticeActive,
             ...(examAttempt ? { examAttempt } : {}),
@@ -2788,13 +2787,7 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             canPreviewSubjective: effectiveProblemKind(this.pdoc) === SUBJECTIVE_KIND && problem.canMaintainProblem(this.user, this.pdoc),
             canSubmitProblem: this.canSubmitLoadedProblem,
             canRejudgeProblem: !tid && !this.virtualAttempt && this.user.hasPerm(PERM.PERM_REJUDGE_PROBLEM),
-            canEditProblem:
-                this.canEditLoadedProblem ||
-                problem.canEditProblemData(this.user, this.pdoc) ||
-                problem.canEditProblemTags(this.user, this.pdoc) ||
-                problem.canEditProblemMetadata(this.user, this.pdoc) ||
-                problem.canManageProblemCollaborators(this.user, this.pdoc) ||
-                problem.canManageProblemContributions(this.user, this.pdoc),
+            canEditProblem,
             canViewProblemData: canViewDataForProblem(this.user, this.pdoc),
             canViewSelfCheck:
                 typeof problem.canViewProblemSelfCheck === 'function' ? problem.canViewProblemSelfCheck(this.user, this.pdoc) : false,
@@ -3802,25 +3795,36 @@ export class ProblemEditHandler extends ProblemManageHandler {
         const { responsePdoc, preservedPrivateNodeIds } = await maskProblemKnowledgeNodesForActor(this.pdoc, this.user);
         this.response.body.pdoc = responsePdoc;
         this.response.body.problemAuthoringCapabilities = capabilities;
-        const canEditVirtualAttribution =
-            typeof problem.canEditProblemVirtualAttribution === 'function'
-                ? problem.canEditProblemVirtualAttribution(this.user, this.pdoc)
-                : false;
-        const [currentVirtualAttribution, catalogVirtualAttributions] = await Promise.all([
-            this.pdoc.virtualAttributionId
-                ? getVirtualAttributionById(this.pdoc.virtualAttributionId).then((view) => (view ? toVirtualAttributionDisplay(view) : null))
-                : Promise.resolve(null),
-            canEditVirtualAttribution ? listVirtualAttributions() : Promise.resolve([]),
+        const canTransferVirtualOwner = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !this.pdoc.archivedAt;
+        const storedNodeIdsForEdit = resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${this.pdoc.domainId}/${this.pdoc.docId}`);
+        const [currentVirtualOwner, catalogVirtualAccounts, storedSchoolBank, hasPublishedPublicNode] = await Promise.all([
+            getVirtualAccountByUid(this.pdoc.owner).then((view) => (view ? toVirtualAccountSummary(view) : null)),
+            canTransferVirtualOwner ? listVirtualAccounts({ includeInactive: false }) : Promise.resolve([]),
+            getProblemSchoolBank(this.pdoc.domainId, this.pdoc.docId),
+            storedNodeIdsForEdit.length ? hasProblemPublishedPublicMindmapNode(storedNodeIdsForEdit) : Promise.resolve(false),
         ]);
-        const currentVirtualId = currentVirtualAttribution?.id || '';
-        this.response.body.canEditVirtualAttribution = canEditVirtualAttribution;
-        this.response.body.canManageVirtualAttributions = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
-        this.response.body.virtualAttribution = currentVirtualAttribution;
-        if (canEditVirtualAttribution) {
-            this.response.body.virtualAttributionOptions = catalogVirtualAttributions
-                .filter((item) => item.active || item.id === currentVirtualId)
-                .map(toVirtualAttributionDisplay);
+        const virtualOwnerOptions = canTransferVirtualOwner
+            ? [
+                  ...catalogVirtualAccounts.map(toVirtualAccountSummary),
+                  ...(currentVirtualOwner && !currentVirtualOwner.active ? [currentVirtualOwner] : []),
+              ]
+            : undefined;
+        this.response.body.virtualOwner = currentVirtualOwner;
+        this.response.body.ownerSummary = {
+            uid: this.pdoc.owner,
+            uname: currentVirtualOwner?.uname || this.udoc?.uname || `UID ${this.pdoc.owner}`,
+            isVirtual: Boolean(currentVirtualOwner || isVirtualAccountDoc(this.udoc)),
+        };
+        this.response.body.canTransferVirtualOwner = canTransferVirtualOwner;
+        if (virtualOwnerOptions) {
+            this.response.body.virtualOwnerOptions = virtualOwnerOptions;
         }
+        this.response.body.inSchoolBank = Boolean(storedSchoolBank);
+        this.response.body.schoolBank = storedSchoolBank
+            ? { sharedBy: storedSchoolBank.sharedBy, sharedAt: storedSchoolBank.sharedAt.toISOString() }
+            : null;
+        this.response.body.canToggleSchoolBank = isProblemToggleableForSchoolBank(this.user, this.pdoc);
+        this.response.body.hasPublishedPublicNode = hasPublishedPublicNode;
         if (capabilities.canViewSelfCheck) {
             const selfCheckSummary = await loadProblemSelfCheckSummary(this.pdoc.domainId, this.pdoc.docId, {
                 translate: handlerTranslator(this),
@@ -4158,7 +4162,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
         newPid: string | number | undefined,
         hidden = false,
         tag: string[] = [],
-        knowledgeMapId: string,
+        _knowledgeMapId: string,
         knowledgeNodeIds: string[] = [],
         difficulty?: number,
         lockHidden?: boolean,
@@ -4293,12 +4297,8 @@ export class ProblemEditHandler extends ProblemManageHandler {
                 try {
                     managedKnowledge = await materializeKnowledgeMindmapTags(knowledgeNodeIds, {
                         required: true,
-                        requireMap: true,
-                        requirePublicMap: true,
-                        knowledgeMapId: this.pdoc.knowledgeMapId,
                         field: 'knowledgeNodeIds',
                         actor: this.user,
-                        preserveUnauthorizedPrivateFrom: resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${domainId}/${this.pdoc.docId}`),
                     });
                 } catch (error) {
                     logger.warn(
@@ -4343,26 +4343,20 @@ export class ProblemEditHandler extends ProblemManageHandler {
         }
         if (dedicatedStructured) {
             if (Object.hasOwn(body, 'tag')) throw new ValidationError('tag', null, localizedErrorText`结构化题标签只能从知识导图选择`);
-            const hasKnowledgeMap = Object.hasOwn(body, 'knowledgeMapId');
             const hasKnowledgeNodes = Object.hasOwn(body, 'knowledgeNodeIds');
-            if (hasKnowledgeMap !== hasKnowledgeNodes) {
-                throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`所属导图与知识节点必须一起保存`);
-            }
             if (Object.hasOwn(body, 'pid') && !this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
                 throw new ValidationError('pid', null, localizedErrorText`只有站点管理员可自定义结构化题编号`);
             }
-            if (hasKnowledgeMap) {
-                if (String(this.pdoc.knowledgeMapId || '') !== knowledgeMapId) {
-                    throw new ValidationError('knowledgeMapId', null, localizedErrorText`更换所属导图必须单独预览并确认`);
-                }
+            if (hasKnowledgeNodes) {
+                const effectiveHidden = Object.hasOwn(body, 'hidden') ? hidden : this.pdoc.hidden;
+                const requirePublishedStructuredNodes =
+                    effectiveHidden !== true || Boolean(await getProblemSchoolBank(domainId, this.pdoc.docId));
                 try {
                     structuredKnowledge = await materializeKnowledgeMindmapTags(knowledgeNodeIds, {
-                        required: this.pdoc.codeEvaluationStatus !== 'draft' || completeCodeEvaluationDraft,
-                        knowledgeMapId,
-                        requireMap: true,
-                        requirePublicMap: true,
+                        required: false,
+                        requirePublished: requirePublishedStructuredNodes,
+                        field: 'knowledgeNodeIds',
                         actor: this.user,
-                        preserveUnauthorizedPrivateFrom: resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${domainId}/${this.pdoc.docId}`),
                     });
                 } catch (error) {
                     logger.warn(
@@ -4407,7 +4401,6 @@ export class ProblemEditHandler extends ProblemManageHandler {
                     ...(structuredKnowledge
                         ? {
                               tag: structuredKnowledge.tags,
-                              knowledgeMapId: structuredKnowledge.mapId,
                               knowledgeNodeIds: structuredKnowledge.nodeIds,
                           }
                         : {}),
@@ -4503,7 +4496,6 @@ export class ProblemEditHandler extends ProblemManageHandler {
                     ...(structuredKnowledge
                         ? {
                               tag: structuredKnowledge.tags,
-                              knowledgeMapId: structuredKnowledge.mapId,
                               knowledgeNodeIds: structuredKnowledge.nodeIds,
                           }
                         : {}),
@@ -4643,44 +4635,59 @@ export class ProblemEditHandler extends ProblemManageHandler {
     }
 }
 
-export class ProblemVirtualAttributionHandler extends ProblemManageHandler {
+export class ProblemVirtualOwnerHandler extends ProblemManageHandler {
     @route('pid', Types.ProblemId)
-    @post('virtualAttributionId', Types.String, true)
-    @post('expectedVirtualAttributionId', Types.String, true)
-    async post(_domainId: string, _pid: string | number, virtualAttributionId = '', expectedVirtualAttributionId?: string) {
-        if (!problem.canEditProblemVirtualAttribution(this.user, this.pdoc)) {
-            throw new PermissionError(PERM.PERM_EDIT_PROBLEM_SELF);
+    @post('targetUid', Types.String)
+    @post('expectedRevision', Types.PositiveInt, true)
+    @post('expectedStructureRevision', Types.PositiveInt, true)
+    async post(
+        _domainId: string,
+        _pid: string | number,
+        targetUid: string,
+        expectedRevision?: number,
+        expectedStructureRevision?: number,
+    ) {
+        if (!this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
+            throw new PrivilegeError(PRIV.PRIV_EDIT_SYSTEM);
         }
-        const hasExpected = Object.hasOwn(this.request.body || {}, 'expectedVirtualAttributionId');
-        const result = await problem.setVirtualAttribution({
-            domainId: this.pdoc.domainId,
-            pid: this.pdoc.docId,
-            user: this.user,
-            virtualAttributionId,
-            ...(hasExpected ? { expectedVirtualAttributionId: expectedVirtualAttributionId ?? '' } : {}),
+        if (this.session?.sudoUid) {
+            throw new ForbiddenError(localizedErrorText`请先退出代理身份再转移题目归属`);
+        }
+        const resolvedExpectedRevision = expectedRevision ?? expectedStructureRevision;
+        const result = await problem.setVirtualOwner(this.pdoc.domainId, this.pdoc.docId, {
+            targetUid,
+            actor: this.user,
+            ...(resolvedExpectedRevision !== undefined ? { expectedRevision: resolvedExpectedRevision } : {}),
         });
         this.response.template = null;
         this.response.body = {
             ok: true,
-            virtualAttributionId: result.virtualAttribution?.id ?? '',
-            virtualAttribution: result.virtualAttribution,
+            owner: result.owner,
+            ownerName: result.ownerName,
+            virtualOwner: result.virtualOwner,
+            structureRevision: result.structureRevision,
         };
     }
 }
 
 export class ProblemProgrammingTagPreviewHandler extends ProblemManageHandler {
     @route('pid', Types.ProblemId)
-    @post('knowledgeMapId', Types.String)
-    @post('knowledgeNodeIds', Types.CommaSeperatedArray)
-    async post(_domainId: string, _pid: string | number, knowledgeMapId: string, knowledgeNodeIds: string[]) {
+    @post('knowledgeMapId', Types.String, true)
+    @post('knowledgeNodeIds', Types.CommaSeperatedArray, true)
+    async post(_domainId: string, _pid: string | number, knowledgeMapId = '', knowledgeNodeIds: string[] = []) {
         try {
             const bodyFields = Object.keys(this.request.body || {});
             if (bodyFields.some((field) => !['knowledgeMapId', 'knowledgeNodeIds'].includes(field))) {
-                throw new ValidationError('fields', null, localizedErrorText`标签预览只接受所属导图与知识节点`);
+                throw new ValidationError('fields', null, localizedErrorText`标签预览只接受公共知识导图节点`);
             }
             const domainId = this.pdoc.domainId;
             await problem.assertProgrammingTagNormalizationUnlocked(domainId, this.pdoc.docId);
-            const live = await requireStableCapabilityProblem(this.user, this.pdoc, 'tag', problem.PROJECTION_MANAGED_EDITOR);
+            const [live, storedSchoolBank] = await Promise.all([
+                requireStableCapabilityProblem(this.user, this.pdoc, 'tag', problem.PROJECTION_MANAGED_EDITOR),
+                getProblemSchoolBank(domainId, this.pdoc.docId),
+            ]);
+            const requiresPublishedPublicNode = live.hidden !== true || Boolean(storedSchoolBank);
+            const allowEmpty = !requiresPublishedPublicNode && live.authoringMode !== 'managed';
             const preview = await previewProgrammingTagNormalization({
                 domainId,
                 docId: live.docId,
@@ -4689,9 +4696,11 @@ export class ProblemProgrammingTagPreviewHandler extends ProblemManageHandler {
                 currentTags: live.tag || [],
                 currentKnowledgeMapId: live.knowledgeMapId,
                 currentKnowledgeNodeIds: resolveProblemKnowledgeNodeIds(live, `problem ${live.domainId}/${live.docId}`),
-                targetKnowledgeMapId: knowledgeMapId,
+                ...(knowledgeMapId ? { targetKnowledgeMapId: knowledgeMapId } : {}),
                 selectedNodeIds: knowledgeNodeIds,
                 actor: this.user,
+                allowEmpty,
+                requirePublished: requiresPublishedPublicNode,
             });
             logger.info(
                 'Programming tag normalization previewed domain=%s pid=%s docId=%d actor=%d stage=preview result=success oldTagCount=%d sourceTemplate=%s selectedNodeCount=%d addedTagCount=%d removedTagCount=%d revision=%s addedTags=%o removedTags=%o',
@@ -4723,16 +4732,16 @@ export class ProblemProgrammingTagPreviewHandler extends ProblemManageHandler {
 
 export class ProblemProgrammingTagApplyHandler extends ProblemManageHandler {
     @route('pid', Types.ProblemId)
-    @post('knowledgeMapId', Types.String)
-    @post('knowledgeNodeIds', Types.CommaSeperatedArray)
+    @post('knowledgeMapId', Types.String, true)
+    @post('knowledgeNodeIds', Types.CommaSeperatedArray, true)
     @post('intent', Types.String)
     @post('confirmed', Types.Boolean)
     @post('previewFingerprint', Types.String)
     async post(
         _domainId: string,
         _pid: string | number,
-        knowledgeMapId: string,
-        knowledgeNodeIds: string[],
+        knowledgeMapId = '',
+        knowledgeNodeIds: string[] = [],
         intent: string,
         confirmed: boolean,
         previewFingerprint: string,
@@ -4750,24 +4759,23 @@ export class ProblemProgrammingTagApplyHandler extends ProblemManageHandler {
                 domainId: this.pdoc.domainId,
                 pid: this.pdoc.docId,
                 user: this.user,
-                targetKnowledgeMapId: knowledgeMapId,
+                ...(knowledgeMapId ? { targetKnowledgeMapId: knowledgeMapId } : {}),
                 selectedNodeIds: knowledgeNodeIds,
                 previewFingerprint,
             });
-            const rawAppliedIds = result.preview.selectedNodeIds.map(String);
-            const appliedPartition = rawAppliedIds.length
-                ? await partitionKnowledgeNodeIdsForActor(result.preview.knowledgeMapId, rawAppliedIds, this.user)
-                : null;
+            const appliedNodeIds = result.preview.selectedNodeIds.map(String);
+            const appliedMapIds = (result.preview.knowledgeMapIds || (result.preview.knowledgeMapId ? [result.preview.knowledgeMapId] : [])).map(String);
             this.response.body = {
                 ok: true,
                 pid: result.pdoc.pid || result.pdoc.docId,
                 structureRevision: result.pdoc.structureRevision,
                 programmingTagState: {
                     mode: 'converted',
-                    knowledgeMapId: String(result.preview.knowledgeMapId),
+                    knowledgeMapId: result.preview.knowledgeMapId ? String(result.preview.knowledgeMapId) : '',
+                    knowledgeMapIds: appliedMapIds,
                     knowledgeMapTitle: result.preview.knowledgeMapTitle,
                     sourceTags: result.preview.sourceTags,
-                    selectedNodeIds: appliedPartition?.visibleNodeIds ?? rawAppliedIds,
+                    selectedNodeIds: appliedNodeIds,
                 },
             };
         } catch (error) {
@@ -4806,7 +4814,7 @@ abstract class DedicatedStructuredCreateHandler extends Handler {
     @post('content', Types.Content, true)
     @post('pid', Types.ProblemId, true, (i) => /^(?:[a-z0-9]{1,10}-)?[a-z][a-z0-9]*$/i.test(i))
     @post('difficulty', Types.UnsignedInt, (i) => +i <= 10, true)
-    @post('knowledgeMapId', Types.String)
+    @post('knowledgeMapId', Types.String, true)
     @post('knowledgeNodeIds', Types.CommaSeperatedArray, true)
     @post('editorProblemKind', Types.String)
     @post('structuredConfig', Types.Content)
@@ -4817,7 +4825,7 @@ abstract class DedicatedStructuredCreateHandler extends Handler {
         content: string | undefined,
         pid: string | number = '',
         difficulty = 0,
-        knowledgeMapId = '',
+        _knowledgeMapId = '',
         knowledgeNodeIds: string[] = [],
         editorProblemKind = '',
         structuredConfig = '',
@@ -4876,10 +4884,8 @@ abstract class DedicatedStructuredCreateHandler extends Handler {
         let knowledge: Awaited<ReturnType<typeof materializeKnowledgeMindmapTags>>;
         try {
             knowledge = await materializeKnowledgeMindmapTags(knowledgeNodeIds, {
-                required: !codeEvaluationDraft,
-                requireMap: true,
-                requirePublicMap: true,
-                knowledgeMapId,
+                required: false,
+                field: 'knowledgeNodeIds',
                 actor: this.user,
             });
         } catch (error) {
@@ -4895,7 +4901,6 @@ abstract class DedicatedStructuredCreateHandler extends Handler {
         const docId = await problem.createProblemByKind(this.problemKind, domainId, pid, title, content || '', this.user._id, knowledge.tags, {
             difficulty,
             structuredConfig: persistedConfig,
-            knowledgeMapId: knowledge.mapId,
             knowledgeNodeIds: knowledge.nodeIds,
             ...(codeEvaluationDraft ? { codeEvaluationStatus: 'draft' as const } : {}),
         });
@@ -5904,6 +5909,44 @@ export class ProblemStatisticsHandler extends ProblemDetailHandler {
     }
 }
 
+function isProblemToggleableForSchoolBank(
+    actor: ProblemAclUser,
+    pdoc: Pick<ProblemDoc, 'owner' | 'authoringMode' | 'archivedAt' | 'codeEvaluationStatus' | 'managedAuthoring'>,
+): boolean {
+    if (pdoc.archivedAt != null) return false;
+    if (pdoc.codeEvaluationStatus === 'draft') return false;
+    if (pdoc.authoringMode === 'managed' && pdoc.managedAuthoring?.metadataStatus !== 'confirmed') return false;
+    return canToggleProblemSchoolBank(actor, pdoc);
+}
+
+async function filterDocIdsWithPublishedPublicNodes(
+    entries: ReadonlyArray<{ id: string; knowledgeNodeIds: ReadonlyArray<unknown> }>,
+): Promise<Set<string>> {
+    const nonEmpty = entries.filter((entry) => entry.knowledgeNodeIds.length > 0);
+    if (!nonEmpty.length) return new Set();
+    const hydro = globalThis as typeof globalThis & {
+        Hydro?: {
+            model?: {
+                mindmap?: {
+                    filterHasPublishedPublicMindmapNodes?: (
+                        items: ReadonlyArray<{ id: string; knowledgeNodeIds?: ReadonlyArray<unknown> }>,
+                    ) => Promise<Set<string>>;
+                };
+            };
+        };
+    };
+    const batchChecker = hydro.Hydro?.model?.mindmap?.filterHasPublishedPublicMindmapNodes;
+    if (typeof batchChecker === 'function') {
+        return await batchChecker(nonEmpty);
+    }
+    const flags = await Promise.all(nonEmpty.map((entry) => hasProblemPublishedPublicMindmapNode(entry.knowledgeNodeIds)));
+    const matched = new Set<string>();
+    nonEmpty.forEach((entry, index) => {
+        if (flags[index]) matched.add(entry.id);
+    });
+    return matched;
+}
+
 /** Author-scoped problem workbench; it shares the canonical bank scope. */
 export class ProblemMineHandler extends Handler {
     @param('page', Types.PositiveInt, true)
@@ -5932,9 +5975,26 @@ export class ProblemMineHandler extends Handler {
         ]);
         this.response.template = 'problem_mine.html';
         const canCreate = problem.canCreateManagedProgrammingDraft(this.user);
-        const schoolBankDocIds = await listSchoolBankDocIds(
-            domainId,
-            pdocs.map((pdoc) => pdoc.docId),
+        const publishedNodeEntries = pdocs.map((pdoc) => ({
+            id: String(pdoc.docId),
+            knowledgeNodeIds: resolveProblemKnowledgeNodeIds(pdoc, `problem ${domainId}/${pdoc.docId}`),
+        }));
+        const [schoolBankDocIds, publishedDocIdSet, pageVirtualOwnerMap] = await Promise.all([
+            listSchoolBankDocIds(
+                domainId,
+                pdocs.map((pdoc) => pdoc.docId),
+            ),
+            filterDocIdsWithPublishedPublicNodes(publishedNodeEntries),
+            getVirtualAccountsByUids(pdocs.map((pdoc) => pdoc.owner)),
+        ]);
+        const publishedPublicNodeDocIds = pdocs
+            .filter((pdoc) => publishedDocIdSet.has(String(pdoc.docId)))
+            .map((pdoc) => pdoc.docId);
+        const canToggleSchoolBankDocIds = pdocs
+            .filter((pdoc) => isProblemToggleableForSchoolBank(this.user, pdoc))
+            .map((pdoc) => pdoc.docId);
+        const virtualOwnersByUid = Object.fromEntries(
+            [...pageVirtualOwnerMap.entries()].map(([uid, view]) => [uid, toVirtualAccountSummary(view)]),
         );
         this.response.body = {
             pdocs,
@@ -5943,6 +6003,9 @@ export class ProblemMineHandler extends Handler {
             ppcount: Math.ceil(pcount / limit),
             canCreate,
             schoolBankDocIds,
+            canToggleSchoolBankDocIds,
+            publishedPublicNodeDocIds,
+            virtualOwnersByUid,
         };
     }
 }
@@ -6036,7 +6099,7 @@ export class ProblemCreateProgrammingHandler extends Handler {
     @post('season', Types.String, true)
     @post('level', Types.String, true)
     @post('round', Types.String, true)
-    @post('knowledgeMapId', Types.String)
+    @post('knowledgeMapId', Types.String, true)
     @post('mindmapNodeIds', Types.CommaSeperatedArray, true)
     @post('trainingId', Types.String, true)
     @post('chapterId', Types.String, true)
@@ -6237,7 +6300,7 @@ export async function apply(ctx: Context) {
     ctx.Route('problem_submit', '/p/:pid/submit', ProblemSubmitHandler);
     ctx.Route('problem_hack', '/p/:pid/hack/:rid', ProblemHackHandler, PERM.PERM_SUBMIT_PROBLEM);
     ctx.Route('problem_edit', '/p/:pid/edit', ProblemEditHandler);
-    ctx.Route('problem_virtual_attribution', '/p/:pid/virtual-attribution', ProblemVirtualAttributionHandler);
+    ctx.Route('problem_virtual_owner', '/p/:pid/virtual-owner', ProblemVirtualOwnerHandler);
     ctx.Route('problem_programming_tags_preview', '/p/:pid/tags/preview', ProblemProgrammingTagPreviewHandler);
     ctx.Route('problem_programming_tags_apply', '/p/:pid/tags/apply', ProblemProgrammingTagApplyHandler);
     ctx.Route('problem_config', '/p/:pid/config', ProblemConfigHandler);

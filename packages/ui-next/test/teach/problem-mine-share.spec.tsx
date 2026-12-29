@@ -20,6 +20,11 @@ interface OwnedProblem {
   tag: string[];
   nAccept: number;
   nSubmit: number;
+  owner?: number;
+  authoringMode?: string;
+  archivedAt?: string | null;
+  codeEvaluationStatus?: string;
+  managedAuthoring?: { metadataStatus?: string };
 }
 
 interface SchoolBankBody {
@@ -454,5 +459,196 @@ describe('problem mine school bank sharing', () => {
     expect(shared).toHaveAttribute('data-slot', 'badge');
     expect(shared.className).toContain('text-2xs');
     expect(visible.compareDocumentPosition(shared) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+  });
+
+  it('opens PublicMindmapNodePickerDialog from per-row 公开到学校 switch when problem lacks a published public node', async () => {
+    const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const body = typeof init?.body === 'string' && init.body.startsWith('{')
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+        requests.push({ url, method, body });
+        if (url.includes('/problem/school-bank/public-nodes')) {
+          return jsonResponse({
+            nodes: [
+              {
+                id: 'pub-node-1',
+                mapId: 'pub-map-1',
+                mapTitle: '算法导图',
+                publicVisibility: 'public',
+                title: '数组',
+                pathText: '算法导图 / 数组',
+                tags: ['数组'],
+              },
+            ],
+          });
+        }
+        return jsonResponse({ changed: [15], unchanged: [], knowledgeNodeIds: ['pub-node-1'], tag: ['数组'] });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderMine({ ...mineData([plainHidden], []), publishedPublicNodeDocIds: [] }, 'desktop');
+
+    await user.click(screen.getByRole('switch', { name: '公开 CAUC0015 到学校题库' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(await within(dialog).findByRole('checkbox', { name: '算法导图 / 数组' }));
+    await user.click(within(dialog).getByRole('button', { name: '挂载并公开到学校题库' }));
+
+    await waitFor(() => {
+      const post = requests.find((entry) => entry.method === 'POST' && entry.url.includes('/problem/school-bank'));
+      expect(post?.body).toEqual({
+        docId: 15,
+        enabled: true,
+        publicMindmapNodeIds: ['pub-node-1'],
+      });
+    });
+    expect(screen.getByRole('switch', { name: '公开 CAUC0015 到学校题库' })).toBeChecked();
+  });
+
+  it('surfaces clear PUBLIC_MINDMAP_NODE_REQUIRED guidance when batch sharing multiple problems without public nodes', async () => {
+    installFetch(async () =>
+      jsonResponse(
+        {
+          code: 'PUBLIC_MINDMAP_NODE_REQUIRED',
+          missingPublicNodeDocIds: [15, 18],
+          missingPublicNodePids: ['CAUC0015', 'CAUC0018'],
+          error: {
+            name: 'PUBLIC_MINDMAP_NODE_REQUIRED',
+            errorCode: 'PUBLIC_MINDMAP_NODE_REQUIRED',
+            code: 409,
+            status: 409,
+            params: ['部分题目尚未挂载已发布公共节点'],
+            message: '部分题目尚未挂载已发布公共节点',
+          },
+        },
+        409,
+      ),
+    );
+    const user = userEvent.setup();
+    renderMine(mineData([plainHidden, thirdHidden], []), 'desktop');
+
+    await user.click(screen.getByRole('checkbox', { name: '选择 CAUC0015' }));
+    await user.click(screen.getByRole('checkbox', { name: '选择 CAUC0018' }));
+    await user.click(screen.getByRole('button', { name: '共享到学校题库' }));
+
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.some((el) => (el.textContent ?? '').includes('CAUC0015、CAUC0018'))).toBe(true);
+    expect(reloadCount).toBe(0);
+  });
+
+  it('disables switch/checkbox with tooltip reasons and excludes non-toggleable rows from select-all and batch share when canToggleSchoolBankDocIds is provided', async () => {
+    const fetchMock = installFetch(async () => jsonResponse({ changed: [15], unchanged: [] }));
+    const user = userEvent.setup();
+    const managedProb: OwnedProblem = {
+      ...ownedProblem(12, 'P50012', '托管题目'),
+      owner: 2,
+      authoringMode: 'managed',
+    };
+    const ownNormal: OwnedProblem = {
+      ...ownedProblem(15, 'CAUC0015', '本人普通隐藏题'),
+      owner: 2,
+    };
+    const collabProb: OwnedProblem = {
+      ...ownedProblem(18, 'CAUC0018', '他人协作维护题'),
+      owner: 99,
+    };
+    const archivedProb: OwnedProblem = {
+      ...ownedProblem(20, 'CAUC0020', '已归档题目'),
+      owner: 2,
+      archivedAt: '2026-07-01T00:00:00.000Z',
+    };
+    const draftProb: OwnedProblem = {
+      ...ownedProblem(22, 'CAUC0022', '未发布草稿题'),
+      owner: 2,
+      codeEvaluationStatus: 'draft',
+    };
+
+    renderMine(
+      {
+        ...mineData([managedProb, ownNormal, collabProb, archivedProb, draftProb], []),
+        canToggleSchoolBankDocIds: [15],
+      },
+      'desktop',
+    );
+
+    expect(screen.getByRole('switch', { name: '公开 CAUC0015 到学校题库' })).toBeEnabled();
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0015' })).toBeEnabled();
+
+    const managedSwitch = screen.getByRole('switch', { name: '公开 P50012 到学校题库' });
+    expect(managedSwitch).toBeDisabled();
+    expect(managedSwitch).toHaveAttribute('title', expect.stringContaining('托管'));
+    expect(screen.getByRole('checkbox', { name: '选择 P50012' })).toBeDisabled();
+
+    const collabSwitch = screen.getByRole('switch', { name: '公开 CAUC0018 到学校题库' });
+    expect(collabSwitch).toBeDisabled();
+    expect(collabSwitch).toHaveAttribute('title', expect.stringContaining('所有者'));
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0018' })).toBeDisabled();
+
+    const archivedSwitch = screen.getByRole('switch', { name: '公开 CAUC0020 到学校题库' });
+    expect(archivedSwitch).toBeDisabled();
+    expect(archivedSwitch).toHaveAttribute('title', expect.stringContaining('已归档'));
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0020' })).toBeDisabled();
+
+    const draftSwitch = screen.getByRole('switch', { name: '公开 CAUC0022 到学校题库' });
+    expect(draftSwitch).toBeDisabled();
+    expect(draftSwitch).toHaveAttribute('title', expect.stringContaining('草稿'));
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0022' })).toBeDisabled();
+
+    // Header select-all selects ONLY the toggleable row [15]
+    await user.click(screen.getByRole('checkbox', { name: '选择本页全部题目' }));
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0015' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '选择 P50012' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0018' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0020' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0022' })).not.toBeChecked();
+    expect(screen.getByText('已选 1 道')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '共享到学校题库' }));
+    const body = await postedSchoolBank(fetchMock);
+    expect(body).toEqual({ docIds: [15], shared: true });
+  });
+
+  it('conservatively disables managed, non-owner, archived, and draft rows on phone layout when canToggleSchoolBankDocIds is omitted', () => {
+    const managedProb: OwnedProblem = {
+      ...ownedProblem(12, 'P50012', '托管题目'),
+      owner: 2,
+      authoringMode: 'managed',
+    };
+    const collabProb: OwnedProblem = {
+      ...ownedProblem(18, 'CAUC0018', '协作题目'),
+      owner: 99,
+    };
+    const ownNormal: OwnedProblem = {
+      ...ownedProblem(15, 'CAUC0015', '自有普通题'),
+      owner: 2,
+    };
+
+    renderMine(mineData([managedProb, collabProb, ownNormal], []), 'phone');
+
+    expect(screen.getByRole('switch', { name: '公开 P50012 到学校题库' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: '选择 P50012' })).toBeDisabled();
+    expect(screen.getByRole('switch', { name: '公开 CAUC0018 到学校题库' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0018' })).toBeDisabled();
+    expect(screen.getByRole('switch', { name: '公开 CAUC0015 到学校题库' })).toBeEnabled();
+    expect(screen.getByRole('checkbox', { name: '选择 CAUC0015' })).toBeEnabled();
+  });
+
+  it('disables header select-all when no problem on the page is toggleable and rejects malformed canToggleSchoolBankDocIds', () => {
+    const managedProb: OwnedProblem = {
+      ...ownedProblem(12, 'P50012', '托管题目'),
+      owner: 2,
+      authoringMode: 'managed',
+    };
+    renderMine({ ...mineData([managedProb], []), canToggleSchoolBankDocIds: [] }, 'desktop');
+    expect(screen.getByRole('checkbox', { name: '选择本页全部题目' })).toBeDisabled();
+
+    const malformed = mineData([plainHidden]);
+    malformed.canToggleSchoolBankDocIds = '15';
+    expect(() => renderMine(malformed, 'desktop')).toThrow(/学校题库切换权限标记格式不正确/);
   });
 });

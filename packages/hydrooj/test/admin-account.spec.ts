@@ -137,6 +137,8 @@ describe('admin account management contracts', () => {
             .to.equal('/admin/accounts?status=disabled');
         expect(normalizeAccountListReturnTo('/admin/accounts?view=permissions&q=student'))
             .to.equal('/admin/accounts?q=student&view=permissions');
+        expect(normalizeAccountListReturnTo('/admin/accounts?accountType=virtual&status=disabled&page=2'))
+            .to.equal('/admin/accounts?status=disabled&accountType=virtual&page=2');
         expect(normalizeAccountListReturnTo('/admin/accounts?view=import')).to.equal('/admin/accounts');
         expect(normalizeAccountListReturnTo('/admin/accounts?unknown=value')).to.equal('/admin/accounts');
         expect(normalizeAccountListReturnTo('/admin/accounts/8?q=student')).to.equal('/admin/accounts');
@@ -244,7 +246,7 @@ describe('admin account management contracts', () => {
         expect(misc).not.to.include('this.session.sudoUid = this.user._id');
         expect(resolver).to.include("'admin_accounts.html': AdminAccountsPage");
         expect(resolver).to.include("'admin_account_detail.html': AdminAccountDetailPage");
-        expect(sidebar).to.include("href: '/admin/accounts'");
+        expect(sidebar).to.match(/href:\s*(?:domainPath\()?'\/admin\/accounts'\)?/);
         expect(sidebar).to.include("templates: ['admin_accounts.html', 'admin_account_detail.html']");
         expect(manage).to.include("this.response.redirect = '/admin/accounts?view=import'");
         expect(manage).to.include("this.response.redirect = '/admin/accounts?view=permissions'");
@@ -257,7 +259,7 @@ describe('admin account management contracts', () => {
         expect(token).to.include('delAccountAccessByUid');
         expect(page).to.include("window.addEventListener('popstate'");
         expect(page).to.include('export function AdminAccountDetailPage()');
-        expect(page).to.include('accountDetailHref(account.uid)');
+        expect(page).to.match(/accountDetailHref\(account\.uid(?:\s*,|\))/);
         expect(page).to.include('<StructuredValue value={value} />');
         expect(page).to.include('expectedProfileVersion');
         for (const section of ['基本资料', '账号安全', '权限与成员关系', '关联数据', '操作审计']) expect(page).to.include(section);

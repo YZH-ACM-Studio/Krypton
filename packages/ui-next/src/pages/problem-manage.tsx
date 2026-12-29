@@ -122,7 +122,6 @@ interface ProblemManagePageData {
   lang?: string;
   langs?: Record<string, { display?: unknown }>;
   types?: string[];
-  knowledgeMaps?: Array<{ id: string; title: string }>;
   canKeepOriginalAuthor?: boolean;
   selfCheckEnabled?: boolean;
   selfCheckSummary?: unknown;
@@ -1013,25 +1012,17 @@ export function ProblemStatisticsPage() {
 
 export function ProblemImportPage() {
   const data = useBootstrap().page.data as ProblemManagePageData;
-  const knowledgeMaps = data.knowledgeMaps || [];
-  const defaultMapId = knowledgeMaps.length === 1 ? knowledgeMaps[0].id : '';
   const canKeepOriginalAuthor = data.canKeepOriginalAuthor === true;
   return (
     <AdminPage bypassPrivGate title="导入题目" description="将 Hydro 题目包导入为隐藏的自命题托管草稿">
       <Panel>
         <form method="post" encType="multipart/form-data" className="grid gap-5">
-          <FormField label="题目文件" htmlFor="problem-import-file" hint="支持 .zip 格式的 Hydro 题目包">
+          <FormField
+            label="题目文件"
+            htmlFor="problem-import-file"
+            hint="支持 .zip 格式的 Hydro 题目包。导入题默认保持隐藏，导入后可在题目编辑页跨公共知识导图归类节点。"
+          >
             <input id="problem-import-file" type="file" name="file" accept=".zip" required className="w-full text-sm text-fg" />
-          </FormField>
-          <FormField label="所属导图" htmlFor="knowledge-map" hint="系统自动分配题号；知识节点可在导入后逐题归类。">
-            <SimpleSelect
-              id="knowledge-map"
-              name="knowledgeMapId"
-              defaultValue={defaultMapId}
-              required
-              placeholder="请选择导图"
-              options={knowledgeMaps.map((map) => ({ value: map.id, label: map.title }))}
-            />
           </FormField>
           {canKeepOriginalAuthor ? (
             <label className="flex items-center gap-2 text-sm text-fg">

@@ -1,24 +1,15 @@
-/** Product title of the seeded algorithm knowledge map. */
+/** Product title of the default algorithm public mindmap. */
 export const ALGORITHM_KNOWLEDGE_MAP_TITLE = '算法知识图谱';
 
-export interface DefaultKnowledgeMapCandidate {
+export interface DefaultPublicMindmapCandidate {
     title: string;
-    isDefault?: boolean;
 }
 
 /**
- * Choose the map opened when the request has no `map` query.
- * Canonical: unique `isDefault:true`. Fallback: the seeded algorithm map title.
- * Title-sorted `maps[0]` is not a default.
+ * Choose the default public mindmap opened when `/mindmap` has no `?map=` query.
+ * Prefers 「算法」 / 「算法知识图谱」, otherwise falls back to the first ordered public map.
  */
-export function pickDefaultKnowledgeMap<T extends DefaultKnowledgeMapCandidate>(maps: readonly T[]): T | undefined {
+export function pickDefaultPublicMindmap<T extends DefaultPublicMindmapCandidate>(maps: readonly T[]): T | undefined {
     if (!maps.length) return undefined;
-    const flagged = maps.filter((map) => map.isDefault === true);
-    if (flagged.length > 1) {
-        throw new Error(`multiple default knowledge maps (${flagged.length})`);
-    }
-    if (flagged[0]) return flagged[0];
-    const algorithm = maps.filter((map) => map.title === ALGORITHM_KNOWLEDGE_MAP_TITLE);
-    if (algorithm.length === 1) return algorithm[0];
-    return undefined;
+    return maps.find((map) => map.title === '算法' || map.title === ALGORITHM_KNOWLEDGE_MAP_TITLE) ?? maps[0];
 }

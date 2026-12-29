@@ -469,9 +469,10 @@ export function applyMindmapToChapters(input: {
 }
 
 /**
- * Project a private course node's subtree for a student course view so only nodes
- * hit by authorized visible problems in this course (plus their ancestor chain up
- * to the course root) are exposed (A69).
+ * Project a bound course mindmap's subtree for a non-manager (student) course view
+ * so only nodes hit by student-visible problems in this course's chapters (plus
+ * their ancestor chain up to the root) are exposed. Preserves the root node if
+ * it is present in `nodes` and directly hit.
  */
 export function projectAuthorizedCourseMindmapSubtree<T extends { id: string; parentId: string | null }>(
     nodes: readonly T[],

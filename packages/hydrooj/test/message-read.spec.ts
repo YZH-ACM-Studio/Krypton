@@ -96,3 +96,34 @@ it('projects the current count on normal and error pages without writing user co
     assert.equal(error.user.unreadMsg, 1);
     assert.equal(await client.db('message_read').collection('user').countDocuments(), 0);
 });
+
+it('rejects single virtual recipients and filters virtual recipients out of group broadcasts without persisting unread rows', async () => {
+    const userColl = client.db('message_read').collection<{ _id: number; uname: string; isVirtual?: boolean; priv: number }>('user');
+    const msgColl = client.db('message_read').collection('message');
+    await userColl.insertMany([
+        { _id: 500, uname: 'virtual_group', isVirtual: true, priv: 0 },
+        { _id: 501, uname: 'real_student', priv: 4 },
+    ]);
+    try {
+        // Single virtual recipient -> fail-closed ForbiddenError, nothing written
+        await assert.rejects(
+            () => messages.send(1, 500, 'should fail', messages.FLAG_UNREAD),
+            (err: Error) => err.name === 'ForbiddenError',
+        );
+        assert.equal(await msgColl.countDocuments({ to: 500 }), 0);
+
+        // Broadcast array containing virtual + real -> delivers only to real user
+        const broadcast = await messages.send(1, [501, 500], 'mixed notice', messages.FLAG_UNREAD);
+        assert.deepEqual(broadcast.to, [501]);
+        assert.equal(await msgColl.countDocuments({ to: 500 }), 0);
+        assert.equal(await msgColl.countDocuments({ to: 501, content: 'mixed notice' }), 1);
+
+        // Array containing only virtual recipient -> skips write completely
+        const onlyVirtual = await messages.send(1, [500], 'virtual-only notice', messages.FLAG_UNREAD);
+        assert.deepEqual(onlyVirtual.to, []);
+        assert.equal(await msgColl.countDocuments({ content: 'virtual-only notice' }), 0);
+    } finally {
+        await userColl.deleteMany({ _id: { $in: [500, 501] } });
+        await msgColl.deleteMany({ content: { $in: ['mixed notice', 'virtual-only notice'] } });
+    }
+});

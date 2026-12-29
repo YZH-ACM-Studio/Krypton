@@ -30,6 +30,7 @@ import { assertImpersonationActorPrivileges, resolveSudoAuthenticationUser } fro
 import { withProblemSetKind } from '../lib/training-kind';
 import {
     knowledgeNodeCompletionCounts,
+    loadPublicProfileMindmapNodes,
     problemSetCompletionCount,
     rankCompletionItems,
     type ProfileCompletionItem,
@@ -61,6 +62,7 @@ import system from '../model/system';
 import token from '../model/token';
 import * as training from '../model/training';
 import user, { deleteUserCache } from '../model/user';
+import { isReservedVirtualAccountEmail, isVirtualAccountDoc } from '../model/virtual-account';
 import { assertUserHasNoSharedAssets } from '../script/deleteUser';
 import { Handler, param, post, Query, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
@@ -92,6 +94,9 @@ function tokenSigningReturn(document: TokenDoc) {
 }
 
 async function successfulAuth(this: Handler, udoc: User) {
+    if (isVirtualAccountDoc(udoc)) {
+        throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
+    }
     if (udoc._id !== 0) {
         await this.ctx.serial?.('auth/before-login', this, udoc);
         await user.setById(udoc._id, { loginat: new Date(), loginip: this.request.ip });
@@ -193,6 +198,7 @@ export class UserLoginHandler extends Handler {
         udoc ||= await user.getByUname(domainId, uname);
         if (judge && !system.get('server.login') && !udoc?.hasPriv(PRIV.PRIV_JUDGE)) throw new BuiltinLoginError();
         if (!udoc) throw new UserNotFoundError(uname);
+        if (isVirtualAccountDoc(udoc)) throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
         if (system.get('system.contestmode') && !udoc.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
             if (udoc._loginip && udoc._loginip !== this.request.ip) throw new ValidationError('ip');
             if (system.get('system.contestmode') === 'strict') {
@@ -280,7 +286,7 @@ class UserTFAHandler extends Handler {
     async get({}, q: string) {
         let udoc = await user.getByUname('system', q);
         udoc ||= await user.getByEmail('system', q);
-        if (!udoc) this.response.body = { tfa: false, authn: false };
+        if (!udoc || isVirtualAccountDoc(udoc)) this.response.body = { tfa: false, authn: false };
         else this.response.body = { tfa: udoc.tfa, authn: udoc.authn };
     }
 }
@@ -303,6 +309,7 @@ export class UserWebauthnHandler extends Handler {
         if (!login) {
             const udoc = this.user._id ? this.user : (await user.getByEmail(domainId, uname)) || (await user.getByUname(domainId, uname));
             if (!udoc?._id) throw new UserNotFoundError(uname || 'user');
+            if (isVirtualAccountDoc(udoc)) throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
             if (!udoc.authn) throw new AuthOperationError('authn', 'disabled');
             allowCredentials = udoc._authenticators.map((authenticator) => ({
                 id: isoBase64URL.fromBuffer(new Uint8Array(authenticator.credentialID.buffer)),
@@ -333,6 +340,10 @@ export class UserWebauthnHandler extends Handler {
               })()
             : user.getById(domainId, tdoc.uid));
         if (!udoc) throw new NotFoundError();
+        if (isVirtualAccountDoc(udoc)) {
+            if (tdoc.uid === 'login') await token.del(challenge, token.TYPE_WEBAUTHN);
+            throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
+        }
         const parseId = (id: Binary) => Buffer.from(id.toString('hex'), 'hex').toString('base64url');
         const authenticator = udoc._authenticators?.find((c) => parseId(c.credentialID) === result.id);
         if (!authenticator) throw new ValidationError('authenticator');
@@ -364,6 +375,10 @@ export class UserWebauthnHandler extends Handler {
             if (!loginUser) {
                 await token.del(challenge, token.TYPE_WEBAUTHN);
                 throw new UserNotFoundError(udoc._id);
+            }
+            if (isVirtualAccountDoc(loginUser)) {
+                await token.del(challenge, token.TYPE_WEBAUTHN);
+                throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
             }
             if (!loginUser.hasPriv(PRIV.PRIV_USER_PROFILE)) {
                 await token.del(challenge, token.TYPE_WEBAUTHN);
@@ -418,6 +433,9 @@ export class UserRegisterHandler extends Handler {
     @post('mail', Types.Email)
     async post({}, mail: string) {
         const signing = authSigningReturn(this);
+        if (isReservedVirtualAccountEmail(mail)) {
+            throw new ValidationError('mail', null, localizedErrorText`该邮箱域名为系统保留域，不可用于注册`);
+        }
         if (await user.getByEmail('system', mail)) throw new UserAlreadyExistError(mail);
         const mailDomain = mail.split('@')[1];
         if (await BlackListModel.get(`mail::${mailDomain}`)) throw new BlacklistedError(mailDomain);
@@ -485,6 +503,9 @@ class UserRegisterWithCodeHandler extends Handler {
         if (!Types.Username[1](uname)) throw new ValidationError('uname');
         if (password !== verify) throw new VerifyPasswordError();
         const mail = this.tdoc.mail || `${randomstring(12)}@invalid.local`; // some random email to remove in the future
+        if (isReservedVirtualAccountEmail(mail)) {
+            throw new ValidationError('mail', null, localizedErrorText`该邮箱域名为系统保留域，不可用于注册`);
+        }
         const uid = await user.create(mail, uname, password, undefined, this.request.ip);
         await token.del(code, token.TYPE_REGISTRATION);
         const [id, mailDomain] = mail.split('@');
@@ -516,6 +537,7 @@ class UserLostPassHandler extends Handler {
         if (!system.get('smtp.user')) throw new SendMailError(mail, 'SMTP unconfigured');
         const udoc = await user.getByEmail('system', mail);
         if (!udoc) throw new UserNotFoundError(mail);
+        if (isVirtualAccountDoc(udoc)) throw new ForbiddenError(localizedErrorText`虚拟账号不支持找回密码`);
         await Promise.all([this.limitRate('send_mail', 3600, 30), this.limitRate('send_mail', 60, 1, mail), oplog.log(this, 'user.lostpass', {})]);
         const [tid] = await token.add(token.TYPE_LOSTPASS, system.get('session.unsaved_expire_seconds'), {
             uid: udoc._id,
@@ -541,6 +563,8 @@ class UserLostPassWithCodeHandler extends Handler {
         const signing = tokenSigningReturn(tdoc);
         if (signing && signing.domainId !== this.domain._id) throw new ValidationError('collectSign');
         const udoc = await user.getById(domainId, tdoc.uid);
+        if (!udoc) throw new UserNotFoundError(tdoc.uid);
+        if (isVirtualAccountDoc(udoc)) throw new ForbiddenError(localizedErrorText`虚拟账号不支持重置密码`);
         this.response.body = { uname: udoc.uname };
         if (signing) exposeSigningReturn(this, signing.path);
         this.response.template = 'user_lostpass_with_code.html';
@@ -555,6 +579,12 @@ class UserLostPassWithCodeHandler extends Handler {
         const signing = tokenSigningReturn(tdoc);
         if (signing && signing.domainId !== this.domain._id) throw new ValidationError('collectSign');
         if (password !== verifyPassword) throw new VerifyPasswordError();
+        const target = await user.getById(domainId, tdoc.uid);
+        if (!target) throw new UserNotFoundError(tdoc.uid);
+        if (isVirtualAccountDoc(target)) {
+            await token.del(code, token.TYPE_LOSTPASS);
+            throw new ForbiddenError(localizedErrorText`虚拟账号不支持重置密码`);
+        }
         await user.setById(tdoc.uid, { authenticators: [], tfa: false });
         await user.setPassword(tdoc.uid, password);
         await token.del(code, token.TYPE_LOSTPASS);
@@ -562,51 +592,107 @@ class UserLostPassWithCodeHandler extends Handler {
     }
 }
 
-interface ProfileMindmapNode {
-    _id?: unknown;
-    parentId?: unknown;
-    topic?: unknown;
-    courseVisibility?: unknown;
-    problemIds?: unknown;
-}
-
-function profileNodeId(value: unknown): string {
-    if (value == null) return '';
-    if (value instanceof ObjectId) return value.toHexString();
-    const text = String(value).trim();
-    return text;
-}
-
-function profileNodeIsRoot(node: ProfileMindmapNode, rootId: string): boolean {
-    if (node.parentId === null || node.parentId === undefined) return true;
-    return rootId !== '' && profileNodeId(node._id) === rootId;
-}
-
-function profileCourseNodeId(node: ProfileMindmapNode, byId: ReadonlyMap<string, ProfileMindmapNode>, rootId: string): string | null {
-    const seen = new Set<string>();
-    let current: ProfileMindmapNode | undefined = node;
-    while (current) {
-        const id = profileNodeId(current._id);
-        if (!id) throw new TypeError('mindmap node missing id');
-        if (seen.has(id)) throw new TypeError(`mindmap cycle at node ${id}`);
-        seen.add(id);
-        if (profileNodeIsRoot(current, rootId)) return null;
-        const parentId = profileNodeId(current.parentId);
-        const parent = byId.get(parentId);
-        if (!parent) throw new TypeError(`mindmap node ${id} missing parent ${parentId}`);
-        if (profileNodeIsRoot(parent, rootId)) return id;
-        current = parent;
-    }
-    return null;
-}
-
 class UserDetailHandler extends Handler {
     @param('uid', Types.Int)
     async get(domainId: string, uid: number) {
         if (uid === 0) throw new UserNotFoundError(0);
+        const udoc = await user.getById(domainId, uid);
+        if (!udoc) throw new UserNotFoundError(uid);
+        if (isVirtualAccountDoc(udoc)) {
+            const rawDisabledAt = udoc._udoc?.virtualDisabledAt;
+            const isActiveVirtual = !(rawDisabledAt instanceof Date);
+            const disabledAtIso = rawDisabledAt instanceof Date ? rawDisabledAt.toISOString() : null;
+            const bio = typeof udoc._udoc?.bio === 'string' ? udoc._udoc.bio : typeof udoc.bio === 'string' ? udoc.bio : '';
+            const mindmap = (global as any).Hydro?.model?.mindmap;
+            const aclUser = this.user as User & {
+                _problemAclLoaded?: boolean;
+                _problemAclDomainId?: string;
+                _aclFencedPids?: Set<number>;
+            };
+            const hasLoadedDomainAcl =
+                typeof domainId === 'string' &&
+                domainId.length > 0 &&
+                aclUser._problemAclLoaded === true &&
+                aclUser._problemAclDomainId === domainId;
+            const canViewPublicVirtualProblems =
+                hasLoadedDomainAcl &&
+                (this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(PERM.PERM_VIEW_PROBLEM));
+            const fencedPids = Array.from(aclUser._aclFencedPids || [])
+                .filter((pid): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid))
+                .sort((a, b) => a - b);
+            const virtualProblemClauses: Filter<ProblemDoc>[] = [
+                {
+                    owner: uid,
+                    hidden: { $ne: true },
+                    $or: [{ archivedAt: { $exists: false } }, { archivedAt: null }],
+                },
+                { 'aclMutationLocks.uid': { $ne: this.user._id } } as Filter<ProblemDoc>,
+            ];
+            if (fencedPids.length) {
+                virtualProblemClauses.push({ docId: { $nin: fencedPids } });
+            }
+            const virtualProblemFilter: Filter<ProblemDoc> | null = canViewPublicVirtualProblems
+                ? { $and: virtualProblemClauses }
+                : null;
+            const [virtualMindmaps, virtualProblems, virtualProblemTotal] = await Promise.all([
+                typeof mindmap?.listPublicMindmapsByOwnerUid === 'function'
+                    ? mindmap.listPublicMindmapsByOwnerUid(uid)
+                    : Promise.resolve([]),
+                virtualProblemFilter
+                    ? problem
+                          .getMulti(domainId, virtualProblemFilter, [...problem.PROJECTION_LIST])
+                          .sort({ docId: 1 })
+                          .limit(200)
+                          .toArray()
+                    : Promise.resolve([]),
+                virtualProblemFilter ? problem.count(domainId, virtualProblemFilter) : Promise.resolve(0),
+            ]);
+            for (const pdoc of virtualProblems) delete pdoc.managedAuthoring;
+            const virtualUdoc = {
+                _id: udoc._id,
+                uname: udoc.uname,
+                avatar: udoc.avatar || '',
+                avatarUrl: avatar(udoc.avatar || '', 128),
+                bio,
+                role: 'virtual',
+                roleLabel: '虚拟账号',
+                isVirtual: true,
+                active: isActiveVirtual,
+                disabledAt: disabledAtIso,
+                regat: udoc.regat,
+            };
+            this.response.template = 'user_detail.html';
+            this.response.body = {
+                isSelfProfile: false,
+                isVirtualAccount: true,
+                virtualAccount: {
+                    uid: udoc._id,
+                    uname: udoc.uname,
+                    bio,
+                    active: isActiveVirtual,
+                    disabledAt: disabledAtIso,
+                },
+                udoc: virtualUdoc,
+                virtualMindmaps,
+                virtualProblems,
+                virtualProblemTotal,
+                canSendMessage: false,
+                showSubmissionStats: false,
+                showRankingStats: false,
+                profileStats: null,
+                sdoc: null,
+                pdocs: [],
+                tags: [],
+                problemSetCompletions: [],
+                knowledgeNodeCompletions: [],
+                tdocs: [],
+                daily: {},
+            };
+            this.UiContext.extraTitleContent = udoc.uname;
+            return;
+        }
         const isSelfProfile = this.user._id === uid;
-        const [udoc, sdoc, recordStatistics] = await Promise.all([
-            user.getById(domainId, uid),
+        const [sdoc, recordStatistics] = await Promise.all([
             token.getMostRecentSessionByUid(uid, ['createAt', 'updateAt']),
             getUserRecordStatistics(
                 RecordModel.coll,
@@ -614,7 +700,6 @@ class UserDetailHandler extends Handler {
                 { domainId, uid },
             ),
         ]);
-        if (!udoc) throw new UserNotFoundError(uid);
         const pdocs: ProblemDoc[] = [];
         const acInfo: Record<string, number> = {};
         let problemSetCompletions: ProfileCompletionItem[] = [];
@@ -626,7 +711,7 @@ class UserDetailHandler extends Handler {
                     domainId,
                     psdocs.map((i) => i.docId),
                     this.user,
-                    [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'knowledgeMapId', 'managedAuthoring'],
+                    [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'managedAuthoring'],
                     false,
                     true,
                 ),
@@ -685,52 +770,11 @@ class UserDetailHandler extends Handler {
             );
         }
         const mindmap = (global as any).Hydro?.model?.mindmap;
-        if (this.user.hasPerm(PERM.PERM_VIEW_PROBLEM) && mindmap?.listPublicMaps && mindmap.getPublicSnapshot) {
-            const maps = await mindmap.listPublicMaps();
-            const publicNodes: Array<{
-                id: string;
-                title: string;
-                href?: string;
-                subtitle?: string;
-                knowledgeMapId?: string;
-                problemIds?: unknown;
-            }> = [];
-            for (const map of maps) {
-                const snapshot = await mindmap.getPublicSnapshot(map._id);
-                if (!snapshot) continue;
-                const mapTitle = String(snapshot.config?.title || map.title || '').trim();
-                const mapId = String(snapshot.config?._id || map._id);
-                if (!mapId) throw new TypeError('public knowledge map missing id');
-                const snapshotNodes = (snapshot.nodes || []) as ProfileMindmapNode[];
-                const rootId = profileNodeId(snapshot.config?.rootNodeId);
-                const nodesById = new Map<string, ProfileMindmapNode>();
-                for (const node of snapshotNodes) {
-                    const id = profileNodeId(node._id);
-                    if (!id) continue;
-                    if (nodesById.has(id)) throw new TypeError(`mindmap node duplicated ${id} map=${mapId}`);
-                    nodesById.set(id, node);
-                }
-                for (const node of snapshotNodes) {
-                    const id = profileNodeId(node._id);
-                    if (!id) throw new TypeError(`mindmap node missing id map=${mapId}`);
-                    const topic = String(node.topic || '').trim();
-                    if (!topic) throw new TypeError(`mindmap node ${id} topic must be non-empty`);
-                    const courseId = profileCourseNodeId(node, nodesById, rootId);
-                    if (!courseId) continue;
-                    const course = nodesById.get(courseId);
-                    if (!course) throw new TypeError(`mindmap course node ${courseId} missing map=${mapId}`);
-                    if (course.courseVisibility !== 'public') continue;
-                    publicNodes.push({
-                        id,
-                        title: topic,
-                        href: `/mindmap?course=${courseId}`,
-                        knowledgeMapId: mapId,
-                        subtitle: maps.length > 1 && mapTitle && mapTitle !== topic ? mapTitle : undefined,
-                        ...(node.problemIds !== undefined ? { problemIds: node.problemIds } : {}),
-                    });
-                }
+        if (this.user.hasPerm(PERM.PERM_VIEW_PROBLEM) && mindmap) {
+            const publicNodes = await loadPublicProfileMindmapNodes(mindmap);
+            if (publicNodes.length) {
+                knowledgeNodeCompletions = knowledgeNodeCompletionCounts({ problems: pdocs, publicNodes });
             }
-            knowledgeNodeCompletions = knowledgeNodeCompletionCounts({ problems: pdocs, publicNodes });
         }
         // `managedAuthoring` is read only to compute canonical mindmap completions.
         // Strip internal authoring workflow state before exposing `pdocs` on the public profile.
@@ -843,6 +887,20 @@ class UserSolutionListHandler extends Handler {
         if (uid === 0) throw new UserNotFoundError(0);
         const udoc = await user.getById(domainId, uid);
         if (!udoc) throw new UserNotFoundError(uid);
+        if (isVirtualAccountDoc(udoc)) {
+            this.response.template = 'user_solutions.html';
+            this.response.body = {
+                isVirtualAccount: true,
+                udoc: { _id: udoc._id, uname: udoc.uname, role: 'virtual', isVirtual: true },
+                psdocs: [],
+                pdict: {},
+                page: 1,
+                pageCount: 0,
+                count: 0,
+            };
+            this.UiContext.extraTitleContent = `${udoc.uname} 的题解`;
+            return;
+        }
         const { viewablePids, pdict } = await resolveViewableUserSolutionProblems(
             {
                 listSolutionParentIds: (d, targetUid) => SolutionModel.getParentIdsByUser(d, targetUid),
@@ -961,7 +1019,7 @@ class OauthCallbackHandler extends Handler {
         delete this.session.oauthRedirect;
         if (!signing && this.session.oauthBind === args.type) {
             delete this.session.oauthBind;
-            if (!this.user?._id || !this.user.hasPriv(PRIV.PRIV_USER_PROFILE)) {
+            if (!this.user?._id || !this.user.hasPriv(PRIV.PRIV_USER_PROFILE) || isVirtualAccountDoc(this.user)) {
                 throw new ForbiddenError();
             }
             if (existing.some((id) => id && id !== this.user._id)) {
@@ -976,6 +1034,7 @@ class OauthCallbackHandler extends Handler {
         if (effective) {
             const udoc = await user.getById('system', effective);
             if (!udoc) throw new UserNotFoundError(effective);
+            if (isVirtualAccountDoc(udoc)) throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
             if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(udoc.uname, udoc.banReason);
             if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || this.domain?._id || args.domainId || 'system', udoc)) return;
             await successfulAuth.call(this, udoc);
@@ -984,6 +1043,7 @@ class OauthCallbackHandler extends Handler {
         }
         const udoc = r.email ? await user.getByEmail('system', r.email) : null;
         if (udoc) {
+            if (isVirtualAccountDoc(udoc)) throw new ForbiddenError(localizedErrorText`虚拟账号不允许登录`);
             if (!udoc.hasPriv(PRIV.PRIV_USER_PROFILE)) throw new BlacklistedError(udoc.uname, udoc.banReason);
             await Promise.all(ids.map((i) => this.ctx.oauth.set(args.type, i, udoc._id)));
             if (await blockNormalBrowserLoginIfNeeded.call(this, signing?.domainId || this.domain?._id || args.domainId || 'system', udoc)) return;
@@ -1097,6 +1157,7 @@ const UserApi = {
             const domainId = resolveApiUserDomainId(c, arg.domainId);
             const auto = (arg.ids?.length && arg.ids) || arg.auto || [];
             if (auto.length) {
+                const isExplicitIds = Boolean(arg.ids?.length);
                 const maybeId = auto.filter((i) => !Number.isNaN(+i));
                 const result = [];
                 if (maybeId.length) {
@@ -1105,24 +1166,30 @@ const UserApi = {
                         maybeId.map((i) => +i),
                     );
                     for (const i in udocs) udocs[i].avatarUrl = avatar(udocs[i].avatar);
-                    result.push(...Object.values(udocs));
+                    for (const candidate of Object.values(udocs)) {
+                        if (!isExplicitIds && isVirtualAccountDoc(candidate)) continue;
+                        result.push(candidate);
+                    }
                 }
                 const notFound = auto.filter((i) => !result.find((j) => j._id === +i));
                 if (notFound.length > 50) return result; // reject if too many
                 for (const i of notFound) {
                     const udoc = (await user.getByUname(domainId, i.toString())) || (await user.getByEmail(domainId, i.toString()));
-                    if (udoc) result.push(udoc);
+                    if (udoc && !isVirtualAccountDoc(udoc)) result.push(udoc);
                 }
                 return result;
             }
             if (!arg.search) return [];
             const limit = Math.min(arg.limit || 10, 10);
             const canViewStudentIdentity = c.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO);
-            const udoc =
+            const rawExact =
                 (await user.getById(domainId, +arg.search)) ||
                 (await user.getByUname(domainId, arg.search)) ||
                 (await user.getByEmail(domainId, arg.search));
-            const udocs: User[] = arg.exact ? [] : await user.getPrefixList(domainId, arg.search, limit);
+            const udoc = rawExact && !isVirtualAccountDoc(rawExact) ? rawExact : null;
+            const udocs: User[] = arg.exact
+                ? []
+                : (await user.getPrefixList(domainId, arg.search, limit)).filter((candidate) => candidate && !isVirtualAccountDoc(candidate));
             if (udoc && !udocs.find((i) => i._id === udoc._id)) {
                 udocs.pop();
                 udocs.unshift(udoc);
@@ -1137,7 +1204,7 @@ const UserApi = {
                 if (missingUids.length) {
                     const matchedUsers = await user.getList(domainId, missingUids);
                     for (const uid of missingUids) {
-                        if (matchedUsers[uid]?._id === uid) udocs.push(matchedUsers[uid]);
+                        if (matchedUsers[uid]?._id === uid && !isVirtualAccountDoc(matchedUsers[uid])) udocs.push(matchedUsers[uid]);
                     }
                 }
             }

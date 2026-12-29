@@ -116,20 +116,20 @@ describe('s19 knowledge mindmap', () => {
     expect(toolbars.length).toBeGreaterThan(0);
     const block = toolbars
       .map((tag) => toolbarBlock(src, tag.text))
-      .find((text) => text.includes('ariaLabel="课程"'));
+      .find((text) => text.includes('ariaLabel="公共导图"'));
     expect(block).toBeDefined();
     const bar = block ?? '';
     const open = findOpenTags(bar, 'Toolbar')[0];
     expect(open).toBeDefined();
-    // 标题在工具栏外的 PageHeader。栏内切换器固定宽度，避免长课程名把 h-10 撑开。
+    // 标题在工具栏外的 PageHeader。栏内切换器固定宽度，避免长导图名把 h-10 撑开。
     const tokens = classLists(bar).find((list) => COMPACT_TOOLBAR.every((token) => list.includes(token)));
     expect(tokens).toBeDefined();
     expect(tokens?.includes('flex-nowrap')).toBe(true);
     expect(tokens?.includes('flex-wrap')).toBe(false);
-    expect(src).toContain('title={config.title}');
+    expect(src).toContain('title={activeMap.title}');
     const children = bar.slice(open?.text.length ?? 0);
     expect(children.trimStart().startsWith('<SimpleSelect')).toBe(true);
-    const switchers = findOpenTags(bar, 'SimpleSelect').filter((tag) => tag.text.includes('ariaLabel="课程"'));
+    const switchers = findOpenTags(bar, 'SimpleSelect').filter((tag) => tag.text.includes('ariaLabel="公共导图"'));
     expect(switchers.length).toBeGreaterThan(0);
     expect(switchers.every((tag) => SELECT_SIZE_SM.test(tag.text))).toBe(true);
     expect(switchers.every((tag) => tag.text.includes('shrink-0') && tag.text.includes('w-56'))).toBe(true);

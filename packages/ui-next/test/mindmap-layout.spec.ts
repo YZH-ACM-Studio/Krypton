@@ -13,7 +13,6 @@ function makeNode(id: string, parentId: string | null, order: number, extra: Par
     parentId,
     topic: id,
     tags: [],
-    problemIds: [],
     order,
     createdAt: version,
     updatedAt: version,

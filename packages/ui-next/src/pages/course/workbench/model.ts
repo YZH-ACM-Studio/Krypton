@@ -1,6 +1,6 @@
 import { isRecord } from '@hydrooj/common';
 import type { DomainUserOption } from '@/components/domain-user-search';
-import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, CourseFile, CourseRecord, GroupRefView, SectionDraft } from '../types';
+import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, CourseFile, CourseMindmapWorkspace, CourseRecord, GroupRefView, SectionDraft } from '../types';
 
 export type CourseTab = 'chapters' | 'students' | 'exam' | 'mindmap' | 'videos' | 'portrait' | 'settings';
 
@@ -56,8 +56,7 @@ export interface CourseEditorPageData {
   ownerUser?: DomainUserOption;
   maintainerUsers?: DomainUserOption[];
   files: CourseFile[];
-  mindmaps: Array<{ _id: string; title: string; visibility: 'public' }>;
-  courseOwnedMindmap?: { _id: string; title: string; updatedAt: string };
+  mindmapWorkspace?: CourseMindmapWorkspace;
   courseExamContest?: unknown;
 }
 

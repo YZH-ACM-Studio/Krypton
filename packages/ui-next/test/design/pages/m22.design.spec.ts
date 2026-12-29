@@ -14,10 +14,9 @@ const COURSE_MODEL = 'src/pages/course/workbench/model.ts';
 const ASSIGN = 'src/pages/course/assign.tsx';
 const VIDEO_EDITOR = 'src/pages/course/video-editor.tsx';
 const VIDEO_STATS = 'src/pages/course/video-stats.tsx';
-const MINDMAP = 'src/pages/course/mindmap-editor.tsx';
 const EXAM_SETTINGS = 'src/pages/course/course-exam-settings.tsx';
 
-const LANE_FILES = [EDITOR, ASSIGN, VIDEO_EDITOR, VIDEO_STATS, MINDMAP, EXAM_SETTINGS] as const;
+const LANE_FILES = [EDITOR, ASSIGN, VIDEO_EDITOR, VIDEO_STATS, EXAM_SETTINGS] as const;
 
 const TAB_LABELS = ['章节', '学生与可见性', '结业考试', '导图', '观看统计', '设置'] as const;
 
@@ -42,14 +41,6 @@ describe('m22 course editor', () => {
     expectPageStructure(VIDEO_STATS, {
       widths: ['wide'],
       workspace: 'forbidden',
-      minPageHeaders: 1,
-    });
-  });
-
-  it('页面结构 mindmap-editor.tsx', () => {
-    expectPageStructure(MINDMAP, {
-      widths: ['wide', 'full'],
-      workspace: 'allowed',
       minPageHeaders: 1,
     });
   });

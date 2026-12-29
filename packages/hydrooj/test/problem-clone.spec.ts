@@ -122,16 +122,14 @@ describe('physical problem storage clone', () => {
         expect(rejection).to.be.lessThan(creation);
     });
 
-    it('requires every trusted programming import to bind one public map while preserving map-only drafts', () => {
+    it('supports multi-public-map knowledge mounting without single knowledgeMapId lock in addWithId', () => {
         const source = readFileSync(resolve(__dirname, '../src/model/problem.ts'), 'utf8');
         const start = source.indexOf('static async addWithId(');
         const end = source.indexOf('static async createManagedProgrammingDraft', start);
         const method = source.slice(start, end);
 
         expect(method).to.include("if (problemKind === 'programming') {");
-        expect(method).to.include('knowledgeMapId: meta.knowledgeMapId');
-        expect(method).to.include('allowSolePublicMap: !meta.knowledgeMapId');
-        expect(method).to.include('args.knowledgeMapId = knowledge.mapId');
+        expect(method).to.include('materializeKnowledgeMindmapTags(meta.knowledgeNodeIds ?? []');
         expect(method).to.include('if (meta.knowledgeNodeIds !== undefined) args.knowledgeNodeIds = knowledge.nodeIds');
         expect(method).to.include("requireKnowledgePair: problemKind !== 'programming' || meta.knowledgeNodeIds !== undefined");
         expect(method).not.to.include("if (problemKind === 'programming') args.knowledgeNodeIds = []");
@@ -145,7 +143,6 @@ describe('physical problem storage clone', () => {
 
         expect(start).to.be.greaterThan(-1);
         expect(method).to.include("problemKind: 'programming'");
-        expect(method).to.include('knowledgeMapId: options.knowledgeMapId');
         expect(method).to.include('managedProgrammingCreateAuthority');
         expect(method).not.to.include("authoringMode: 'managed'");
         expect(method).not.to.include('managedAuthoring');
@@ -158,28 +155,28 @@ describe('physical problem storage clone', () => {
         const method = source.slice(start, end);
 
         expect(method).to.include('ProblemModel.addTrustedProgrammingProblem(');
-        expect(method).to.include('knowledgeMapId: knowledge.mapId');
         expect(method).to.include('knowledgeNodeIds: []');
     });
 
-    it('resolves one public map before a Hydro archive import can create any problem', () => {
+    it('imports Hydro archives through createManagedProgrammingDraft with empty initial mindmapNodeIds', () => {
         const source = readFileSync(resolve(__dirname, '../src/model/problem.ts'), 'utf8');
         const start = source.indexOf('static async import(');
         const end = source.indexOf('static async export(', start);
         const method = source.slice(start, end);
 
-        const resolution = method.indexOf('resolveProgrammingKnowledgeMap(options.knowledgeMapId)');
-        const extraction = method.indexOf("if (filepath.endsWith('.zip'))");
-        const creation = method.indexOf('knowledgeMapId: importKnowledge.mapId');
-        expect(resolution).to.be.greaterThan(-1);
-        expect(resolution).to.be.lessThan(extraction);
-        expect(creation).to.be.greaterThan(extraction);
+        expect(method).to.include("if (filepath.endsWith('.zip'))");
         expect(method).to.include('mindmapNodeIds: []');
+        expect(method).to.include('ProblemModel.createManagedProgrammingDraft(');
     });
 
-    it('plumbs an explicit map through every non-interactive programming ingestion path', () => {
+    it('routes every non-interactive programming ingestion path through addTrustedProgrammingProblem with empty knowledgeNodeIds', () => {
+        const crawlerSource = readFileSync(resolve(process.cwd(), 'packages/hydrooj/src/handler/crawler.ts'), 'utf8');
+        expect(crawlerSource).to.include('addTrustedProgrammingProblem(');
+        expect(crawlerSource).to.include('knowledgeNodeIds: []');
+        expect(crawlerSource).not.to.include('ProblemModel.add(');
+        expect(crawlerSource).not.to.include('problem.add(');
+
         const directSources = [
-            'packages/hydrooj/src/handler/crawler.ts',
             'packages/import-hoj/index.ts',
             'packages/import-qduoj/index.ts',
             'packages/vjudge/src/index.ts',
@@ -198,11 +195,11 @@ describe('physical problem storage clone', () => {
             expect(source).not.to.include('ProblemModel.add(');
             expect(source).not.to.include('problem.add(');
         }
-        const fpsImports = [...directSources[4].matchAll(/this\.run\(([^)]+)\)/g)];
+        const fpsImports = [...directSources[3].matchAll(/this\.run\(([^)]+)\)/g)];
         expect(fpsImports).to.have.length(2);
         for (const [, args] of fpsImports) {
             expect(args).to.match(/^domainId,\s*\w+,\s*knowledge\.mapId$/);
         }
-        expect(directSources[4]).to.include('knowledgeMapId,');
+        expect(directSources[3]).to.include('knowledgeMapId,');
     });
 });

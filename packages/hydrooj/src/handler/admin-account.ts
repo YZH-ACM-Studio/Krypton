@@ -35,6 +35,14 @@ import RecordModel from '../model/record';
 import system from '../model/system';
 import token from '../model/token';
 import user, { handleMailLower } from '../model/user';
+import {
+    createVirtualAccount,
+    isReservedVirtualAccountEmail,
+    isVirtualAccountDoc,
+    listVirtualAccounts,
+    setVirtualAccountActive,
+    updateVirtualAccount,
+} from '../model/virtual-account';
 import { Handler, param, Types } from '../service/server';
 import db from '../service/db';
 import { studentDirectory } from '../service/student-directory';
@@ -62,6 +70,9 @@ const ACCOUNT_PROJECTION = {
     authenticators: 1,
     adminDisabled: 1,
     banReason: 1,
+    isVirtual: 1,
+    virtualDisabledAt: 1,
+    virtualRevision: 1,
 } as const;
 
 const PRIVILEGE_ENTRIES = Object.entries(PRIV)
@@ -71,6 +82,7 @@ const KNOWN_PRIV_MASK = PRIVILEGE_ENTRIES.reduce((mask, entry) => mask | entry.v
 const LIST_SORTS = new Set(['uid', 'username', 'registeredAt', 'lastLoginAt']);
 const LIST_ORDERS = new Set(['asc', 'desc']);
 const LIST_STATUSES = new Set(['all', 'enabled', 'disabled']);
+const LIST_ACCOUNT_TYPES = new Set(['all', 'regular', 'virtual']);
 const LIST_ADMIN_FILTERS = new Set(['all', 'yes', 'no']);
 const LIST_SECURITY_FILTERS = new Set(['all', 'tfa', 'webauthn', 'oauth', 'none']);
 const LIST_BINDING_FILTERS = new Set(['all', 'bound', 'unbound']);
@@ -80,6 +92,7 @@ const ACCOUNT_DETAIL_VIEWS = new Set(['profile', 'security', 'permissions', 'rel
 const ACCOUNT_LIST_RETURN_QUERY_KEYS = [
     'q',
     'status',
+    'accountType',
     'admin',
     'security',
     'binding',
@@ -246,6 +259,9 @@ function convertTargetPolicyError(error: unknown): never {
 }
 
 function assertTarget(actorUid: number, target: any, operation: AccountTargetOperation) {
+    if (isVirtualAccountDoc(target)) {
+        throw new BadRequestError(localizedErrorText`虚拟账号请通过虚拟账号专用操作管理`);
+    }
     try {
         validateAccountTarget({ actorUid, targetUid: target._id, targetPriv: target.priv, operation });
     } catch (error) {
@@ -378,6 +394,7 @@ function validateImportRows(rows: ReturnType<typeof parseAccountImportForCommit>
     const validated = rows.map((row) => {
         if (row.status !== 'ok') return row;
         if (!Types.Email[1](row.email)) return { ...row, status: 'invalid' as const, message: '邮箱格式无效' };
+        if (isReservedVirtualAccountEmail(row.email)) return { ...row, status: 'invalid' as const, message: '该邮箱域名为系统保留域' };
         if (!Types.Username[1](row.username)) return { ...row, status: 'invalid' as const, message: '用户名格式无效' };
         if (!Types.Password[1](row.password)) return { ...row, status: 'invalid' as const, message: '密码格式无效' };
         return row;
@@ -388,6 +405,7 @@ function validateImportRows(rows: ReturnType<typeof parseAccountImportForCommit>
 interface ListQuery {
     q: string;
     status: string;
+    accountType: string;
     admin: string;
     security: string;
     binding: string;
@@ -407,6 +425,9 @@ interface ListQuery {
 interface AccountListRow extends AccountCsvRow {
     avatarUrl: string;
     isAdmin: boolean;
+    isVirtual: boolean;
+    virtualDisabledAt?: Date | null;
+    virtualRevision?: number;
     hasTfa: boolean;
     hasWebAuthn: boolean;
     oauthProviders: string[];
@@ -426,6 +447,7 @@ function parseListQuery(args: any): ListQuery {
     return {
         q: stringArg(args.q, 'q', 200).trim(),
         status: enumArg(args.status, 'status', LIST_STATUSES, 'all'),
+        accountType: enumArg(args.accountType, 'accountType', LIST_ACCOUNT_TYPES, 'all'),
         admin: enumArg(args.admin, 'admin', LIST_ADMIN_FILTERS, 'all'),
         security: enumArg(args.security, 'security', LIST_SECURITY_FILTERS, 'all'),
         binding: enumArg(args.binding, 'binding', LIST_BINDING_FILTERS, 'all'),
@@ -527,8 +549,24 @@ async function buildAccountListMongoFilter(
         andClauses.push({ _id: { $nin: [...excludedUids] } });
     }
 
-    if (query.status === 'disabled') andClauses.push({ priv: PRIV.PRIV_NONE });
-    else if (query.status === 'enabled') andClauses.push({ priv: { $ne: PRIV.PRIV_NONE } });
+    if (query.accountType === 'virtual') andClauses.push({ isVirtual: true });
+    else if (query.accountType === 'regular') andClauses.push({ isVirtual: { $ne: true } });
+
+    if (query.status === 'disabled') {
+        andClauses.push({
+            $or: [
+                { isVirtual: { $ne: true }, priv: PRIV.PRIV_NONE },
+                { isVirtual: true, virtualDisabledAt: { $type: 'date' } },
+            ],
+        });
+    } else if (query.status === 'enabled') {
+        andClauses.push({
+            $or: [
+                { isVirtual: { $ne: true }, priv: { $ne: PRIV.PRIV_NONE } },
+                { isVirtual: true, $or: [{ virtualDisabledAt: null }, { virtualDisabledAt: { $exists: false } }] },
+            ],
+        });
+    }
 
     if (query.admin === 'yes') andClauses.push({ priv: { $bitsAllSet: PRIV.PRIV_EDIT_SYSTEM } });
     else if (query.admin === 'no') andClauses.push({ priv: { $not: { $bitsAllSet: PRIV.PRIV_EDIT_SYSTEM } } });
@@ -551,10 +589,10 @@ async function buildAccountListMongoFilter(
         andClauses.push({ regat: range });
     }
     if (query.loginFrom || query.loginTo) {
-        const range: Record<string, Date> = {};
-        if (query.loginFrom) range.$gte = query.loginFrom;
+        const range: Record<string, Date> = { $gt: new Date(0) };
+        if (query.loginFrom && query.loginFrom.getTime() > 0) range.$gte = query.loginFrom;
         if (query.loginTo) range.$lte = query.loginTo;
-        andClauses.push({ loginat: range });
+        andClauses.push({ isVirtual: { $ne: true } }, { loginat: range });
     }
 
     if (query.q) {
@@ -610,29 +648,42 @@ async function hydrateAccountRows(handler: Handler, rawUsers: any[]): Promise<Ac
     return rawUsers.map((raw) => {
         const binding = bindingDict[String(raw._id)] || null;
         const oauthProviders = (oauthByUid.get(raw._id) || []).sort();
+        const virtual = isVirtualAccountDoc(raw);
+        const virtualDisabledAt = raw.virtualDisabledAt instanceof Date ? raw.virtualDisabledAt : null;
         return {
             uid: raw._id,
             username: String(raw.uname || ''),
             email: String(raw.mail || ''),
             displayName: displayNames.get(raw._id) || '',
-            status: raw.priv === PRIV.PRIV_NONE ? 'disabled' : 'enabled',
+            status: virtual ? (virtualDisabledAt ? 'disabled' : 'enabled') : raw.priv === PRIV.PRIV_NONE ? 'disabled' : 'enabled',
             school: String(raw.school || ''),
             studentId: String(raw.studentId || ''),
             priv: Number(raw.priv || 0),
             registeredAt: raw.regat || null,
-            lastLoginAt: raw.loginat || null,
-            avatarUrl: avatar(raw.avatar || `gravatar:${raw.mail}`, 64),
-            isAdmin: isSystemAdmin(Number(raw.priv || 0)),
-            hasTfa: !!raw.tfa,
-            hasWebAuthn: !!raw.authenticators?.length,
-            oauthProviders,
-            binding: binding
+            lastLoginAt: virtual ? null : raw.loginat || null,
+            avatarUrl: avatar(raw.avatar || (virtual ? '' : `gravatar:${raw.mail}`), 64),
+            isAdmin: !virtual && isSystemAdmin(Number(raw.priv || 0)),
+            isVirtual: virtual,
+            ...(virtual
                 ? {
-                      studentId: String(binding.studentId || ''),
-                      realName: String(binding.realName || ''),
-                      enrollmentYear: binding.enrollmentYear ?? null,
+                      virtualDisabledAt,
+                      virtualRevision:
+                          typeof raw.virtualRevision === 'number' && Number.isSafeInteger(raw.virtualRevision) && raw.virtualRevision >= 1
+                              ? raw.virtualRevision
+                              : 1,
                   }
-                : null,
+                : {}),
+            hasTfa: !virtual && !!raw.tfa,
+            hasWebAuthn: !virtual && !!raw.authenticators?.length,
+            oauthProviders: virtual ? [] : oauthProviders,
+            binding:
+                virtual || !binding
+                    ? null
+                    : {
+                          studentId: String(binding.studentId || ''),
+                          realName: String(binding.realName || ''),
+                          enrollmentYear: binding.enrollmentYear ?? null,
+                      },
             protected: raw._id === SUPERADMIN_UID,
         };
     });
@@ -741,13 +792,14 @@ async function getAccountDetail(
             .toArray(),
         oplog.coll
             .find(
-                { type: { $regex: '^admin\\.account\\.' }, $or: [{ targetUid: uid }, { targetUids: uid }] },
+                { type: { $regex: '^(admin\\.account|virtual_account)\\.' }, $or: [{ targetUid: uid }, { targetUids: uid }] },
                 {
                     projection: {
                         type: 1,
                         time: 1,
                         operator: 1,
                         operateIp: 1,
+                        ua: 1,
                         result: 1,
                         before: 1,
                         after: 1,
@@ -766,14 +818,17 @@ async function getAccountDetail(
     ]);
     const domainNames = new Map(allDomains.map((doc) => [doc._id, doc.name]));
     const summary = safeUserSummary(raw, systemUser?.displayName || '');
+    const virtual = isVirtualAccountDoc(raw);
+    const virtualDisabledAt = raw.virtualDisabledAt instanceof Date ? raw.virtualDisabledAt : null;
     return {
         account: {
             ...summary,
+            ...(virtual ? { status: virtualDisabledAt ? 'disabled' : 'enabled' } : {}),
             profileVersion: accountProfileVersion(summary),
             registeredAt: raw.regat || null,
-            lastLoginAt: raw.loginat || null,
-            registrationIps: Array.isArray(raw.ip) ? raw.ip.map(String) : [],
-            lastLoginIp: String(raw.loginip || ''),
+            lastLoginAt: virtual ? null : raw.loginat || null,
+            registrationIps: virtual ? [] : Array.isArray(raw.ip) ? raw.ip.map(String) : [],
+            lastLoginIp: virtual ? '' : String(raw.loginip || ''),
             disabled: raw.adminDisabled
                 ? {
                       at: raw.adminDisabled.at || null,
@@ -783,8 +838,18 @@ async function getAccountDetail(
                 : null,
             banReason: String(raw.banReason || ''),
             protected: uid === SUPERADMIN_UID,
-            isAdmin: isSystemAdmin(Number(raw.priv || 0)),
-            avatarUrl: avatar(raw.avatar || `gravatar:${raw.mail}`, 128),
+            isAdmin: !virtual && isSystemAdmin(Number(raw.priv || 0)),
+            isVirtual: virtual,
+            ...(virtual
+                ? {
+                      virtualDisabledAt,
+                      virtualRevision:
+                          typeof raw.virtualRevision === 'number' && Number.isSafeInteger(raw.virtualRevision) && raw.virtualRevision >= 1
+                              ? raw.virtualRevision
+                              : 1,
+                  }
+                : {}),
+            avatarUrl: avatar(raw.avatar || (virtual ? '' : `gravatar:${raw.mail}`), 128),
         },
         security: {
             hasTfa: !!raw.tfa,
@@ -946,6 +1011,7 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
             filters: {
                 q: query.q,
                 status: query.status,
+                accountType: query.accountType,
                 admin: query.admin,
                 security: query.security,
                 binding: query.binding,
@@ -974,6 +1040,7 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
         const studentId = stringArg(args.studentId, 'studentId', 100).trim();
         if (!Types.Username[1](username)) validation('username', localizedErrorText`用户名格式无效`);
         if (!Types.Email[1](email)) validation('email', localizedErrorText`邮箱格式无效`);
+        if (isReservedVirtualAccountEmail(email)) validation('email', localizedErrorText`该邮箱域名为系统保留域，不可用于普通账号`);
         if (!Types.Password[1](accountPassword)) validation('__accountPassword', localizedErrorText`密码格式无效`);
         const defaultPriv = siteDefaultPrivilege();
         const auditContext: AuditContext = { impact: `创建账号 ${username}`, progress: { stage: 'reauthenticate' } };
@@ -1105,9 +1172,80 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
         this.response.body = value;
     }
 
+    async postCreateVirtual(args: any) {
+        const domainId = String(this.domain?._id || this.args?.domainId || 'system');
+        const ua = typeof this.request?.headers?.['user-agent'] === 'string' ? this.request.headers['user-agent'] : undefined;
+        const referer = typeof this.request?.headers?.referer === 'string' ? this.request.headers.referer : undefined;
+        const item = await createVirtualAccount({
+            domainId,
+            actor: this.user,
+            uname: args.uname,
+            bio: args.bio,
+            ip: this.request?.ip,
+            ua,
+            audit: {
+                operateIp: this.request?.ip,
+                ua,
+                referer,
+                path: this.request?.path,
+            },
+        });
+        const items = await listVirtualAccounts({ includeInactive: true });
+        this.response.body = { ok: true, item, items };
+    }
+
+    async postUpdateVirtual(args: any) {
+        const domainId = String(this.domain?._id || this.args?.domainId || 'system');
+        const ua = typeof this.request?.headers?.['user-agent'] === 'string' ? this.request.headers['user-agent'] : undefined;
+        const referer = typeof this.request?.headers?.referer === 'string' ? this.request.headers.referer : undefined;
+        const item = await updateVirtualAccount({
+            domainId,
+            actor: this.user,
+            uid: args.uid,
+            ...(Object.hasOwn(args, 'uname') ? { uname: args.uname } : {}),
+            ...(Object.hasOwn(args, 'bio') ? { bio: args.bio } : {}),
+            expectedRevision: args.expectedRevision,
+            ip: this.request?.ip,
+            ua,
+            audit: {
+                operateIp: this.request?.ip,
+                ua,
+                referer,
+                path: this.request?.path,
+            },
+        });
+        const items = await listVirtualAccounts({ includeInactive: true });
+        this.response.body = { ok: true, item, items };
+    }
+
+    async postToggleVirtual(args: any) {
+        const domainId = String(this.domain?._id || this.args?.domainId || 'system');
+        const active = booleanArg(args.active, 'active');
+        const ua = typeof this.request?.headers?.['user-agent'] === 'string' ? this.request.headers['user-agent'] : undefined;
+        const referer = typeof this.request?.headers?.referer === 'string' ? this.request.headers.referer : undefined;
+        const item = await setVirtualAccountActive({
+            domainId,
+            actor: this.user,
+            uid: args.uid,
+            active,
+            expectedRevision: args.expectedRevision,
+            ip: this.request?.ip,
+            ua,
+            audit: {
+                operateIp: this.request?.ip,
+                ua,
+                referer,
+                path: this.request?.path,
+            },
+        });
+        const items = await listVirtualAccounts({ includeInactive: true });
+        this.response.body = { ok: true, item, items };
+    }
+
     async postUpdateProfile(args: any) {
         const uid = integerArg(args.uid, 'uid');
         const target = await getTarget(uid);
+        assertTarget(this.user._id, target, 'profile');
         const systemUser = await domain.collUser.findOne({ domainId: 'system', uid }, { projection: { displayName: 1 } });
         const before = safeUserSummary(target, systemUser?.displayName || '');
         const username = stringArg(args.username, 'username', 64, false).trim();
@@ -1124,6 +1262,7 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
         if (![0, 1, 2].includes(patch.gender)) validation('gender', localizedErrorText`性别值无效`);
         if (!Types.Username[1](username)) validation('username', localizedErrorText`用户名格式无效`);
         if (!Types.Email[1](email)) validation('email', localizedErrorText`邮箱格式无效`);
+        if (isReservedVirtualAccountEmail(email)) validation('email', localizedErrorText`该邮箱域名为系统保留域，不可用于普通账号`);
         const identityChanged = target.uname !== username || target.mail !== email;
         const value = await runAccountOperation(
             this,

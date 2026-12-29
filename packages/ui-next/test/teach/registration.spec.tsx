@@ -42,7 +42,6 @@ const COURSE_TEMPLATES = [
   'course_main.html',
   'course_detail.html',
   'course_edit.html',
-  'course_mindmap_edit.html',
   'course_videos.html',
 ] as const;
 

@@ -1,12 +1,19 @@
-import { ChevronDown, Tag } from 'lucide-react';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { isRecord } from '@hydrooj/common';
+import { ChevronDown, Globe2, Tag } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { PublicMindmapNodePickerDialog } from '@/components/mindmap/public-node-picker-dialog';
 import { Alert } from '@/components/ui/alert';
 import { Switch } from '@/components/ui/switch';
 import { Input } from '@/components/ui/input';
 import { MultiSelect } from '@/components/ui/multi-select';
 import { SimpleSelect } from '@/components/ui/select';
+import { toast } from '@/components/ui/toast';
 import { DIFFICULTY_LEVELS } from '@/components/ui/verdict';
 import { cn } from '@/lib/cn';
+import {
+  isPublicMindmapNodeRequiredError,
+  postSchoolBankSingle,
+} from '@/pages/teach/api';
 
 export interface KnowledgeMindmapOption {
   id: string;
@@ -20,16 +27,19 @@ export interface KnowledgeMindmapOption {
 export interface KnowledgeMapOption {
   id: string;
   title: string;
-  visibility: 'hidden' | 'public';
+  visibility: 'hidden' | 'public' | 'teachers_only';
 }
 
 export interface StructuredProblemMetadataDocument {
+  archivedAt?: unknown;
   difficulty?: string | number;
   docId?: string | number;
   hidden?: boolean;
+  /** @deprecated Multi-public-map selection replaces single knowledgeMapId. */
   knowledgeMapId?: unknown;
   knowledgeNodeIds?: unknown[];
   pid?: string | number;
+  schoolBank?: unknown;
   title?: string;
 }
 
@@ -37,15 +47,21 @@ export interface StructuredProblemMetadataState {
   title: string;
   selectedKnowledgeCount: number;
   hasInvalidKnowledge: boolean;
+  hidden?: boolean;
+  inSchoolBank?: boolean;
 }
 
 interface StructuredProblemMetadataPanelProps {
   pdoc: StructuredProblemMetadataDocument;
   isCreate: boolean;
   locked: boolean;
-  knowledgeMaps: KnowledgeMapOption[];
+  /** @deprecated Retained optional for callers; nodes now span all published public mindmaps. */
+  knowledgeMaps?: KnowledgeMapOption[];
   mindmapOptions: KnowledgeMindmapOption[];
   canUseCustomPid: boolean;
+  canToggleSchoolBank?: boolean;
+  inSchoolBank?: boolean;
+  hasPublishedPublicNode?: boolean;
   formDirty?: boolean;
   onMetadataChange: () => void;
   onMetadataStateChange?: (state: StructuredProblemMetadataState) => void;
@@ -53,6 +69,8 @@ interface StructuredProblemMetadataPanelProps {
   visibilityLockedReason?: string;
   children?: ReactNode;
 }
+
+const SHARE_FALLBACK = '共享到学校题库失败';
 
 function objectIdString(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -63,6 +81,15 @@ function objectIdString(value: unknown): string {
   return String(value || '');
 }
 
+function parseDocId(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
 function sameStringSet(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false;
   const normalizedLeft = [...left].sort();
@@ -70,63 +97,165 @@ function sameStringSet(left: string[], right: string[]): boolean {
   return normalizedLeft.every((value, index) => value === normalizedRight[index]);
 }
 
+function readWindowSchoolBankFlags(pdoc: StructuredProblemMetadataDocument): {
+  canToggleSchoolBank?: boolean;
+  inSchoolBank?: boolean;
+  hasPublishedPublicNode?: boolean;
+} {
+  if (typeof window === 'undefined') return {};
+  const pageData = window.__KRYPTON_BOOTSTRAP__?.page?.data;
+  if (!isRecord(pageData) || pageData.pdoc !== pdoc) return {};
+  return {
+    ...(typeof pageData.canToggleSchoolBank === 'boolean' ? { canToggleSchoolBank: pageData.canToggleSchoolBank } : {}),
+    ...(typeof pageData.inSchoolBank === 'boolean' ? { inSchoolBank: pageData.inSchoolBank } : {}),
+    ...(typeof pageData.hasPublishedPublicNode === 'boolean' ? { hasPublishedPublicNode: pageData.hasPublishedPublicNode } : {}),
+  };
+}
+
 export function StructuredProblemMetadataPanel({
   pdoc,
   isCreate,
   locked,
-  knowledgeMaps,
   mindmapOptions,
   canUseCustomPid,
+  canToggleSchoolBank: canToggleSchoolBankProp,
+  inSchoolBank: inSchoolBankProp,
+  hasPublishedPublicNode: hasPublishedPublicNodeProp,
   onMetadataChange,
   onMetadataStateChange,
   layout = 'sidebar',
   visibilityLockedReason,
   children,
 }: StructuredProblemMetadataPanelProps) {
-  const initialKnowledgeMapId = objectIdString(pdoc.knowledgeMapId || (knowledgeMaps.length === 1 ? knowledgeMaps[0].id : ''));
+  const windowFlags = readWindowSchoolBankFlags(pdoc);
+  const canToggleSchoolBank = canToggleSchoolBankProp ?? windowFlags.canToggleSchoolBank ?? false;
+  const initialSchoolBank = inSchoolBankProp ?? windowFlags.inSchoolBank ?? Boolean(pdoc.schoolBank);
   const initialKnowledgeNodeIds = useMemo(
     () => (Array.isArray(pdoc.knowledgeNodeIds) ? pdoc.knowledgeNodeIds : []).map(objectIdString).filter(Boolean),
     [pdoc.knowledgeNodeIds],
   );
-  const [knowledgeMapId, setKnowledgeMapId] = useState(initialKnowledgeMapId);
-  const scopedMindmapOptions = mindmapOptions.filter((option) => option.mapId === knowledgeMapId);
-  const initialKnowledge = useMemo(() => {
-    const byId = new Map(mindmapOptions.map((option) => [option.id, option]));
-    return initialKnowledgeNodeIds.map(
-      (id): KnowledgeMindmapOption =>
-        byId.get(id) || {
-          id,
-          mapId: initialKnowledgeMapId,
-          mapTitle: knowledgeMaps.find((map) => map.id === initialKnowledgeMapId)?.title || '未知导图',
-          label: `已失效的知识节点 · ${id}`,
-          tags: [],
-          invalid: true,
-        },
-    );
-  }, [initialKnowledgeMapId, initialKnowledgeNodeIds, knowledgeMaps, mindmapOptions]);
+  const optionById = useMemo(() => new Map(mindmapOptions.map((option) => [option.id, option])), [mindmapOptions]);
+  const initialKnowledge = useMemo(
+    () =>
+      initialKnowledgeNodeIds.map(
+        (id): KnowledgeMindmapOption =>
+          optionById.get(id) || {
+            id,
+            mapId: '',
+            mapTitle: '未知导图',
+            label: `已失效的知识节点 · ${id}`,
+            tags: [],
+            invalid: true,
+          },
+      ),
+    [initialKnowledgeNodeIds, optionById],
+  );
   const [selectedKnowledge, setSelectedKnowledge] = useState<KnowledgeMindmapOption[]>(initialKnowledge);
-  const [hiddenValue, setHiddenValue] = useState(!!pdoc.hidden);
+  const [persistedKnowledgeIds, setPersistedKnowledgeIds] = useState<string[]>(initialKnowledgeNodeIds);
+  const [hiddenValue, setHiddenValue] = useState(isCreate || !!pdoc.hidden);
+  const [schoolBankEnabled, setSchoolBankEnabled] = useState(initialSchoolBank);
+  const [schoolBankBusy, setSchoolBankBusy] = useState(false);
+  const [schoolBankError, setSchoolBankError] = useState<string | null>(null);
+  const [hasPublishedPublicNode, setHasPublishedPublicNode] = useState<boolean>(
+    hasPublishedPublicNodeProp ?? windowFlags.hasPublishedPublicNode ?? initialKnowledge.some((item) => !item.invalid),
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerSubmitting, setPickerSubmitting] = useState(false);
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const schoolBankBusyRef = useRef(false);
   const [title, setTitle] = useState(String(pdoc.title || ''));
   const [titleTouched, setTitleTouched] = useState(false);
   const hasInvalidKnowledge = selectedKnowledge.some((option) => option.invalid);
+  const validSelectedCount = selectedKnowledge.filter((option) => !option.invalid).length;
+  const docIdNumber = parseDocId(pdoc.docId);
   const displayPid = typeof pdoc.pid === 'string' ? pdoc.pid : pdoc.docId ? `P${pdoc.docId}` : '';
-  const persistedMapTitle = knowledgeMaps.find((map) => map.id === knowledgeMapId)?.title || '所属导图不可用';
-  const knowledgeSelectionChanged =
-    knowledgeMapId !== initialKnowledgeMapId ||
-    !sameStringSet(
-      selectedKnowledge.map((option) => option.id),
-      initialKnowledgeNodeIds,
-    );
+  const knowledgeSelectionChanged = !sameStringSet(
+    selectedKnowledge.map((option) => option.id),
+    persistedKnowledgeIds,
+  );
   const submitKnowledgeFields = isCreate || knowledgeSelectionChanged;
-  const showKnowledgeMapPicker = isCreate && knowledgeMaps.length !== 1;
+  const requiresPublicNode = !isCreate && (!hiddenValue || schoolBankEnabled);
+  const showSchoolBankToggle = !isCreate && !pdoc.archivedAt && docIdNumber !== null && canToggleSchoolBank;
 
   useEffect(() => {
     onMetadataStateChange?.({
       title,
-      selectedKnowledgeCount: selectedKnowledge.filter((option) => !option.invalid).length,
+      selectedKnowledgeCount: validSelectedCount,
       hasInvalidKnowledge,
+      hidden: hiddenValue,
+      inSchoolBank: schoolBankEnabled,
     });
-  }, [hasInvalidKnowledge, onMetadataStateChange, selectedKnowledge, title]);
+  }, [hasInvalidKnowledge, hiddenValue, onMetadataStateChange, schoolBankEnabled, title, validSelectedCount]);
+
+  async function toggleSchoolBank(next: boolean) {
+    if (docIdNumber === null || schoolBankBusyRef.current) return;
+    setSchoolBankError(null);
+    if (next && !hasPublishedPublicNode && validSelectedCount === 0) {
+      setPickerError(null);
+      setPickerOpen(true);
+      return;
+    }
+    schoolBankBusyRef.current = true;
+    setSchoolBankBusy(true);
+    const prev = schoolBankEnabled;
+    setSchoolBankEnabled(next);
+    try {
+      await postSchoolBankSingle({ docId: docIdNumber, enabled: next }, SHARE_FALLBACK);
+      toast.success(next ? '已公开到学校题库' : '已取消公开到学校题库');
+    } catch (caught: unknown) {
+      setSchoolBankEnabled(prev);
+      if (next && isPublicMindmapNodeRequiredError(caught)) {
+        setPickerError(null);
+        setPickerOpen(true);
+      } else {
+        const message = caught instanceof Error && caught.message.trim() ? caught.message : SHARE_FALLBACK;
+        setSchoolBankError(message);
+        toast.error(message);
+      }
+    } finally {
+      schoolBankBusyRef.current = false;
+      setSchoolBankBusy(false);
+    }
+  }
+
+  async function confirmMountPublicNodes(selectedNodeIds: string[]) {
+    if (docIdNumber === null || schoolBankBusyRef.current) return;
+    schoolBankBusyRef.current = true;
+    setPickerSubmitting(true);
+    setPickerError(null);
+    setSchoolBankError(null);
+    try {
+      const result = await postSchoolBankSingle(
+        { docId: docIdNumber, enabled: true, publicMindmapNodeIds: selectedNodeIds },
+        SHARE_FALLBACK,
+      );
+      const nextNodeIds = result.knowledgeNodeIds && result.knowledgeNodeIds.length > 0
+        ? result.knowledgeNodeIds
+        : [...new Set([...persistedKnowledgeIds, ...selectedNodeIds])];
+      setPersistedKnowledgeIds(nextNodeIds);
+      setSelectedKnowledge(
+        nextNodeIds.map(
+          (id): KnowledgeMindmapOption =>
+            optionById.get(id) || {
+              id,
+              mapId: '',
+              mapTitle: '公共知识导图',
+              label: id,
+              tags: [],
+            },
+        ),
+      );
+      setHasPublishedPublicNode(true);
+      setSchoolBankEnabled(true);
+      setPickerOpen(false);
+      toast.success('已挂载公共导图节点并公开到学校题库');
+    } catch (caught: unknown) {
+      setPickerError(caught instanceof Error && caught.message.trim() ? caught.message : SHARE_FALLBACK);
+    } finally {
+      schoolBankBusyRef.current = false;
+      setPickerSubmitting(false);
+    }
+  }
 
   return (
     <aside className={cn('min-w-0 space-y-5', layout === 'sidebar' && 'lg:border-l lg:border-line lg:pl-5')} aria-label="题目元数据">
@@ -186,35 +315,10 @@ export function StructuredProblemMetadataPanel({
       <section className="min-w-0 space-y-1.5" role="group" aria-labelledby="structured-knowledge-label">
         <span id="structured-knowledge-label" className="flex items-center gap-1.5 text-sm font-medium text-fg">
           <Tag className="size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
-          知识标签
+          公共知识节点
         </span>
-        {showKnowledgeMapPicker ? (
-          <SimpleSelect
-            className="w-full min-w-0 [&>span]:min-w-0"
-            name="knowledgeMapId"
-            value={knowledgeMapId}
-            onValueChange={(next) => {
-              if (next === knowledgeMapId) return;
-              setKnowledgeMapId(next);
-              setSelectedKnowledge([]);
-              onMetadataChange();
-            }}
-            options={[
-              ...(knowledgeMaps.length > 1 ? [{ value: '', label: '请选择所属导图' }] : []),
-              ...knowledgeMaps.map((map) => ({ value: map.id, label: map.title })),
-            ]}
-            ariaLabel="所属知识导图"
-          />
-        ) : isCreate ? (
-          <input type="hidden" name="knowledgeMapId" value={knowledgeMapId} />
-        ) : (
-          <>
-            {submitKnowledgeFields ? <input type="hidden" name="knowledgeMapId" value={knowledgeMapId} /> : null}
-            <p className="min-w-0 break-words border-y border-line-subtle py-3 text-sm font-medium text-fg">{persistedMapTitle}</p>
-          </>
-        )}
         <MultiSelect<KnowledgeMindmapOption>
-          options={scopedMindmapOptions}
+          options={mindmapOptions}
           value={selectedKnowledge}
           onChange={(next) => {
             setSelectedKnowledge(next);
@@ -222,14 +326,32 @@ export function StructuredProblemMetadataPanel({
           }}
           getKey={(option) => option.id}
           getLabel={(option) => option.label}
-          getDescription={(option) => (option.invalid ? '节点已失效，请移除并重新选择' : option.tags.join(' / '))}
-          renderChip={(option) => <span className={option.invalid ? 'min-w-0 break-words text-danger-fg' : 'min-w-0 break-words'}>{option.label}</span>}
+          getDescription={(option) =>
+            option.invalid
+              ? '节点已失效，请移除并重新选择'
+              : option.tags.length > 0
+                ? option.tags.join(' / ')
+                : option.mapTitle
+          }
+          renderChip={(option) => (
+            <span className={option.invalid ? 'min-w-0 break-words text-danger-fg' : 'min-w-0 break-words'}>
+              {option.label}
+            </span>
+          )}
           name={submitKnowledgeFields ? 'knowledgeNodeIds' : undefined}
-          placeholder="从知识导图选择，可多选"
-          emptyText="没有匹配的知识节点"
-          disabled={!knowledgeMapId}
+          placeholder="从公共知识导图选择，支持跨导图多选（私人隐藏题可留空）"
+          emptyText="没有匹配的公共知识节点"
         />
-        <p className="text-xs text-fg-subtle">保存时由服务端重新物化所选节点及其带标签祖先；不接受自由标签。</p>
+        <p className="text-xs text-fg-subtle">
+          {requiresPublicNode
+            ? '已公开或已开启「公开到学校题库」的题目至少需保留 1 个已发布公共导图节点；保存时服务端重新物化标签。'
+            : '私人隐藏题可暂不挂载公共节点；保存时由服务端根据所选公共节点重新物化标签，不接受自由标签。'}
+        </p>
+        {requiresPublicNode && validSelectedCount === 0 ? (
+          <p role="alert" className="text-xs text-danger-fg">
+            已公开或已开启「公开到学校题库」的题目至少需保留 1 个已发布公共导图节点。
+          </p>
+        ) : null}
         {hasInvalidKnowledge ? (
           <p role="alert" className="text-xs text-danger-fg">
             原选择中有已删除或不可选的节点；请移除并重新选择后再保存。
@@ -250,7 +372,7 @@ export function StructuredProblemMetadataPanel({
       </label>
 
       {isCreate ? (
-        <Alert tone="neutral">新题首次保存固定为隐藏，检查完成后再发布。</Alert>
+        <Alert tone="neutral">新题首次保存固定为隐藏，检查完成后再发布或公开到学校题库。</Alert>
       ) : visibilityLockedReason ? (
         <div className="space-y-2 border-y border-line-subtle py-2">
           <input type="hidden" name="hidden" value="true" />
@@ -274,10 +396,50 @@ export function StructuredProblemMetadataPanel({
           <span>隐藏题目</span>
         </label>
       )}
+
+      {showSchoolBankToggle ? (
+        <div className="space-y-2 rounded-lg border border-line bg-surface-sunken p-3">
+          <label className="flex cursor-pointer items-center justify-between gap-2 text-sm font-medium text-fg">
+            <span className="inline-flex items-center gap-1.5">
+              <Globe2 className="size-3.5 shrink-0 text-fg-subtle" aria-hidden="true" />
+              <span>公开到学校题库</span>
+            </span>
+            <Switch
+              size="sm"
+              checked={schoolBankEnabled}
+              disabled={schoolBankBusy || pickerSubmitting}
+              aria-label="公开到学校题库"
+              onCheckedChange={(checked) => {
+                void toggleSchoolBank(checked);
+              }}
+            />
+          </label>
+          <p className="text-xs text-fg-subtle">
+            本域教师组卷可见，学生不可见；开启前需至少挂载 1 个已发布的公共知识导图节点。
+          </p>
+          {schoolBankError ? <Alert tone="danger">{schoolBankError}</Alert> : null}
+        </div>
+      ) : null}
+
       {locked ? (
         <Alert tone="warning">题目结构已锁定；本侧元数据仍可保存，但题号不可修改。</Alert>
       ) : null}
       {children}
+
+      {showSchoolBankToggle ? (
+        <PublicMindmapNodePickerDialog
+          open={pickerOpen}
+          onOpenChange={(nextOpen) => {
+            if (!pickerSubmitting) setPickerOpen(nextOpen);
+          }}
+          problemTitle={title.trim() || displayPid}
+          initialSelectedNodeIds={selectedKnowledge.filter((item) => !item.invalid).map((item) => item.id)}
+          confirmLabel="挂载并公开到学校题库"
+          submitting={pickerSubmitting}
+          error={pickerError}
+          onConfirm={confirmMountPublicNodes}
+        />
+      ) : null}
     </aside>
   );
 }

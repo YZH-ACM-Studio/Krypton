@@ -56,6 +56,7 @@ import {
     loadHomeworkProblemKinds,
     maskHomeworkObjectiveScoreboard,
 } from '../lib/homework-objective-verdict';
+import { isPublicMindmapNodeRequiredError } from '../lib/teach-fields';
 import {
     canDeleteTeachContainer,
     canManageTeachContainer,
@@ -1019,7 +1020,21 @@ export async function autoUnhideContestProblem(domainId: string, contestId: Obje
         );
         return;
     }
-    await problem.edit(domainId, pid, { hidden: false }, { autoUnhide: true });
+    try {
+        await problem.edit(domainId, pid, { hidden: false }, { autoUnhide: true });
+    } catch (error) {
+        if (isPublicMindmapNodeRequiredError(error)) {
+            logger.warn(
+                'Contest auto-publish skipped missing published public mindmap node domain=%s contest=%s pid=%d stage=unhide result=missing-public-mindmap-node error=%o',
+                domainId,
+                contestId,
+                pid,
+                error,
+            );
+            return;
+        }
+        throw error;
+    }
 }
 
 type VisibilityProgress = Required<Pick<Tdoc, 'autoHidePendingPids' | 'autoHideProblemPids'>>;

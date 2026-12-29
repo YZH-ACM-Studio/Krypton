@@ -27,23 +27,45 @@ const problemIndexCalls: any[] = [];
 let problemIndexDocs: any[] = [];
 const primaryMapId = new ObjectId('64a000000000000000000001');
 
-function matchesObjectId(value: unknown, expected: unknown): boolean {
-    if (expected && typeof expected === 'object' && '$in' in (expected as Record<string, unknown>)) {
-        return value instanceof ObjectId && (expected as { $in: ObjectId[] }).$in.some((candidate) => candidate.equals(value));
+function matchesFilterValue(actual: unknown, expected: unknown): boolean {
+    if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date)) {
+        const ops = expected as Record<string, unknown>;
+        if ('$in' in ops && Array.isArray(ops.$in)) {
+            return ops.$in.some((candidate) => matchesFilterValue(actual, candidate));
+        }
+        if ('$nin' in ops && Array.isArray(ops.$nin)) {
+            return !ops.$nin.some((candidate) => matchesFilterValue(actual, candidate));
+        }
+        if ('$exists' in ops) {
+            return (actual !== undefined) === Boolean(ops.$exists);
+        }
     }
-    return value instanceof ObjectId && expected instanceof ObjectId && value.equals(expected);
+    if (actual instanceof ObjectId && expected instanceof ObjectId) return actual.equals(expected);
+    return actual === expected;
+}
+
+function matchesDoc(doc: Record<string, unknown>, filter: Record<string, unknown> = {}): boolean {
+    for (const [key, expected] of Object.entries(filter)) {
+        if (key === '$or' && Array.isArray(expected)) {
+            if (!expected.some((clause) => matchesDoc(doc, clause as Record<string, unknown>))) return false;
+            continue;
+        }
+        if (!matchesFilterValue(doc[key], expected)) return false;
+    }
+    return true;
 }
 
 const collectionStub = (name: string) => {
     if (name === 'mindmap.nodes') {
         return {
-            async countDocuments(filter: { coursePins?: { $exists: boolean }; mapId?: ObjectId } = {}) {
-                if (filter.coursePins) {
-                    return mindmapDocs.filter((doc) => Object.hasOwn(doc, 'coursePins') === filter.coursePins!.$exists).length;
-                }
-                return mindmapDocs.filter((doc) => !filter.mapId || matchesObjectId(doc.mapId, filter.mapId)).length;
+            async countDocuments(filter: Record<string, unknown> = {}) {
+                return mindmapDocs.filter((doc) => matchesDoc(doc, filter)).length;
             },
-            find(filter: any = {}) {
+            async findOne(filter: Record<string, unknown> = {}) {
+                const hit = mindmapDocs.find((doc) => matchesDoc(doc, filter));
+                return hit ? { ...hit, tags: Array.isArray(hit.tags) ? [...hit.tags] : hit.tags } : null;
+            },
+            find(filter: Record<string, unknown> = {}) {
                 let limit = Number.POSITIVE_INFINITY;
                 let sortSpec: Record<string, number> | null = null;
                 const cursor = {
@@ -60,12 +82,12 @@ const collectionStub = (name: string) => {
                     },
                     async toArray() {
                         let rows = mindmapDocs
-                            .filter(
-                                (node) =>
-                                    (!filter.mapId || matchesObjectId(node.mapId, filter.mapId)) &&
-                                    (!filter._id || matchesObjectId(node._id, filter._id)),
-                            )
-                            .map((node) => ({ ...node, tags: [...node.tags], ...(node.ownerUids ? { ownerUids: [...node.ownerUids] } : {}) }));
+                            .filter((node) => matchesDoc(node, filter))
+                            .map((node) => ({
+                                ...node,
+                                tags: Array.isArray(node.tags) ? [...node.tags] : [],
+                                ...(Array.isArray(node.problemDocIds) ? { problemDocIds: [...node.problemDocIds] } : {}),
+                            }));
                         if (sortSpec?.updatedAt) {
                             rows = rows.sort((a, b) => {
                                 const at = a.updatedAt instanceof Date ? a.updatedAt.getTime() : 0;
@@ -101,7 +123,7 @@ const collectionStub = (name: string) => {
     }
     if (name === 'mindmap.maps') {
         return {
-            find(filter: any = {}) {
+            find(filter: Record<string, unknown> = {}) {
                 let limit = Number.POSITIVE_INFINITY;
                 const cursor = {
                     sort() {
@@ -113,19 +135,15 @@ const collectionStub = (name: string) => {
                     },
                     async toArray() {
                         return mindmapMaps
-                            .filter(
-                                (map) =>
-                                    (!filter._id || matchesObjectId(map._id, filter._id)) &&
-                                    (!filter.visibility || map.visibility === filter.visibility),
-                            )
+                            .filter((map) => matchesDoc(map, filter))
                             .slice(0, limit)
                             .map((map) => ({ ...map }));
                     },
                 };
                 return cursor;
             },
-            async findOne(filter: any) {
-                const map = mindmapMaps.find((candidate) => matchesObjectId(candidate._id, filter._id));
+            async findOne(filter: Record<string, unknown> = {}) {
+                const map = mindmapMaps.find((candidate) => matchesDoc(candidate, filter));
                 return map ? { ...map } : null;
             },
         };
@@ -227,8 +245,17 @@ const authoring = require(modulePath) as typeof import('../src/model/managed-pro
 const sourceTemplates = require('../src/model/managed-problem-source').MANAGED_SOURCE_TEMPLATES;
 
 const mindmapModelPath = require.resolve('../../krypton-mindmap/src/model.ts');
-const mindmapDbPath = require.resolve('../../krypton-mindmap/src/db.ts');
 const originalLoad = Module._load;
+const TEST_PERM = {
+    PERM_CREATE_PROBLEM: 1n << 1n,
+    PERM_VIEW_PROBLEM_BANK: 1n << 2n,
+    PERM_CREATE_COURSE: 1n << 3n,
+    PERM_EDIT_COURSE: 1n << 4n,
+};
+const TEST_PRIV = {
+    PRIV_EDIT_SYSTEM: 1,
+    PRIV_MANAGE_PUBLIC_MINDMAP: 1 << 26,
+};
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     if (parent?.filename.includes('/krypton-mindmap/src/') && request === 'hydrooj') {
         return {
@@ -237,24 +264,26 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
             localizeError,
             localizedErrorText,
             NotFoundError: class NotFoundError extends Error {},
+            PermissionError: class PermissionError extends Error {},
             PrivilegeError: class PrivilegeError extends Error {},
-            PRIV: { PRIV_EDIT_SYSTEM: 1 },
+            PERM: TEST_PERM,
+            PRIV: TEST_PRIV,
             ObjectId,
             db: { collection: collectionStub },
         };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
-let MindmapNotMergedError: new () => Error;
+let MindmapMigrationRequiredError: new () => Error;
 try {
-    MindmapNotMergedError = require('../../krypton-mindmap/src/error.ts').MindmapNotMergedError;
+    MindmapMigrationRequiredError = require('../../krypton-mindmap/src/error.ts').MindmapMigrationRequiredError;
     const mindmapModel = require(mindmapModelPath);
-    const mindmapDb = require(mindmapDbPath);
     (global as any).Hydro.model.mindmap = {
-        materialize: mindmapModel.materialize,
-        getPublicSnapshot: mindmapModel.getPublicKnowledgeMapSnapshot,
-        listPublicMaps: () => mindmapModel.listKnowledgeMaps(false),
-        getMergedMap: mindmapDb.getMergedMap,
+        listPublicMindmaps: mindmapModel.listPublicMindmaps,
+        listPublishedPublicNodeOptions: mindmapModel.listPublishedPublicNodeOptions,
+        materializeKnowledgeMindmapTags: mindmapModel.materializeKnowledgeMindmapTags,
+        hasPublishedPublicMindmapNode: mindmapModel.hasPublishedPublicMindmapNode,
+        getPublicMindmapSnapshot: mindmapModel.getPublicMindmapSnapshot,
     };
 } finally {
     Module._load = originalLoad;
@@ -576,49 +605,53 @@ describe('P2.14 managed problem source templates', () => {
         expect(authoringSource).to.include('deriveProgrammingStatementContent(');
         expect(authoringSource).to.include('programmingStatementFormError(error)');
         expect(authoringSource).not.to.include('compileProgrammingStatement(');
-        expect(authoringSource).to.include('getMindmapMaterialize()(mapId, nodeIds');
-        expect(authoringSource).to.include('allowSolePublicMap');
-        expect(authoringSource).to.include('Hydro?.model?.mindmap?.materialize');
+        expect(authoringSource).to.include('service.materializeKnowledgeMindmapTags(');
+        expect(authoringSource).to.include('service.listPublishedPublicNodeOptions(');
+        expect(authoringSource).to.include('assertProblemHasPublishedPublicMindmapNode(');
     });
 });
 
 describe('P2.14 managed problem mindmap tags', () => {
-    const mergedRoot = new ObjectId('64b000000000000000000000');
+    const mapRoot = new ObjectId('64b000000000000000000000');
     const root = new ObjectId('64b000000000000000000001');
     const parent = new ObjectId('64b000000000000000000002');
     const leaf = new ObjectId('64b000000000000000000003');
+    const stamp = new Date('2026-07-20T00:00:00.000Z');
 
     beforeEach(() => {
         mindmapMaps = [
             {
                 _id: primaryMapId,
+                kind: 'public',
                 title: '算法知识图谱',
-                rootNodeId: mergedRoot,
-                visibility: 'public',
+                rootNodeId: mapRoot,
+                publicVisibility: 'public',
+                ownerUid: null,
+                order: 0,
                 layoutDirection: 'RIGHT',
-                createdAt: new Date('2026-07-20T00:00:00.000Z'),
-                updatedAt: new Date('2026-07-20T00:00:00.000Z'),
+                createdAt: stamp,
+                updatedAt: stamp,
             },
         ];
         mindmapDocs = [
-            { _id: mergedRoot, mapId: primaryMapId, parentId: null, topic: '知识图谱', tags: [] },
-            { _id: root, mapId: primaryMapId, parentId: mergedRoot, topic: '数据结构', tags: ['数据结构'], courseVisibility: 'public', ownerUids: [] },
-            { _id: parent, mapId: primaryMapId, parentId: root, topic: '线段树', tags: ['线段树'] },
-            { _id: leaf, mapId: primaryMapId, parentId: parent, topic: '基础线段树', tags: ['基础线段树'] },
+            { _id: mapRoot, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: root, mapId: primaryMapId, parentId: mapRoot, topic: '数据结构', tags: ['数据结构'], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: parent, mapId: primaryMapId, parentId: root, topic: '线段树', tags: ['线段树'], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: leaf, mapId: primaryMapId, parentId: parent, topic: '基础线段树', tags: ['基础线段树'], order: 1, createdAt: stamp, updatedAt: stamp },
         ];
     });
 
     it('materializes tagged ancestors from the live tree', async () => {
         const result = await authoring.materializeManagedMindmapTags([leaf.toHexString()]);
         expect(result.nodeIds.map(String)).to.deep.equal([leaf.toHexString()]);
-        expect(result.mapId.equals(primaryMapId)).to.equal(true);
+        expect(result.mapId?.equals(primaryMapId)).to.equal(true);
         expect(result.mapTitle).to.equal('算法知识图谱');
         expect(result.tags).to.deep.equal(['数据结构', '线段树', '基础线段树']);
         expect(await authoring.listManagedMindmapOptions()).to.deep.include({
             id: leaf.toHexString(),
             mapId: primaryMapId.toHexString(),
             mapTitle: '算法知识图谱',
-            label: '数据结构 / 线段树 / 基础线段树',
+            label: '算法知识图谱 / 数据结构 / 线段树 / 基础线段树',
             tags: ['基础线段树'],
         });
     });
@@ -626,7 +659,6 @@ describe('P2.14 managed problem mindmap tags', () => {
     it('canonicalizes managed draft suggestions from live node ids before persistence', async () => {
         const current = {
             authoringMode: 'managed' as const,
-            knowledgeMapId: primaryMapId,
             managedAuthoring: {
                 workingTitle: '工作标题',
                 selectedMindmapNodeIds: [parent],
@@ -647,22 +679,22 @@ describe('P2.14 managed problem mindmap tags', () => {
         await expectReject(authoring.canonicalizeManagedDraftMindmapPatch(current as any, patch), TestMetadataConflictError);
     });
 
-    it('returns 409-style conflicts when a selected node or ancestor vanished', async () => {
+    it('fails closed when a selected node or ancestor vanished', async () => {
         await expectReject(authoring.materializeManagedMindmapTags([new ObjectId().toHexString()]), TestMetadataConflictError);
         mindmapDocs = mindmapDocs.filter((node) => !node._id.equals(parent));
-        await expectReject(authoring.materializeManagedMindmapTags([leaf.toHexString()]), TestMetadataConflictError);
+        await expectReject(authoring.materializeManagedMindmapTags([leaf.toHexString()]), 'mindmap parent missing');
     });
 
     it('allows an empty structured selection without weakening the managed requirement', async () => {
         const empty = {
-            mapId: primaryMapId,
-            mapTitle: '算法知识图谱',
+            mapIds: [],
+            mapTitle: '',
             nodeIds: [],
             nodePaths: [],
             tags: [],
         };
-        expect(await authoring.materializeKnowledgeMindmapTags([], { knowledgeMapId: primaryMapId })).to.deep.equal(empty);
-        await expectReject(authoring.materializeKnowledgeMindmapTags([''], { knowledgeMapId: primaryMapId }), 'knowledgeNodeIds');
+        expect(await authoring.materializeKnowledgeMindmapTags([])).to.deep.equal(empty);
+        await expectReject(authoring.materializeKnowledgeMindmapTags(['']), 'knowledgeNodeIds');
         await expectReject(authoring.materializeKnowledgeMindmapTags(['not-an-object-id']), 'knowledgeNodeIds');
         await expectReject(authoring.materializeManagedMindmapTags(['']), 'mindmapNodeIds');
     });
@@ -690,7 +722,7 @@ describe('P2.14 managed problem mindmap tags', () => {
 });
 
 describe('P2.17 legacy programming tag normalization', () => {
-    const mergedRoot = new ObjectId('64b000000000000000000020');
+    const mapRoot = new ObjectId('64b000000000000000000020');
     const root = new ObjectId('64b000000000000000000021');
     const unique = new ObjectId('64b000000000000000000022');
     const duplicateA = new ObjectId('64b000000000000000000023');
@@ -701,33 +733,38 @@ describe('P2.17 legacy programming tag normalization', () => {
         mindmapMaps = [
             {
                 _id: primaryMapId,
-                title: '算法知识图谱',
-                rootNodeId: mergedRoot,
-                visibility: 'public',
+                kind: 'public',
+                title: '算法',
+                rootNodeId: mapRoot,
+                publicVisibility: 'public',
+                ownerUid: null,
+                order: 0,
                 layoutDirection: 'RIGHT',
                 createdAt: new Date(mindmapVersion.getTime()),
                 updatedAt: new Date(mindmapVersion.getTime()),
             },
         ];
         mindmapDocs = [
-            { _id: mergedRoot, mapId: primaryMapId, parentId: null, topic: '知识图谱', tags: [], updatedAt: new Date(mindmapVersion.getTime()) },
+            { _id: mapRoot, mapId: primaryMapId, parentId: null, topic: '算法', tags: [], order: 0, createdAt: new Date(mindmapVersion.getTime()), updatedAt: new Date(mindmapVersion.getTime()) },
             {
                 _id: root,
                 mapId: primaryMapId,
-                parentId: mergedRoot,
-                topic: '算法',
+                parentId: mapRoot,
+                topic: '基础算法',
                 tags: ['算法'],
-                courseVisibility: 'public',
-                ownerUids: [],
+                order: 1,
+                createdAt: new Date(mindmapVersion.getTime()),
                 updatedAt: new Date(mindmapVersion.getTime()),
             },
-            { _id: unique, mapId: primaryMapId, parentId: root, topic: '二分', tags: ['二分'], updatedAt: new Date(mindmapVersion.getTime()) },
+            { _id: unique, mapId: primaryMapId, parentId: root, topic: '二分', tags: ['二分'], order: 1, createdAt: new Date(mindmapVersion.getTime()), updatedAt: new Date(mindmapVersion.getTime()) },
             {
                 _id: duplicateA,
                 mapId: primaryMapId,
                 parentId: root,
                 topic: '快速幂 A',
                 tags: ['快速幂'],
+                order: 2,
+                createdAt: new Date(mindmapVersion.getTime()),
                 updatedAt: new Date(mindmapVersion.getTime()),
             },
             {
@@ -736,6 +773,8 @@ describe('P2.17 legacy programming tag normalization', () => {
                 parentId: root,
                 topic: '快速幂 B',
                 tags: ['快速幂'],
+                order: 3,
+                createdAt: new Date(mindmapVersion.getTime()),
                 updatedAt: new Date(mindmapVersion.getTime()),
             },
         ];
@@ -746,9 +785,9 @@ describe('P2.17 legacy programming tag normalization', () => {
         const classified = authoring.classifyLegacyProgrammingTags(['PAT乙级', '2026春', '二分', '快速幂', 'Dijksrta'], options, sourceTemplates);
 
         expect(classified.sourceTags).to.deep.equal(['PAT乙级', '2026春']);
-        expect(classified.suggestions).to.deep.equal([{ tag: '二分', nodeId: unique.toHexString(), label: '算法 / 二分' }]);
+        expect(classified.suggestions).to.deep.equal([{ tag: '二分', nodeId: unique.toHexString(), label: '算法 / 基础算法 / 二分' }]);
         expect(classified.suggestedNodeIds).to.deep.equal([unique.toHexString()]);
-        expect(classified.ambiguousTags).to.deep.equal([{ tag: '快速幂', candidates: ['算法 / 快速幂 A', '算法 / 快速幂 B'] }]);
+        expect(classified.ambiguousTags).to.deep.equal([{ tag: '快速幂', candidates: ['算法 / 基础算法 / 快速幂 A', '算法 / 基础算法 / 快速幂 B'] }]);
         expect(classified.unknownTags).to.deep.equal(['Dijksrta']);
     });
 
@@ -794,7 +833,7 @@ describe('P2.17 legacy programming tag normalization', () => {
         expect(preview.fingerprint).to.match(/^[a-f0-9]{64}$/);
     });
 
-    it('requires at least one live node and changes the fingerprint when source state changes', async () => {
+    it('requires at least one live node unless allowEmpty is true and changes the fingerprint when source state changes', async () => {
         await expectReject(
             authoring.previewProgrammingTagNormalization({
                 domainId: 'system',
@@ -808,6 +847,18 @@ describe('P2.17 legacy programming tag normalization', () => {
             }),
             'knowledgeNodeIds',
         );
+        const emptyAllowed = await authoring.previewProgrammingTagNormalization({
+            domainId: 'system',
+            docId: 17,
+            structureRevision: 9,
+            currentTags: ['PAT乙级'],
+            currentKnowledgeNodeIds: [],
+            selectedNodeIds: [],
+            allowEmpty: true,
+        });
+        expect(emptyAllowed.selectedNodeIds).to.deep.equal([]);
+        expect(emptyAllowed.nextTags).to.deep.equal(['PAT乙级']);
+
         const first = await authoring.previewProgrammingTagNormalization({
             domainId: 'system',
             docId: 17,
@@ -874,153 +925,173 @@ describe('P2.17 legacy programming tag normalization', () => {
     });
 });
 
-describe('P2.29 single-map problem knowledge ownership', () => {
+describe('v3 multi-public-map problem knowledge mounting', () => {
     const mapA = new ObjectId('64a000000000000000000011');
     const mapB = new ObjectId('64a000000000000000000012');
-    const mergedRootA = new ObjectId('64b000000000000000000030');
-    const rootA = new ObjectId('64b000000000000000000031');
+    const teacherMap = new ObjectId('64a000000000000000000013');
+    const draftMap = new ObjectId('64a000000000000000000014');
+    const teachersOnlyMap = new ObjectId('64a000000000000000000015');
+    const rootA = new ObjectId('64b000000000000000000030');
+    const topicA = new ObjectId('64b000000000000000000031');
     const leafA = new ObjectId('64b000000000000000000032');
-    const mergedRootB = new ObjectId('64b000000000000000000035');
-    const rootB = new ObjectId('64b000000000000000000033');
+    const rootB = new ObjectId('64b000000000000000000035');
+    const topicB = new ObjectId('64b000000000000000000033');
     const leafB = new ObjectId('64b000000000000000000034');
+    const teacherRoot = new ObjectId('64b000000000000000000036');
+    const teacherLeaf = new ObjectId('64b000000000000000000037');
+    const draftRoot = new ObjectId('64b000000000000000000038');
+    const draftLeaf = new ObjectId('64b000000000000000000039');
+    const teachersOnlyRoot = new ObjectId('64b00000000000000000003a');
+    const teachersOnlyLeaf = new ObjectId('64b00000000000000000003b');
     const version = new Date('2026-07-20T00:00:00.000Z');
 
     beforeEach(() => {
         mindmapMaps = [
-            { _id: mapA, title: '算法图', rootNodeId: mergedRootA, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
-            { _id: mapB, title: '面向对象图', rootNodeId: mergedRootB, visibility: 'public', layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: mapA, kind: 'public', title: '算法图', rootNodeId: rootA, publicVisibility: 'public', ownerUid: null, order: 0, layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: mapB, kind: 'public', title: '面向对象图', rootNodeId: rootB, publicVisibility: 'public', ownerUid: null, order: 1, layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: teacherMap, kind: 'teacher', domainId: 'system', ownerUid: 7, title: '张老师私有导图', rootNodeId: teacherRoot, order: 0, layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: draftMap, kind: 'public', title: '草稿公共图', rootNodeId: draftRoot, publicVisibility: 'draft', ownerUid: null, order: 2, layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
+            { _id: teachersOnlyMap, kind: 'public', title: '校内教师图', rootNodeId: teachersOnlyRoot, publicVisibility: 'teachers_only', ownerUid: null, order: 3, layoutDirection: 'RIGHT', createdAt: version, updatedAt: version },
         ];
         mindmapDocs = [
-            { _id: mergedRootA, mapId: mapA, parentId: null, topic: '知识图谱', tags: [], updatedAt: version },
-            { _id: rootA, mapId: mapA, parentId: mergedRootA, topic: '算法', tags: ['基础'], courseVisibility: 'public', ownerUids: [], updatedAt: version },
-            { _id: leafA, mapId: mapA, parentId: rootA, topic: '模拟', tags: ['共享标签'], updatedAt: version },
-            { _id: mergedRootB, mapId: mapB, parentId: null, topic: '知识图谱', tags: [], updatedAt: version },
-            { _id: rootB, mapId: mapB, parentId: mergedRootB, topic: '面向对象', tags: ['OOP'], courseVisibility: 'public', ownerUids: [], updatedAt: version },
-            { _id: leafB, mapId: mapB, parentId: rootB, topic: '类', tags: ['共享标签'], updatedAt: version },
+            { _id: rootA, mapId: mapA, parentId: null, topic: '算法图', tags: [], order: 0, createdAt: version, updatedAt: version },
+            { _id: topicA, mapId: mapA, parentId: rootA, topic: '算法', tags: ['基础'], order: 1, createdAt: version, updatedAt: version },
+            { _id: leafA, mapId: mapA, parentId: topicA, topic: '模拟', tags: ['共享标签'], order: 1, createdAt: version, updatedAt: version },
+            { _id: rootB, mapId: mapB, parentId: null, topic: '面向对象图', tags: [], order: 0, createdAt: version, updatedAt: version },
+            { _id: topicB, mapId: mapB, parentId: rootB, topic: '面向对象', tags: ['OOP'], order: 1, createdAt: version, updatedAt: version },
+            { _id: leafB, mapId: mapB, parentId: topicB, topic: '类', tags: ['共享标签'], order: 1, createdAt: version, updatedAt: version },
+            { _id: teacherRoot, mapId: teacherMap, parentId: null, topic: '张老师私有导图', tags: [], problemDocIds: [], order: 0, createdAt: version, updatedAt: version },
+            { _id: teacherLeaf, mapId: teacherMap, parentId: teacherRoot, topic: '私人节点', tags: [], problemDocIds: [101], order: 1, createdAt: version, updatedAt: version },
+            { _id: draftRoot, mapId: draftMap, parentId: null, topic: '草稿公共图', tags: [], order: 0, createdAt: version, updatedAt: version },
+            { _id: draftLeaf, mapId: draftMap, parentId: draftRoot, topic: '草稿知识点', tags: ['草稿标签'], order: 1, createdAt: version, updatedAt: version },
+            { _id: teachersOnlyRoot, mapId: teachersOnlyMap, parentId: null, topic: '校内教师图', tags: [], order: 0, createdAt: version, updatedAt: version },
+            { _id: teachersOnlyLeaf, mapId: teachersOnlyMap, parentId: teachersOnlyRoot, topic: '教师知识点', tags: ['教师标签'], order: 1, createdAt: version, updatedAt: version },
         ];
     });
 
-    it('rejects unmerged maps even with an explicit map id and resumes after the merge', async () => {
-        await expectReject(authoring.materializeManagedMindmapTags([leafA]), MindmapNotMergedError);
-        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapA }), MindmapNotMergedError);
-        mindmapMaps = [mindmapMaps[0]];
-        const materialized = await authoring.materializeKnowledgeMindmapTags([leafA], {
-            knowledgeMapId: mapA,
-            required: true,
-        });
-        expect(materialized.mapId.equals(mapA)).to.equal(true);
-        expect(materialized.mapTitle).to.equal('算法图');
-        expect(materialized.tags).to.deep.equal(['基础', '共享标签']);
+    it('materializes tags across multiple public mindmaps and fails closed on unmigrated legacy schema', async () => {
+        const materialized = await authoring.materializeKnowledgeMindmapTags([leafA, leafB], { required: true });
+        expect(materialized.mapIds.map((id) => id.toHexString())).to.deep.equal([mapA.toHexString(), mapB.toHexString()]);
+        expect(materialized.tags).to.deep.equal(['基础', '共享标签', 'OOP']);
+
+        // Unmigrated legacy map fails closed with MindmapMigrationRequiredError
+        mindmapMaps.push({ _id: new ObjectId(), title: '遗留单树', rootNodeId: rootA, visibility: 'public' });
+        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { required: true }), MindmapMigrationRequiredError);
     });
 
-    it('scopes same-name tags by map and rejects cross-map node injection', async () => {
-        await expectReject(authoring.listKnowledgeMindmapOptions(mapA), MindmapNotMergedError);
-        const [firstMap, secondMap] = mindmapMaps;
-        mindmapMaps = [firstMap];
-        const optionsA = await authoring.listKnowledgeMindmapOptions(mapA);
-        expect(optionsA.map((option) => option.mapId)).to.deep.equal([mapA.toHexString(), mapA.toHexString()]);
-        expect(optionsA.find((option) => option.id === leafA.toHexString())?.label).to.equal('算法 / 模拟');
-        await expectReject(authoring.listKnowledgeMindmapOptions(mapB), TestMetadataConflictError);
-        await expectReject(authoring.materializeKnowledgeMindmapTags([leafB], { knowledgeMapId: mapA, required: true }), TestMetadataConflictError);
-        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapB, required: true }), TestMetadataConflictError);
+    it('rejects teacher private mindmap nodes from ProblemDoc.knowledgeNodeIds and ProblemDoc.tag', async () => {
         await expectReject(
-            authoring.materializeKnowledgeMindmapTags([leafA, 123] as any, { knowledgeMapId: mapA, required: true }),
+            authoring.materializeKnowledgeMindmapTags([teacherLeaf], { required: true }),
+            TestMetadataConflictError,
+        );
+        await expectReject(
+            authoring.materializeKnowledgeMindmapTags([leafA, teacherLeaf], { required: true }),
+            TestMetadataConflictError,
+        );
+        await expectReject(
+            authoring.materializeKnowledgeMindmapTags([leafA, 123] as any, { required: true }),
             TestValidationError,
         );
-
-        mindmapMaps = [secondMap];
-        const optionsB = await authoring.listKnowledgeMindmapOptions(mapB);
-        expect(optionsB.map((option) => option.mapId)).to.deep.equal([mapB.toHexString(), mapB.toHexString()]);
-        expect(optionsB.find((option) => option.id === leafB.toHexString())?.label).to.equal('面向对象 / 类');
     });
 
-    it('includes both map identities in the CAS fingerprint when replacing a legacy map reference', async () => {
-        mindmapMaps = [mindmapMaps[1]];
+    it('supports multi-map tag normalization preview and changes fingerprint when map set or node set changes', async () => {
         const preview = await authoring.previewProgrammingTagNormalization({
             domainId: 'system',
             docId: 29,
             problemKind: 'programming',
             structureRevision: 4,
             currentTags: ['PAT乙级', '基础', '共享标签'],
-            currentKnowledgeMapId: mapA,
             currentKnowledgeNodeIds: [leafA],
-            targetKnowledgeMapId: mapB,
-            selectedNodeIds: [leafB],
+            selectedNodeIds: [leafA, leafB],
         });
-        expect(preview.knowledgeMapId.equals(mapB)).to.equal(true);
-        expect(preview.knowledgeMapTitle).to.equal('面向对象图');
-        expect(preview.nextTags).to.deep.equal(['PAT乙级', 'OOP', '共享标签']);
+        expect(preview.knowledgeMapIds?.map((id) => id.toHexString())).to.deep.equal([mapA.toHexString(), mapB.toHexString()]);
+        expect(preview.nextTags).to.deep.equal(['PAT乙级', '基础', '共享标签', 'OOP']);
         expect(preview.addedTags).to.deep.equal(['OOP']);
-        expect(preview.removedTags).to.deep.equal(['基础']);
+        expect(preview.removedTags).to.deep.equal([]);
 
-        const sameNodesDifferentCurrentMap = await authoring.previewProgrammingTagNormalization({
+        const singleMapPreview = await authoring.previewProgrammingTagNormalization({
             domainId: 'system',
             docId: 29,
             problemKind: 'programming',
             structureRevision: 4,
             currentTags: ['PAT乙级', '基础', '共享标签'],
-            currentKnowledgeMapId: mapB,
             currentKnowledgeNodeIds: [leafA],
-            targetKnowledgeMapId: mapB,
             selectedNodeIds: [leafB],
         });
-        expect(sameNodesDifferentCurrentMap.fingerprint).not.to.equal(preview.fingerprint);
-
-        const differentCurrentNodes = await authoring.previewProgrammingTagNormalization({
-            domainId: 'system',
-            docId: 29,
-            problemKind: 'programming',
-            structureRevision: 4,
-            currentTags: ['PAT乙级', '基础', '共享标签'],
-            currentKnowledgeMapId: mapA,
-            currentKnowledgeNodeIds: [rootA],
-            targetKnowledgeMapId: mapB,
-            selectedNodeIds: [leafB],
-        });
-        expect(differentCurrentNodes.fingerprint).not.to.equal(preview.fingerprint);
+        expect(singleMapPreview.fingerprint).not.to.equal(preview.fingerprint);
+        expect(singleMapPreview.nextTags).to.deep.equal(['PAT乙级', 'OOP', '共享标签']);
+        expect(singleMapPreview.removedTags).to.deep.equal(['基础']);
     });
 
     it('fails closed when a node path does not terminate at the map root', async () => {
-        mindmapMaps = [mindmapMaps[0]];
         mindmapMaps[0].rootNodeId = new ObjectId('64b000000000000000000099');
-        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { knowledgeMapId: mapA, required: true }), TestMetadataConflictError);
+        await expectReject(authoring.materializeKnowledgeMindmapTags([leafA], { required: true }), 'mindmap root invariant failed');
     });
 
-    it('rejects a hidden map at every new problem selection and switch boundary', async () => {
-        mindmapMaps = [{ ...mindmapMaps[1], visibility: 'hidden' }];
-        await expectReject(authoring.listKnowledgeMindmapOptions(mapB), MindmapNotMergedError);
-        await expectReject(authoring.materializeManagedMindmapTags([leafB], mapB), MindmapNotMergedError);
+    it('enforces public / teachers_only / draft visibility by actor and requirePublished gate', async () => {
+        const makeActor = (uid: number, opts: { teacher?: boolean; admin?: boolean } = {}) => ({
+            _id: uid,
+            hasPriv: (...privs: number[]) => Boolean(opts.admin && privs.includes(TEST_PRIV.PRIV_EDIT_SYSTEM)),
+            hasPerm: (...perms: bigint[]) => Boolean(opts.teacher && perms.includes(TEST_PERM.PERM_CREATE_PROBLEM)),
+        });
+        const guest = makeActor(99);
+        const teacher = makeActor(7, { teacher: true });
+        const admin = makeActor(1, { admin: true });
+
+        // Anonymous / public-only sees public maps only (never teachers_only, draft, or teacher maps)
+        const publicOnly = await authoring.listKnowledgeMindmapOptions({ includeHidden: false, actor: admin });
+        expect(publicOnly.map((o) => o.id)).to.include.members([leafA.toHexString(), leafB.toHexString()]);
+        expect(publicOnly.map((o) => o.id)).not.to.include.members([
+            teachersOnlyLeaf.toHexString(),
+            draftLeaf.toHexString(),
+            teacherLeaf.toHexString(),
+        ]);
+
+        // Teacher sees public + teachers_only, never draft or teacher maps
+        const teacherOpts = await authoring.listKnowledgeMindmapOptions({ actor: teacher });
+        expect(teacherOpts.map((o) => o.id)).to.include(teachersOnlyLeaf.toHexString());
+        expect(teacherOpts.map((o) => o.id)).not.to.include.members([draftLeaf.toHexString(), teacherLeaf.toHexString()]);
+
+        // Admin with includeDraft sees draft too
+        const adminDraftOpts = await authoring.listKnowledgeMindmapOptions({ actor: admin, includeDraft: true });
+        expect(adminDraftOpts.map((o) => o.id)).to.include(draftLeaf.toHexString());
+
+        // Draft public node fails requirePublished (for published / schoolBank problems)
         await expectReject(
-            authoring.previewProgrammingTagNormalization({
-                domainId: 'system',
-                docId: 29,
-                problemKind: 'programming',
-                structureRevision: 4,
-                currentTags: ['PAT乙级', '基础'],
-                currentKnowledgeMapId: mapA,
-                currentKnowledgeNodeIds: [leafA],
-                targetKnowledgeMapId: mapB,
-                selectedNodeIds: [leafB],
-            }),
-            MindmapNotMergedError,
+            authoring.materializeKnowledgeMindmapTags([draftLeaf], { required: true, requirePublished: true, actor: admin }),
+            TestMetadataConflictError,
         );
+        // Guest cannot materialize teachers_only node without filterUnauthorized
+        await expectReject(
+            authoring.materializeKnowledgeMindmapTags([teachersOnlyLeaf], { required: true, actor: guest }),
+            TestMetadataConflictError,
+        );
+        const filtered = await authoring.materializeKnowledgeMindmapTags([leafA, teachersOnlyLeaf], {
+            actor: guest,
+            filterUnauthorized: true,
+        });
+        expect(filtered.nodeIds.map((id) => id.toHexString())).to.deep.equal([leafA.toHexString()]);
     });
 });
 
 describe('P2.14 managed problem training placement', () => {
     const trainingId = new ObjectId('64b000000000000000000010');
     const defaultRootId = new ObjectId('64b000000000000000000011');
+    const stamp = new Date('2026-07-20T00:00:00.000Z');
 
     beforeEach(() => {
         mindmapMaps = [
             {
                 _id: primaryMapId,
+                kind: 'public',
                 title: '算法知识图谱',
                 rootNodeId: defaultRootId,
-                visibility: 'public',
+                publicVisibility: 'public',
+                ownerUid: null,
+                order: 0,
                 layoutDirection: 'RIGHT',
-                createdAt: new Date('2026-07-20T00:00:00.000Z'),
-                updatedAt: new Date('2026-07-20T00:00:00.000Z'),
+                createdAt: stamp,
+                updatedAt: stamp,
             },
         ];
         trainingDocs = [
@@ -1083,11 +1154,12 @@ describe('P2.14 managed problem training placement', () => {
     });
 
     it('prepares one canonical draft with source and ancestor tags', async () => {
-        const root = new ObjectId('64b000000000000000000011');
-        const leaf = new ObjectId('64b000000000000000000012');
+        const topic = new ObjectId('64b000000000000000000012');
+        const leaf = new ObjectId('64b000000000000000000013');
         mindmapDocs = [
-            { _id: root, mapId: primaryMapId, parentId: null, topic: '数据结构', tags: ['数据结构'] },
-            { _id: leaf, mapId: primaryMapId, parentId: root, topic: '线段树', tags: ['线段树'] },
+            { _id: defaultRootId, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: topic, mapId: primaryMapId, parentId: defaultRootId, topic: '数据结构', tags: ['数据结构'], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: leaf, mapId: primaryMapId, parentId: topic, topic: '线段树', tags: ['线段树'], order: 1, createdAt: stamp, updatedAt: stamp },
         ];
         const prepared = await authoring.prepareManagedProblemDraft('system', {
             workingTitle: '  线段树练习  ',
@@ -1103,8 +1175,10 @@ describe('P2.14 managed problem training placement', () => {
 
     it('rejects new use of a disabled template while allowing an existing draft to publish', async () => {
         const leaf = new ObjectId('64b000000000000000000012');
-        mindmapMaps[0].rootNodeId = leaf;
-        mindmapDocs = [{ _id: leaf, mapId: primaryMapId, parentId: null, topic: '模拟', tags: ['模拟'] }];
+        mindmapDocs = [
+            { _id: defaultRootId, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: leaf, mapId: primaryMapId, parentId: defaultRootId, topic: '模拟', tags: ['模拟'], order: 1, createdAt: stamp, updatedAt: stamp },
+        ];
         const template = persistedSourceTemplates.find((entry) => entry.id === 'self')!;
         const sourceMeta = { template: 'self', year: 2026 };
         template.enabled = false;
@@ -1121,7 +1195,6 @@ describe('P2.14 managed problem training placement', () => {
             const publication = await authoring.prepareManagedProblemPublication('system', {
                 docId: 101,
                 sourceMeta,
-                knowledgeMapId: primaryMapId,
                 managedAuthoring: { workingTitle: '已存在的草稿', metadataStatus: 'draft', selectedMindmapNodeIds: [leaf] },
             });
             expect(publication.tags).to.deep.equal(['自命题', '2026自命题', '模拟']);
@@ -1132,8 +1205,10 @@ describe('P2.14 managed problem training placement', () => {
 
     it('normalizes a durable batch identity only at the canonical draft boundary', async () => {
         const nodeId = new ObjectId('64b000000000000000000012');
-        mindmapMaps[0].rootNodeId = nodeId;
-        mindmapDocs = [{ _id: nodeId, mapId: primaryMapId, parentId: null, topic: '模拟', tags: ['模拟'] }];
+        mindmapDocs = [
+            { _id: defaultRootId, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: nodeId, mapId: primaryMapId, parentId: defaultRootId, topic: '模拟', tags: ['模拟'], order: 1, createdAt: stamp, updatedAt: stamp },
+        ];
         const prepared = await authoring.prepareManagedProblemDraft('system', {
             workingTitle: '批量题目',
             content: 'statement',
@@ -1183,13 +1258,11 @@ describe('P2.14 managed problem training placement', () => {
             sourceMeta: { template: 'self', year: 2026 },
             mindmapNodeIds: [],
         });
-        expect(draft.knowledgeMapId.equals(primaryMapId)).to.equal(true);
         expect(draft.selectedMindmapNodeIds).to.deep.equal([]);
         await expectReject(
             authoring.prepareManagedProblemPublication('system', {
                 docId: 101,
                 sourceMeta: { template: 'self', year: 2026 },
-                knowledgeMapId: draft.knowledgeMapId,
                 managedAuthoring: {
                     workingTitle: draft.workingTitle,
                     selectedMindmapNodeIds: [],
@@ -1200,8 +1273,10 @@ describe('P2.14 managed problem training placement', () => {
         );
 
         const nodeId = new ObjectId('64b000000000000000000012');
-        mindmapMaps[0].rootNodeId = nodeId;
-        mindmapDocs = [{ _id: nodeId, mapId: primaryMapId, parentId: null, topic: '基础', tags: ['基础'] }];
+        mindmapDocs = [
+            { _id: defaultRootId, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: nodeId, mapId: primaryMapId, parentId: defaultRootId, topic: '基础', tags: ['基础'], order: 1, createdAt: stamp, updatedAt: stamp },
+        ];
         await expectReject(
             authoring.prepareManagedProblemDraft('system', {
                 workingTitle: '题目',
@@ -1217,16 +1292,16 @@ describe('P2.14 managed problem training placement', () => {
     });
 
     it('revalidates stored ObjectIds and rejects a duplicate pending training placement before publish', async () => {
-        const root = new ObjectId('64b000000000000000000011');
-        const leaf = new ObjectId('64b000000000000000000012');
+        const topic = new ObjectId('64b000000000000000000012');
+        const leaf = new ObjectId('64b000000000000000000013');
         mindmapDocs = [
-            { _id: root, mapId: primaryMapId, parentId: null, topic: '数据结构', tags: ['数据结构'] },
-            { _id: leaf, mapId: primaryMapId, parentId: root, topic: '线段树', tags: ['线段树'] },
+            { _id: defaultRootId, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: topic, mapId: primaryMapId, parentId: defaultRootId, topic: '数据结构', tags: ['数据结构'], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: leaf, mapId: primaryMapId, parentId: topic, topic: '线段树', tags: ['线段树'], order: 1, createdAt: stamp, updatedAt: stamp },
         ];
         const pdoc = {
             docId: 101,
             sourceMeta: { template: 'pat_basic' as const, year: 2026, season: 'spring' as const },
-            knowledgeMapId: primaryMapId,
             managedAuthoring: {
                 workingTitle: '线段树练习',
                 selectedMindmapNodeIds: [leaf],
@@ -1244,87 +1319,5 @@ describe('P2.14 managed problem training placement', () => {
         trainingDocs[0].dag[0].pids = [];
         trainingDocs[0].dag.push({ _id: 2, title: '历史章节', requireNids: [], pids: ['101'] });
         await expectReject(authoring.prepareManagedProblemPublication('system', pdoc), TestMetadataConflictError);
-    });
-
-    it('gates private course nodes by actor in mindmap options, canonical tag options, tag preview, and filtered materialization (X06/A68/A70)', async () => {
-        const mergedRoot = new ObjectId('64b000000000000000000100');
-        const publicCourse = new ObjectId('64b000000000000000000101');
-        const hiddenCourse = new ObjectId('64b000000000000000000102');
-        const privateCourse = new ObjectId('64b000000000000000000103');
-        const publicLeaf = new ObjectId('64b000000000000000000111');
-        const hiddenLeaf = new ObjectId('64b000000000000000000112');
-        const privateLeaf = new ObjectId('64b000000000000000000113');
-        const stamp = new Date('2026-10-16T00:00:00.000Z');
-        mindmapMaps = [
-            { _id: primaryMapId, title: '知识图谱', rootNodeId: mergedRoot, visibility: 'public', layoutDirection: 'RIGHT', createdAt: stamp, updatedAt: stamp },
-        ];
-        mindmapDocs = [
-            { _id: mergedRoot, mapId: primaryMapId, parentId: null, topic: '知识图谱', tags: [], problemIds: [], order: 0, createdAt: stamp, updatedAt: stamp },
-            { _id: publicCourse, mapId: primaryMapId, parentId: mergedRoot, topic: '公开课', tags: [], problemIds: [], courseVisibility: 'public', ownerUids: [], order: 1, createdAt: stamp, updatedAt: stamp },
-            { _id: hiddenCourse, mapId: primaryMapId, parentId: mergedRoot, topic: '隐藏课', tags: [], problemIds: [], courseVisibility: 'hidden', ownerUids: [7], order: 2, createdAt: stamp, updatedAt: stamp },
-            { _id: privateCourse, mapId: primaryMapId, parentId: mergedRoot, topic: '私人课', tags: [], problemIds: [], courseVisibility: 'private', ownerUids: [7], order: 3, createdAt: stamp, updatedAt: stamp },
-            { _id: publicLeaf, mapId: primaryMapId, parentId: publicCourse, topic: '公开知识点', tags: ['公开标签'], problemIds: [], order: 1, createdAt: stamp, updatedAt: stamp },
-            { _id: hiddenLeaf, mapId: primaryMapId, parentId: hiddenCourse, topic: '隐藏知识点', tags: ['隐藏标签'], problemIds: [], order: 1, createdAt: stamp, updatedAt: stamp },
-            { _id: privateLeaf, mapId: primaryMapId, parentId: privateCourse, topic: '私人知识点', tags: ['私人标签'], problemIds: [], order: 1, createdAt: stamp, updatedAt: stamp },
-        ];
-        const makeActor = (uid: number, isAdmin = false) => ({
-            _id: uid,
-            hasPriv: (...privs: number[]) => isAdmin && privs.includes(1),
-        });
-        const owner = makeActor(7, false);
-        const stranger = makeActor(99, false);
-        const admin = makeActor(1, true);
-
-        // No actor & unrelated teacher: public + hidden (A70), NEVER private (A68)
-        const noActorOpts = await authoring.listKnowledgeMindmapOptions();
-        expect(noActorOpts.map((o: any) => o.id)).to.deep.equal([publicLeaf.toHexString(), hiddenLeaf.toHexString()]);
-        const strangerOpts = await authoring.listKnowledgeMindmapOptions({ actor: stranger } as any);
-        expect(strangerOpts.map((o: any) => o.id)).to.deep.equal([publicLeaf.toHexString(), hiddenLeaf.toHexString()]);
-
-        // Public-only options (includeHidden: false): public ONLY
-        const publicOnlyOpts = await authoring.listKnowledgeMindmapOptions({ includeHidden: false, actor: admin } as any);
-        expect(publicOnlyOpts.map((o: any) => o.id)).to.deep.equal([publicLeaf.toHexString()]);
-
-        // Owner and admin see private node too
-        const ownerOpts = await authoring.listKnowledgeMindmapOptions({ actor: owner } as any);
-        expect(ownerOpts.map((o: any) => o.id)).to.include(privateLeaf.toHexString());
-        const adminOpts = await authoring.listKnowledgeMindmapOptions({ actor: admin } as any);
-        expect(adminOpts.map((o: any) => o.id)).to.include(privateLeaf.toHexString());
-
-        // Tag preview with actor rejects unauthorized private node, accepts owner
-        await expectReject(
-            authoring.previewProgrammingTagNormalization({
-                domainId: 'system',
-                docId: 500,
-                currentTags: [],
-                currentKnowledgeMapId: primaryMapId,
-                currentKnowledgeNodeIds: [],
-                targetKnowledgeMapId: primaryMapId,
-                selectedNodeIds: [privateLeaf.toHexString()],
-                actor: stranger,
-            } as any),
-            TestMetadataConflictError,
-        );
-        const ownerPreview = await authoring.previewProgrammingTagNormalization({
-            domainId: 'system',
-            docId: 500,
-            currentTags: [],
-            currentKnowledgeMapId: primaryMapId,
-            currentKnowledgeNodeIds: [],
-            targetKnowledgeMapId: primaryMapId,
-            selectedNodeIds: [privateLeaf.toHexString()],
-            actor: owner,
-        } as any);
-        expect(ownerPreview.nextTags).to.include('私人标签');
-
-        // X06: filterUnauthorizedPrivate keeps public path and drops private path on the same problem
-        const filtered = await authoring.materializeKnowledgeMindmapTags([publicLeaf, privateLeaf], {
-            knowledgeMapId: primaryMapId,
-            requireMap: true,
-            actor: stranger,
-            filterUnauthorizedPrivate: true,
-        } as any);
-        expect(filtered.nodePaths.map((p: any) => p.id)).to.deep.equal([publicLeaf.toHexString()]);
-        expect(filtered.nodeIds.map((id: any) => id.toHexString())).to.deep.equal([publicLeaf.toHexString()]);
     });
 });

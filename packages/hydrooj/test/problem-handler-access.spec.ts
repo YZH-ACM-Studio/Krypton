@@ -16,6 +16,12 @@ import { getParticipationMode } from '../src/model/contest-participation';
 
 const Module = require('module');
 (global as any).Hydro ||= { model: {}, module: { hash: {} }, ui: {} };
+(global as any).Hydro.model ||= {};
+(global as any).Hydro.model.mindmap = {
+    async hasPublishedPublicMindmapNode(ids: unknown) {
+        return Array.isArray(ids) && ids.length > 0;
+    },
+};
 (global as any).Hydro.module ||= { hash: {} };
 (global as any).Hydro.module.hash ||= {};
 (global as any).Hydro.ui ||= {};
@@ -101,9 +107,10 @@ const calls = {
     practiceContextIssues: [] as any[],
     practicePolicyReads: [] as any[],
     practiceTargetAccess: [] as any[],
-    virtualAttributionSets: [] as any[],
+    virtualOwnerSets: [] as any[],
 };
-let virtualAttributionCatalog: Array<{ id: string; name: string; active: boolean; revision: number }> = [];
+let virtualAccountCatalog: Array<{ uid: number; uname: string; active: boolean; bio?: string }> = [];
+const schoolBankMap = new Map<number, { sharedBy: number; sharedAt: Date }>();
 let getMultiResults: any[][] = [];
 let recordGetMultiResults: any[][] = [];
 let getResults: any[] = [];
@@ -211,14 +218,16 @@ const problemStub = {
         );
     },
     canEditProblemMetadata: (user: any) => user.canEditMetadata ?? maintainResult,
-    canEditProblemVirtualAttribution: (user: any) => user.canEditVirtualAttribution ?? user.canEditMetadata ?? maintainResult,
-    async setVirtualAttribution(input: any) {
-        calls.virtualAttributionSets.push(input);
-        const raw = typeof input.virtualAttributionId === 'string' ? input.virtualAttributionId.trim() : '';
-        const matched = raw ? virtualAttributionCatalog.find((item) => item.id === raw) : null;
+    async setVirtualOwner(domainId: string, docId: number, input: any) {
+        calls.virtualOwnerSets.push({ domainId, docId, ...input });
+        const raw = typeof input.targetUid === 'string' ? Number(input.targetUid.trim()) : Number(input.targetUid);
+        const matched = virtualAccountCatalog.find((item) => item.uid === raw);
         return {
-            pdoc: { domainId: input.domainId, docId: input.pid, ...(raw ? { virtualAttributionId: new ObjectId(raw) } : {}) },
-            virtualAttribution: matched ? { id: matched.id, name: matched.name, active: matched.active } : null,
+            pdoc: { domainId, docId, owner: raw },
+            owner: raw,
+            ownerName: matched ? matched.uname : `user-${raw}`,
+            virtualOwner: matched ? { uid: matched.uid, uname: matched.uname, active: matched.active } : null,
+            structureRevision: typeof input.expectedRevision === 'number' ? input.expectedRevision + 1 : 2,
         };
     },
     canSubmitProblem: (user: any) =>
@@ -640,6 +649,7 @@ const managedAuthoringStub = {
             knowledgeMapId?: string;
             requireMap?: boolean;
             actor?: { _id?: number; hasPriv?: (...privs: number[]) => boolean } | null;
+            filterUnauthorized?: boolean;
             filterUnauthorizedPrivate?: boolean;
             preserveUnauthorizedPrivateFrom?: Array<string | ObjectId>;
         } = {},
@@ -652,15 +662,25 @@ const managedAuthoringStub = {
             : [];
         if (options.required && !nodeIds.length && !preservedPrivate.length) throw new GenericError('knowledge node required');
         if (nodeIds.includes('stale-node')) throw new GenericError('stale knowledge node');
+        const filterUnauth = Boolean(options.filterUnauthorized || options.filterUnauthorizedPrivate);
+        if (filterUnauth && !knowledgeMapResults.length) {
+            return { mapIds: [], mapTitle: '', nodeIds: [], nodePaths: [], tags: [] };
+        }
         const visibleIds =
-            options.filterUnauthorizedPrivate && !canSeePrivate
+            filterUnauth && !canSeePrivate
                 ? nodeIds.filter((nodeId) => !nodeId.startsWith('private-'))
                 : [...new Set([...nodeIds, ...preservedPrivate])];
         return {
-            mapId: knowledgeMapId,
-            mapTitle: knowledgeMapTitle,
+            ...(visibleIds.length ? { mapId: knowledgeMapId } : {}),
+            mapIds: visibleIds.length ? [knowledgeMapId] : [],
+            mapTitle: visibleIds.length ? knowledgeMapTitle : '',
             nodeIds: visibleIds,
-            nodePaths: visibleIds.map((nodeId) => ({ nodeId, path: `数据结构 / ${nodeId}` })),
+            nodePaths: visibleIds.map((nodeId) => ({
+                id: nodeId,
+                mapId: knowledgeMapId,
+                mapTitle: knowledgeMapTitle,
+                label: `数据结构 / ${nodeId}`,
+            })),
             tags: visibleIds.map((nodeId) => `derived:${nodeId}`),
         };
     },
@@ -957,29 +977,45 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         };
     }
     if (request === '../model/problem-pid-namespace') return pidNamespaceStub;
-    if (request === '../model/virtual-attribution') {
+    if (request === '../model/problem-school-bank') {
         return {
-            parseVirtualAttributionId: (raw: unknown) => {
-                if (raw === undefined || raw === null) return null;
-                if (typeof raw !== 'string') throw new GenericError('invalid virtualAttributionId');
+            canToggleProblemSchoolBank: (actor: any, pdoc: any) =>
+                Boolean(actor?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM)) || (pdoc?.owner === actor?._id && pdoc?.authoringMode !== 'managed'),
+            getProblemSchoolBank: async (_domainId: string, docId: number) => schoolBankMap.get(docId) || null,
+            listSchoolBankDocIds: async (_domainId: string, docIds: number[]) => docIds.filter((id) => schoolBankMap.has(id)),
+        };
+    }
+    if (request === '../model/virtual-account') {
+        return {
+            parseVirtualAccountUid: (raw: unknown) => {
+                if (raw === undefined || raw === null || raw === '') return null;
+                if (typeof raw === 'number') {
+                    if (!Number.isSafeInteger(raw) || raw < 2) throw new GenericError('invalid virtualOwnerUid');
+                    return raw;
+                }
+                if (typeof raw !== 'string') throw new GenericError('invalid virtualOwnerUid');
                 const trimmed = raw.trim();
                 if (!trimmed) return null;
-                if (!ObjectId.isValid(trimmed)) throw new GenericError('invalid virtualAttributionId');
-                return new ObjectId(trimmed);
+                if (!/^[1-9]\d*$/.test(trimmed)) throw new GenericError('invalid virtualOwnerUid');
+                const num = Number(trimmed);
+                if (!Number.isSafeInteger(num) || num < 2) throw new GenericError('invalid virtualOwnerUid');
+                return num;
             },
-            listVirtualAttributions: async (options?: { activeOnly?: boolean }) =>
-                virtualAttributionCatalog.filter((item) => !options?.activeOnly || item.active),
-            getVirtualAttributionById: async (raw: unknown) => {
-                const hex = raw instanceof ObjectId ? raw.toHexString() : typeof raw === 'string' ? raw.trim() : '';
-                return virtualAttributionCatalog.find((item) => item.id === hex) || null;
+            listVirtualAccounts: async (options?: { includeInactive?: boolean }) =>
+                virtualAccountCatalog.filter((item) => options?.includeInactive || item.active),
+            getVirtualAccountByUid: async (uid: number) => virtualAccountCatalog.find((item) => item.uid === uid) || null,
+            getVirtualAccountsByUids: async (uids: number[]) => {
+                const wanted = new Set(uids);
+                return new Map(
+                    virtualAccountCatalog
+                        .filter((item) => wanted.has(item.uid))
+                        .map((item) => [item.uid, { uid: item.uid, uname: item.uname, active: item.active }]),
+                );
             },
-            getVirtualAttributionsByIds: async (ids: unknown[]) => {
-                const wanted = new Set(ids.map((id) => (id instanceof ObjectId ? id.toHexString() : String(id || '').trim())));
-                return new Map(virtualAttributionCatalog.filter((item) => wanted.has(item.id)).map((item) => [item.id, item]));
-            },
-            toVirtualAttributionDisplay: (item: { id: string; name: string; active: boolean }) => ({
-                id: item.id,
-                name: item.name,
+            isVirtualAccountDoc: (doc: any) => Boolean(doc?.isVirtual === true),
+            toVirtualAccountSummary: (item: { uid: number; uname: string; active: boolean }) => ({
+                uid: item.uid,
+                uname: item.uname,
                 active: item.active,
             }),
         };
@@ -1080,7 +1116,7 @@ const {
     ProblemReviewHandler,
     ProblemSourceTemplateHandler,
     ProblemSubmitHandler,
-    ProblemVirtualAttributionHandler,
+    ProblemVirtualOwnerHandler,
     apply: applyProblemHandlers,
 } = handlerModule as any;
 
@@ -1140,7 +1176,8 @@ async function captureFailure(run: () => Promise<unknown>) {
 beforeEach(() => {
     sourceTemplateFixture = INITIAL_SOURCE_TEMPLATES.filter((template) => ['self', 'pat_basic'].includes(template.id));
     sourceTemplateWrites.length = 0;
-    virtualAttributionCatalog = [];
+    virtualAccountCatalog = [];
+    schoolBankMap.clear();
     for (const values of Object.values(calls)) values.length = 0;
     getMultiResults = [];
     recordGetMultiResults = [];
@@ -1910,7 +1947,6 @@ describe('P2.11 authoritative problem route domain', () => {
         expect(handler.pdoc.knowledgeMapId).to.equal(knowledgeMapId);
         expect(handler.response.body.pdoc).not.to.have.keys('knowledgeMapId', 'knowledgeNodeIds');
         expect(handler.response.body.knowledgeMapView).to.equal(null);
-        expect(calls.knowledgeMaterializations).to.deep.equal([]);
     });
 
     it('computes the managed draft edit entry from internal state without exposing that state', async () => {
@@ -1989,7 +2025,8 @@ describe('P2.11 authoritative problem route domain', () => {
         expect(handler.response.body.knowledgeMapView).to.deep.equal({
             id: knowledgeMapId,
             title: knowledgeMapTitle,
-            nodes: [{ nodeId: 'node-1', path: '数据结构 / node-1' }],
+            maps: [{ id: knowledgeMapId, title: knowledgeMapTitle }],
+            nodes: [{ id: 'node-1', mapId: knowledgeMapId, mapTitle: knowledgeMapTitle, label: '数据结构 / node-1' }],
         });
         expect(handler.response.body.pdoc).not.to.have.property('managedAuthoring');
     });
@@ -2018,7 +2055,8 @@ describe('P2.11 authoritative problem route domain', () => {
         expect(mixedHandler.response.body.knowledgeMapView).to.deep.equal({
             id: knowledgeMapId,
             title: knowledgeMapTitle,
-            nodes: [{ nodeId: 'node-1', path: '数据结构 / node-1' }],
+            maps: [{ id: knowledgeMapId, title: knowledgeMapTitle }],
+            nodes: [{ id: 'node-1', mapId: knowledgeMapId, mapTitle: knowledgeMapTitle, label: '数据结构 / node-1' }],
         });
 
         // Private-only node: unrelated user keeps problem access, knowledgeMapView is null and affiliation redacted
@@ -2065,9 +2103,10 @@ describe('P2.11 authoritative problem route domain', () => {
         expect(ownerHandler.response.body.knowledgeMapView).to.deep.equal({
             id: knowledgeMapId,
             title: knowledgeMapTitle,
+            maps: [{ id: knowledgeMapId, title: knowledgeMapTitle }],
             nodes: [
-                { nodeId: 'node-1', path: '数据结构 / node-1' },
-                { nodeId: 'private-1', path: '数据结构 / private-1' },
+                { id: 'node-1', mapId: knowledgeMapId, mapTitle: knowledgeMapTitle, label: '数据结构 / node-1' },
+                { id: 'private-1', mapId: knowledgeMapId, mapTitle: knowledgeMapTitle, label: '数据结构 / private-1' },
             ],
         });
     });
@@ -2154,7 +2193,9 @@ describe('P2.11 authoritative problem route domain', () => {
 
         await handler._prepare('forged', 7, 'contest');
 
-        expect(handler.response.body.authorUdocs).to.deep.equal([{ _id: 42 }]);
+        expect(handler.response.body.udoc).to.equal(null);
+        expect(handler.response.body.authorUdocs).to.deep.equal([]);
+        expect(handler.response.body.virtualOwner).to.equal(null);
         expect(handler.response.body.canSubmitProblem).to.equal(false);
         expect(handler.response.body.canRejudgeProblem).to.equal(false);
         expect(calls.permits).to.deep.equal([]);
@@ -4726,7 +4767,6 @@ describe('P3.9 basic objective HTTP boundaries', () => {
         });
         expect(calls.add[0][5]).to.deep.equal(['derived:node-1']);
         expect(calls.add[0][6].knowledgeNodeIds).to.deep.equal(['node-1']);
-        expect(calls.add[0][6].knowledgeMapId).to.equal(knowledgeMapId);
         expect(handler.response.body.ok).to.equal(true);
         expect(handler.response.body.hidden).to.equal(true);
     });
@@ -4898,7 +4938,6 @@ describe('P3.9 basic objective HTTP boundaries', () => {
             title: 'Multi',
             hidden: false,
             tag: ['derived:node-1'],
-            knowledgeMapId,
             knowledgeNodeIds: ['node-1'],
         });
         expect(handler.response.body).to.deep.include({ ok: true, pid: 'P7', problemKind: 'multi' });
@@ -5107,7 +5146,6 @@ describe('P3.9 basic objective HTTP boundaries', () => {
                 hidden: true,
                 tag: ['derived:node-2'],
                 difficulty: 4,
-                knowledgeMapId,
                 knowledgeNodeIds: ['node-2'],
             },
         });
@@ -6239,6 +6277,20 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
             },
         });
         t.after(() => { Reflect.deleteProperty(storage, 'getByEtag'); });
+        const freshPaths = [
+            require.resolve('../src/lib/issued-paper'),
+            require.resolve('../src/lib/issued-paper-files'),
+            require.resolve('../src/lib/teach-student-export-content'),
+            require.resolve('../src/lib/issued-workspace'),
+        ];
+        const savedCache = freshPaths.map((modPath) => [modPath, require.cache[modPath]] as const);
+        for (const modPath of freshPaths) delete require.cache[modPath];
+        t.after(() => {
+            for (const [modPath, entry] of savedCache) {
+                if (entry) require.cache[modPath] = entry;
+                else delete require.cache[modPath];
+            }
+        });
         const { captureIssuedStatements } = require('../src/lib/issued-paper') as typeof import('../src/lib/issued-paper');
         const { workspaceEdition } = require('../src/lib/issued-workspace') as typeof import('../src/lib/issued-workspace');
         const { projectAndAbsolutizeStudentPdict } = require('../src/lib/workspace-files') as typeof import('../src/lib/workspace-files');
@@ -6570,18 +6622,18 @@ describe('source template administration handlers', () => {
     });
 });
 
-describe('MAP.2 problem virtual attribution filtering, display, and edit boundary (A71-A73 / X10)', () => {
-    const sharedAttrId = new ObjectId('67a000000000000000000001');
-    const disabledAttrId = new ObjectId('67a000000000000000000002');
+describe('Mindmap v3 real virtual-account ownership filtering, display, and transfer boundary', () => {
+    const activeVirtualUid = 1001;
+    const disabledVirtualUid = 1002;
 
     beforeEach(() => {
-        virtualAttributionCatalog = [
-            { id: sharedAttrId.toHexString(), name: '计算机学院教研室', active: true, revision: 1 },
-            { id: disabledAttrId.toHexString(), name: '历史教研组', active: false, revision: 2 },
+        virtualAccountCatalog = [
+            { uid: activeVirtualUid, uname: '计算机学院教研室', active: true, bio: '官方公开题库' },
+            { uid: disabledVirtualUid, uname: '历史教研组', active: false },
         ];
     });
 
-    it('filters /p by virtualAttributionId AFTER problemBankScope and projects live attribution display', async () => {
+    it('filters /p by virtualOwnerUid AFTER problemBankScope and rejects non-virtual / invalid UIDs', async () => {
         const bankScope = { $or: [{ hidden: { $ne: true } }, { owner: 42 }] };
         getMultiResults = [
             [
@@ -6589,10 +6641,9 @@ describe('MAP.2 problem virtual attribution filtering, display, and edit boundar
                     domainId: 'system',
                     docId: 101,
                     pid: 'P101',
-                    owner: 7,
-                    title: '署名公开题',
+                    owner: activeVirtualUid,
+                    title: '虚拟账号公开题',
                     hidden: false,
-                    virtualAttributionId: sharedAttrId,
                 },
             ],
         ];
@@ -6618,92 +6669,146 @@ describe('MAP.2 problem virtual attribution filtering, display, and edit boundar
             'all',
             '',
             null,
-            sharedAttrId.toHexString(),
+            String(activeVirtualUid),
         );
 
         const lastQuery = calls.getMulti.at(-1)?.query;
         expect(lastQuery).to.have.property('$and');
         expect(lastQuery.$and[0]).to.deep.equal(bankScope);
-        expect(lastQuery.$and.some((part: any) => part?.virtualAttributionId instanceof ObjectId && part.virtualAttributionId.equals(sharedAttrId))).to.equal(true);
-        expect(teacher.response.body.filters.virtualAttributionId).to.equal(sharedAttrId.toHexString());
-        expect(teacher.response.body.virtualAttributionsById[sharedAttrId.toHexString()]).to.deep.equal({
-            id: sharedAttrId.toHexString(),
-            name: '计算机学院教研室',
+        expect(lastQuery.$and.some((part: any) => part?.owner === activeVirtualUid)).to.equal(true);
+        expect(teacher.response.body.filters.virtualOwnerUid).to.equal(String(activeVirtualUid));
+        expect(teacher.response.body.virtualOwnersByUid[activeVirtualUid]).to.deep.equal({
+            uid: activeVirtualUid,
+            uname: '计算机学院教研室',
             active: true,
         });
-        expect(teacher.response.body.virtualAttributionOptions).to.have.lengthOf(2);
-        expect(teacher.response.body.canManageVirtualAttributions).to.equal(false);
+        expect(teacher.response.body.virtualOwnerOptions).to.have.lengthOf(2);
+        expect(teacher.response.body.canManageVirtualAccounts).to.equal(false);
 
-        // Invalid virtualAttributionId fails closed
-        const badHandler = makeHandler(ProblemMainHandler, { canBrowse: true, scope: bankScope });
-        const invalidErr = await captureFailure(() =>
-            badHandler.get('system', 1, '', 20, false, false, 'default', '', '', 0, 'all', 'active', 'all', '', null, 'not-an-object-id'),
-        );
-        expect(invalidErr).to.be.instanceOf(GenericError);
+        // Non-virtual (real user) UID or invalid syntax fails closed
+        const badSyntax = makeHandler(ProblemMainHandler, { canBrowse: true, scope: bankScope });
+        expect(
+            await captureFailure(() =>
+                badSyntax.get('system', 1, '', 20, false, false, 'default', '', '', 0, 'all', 'active', 'all', '', null, 'not-a-uid'),
+            ),
+        ).to.be.instanceOf(GenericError);
+        const realUserProbe = makeHandler(ProblemMainHandler, { canBrowse: true, scope: bankScope });
+        expect(
+            await captureFailure(() =>
+                realUserProbe.get('system', 1, '', 20, false, false, 'default', '', '', 0, 'all', 'active', 'all', '', null, '42'),
+            ),
+        ).to.be.instanceOf(GenericError);
     });
 
-    it('displays live virtualAttribution on ProblemDetailHandler while keeping real authorUdocs intact, and strips it in contest mode', async () => {
+    it('displays virtualOwner on ProblemDetailHandler in normal mode and strips owner/virtualOwner/knowledgeMapView in contest mode', async () => {
         const normal = makeHandler(ProblemDetailHandler, {});
         getResults = [
             {
                 domainId: 'system',
                 docId: 7,
-                owner: 42,
+                owner: activeVirtualUid,
                 hidden: false,
                 title: 'P7',
                 content: 'statement',
                 config: '',
                 additional_file: [],
                 tag: [],
-                virtualAttributionId: sharedAttrId,
             },
         ];
         await normal._prepare('system', 7);
         await normal.get('system');
-        expect(normal.response.body.virtualAttribution).to.deep.equal({
-            id: sharedAttrId.toHexString(),
-            name: '计算机学院教研室',
+        expect(normal.response.body.virtualOwner).to.deep.equal({
+            uid: activeVirtualUid,
+            uname: '计算机学院教研室',
             active: true,
         });
-        expect(normal.response.body.udoc._id).to.equal(42);
+        expect(normal.response.body.udoc._id).to.equal(activeVirtualUid);
 
-        // In contest mode, _prepare strips virtualAttributionId & returns null virtualAttribution
+        // In contest mode, contestant (non-manager) strips pdoc.owner as well as udoc/virtualOwner/knowledgeMapView
         const contestTid = new ObjectId();
-        const contestHandler = makeHandler(ProblemDetailHandler, {
-            hasPerm: () => true,
+        const contestantHandler = makeHandler(ProblemDetailHandler, {
+            _id: 99,
+            hasPerm: (perm: bigint) => perm === PERM.PERM_SUBMIT_PROBLEM,
+            hasPriv: () => false,
+            own: () => false,
         });
-        contestHandler.tdoc = { docId: contestTid, domainId: 'system', rule: 'acm', pids: [7], beginAt: new Date(Date.now() - 60000), endAt: new Date(Date.now() + 60000) };
-        contestHandler.tsdoc = { attend: 1 };
+        contestantHandler.tdoc = {
+            docId: contestTid,
+            domainId: 'system',
+            owner: 42,
+            rule: 'acm',
+            pids: [7],
+            beginAt: new Date(Date.now() - 60000),
+            endAt: new Date(Date.now() + 60000),
+        };
+        contestantHandler.tsdoc = { attend: 1 };
         getResults = [
             {
                 domainId: 'system',
                 docId: 7,
-                owner: 42,
+                owner: activeVirtualUid,
                 hidden: false,
                 title: 'P7',
                 content: 'statement',
                 config: '',
                 additional_file: [],
                 tag: [],
-                virtualAttributionId: sharedAttrId,
+                knowledgeNodeIds: [new ObjectId()],
             },
         ];
-        await contestHandler._prepare('system', 7, contestTid);
-        await contestHandler.get('system', contestTid);
-        expect(contestHandler.response.body.virtualAttribution).to.equal(null);
-        expect(contestHandler.response.body.pdoc.virtualAttributionId).to.equal(undefined);
+        await contestantHandler._prepare('system', 7, contestTid);
+        await contestantHandler.get('system', contestTid);
+        expect(contestantHandler.response.body.virtualOwner).to.equal(null);
+        expect(contestantHandler.response.body.udoc).to.equal(null);
+        expect(contestantHandler.response.body.authorUdocs).to.deep.equal([]);
+        expect(contestantHandler.response.body.knowledgeMapView).to.equal(null);
+        expect(contestantHandler.response.body.pdoc.knowledgeNodeIds).to.equal(undefined);
+        expect(Object.hasOwn(contestantHandler.response.body.pdoc, 'owner')).to.equal(false);
+
+        // Contest manager retains pdoc.owner while still suppressing public sidebar virtualOwner/udoc
+        const managerContestHandler = makeHandler(ProblemDetailHandler, {
+            _id: 42,
+            hasPerm: () => true,
+            own: () => true,
+        });
+        managerContestHandler.tdoc = {
+            docId: contestTid,
+            domainId: 'system',
+            owner: 42,
+            rule: 'acm',
+            pids: [7],
+            beginAt: new Date(Date.now() - 60000),
+            endAt: new Date(Date.now() + 60000),
+        };
+        managerContestHandler.tsdoc = { attend: 1 };
+        getResults = [
+            {
+                domainId: 'system',
+                docId: 7,
+                owner: activeVirtualUid,
+                hidden: false,
+                title: 'P7',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                tag: [],
+                knowledgeNodeIds: [new ObjectId()],
+            },
+        ];
+        await managerContestHandler._prepare('system', 7, contestTid);
+        await managerContestHandler.get('system', contestTid);
+        expect(managerContestHandler.response.body.pdoc.owner).to.equal(activeVirtualUid);
     });
 
-    it('exposes active + currently attached disabled options on ProblemEditHandler and gates POST /p/:pid/virtual-attribution', async () => {
+    it('exposes virtualOwner transfer + schoolBank metadata on ProblemEditHandler and gates POST /p/:pid/virtual-owner strictly to PRIV_EDIT_SYSTEM', async () => {
         const editor = makeHandler(ProblemEditHandler, {
             canEditContent: true,
-            canEditVirtualAttribution: true,
             hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM,
         });
         editor.pdoc = {
             domainId: 'system',
             docId: 7,
-            owner: 42,
+            owner: disabledVirtualUid,
             hidden: false,
             title: 'P7',
             content: 'statement',
@@ -6711,38 +6816,111 @@ describe('MAP.2 problem virtual attribution filtering, display, and edit boundar
             additional_file: [],
             data: [],
             tag: [],
-            virtualAttributionId: disabledAttrId,
+            knowledgeNodeIds: [new ObjectId()],
         };
         await editor.get();
-        expect(editor.response.body.canEditVirtualAttribution).to.equal(true);
-        expect(editor.response.body.canManageVirtualAttributions).to.equal(true);
-        expect(editor.response.body.virtualAttribution?.id).to.equal(disabledAttrId.toHexString());
-        expect(editor.response.body.virtualAttributionOptions.map((o: any) => o.id)).to.deep.equal([
-            sharedAttrId.toHexString(),
-            disabledAttrId.toHexString(),
+        expect(editor.response.body.canTransferVirtualOwner).to.equal(true);
+        expect(editor.response.body.canToggleSchoolBank).to.equal(true);
+        expect(editor.response.body.hasPublishedPublicNode).to.equal(true);
+        expect(editor.response.body.virtualOwner?.uid).to.equal(disabledVirtualUid);
+        expect(editor.response.body.virtualOwnerOptions.map((o: any) => o.uid)).to.deep.equal([
+            activeVirtualUid,
+            disabledVirtualUid,
         ]);
 
-        // Authorized metadata maintainer can attach via POST /p/:pid/virtual-attribution
-        const writer = makeHandler(ProblemVirtualAttributionHandler, { canEditVirtualAttribution: true });
-        writer.pdoc = { domainId: 'system', docId: 7, owner: 42 };
-        writer.request = { json: true, body: { virtualAttributionId: sharedAttrId.toHexString(), expectedVirtualAttributionId: '' } };
-        await writer.post('system', 7, sharedAttrId.toHexString(), '');
-        expect(calls.virtualAttributionSets).to.have.lengthOf(1);
-        expect(calls.virtualAttributionSets[0]).to.deep.include({
-            domainId: 'system',
-            pid: 7,
-            virtualAttributionId: sharedAttrId.toHexString(),
-            expectedVirtualAttributionId: '',
+        // PRIV_EDIT_SYSTEM admin can transfer via POST /p/:pid/virtual-owner
+        const adminWriter = makeHandler(ProblemVirtualOwnerHandler, {
+            hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM,
         });
-        expect(writer.response.body.ok).to.equal(true);
-        expect(writer.response.body.virtualAttribution?.name).to.equal('计算机学院教研室');
+        adminWriter.pdoc = { domainId: 'system', docId: 7, owner: 42 };
+        adminWriter.request = { json: true, body: { targetUid: String(activeVirtualUid), expectedRevision: 1 } };
+        await adminWriter.post('system', 7, String(activeVirtualUid), 1);
+        expect(calls.virtualOwnerSets).to.have.lengthOf(1);
+        expect(calls.virtualOwnerSets[0]).to.deep.include({
+            domainId: 'system',
+            docId: 7,
+            targetUid: String(activeVirtualUid),
+            expectedRevision: 1,
+        });
+        expect(adminWriter.response.body.ok).to.equal(true);
+        expect(adminWriter.response.body.owner).to.equal(activeVirtualUid);
+        expect(adminWriter.response.body.virtualOwner?.uname).to.equal('计算机学院教研室');
 
-        // Tag-only / unauthorized user is rejected before calling setVirtualAttribution
-        const denied = makeHandler(ProblemVirtualAttributionHandler, { canEditVirtualAttribution: false });
-        denied.pdoc = { domainId: 'system', docId: 7, owner: 99 };
-        denied.request = { json: true, body: { virtualAttributionId: sharedAttrId.toHexString() } };
-        const err = await captureFailure(() => denied.post('system', 7, sharedAttrId.toHexString()));
-        expect(err).to.be.instanceOf(TestPermissionError);
-        expect(calls.virtualAttributionSets).to.have.lengthOf(1);
+        // Non-admin (even problem owner/maintainer) is rejected before calling setVirtualOwner
+        const denied = makeHandler(ProblemVirtualOwnerHandler, {
+            canEditContent: true,
+            hasPriv: () => false,
+        });
+        denied.pdoc = { domainId: 'system', docId: 7, owner: 42 };
+        denied.request = { json: true, body: { targetUid: String(activeVirtualUid) } };
+        const err = await captureFailure(() => denied.post('system', 7, String(activeVirtualUid)));
+        expect(err).to.be.instanceOf(GenericError);
+        expect(calls.virtualOwnerSets).to.have.lengthOf(1);
+
+        // Admin in sudo impersonation mode is also rejected before calling setVirtualOwner
+        const sudoAdmin = makeHandler(ProblemVirtualOwnerHandler, {
+            hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM,
+        });
+        sudoAdmin.session = { sudoUid: 1 };
+        sudoAdmin.pdoc = { domainId: 'system', docId: 7, owner: 42 };
+        sudoAdmin.request = { json: true, body: { targetUid: String(activeVirtualUid), expectedRevision: 1 } };
+        const sudoErr = await captureFailure(() => sudoAdmin.post('system', 7, String(activeVirtualUid), 1));
+        expect(sudoErr).to.be.instanceOf(GenericError);
+        expect(calls.virtualOwnerSets).to.have.lengthOf(1);
+    });
+
+    it('emits canToggleSchoolBankDocIds on ProblemMineHandler aligned with ProblemEditHandler and uses batch public node check', async () => {
+        const nodeId = new ObjectId();
+        const teacherPdocs = [
+            { docId: 101, owner: 42, hidden: true, knowledgeNodeIds: [nodeId] },
+            { docId: 102, owner: 42, hidden: true, authoringMode: 'managed', managedAuthoring: { metadataStatus: 'confirmed', selectedMindmapNodeIds: [nodeId] }, knowledgeNodeIds: [nodeId] },
+            { docId: 103, owner: 99, hidden: true, knowledgeNodeIds: [nodeId] },
+            { docId: 104, owner: 42, hidden: true, archivedAt: new Date(), knowledgeNodeIds: [nodeId] },
+            { docId: 105, owner: 42, hidden: true, codeEvaluationStatus: 'draft', knowledgeNodeIds: [nodeId] },
+            { docId: 106, owner: 42, hidden: true, knowledgeNodeIds: [] },
+        ];
+        getMultiResults = [teacherPdocs, teacherPdocs];
+        let batchCalls = 0;
+        let singleCalls = 0;
+        const prevMindmap = (global as any).Hydro.model.mindmap;
+        (global as any).Hydro.model.mindmap = {
+            async hasPublishedPublicMindmapNode() {
+                singleCalls += 1;
+                return true;
+            },
+            async filterHasPublishedPublicMindmapNodes(entries: ReadonlyArray<{ id: string }>) {
+                batchCalls += 1;
+                return new Set(entries.map((entry) => entry.id));
+            },
+        };
+        try {
+            const mine = makeHandler(ProblemMineHandler, {
+                _id: 42,
+                canBrowse: true,
+                scope: {},
+                hasPriv: () => false,
+                hasPerm: () => false,
+            });
+            await mine.get('system', 1);
+            expect(mine.response.body.canToggleSchoolBankDocIds).to.deep.equal([106, 101]);
+            expect(mine.response.body.publishedPublicNodeDocIds).to.deep.equal([105, 104, 103, 102, 101]);
+            expect(batchCalls).to.equal(1);
+            expect(singleCalls).to.equal(0);
+
+            // Site admin can toggle own, colleague, and confirmed managed problems, still excluding archived & drafts
+            getMultiResults = [teacherPdocs, teacherPdocs];
+            const adminMine = makeHandler(ProblemMineHandler, {
+                _id: 1,
+                admin: true,
+                canBrowse: true,
+                scope: {},
+                hasPriv: (priv: number) => priv === PRIV.PRIV_EDIT_SYSTEM,
+                hasPerm: () => false,
+            });
+            await adminMine.get('system', 1);
+            expect(adminMine.response.body.canToggleSchoolBankDocIds).to.deep.equal([106, 103, 102, 101]);
+        } finally {
+            (global as any).Hydro.model.mindmap = prevMindmap;
+        }
     });
 });

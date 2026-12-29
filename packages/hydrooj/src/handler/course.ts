@@ -68,9 +68,9 @@ import {
     CourseChapterGenerateError,
     projectAuthorizedCourseMindmapSubtree,
     readStoredMindmapChapterSource,
+    stripCourseMindmapChapterSources,
     type MindmapChapterSourceNode,
 } from '../lib/course-mindmap-chapters';
-import { indexPinnedProblems, readPinnedDocIds } from '../lib/knowledge-pins';
 import { copiedCourseTitle } from '../lib/course-copy';
 import {
     parseCourseVideos,
@@ -385,57 +385,173 @@ async function loadCourseAssignUsers(domainId: string, uids: number[]) {
     return views;
 }
 
-const COURSE_NODE_ID = /^[a-f0-9]{24}$/;
+const MINDMAP_ID_RE = /^[a-f0-9]{24}$/;
+const COURSE_MINDMAP_COPY_MODES = ['keep_public', 'reuse_own', 'clone_own', 'none'] as const;
+type CourseMindmapCopyMode = (typeof COURSE_MINDMAP_COPY_MODES)[number];
+type CourseMindmapBindingState = 'unbound' | 'public_readonly' | 'teacher_owned' | 'teacher_readonly_other';
 
-type CourseNodeVisibility = 'public' | 'hidden' | 'private';
-
-interface CourseNodeView {
-    id: string;
-    title: string;
-    order: number;
-    visibility: CourseNodeVisibility;
-    ownerUids: number[];
+interface MindmapVirtualOwnerSummary {
+    uid: number;
+    uname: string;
+    bio: string;
+    active: boolean;
 }
 
-interface CourseSubtreeNode {
+interface CourseMindmapActor {
+    _id: number;
+    own?(doc: Pick<TrainingDoc, 'owner' | 'maintainer'>): boolean;
+    hasPriv(...privs: number[]): boolean;
+    hasPerm?(...perms: bigint[]): boolean;
+}
+
+interface CourseMindmapDocRecord {
+    _id: ObjectId;
+    kind: 'public' | 'teacher';
+    title: string;
+    description?: string;
+    rootNodeId: ObjectId;
+    layoutDirection: 'RIGHT' | 'DOWN';
+    order: number;
+    publicVisibility?: 'draft' | 'teachers_only' | 'public';
+    ownerUid?: number | null;
+    domainId?: string;
+    sourcePublicMapId?: ObjectId | null;
+    sourcePublicMapSyncedAt?: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
+}
+
+interface CourseMindmapNodeRecord {
+    _id: ObjectId;
+    mapId: ObjectId;
+    parentId: ObjectId | null;
+    topic: string;
+    description?: string;
+    color?: string;
+    layoutSide?: 'left' | 'right';
+    order: number;
+    tags: string[];
+    sourcePublicNodeId?: ObjectId | null;
+    problemDocIds?: number[];
+    createdAt: Date;
+    updatedAt: Date;
+}
+
+interface CourseMindmapSourceNode {
     id: string;
     parentId: string | null;
     title: string;
-    order: number;
-    pinnedDocIds: number[];
     description?: string;
+    order: number;
+    tags: string[];
+    problemDocIds: number[];
+    sourcePublicNodeId?: string | null;
 }
 
-interface CourseSubtree {
-    courseId: string;
+interface CourseMindmapSource {
+    kind: 'public' | 'teacher';
+    mapId: string;
     title: string;
-    hidden: boolean;
+    description?: string;
     rootNodeId: string;
-    pinnedDocIds: number[];
-    nodes: CourseSubtreeNode[];
+    order: number;
+    publicVisibility?: 'draft' | 'teachers_only' | 'public';
+    ownerUid?: number | null;
+    domainId?: string;
+    rootProblemDocIds?: number[];
+    nodes: CourseMindmapSourceNode[];
 }
 
-interface CourseKnowledgeActor {
-    _id: number;
-    hasPriv(priv: number): boolean;
-}
-
-interface CourseKnowledgeService {
-    listCourseNodes(): Promise<unknown>;
-    canEditCourseSubtree(actor: CourseKnowledgeActor, course: CourseNodeView): boolean;
-    canBindCourseNodeToCourse?(
-        actor: CourseKnowledgeActor,
-        course: CourseNodeView,
-        options?: { currentBoundCourseNodeId?: string | null },
+interface CourseMindmapService {
+    getMindmapById(mapId: ObjectId | string): Promise<CourseMindmapDocRecord | null>;
+    getPublicMindmap(mapId: ObjectId | string): Promise<CourseMindmapDocRecord | null>;
+    listAllNodes(mapId: ObjectId | string, loadedMap?: CourseMindmapDocRecord): Promise<CourseMindmapNodeRecord[]>;
+    listPublicMindmaps(options?: {
+        actor?: CourseMindmapActor | null;
+        visibilities?: ReadonlyArray<'draft' | 'teachers_only' | 'public'>;
+    }): Promise<CourseMindmapDocRecord[]>;
+    listTeacherMindmaps(input: { domainId: string; actor: CourseMindmapActor }): Promise<CourseMindmapDocRecord[]>;
+    canBindMindmapToCourse(
+        actor: CourseMindmapActor,
+        map: CourseMindmapDocRecord | null | undefined,
+        domainId: string,
+        options?: { currentBoundMapId?: string | null },
     ): boolean;
-    listTeachKnowledgeSources(options?: { actor?: CourseKnowledgeActor | null; includePrivate?: boolean }): Promise<unknown>;
-}
-
-interface EditorCourseNode {
-    id: string;
-    title: string;
-    visibility: CourseNodeVisibility;
-    canEdit: boolean;
+    canEditTeacherMindmap(
+        actor: CourseMindmapActor,
+        map: CourseMindmapDocRecord | null | undefined,
+        domainId: string,
+    ): boolean;
+    canForkPublicMindmap(
+        actor: CourseMindmapActor,
+        map: CourseMindmapDocRecord | null | undefined,
+        options?: { allowCourseManager?: boolean },
+    ): boolean;
+    canCloneTeacherMindmap(
+        actor: CourseMindmapActor,
+        map: CourseMindmapDocRecord | null | undefined,
+        domainId: string,
+        options?: { boundToManagedCourse?: boolean },
+    ): boolean;
+    canGenerateCourseChaptersFromMindmap(
+        actor: CourseMindmapActor,
+        map: CourseMindmapDocRecord | null | undefined,
+        domainId: string,
+        options?: { isCourseManager?: boolean },
+    ): boolean;
+    getMindmapSourceForCourse(input: {
+        domainId: string;
+        mapId: ObjectId | string;
+        actor?: CourseMindmapActor | null;
+        allowBoundCourseRead?: boolean;
+    }): Promise<CourseMindmapSource | null>;
+    createTeacherMindmap(input: {
+        domainId: string;
+        actor: CourseMindmapActor;
+        title: unknown;
+        description?: unknown;
+        layoutDirection?: unknown;
+        courseId?: ObjectId | string;
+    }): Promise<{ map: CourseMindmapDocRecord; root: CourseMindmapNodeRecord }>;
+    forkPublicMindmapForTeacher(input: {
+        domainId: string;
+        actor: CourseMindmapActor;
+        publicMapId: ObjectId | string;
+        title?: unknown;
+        description?: unknown;
+        courseId?: ObjectId | string;
+    }): Promise<{
+        map: CourseMindmapDocRecord;
+        nodes: CourseMindmapNodeRecord[];
+        nodeIdMap: Record<string, string>;
+        remappedChapters: number;
+        truncatedNodeIds: string[];
+    }>;
+    cloneTeacherMindmap(input: {
+        domainId: string;
+        actor: CourseMindmapActor;
+        sourceMapId: ObjectId | string;
+        title?: unknown;
+        description?: unknown;
+        courseId?: ObjectId | string;
+    }): Promise<{
+        map: CourseMindmapDocRecord;
+        nodes: CourseMindmapNodeRecord[];
+        nodeIdMap: Record<string, string>;
+        remappedChapters: number;
+        skippedProblemCount: number;
+    }>;
+    deleteTeacherMindmap(input: {
+        domainId: string;
+        actor: CourseMindmapActor;
+        mapId: ObjectId | string;
+        expectedUpdatedAt: Date;
+    }): Promise<void>;
+    remapCourseDagMindmapNodeIds(
+        dag: unknown,
+        nodeIdMap: ReadonlyMap<string, ObjectId>,
+        options?: { stripUnmapped?: boolean },
+    ): { dag: TrainingNode[]; remappedCount: number };
 }
 
 interface CourseMindmapProblemView {
@@ -447,170 +563,276 @@ interface CourseMindmapProblemView {
     chapters: Array<{ id: number; title: string }>;
 }
 
-function courseKnowledgeService(): CourseKnowledgeService {
-    const service = (global as any).Hydro?.model?.mindmap as Partial<CourseKnowledgeService> | undefined;
+function courseMindmapService(): CourseMindmapService {
+    const service = (global as any).Hydro?.model?.mindmap as Partial<CourseMindmapService> | undefined;
     if (
-        typeof service?.listCourseNodes !== 'function' ||
-        typeof service?.canEditCourseSubtree !== 'function' ||
-        typeof service?.listTeachKnowledgeSources !== 'function'
+        typeof service?.getMindmapById !== 'function' ||
+        typeof service?.listAllNodes !== 'function' ||
+        typeof service?.listPublicMindmaps !== 'function' ||
+        typeof service?.listTeacherMindmaps !== 'function' ||
+        typeof service?.canBindMindmapToCourse !== 'function' ||
+        typeof service?.getMindmapSourceForCourse !== 'function'
     ) {
-        logger.error('Course knowledge service unavailable');
+        logger.error('Course mindmap service unavailable');
         throw new TypeError('mindmap model service is unavailable');
     }
-    return service as CourseKnowledgeService;
+    return service as CourseMindmapService;
 }
 
-function canonicalNodeId(value: unknown, field: string): string {
-    if (typeof value !== 'string' || !COURSE_NODE_ID.test(value)) throw new TypeError(`${field} must be a node id`);
-    return value;
+async function resolveVirtualOwnersForCourse(uids: readonly number[]): Promise<Map<number, MindmapVirtualOwnerSummary>> {
+    const unique = [...new Set(uids.filter((uid) => Number.isSafeInteger(uid) && uid > 0))];
+    const out = new Map<number, MindmapVirtualOwnerSummary>();
+    if (!unique.length) return out;
+    const va = (global as any).Hydro?.model?.virtualAccount as
+        | { getVirtualAccountsByUids?: (ids: readonly number[]) => Promise<Map<number, MindmapVirtualOwnerSummary>> }
+        | undefined;
+    if (typeof va?.getVirtualAccountsByUids !== 'function') return out;
+    const loaded = await va.getVirtualAccountsByUids(unique);
+    if (!(loaded instanceof Map)) return out;
+    for (const [uid, value] of loaded.entries()) {
+        if (value && typeof value.uname === 'string') {
+            out.set(uid, {
+                uid: value.uid,
+                uname: value.uname,
+                bio: typeof value.bio === 'string' ? value.bio : '',
+                active: Boolean(value.active),
+            });
+        }
+    }
+    return out;
 }
 
-function readCourseNodeView(value: unknown, index: number): CourseNodeView {
-    if (!value || typeof value !== 'object') throw new TypeError(`courseNodes[${index}] must be an object`);
-    const row = value as Record<string, unknown>;
-    const id = canonicalNodeId(row.id, `courseNodes[${index}].id`);
-    if (typeof row.title !== 'string' || !row.title.trim()) throw new TypeError(`courseNodes[${index}].title must be a string`);
-    if (row.visibility !== 'public' && row.visibility !== 'hidden' && row.visibility !== 'private') {
-        throw new TypeError(`courseNodes[${index}].visibility is invalid`);
-    }
-    if (typeof row.order !== 'number' || !Number.isFinite(row.order)) throw new TypeError(`courseNodes[${index}].order is invalid`);
-    if (!Array.isArray(row.ownerUids) || row.ownerUids.some((uid) => !Number.isSafeInteger(uid) || Number(uid) < 1)) {
-        throw new TypeError(`courseNodes[${index}].ownerUids is invalid`);
-    }
+function storedMindmapId(value: unknown): string | null {
+    if (value === undefined || value === null) return null;
+    return storedObjectIdString(value, 'course.mindmapId');
+}
+
+function serializeCourseMindmapNode(
+    node: CourseMindmapNodeRecord,
+    options: { omitProblemDocIds?: boolean } = {},
+) {
     return {
-        id,
-        title: row.title,
-        order: row.order,
-        visibility: row.visibility,
-        ownerUids: row.ownerUids.map((uid) => Number(uid)),
+        _id: node._id.toHexString(),
+        mapId: node.mapId.toHexString(),
+        parentId: node.parentId ? node.parentId.toHexString() : null,
+        topic: node.topic,
+        ...(node.description !== undefined ? { description: node.description } : {}),
+        ...(node.color !== undefined ? { color: node.color } : {}),
+        ...(node.layoutSide !== undefined ? { layoutSide: node.layoutSide } : {}),
+        order: node.order,
+        tags: [...node.tags],
+        ...(node.sourcePublicNodeId !== undefined
+            ? { sourcePublicNodeId: node.sourcePublicNodeId ? node.sourcePublicNodeId.toHexString() : null }
+            : {}),
+        ...(!options.omitProblemDocIds && node.problemDocIds !== undefined ? { problemDocIds: [...node.problemDocIds] } : {}),
+        createdAt: new Date(node.createdAt).toISOString(),
+        updatedAt: new Date(node.updatedAt).toISOString(),
     };
 }
 
-async function loadCourseNodes(): Promise<CourseNodeView[]> {
-    const listed = await courseKnowledgeService().listCourseNodes();
-    if (!Array.isArray(listed)) throw new TypeError('course node list must be an array');
-    const nodes = listed.map((node, index) => readCourseNodeView(node, index));
-    if (new Set(nodes.map((node) => node.id)).size !== nodes.length) throw new TypeError('course node list contains a duplicate id');
-    return nodes;
-}
-
-function canBindCourseNode(
-    service: CourseKnowledgeService,
-    actor: CourseKnowledgeActor,
-    course: CourseNodeView,
-    currentBoundCourseNodeId: string | null,
+function canActorManageBoundCourse(
+    actor: CourseMindmapActor,
+    course: Pick<TrainingDoc, 'owner' | 'maintainer'>,
 ): boolean {
-    if (typeof service.canBindCourseNodeToCourse === 'function') {
-        const allowed = service.canBindCourseNodeToCourse(actor, course, { currentBoundCourseNodeId });
-        if (typeof allowed !== 'boolean') throw new TypeError(`course node bind flag must be boolean node=${course.id}`);
-        return allowed;
+    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
+    if (typeof actor.hasPerm === 'function' && actor.hasPerm(PERM.PERM_EDIT_COURSE)) return true;
+    if (typeof actor.own === 'function') return actor.own(course);
+    return course.owner === actor._id || (Array.isArray(course.maintainer) && course.maintainer.includes(actor._id));
+}
+
+function serializeCourseMindmapDoc(
+    map: CourseMindmapDocRecord,
+    virtualOwners: ReadonlyMap<number, MindmapVirtualOwnerSummary>,
+    ownerName?: string,
+) {
+    const base = {
+        _id: map._id.toHexString(),
+        kind: map.kind,
+        title: map.title,
+        ...(map.description !== undefined ? { description: map.description } : {}),
+        rootNodeId: map.rootNodeId.toHexString(),
+        layoutDirection: map.layoutDirection,
+        order: map.order,
+        createdAt: new Date(map.createdAt).toISOString(),
+        updatedAt: new Date(map.updatedAt).toISOString(),
+    };
+    if (map.kind === 'public') {
+        const ownerUid = map.ownerUid ?? null;
+        const virtualOwner = ownerUid !== null ? virtualOwners.get(ownerUid) : undefined;
+        return {
+            ...base,
+            kind: 'public' as const,
+            publicVisibility: map.publicVisibility ?? 'public',
+            ownerUid,
+            ...(virtualOwner ? { virtualOwner } : {}),
+        };
     }
-    if (course.visibility === 'public' || course.visibility === 'hidden') return true;
-    if (course.visibility !== 'private') return false;
-    const canEdit = service.canEditCourseSubtree(actor, course);
-    if (typeof canEdit !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${course.id}`);
-    return canEdit || (currentBoundCourseNodeId !== null && currentBoundCourseNodeId === course.id);
+    return {
+        ...base,
+        kind: 'teacher' as const,
+        domainId: map.domainId || '',
+        ownerUid: map.ownerUid ?? 0,
+        ...(ownerName ? { ownerName } : {}),
+        sourcePublicMapId: map.sourcePublicMapId ? map.sourcePublicMapId.toHexString() : null,
+        sourcePublicMapSyncedAt: map.sourcePublicMapSyncedAt ? new Date(map.sourcePublicMapSyncedAt).toISOString() : null,
+    };
 }
 
-async function editorCourseNodes(actor: CourseKnowledgeActor, currentBoundCourseNodeId: string | null = null): Promise<EditorCourseNode[]> {
-    const nodes = await loadCourseNodes();
-    const service = courseKnowledgeService();
-    return nodes
-        .filter((node) => canBindCourseNode(service, actor, node, currentBoundCourseNodeId))
-        .map((node) => {
-            const canEdit = service.canEditCourseSubtree(actor, node);
-            if (typeof canEdit !== 'boolean') throw new TypeError(`course node edit flag must be boolean node=${node.id}`);
-            return { id: node.id, title: node.title, visibility: node.visibility, canEdit };
-        });
-}
-
-function storedCourseNodeId(value: unknown): string | null {
-    if (value === undefined || value === null) return null;
-    return storedObjectIdString(value, 'course.knowledgeCourseNodeId');
-}
-
-async function resolveKnowledgeCourseNodeId(
+async function resolveBindableMindmapId(
     domainId: string,
     tid: ObjectId | null,
-    actor: CourseKnowledgeActor,
+    actor: CourseMindmapActor,
     raw: string,
-    previousCourseNodeId: string | null = null,
+    previousBoundMapId: string | null = null,
 ): Promise<ObjectId | null> {
     const requested = raw.trim();
     if (!requested) return null;
     const canonical = requested.toLowerCase();
-    const nodes = await loadCourseNodes();
-    const service = courseKnowledgeService();
-    const matched =
-        COURSE_NODE_ID.test(canonical) && new ObjectId(canonical).toHexString() === canonical
-            ? nodes.find((node) => node.id === canonical)
-            : undefined;
-    if (!matched || !canBindCourseNode(service, actor, matched, previousCourseNodeId)) {
+    if (!MINDMAP_ID_RE.test(canonical) || new ObjectId(canonical).toHexString() !== canonical) {
+        throw new ValidationError('mindmapId', null, localizedErrorText`导图编号无效`);
+    }
+    const oid = new ObjectId(canonical);
+    const service = courseMindmapService();
+    const map = await service.getMindmapById(oid);
+    if (!map || !service.canBindMindmapToCourse(actor, map, domainId, { currentBoundMapId: previousBoundMapId })) {
         logger.warn(
-            'Course node binding rejected domain=%s tid=%s actor=%d requested=%s reason=%s',
+            'Course mindmap binding rejected domain=%s tid=%s actor=%d requested=%s reason=%s',
             domainId,
             tid || 'new',
             actor._id,
             requested,
-            matched ? 'private-course-node-forbidden' : 'not-course-node',
+            map ? 'bind-permission-denied' : 'mindmap-missing',
         );
-        throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`只能绑定课程节点`);
+        throw new ValidationError('mindmapId', null, localizedErrorText`只能绑定已发布的公共导图或本人的教师导图`);
     }
-    return new ObjectId(canonical);
+    return oid;
 }
 
-function readSubtreeNode(value: unknown, index: number): CourseSubtreeNode {
-    if (!value || typeof value !== 'object') throw new TypeError(`teachNodes[${index}] must be an object`);
-    const record = value as Record<string, unknown>;
-    const id = canonicalNodeId(record.id, `teachNodes[${index}].id`);
-    let parentId: string | null;
-    if (record.parentId === null || record.parentId === undefined) parentId = null;
-    else parentId = canonicalNodeId(record.parentId, `teachNodes[${index}].parentId`);
-    if (typeof record.title !== 'string') throw new TypeError(`teachNodes[${index}].title must be a string`);
-    if (typeof record.order !== 'number' || !Number.isFinite(record.order)) throw new TypeError(`teachNodes[${index}].order is invalid`);
-    let description: string | undefined;
-    if (record.description !== undefined && record.description !== null) {
-        if (typeof record.description !== 'string') throw new TypeError(`teachNodes[${index}].description must be a string`);
-        description = record.description;
+async function buildCourseMindmapWorkspace(
+    domainId: string,
+    actor: CourseMindmapActor,
+    tdoc: TrainingDoc | null,
+) {
+    const service = courseMindmapService();
+    const boundId = tdoc ? storedMindmapId(tdoc.mindmapId) : null;
+    const [availablePublicRaw, availableTeacherRaw, boundMap] = await Promise.all([
+        service.listPublicMindmaps({ actor, visibilities: ['public', 'teachers_only'] }),
+        service.listTeacherMindmaps({ domainId, actor }),
+        boundId ? service.getMindmapById(boundId) : Promise.resolve(null),
+    ]);
+    if (boundId && (!boundMap || (boundMap.kind === 'teacher' && boundMap.domainId !== domainId))) {
+        throw new ValidationError('mindmapId', null, localizedErrorText`绑定的导图不存在`);
     }
+
+    const publicOwnerUids: number[] = [];
+    for (const m of availablePublicRaw) {
+        if (typeof m.ownerUid === 'number' && m.ownerUid > 0) publicOwnerUids.push(m.ownerUid);
+    }
+    if (boundMap?.kind === 'public' && typeof boundMap.ownerUid === 'number' && boundMap.ownerUid > 0) {
+        publicOwnerUids.push(boundMap.ownerUid);
+    }
+
+    let bindingState: CourseMindmapBindingState = 'unbound';
+    if (boundMap) {
+        if (boundMap.kind === 'public') bindingState = 'public_readonly';
+        else if (boundMap.domainId === domainId && boundMap.ownerUid === actor._id) bindingState = 'teacher_owned';
+        else bindingState = 'teacher_readonly_other';
+    }
+
+    const [virtualOwners, boundNodes, boundCoursesRaw, upstreamRaw, teacherOwnerDoc] = await Promise.all([
+        resolveVirtualOwnersForCourse(publicOwnerUids),
+        boundMap ? service.listAllNodes(boundMap._id, boundMap) : Promise.resolve([] as CourseMindmapNodeRecord[]),
+        boundMap?.kind === 'teacher'
+            ? training
+                  .getMulti(domainId, { ...courseKindClause(), mindmapId: boundMap._id })
+                  .project<Pick<TrainingDoc, 'docId' | 'title' | 'owner' | 'maintainer'>>({ docId: 1, title: 1, owner: 1, maintainer: 1 })
+                  .toArray()
+            : Promise.resolve([] as Array<Pick<TrainingDoc, 'docId' | 'title' | 'owner' | 'maintainer'>>),
+        boundMap?.kind === 'teacher' && boundMap.sourcePublicMapId
+            ? service.getPublicMindmap(boundMap.sourcePublicMapId)
+            : Promise.resolve(null),
+        boundMap?.kind === 'teacher' && typeof boundMap.ownerUid === 'number' && boundMap.ownerUid > 0
+            ? user.getById(domainId, boundMap.ownerUid)
+            : Promise.resolve(null),
+    ]);
+
+    const canEditStructure =
+        bindingState === 'teacher_owned' &&
+        Boolean(boundMap && service.canEditTeacherMindmap(actor, boundMap, domainId));
+    const canForkPublic = Boolean(
+        boundMap && boundMap.kind === 'public' && service.canForkPublicMindmap(actor, boundMap, { allowCourseManager: true }),
+    );
+    const canCloneToOwn = Boolean(
+        boundMap &&
+            boundMap.kind === 'teacher' &&
+            service.canCloneTeacherMindmap(actor, boundMap, domainId, { boundToManagedCourse: true }),
+    );
+    const canGenerateChapters = Boolean(
+        boundMap && service.canGenerateCourseChaptersFromMindmap(actor, boundMap, domainId, { isCourseManager: true }),
+    );
+
+    const canSeeDraftUpstream = actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM, PRIV.PRIV_MANAGE_PUBLIC_MINDMAP);
+    const visibleUpstreamRaw =
+        upstreamRaw && (upstreamRaw.publicVisibility !== 'draft' || canSeeDraftUpstream) ? upstreamRaw : null;
+    const upstreamPublicMap =
+        visibleUpstreamRaw && boundMap?.kind === 'teacher'
+            ? {
+                  _id: visibleUpstreamRaw._id.toHexString(),
+                  title: visibleUpstreamRaw.title,
+                  publicVisibility: visibleUpstreamRaw.publicVisibility ?? 'public',
+                  updatedAt: new Date(visibleUpstreamRaw.updatedAt).toISOString(),
+                  hasUpdates:
+                      !boundMap.sourcePublicMapSyncedAt ||
+                      new Date(visibleUpstreamRaw.updatedAt).getTime() > new Date(boundMap.sourcePublicMapSyncedAt).getTime(),
+              }
+            : null;
+
+    const ownerName =
+        teacherOwnerDoc && typeof teacherOwnerDoc.uname === 'string' && teacherOwnerDoc.uname
+            ? teacherOwnerDoc.uname
+            : undefined;
+
+    const omitNodeProblemDocIds = bindingState === 'teacher_readonly_other';
+    const visibleBoundCourses = boundCoursesRaw
+        .filter((c) => canActorManageBoundCourse(actor, c))
+        .map((c) => ({ tid: c.docId.toHexString(), title: c.title || '' }));
+
     return {
-        id,
-        parentId,
-        title: record.title,
-        order: record.order,
-        pinnedDocIds: readPinnedDocIds(record.pinnedDocIds, `teachNodes[${index}].pinnedDocIds`),
-        ...(description !== undefined ? { description } : {}),
+        bindingState,
+        boundMindmapId: boundMap ? boundMap._id.toHexString() : null,
+        mindmap: boundMap ? serializeCourseMindmapDoc(boundMap, virtualOwners, ownerName) : null,
+        nodes: boundNodes.map((node) => serializeCourseMindmapNode(node, { omitProblemDocIds: omitNodeProblemDocIds })),
+        canEditStructure,
+        canForkPublic,
+        canCloneToOwn,
+        canGenerateChapters,
+        boundCourses: visibleBoundCourses,
+        upstreamPublicMap,
+        availablePublicMaps: availablePublicRaw.map((map) => {
+            const ownerUid = map.ownerUid ?? null;
+            const virtualOwner = ownerUid !== null ? virtualOwners.get(ownerUid) : undefined;
+            return {
+                _id: map._id.toHexString(),
+                kind: 'public' as const,
+                title: map.title,
+                ...(map.description !== undefined ? { description: map.description } : {}),
+                publicVisibility: (map.publicVisibility ?? 'public') as 'public' | 'teachers_only',
+                ownerUid,
+                ...(virtualOwner ? { virtualOwner } : {}),
+                order: map.order,
+                updatedAt: new Date(map.updatedAt).toISOString(),
+            };
+        }),
+        availableTeacherMaps: availableTeacherRaw.map((map) => ({
+            _id: map._id.toHexString(),
+            kind: 'teacher' as const,
+            title: map.title,
+            ...(map.description !== undefined ? { description: map.description } : {}),
+            sourcePublicMapId: map.sourcePublicMapId ? map.sourcePublicMapId.toHexString() : null,
+            sourcePublicMapSyncedAt: map.sourcePublicMapSyncedAt ? new Date(map.sourcePublicMapSyncedAt).toISOString() : null,
+            updatedAt: new Date(map.updatedAt).toISOString(),
+        })),
     };
-}
-
-function readCourseSubtree(value: unknown, index: number): CourseSubtree {
-    if (!value || typeof value !== 'object') throw new TypeError(`teachSources[${index}] must be an object`);
-    const record = value as Record<string, unknown>;
-    const courseId = canonicalNodeId(record.courseId, `teachSources[${index}].courseId`);
-    const rootNodeId = canonicalNodeId(record.rootNodeId, `teachSources[${index}].rootNodeId`);
-    if (courseId !== rootNodeId) throw new TypeError(`teachSources[${index}] root must be the course node`);
-    if (typeof record.title !== 'string' || !record.title.trim()) throw new TypeError(`teachSources[${index}].title must be a string`);
-    if (typeof record.hidden !== 'boolean') throw new TypeError(`teachSources[${index}].hidden must be a boolean`);
-    if (!Array.isArray(record.nodes)) throw new TypeError(`teachSources[${index}].nodes must be an array`);
-    const nodes = record.nodes.map((node, nodeIndex) => readSubtreeNode(node, nodeIndex));
-    if (new Set(nodes.map((node) => node.id)).size !== nodes.length) throw new TypeError(`teachSources[${index}] contains a duplicate node`);
-    if (nodes.some((node) => node.id === courseId)) throw new TypeError(`teachSources[${index}] includes the course node`);
-    const pinnedDocIds = readPinnedDocIds(record.pinnedDocIds, `teachSources[${index}].pinnedDocIds`);
-    return { courseId, title: record.title, hidden: record.hidden, rootNodeId, pinnedDocIds, nodes };
-}
-
-async function loadCourseSubtrees(): Promise<CourseSubtree[]> {
-    const listed = await courseKnowledgeService().listTeachKnowledgeSources({ includePrivate: true });
-    if (!Array.isArray(listed)) throw new TypeError('teach knowledge sources must be an array');
-    const sources = listed.map((source, index) => readCourseSubtree(source, index));
-    if (new Set(sources.map((source) => source.courseId)).size !== sources.length) throw new TypeError('teach knowledge sources contain a duplicate course');
-    return sources;
-}
-
-async function loadBoundSubtree(nodeId: string): Promise<CourseSubtree> {
-    const source = (await loadCourseSubtrees()).find((item) => item.courseId === nodeId);
-    if (!source) throw new TypeError(`course knowledge source missing node=${nodeId}`);
-    return source;
 }
 
 function denseSiblingOrders(nodes: Array<{ id: string; parentId: string | null; order: number }>): Map<string, number> {
@@ -632,12 +854,12 @@ function denseSiblingOrders(nodes: Array<{ id: string; parentId: string | null; 
     return orders;
 }
 
-function mindmapChapterSources(rootTitle: string, subtree: CourseSubtree): MindmapChapterSourceNode[] {
+function mindmapChapterSources(rootTitle: string, source: CourseMindmapSource): MindmapChapterSourceNode[] {
     const drafted = [
-        { id: subtree.rootNodeId, parentId: null as string | null, topic: rootTitle, order: 0 },
-        ...subtree.nodes.map((node) => ({
+        { id: source.rootNodeId, parentId: null as string | null, topic: rootTitle, order: 0 },
+        ...source.nodes.map((node) => ({
             id: node.id,
-            parentId: node.parentId === null ? subtree.rootNodeId : node.parentId,
+            parentId: node.parentId === null ? source.rootNodeId : node.parentId,
             topic: node.title,
             order: node.order,
             ...(node.description !== undefined ? { description: node.description } : {}),
@@ -660,7 +882,7 @@ function appendMatchingNodeIds(target: Set<string>, value: unknown, field: strin
     }
 }
 
-function matchedCourseNodeIds(pdoc: Record<string, unknown>, docId: number, allowed: Set<string>): string[] {
+function matchedPublicNodeIds(pdoc: Record<string, unknown>, docId: number, allowed: Set<string>): string[] {
     const selected = new Set<string>();
     appendMatchingNodeIds(selected, pdoc.knowledgeNodeIds, `problem.${docId}.knowledgeNodeIds`, allowed);
     if (pdoc.managedAuthoring !== undefined && pdoc.managedAuthoring !== null) {
@@ -675,6 +897,31 @@ function matchedCourseNodeIds(pdoc: Record<string, unknown>, docId: number, allo
     return [...selected];
 }
 
+function indexTeacherPointerNodes(source: CourseMindmapSource): Map<number, string[]> {
+    const byDoc = new Map<number, string[]>();
+    const add = (docId: number, nodeId: string) => {
+        const list = byDoc.get(docId);
+        if (list) {
+            if (!list.includes(nodeId)) list.push(nodeId);
+        } else {
+            byDoc.set(docId, [nodeId]);
+        }
+    };
+    for (const docId of source.rootProblemDocIds ?? []) add(docId, source.rootNodeId);
+    for (const node of source.nodes) {
+        for (const docId of node.problemDocIds ?? []) add(docId, node.id);
+    }
+    return byDoc;
+}
+
+/**
+ * Unified student/manager course mindmap projection (Q12):
+ * Works identically for bound public mindmaps, forked teacher mindmaps, and custom teacher mindmaps.
+ * - Non-managers (students and non-manager teachers) see ONLY student-visible (`hidden !== true`)
+ *   problems in this course's chapters/referenced problem sets, and ONLY the pruned ancestor branches
+ *   of matched nodes — never leaking unreferenced private nodes, hidden `schoolBank` problems,
+ *   pointer arrays, or upstream internal metadata.
+ */
 async function courseMindmapForView(
     domainId: string,
     tdoc: TrainingDoc,
@@ -683,24 +930,39 @@ async function courseMindmapForView(
     referencedPidsByChapter: Map<number, number[]>,
     canManage: boolean,
 ) {
-    const nodeId = storedCourseNodeId(tdoc.knowledgeCourseNodeId);
-    if (!nodeId) return null;
-    const course = (await loadCourseNodes()).find((item) => item.id === nodeId);
-    if (!course) throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`绑定的课程节点不存在`);
-    const subtree = await loadBoundSubtree(nodeId);
-    const allowed = new Set<string>([subtree.courseId, ...subtree.nodes.map((node) => node.id)]);
-    const pinnedByDoc = indexPinnedProblems(subtree);
+    const mapIdHex = storedMindmapId(tdoc.mindmapId);
+    if (!mapIdHex) return null;
+    const service = courseMindmapService();
+    const [mapDoc, source] = await Promise.all([
+        service.getMindmapById(mapIdHex),
+        service.getMindmapSourceForCourse({
+            domainId,
+            mapId: mapIdHex,
+            actor: currentUser,
+            allowBoundCourseRead: true,
+        }),
+    ]);
+    if (!mapDoc || !source || (mapDoc.kind === 'teacher' && mapDoc.domainId !== domainId)) {
+        throw new ValidationError('mindmapId', null, localizedErrorText`绑定的导图不存在`);
+    }
+
+    const allowed = new Set<string>([source.rootNodeId, ...source.nodes.map((node) => node.id)]);
+    const teacherPointerByDoc = source.kind === 'teacher' ? indexTeacherPointerNodes(source) : null;
     const projection = [...problem.PROJECTION_LIST, 'knowledgeNodeIds', 'managedAuthoring'] as any;
     const visible = await problem.getListViewableAuthorized(domainId, pids, currentUser, projection, false, true);
     const problems: CourseMindmapProblemView[] = [];
     const usedNodeIds = new Set<string>();
+
     for (const docId of pids) {
         const pdoc = visible[docId] as unknown as Record<string, unknown> | undefined;
         if (!pdoc) continue;
-        const selected = new Set<string>(matchedCourseNodeIds(pdoc, docId, allowed));
-        for (const pinnedId of pinnedByDoc.get(docId) || []) {
-            if (allowed.has(pinnedId)) selected.add(pinnedId);
-        }
+        // Security gate (Plan §5.4): non-managers never expand hidden (including schoolBank) problem branches!
+        if (!canManage && pdoc.hidden === true) continue;
+        const selected = new Set<string>(
+            source.kind === 'public'
+                ? matchedPublicNodeIds(pdoc, docId, allowed)
+                : (teacherPointerByDoc?.get(docId) ?? []).filter((id) => allowed.has(id)),
+        );
         if (!selected.size) continue;
         const chapters = tdoc.dag
             .filter((chapter) => courseNodePids(chapter).includes(docId) || (referencedPidsByChapter.get(chapter._id) || []).includes(docId))
@@ -716,13 +978,25 @@ async function courseMindmapForView(
             chapters,
         });
     }
-    const canViewFullPrivateTree =
-        course.visibility !== 'private' || canManage || courseKnowledgeService().canEditCourseSubtree(currentUser, course);
-    const visibleSubtreeNodes = canViewFullPrivateTree
-        ? subtree.nodes
-        : projectAuthorizedCourseMindmapSubtree(subtree.nodes, usedNodeIds);
+
+    const visibleSubtreeNodes = canManage
+        ? source.nodes
+        : projectAuthorizedCourseMindmapSubtree(source.nodes, usedNodeIds);
+
     return {
-        courseNode: { id: course.id, title: course.title, visibility: course.visibility },
+        map: {
+            id: source.mapId,
+            kind: source.kind,
+            title: source.title,
+            rootNodeId: source.rootNodeId,
+            layoutDirection: mapDoc.layoutDirection,
+            ...(canManage && source.kind === 'public' && source.publicVisibility ? { publicVisibility: source.publicVisibility } : {}),
+        },
+        courseNode: {
+            id: source.rootNodeId,
+            title: source.title,
+            kind: source.kind,
+        },
         nodes: visibleSubtreeNodes.map((node) => ({
             id: node.id,
             parentId: node.parentId,
@@ -733,6 +1007,17 @@ async function courseMindmapForView(
         problems,
         usedNodeIds: [...usedNodeIds],
     };
+}
+
+function parseCourseMindmapCopyMode(raw: unknown): CourseMindmapCopyMode | null {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw !== 'string') throw new ValidationError('mindmapCopyMode', null, localizedErrorText`导图复制策略无效`);
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!(COURSE_MINDMAP_COPY_MODES as readonly string[]).includes(trimmed)) {
+        throw new ValidationError('mindmapCopyMode', null, localizedErrorText`导图复制策略无效`);
+    }
+    return trimmed as CourseMindmapCopyMode;
 }
 
 function storedObjectIdString(value: unknown, field: string): string {
@@ -1511,16 +1796,11 @@ class CourseEditHandler extends Handler {
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const unrestricted = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(PERM.PERM_EDIT_COURSE);
         const storedGroupIds = this.tdoc ? storedCourseGroupIds(this.tdoc.courseGroupIds) : [];
-        const boundId = this.tdoc ? storedCourseNodeId(this.tdoc.knowledgeCourseNodeId) : null;
-        const [groupOptions, attachedGroups, courseNodes] = await Promise.all([
+        const [groupOptions, attachedGroups, mindmapWorkspace] = await Promise.all([
             listAttachableGroups(authoritativeDomainId, this.user, { unrestricted }),
             describeGroupRefs(authoritativeDomainId, this.user, storedGroupIds, { unrestricted }),
-            editorCourseNodes(this.user, boundId),
+            buildCourseMindmapWorkspace(authoritativeDomainId, this.user, this.tdoc ?? null),
         ]);
-        const boundCourseNode = boundId ? courseNodes.find((node) => node.id === boundId) || null : null;
-        if (boundId && !boundCourseNode) {
-            throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`绑定的课程节点不存在`);
-        }
         this.response.template = 'course_edit.html';
         this.response.body = {
             page_name: this.tdoc ? 'course_edit' : 'course_create',
@@ -1533,8 +1813,7 @@ class CourseEditHandler extends Handler {
             canCreatePractice: canCreateTeachType(this.user, 'practice'),
             canAssign: !!this.tdoc && canAssignCourse(this.user),
             files: sortFiles(this.tdoc?.files || []),
-            courseNodes,
-            boundCourseNode: boundCourseNode ? { id: boundCourseNode.id, title: boundCourseNode.title, canEdit: boundCourseNode.canEdit } : null,
+            mindmapWorkspace,
         };
         if (this.tdoc) {
             this.response.body.tdoc = this.tdoc;
@@ -1559,7 +1838,7 @@ class CourseEditHandler extends Handler {
     @param('description', Types.Content, true)
     @param('term', Types.String, true)
     @param('courseGroupIds', Types.CommaSeperatedArray, true)
-    @param('knowledgeCourseNodeId', Types.String, true)
+    @param('mindmapId', Types.String, true)
     @param('courseVideoDueAt', Types.String, true)
     @param('courseHidden', Types.Boolean, true)
     @param('courseExamContestId', Types.String, true)
@@ -1575,7 +1854,7 @@ class CourseEditHandler extends Handler {
         description = '',
         term = '',
         courseGroupIds: string[] = [],
-        knowledgeCourseNodeId = '',
+        mindmapId = '',
         courseVideoDueAtRaw = '',
         courseHidden = false,
         courseExamContestId?: string,
@@ -1583,7 +1862,7 @@ class CourseEditHandler extends Handler {
         courseExamPercent?: number,
         courseExamChapterId?: number,
     ) {
-        // Framework runs `post` before `postAssign`/`postDelete`; those POSTs omit the save payload.
+        // Framework runs `post` before `postAssign`/`postDelete`/mindmap operations; those POSTs omit the save payload.
         if (this.args?.operation || this.request.body?.operation) return;
         if (title === undefined) throw new ValidationError('title');
         content = content ?? '';
@@ -1591,16 +1870,20 @@ class CourseEditHandler extends Handler {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         const previousDag = this.tdoc?.dag || [];
-        const dag = await parseChaptersJson(authoritativeDomainId, chaptersJson, previousDag, this.user);
+        let dag = await parseChaptersJson(authoritativeDomainId, chaptersJson, previousDag, this.user);
         const courseVideoDueAt = parseCourseVideoDueAt(courseVideoDueAtRaw);
-        const previousBoundCourseNodeId = storedOptionalObjectIdString(this.tdoc?.knowledgeCourseNodeId, 'course.knowledgeCourseNodeId');
-        const selectedCourseNodeId = await resolveKnowledgeCourseNodeId(
+        const previousBoundMindmapId = storedOptionalObjectIdString(this.tdoc?.mindmapId, 'course.mindmapId');
+        const selectedMindmapId = await resolveBindableMindmapId(
             authoritativeDomainId,
             tid || null,
             this.user,
-            String(knowledgeCourseNodeId || ''),
-            previousBoundCourseNodeId,
+            String(mindmapId || ''),
+            previousBoundMindmapId,
         );
+        const selectedMindmapHex = selectedMindmapId ? selectedMindmapId.toHexString() : null;
+        if (!selectedMindmapHex || (previousBoundMindmapId && selectedMindmapHex !== previousBoundMindmapId)) {
+            dag = stripCourseMindmapChapterSources(dag);
+        }
         const pids = training.getPids(dag);
         const existingPids = training.getPids(this.tdoc?.dag || []);
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, existingPids);
@@ -1643,17 +1926,16 @@ class CourseEditHandler extends Handler {
                     courseGroupIds: groupIds,
                     term,
                     courseHidden: Boolean(courseHidden),
-                    ...(selectedCourseNodeId ? { knowledgeCourseNodeId: selectedCourseNodeId } : {}),
+                    ...(selectedMindmapId ? { mindmapId: selectedMindmapId } : {}),
                     ...(courseVideoDueAt ? { courseVideoDueAt } : {}),
                     ...(courseExam ? { courseExam } : {}),
                 });
                 await oplog.log(this, 'course.create', {
                     tid,
                     title,
-                    knowledgeCourseNodeId: selectedCourseNodeId?.toHexString() || null,
+                    mindmapId: selectedMindmapHex,
                 });
             } else {
-                const previousCourseNodeId = storedOptionalObjectIdString(this.tdoc?.knowledgeCourseNodeId, 'course.knowledgeCourseNodeId');
                 await training.edit(
                     authoritativeDomainId,
                     tid,
@@ -1665,12 +1947,13 @@ class CourseEditHandler extends Handler {
                         term,
                         courseGroupIds: groupIds,
                         courseHidden: Boolean(courseHidden),
-                        ...(selectedCourseNodeId ? { knowledgeCourseNodeId: selectedCourseNodeId } : {}),
+                        ...(selectedMindmapId ? { mindmapId: selectedMindmapId } : {}),
                         ...(courseVideoDueAt ? { courseVideoDueAt } : {}),
                         ...(courseExam ? { courseExam } : {}),
                     },
                     {
-                        ...(selectedCourseNodeId ? {} : { knowledgeCourseNodeId: 1 }),
+                        knowledgeCourseNodeId: 1,
+                        ...(selectedMindmapId ? {} : { mindmapId: 1 }),
                         ...(courseVideoDueAt ? {} : { courseVideoDueAt: 1 }),
                         ...(courseExam ? {} : { courseExam: 1 }),
                     },
@@ -1680,8 +1963,8 @@ class CourseEditHandler extends Handler {
                 await oplog.log(this, 'course.edit', {
                     tid,
                     title,
-                    previousCourseNodeId,
-                    knowledgeCourseNodeId: selectedCourseNodeId?.toHexString() || null,
+                    previousMindmapId: previousBoundMindmapId,
+                    mindmapId: selectedMindmapHex,
                 });
             }
         } catch (error) {
@@ -1691,20 +1974,222 @@ class CourseEditHandler extends Handler {
             throw error;
         }
         logger.info(
-            'Course saved domain=%s tid=%s actor=%d courseNode=%s bound=%s courseExam=%s result=success',
+            'Course saved domain=%s tid=%s actor=%d mindmapId=%s bound=%s courseExam=%s result=success',
             authoritativeDomainId,
             tid,
             this.user._id,
-            selectedCourseNodeId ? selectedCourseNodeId.toHexString() : 'none',
-            selectedCourseNodeId ? 'true' : 'false',
+            selectedMindmapHex || 'none',
+            selectedMindmapHex ? 'true' : 'false',
             courseExam ? courseExam.contestId.toHexString() : 'none',
         );
         this.response.body = { tid };
         this.response.redirect = this.url('course_detail', { tid });
     }
 
+    private async requireManagedCourseForMindmapOp(tid: ObjectId): Promise<{ domainId: string; course: TrainingDoc }> {
+        if (!this.tdoc?.docId?.equals(tid)) throw new ValidationError('tid', null, localizedErrorText`请先保存课程，再管理知识导图`);
+        const domainId = String(this.domain?._id);
+        problem.assertProblemAclDomain(this.user, domainId);
+        const course = await training.get(domainId, tid);
+        if (!course?.docId?.equals(tid) || !isCourseKind(course.kind)) throw new TrainingNotFoundError(domainId, tid);
+        if (!canManageCourse(this.user, course, PERM.PERM_EDIT_COURSE)) {
+            await assertCourseAccessible(domainId, this.user._id, course);
+            throw new PermissionError(PERM.PERM_EDIT_COURSE);
+        }
+        return { domainId, course };
+    }
+
     @param('tid', Types.ObjectId)
-    async postCopy(_domainId: string, tid: ObjectId) {
+    @param('mindmapId', Types.String, true)
+    @param('expectedMindmapId', Types.String, true)
+    async postBindMindmap(_domainId: string, tid: ObjectId, mindmapId = '', expectedMindmapId?: string) {
+        const { domainId, course } = await this.requireManagedCourseForMindmapOp(tid);
+        const currentBoundHex = storedMindmapId(course.mindmapId);
+        const expectedOid =
+            expectedMindmapId !== undefined
+                ? expectedMindmapId.trim()
+                    ? (() => {
+                          const normalized = expectedMindmapId.trim().toLowerCase();
+                          if (!MINDMAP_ID_RE.test(normalized)) {
+                              throw new ValidationError('expectedMindmapId', null, localizedErrorText`导图编号无效`);
+                          }
+                          return new ObjectId(normalized);
+                      })()
+                    : null
+                : currentBoundHex
+                  ? new ObjectId(currentBoundHex)
+                  : null;
+        const nextOid = await resolveBindableMindmapId(domainId, tid, this.user, String(mindmapId || ''), currentBoundHex);
+        const nextHex = nextOid ? nextOid.toHexString() : null;
+        const changedAway = Boolean(currentBoundHex && currentBoundHex !== nextHex);
+        const nextDag = changedAway ? stripCourseMindmapChapterSources(course.dag || []) : undefined;
+        const ok = await training.casCourseMindmap(domainId, tid, expectedOid, nextOid, nextDag ? { dag: nextDag } : undefined);
+        if (!ok) {
+            throw new ValidationError('mindmapId', null, localizedErrorText`课程导图绑定已变更，请刷新后重试`);
+        }
+        const saved = await training.get(domainId, tid);
+        const mindmapWorkspace = await buildCourseMindmapWorkspace(domainId, this.user, saved);
+        await oplog.log(this, nextOid ? 'course.mindmap.bind' : 'course.mindmap.unbind', {
+            tid,
+            previousMindmapId: currentBoundHex,
+            mindmapId: nextHex,
+            strippedChapterSources: changedAway,
+        });
+        this.response.body = {
+            ok: true,
+            mindmapId: nextHex,
+            strippedChapterSources: changedAway,
+            chapters: courseChapterEditorPayload(saved),
+            mindmapWorkspace,
+        };
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('expectedMindmapId', Types.String, true)
+    async postUnbindMindmap(_domainId: string, tid: ObjectId, expectedMindmapId?: string) {
+        await this.postBindMindmap(_domainId, tid, '', expectedMindmapId);
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('title', Types.String, true)
+    @param('description', Types.String, true)
+    @param('layoutDirection', Types.String, true)
+    async postCreateTeacherMindmap(
+        _domainId: string,
+        tid: ObjectId,
+        title = '',
+        description = '',
+        layoutDirection = 'RIGHT',
+    ) {
+        const { domainId, course } = await this.requireManagedCourseForMindmapOp(tid);
+        const service = courseMindmapService();
+        const effectiveTitle = title.trim() || `${course.title || '课程'} 导图`;
+        const { map } = await service.createTeacherMindmap({
+            domainId,
+            actor: this.user,
+            title: effectiveTitle,
+            ...(description.trim() ? { description } : {}),
+            layoutDirection,
+            courseId: tid,
+        });
+        const saved = await training.get(domainId, tid);
+        const mindmapWorkspace = await buildCourseMindmapWorkspace(domainId, this.user, saved);
+        await oplog.log(this, 'course.mindmap.create_teacher', {
+            tid,
+            mindmapId: map._id.toHexString(),
+        });
+        this.response.body = {
+            ok: true,
+            mindmapId: map._id.toHexString(),
+            chapters: courseChapterEditorPayload(saved),
+            mindmapWorkspace,
+        };
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('publicMapId', Types.String, true)
+    @param('title', Types.String, true)
+    @param('description', Types.String, true)
+    async postForkPublicMindmap(
+        _domainId: string,
+        tid: ObjectId,
+        publicMapId = '',
+        title = '',
+        description = '',
+    ) {
+        const { domainId, course } = await this.requireManagedCourseForMindmapOp(tid);
+        const service = courseMindmapService();
+        const targetId = publicMapId.trim() || storedMindmapId(course.mindmapId) || '';
+        if (!targetId || !MINDMAP_ID_RE.test(targetId.toLowerCase())) {
+            throw new ValidationError('publicMapId', null, localizedErrorText`当前课程未绑定公共知识导图`);
+        }
+        const targetMap = await service.getPublicMindmap(targetId);
+        if (!targetMap) {
+            throw new ValidationError('publicMapId', null, localizedErrorText`只能基于已发布的公共知识导图派生`);
+        }
+        const result = await service.forkPublicMindmapForTeacher({
+            domainId,
+            actor: this.user,
+            publicMapId: targetMap._id,
+            ...(title.trim() ? { title } : {}),
+            ...(description.trim() ? { description } : {}),
+            courseId: tid,
+        });
+        const saved = await training.get(domainId, tid);
+        const mindmapWorkspace = await buildCourseMindmapWorkspace(domainId, this.user, saved);
+        await oplog.log(this, 'course.mindmap.fork_public', {
+            tid,
+            sourcePublicMapId: targetMap._id.toHexString(),
+            mindmapId: result.map._id.toHexString(),
+            remappedChapters: result.remappedChapters,
+        });
+        this.response.body = {
+            ok: true,
+            mindmapId: result.map._id.toHexString(),
+            nodeIdMap: result.nodeIdMap,
+            remappedChapters: result.remappedChapters,
+            truncatedNodeIds: result.truncatedNodeIds,
+            chapters: courseChapterEditorPayload(saved),
+            mindmapWorkspace,
+        };
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('sourceMapId', Types.String, true)
+    @param('title', Types.String, true)
+    @param('description', Types.String, true)
+    @param('bindToCourse', Types.Boolean, true)
+    async postCloneTeacherMindmap(
+        _domainId: string,
+        tid: ObjectId,
+        sourceMapId = '',
+        title = '',
+        description = '',
+        bindToCourse = false,
+    ) {
+        const { domainId, course } = await this.requireManagedCourseForMindmapOp(tid);
+        const service = courseMindmapService();
+        const targetId = sourceMapId.trim() || storedMindmapId(course.mindmapId) || '';
+        if (!targetId || !MINDMAP_ID_RE.test(targetId.toLowerCase())) {
+            throw new ValidationError('sourceMapId', null, localizedErrorText`当前课程未绑定教师导图`);
+        }
+        const targetMap = await service.getMindmapById(targetId);
+        if (!targetMap || targetMap.kind !== 'teacher' || targetMap.domainId !== domainId) {
+            throw new ValidationError('sourceMapId', null, localizedErrorText`只能克隆本域的教师导图`);
+        }
+        const shouldBind = Boolean(bindToCourse);
+        const result = await service.cloneTeacherMindmap({
+            domainId,
+            actor: this.user,
+            sourceMapId: targetMap._id,
+            ...(title.trim() ? { title } : {}),
+            ...(description.trim() ? { description } : {}),
+            ...(shouldBind ? { courseId: tid } : {}),
+        });
+        const saved = await training.get(domainId, tid);
+        const mindmapWorkspace = await buildCourseMindmapWorkspace(domainId, this.user, saved);
+        await oplog.log(this, 'course.mindmap.clone_teacher', {
+            tid,
+            sourceMapId: targetMap._id.toHexString(),
+            mindmapId: result.map._id.toHexString(),
+            boundToCourse: shouldBind,
+            remappedChapters: result.remappedChapters,
+        });
+        this.response.body = {
+            ok: true,
+            mindmapId: result.map._id.toHexString(),
+            boundToCourse: shouldBind,
+            nodeIdMap: result.nodeIdMap,
+            remappedChapters: result.remappedChapters,
+            skippedProblemCount: result.skippedProblemCount,
+            ...(shouldBind ? { chapters: courseChapterEditorPayload(saved) } : {}),
+            mindmapWorkspace,
+        };
+    }
+
+    @param('tid', Types.ObjectId)
+    @param('mindmapCopyMode', Types.String, true)
+    async postCopy(_domainId: string, tid: ObjectId, rawMindmapCopyMode = '') {
         const authoritativeDomainId = String(this.domain?._id);
         problem.assertProblemAclDomain(this.user, authoritativeDomainId);
         if (!canCreateCourse(this.user)) this.checkPerm(PERM.PERM_CREATE_COURSE);
@@ -1713,16 +2198,15 @@ class CourseEditHandler extends Handler {
         }
         const title = copiedCourseTitle(this.tdoc.title || '');
         if (!title) throw new ValidationError('title', null, localizedErrorText`课程名称无效`);
-        // Shared course-node subtrees keep sourceMindmapNodeId so a later generate updates these chapters.
-        // stripCourseMindmapChapterSources is not applied: it would drop the links and duplicate the chapters.
+        const requestedMode = parseCourseMindmapCopyMode(rawMindmapCopyMode);
         const dag = await parseChaptersJson(authoritativeDomainId, JSON.stringify(courseChapterEditorPayload(this.tdoc)), this.tdoc.dag || []);
-        const { dag: copiedDag, copies } = rewriteCourseVideosForCopy(dag.map((node) => {
+        const { dag: videoCopiedDag, copies } = rewriteCourseVideosForCopy(dag.map((node) => {
             if (!node.files?.length) return node;
             const next = { ...node };
             delete next.files;
             return next;
         }));
-        const pids = training.getPids(copiedDag);
+        const pids = training.getPids(videoCopiedDag);
         await assertProblemBankSelection(authoritativeDomainId, pids, this.user, training.getPids(this.tdoc.dag || []));
         const groupIds = storedCourseGroupIds(this.tdoc.courseGroupIds);
         const unrestricted = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(PERM.PERM_EDIT_COURSE);
@@ -1732,6 +2216,76 @@ class CourseEditHandler extends Handler {
             next: groupIds,
             unrestricted,
         });
+
+        const sourceMapIdHex = storedMindmapId(this.tdoc.mindmapId);
+        let effectiveMode: CourseMindmapCopyMode = 'none';
+        let copiedMindmapId: ObjectId | undefined;
+        let copiedDag: TrainingNode[] = videoCopiedDag;
+        let clonedMapForRollback: CourseMindmapDocRecord | null = null;
+
+        if (!sourceMapIdHex) {
+            if (requestedMode && requestedMode !== 'none') {
+                throw new ValidationError('mindmapCopyMode', null, localizedErrorText`原课程未绑定导图，不能复制导图绑定`);
+            }
+            effectiveMode = 'none';
+            copiedDag = stripCourseMindmapChapterSources(videoCopiedDag);
+        } else {
+            const service = courseMindmapService();
+            const sourceMap = await service.getMindmapById(sourceMapIdHex);
+            if (!sourceMap) {
+                throw new ValidationError('mindmapId', null, localizedErrorText`原课程绑定的导图不存在`);
+            }
+            if (sourceMap.kind === 'public') {
+                const canKeep = service.canBindMindmapToCourse(this.user, sourceMap, authoritativeDomainId);
+                effectiveMode = requestedMode ?? (canKeep ? 'keep_public' : 'none');
+                if (effectiveMode !== 'keep_public' && effectiveMode !== 'none') {
+                    throw new ValidationError('mindmapCopyMode', null, localizedErrorText`公共导图仅支持保持绑定或剥离绑定`);
+                }
+                if (effectiveMode === 'keep_public') {
+                    if (!canKeep) {
+                        throw new ValidationError('mindmapCopyMode', null, localizedErrorText`当前无权继续绑定该公共导图`);
+                    }
+                    copiedMindmapId = sourceMap._id;
+                } else {
+                    copiedDag = stripCourseMindmapChapterSources(videoCopiedDag);
+                }
+            } else {
+                const isOwnTeacherMap = sourceMap.domainId === authoritativeDomainId && sourceMap.ownerUid === this.user._id;
+                if (isOwnTeacherMap) {
+                    effectiveMode = requestedMode ?? 'reuse_own';
+                    if (effectiveMode !== 'reuse_own' && effectiveMode !== 'clone_own' && effectiveMode !== 'none') {
+                        throw new ValidationError('mindmapCopyMode', null, localizedErrorText`本人教师导图仅支持复用、克隆副本或不绑定`);
+                    }
+                    if (effectiveMode === 'reuse_own') {
+                        copiedMindmapId = sourceMap._id;
+                    } else if (effectiveMode === 'clone_own') {
+                        const cloned = await service.cloneTeacherMindmap({
+                            domainId: authoritativeDomainId,
+                            actor: this.user,
+                            sourceMapId: sourceMap._id,
+                            title: `${sourceMap.title} (副本)`,
+                        });
+                        clonedMapForRollback = cloned.map;
+                        copiedMindmapId = cloned.map._id;
+                        const oidMap = new Map<string, ObjectId>(
+                            Object.entries(cloned.nodeIdMap).map(([oldHex, newHex]) => [oldHex, new ObjectId(newHex)]),
+                        );
+                        copiedDag = service.remapCourseDagMindmapNodeIds(videoCopiedDag, oidMap, { stripUnmapped: true }).dag;
+                    } else {
+                        copiedDag = stripCourseMindmapChapterSources(videoCopiedDag);
+                    }
+                } else {
+                    // Cross-teacher copy: NEVER reuse or retain dangling links to another teacher's private mindmap!
+                    if (requestedMode && requestedMode !== 'none') {
+                        throw new ValidationError('mindmapCopyMode', null, localizedErrorText`跨教师复制不能沿用他人私有导图`);
+                    }
+                    effectiveMode = 'none';
+                    copiedMindmapId = undefined;
+                    copiedDag = stripCourseMindmapChapterSources(videoCopiedDag);
+                }
+            }
+        }
+
         let newTid: ObjectId | null = null;
         const copiedPaths: string[] = [];
         try {
@@ -1748,6 +2302,7 @@ class CourseEditHandler extends Handler {
                     courseGroupIds: groupIds,
                     term: this.tdoc.term || '',
                     courseHidden: isCourseHidden(this.tdoc),
+                    ...(copiedMindmapId ? { mindmapId: copiedMindmapId } : {}),
                     ...(this.tdoc.courseVideoDueAt ? { courseVideoDueAt: this.tdoc.courseVideoDueAt } : {}),
                     // Do not spread tdoc.courseExam: copied courses must start unbound.
                 },
@@ -1760,16 +2315,34 @@ class CourseEditHandler extends Handler {
             }
         } catch (error) {
             logger.error(
-                'Course copy failed domain=%s from=%s to=%s videos=%d copied=%d error=%o',
+                'Course copy failed domain=%s from=%s to=%s videos=%d copied=%d mindmapCopyMode=%s error=%o',
                 authoritativeDomainId,
                 tid,
                 newTid,
                 copies.length,
                 copiedPaths.length,
+                effectiveMode,
                 error,
             );
             if (copiedPaths.length) await storage.del(copiedPaths, this.user._id);
             if (newTid) await training.del(authoritativeDomainId, newTid);
+            if (clonedMapForRollback) {
+                try {
+                    await courseMindmapService().deleteTeacherMindmap({
+                        domainId: authoritativeDomainId,
+                        actor: this.user,
+                        mapId: clonedMapForRollback._id,
+                        expectedUpdatedAt: clonedMapForRollback.updatedAt,
+                    });
+                } catch (cleanupError) {
+                    logger.error(
+                        'Course copy cloned mindmap rollback failed domain=%s map=%s error=%o',
+                        authoritativeDomainId,
+                        clonedMapForRollback._id.toHexString(),
+                        cleanupError,
+                    );
+                }
+            }
             throw error;
         }
         const filesSkipped = (this.tdoc.files || []).length + chapterFileCount(this.tdoc.dag);
@@ -1779,18 +2352,21 @@ class CourseEditHandler extends Handler {
             title,
             filesSkipped,
             videosCopied: copies.length,
-            courseNode: null,
+            mindmapCopyMode: effectiveMode,
+            mindmapId: copiedMindmapId ? copiedMindmapId.toHexString() : null,
         });
         logger.info(
-            'Course copied domain=%s from=%s to=%s actor=%d filesSkipped=%d videosCopied=%d bindingCopied=false result=success',
+            'Course copied domain=%s from=%s to=%s actor=%d filesSkipped=%d videosCopied=%d mindmapCopyMode=%s mindmapId=%s result=success',
             authoritativeDomainId,
             tid,
             newTid,
             this.user._id,
             filesSkipped,
             copies.length,
+            effectiveMode,
+            copiedMindmapId ? copiedMindmapId.toHexString() : 'none',
         );
-        this.response.body = { tid: newTid };
+        this.response.body = { tid: newTid, mindmapCopyMode: effectiveMode, mindmapId: copiedMindmapId ? copiedMindmapId.toHexString() : null };
         this.response.redirect = this.url('course_edit', { tid: newTid });
     }
 
@@ -1868,12 +2444,20 @@ class CourseEditHandler extends Handler {
             await assertCourseAccessible(domainId, this.user._id, fresh);
             throw new PermissionError(PERM.PERM_EDIT_COURSE);
         }
-        const nodeId = storedCourseNodeId(fresh.knowledgeCourseNodeId);
-        // 未绑定不再使用旧文案「请先创建本课导图，再生成章节」。
-        if (!nodeId) throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`先绑定课程节点`);
-        const course = (await loadCourseNodes()).find((item) => item.id === nodeId);
-        if (!course) throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`只能绑定课程节点`);
-        const subtree = await loadBoundSubtree(nodeId);
+        const mapIdHex = storedMindmapId(fresh.mindmapId);
+        if (!mapIdHex) throw new ValidationError('mindmapId', null, localizedErrorText`请先绑定知识导图，再生成章节`);
+        const service = courseMindmapService();
+        const boundMap = await service.getMindmapById(mapIdHex);
+        if (!boundMap || !service.canGenerateCourseChaptersFromMindmap(this.user, boundMap, domainId, { isCourseManager: true })) {
+            throw new ValidationError('mindmapId', null, localizedErrorText`当前绑定的知识导图不可用于生成章节`);
+        }
+        const source = await service.getMindmapSourceForCourse({
+            domainId,
+            mapId: mapIdHex,
+            actor: this.user,
+            allowBoundCourseRead: true,
+        });
+        if (!source) throw new ValidationError('mindmapId', null, localizedErrorText`绑定的导图不存在`);
         const protectedChapterIds = new Set<number>();
         if (fresh.courseExam?.gate === 'chapter' && Number.isSafeInteger(fresh.courseExam.chapterId)) {
             protectedChapterIds.add(fresh.courseExam.chapterId);
@@ -1894,8 +2478,8 @@ class CourseEditHandler extends Handler {
         try {
             result = applyMindmapToChapters({
                 dag: fresh.dag || [],
-                nodes: mindmapChapterSources(course.title, subtree),
-                rootNodeId: subtree.rootNodeId,
+                nodes: mindmapChapterSources(source.title, source),
+                rootNodeId: source.rootNodeId,
                 protectedChapterIds,
             });
         } catch (error) {
@@ -1911,7 +2495,7 @@ class CourseEditHandler extends Handler {
         }
         await oplog.log(this, 'course.chapters.generate', {
             tid,
-            courseNodeId: nodeId,
+            mindmapId: mapIdHex,
             createdChapters: result.createdChapters,
             createdSections: result.createdSections,
             removedChapters: result.removedChapters,
@@ -1919,11 +2503,11 @@ class CourseEditHandler extends Handler {
             keptNotices: result.notices.length,
         });
         logger.info(
-            'Course chapters generated domain=%s tid=%s actor=%d courseNode=%s createdChapters=%d createdSections=%d removedChapters=%d removedSections=%d notices=%d result=success',
+            'Course chapters generated domain=%s tid=%s actor=%d mindmapId=%s createdChapters=%d createdSections=%d removedChapters=%d removedSections=%d notices=%d result=success',
             domainId,
             tid,
             this.user._id,
-            nodeId,
+            mapIdHex,
             result.createdChapters,
             result.createdSections,
             result.removedChapters,
@@ -1937,6 +2521,7 @@ class CourseEditHandler extends Handler {
             removedChapters: result.removedChapters,
             removedSections: result.removedSections,
             notices: result.notices,
+            chapters: courseChapterEditorPayload(saved),
         };
     }
 
@@ -2106,14 +2691,8 @@ class CourseMindmapEditHandler extends Handler {
         const domainId = String(this.domain?._id);
         const tdoc = this.tdoc;
         if (!tdoc?.docId || !isCourseKind(tdoc.kind)) throw new TrainingNotFoundError(domainId, tdoc?.docId);
-        const nodeId = storedCourseNodeId(tdoc.knowledgeCourseNodeId);
-        if (!nodeId) {
-            this.response.redirect = this.url('course_edit', { tid: tdoc.docId, query: { tab: 'mindmap' } });
-            return;
-        }
-        const course = (await loadCourseNodes()).find((item) => item.id === nodeId);
-        if (!course) throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`绑定的课程节点不存在`);
-        this.response.redirect = this.url('mindmap_course_edit', { nodeId: course.id });
+        // Legacy `/mindmap/:nodeId/edit` is retired (410); always open the course workbench mindmap tab.
+        this.response.redirect = this.url('course_edit', { tid: tdoc.docId, query: { tab: 'mindmap' } });
     }
 }
 

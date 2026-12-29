@@ -1,3 +1,4 @@
+import { isRecord } from '@hydrooj/common';
 import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
@@ -8,10 +9,12 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   FileUp,
   KeyRound,
   Link2Off,
   LogOut,
+  Pencil,
   Plus,
   Save,
   Search,
@@ -52,11 +55,26 @@ import {
 } from '@/lib/admin-account-ui';
 import { useBootstrap } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
-import { formatDateTime, makeInitials } from '@/lib/format';
-import { PRIV } from '@/lib/perms';
+import { formatDateTime, makeInitials, replaceRouteTokens } from '@/lib/format';
+import { hasPriv, PRIV } from '@/lib/perms';
 
 const ENDPOINT = ADMIN_ACCOUNTS_ENDPOINT;
+const VIRTUAL_ACCOUNTS_ENDPOINT = '/admin/accounts/virtual';
+const VIRTUAL_UNAME_MAX_LENGTH = 60;
+const VIRTUAL_BIO_MAX_LENGTH = 2000;
+
+interface VirtualAccountView {
+  uid: number;
+  uname: string;
+  bio: string;
+  active: boolean;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  disabledAt: string | null;
+}
 
 interface AccountRow {
   uid: number;
@@ -71,6 +89,10 @@ interface AccountRow {
   lastLoginAt: string | null;
   avatarUrl: string;
   isAdmin: boolean;
+  isVirtual?: boolean;
+  virtualDisabledAt?: string | null;
+  virtualRevision?: number;
+  bio?: string;
   hasTfa: boolean;
   hasWebAuthn: boolean;
   oauthProviders: string[];
@@ -149,6 +171,7 @@ interface AccountDetail {
 interface AccountFilters {
   q: string;
   status: string;
+  accountType?: string;
   admin: string;
   security: string;
   binding: string;
@@ -220,7 +243,7 @@ interface ImportPreview {
 }
 
 async function postOperation<T = Record<string, unknown>>(fields: Record<string, string>): Promise<T> {
-  const response = await fetchHydroResponse(ENDPOINT, {
+  const response = await fetchHydroResponse(domainPath(ENDPOINT), {
     method: 'POST',
     credentials: 'include',
     headers: {
@@ -236,6 +259,86 @@ async function postOperation<T = Record<string, unknown>>(fields: Record<string,
   return payload as T;
 }
 
+function parseVirtualAccountView(raw: unknown): VirtualAccountView | null {
+  if (!isRecord(raw)) return null;
+  const uid = raw.uid;
+  const uname = raw.uname;
+  const bio = raw.bio;
+  const active = raw.active;
+  const revision = raw.revision;
+  if (
+    typeof uid !== 'number'
+    || !Number.isSafeInteger(uid)
+    || uid <= 0
+    || typeof uname !== 'string'
+    || typeof bio !== 'string'
+    || typeof active !== 'boolean'
+    || typeof revision !== 'number'
+    || !Number.isSafeInteger(revision)
+    || revision < 1
+  ) {
+    return null;
+  }
+  const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt : '';
+  const updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : createdAt;
+  const disabledAt = typeof raw.disabledAt === 'string' ? raw.disabledAt : null;
+  return { uid, uname, bio, active, revision, createdAt, updatedAt, disabledAt };
+}
+
+function parseVirtualMutationItem(payload: unknown): VirtualAccountView {
+  if (isRecord(payload)) {
+    const item = parseVirtualAccountView(payload.item);
+    if (item) return item;
+  }
+  throw new Error('服务器返回的虚拟账号响应格式无效');
+}
+
+async function fetchVirtualAccountByUid(uid: number): Promise<VirtualAccountView> {
+  const response = await fetchHydroResponse(domainPath(VIRTUAL_ACCOUNTS_ENDPOINT), {
+    method: 'GET',
+    credentials: 'include',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) throw new Error(await readHydroResponseError(response, '读取虚拟账号详情失败'));
+  const payload: unknown = await response.json().catch((error) => {
+    throw new Error(`服务器返回了无法解析的响应：${error instanceof Error ? error.message : String(error)}`);
+  });
+  if (!isRecord(payload) || !Array.isArray(payload.items)) {
+    throw new Error('虚拟账号目录响应格式无效');
+  }
+  for (const entry of payload.items) {
+    const view = parseVirtualAccountView(entry);
+    if (view && view.uid === uid) return view;
+  }
+  throw new Error(`未找到虚拟账号 UID ${uid}，请刷新后重试`);
+}
+
+function virtualViewToAccountRow(view: VirtualAccountView, existing?: AccountRow): AccountRow {
+  return {
+    uid: view.uid,
+    username: view.uname,
+    email: existing?.email || `virtual-${view.uid}@virtual.krypton.invalid`,
+    displayName: '',
+    status: view.active ? 'enabled' : 'disabled',
+    school: '',
+    studentId: '',
+    priv: 0,
+    registeredAt: view.createdAt || existing?.registeredAt || null,
+    lastLoginAt: null,
+    avatarUrl: existing?.avatarUrl || '',
+    isAdmin: false,
+    isVirtual: true,
+    virtualDisabledAt: view.disabledAt,
+    virtualRevision: view.revision,
+    bio: view.bio,
+    hasTfa: false,
+    hasWebAuthn: false,
+    oauthProviders: [],
+    binding: null,
+    protected: false,
+  };
+}
+
 function formatDate(value: string | null | undefined): string {
   if (!value) return '—';
   const date = new Date(value);
@@ -248,11 +351,15 @@ function formatDate(value: string | null | undefined): string {
 }
 
 function accountHref(patch: Record<string, string | number | null | undefined>): string {
-  return buildAdminAccountListHref(window.location.href, patch);
+  return domainPath(buildAdminAccountListHref(window.location.href, patch));
 }
 
-function accountDetailHref(uid: number): string {
-  return buildAdminAccountDetailHref(window.location.href, uid);
+function accountDetailHref(uid: number, accountType?: string): string {
+  const current = new URL(window.location.href);
+  if (accountType && accountType !== 'all' && !current.searchParams.has('accountType')) {
+    current.searchParams.set('accountType', accountType);
+  }
+  return domainPath(buildAdminAccountDetailHref(current.href, uid));
 }
 
 function detailHref(patch: Record<string, string | number | null | undefined>): string {
@@ -261,13 +368,17 @@ function detailHref(patch: Record<string, string | number | null | undefined>): 
 
 function exportHref(selected?: number[]): string {
   const url = new URL(window.location.href);
-  url.pathname = ENDPOINT;
+  url.pathname = domainPath(ENDPOINT);
   url.searchParams.delete('page');
   url.searchParams.delete('uid');
   url.searchParams.set('format', 'csv');
   if (selected?.length) url.searchParams.set('selected', selected.join(','));
   else url.searchParams.delete('selected');
   return `${url.pathname}${url.search}`;
+}
+
+function virtualAccountProfileHref(userDetailTemplate: string | undefined, uid: number): string {
+  return domainPath(replaceRouteTokens(userDetailTemplate || '/user/__UID__', { UID: String(uid) }));
 }
 
 function generatePassword(): string {
@@ -301,13 +412,22 @@ function privilegeLabel(key: string): string {
     PRIV_UNLIMITED_QUOTA: '不限配额',
     PRIV_DELETE_FILE: '删除文件',
     PRIV_MOD_BADGE: '管理徽章',
+    PRIV_MANAGE_PUBLIC_MINDMAP: '公共知识导图管理',
   };
   return labels[key] || key.replace(/^PRIV_/, '').toLocaleLowerCase().replaceAll('_', ' ');
+}
+
+function privilegeDescription(key: string): string | null {
+  const descriptions: Record<string, string> = {
+    PRIV_MANAGE_PUBLIC_MINDMAP: '全局公共导图管理权限（可在 /admin/mindmap 管理全部公共知识导图）',
+  };
+  return descriptions[key] || null;
 }
 
 const STRUCTURED_FIELD_LABELS: Record<string, string> = {
   _id: '记录 ID',
   action: '操作',
+  active: '是否启用',
   activeUid: '当前账号 UID',
   actorUid: '管理员 UID',
   afterCount: '操作后数量',
@@ -318,6 +438,7 @@ const STRUCTURED_FIELD_LABELS: Record<string, string> = {
   beforeCount: '操作前数量',
   beforeMembers: '操作前成员',
   bindingStatus: '绑定状态',
+  bio: '简介',
   businessData: '业务数据',
   by: '操作者 UID',
   channels: '可用频道',
@@ -346,6 +467,7 @@ const STRUCTURED_FIELD_LABELS: Record<string, string> = {
   priv: '权限值',
   processedUids: '已处理账号 UID',
   realName: '姓名',
+  revision: '版本号',
   revoked: '是否已撤销',
   role: '域角色',
   school: '学校',
@@ -358,6 +480,7 @@ const STRUCTURED_FIELD_LABELS: Record<string, string> = {
   targetUid: '目标账号 UID',
   targetUids: '目标账号 UID',
   uid: '账号 UID',
+  uname: '名称',
   updatedAt: '更新时间',
   username: '用户名',
 };
@@ -390,6 +513,9 @@ const AUDIT_TYPE_LABELS: Record<string, string> = {
   'admin.account.security.revoke_api_tokens': '撤销 API / 工具令牌',
   'admin.account.security.revoke_sessions': '撤销全部会话',
   'admin.account.security.unlink_oauth': '解除 OAuth 关联',
+  'virtual_account.create': '创建虚拟账号',
+  'virtual_account.toggle': '启停虚拟账号',
+  'virtual_account.update': '更新虚拟账号',
 };
 
 function auditResultLabel(result: string | undefined): string {
@@ -1023,6 +1149,257 @@ export function ImportAccountsDialog({ open, onClose }: { open: boolean; onClose
   );
 }
 
+function CreateVirtualAccountDialog({
+  open,
+  onClose,
+  onCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onCreated: (item: VirtualAccountView) => void;
+}) {
+  const [uname, setUname] = useState('');
+  const [bio, setBio] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const reset = () => {
+    setUname('');
+    setBio('');
+    setBusy(false);
+    setError(null);
+  };
+  const close = () => {
+    if (busy) return;
+    reset();
+    onClose();
+  };
+  const submit = async () => {
+    const trimmedName = uname.trim();
+    if (!trimmedName || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const payload = await postOperation({
+        operation: 'create_virtual',
+        uname: trimmedName,
+        bio: bio.trim(),
+      });
+      const item = parseVirtualMutationItem(payload);
+      reset();
+      onClose();
+      onCreated(item);
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : String(submitError));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && close()}>
+      <DialogContent size="md" onClose={close}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><Plus className="size-4" />新建虚拟/课程组账号</DialogTitle>
+        </DialogHeader>
+        <DialogBody className="space-y-4">
+          <Alert tone="info">
+            虚拟/课程组账号拥有独立正整数 UID 且固定 priv = 0，永不可登录，也不会进入排行榜、花名册或私信系统，仅用于公共知识导图与题目归属展示。
+          </Alert>
+          <FormField label="虚拟账号名称" htmlFor="create-virtual-uname" required hint={`最多 ${VIRTUAL_UNAME_MAX_LENGTH} 个字符，如「算法课程组」「数据结构教研室」。`}>
+            <Input
+              id="create-virtual-uname"
+              autoComplete="off"
+              maxLength={VIRTUAL_UNAME_MAX_LENGTH}
+              value={uname}
+              disabled={busy}
+              onChange={(event) => setUname(event.target.value)}
+            />
+          </FormField>
+          <FormField label="简介" htmlFor="create-virtual-bio" hint={`可选，最多 ${VIRTUAL_BIO_MAX_LENGTH} 个字符，将展示在虚拟账号公开主页。`}>
+            <Textarea
+              id="create-virtual-bio"
+              rows={4}
+              maxLength={VIRTUAL_BIO_MAX_LENGTH}
+              value={bio}
+              disabled={busy}
+              onChange={(event) => setBio(event.target.value)}
+            />
+          </FormField>
+          {error ? <Alert tone="danger">{error}</Alert> : null}
+        </DialogBody>
+        <DialogFooter className="border-t">
+          <Button type="button" variant="secondary" disabled={busy} onClick={close}>取消</Button>
+          <Button type="button" variant="primary" disabled={busy || !uname.trim()} onClick={() => void submit()}>
+            {busy ? <Spinner /> : <Plus />}
+            {busy ? '创建中…' : '创建虚拟账号'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function EditVirtualAccountDialog({
+  target,
+  onClose,
+  onUpdated,
+}: {
+  target: AccountRow | null;
+  onClose: () => void;
+  onUpdated: (item: VirtualAccountView) => void;
+}) {
+  const [uname, setUname] = useState('');
+  const [bio, setBio] = useState('');
+  const [initialUname, setInitialUname] = useState('');
+  const [initialBio, setInitialBio] = useState('');
+  const [revision, setRevision] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!target) {
+      setUname('');
+      setBio('');
+      setInitialUname('');
+      setInitialBio('');
+      setRevision(null);
+      setLoading(false);
+      setLoadError(null);
+      setBusy(false);
+      setError(null);
+      return;
+    }
+    setError(null);
+    if (target.bio !== undefined && typeof target.virtualRevision === 'number') {
+      setUname(target.username);
+      setBio(target.bio);
+      setInitialUname(target.username);
+      setInitialBio(target.bio);
+      setRevision(target.virtualRevision);
+      setLoading(false);
+      setLoadError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setRevision(null);
+    void fetchVirtualAccountByUid(target.uid)
+      .then((view) => {
+        if (cancelled) return;
+        setUname(view.uname);
+        setBio(view.bio);
+        setInitialUname(view.uname);
+        setInitialBio(view.bio);
+        setRevision(view.revision);
+        setLoading(false);
+      })
+      .catch((fetchError) => {
+        if (cancelled) return;
+        setLoadError(fetchError instanceof Error ? fetchError.message : String(fetchError));
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [target, reloadNonce]);
+
+  const close = () => {
+    if (busy) return;
+    onClose();
+  };
+
+  const trimmedName = uname.trim();
+  const trimmedBio = bio.trim();
+  const changed = trimmedName !== initialUname || trimmedBio !== initialBio;
+  const canSubmit = !loading && !loadError && revision !== null && !busy && Boolean(trimmedName) && changed;
+
+  const submit = async () => {
+    if (!target || !canSubmit || revision === null) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const payload = await postOperation({
+        operation: 'update_virtual',
+        uid: String(target.uid),
+        uname: trimmedName,
+        bio: trimmedBio,
+        expectedRevision: String(revision),
+      });
+      const item = parseVirtualMutationItem(payload);
+      onClose();
+      onUpdated(item);
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : String(submitError));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={!!target} onOpenChange={(next) => !next && close()}>
+      <DialogContent size="md" onClose={close}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Pencil className="size-4" />
+            编辑虚拟账号{target ? `（UID ${target.uid}）` : ''}
+          </DialogTitle>
+        </DialogHeader>
+        <DialogBody className="space-y-4">
+          {loading ? (
+            <div className="flex items-center gap-2 py-6 text-sm text-fg-muted">
+              <Spinner />
+              正在加载虚拟账号最新信息…
+            </div>
+          ) : loadError ? (
+            <div className="space-y-3">
+              <Alert tone="danger">{loadError}</Alert>
+              <Button type="button" size="sm" variant="secondary" onClick={() => setReloadNonce((n) => n + 1)}>重试加载</Button>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
+                <Badge tone="brand" size="sm">虚拟/课程组账号</Badge>
+                <Badge variant="outline" size="sm" className="font-mono">v{revision ?? 1}</Badge>
+              </div>
+              <FormField label="虚拟账号名称" htmlFor="edit-virtual-uname" required hint={`最多 ${VIRTUAL_UNAME_MAX_LENGTH} 个字符。`}>
+                <Input
+                  id="edit-virtual-uname"
+                  autoComplete="off"
+                  maxLength={VIRTUAL_UNAME_MAX_LENGTH}
+                  value={uname}
+                  disabled={busy}
+                  onChange={(event) => setUname(event.target.value)}
+                />
+              </FormField>
+              <FormField label="简介" htmlFor="edit-virtual-bio" hint={`最多 ${VIRTUAL_BIO_MAX_LENGTH} 个字符，将展示在虚拟账号公开主页。`}>
+                <Textarea
+                  id="edit-virtual-bio"
+                  rows={4}
+                  maxLength={VIRTUAL_BIO_MAX_LENGTH}
+                  value={bio}
+                  disabled={busy}
+                  onChange={(event) => setBio(event.target.value)}
+                />
+              </FormField>
+            </>
+          )}
+          {error ? <Alert tone="danger">{error}</Alert> : null}
+        </DialogBody>
+        <DialogFooter className="border-t">
+          <Button type="button" variant="secondary" disabled={busy} onClick={close}>取消</Button>
+          <Button type="button" variant="primary" disabled={!canSubmit} onClick={() => void submit()}>
+            {busy ? <Spinner /> : <Save />}
+            {busy ? '保存中…' : '保存修改'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function AccountFiltersPanel({ data }: { data: AdminAccountsData }) {
   const { filters, metadata } = data;
   const domainOptions = metadata.domains.map((item) => ({ value: item.id, label: `${item.name} (${item.id})` }));
@@ -1037,13 +1414,24 @@ function AccountFiltersPanel({ data }: { data: AdminAccountsData }) {
           <ChevronDown className="size-4 shrink-0 text-fg-subtle transition-transform group-open:rotate-180" />
         </summary>
         <div className="min-w-0 border-t border-line-subtle p-4">
-          <form method="get" action={ENDPOINT} className="min-w-0 space-y-5">
+          <form method="get" action={domainPath(ENDPOINT)} className="min-w-0 space-y-5">
             {permissionsView ? <input type="hidden" name="view" value="permissions" /> : null}
             <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-4">
               <FormField label="关键词" className="min-w-0 xl:col-span-2">
                 <Input name="q" defaultValue={filters.q} placeholder="UID、用户名、邮箱、展示名、学号或学校" />
               </FormField>
-              <FormField label="账号状态"><SimpleSelect name="status" defaultValue={filters.status} options={[{ value: 'all', label: '全部状态' }, { value: 'enabled', label: '正常' }, { value: 'disabled', label: '已禁用' }]} /></FormField>
+              <FormField label="账号类型">
+                <SimpleSelect
+                  name="accountType"
+                  defaultValue={filters.accountType || 'all'}
+                  options={[
+                    { value: 'all', label: '全部账号' },
+                    { value: 'regular', label: '常规账号' },
+                    { value: 'virtual', label: '虚拟账号' },
+                  ]}
+                />
+              </FormField>
+              <FormField label="账号状态"><SimpleSelect name="status" defaultValue={filters.status} options={[{ value: 'all', label: '全部状态' }, { value: 'enabled', label: '正常 / 启用' }, { value: 'disabled', label: '已禁用 / 已停用' }]} /></FormField>
               <FormField label="系统管理员"><SimpleSelect name="admin" defaultValue={filters.admin} options={[{ value: 'all', label: '全部' }, { value: 'yes', label: '仅管理员' }, { value: 'no', label: '非管理员' }]} /></FormField>
               <FormField label="安全能力"><SimpleSelect name="security" defaultValue={filters.security} options={[{ value: 'all', label: '全部' }, { value: 'tfa', label: '已启用 TOTP' }, { value: 'webauthn', label: '有 Passkey' }, { value: 'oauth', label: '有 OAuth 关联' }, { value: 'none', label: '均未配置' }]} /></FormField>
               <FormField label="绑定状态" hint={!data.bindingAvailable ? '用户绑定模块不可用，筛选已禁用。' : undefined}>
@@ -1061,7 +1449,7 @@ function AccountFiltersPanel({ data }: { data: AdminAccountsData }) {
               <FormField label="排序方向"><SimpleSelect name="order" defaultValue={filters.order} options={[{ value: 'asc', label: '升序' }, { value: 'desc', label: '降序' }]} /></FormField>
             </div>
             <div className="flex flex-wrap justify-end gap-2">
-              <Button asChild variant="ghost" size="sm"><a href={buildAdminAccountFiltersClearHref(window.location.href)}>清空</a></Button>
+              <Button asChild variant="ghost" size="sm"><a href={domainPath(buildAdminAccountFiltersClearHref(window.location.href))}>清空</a></Button>
               <Button type="submit" variant="secondary"><Search />应用筛选</Button>
             </div>
           </form>
@@ -1178,13 +1566,38 @@ function BulkActionDialog({ open, selected, metadata, onClose }: {
   );
 }
 
-function AccountList({ data, selected, setSelected, openBulk }: {
+const ACCOUNT_TYPE_QUICK_FILTERS = [
+  { value: 'all', label: '全部账号' },
+  { value: 'regular', label: '常规账号' },
+  { value: 'virtual', label: '虚拟账号' },
+] as const;
+
+function AccountList({
+  data,
+  accounts,
+  total,
+  selected,
+  setSelected,
+  openBulk,
+  canManageVirtual,
+  togglingVirtualUid,
+  onEditVirtual,
+  onToggleVirtual,
+}: {
   data: AdminAccountsData;
+  accounts: AccountRow[];
+  total: number;
   selected: Set<number>;
   setSelected: (next: Set<number>) => void;
   openBulk: () => void;
+  canManageVirtual: boolean;
+  togglingVirtualUid: number | null;
+  onEditVirtual: (account: AccountRow) => void;
+  onToggleVirtual: (account: AccountRow) => void;
 }) {
-  const selectable = data.accounts.filter((account) => !account.protected);
+  const bs = useBootstrap();
+  const currentAccountType = data.filters.accountType || 'all';
+  const selectable = accounts.filter((account) => !account.protected && !account.isVirtual);
   const allSelected = selectable.length > 0 && selectable.every((account) => selected.has(account.uid));
   const partlySelected = selectable.some((account) => selected.has(account.uid)) && !allSelected;
   const selectedArray = [...selected].sort((a, b) => a - b);
@@ -1212,7 +1625,7 @@ function AccountList({ data, selected, setSelected, openBulk }: {
         <Checkbox
           size="sm"
           checked={selected.has(account.uid)}
-          disabled={account.protected}
+          disabled={account.protected || account.isVirtual === true}
           onCheckedChange={(checked) => toggleOne(account, checked)}
           aria-label={`选择 ${account.username}`}
         />
@@ -1225,7 +1638,7 @@ function AccountList({ data, selected, setSelected, openBulk }: {
       cell: (account) => (
         <div className="flex min-w-0 items-center gap-3">
           <Avatar className="size-8 shrink-0">
-            <AvatarImage src={account.avatarUrl} alt={account.username} />
+            {account.avatarUrl ? <AvatarImage src={account.avatarUrl} alt={account.username} /> : null}
             <AvatarFallback className="text-xs">{makeInitials(account.displayName || account.username)}</AvatarFallback>
           </Avatar>
           <div className="min-w-0">
@@ -1233,18 +1646,22 @@ function AccountList({ data, selected, setSelected, openBulk }: {
               <span className="min-w-0 truncate font-medium">{account.displayName || account.username}</span>
               <span className="shrink-0 font-mono text-2xs text-fg-subtle">UID {account.uid}</span>
             </div>
-            <p className="truncate text-xs text-fg-subtle">{account.username} · {account.email}</p>
-            <div className="mt-1 min-w-0 space-y-0.5 font-normal md:hidden">
-              <p className="min-w-0 truncate text-xs text-fg-subtle">学校 / 学号 {account.school || '—'} · {account.studentId || '无学号'}</p>
-              <p className="min-w-0 truncate text-xs text-fg-subtle">绑定 {account.binding ? `${account.binding.realName || '已绑定'} · ${account.binding.studentId || '—'}${account.binding.enrollmentYear ? ` · ${account.binding.enrollmentYear}` : ''}` : '未绑定'}</p>
-              <div className="flex min-w-0 flex-wrap gap-1">
-                <span className="text-xs text-fg-subtle">安全</span>
-                {account.hasTfa ? <Badge tone="neutral">TOTP</Badge> : null}
-                {account.hasWebAuthn ? <Badge tone="neutral">Passkey</Badge> : null}
-                {account.oauthProviders.map((provider) => <Badge key={provider} variant="outline">{provider}</Badge>)}
-                {!account.hasTfa && !account.hasWebAuthn && !account.oauthProviders.length ? <span className="text-xs text-fg-subtle">—</span> : null}
+            <p className="truncate text-xs text-fg-subtle">
+              {account.isVirtual ? '不可登录归属账号（虚拟/课程组）' : `${account.username} · ${account.email}`}
+            </p>
+            {!account.isVirtual ? (
+              <div className="mt-1 min-w-0 space-y-0.5 font-normal md:hidden">
+                <p className="min-w-0 truncate text-xs text-fg-subtle">学校 / 学号 {account.school || '—'} · {account.studentId || '无学号'}</p>
+                <p className="min-w-0 truncate text-xs text-fg-subtle">绑定 {account.binding ? `${account.binding.realName || '已绑定'} · ${account.binding.studentId || '—'}${account.binding.enrollmentYear ? ` · ${account.binding.enrollmentYear}` : ''}` : '未绑定'}</p>
+                <div className="flex min-w-0 flex-wrap gap-1">
+                  <span className="text-xs text-fg-subtle">安全</span>
+                  {account.hasTfa ? <Badge tone="neutral">TOTP</Badge> : null}
+                  {account.hasWebAuthn ? <Badge tone="neutral">Passkey</Badge> : null}
+                  {account.oauthProviders.map((provider) => <Badge key={provider} variant="outline">{provider}</Badge>)}
+                  {!account.hasTfa && !account.hasWebAuthn && !account.oauthProviders.length ? <span className="text-xs text-fg-subtle">—</span> : null}
+                </div>
               </div>
-            </div>
+            ) : null}
           </div>
         </div>
       ),
@@ -1254,29 +1671,36 @@ function AccountList({ data, selected, setSelected, openBulk }: {
       header: '状态',
       stackRole: 'meta',
       cell: (account) => (
-        <div className="flex flex-wrap gap-1">
-          <Badge tone={account.status === 'disabled' ? 'danger' : 'success'}>{account.status === 'disabled' ? '已禁用' : '正常'}</Badge>
-          {account.isAdmin ? <Badge tone="brand">系统管理员</Badge> : null}
-          {account.protected ? <Badge tone="neutral">UID 2 保护</Badge> : null}
-        </div>
+        account.isVirtual ? (
+          <div className="flex flex-wrap gap-1">
+            <Badge tone="brand">虚拟/课程组账号</Badge>
+            <Badge tone={account.status === 'disabled' ? 'danger' : 'success'}>{account.status === 'disabled' ? '已停用' : '启用'}</Badge>
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-1">
+            <Badge tone={account.status === 'disabled' ? 'danger' : 'success'}>{account.status === 'disabled' ? '已禁用' : '正常'}</Badge>
+            {account.isAdmin ? <Badge tone="brand">系统管理员</Badge> : null}
+            {account.protected ? <Badge tone="neutral">UID 2 保护</Badge> : null}
+          </div>
+        )
       ),
     },
     {
       key: 'school',
       header: '学校 / 学号',
       stackRole: 'hidden',
-      cell: (account) => (
+      cell: (account) => (account.isVirtual ? <span className="text-fg-subtle">—</span> : (
         <div className="min-w-0">
           <p className="truncate">{account.school || '—'}</p>
           <p className="truncate text-xs text-fg-subtle">{account.studentId || '无学号'}</p>
         </div>
-      ),
+      )),
     },
     {
       key: 'binding',
       header: '绑定',
       stackRole: 'hidden',
-      cell: (account) => (account.binding ? (
+      cell: (account) => (account.isVirtual ? <span className="text-fg-subtle">—</span> : account.binding ? (
         <div className="min-w-0">
           <p className="truncate">{account.binding.realName || '已绑定'}</p>
           <p className="truncate text-xs text-fg-subtle">{account.binding.studentId || '—'}{account.binding.enrollmentYear ? ` · ${account.binding.enrollmentYear}` : ''}</p>
@@ -1287,32 +1711,62 @@ function AccountList({ data, selected, setSelected, openBulk }: {
       key: 'security',
       header: '安全',
       stackRole: 'hidden',
-      cell: (account) => (
+      cell: (account) => (account.isVirtual ? <span className="text-fg-subtle">—</span> : (
         <div className="flex flex-wrap gap-1">
           {account.hasTfa ? <Badge tone="neutral">TOTP</Badge> : null}
           {account.hasWebAuthn ? <Badge tone="neutral">Passkey</Badge> : null}
           {account.oauthProviders.map((provider) => <Badge key={provider} variant="outline">{provider}</Badge>)}
           {!account.hasTfa && !account.hasWebAuthn && !account.oauthProviders.length ? <span className="text-fg-subtle">—</span> : null}
         </div>
-      ),
+      )),
     },
     {
       key: 'login',
       header: '最近登录',
-      cell: (account) => <span className="whitespace-nowrap text-xs tabular text-fg-subtle">{formatDate(account.lastLoginAt)}</span>,
+      cell: (account) => (
+        <span className="whitespace-nowrap text-xs tabular text-fg-subtle">
+          {account.isVirtual ? '—' : formatDate(account.lastLoginAt)}
+        </span>
+      ),
     },
     {
       key: 'actions',
       header: '操作',
       align: 'right',
-      cell: (account) => <Button asChild size="sm" variant="ghost"><a href={accountDetailHref(account.uid)}>查看档案</a></Button>,
+      cell: (account) => (account.isVirtual ? (
+        <div className="inline-flex flex-wrap items-center justify-end gap-1">
+          {canManageVirtual ? (
+            <>
+              <Button type="button" size="sm" variant="ghost" onClick={() => onEditVirtual(account)}>编辑</Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={account.status === 'disabled' ? 'secondary' : 'danger-soft'}
+                disabled={togglingVirtualUid === account.uid}
+                onClick={() => onToggleVirtual(account)}
+              >
+                {togglingVirtualUid === account.uid ? <Spinner /> : null}
+                {account.status === 'disabled' ? '启用' : '停用'}
+              </Button>
+            </>
+          ) : null}
+          <Button asChild size="sm" variant="ghost">
+            <a href={virtualAccountProfileHref(bs.urls.userDetail, account.uid)}>主页</a>
+          </Button>
+          <Button asChild size="sm" variant="ghost">
+            <a href={accountDetailHref(account.uid, currentAccountType)}>查看档案</a>
+          </Button>
+        </div>
+      ) : (
+        <Button asChild size="sm" variant="ghost"><a href={accountDetailHref(account.uid, currentAccountType)}>查看档案</a></Button>
+      )),
     },
   ];
   return (
     <Panel
       flush
       title="账号列表"
-      description={`共 ${data.total} 个账号；当前第 ${data.page} / ${data.pageCount} 页`}
+      description={`共 ${total} 个账号；当前第 ${data.page} / ${data.pageCount} 页`}
       actions={selected.size ? (
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">已选 {selected.size}</Badge>
@@ -1320,7 +1774,22 @@ function AccountList({ data, selected, setSelected, openBulk }: {
           <Button asChild size="sm" variant="secondary"><a href={exportHref(selectedArray)}><Download />导出所选</a></Button>
           <Button type="button" size="sm" variant="ghost" onClick={() => setSelected(new Set())}><X />取消选择</Button>
         </div>
-      ) : undefined}
+      ) : (
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="按账号类型快速筛选">
+          {ACCOUNT_TYPE_QUICK_FILTERS.map((option) => (
+            <Button
+              key={option.value}
+              asChild
+              size="sm"
+              variant={currentAccountType === option.value ? 'secondary' : 'ghost'}
+            >
+              <a href={accountHref({ accountType: option.value === 'all' ? null : option.value, page: null })}>
+                {option.label}
+              </a>
+            </Button>
+          ))}
+        </div>
+      )}
       footer={(
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-xs text-fg-subtle">每页 {data.pageSize} 个</p>
@@ -1335,7 +1804,7 @@ function AccountList({ data, selected, setSelected, openBulk }: {
       <DataTable
         mobile="stack"
         columns={columns}
-        rows={data.accounts}
+        rows={accounts}
         rowKey={(account) => String(account.uid)}
         selected={new Set([...selected].map((uid) => String(uid)))}
         empty={<EmptyState compact title="没有符合条件的账号" />}
@@ -1346,12 +1815,328 @@ function AccountList({ data, selected, setSelected, openBulk }: {
 }
 
 type DetailTab = 'profile' | 'security' | 'permissions' | 'related' | 'audit';
+type VirtualDetailTab = 'profile' | 'related' | 'audit';
 
 const DETAIL_TABS = new Set<DetailTab>(['profile', 'security', 'permissions', 'related', 'audit']);
+const VIRTUAL_DETAIL_TABS = new Set<VirtualDetailTab>(['profile', 'related', 'audit']);
 
 function detailTabFromUrl(): DetailTab {
   const view = new URLSearchParams(window.location.search).get('view') as DetailTab | null;
   return view && DETAIL_TABS.has(view) ? view : 'profile';
+}
+
+function virtualDetailTabFromUrl(): VirtualDetailTab {
+  const view = new URLSearchParams(window.location.search).get('view') as VirtualDetailTab | null;
+  return view && VIRTUAL_DETAIL_TABS.has(view) ? view : 'profile';
+}
+
+function VirtualAccountDetailPanel({ detail }: { detail: AccountDetail }) {
+  const bs = useBootstrap();
+  const account = detail.account;
+  const canManageVirtual = hasPriv(bs.user.priv, PRIV.PRIV_EDIT_SYSTEM);
+  const [tab, setTab] = useState<VirtualDetailTab>(virtualDetailTabFromUrl);
+  const [virtualState, setVirtualState] = useState(() => ({
+    uname: account.username,
+    bio: account.bio || '',
+    active: account.status !== 'disabled',
+    revision: typeof account.virtualRevision === 'number' && account.virtualRevision >= 1 ? account.virtualRevision : 1,
+    disabledAt: account.virtualDisabledAt || null,
+  }));
+  const [unameInput, setUnameInput] = useState(account.username);
+  const [bioInput, setBioInput] = useState(account.bio || '');
+  const [saveBusy, setSaveBusy] = useState(false);
+  const [toggleBusy, setToggleBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ tone: 'success' | 'danger'; message: string } | null>(null);
+
+  useEffect(() => {
+    setTab(virtualDetailTabFromUrl());
+    const nextActive = account.status !== 'disabled';
+    const nextRev = typeof account.virtualRevision === 'number' && account.virtualRevision >= 1 ? account.virtualRevision : 1;
+    setVirtualState({
+      uname: account.username,
+      bio: account.bio || '',
+      active: nextActive,
+      revision: nextRev,
+      disabledAt: account.virtualDisabledAt || null,
+    });
+    setUnameInput(account.username);
+    setBioInput(account.bio || '');
+    setSaveBusy(false);
+    setToggleBusy(false);
+    setFeedback(null);
+  }, [account.uid]);
+
+  useEffect(() => {
+    const syncTabFromHistory = () => setTab(virtualDetailTabFromUrl());
+    window.addEventListener('popstate', syncTabFromHistory);
+    return () => window.removeEventListener('popstate', syncTabFromHistory);
+  }, []);
+
+  const selectTab = (next: VirtualDetailTab) => {
+    setTab(next);
+    window.history.pushState({}, '', detailHref({ view: next === 'profile' ? null : next }));
+  };
+
+  const trimmedName = unameInput.trim();
+  const trimmedBio = bioInput.trim();
+  const profileChanged = trimmedName !== virtualState.uname || trimmedBio !== virtualState.bio;
+
+  const saveVirtualProfile = async () => {
+    if (!canManageVirtual || !trimmedName || !profileChanged || saveBusy) return;
+    setSaveBusy(true);
+    setFeedback(null);
+    try {
+      const payload = await postOperation({
+        operation: 'update_virtual',
+        uid: String(account.uid),
+        uname: trimmedName,
+        bio: trimmedBio,
+        expectedRevision: String(virtualState.revision),
+      });
+      const updated = parseVirtualMutationItem(payload);
+      setVirtualState({
+        uname: updated.uname,
+        bio: updated.bio,
+        active: updated.active,
+        revision: updated.revision,
+        disabledAt: updated.disabledAt,
+      });
+      setUnameInput(updated.uname);
+      setBioInput(updated.bio);
+      setFeedback({ tone: 'success', message: `虚拟账号已更新（版本号 v${updated.revision}）。` });
+    } catch (submitError) {
+      setFeedback({ tone: 'danger', message: submitError instanceof Error ? submitError.message : String(submitError) });
+    } finally {
+      setSaveBusy(false);
+    }
+  };
+
+  const toggleVirtualActive = async (nextActive: boolean) => {
+    if (!canManageVirtual || toggleBusy) return;
+    if (
+      !nextActive
+      && !(await confirmDialog(
+        `确认停用虚拟账号「${virtualState.uname}」（UID ${account.uid}）？停用后不可新指定为公共知识导图或题目归属，既有归属与公开主页保留展示。`,
+        { destructive: true, confirmLabel: '停用虚拟账号' },
+      ))
+    ) {
+      return;
+    }
+    setToggleBusy(true);
+    setFeedback(null);
+    try {
+      const payload = await postOperation({
+        operation: 'toggle_virtual',
+        uid: String(account.uid),
+        active: String(nextActive),
+        expectedRevision: String(virtualState.revision),
+      });
+      const updated = parseVirtualMutationItem(payload);
+      setVirtualState({
+        uname: updated.uname,
+        bio: updated.bio,
+        active: updated.active,
+        revision: updated.revision,
+        disabledAt: updated.disabledAt,
+      });
+      setFeedback({
+        tone: 'success',
+        message: updated.active ? `已启用虚拟账号「${updated.uname}」。` : `已停用虚拟账号「${updated.uname}」。`,
+      });
+    } catch (submitError) {
+      setFeedback({ tone: 'danger', message: submitError instanceof Error ? submitError.message : String(submitError) });
+    } finally {
+      setToggleBusy(false);
+    }
+  };
+
+  const profileHref = virtualAccountProfileHref(bs.urls.userDetail, account.uid);
+  const tabs = [
+    { value: 'profile' as const, label: '基本资料' },
+    { value: 'related' as const, label: '关联数据' },
+    { value: 'audit' as const, label: '操作审计' },
+  ];
+
+  return (
+    <Panel>
+      <div className="space-y-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <Avatar className="size-11 shrink-0">
+            {account.avatarUrl ? <AvatarImage src={account.avatarUrl} alt={virtualState.uname} /> : null}
+            <AvatarFallback>{makeInitials(virtualState.uname)}</AvatarFallback>
+          </Avatar>
+          <div className="min-w-0">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="min-w-0 truncate text-sm font-semibold text-fg">{virtualState.uname}</span>
+              <Badge tone="neutral" className="shrink-0">UID {account.uid}</Badge>
+              <Badge tone="brand" className="shrink-0">虚拟/课程组账号</Badge>
+              <Badge tone={virtualState.active ? 'success' : 'danger'} className="shrink-0">
+                {virtualState.active ? '启用' : '已停用'}
+              </Badge>
+            </div>
+            <p className="truncate text-sm text-fg-muted">不可登录归属主体 · 固定 priv = 0（不参与登录、改密、赋权与代理登录）</p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button asChild size="sm" variant="secondary">
+            <a href={profileHref}><ExternalLink />查看公开主页</a>
+          </Button>
+          {canManageVirtual ? (
+            virtualState.active ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="danger-soft"
+                disabled={toggleBusy}
+                onClick={() => void toggleVirtualActive(false)}
+              >
+                {toggleBusy ? <Spinner /> : <Ban />}
+                停用虚拟账号
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={toggleBusy}
+                onClick={() => void toggleVirtualActive(true)}
+              >
+                {toggleBusy ? <Spinner /> : <ArchiveRestore />}
+                启用虚拟账号
+              </Button>
+            )
+          ) : null}
+        </div>
+        {feedback ? <Alert tone={feedback.tone}>{feedback.message}</Alert> : null}
+        <PageTabs value={tab} onValueChange={selectTab} items={tabs} className="max-w-full min-w-0" aria-label="虚拟账号档案分区" />
+      </div>
+
+      <div className="mt-5 border-t border-line-subtle pt-5">
+        {tab === 'profile' ? (
+          <div className="space-y-5">
+            <FormSection title="虚拟账号资料" description="仅支持维护名称与简介；不支持密码、全站权限、代理登录或学生绑定。">
+              <FormRow columns={2}>
+                <FormField label="UID"><Input value={account.uid} disabled /></FormField>
+                <FormField label="版本号"><Input value={`v${virtualState.revision}`} disabled /></FormField>
+              </FormRow>
+              <FormField label="虚拟账号名称" htmlFor="detail-virtual-uname" required>
+                <Input
+                  id="detail-virtual-uname"
+                  maxLength={VIRTUAL_UNAME_MAX_LENGTH}
+                  value={unameInput}
+                  disabled={!canManageVirtual || saveBusy}
+                  onChange={(event) => setUnameInput(event.target.value)}
+                />
+              </FormField>
+              <FormField label="简介" htmlFor="detail-virtual-bio">
+                <Textarea
+                  id="detail-virtual-bio"
+                  rows={4}
+                  maxLength={VIRTUAL_BIO_MAX_LENGTH}
+                  value={bioInput}
+                  disabled={!canManageVirtual || saveBusy}
+                  onChange={(event) => setBioInput(event.target.value)}
+                />
+              </FormField>
+              {canManageVirtual ? (
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    disabled={saveBusy || !trimmedName || !profileChanged}
+                    onClick={() => void saveVirtualProfile()}
+                  >
+                    {saveBusy ? <Spinner /> : <Save />}
+                    {saveBusy ? '保存中…' : '保存虚拟账号资料'}
+                  </Button>
+                </div>
+              ) : null}
+            </FormSection>
+            <dl className="divide-y divide-line-subtle">
+              <div className="py-3">
+                <dt className="text-2xs font-medium text-fg-subtle">创建时间</dt>
+                <dd className="mt-0.5 min-w-0 text-xs"><StructuredValue value={formatDate(account.registeredAt)} /></dd>
+              </div>
+              <div className="py-3">
+                <dt className="text-2xs font-medium text-fg-subtle">权限策略</dt>
+                <dd className="mt-0.5 min-w-0 text-xs">固定 priv = 0（不可登录，仅作归属主体）</dd>
+              </div>
+              {virtualState.disabledAt ? (
+                <div className="py-3">
+                  <dt className="text-2xs font-medium text-fg-subtle">停用时间</dt>
+                  <dd className="mt-0.5 min-w-0 text-xs"><StructuredValue value={formatDate(virtualState.disabledAt)} /></dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+        ) : null}
+
+        {tab === 'related' ? (
+          <div className="space-y-5">
+            <dl className="grid gap-x-4 sm:grid-cols-2">
+              <div className="min-w-0 py-3">
+                <dt className="text-2xs font-medium text-fg-subtle">system 域归属题目</dt>
+                <dd className="mt-0.5 min-w-0 text-xs"><StructuredValue value={detail.related.ownedProblems} /></dd>
+              </div>
+              <div className="min-w-0 py-3">
+                <dt className="text-2xs font-medium text-fg-subtle">当前状态</dt>
+                <dd className="mt-0.5 min-w-0 text-xs">{virtualState.active ? '启用（可用于新归属）' : '已停用（仅保留历史归属）'}</dd>
+              </div>
+            </dl>
+            <div className="flex flex-wrap gap-2">
+              <Button asChild variant="secondary" size="sm"><a href={profileHref}><ExternalLink />查看虚拟账号主页</a></Button>
+              <Button asChild variant="secondary" size="sm"><a href={domainPath(detail.related.links.ownedProblems)}>查看归属题目</a></Button>
+            </div>
+          </div>
+        ) : null}
+
+        {tab === 'audit' ? (
+          <div className="space-y-3">
+            <p className="text-sm text-fg-muted">最近 50 条与此账号相关的账号管理审计。秘密字段已在服务端净化。</p>
+            {detail.audit.length ? (
+              <div className="divide-y divide-line-subtle">
+                {detail.audit.map((entry, index) => (
+                  <div key={entry._id || `${entry.time}-${index}`} className="py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Badge tone={entry.result === 'success' ? 'success' : entry.result === 'failed' ? 'danger' : 'neutral'}>{auditResultLabel(entry.result)}</Badge>
+                        <span className="text-xs font-medium">{auditTypeLabel(entry.type)}</span>
+                      </div>
+                      <span className="shrink-0 text-xs text-fg-subtle">{formatDate(entry.time)}</span>
+                    </div>
+                    <p className="mt-2 text-xs text-fg-subtle">操作者 UID {entry.operator ?? '—'} · IP {entry.operateIp || '—'}{entry.impact ? ` · ${auditImpactLabel(entry.impact)}` : ''}{entry.targetUids ? ` · ${entry.targetUids.length} 个目标` : ''}</p>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <div className="min-w-0">
+                        <p className="mb-1 text-2xs font-medium text-fg-subtle">变更前</p>
+                        <div className="text-xs"><StructuredValue value={entry.before} /></div>
+                      </div>
+                      <div className="min-w-0">
+                        <p className="mb-1 text-2xs font-medium text-fg-subtle">变更后</p>
+                        <div className="text-xs"><StructuredValue value={entry.after} /></div>
+                      </div>
+                      {entry.progress ? (
+                        <div className="min-w-0">
+                          <p className="mb-1 text-2xs font-medium text-fg-subtle">执行阶段</p>
+                          <div className="text-xs"><StructuredValue value={entry.progress} /></div>
+                        </div>
+                      ) : null}
+                      {entry.detail ? (
+                        <div className="min-w-0">
+                          <p className="mb-1 text-2xs font-medium text-fg-subtle">结果摘要</p>
+                          <div className="text-xs"><StructuredValue value={entry.detail} /></div>
+                        </div>
+                      ) : null}
+                    </div>
+                    {entry.error?.message ? <p className="mt-2 text-xs text-danger-fg">{entry.error.message}</p> : null}
+                  </div>
+                ))}
+              </div>
+            ) : <EmptyState compact title="暂无账号管理审计" />}
+          </div>
+        ) : null}
+      </div>
+    </Panel>
+  );
 }
 
 function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metadata: AccountMetadata }) {
@@ -1470,6 +2255,7 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
     if (
       new URLSearchParams(window.location.search).get('action') !== 'impersonate'
       || account.protected
+      || account.isVirtual
       || account.isAdmin
       || account.status === 'disabled'
     ) {
@@ -1484,7 +2270,11 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
       fields: { operation: 'impersonate', uid: String(account.uid) },
       confirmLabel: '切换账号',
     });
-  }, [account.isAdmin, account.protected, account.status, account.uid, bs.user.id, target]);
+  }, [account.isAdmin, account.isVirtual, account.protected, account.status, account.uid, bs.user.id, target]);
+
+  if (account.isVirtual) {
+    return <VirtualAccountDetailPanel detail={detail} />;
+  }
 
   const tabs = [
     { value: 'profile' as const, label: '基本资料' },
@@ -1498,7 +2288,7 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
     <Panel>
       <div className="space-y-4">
         <div className="flex min-w-0 items-center gap-3">
-          <Avatar className="size-11 shrink-0"><AvatarImage src={account.avatarUrl} alt={account.username} /><AvatarFallback>{makeInitials(account.displayName || account.username)}</AvatarFallback></Avatar>
+          <Avatar className="size-11 shrink-0">{account.avatarUrl ? <AvatarImage src={account.avatarUrl} alt={account.username} /> : null}<AvatarFallback>{makeInitials(account.displayName || account.username)}</AvatarFallback></Avatar>
           <div className="min-w-0">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="min-w-0 truncate text-sm font-semibold text-fg">{account.displayName || account.username}</span>
@@ -1681,15 +2471,19 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
           <div className="space-y-5">
             <FormSection title="全站 privilege" description="普通管理员不能写 PRIV_ALL/-1。提升或降级系统管理员会撤销目标访问凭据。">
               <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-                {metadata.privileges.map((entry) => (
-                  <label key={entry.key} className="flex items-start gap-2 py-3">
-                    <Checkbox checked={(priv & entry.value) === entry.value} disabled={account.protected || account.status === 'disabled'} onCheckedChange={(checked) => setPriv((current) => checked ? current | entry.value : current & ~entry.value)} />
-                    <span className="min-w-0">
-                      <span className="block text-sm font-medium">{privilegeLabel(entry.key)}</span>
-                      <span className="font-mono text-2xs text-fg-subtle">{entry.key} · {entry.value}</span>
-                    </span>
-                  </label>
-                ))}
+                {metadata.privileges.map((entry) => {
+                  const description = privilegeDescription(entry.key);
+                  return (
+                    <label key={entry.key} className="flex items-start gap-2 py-3">
+                      <Checkbox checked={(priv & entry.value) === entry.value} disabled={account.protected || account.status === 'disabled'} onCheckedChange={(checked) => setPriv((current) => checked ? current | entry.value : current & ~entry.value)} />
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium">{privilegeLabel(entry.key)}</span>
+                        <span className="block font-mono text-2xs text-fg-subtle">{entry.key} · {entry.value}</span>
+                        {description ? <span className="mt-0.5 block text-2xs text-fg-subtle">{description}</span> : null}
+                      </span>
+                    </label>
+                  );
+                })}
               </div>
               {!account.protected ? <div className="flex justify-end"><Button type="button" variant={account.isAdmin && (priv & PRIV.PRIV_EDIT_SYSTEM) === 0 ? 'danger-soft' : 'primary'} disabled={account.status === 'disabled' || priv === account.priv} onClick={() => setPending({ title: `修改 ${target} 的全站权限`, description: '系统将再次校验 UID 2、操作者自降和最后管理员保护。', impact: '全站 privilege 位将立即改变；管理员位变化时撤销目标访问凭据。', before: { priv: account.priv, isAdmin: account.isAdmin }, after: { priv, isAdmin: (priv & PRIV.PRIV_EDIT_SYSTEM) === PRIV.PRIV_EDIT_SYSTEM }, fields: { operation: 'privilege', uid: String(account.uid), priv: String(priv), expectedPriv: String(account.priv) }, confirmLabel: '保存权限', destructive: account.isAdmin && (priv & PRIV.PRIV_EDIT_SYSTEM) === 0 })}><ShieldCheck />保存权限</Button></div> : null}
             </FormSection>
@@ -1758,9 +2552,9 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
               </div>
             </dl>
             <div className="flex flex-wrap gap-2">
-              <Button asChild variant="secondary" size="sm"><a href={detail.related.links.submissions}>查看练习提交</a></Button>
-              <Button asChild variant="secondary" size="sm"><a href={detail.related.links.ownedProblems}>查看拥有题目</a></Button>
-              {detail.binding.available ? <Button asChild variant="secondary" size="sm"><a href={`/admin/userbind/students?q=${encodeURIComponent(account.studentId || account.username)}`}>打开绑定管理</a></Button> : null}
+              <Button asChild variant="secondary" size="sm"><a href={domainPath(detail.related.links.submissions)}>查看练习提交</a></Button>
+              <Button asChild variant="secondary" size="sm"><a href={domainPath(detail.related.links.ownedProblems)}>查看拥有题目</a></Button>
+              {detail.binding.available ? <Button asChild variant="secondary" size="sm"><a href={domainPath(`/admin/userbind/students?q=${encodeURIComponent(account.studentId || account.username)}`)}>打开绑定管理</a></Button> : null}
             </div>
             <div className="py-3 text-sm">
               <h3 className="mb-3 text-sm font-semibold text-fg">绑定档案（只读）</h3>
@@ -1843,12 +2637,24 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
 export function AdminAccountsPage() {
   const bs = useBootstrap();
   const data = bs.page.data as AdminAccountsData;
+  const canManageVirtual = hasPriv(bs.user.priv, PRIV.PRIV_EDIT_SYSTEM);
+  const [accounts, setAccounts] = useState<AccountRow[]>(data.accounts);
+  const [total, setTotal] = useState<number>(data.total);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [createOpen, setCreateOpen] = useState(false);
+  const [createVirtualOpen, setCreateVirtualOpen] = useState(false);
+  const [editingVirtual, setEditingVirtual] = useState<AccountRow | null>(null);
+  const [togglingVirtualUid, setTogglingVirtualUid] = useState<number | null>(null);
+  const [virtualFeedback, setVirtualFeedback] = useState<{ tone: 'success' | 'danger'; message: string } | null>(null);
   const [importOpen, setImportOpen] = useState(() => new URLSearchParams(window.location.search).get('view') === 'import');
   const [bulkOpen, setBulkOpen] = useState(false);
   const [created, setCreated] = useState<{ uid: number; username: string; password: string } | null>(null);
   const selectedArray = useMemo(() => [...selected].sort((a, b) => a - b), [selected]);
+
+  useEffect(() => {
+    setAccounts(data.accounts);
+    setTotal(data.total);
+  }, [data.accounts, data.total]);
 
   useEffect(() => {
     const syncImportFromHistory = () => setImportOpen(new URLSearchParams(window.location.search).get('view') === 'import');
@@ -1867,15 +2673,68 @@ export function AdminAccountsPage() {
     setImportOpen(false);
   };
 
+  const handleVirtualCreated = (item: VirtualAccountView) => {
+    const accountTypeFilter = data.filters.accountType || 'all';
+    const statusFilter = data.filters.status || 'all';
+    const row = virtualViewToAccountRow(item);
+    if ((accountTypeFilter === 'all' || accountTypeFilter === 'virtual') && (statusFilter === 'all' || statusFilter === 'enabled')) {
+      setAccounts((current) => [row, ...current.filter((entry) => entry.uid !== row.uid)]);
+      setTotal((current) => current + 1);
+    }
+    setVirtualFeedback({ tone: 'success', message: `已创建虚拟/课程组账号「${item.uname}」（UID ${item.uid}）。` });
+  };
+
+  const handleVirtualUpdated = (item: VirtualAccountView) => {
+    setAccounts((current) => current.map((entry) => (entry.uid === item.uid ? virtualViewToAccountRow(item, entry) : entry)));
+    setVirtualFeedback({ tone: 'success', message: `已更新虚拟账号「${item.uname}」（版本号 v${item.revision}）。` });
+  };
+
+  const handleVirtualToggle = async (account: AccountRow) => {
+    if (!canManageVirtual || togglingVirtualUid !== null) return;
+    const nextActive = account.status === 'disabled';
+    if (
+      !nextActive
+      && !(await confirmDialog(
+        `确认停用虚拟账号「${account.username}」（UID ${account.uid}）？停用后不可新指定为公共知识导图或题目归属，既有归属与公开主页保留展示。`,
+        { destructive: true, confirmLabel: '停用虚拟账号' },
+      ))
+    ) {
+      return;
+    }
+    setTogglingVirtualUid(account.uid);
+    setVirtualFeedback(null);
+    try {
+      const payload = await postOperation({
+        operation: 'toggle_virtual',
+        uid: String(account.uid),
+        active: String(nextActive),
+        expectedRevision: String(typeof account.virtualRevision === 'number' && account.virtualRevision >= 1 ? account.virtualRevision : 1),
+      });
+      const item = parseVirtualMutationItem(payload);
+      setAccounts((current) => current.map((entry) => (entry.uid === item.uid ? virtualViewToAccountRow(item, entry) : entry)));
+      setVirtualFeedback({
+        tone: 'success',
+        message: item.active ? `已启用虚拟账号「${item.uname}」。` : `已停用虚拟账号「${item.uname}」。`,
+      });
+    } catch (toggleError) {
+      setVirtualFeedback({ tone: 'danger', message: toggleError instanceof Error ? toggleError.message : String(toggleError) });
+    } finally {
+      setTogglingVirtualUid(null);
+    }
+  };
+
   return (
     <AdminPage
       title="全站账号管理"
-      description={`管理可登录真实账号。UID ${data.metadata.superadminUid} 为只读超级管理员；不提供永久删除或任意字段编辑。`}
+      description={`管理常规账号与不可登录虚拟/课程组账号。UID ${data.metadata.superadminUid} 为只读超级管理员；不提供永久删除或任意字段编辑。`}
       requiredPriv={PRIV.PRIV_EDIT_SYSTEM}
       hideSidebar
       contentClassName="min-w-0 pb-6"
       actions={(
         <>
+          {canManageVirtual ? (
+            <Button type="button" variant="secondary" onClick={() => setCreateVirtualOpen(true)}><Plus />新建虚拟账号</Button>
+          ) : null}
           <Button type="button" variant="secondary" onClick={openImport}><FileUp />批量导入</Button>
           <Button asChild variant="secondary"><a href={exportHref()}><Download />导出 CSV</a></Button>
           <Button type="button" variant="primary" onClick={() => setCreateOpen(true)}><Plus />创建账号</Button>
@@ -1883,13 +2742,39 @@ export function AdminAccountsPage() {
       )}
     >
       <AccountFiltersPanel data={data} />
+      {virtualFeedback ? <Alert tone={virtualFeedback.tone}>{virtualFeedback.message}</Alert> : null}
       {new URLSearchParams(window.location.search).get('view') === 'permissions' ? (
         <Alert tone="info">
           旧权限管理入口已合并到账号档案。请选择一个账号，页面会直接打开“权限与成员关系”。
         </Alert>
       ) : null}
-      <AccountList data={data} selected={selected} setSelected={setSelected} openBulk={() => setBulkOpen(true)} />
+      <AccountList
+        data={data}
+        accounts={accounts}
+        total={total}
+        selected={selected}
+        setSelected={setSelected}
+        openBulk={() => setBulkOpen(true)}
+        canManageVirtual={canManageVirtual}
+        togglingVirtualUid={togglingVirtualUid}
+        onEditVirtual={setEditingVirtual}
+        onToggleVirtual={(account) => { void handleVirtualToggle(account); }}
+      />
       <CreateAccountDialog open={createOpen} onClose={() => setCreateOpen(false)} onCreated={setCreated} />
+      {canManageVirtual ? (
+        <>
+          <CreateVirtualAccountDialog
+            open={createVirtualOpen}
+            onClose={() => setCreateVirtualOpen(false)}
+            onCreated={handleVirtualCreated}
+          />
+          <EditVirtualAccountDialog
+            target={editingVirtual}
+            onClose={() => setEditingVirtual(null)}
+            onUpdated={handleVirtualUpdated}
+          />
+        </>
+      ) : null}
       <OneTimePasswordDialog result={created} onClose={() => { setCreated(null); window.location.reload(); }} />
       <ImportAccountsDialog open={importOpen} onClose={closeImport} />
       <BulkActionDialog open={bulkOpen} selected={selectedArray} metadata={data.metadata} onClose={() => setBulkOpen(false)} />
@@ -1905,13 +2790,17 @@ export function AdminAccountDetailPage() {
   return (
     <AdminPage
       title="账号档案"
-      description={`${account.displayName || account.username}（UID ${account.uid}）的资料、安全、权限、关联数据与操作审计。`}
+      description={
+        account.isVirtual
+          ? `${account.username}（UID ${account.uid}）的虚拟/课程组账号资料、归属与操作审计。`
+          : `${account.displayName || account.username}（UID ${account.uid}）的资料、安全、权限、关联数据与操作审计。`
+      }
       requiredPriv={PRIV.PRIV_EDIT_SYSTEM}
       hideSidebar
       contentClassName="min-w-0 pb-6"
       actions={(
         <Button asChild variant="secondary">
-          <a href={data.returnTo}><ChevronLeft />返回账号列表</a>
+          <a href={domainPath(data.returnTo || ENDPOINT)}><ChevronLeft />返回账号列表</a>
         </Button>
       )}
     >

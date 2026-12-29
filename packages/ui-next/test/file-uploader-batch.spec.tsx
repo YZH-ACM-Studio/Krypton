@@ -227,4 +227,24 @@ describe('fileUploader batch rejection and localized errors (F07)', () => {
     expect(onUploaded).toHaveBeenCalledWith('valid.pdf', { ok: true });
     expect(screen.queryByRole('alert')).toBeNull();
   });
+
+  it('preserves /d/:domainId/ prefix via domainPath without double-prefixing', async () => {
+    window.history.replaceState(null, '', '/d/cs101/course/abc/edit');
+    try {
+      const onUploaded = vi.fn();
+      const first = render(<FileUploader endpoint="/course/abc/file" onUploaded={onUploaded} />);
+      selectFiles(first.container, [new File(['slide'], 'a.pdf', { type: 'application/pdf' })]);
+      await waitFor(() => expect(onUploaded).toHaveBeenCalledWith('a.pdf', { ok: true }));
+      expect(FakeXMLHttpRequest.requests[0]?.url).toBe('/d/cs101/course/abc/file');
+      first.unmount();
+
+      FakeXMLHttpRequest.requests = [];
+      const second = render(<FileUploader endpoint="/d/cs101/course/abc/file" onUploaded={onUploaded} />);
+      selectFiles(second.container, [new File(['slide'], 'b.pdf', { type: 'application/pdf' })]);
+      await waitFor(() => expect(onUploaded).toHaveBeenCalledWith('b.pdf', { ok: true }));
+      expect(FakeXMLHttpRequest.requests[0]?.url).toBe('/d/cs101/course/abc/file');
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

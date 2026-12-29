@@ -1,12 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
+import { ObjectId } from 'mongodb';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ManagedProblemMetadataConflictError, ValidationError } from '../error';
 import type { ProblemDoc } from '../interface';
-import type { ObjectId } from 'mongodb';
 import { withProblemSetKind } from '../lib/training-kind';
 import db from '../service/db';
 import * as document from './document';
 import type { ManagedSourceMeta, ManagedTrainingPlacement } from './managed-problem-authoring';
+import { assertProblemHasPublishedPublicMindmapNode } from '../lib/teach-fields';
 
 const logger = new Logger('managed-problem-publication');
 
@@ -43,7 +44,7 @@ export interface ManagedProblemPublicationCommit {
     title: string;
     difficulty: number;
     tags: string[];
-    knowledgeMapId: ObjectId;
+    knowledgeMapId?: ObjectId;
     knowledgeNodeIds: ObjectId[];
     sourceMeta: ManagedSourceMeta;
     managedAuthoring: NonNullable<ProblemDoc['managedAuthoring']>;
@@ -110,7 +111,7 @@ function publicationUpdate(input: ManagedProblemPublicationCommit) {
             title: input.title,
             difficulty: input.difficulty,
             tag: input.tags,
-            knowledgeMapId: input.knowledgeMapId,
+            ...(input.knowledgeMapId ? { knowledgeMapId: input.knowledgeMapId } : {}),
             knowledgeNodeIds: input.knowledgeNodeIds,
             sourceMeta: input.sourceMeta,
             managedAuthoring: stampedManagedAuthoring(input),
@@ -118,6 +119,7 @@ function publicationUpdate(input: ManagedProblemPublicationCommit) {
         },
         $unset: {
             pidNamespaceReview: '',
+            ...(!input.knowledgeMapId ? { knowledgeMapId: '' } : {}),
         },
     };
 }
@@ -261,7 +263,7 @@ async function confirmPublished(input: ManagedProblemPublicationCommit): Promise
         title: input.title,
         difficulty: input.difficulty,
         tag: input.tags,
-        knowledgeMapId: input.knowledgeMapId,
+        ...(input.knowledgeMapId ? { knowledgeMapId: input.knowledgeMapId } : {}),
         knowledgeNodeIds: input.knowledgeNodeIds,
         sourceMeta: input.sourceMeta,
         managedAuthoring: expectedManagedAuthoring,
@@ -283,7 +285,7 @@ async function confirmPublished(input: ManagedProblemPublicationCommit): Promise
     }
     if (doc.hidden !== (input.finalHidden === true) || doc.title !== input.title || doc.difficulty !== input.difficulty) return null;
     if (!isDeepStrictEqual(doc.tag, input.tags)) return null;
-    if (String(doc.knowledgeMapId) !== String(input.knowledgeMapId)) return null;
+    if (input.knowledgeMapId && String(doc.knowledgeMapId) !== String(input.knowledgeMapId)) return null;
     if (!Array.isArray(doc.knowledgeNodeIds) || !isDeepStrictEqual(doc.knowledgeNodeIds.map(String), input.knowledgeNodeIds.map(String))) return null;
     if (!isDeepStrictEqual(doc.sourceMeta, input.sourceMeta)) return null;
     if (!isDeepStrictEqual(doc.managedAuthoring, expectedManagedAuthoring)) return null;
@@ -414,6 +416,9 @@ export async function commitManagedProblemPublication(input: ManagedProblemPubli
     }
     if (!input.claim.requestId || typeof input.claim.requestId !== 'string' || !input.claim.requestId.trim()) {
         throw new TypeError('managed publication requires a non-empty claim.requestId');
+    }
+    if (input.finalHidden !== true) {
+        await assertProblemHasPublishedPublicMindmapNode(input.knowledgeNodeIds, { docId: input.docId });
     }
     const usesTransaction = !!input.pendingTrainingPlacement && transactionCapable();
     logger.info(

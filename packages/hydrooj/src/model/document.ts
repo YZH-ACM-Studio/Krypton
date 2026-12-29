@@ -549,7 +549,13 @@ export async function apply(ctx: Context) {
         { key: { domainId: 1, docType: 1, search: 'text', title: 'text' }, name: 'search', sparse: true },
         { key: { domainId: 1, docType: 1, sort: 1, docId: 1 }, name: 'sort' },
         { key: { domainId: 1, docType: 1, tag: 1, docId: 1 }, name: 'problemTag', ...onlyFor(TYPE_PROBLEM) },
+        { key: { domainId: 1, docType: 1, owner: 1, hidden: 1 }, name: 'problemDomainOwner', ...onlyFor(TYPE_PROBLEM) },
         { key: { domainId: 1, docType: 1, pidNamespaceId: 1, docId: 1 }, name: 'problemPidNamespace', ...onlyFor(TYPE_PROBLEM) },
+        {
+            key: { domainId: 1, docType: 1, 'schoolBank.sharedAt': 1 },
+            name: 'problemSchoolBankSharedAt',
+            partialFilterExpression: { docType: TYPE_PROBLEM, 'schoolBank.sharedAt': { $exists: true } },
+        },
         { key: { docType: 1, knowledgeNodeIds: 1, domainId: 1 }, name: 'problemKnowledgeNode', ...onlyFor(TYPE_PROBLEM) },
         {
             key: { docType: 1, 'managedAuthoring.selectedMindmapNodeIds': 1, domainId: 1 },
@@ -592,6 +598,8 @@ export async function apply(ctx: Context) {
         { key: { docType: 1, beginAt: -1, docId: -1 }, name: 'contestGlobalBeginAt', ...onlyFor(TYPE_CONTEST) },
         // For training
         { key: { domainId: 1, docType: 1, 'dag.pids': 1 }, name: 'training', sparse: true },
+        { key: { domainId: 1, docType: 1, mindmapId: 1 }, name: 'trainingMindmap', ...onlyFor(TYPE_TRAINING) },
+        { key: { docType: 1, mindmapId: 1 }, name: 'trainingGlobalMindmap', ...onlyFor(TYPE_TRAINING) },
         { key: { domainId: 1, docType: 1, knowledgeCourseNodeId: 1 }, name: 'trainingKnowledgeCourseNode', ...onlyFor(TYPE_TRAINING) },
         { key: { docType: 1, knowledgeCourseNodeId: 1 }, name: 'trainingGlobalKnowledgeCourseNode', ...onlyFor(TYPE_TRAINING) },
         { key: { domainId: 1, docType: 1, 'dag.problemSetId': 1 }, name: 'trainingProblemSetRef', ...onlyFor(TYPE_TRAINING) },

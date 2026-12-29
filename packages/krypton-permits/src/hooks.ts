@@ -9,15 +9,62 @@ export function isLegacyPublishTransition(
     return pdoc?.authoringMode !== 'managed' && previous?.hidden === true && pdoc?.hidden === false;
 }
 
+async function isVirtualAccountUid(uid: number): Promise<boolean> {
+    if (!Number.isSafeInteger(uid) || uid <= 0) return false;
+    const hydro = (globalThis as {
+        Hydro?: {
+            model?: {
+                virtualAccount?: {
+                    getVirtualAccountByUid?: (id: number) => Promise<unknown>;
+                };
+                user?: {
+                    coll?: {
+                        findOne?: (
+                            filter: Record<string, unknown>,
+                            options?: Record<string, unknown>,
+                        ) => Promise<{ isVirtual?: unknown } | null>;
+                    };
+                };
+            };
+        };
+    }).Hydro;
+    const getVirtual = hydro?.model?.virtualAccount?.getVirtualAccountByUid;
+    if (typeof getVirtual === 'function') {
+        return Boolean(await getVirtual(uid));
+    }
+    const userColl = hydro?.model?.user?.coll;
+    if (typeof userColl?.findOne === 'function') {
+        const doc = await userColl.findOne({ _id: uid }, { projection: { isVirtual: 1 } });
+        return doc?.isVirtual === true;
+    }
+    return false;
+}
+
+export async function resolveLegacyPublishActor(
+    previous?: { hidden?: boolean; actor?: unknown },
+    checkVirtualUid: (uid: number) => Promise<boolean> = isVirtualAccountUid,
+): Promise<number> {
+    const rawActor = previous?.actor;
+    if (typeof rawActor !== 'number' || !Number.isSafeInteger(rawActor) || rawActor <= 0) {
+        return 0;
+    }
+    if (await checkVirtualUid(rawActor)) {
+        return 0;
+    }
+    return rawActor;
+}
+
 export function attachHooks(ctx: Context) {
     ctx.on('problem/edit', async (pdoc, writeClaimRequestId, previous) => {
-        if (!pdoc?.domainId || !isLegacyPublishTransition(pdoc, previous)) return;
+        const prevState = previous as { hidden?: boolean; actor?: unknown } | undefined;
+        if (!pdoc?.domainId || !isLegacyPublishTransition(pdoc, prevState)) return;
         // Managed publish clears verifiers before the visibility mutation so
         // audit persistence and ACL cleanup are fail-closed. This hook remains
         // only for unchanged legacy publish behavior.
+        const actor = await resolveLegacyPublishActor(prevState);
         await permitsModel.clearVerifiersForProblem(pdoc.domainId, pdoc.docId, {
             requestId: `problem-publish:${pdoc.domainId}:${pdoc.docId}`,
-            actor: pdoc.owner || 0,
+            actor,
             writeClaimRequestId,
         });
     });

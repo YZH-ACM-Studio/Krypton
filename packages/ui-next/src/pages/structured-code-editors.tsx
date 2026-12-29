@@ -56,7 +56,7 @@ interface StructuredEditorProblemDoc {
   codeEvaluationStatus?: string;
   difficulty?: string | number;
   hidden?: boolean;
-  knowledgeMapId?: unknown;
+  schoolBank?: unknown;
   knowledgeNodeIds?: unknown[];
 }
 interface DraftLineRange {
@@ -101,6 +101,9 @@ interface StructuredEditorPageData {
   dataWriteGuard?: ProblemDataWriteGuardState;
   selfCheckEnabled?: boolean;
   selfCheckSummary?: unknown;
+  canToggleSchoolBank?: boolean;
+  inSchoolBank?: boolean;
+  hasPublishedPublicNode?: boolean;
   problemAuthoringCapabilities?: {
     canArchive?: boolean;
     canDelete?: boolean;
@@ -334,7 +337,10 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
     title: String(pdoc.title || ''),
     selectedKnowledgeCount: Array.isArray(pdoc.knowledgeNodeIds) ? pdoc.knowledgeNodeIds.length : 0,
     hasInvalidKnowledge: false,
+    hidden: isCreate || !!pdoc.hidden,
+    inSchoolBank: data.inSchoolBank === true || Boolean(pdoc.schoolBank),
   });
+  const requiresPublicMindmapNode = !isCreate && (metadataState.hidden === false || metadataState.inSchoolBank === true);
   const capabilities = data.problemAuthoringCapabilities;
   const dataOnlyMode =
     !isCreate && compileMode && capabilities?.canEditData === true && capabilities?.canEditContent === false;
@@ -406,12 +412,14 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         lang,
         regions,
         publicRanges,
-        selectedKnowledgeCount: metadataState.selectedKnowledgeCount,
+        selectedKnowledgeCount: requiresPublicMindmapNode
+          ? metadataState.selectedKnowledgeCount
+          : Math.max(1, metadataState.selectedKnowledgeCount),
         hasInvalidKnowledge: metadataState.hasInvalidKnowledge,
         cases,
         files: testdataFiles,
       }),
-    [cases, compileMode, kind, lang, metadataState, publicRanges, regions, source, testdataFiles],
+    [cases, compileMode, kind, lang, metadataState, publicRanges, regions, requiresPublicMindmapNode, source, testdataFiles],
   );
   useEffect(() => {
     if (completionIssues.length) setCompletionIssues(readinessIssues);
@@ -621,7 +629,9 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         lang,
         regions,
         publicRanges,
-        selectedKnowledgeCount: metadataState.selectedKnowledgeCount,
+        selectedKnowledgeCount: requiresPublicMindmapNode
+          ? metadataState.selectedKnowledgeCount
+          : Math.max(1, metadataState.selectedKnowledgeCount),
         hasInvalidKnowledge: metadataState.hasInvalidKnowledge,
         cases,
         files: testdataFiles,
@@ -916,6 +926,9 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                 knowledgeMaps={data.knowledgeMaps || []}
                 mindmapOptions={data.knowledgeMindmapOptions || []}
                 canUseCustomPid={data.canUseCustomPid === true}
+                canToggleSchoolBank={data.canToggleSchoolBank === true}
+                inSchoolBank={data.inSchoolBank === true || Boolean(pdoc.schoolBank)}
+                hasPublishedPublicNode={data.hasPublishedPublicNode === true}
                 formDirty={dirtyState.dirty}
                 onMetadataChange={dirtyState.recompute}
                 onMetadataStateChange={setMetadataState}

@@ -23,7 +23,6 @@
  *   POST /api/tagger/apply     → title-only edits or explicit canonical map/node edits
  *   POST /api/tagger/retag     → dry-run inventory only; flat tag rewrites are rejected
  */
-import { PRIV } from '@hydrooj/common';
 import yaml from 'js-yaml';
 import { Context, Handler, OplogModel, param, PERM, PermissionError, Types } from 'hydrooj';
 import { ObjectId } from 'mongodb';
@@ -33,6 +32,7 @@ import { Logger } from '../logger';
 import { ProblemTagConflictError } from '../error';
 import * as document from '../model/document';
 import { withProgrammingTagNormalizationBatch } from '../model/managed-problem-authoring';
+import { isProblemInSchoolBankDoc, isPublicMindmapNodeRequiredError } from '../lib/teach-fields';
 import problem, { type ProblemDoc } from '../model/problem';
 import system from '../model/system';
 
@@ -50,6 +50,8 @@ const APPLY_PROJECTION = [
     'owner',
     'tag',
     'title',
+    'hidden',
+    'schoolBank',
     'problemKind',
     'authoringMode',
     'managedAuthoring',
@@ -64,8 +66,6 @@ interface MindmapNodeDocument {
     parentId: unknown | null;
     topic: unknown;
     tags: unknown;
-    courseVisibility?: unknown;
-    ownerUids?: unknown;
 }
 
 interface SerializedMindmapNode {
@@ -82,11 +82,11 @@ interface TaggerMindmapActor {
 }
 
 interface HydroMindmapSnapshotService {
-    getPublicSnapshot?: (
-        id?: ObjectId | string | null,
-        options?: { actor?: TaggerMindmapActor | null; includeHiddenCourses?: boolean; includePrivateCourses?: boolean },
+    getPublicMindmapSnapshot?: (
+        id: ObjectId | string,
+        options?: { actor?: TaggerMindmapActor | null },
     ) => Promise<{
-        config: { _id: unknown; title: unknown; visibility: unknown };
+        config: { _id: unknown; kind?: unknown; title: unknown; publicVisibility?: unknown };
         nodes: MindmapNodeDocument[];
     } | null>;
 }
@@ -95,69 +95,11 @@ function getMindmapSnapshotService() {
     const hydro = globalThis as typeof globalThis & {
         Hydro?: { model?: { mindmap?: HydroMindmapSnapshotService } };
     };
-    const getPublicSnapshot = hydro.Hydro?.model?.mindmap?.getPublicSnapshot;
-    if (typeof getPublicSnapshot !== 'function') {
-        throw new TypeError('krypton-mindmap getPublicSnapshot is not registered');
+    const getPublicMindmapSnapshot = hydro.Hydro?.model?.mindmap?.getPublicMindmapSnapshot;
+    if (typeof getPublicMindmapSnapshot !== 'function') {
+        throw new TypeError('krypton-mindmap getPublicMindmapSnapshot is not registered');
     }
-    return getPublicSnapshot;
-}
-
-function taggerActorFromUser(user: any): TaggerMindmapActor {
-    return {
-        _id: Number(user?._id) || 0,
-        hasPriv: (...privs: number[]) => (typeof user?.hasPriv === 'function' ? user.hasPriv(...privs) : false),
-    };
-}
-
-function createHiddenPrivateNodeReader(actor: TaggerMindmapActor) {
-    const cache = new Map<string, Promise<Set<string>>>();
-    return (mapId: string): Promise<Set<string>> => {
-        if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return Promise.resolve(new Set<string>());
-        let pending = cache.get(mapId);
-        if (!pending) {
-            pending = (async () => {
-                const snapshot = await getMindmapSnapshotService()(mapId, {
-                    includeHiddenCourses: true,
-                    includePrivateCourses: true,
-                });
-                const hidden = new Set<string>();
-                if (!snapshot || !Array.isArray(snapshot.nodes)) return hidden;
-                const childrenByParent = new Map<string, string[]>();
-                const unauthorizedPrivateRoots: string[] = [];
-                for (const node of snapshot.nodes) {
-                    const id = node._id != null ? String(node._id) : '';
-                    if (!id) continue;
-                    const parentId = node.parentId != null ? String(node.parentId) : null;
-                    if (parentId) {
-                        const list = childrenByParent.get(parentId);
-                        if (list) list.push(id);
-                        else childrenByParent.set(parentId, [id]);
-                    }
-                    if (node.courseVisibility === 'private') {
-                        const owners = Array.isArray(node.ownerUids) ? node.ownerUids : [];
-                        if (actor._id <= 0 || !owners.includes(actor._id)) {
-                            unauthorizedPrivateRoots.push(id);
-                        }
-                    }
-                }
-                const queue = [...unauthorizedPrivateRoots];
-                while (queue.length) {
-                    const current = queue.pop()!;
-                    if (hidden.has(current)) continue;
-                    hidden.add(current);
-                    const children = childrenByParent.get(current);
-                    if (children) {
-                        for (const child of children) {
-                            if (!hidden.has(child)) queue.push(child);
-                        }
-                    }
-                }
-                return hidden;
-            })();
-            cache.set(mapId, pending);
-        }
-        return pending;
-    };
+    return getPublicMindmapSnapshot;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -231,10 +173,21 @@ async function loadMindmap(mapIdInput: unknown, actor: TaggerMindmapActor) {
     if (typeof mapDoc.title !== 'string' || !mapDoc.title.trim() || mapDoc.title !== mapDoc.title.trim()) {
         throw new TypeError(`knowledge map ${mapId} title must be a trimmed non-empty string`);
     }
-    if (mapDoc.visibility !== 'public') throw new TypeError(`knowledge map ${mapId} visibility must be public`);
+    if (mapDoc.kind !== undefined && mapDoc.kind !== 'public') {
+        throw new TypeError(`knowledge map ${mapId} must be a public mindmap`);
+    }
+    const publicVisibility = mapDoc.publicVisibility ?? 'public';
+    if (publicVisibility !== 'public' && publicVisibility !== 'teachers_only' && publicVisibility !== 'draft') {
+        throw new TypeError(`knowledge map ${mapId} publicVisibility is invalid`);
+    }
     if (!Array.isArray(snapshot.nodes)) throw new TypeError(`knowledge map ${mapId} nodes must be an array`);
     return {
-        map: { id: mapId, title: mapDoc.title, visibility: 'public' as const },
+        map: {
+            id: mapId,
+            title: mapDoc.title,
+            visibility: publicVisibility === 'public' ? ('public' as const) : ('hidden' as const),
+            publicVisibility: publicVisibility as 'public' | 'teachers_only' | 'draft',
+        },
         nodes: snapshot.nodes.map((node) => serializeMindmapNode(node, mapId)),
     };
 }
@@ -342,7 +295,7 @@ function canApplyTaggerTitle(user: unknown, pdoc: Parameters<typeof problem.canM
 
 function canonicalProblemFields(pdoc: any) {
     return {
-        knowledgeMapId: objectIdString(pdoc.knowledgeMapId, `problem ${pdoc.docId} knowledgeMapId`),
+        knowledgeMapId: pdoc.knowledgeMapId ? objectIdString(pdoc.knowledgeMapId, `problem ${pdoc.docId} knowledgeMapId`) : '',
         knowledgeNodeIds: canonicalNodeIds(
             resolveProblemKnowledgeNodeIds(pdoc, `problem ${pdoc.docId}`),
             `problem ${pdoc.docId} knowledgeNodeIds`,
@@ -482,22 +435,16 @@ class TaggerProblemsHandler extends TaggerApiHandler {
         const hasMore = rawDocs.length > paging.limit;
         const pageDocs = hasMore ? rawDocs.slice(0, paging.limit) : rawDocs;
         const problems: any[] = [];
-        const hiddenPrivateForMap = createHiddenPrivateNodeReader(taggerActorFromUser(this.user));
         for (let i = 0; i < pageDocs.length; i += 1) {
             const p = pageDocs[i];
             const canonical = canonicalProblemFields(p);
-            const hiddenPrivate = canonical.knowledgeNodeIds.length
-                ? await hiddenPrivateForMap(canonical.knowledgeMapId)
-                : new Set<string>();
             problems.push({
                 docId: p.docId,
                 pid: p.pid || '',
                 title: p.title || '',
                 tag: Array.isArray(p.tag) ? p.tag : [],
                 knowledgeMapId: canonical.knowledgeMapId,
-                knowledgeNodeIds: hiddenPrivate.size
-                    ? canonical.knowledgeNodeIds.filter((id) => !hiddenPrivate.has(id))
-                    : canonical.knowledgeNodeIds,
+                knowledgeNodeIds: canonical.knowledgeNodeIds,
             });
             if ((i + 1) % PROBLEMS_YIELD_BATCH === 0) await yieldToEventLoop();
         }
@@ -594,14 +541,10 @@ class TaggerAuditHandler extends TaggerApiHandler {
         const hasMore = rawDocs.length > paging.limit;
         const pageDocs = hasMore ? rawDocs.slice(0, paging.limit) : rawDocs;
         const problems: any[] = [];
-        const hiddenPrivateForMap = createHiddenPrivateNodeReader(taggerActorFromUser(this.user));
         for (let i = 0; i < pageDocs.length; i += 1) {
             const p = pageDocs[i];
             const c = auditConfig(p.config);
             const canonical = canonicalProblemFields(p);
-            const hiddenPrivate = canonical.knowledgeNodeIds.length
-                ? await hiddenPrivateForMap(canonical.knowledgeMapId)
-                : new Set<string>();
             problems.push({
                 docId: p.docId,
                 pid: p.pid || '',
@@ -615,9 +558,7 @@ class TaggerAuditHandler extends TaggerApiHandler {
                 configOk: c.ok,
                 scoreSum: c.scoreSum,
                 knowledgeMapId: canonical.knowledgeMapId,
-                knowledgeNodeIds: hiddenPrivate.size
-                    ? canonical.knowledgeNodeIds.filter((id) => !hiddenPrivate.has(id))
-                    : canonical.knowledgeNodeIds,
+                knowledgeNodeIds: canonical.knowledgeNodeIds,
             });
             if ((i + 1) % AUDIT_YAML_YIELD_BATCH === 0) await yieldToEventLoop();
         }
@@ -691,10 +632,6 @@ class TaggerProblemContextHandler extends TaggerApiHandler {
             return;
         }
         const canonical = canonicalProblemFields(pdoc);
-        const hiddenPrivateForMap = createHiddenPrivateNodeReader(taggerActorFromUser(this.user));
-        const hiddenPrivate = canonical.knowledgeNodeIds.length
-            ? await hiddenPrivateForMap(canonical.knowledgeMapId)
-            : new Set<string>();
         this.response.body = {
             domainId,
             problem: {
@@ -704,9 +641,7 @@ class TaggerProblemContextHandler extends TaggerApiHandler {
                 tag: Array.isArray(pdoc.tag) ? pdoc.tag : [],
                 content: pdoc.content,
                 knowledgeMapId: canonical.knowledgeMapId,
-                knowledgeNodeIds: hiddenPrivate.size
-                    ? canonical.knowledgeNodeIds.filter((id) => !hiddenPrivate.has(id))
-                    : canonical.knowledgeNodeIds,
+                knowledgeNodeIds: canonical.knowledgeNodeIds,
             },
         };
     }
@@ -730,9 +665,9 @@ class TaggerApplyHandler extends TaggerApiHandler {
         const expectedTags: Array<string[] | undefined> = [];
         const canonicalEdits: Array<
             | {
-                  knowledgeMapId: string;
+                  knowledgeMapId?: string;
                   knowledgeNodeIds: string[];
-                  expectedKnowledgeMapId: string;
+                  expectedKnowledgeMapId?: string;
                   expectedKnowledgeNodeIds: string[];
               }
             | undefined
@@ -761,14 +696,19 @@ class TaggerApplyHandler extends TaggerApiHandler {
                     return;
                 }
             }
-            const canonicalFields = ['knowledgeMapId', 'knowledgeNodeIds', 'expectedKnowledgeMapId', 'expectedKnowledgeNodeIds'];
-            const canonicalCount = canonicalFields.filter((field) => Object.hasOwn(item, field)).length;
-            if (canonicalCount === 0) {
+            const hasAnyCanonical = ['knowledgeMapId', 'knowledgeNodeIds', 'expectedKnowledgeMapId', 'expectedKnowledgeNodeIds'].some((field) =>
+                Object.hasOwn(item, field),
+            );
+            if (!hasAnyCanonical) {
                 canonicalEdits.push(undefined);
                 continue;
             }
+            const hasNodesPair = Object.hasOwn(item, 'knowledgeNodeIds') && Object.hasOwn(item, 'expectedKnowledgeNodeIds');
+            const hasMapId = Object.hasOwn(item, 'knowledgeMapId') && item.knowledgeMapId !== '' && item.knowledgeMapId !== undefined;
+            const hasExpectedMapId =
+                Object.hasOwn(item, 'expectedKnowledgeMapId') && item.expectedKnowledgeMapId !== '' && item.expectedKnowledgeMapId !== undefined;
             if (
-                canonicalCount !== canonicalFields.length ||
+                !hasNodesPair ||
                 expectedTags[index] === undefined ||
                 Object.hasOwn(item, 'tag') ||
                 Object.hasOwn(item, 'title')
@@ -779,9 +719,11 @@ class TaggerApplyHandler extends TaggerApiHandler {
             }
             try {
                 canonicalEdits.push({
-                    knowledgeMapId: canonicalObjectId(item.knowledgeMapId, 'knowledgeMapId'),
-                    knowledgeNodeIds: canonicalNodeIds(item.knowledgeNodeIds, 'knowledgeNodeIds', true),
-                    expectedKnowledgeMapId: canonicalObjectId(item.expectedKnowledgeMapId, 'expectedKnowledgeMapId'),
+                    ...(hasMapId ? { knowledgeMapId: canonicalObjectId(item.knowledgeMapId, 'knowledgeMapId') } : {}),
+                    knowledgeNodeIds: canonicalNodeIds(item.knowledgeNodeIds, 'knowledgeNodeIds', false),
+                    ...(hasExpectedMapId
+                        ? { expectedKnowledgeMapId: canonicalObjectId(item.expectedKnowledgeMapId, 'expectedKnowledgeMapId') }
+                        : {}),
                     expectedKnowledgeNodeIds: canonicalNodeIds(item.expectedKnowledgeNodeIds, 'expectedKnowledgeNodeIds', false),
                 });
             } catch {
@@ -818,7 +760,6 @@ class TaggerApplyHandler extends TaggerApiHandler {
             for (const doc of docs) docsById.set(doc.docId, doc);
         }
         const staleDocIds = new Set<number>();
-        const hiddenPrivateForMap = createHiddenPrivateNodeReader(taggerActorFromUser(this.user));
         const processItems = async () => {
             for (let index = 0; index < items.length; index++) {
                 const item = items[index];
@@ -863,19 +804,16 @@ class TaggerApplyHandler extends TaggerApiHandler {
                     }
                     if (canonicalEdit) {
                         const currentCanonical = canonicalProblemFields(old);
-                        const hiddenPrivate = currentCanonical.knowledgeNodeIds.length
-                            ? await hiddenPrivateForMap(currentCanonical.knowledgeMapId)
-                            : new Set<string>();
-                        const visibleCurrentNodeIds = hiddenPrivate.size
-                            ? currentCanonical.knowledgeNodeIds.filter((id) => !hiddenPrivate.has(id))
-                            : currentCanonical.knowledgeNodeIds;
                         if (
-                            currentCanonical.knowledgeMapId !== canonicalEdit.expectedKnowledgeMapId ||
-                            !sameStrings(visibleCurrentNodeIds, canonicalEdit.expectedKnowledgeNodeIds)
+                            (canonicalEdit.expectedKnowledgeMapId !== undefined &&
+                                currentCanonical.knowledgeMapId !== canonicalEdit.expectedKnowledgeMapId) ||
+                            !sameStrings(currentCanonical.knowledgeNodeIds, canonicalEdit.expectedKnowledgeNodeIds)
                         ) {
                             results.push({ docId, ok: false, error: 'canonical_conflict' });
                             continue;
                         }
+                        const requiresPublishedPublicNode = old.hidden !== true || isProblemInSchoolBankDoc(old);
+                        const allowEmpty = !requiresPublishedPublicNode && old.authoringMode !== 'managed';
                         const preview = await problem.previewProgrammingTagNormalization({
                             domainId,
                             docId,
@@ -884,15 +822,17 @@ class TaggerApplyHandler extends TaggerApiHandler {
                             currentTags,
                             currentKnowledgeMapId: old.knowledgeMapId,
                             currentKnowledgeNodeIds: currentCanonical.knowledgeNodeIds,
-                            targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
+                            ...(canonicalEdit.knowledgeMapId ? { targetKnowledgeMapId: canonicalEdit.knowledgeMapId } : {}),
                             selectedNodeIds: canonicalEdit.knowledgeNodeIds,
                             actor: this.user as any,
+                            allowEmpty,
+                            requirePublished: requiresPublishedPublicNode,
                         });
                         const applied = await problem.applyProgrammingTagNormalization({
                             domainId,
                             pid: docId,
                             user: this.user as any,
-                            targetKnowledgeMapId: canonicalEdit.knowledgeMapId,
+                            ...(canonicalEdit.knowledgeMapId ? { targetKnowledgeMapId: canonicalEdit.knowledgeMapId } : {}),
                             selectedNodeIds: canonicalEdit.knowledgeNodeIds,
                             previewFingerprint: preview.fingerprint,
                         });
@@ -903,7 +843,7 @@ class TaggerApplyHandler extends TaggerApiHandler {
                             before: { tag: currentTags, ...currentCanonical },
                             after: {
                                 tag: applied.preview.nextTags,
-                                knowledgeMapId: String(applied.preview.knowledgeMapId),
+                                knowledgeMapId: applied.preview.knowledgeMapId ? String(applied.preview.knowledgeMapId) : '',
                                 knowledgeNodeIds: applied.preview.selectedNodeIds.map(String),
                             },
                         });
@@ -943,6 +883,10 @@ class TaggerApplyHandler extends TaggerApiHandler {
                     }
                     results.push({ docId, ok: true });
                 } catch (e: any) {
+                    if (isPublicMindmapNodeRequiredError(e)) {
+                        results.push({ docId, ok: false, error: 'PUBLIC_MINDMAP_NODE_REQUIRED' });
+                        continue;
+                    }
                     if (e instanceof ProblemTagConflictError) {
                         results.push({ docId, ok: false, error: canonicalEdit ? 'canonical_conflict' : 'tag_conflict' });
                         continue;

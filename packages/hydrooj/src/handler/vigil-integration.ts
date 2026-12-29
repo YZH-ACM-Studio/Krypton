@@ -2396,6 +2396,10 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
         }
         verified = result;
         const { ojDomainId: domainId, ojContestId: contestId, ojUserId: uid } = result;
+        const targetUser = await UserModel.getById(domainId, uid);
+        if (targetUser && ((targetUser as any).isVirtual === true || (targetUser as any)._udoc?.isVirtual === true)) {
+            return entryFailure(403, 'virtual_account_forbidden', '不允许使用虚拟账号登录', '虚拟账号不可登录考试客户端。');
+        }
         const redirect = examModeSelectorUrl(handler, domainId);
 
         if (!contestId) {

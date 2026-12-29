@@ -141,7 +141,10 @@ function levelForRank(rank: number, count: number, levels: readonly number[]): n
 
 export async function calcLevel(domainId: string, report: Report) {
     const coll = db.collection('domain.user');
-    const filter = { join: true, rp: { $gt: 0 }, uid: { $nin: [0, 1, SUPERADMIN_UID], $gt: -1000 } };
+    const virtualModel = (global as any).Hydro?.model?.virtualAccount;
+    const virtualUids: number[] =
+        typeof virtualModel?.listVirtualAccountUids === 'function' ? await virtualModel.listVirtualAccountUids() : [];
+    const filter = { join: true, rp: { $gt: 0 }, uid: { $nin: [0, 1, SUPERADMIN_UID, ...virtualUids], $gt: -1000 } };
     const ducur = domain
         .getMultiUserInDomain(domainId, filter)
         .project<{ _id: ObjectId; rp: number }>({ rp: 1 })
@@ -219,7 +222,7 @@ async function runInDomain(domainId: string, report: Report) {
             let allowed = eligibility.get(uid);
             if (allowed === undefined) {
                 const udoc = await UserModel.getById(domainId, uid);
-                allowed = Boolean(udoc?.hasPriv(PRIV.PRIV_USER_PROFILE));
+                allowed = Boolean(udoc?.hasPriv(PRIV.PRIV_USER_PROFILE) && !udoc.isVirtual && udoc._udoc?.isVirtual !== true);
                 eligibility.set(uid, allowed);
             }
             if (!allowed) continue;

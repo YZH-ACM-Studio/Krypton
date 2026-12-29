@@ -245,6 +245,8 @@ PERM.PERM_TEACHER = (
 export const PRIV = {
     PRIV_NONE: 0,
     PRIV_MOD_BADGE: 1 << 25,
+    /** Manage all global public knowledge mindmaps (/admin/mindmap). */
+    PRIV_MANAGE_PUBLIC_MINDMAP: 1 << 26,
     PRIV_EDIT_SYSTEM: 1 << 0, // renamed from PRIV_SET_PRIV
     PRIV_SET_PERM: 1 << 1,
     PRIV_USER_PROFILE: 1 << 2,
@@ -270,5 +272,30 @@ export const PRIV = {
     PRIV_DEFAULT: 0,
     PRIV_NEVER: 1 << 20,
 };
+
+export const PRIV_DESCRIPTIONS: Readonly<Record<string, { zh: string; en: string }>> = Object.freeze({
+    PRIV_EDIT_SYSTEM: { zh: '系统管理', en: 'Edit system settings and manage site administration' },
+    PRIV_SET_PERM: { zh: '配置域权限', en: 'Configure domain permissions' },
+    PRIV_USER_PROFILE: { zh: '用户登录与资料', en: 'Sign in and use user profile' },
+    PRIV_REGISTER_USER: { zh: '注册新用户', en: 'Register new users' },
+    PRIV_READ_PROBLEM_DATA: { zh: '读取题目数据', en: 'Read problem testdata' },
+    PRIV_READ_RECORD_CODE: { zh: '查看评测代码', en: 'Read submission code' },
+    PRIV_VIEW_HIDDEN_RECORD: { zh: '查看隐藏评测', en: 'View hidden records' },
+    PRIV_JUDGE: { zh: '评测机权限', en: 'Judge daemon privilege' },
+    PRIV_CREATE_DOMAIN: { zh: '创建域', en: 'Create domains' },
+    PRIV_VIEW_ALL_DOMAIN: { zh: '查看全部域', en: 'View all domains' },
+    PRIV_MANAGE_ALL_DOMAIN: { zh: '管理全部域', en: 'Manage all domains' },
+    PRIV_REJUDGE: { zh: '全局重测', en: 'Rejudge submissions globally' },
+    PRIV_VIEW_USER_SECRET: { zh: '查看用户隐私', en: 'View user secrets' },
+    PRIV_VIEW_JUDGE_STATISTICS: { zh: '查看评测统计', en: 'View judge statistics' },
+    PRIV_CREATE_FILE: { zh: '上传文件', en: 'Create uploaded files' },
+    PRIV_UNLIMITED_QUOTA: { zh: '无限文件配额', en: 'Unlimited file quota' },
+    PRIV_DELETE_FILE: { zh: '删除文件', en: 'Delete uploaded files' },
+    PRIV_UNLIMITED_ACCESS: { zh: '免限流访问', en: 'Unlimited rate access' },
+    PRIV_VIEW_SYSTEM_NOTIFICATION: { zh: '查看系统通知', en: 'View system notifications' },
+    PRIV_SEND_MESSAGE: { zh: '发送私信', en: 'Send private messages' },
+    PRIV_MOD_BADGE: { zh: '管理徽章', en: 'Manage badges' },
+    PRIV_MANAGE_PUBLIC_MINDMAP: { zh: '管理公共知识导图', en: 'Manage public knowledge mindmaps' },
+});
 
 PRIV.PRIV_DEFAULT = PRIV.PRIV_USER_PROFILE + PRIV.PRIV_CREATE_FILE + PRIV.PRIV_SEND_MESSAGE;

@@ -73,7 +73,6 @@ function makeNode(id: string, parentId: string | null, order: number): MindmapNo
     parentId,
     topic,
     tags: [],
-    problemIds: [],
     order,
     createdAt: VERSION,
     updatedAt: VERSION,

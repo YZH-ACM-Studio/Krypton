@@ -194,7 +194,11 @@ export async function resolveAuthToken(handler: Handler): Promise<ResolvedAuthTo
             logger.warn('bound user %s not found for token %s', String(doc.uid), doc.display);
             throw new AuthTokenRejectedError();
         }
-        // A banned / deactivated account (priv cleared) must not stay usable via a token.
+        // Virtual accounts and banned / deactivated accounts must never authenticate via API tokens.
+        if (base.isVirtual === true || base._udoc?.isVirtual === true) {
+            logger.warn('bound user %s is virtual (token %s)', String(doc.uid), doc.display);
+            throw new AuthTokenRejectedError();
+        }
         if (!base.hasPriv(PRIV.PRIV_USER_PROFILE)) {
             logger.warn('bound user %s banned/deactivated (token %s)', String(doc.uid), doc.display);
             throw new AuthTokenRejectedError();

@@ -130,14 +130,73 @@ function makeBootstrap(): KryptonBootstrap {
 }
 
 let postedBodies: string[] = [];
+let capturedBankUrls: URL[] = [];
+let capturedTreeUrls: URL[] = [];
+let dualTreeByVirtualOwner: ((virtualOwnerUid: string | null) => Record<string, unknown>) | null = null;
 
 beforeEach(() => {
   postedBodies = [];
+  capturedBankUrls = [];
+  capturedTreeUrls = [];
+  dualTreeByVirtualOwner = null;
   window.history.replaceState(null, '', `/teach/practice/${PRACTICE_ID}/compose?stage=1`);
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url, 'http://krypton.local');
     const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.pathname === '/api/virtual-accounts') {
+      return new Response(JSON.stringify({
+        items: [
+          { uid: 9001, uname: '算法课程组', bio: '', active: true },
+          { uid: 9002, uname: '数据结构教研组', bio: '', active: true },
+        ],
+        canManage: false,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (method === 'GET' && url.pathname === '/teach-api/knowledge-tree') {
+      capturedTreeUrls.push(url);
+      if (dualTreeByVirtualOwner) {
+        return new Response(JSON.stringify(dualTreeByVirtualOwner(url.searchParams.get('virtualOwnerUid'))), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({
+        publicMaps: [
+          {
+            kind: 'public',
+            id: 'pub-map-1',
+            mapId: 'pub-map-1',
+            rootNodeId: 'pub-root',
+            title: '公共算法导图',
+            publicVisibility: 'public',
+            ownerUid: 9001,
+            total: 2,
+            nodes: [{ id: 'pub-graph', title: '图论', count: 2, children: [] }],
+          },
+        ],
+        myMaps: [
+          {
+            kind: 'teacher',
+            id: 'my-map-1',
+            mapId: 'my-map-1',
+            rootNodeId: 'my-root',
+            title: '张老师的专项训练图',
+            domainId: 'system',
+            ownerUid: 4,
+            sourcePublicMapId: null,
+            sourcePublicMapSyncedAt: null,
+            total: 1,
+            nodes: [{ id: 'my-dp', title: '动规冲刺', count: 1, children: [] }],
+          },
+        ],
+        virtualAccounts: [
+          { uid: 9001, uname: '算法课程组', bio: '', active: true },
+          { uid: 9002, uname: '数据结构教研组', bio: '', active: true },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     if (method === 'GET' && url.pathname === '/teach-api/bank') {
+      capturedBankUrls.push(url);
       const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
       const matched = q
         ? BANK_POOL.filter((item) => item.pid.toLowerCase().includes(q) || item.title.toLowerCase().includes(q) || String(item.docId) === q)
@@ -258,5 +317,133 @@ describe('practice unified compose workspace', () => {
     // Undo restores stage 3
     await user.click(screen.getByRole('button', { name: '撤销' }));
     expect(within(outline).getByText('阶段 3')).toBeInTheDocument();
+  });
+
+  it('supports dual-track 公共导图/我的导图 tabs, omits virtualOwnerUid on teacher track, and does not refetch knowledge-tree on track toggle', async () => {
+    const user = userEvent.setup();
+    renderPracticeCompose();
+
+    const bank = screen.getByRole('region', { name: '题库' });
+    await within(bank).findByText('2026 模拟新题甲');
+
+    // Switch to 知识点 mode -> shows 公共导图 & 我的导图 tabs
+    await user.click(within(bank).getByRole('tab', { name: '知识点' }));
+    expect(await within(bank).findByRole('tab', { name: '公共导图' })).toHaveAttribute('aria-selected', 'true');
+    expect(within(bank).getByRole('tab', { name: '我的导图' })).toBeInTheDocument();
+    expect(await within(bank).findByRole('button', { name: '图论' })).toBeInTheDocument();
+    const treeCountAfterEnter = capturedTreeUrls.length;
+
+    // Switch to 我的导图 without virtualOwnerUid -> must not trigger another knowledge-tree fetch
+    await user.click(within(bank).getByRole('tab', { name: '我的导图' }));
+    await user.click(await within(bank).findByRole('button', { name: '动规冲刺' }));
+    await within(bank).findByText('2026 模拟新题甲');
+    expect(capturedTreeUrls).toHaveLength(treeCountAfterEnter);
+    expect(within(bank).queryByRole('combobox', { name: '归属虚拟账号' })).toBeNull();
+
+    // Verify all teacher-track filters are wired and virtualOwnerUid is omitted
+    await user.click(within(bank).getByRole('tab', { name: '学校' }));
+    await user.click(within(bank).getByRole('combobox', { name: '题型筛选' }));
+    await user.click(screen.getByRole('option', { name: '单选题' }));
+    await user.click(within(bank).getByRole('combobox', { name: '难度筛选' }));
+    await user.click(screen.getByRole('option', { name: /普及\/提高/ }));
+    await user.type(within(bank).getByRole('searchbox', { name: '搜题号、标题或标签' }), 'G201');
+
+    await waitFor(() => {
+      const latest = capturedBankUrls[capturedBankUrls.length - 1];
+      expect(latest).toBeDefined();
+      expect(latest?.searchParams.get('knowledgeSource')).toBe('teacher');
+      expect(latest?.searchParams.get('knowledgeMapId')).toBe('my-map-1');
+      expect(latest?.searchParams.get('knowledgeNodeId')).toBe('my-dp');
+      expect(latest?.searchParams.get('source')).toBe('school');
+      expect(latest?.searchParams.get('kind')).toBe('single');
+      expect(latest?.searchParams.get('difficulty')).toBe('3');
+      expect(latest?.searchParams.get('virtualOwnerUid')).toBeNull();
+      expect(latest?.searchParams.get('q')).toBe('G201');
+    });
+  });
+
+  it('resets nodeId when switching virtualOwnerUid across disjoint public maps and clears virtualOwnerUid when switching to 我的导图', async () => {
+    dualTreeByVirtualOwner = (virtualOwnerUid) => ({
+      publicMaps:
+        virtualOwnerUid === '9002'
+          ? [
+              {
+                kind: 'public',
+                id: 'pub-map-2',
+                mapId: 'pub-map-2',
+                rootNodeId: 'pub-root-2',
+                title: '数据结构导图',
+                publicVisibility: 'public',
+                ownerUid: 9002,
+                total: 2,
+                nodes: [{ id: 'pub-tree', title: '二叉树', count: 2, children: [] }],
+              },
+            ]
+          : [
+              {
+                kind: 'public',
+                id: 'pub-map-1',
+                mapId: 'pub-map-1',
+                rootNodeId: 'pub-root-1',
+                title: '公共算法导图',
+                publicVisibility: 'public',
+                ownerUid: 9001,
+                total: 2,
+                nodes: [{ id: 'pub-graph', title: '图论', count: 2, children: [] }],
+              },
+            ],
+      myMaps: [
+        {
+          kind: 'teacher',
+          id: 'my-map-1',
+          mapId: 'my-map-1',
+          rootNodeId: 'my-root',
+          title: '张老师的专项训练图',
+          domainId: 'system',
+          ownerUid: 4,
+          sourcePublicMapId: null,
+          sourcePublicMapSyncedAt: null,
+          total: 1,
+          nodes: [{ id: 'my-dp', title: '动规冲刺', count: 1, children: [] }],
+        },
+      ],
+      virtualAccounts: [
+        { uid: 9001, uname: '算法课程组', bio: '', active: true },
+        { uid: 9002, uname: '数据结构教研组', bio: '', active: true },
+      ],
+    });
+
+    const user = userEvent.setup();
+    renderPracticeCompose();
+
+    const bank = screen.getByRole('region', { name: '题库' });
+    await within(bank).findByText('2026 模拟新题甲');
+
+    // Enter 知识点 -> 公共导图 -> select 虚拟账号 A (9001) -> open pub-graph
+    await user.click(within(bank).getByRole('tab', { name: '知识点' }));
+    await user.click(await within(bank).findByRole('button', { name: '图论' }));
+    await within(bank).findByText('2026 模拟新题甲');
+
+    // Switch virtualOwnerUid from A to B (whose map pub-map-2 does not contain pub-graph)
+    await user.click(within(bank).getByRole('combobox', { name: '归属虚拟账号' }));
+    await user.click(screen.getByRole('option', { name: '数据结构教研组' }));
+
+    // Must immediately reset nodeId and show pub-map-2's tree (二叉树) without ever requesting pub-map-2 + pub-graph
+    expect(await within(bank).findByRole('button', { name: '二叉树' })).toBeInTheDocument();
+    const badCrossMapCall = capturedBankUrls.some(
+      (u) => u.searchParams.get('knowledgeMapId') === 'pub-map-2' && u.searchParams.get('knowledgeNodeId') === 'pub-graph',
+    );
+    expect(badCrossMapCall).toBe(false);
+
+    // Switch from 公共导图 (with virtualOwnerUid=9002 active) to 我的导图 -> resets virtualOwnerUid and omits it from /teach-api/bank
+    await user.click(within(bank).getByRole('tab', { name: '我的导图' }));
+    await user.click(await within(bank).findByRole('button', { name: '动规冲刺' }));
+    await waitFor(() => {
+      const latest = capturedBankUrls[capturedBankUrls.length - 1];
+      expect(latest?.searchParams.get('knowledgeSource')).toBe('teacher');
+      expect(latest?.searchParams.get('knowledgeMapId')).toBe('my-map-1');
+      expect(latest?.searchParams.get('knowledgeNodeId')).toBe('my-dp');
+      expect(latest?.searchParams.get('virtualOwnerUid')).toBeNull();
+    });
   });
 });

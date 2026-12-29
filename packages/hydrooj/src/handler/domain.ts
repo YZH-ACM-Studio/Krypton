@@ -39,6 +39,32 @@ import { Handler, Mutation, param, post, Query, requireSudo, Types } from '../se
 
 const logger = new Logger('domain-permission');
 
+function isVirtualUser(udoc: unknown): boolean {
+    if (!udoc || typeof udoc !== 'object') return false;
+    const candidate = udoc as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return candidate.isVirtual === true || candidate._udoc?.isVirtual === true;
+}
+
+async function assertNoVirtualDomainTargets(domainId: string, uids: readonly number[]): Promise<void> {
+    const ids = [...new Set(uids)].filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length) return;
+    if (typeof user.coll?.findOne === 'function') {
+        const virtual = await user.coll.findOne({ _id: { $in: ids }, isVirtual: true }, { projection: { _id: 1 } });
+        if (virtual) {
+            throw new ForbiddenError(localizedErrorText`虚拟账号不可参与域成员或用户组操作`);
+        }
+        return;
+    }
+    if (typeof user.getList === 'function') {
+        const udict = await user.getList(domainId, ids);
+        for (const id of ids) {
+            if (isVirtualUser(udict[id])) {
+                throw new ForbiddenError(localizedErrorText`虚拟账号不可参与域成员或用户组操作`);
+            }
+        }
+    }
+}
+
 class ManageHandler extends Handler {
     async prepare({ domainId }) {
         const authoritativeDomainId = resolveCurrentDomainId(domainId, this.domain?._id);
@@ -204,6 +230,7 @@ class DomainUserHandler extends ManageHandler {
     @param('join', Types.Boolean)
     async postSetUsers(domainId: string, uid: number[], role: string, join = false) {
         if (join && !system.get('server.allowInvite')) this.checkPriv(PRIV.PRIV_MANAGE_ALL_DOMAIN);
+        await assertNoVirtualDomainTargets(domainId, uid);
         await Promise.all([domain.setUserRole(domainId, uid, role), oplog.log(this, 'domain.setRole', { uid, role, join })]);
         if (join) await domain.setJoin(domainId, uid, true);
         this.back();
@@ -212,6 +239,7 @@ class DomainUserHandler extends ManageHandler {
     @requireSudo
     @param('uids', Types.NumericArray)
     async postKick({ domainId }, uids: number[]) {
+        await assertNoVirtualDomainTargets(domainId, uids);
         const original = await domain.getMultiUserInDomain(domainId, { uid: { $in: uids } }).toArray();
         const needUpdate = uids.filter((uid) => original.find((i) => i.uid === uid)?.join);
         if (!needUpdate.length) return;
@@ -412,6 +440,7 @@ class DomainUserGroupHandler extends ManageHandler {
     @param('name', Types.Name)
     @param('uids', Types.NumericArray)
     async postUpdate(domainId: string, name: string, uids: number[]) {
+        await assertNoVirtualDomainTargets(domainId, uids);
         await user.updateGroup(domainId, name, uids);
         this.back();
     }
@@ -529,6 +558,7 @@ export const DomainApi = {
         async (ctx, args) => {
             if (!ctx.user.hasPerm(PERM.PERM_EDIT_DOMAIN)) throw new PermissionError(PERM.PERM_EDIT_DOMAIN);
             if (args.uids?.length) {
+                await assertNoVirtualDomainTargets(ctx.domain._id, args.uids);
                 const res = await user.updateGroup(ctx.domain._id, args.name, args.uids);
                 return res.upsertedCount > 0;
             }

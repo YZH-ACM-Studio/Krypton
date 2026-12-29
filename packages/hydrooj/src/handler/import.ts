@@ -17,11 +17,10 @@ export class ProblemImportHydroHandler extends Handler {
     }
 
     @param('keepUser', Types.Boolean)
-    @param('knowledgeMapId', Types.String)
-    async post(domainId: string, keepUser: boolean, knowledgeMapId: string) {
+    async post(domainId: string, keepUser: boolean) {
         if (!problem.canImportProblems(this.user)) throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
         if (keepUser && !problem.canAssignManagedAuthor(this.user)) throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
-        const allowedFields = new Set(['keepUser', 'knowledgeMapId']);
+        const allowedFields = new Set(['keepUser']);
         const unknownFields = Object.keys(this.request.body || {}).filter((field) => !allowedFields.has(field));
         if (unknownFields.length) throw new ValidationError('fields', null, localizedErrorText`题目导入不接受字段：${unknownFields.join(', ')}`);
         if (!this.request.files.file) throw new ValidationError('file');
@@ -31,7 +30,6 @@ export class ProblemImportHydroHandler extends Handler {
                 keepOriginalAuthor: keepUser,
                 progress: this.progress.bind(this),
                 delSource: true,
-                knowledgeMapId,
             })
             .catch(async (e) => {
                 await MessageModel.send(1, this.user._id, `Import failed: ${e.message}\n${e.stack}`);

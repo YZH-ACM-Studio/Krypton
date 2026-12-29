@@ -4,6 +4,8 @@ import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
 import type { LocalizedErrorText } from '../error';
+import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
+import { assertProblemHasPublishedPublicMindmapNode, readProblemSchoolBank } from '../lib/teach-fields';
 import type { ProblemDoc } from './problem';
 import { isCanonicalManagedSourceTag } from './managed-problem-source';
 
@@ -61,13 +63,18 @@ function deny(
 }
 
 /**
- * Enforce immutable problem kind and the knowledge-node/tag pair at every
- * ProblemDoc metadata boundary. Returns true when a later hook must preserve
- * the validated pair.
+ * Enforce immutable problem kind, multi-public-map knowledge-node/tag derivation,
+ * private-authoring empty-node relaxation, publish hard gate, and reverse-removal
+ * protection at every ProblemDoc metadata boundary.
  */
 export async function canonicalizeStructuredKnowledgePatch(
     current: Pick<ProblemDoc, 'problemKind'> &
-        Partial<Pick<ProblemDoc, 'authoringMode' | 'codeEvaluationStatus' | 'knowledgeMapId' | 'knowledgeNodeIds' | 'tag'>>,
+        Partial<
+            Pick<
+                ProblemDoc,
+                'pid' | 'authoringMode' | 'codeEvaluationStatus' | 'knowledgeMapId' | 'knowledgeNodeIds' | 'managedAuthoring' | 'tag' | 'hidden' | 'schoolBank'
+            >
+        >,
     $set: Partial<ProblemDoc>,
     $unset: Record<string, unknown>,
     context: StructuredProblemMutationContext,
@@ -105,48 +112,63 @@ export async function canonicalizeStructuredKnowledgePatch(
         );
     }
 
+    const effectiveHidden = Object.hasOwn($set, 'hidden') ? $set.hidden : Object.hasOwn($unset, 'hidden') ? false : current.hidden;
+    const effectiveSchoolBankRaw = Object.hasOwn($set, 'schoolBank')
+        ? $set.schoolBank
+        : Object.hasOwn($unset, 'schoolBank')
+          ? undefined
+          : current.schoolBank;
+    const effectiveInSchoolBank = readProblemSchoolBank(effectiveSchoolBankRaw) !== null;
+    const requiresPublishedPublicNode = effectiveHidden !== true || effectiveInSchoolBank;
+
     const problemKind = current.problemKind === undefined ? 'programming' : parseProblemKind(current.problemKind);
     const managedProgramming = problemKind === 'programming' && current.authoringMode === 'managed';
-    const convertedProgramming = problemKind === 'programming' && current.authoringMode !== 'managed' && Object.hasOwn(current, 'knowledgeMapId');
-    const startsProgrammingConversion =
+    const convertedProgramming =
         problemKind === 'programming' &&
         current.authoringMode !== 'managed' &&
-        Object.hasOwn($set, 'knowledgeMapId') &&
-        Object.hasOwn($set, 'knowledgeNodeIds');
+        (Object.hasOwn(current, 'knowledgeMapId') || Array.isArray(current.knowledgeNodeIds));
+    const startsProgrammingConversion =
+        problemKind === 'programming' && current.authoringMode !== 'managed' && Object.hasOwn($set, 'knowledgeNodeIds');
+
+    const setsTag = Object.hasOwn($set, 'tag');
+    const setsKnowledge = Object.hasOwn($set, 'knowledgeNodeIds');
+    const unsetsTag = Object.hasOwn($unset, 'tag');
+    const unsetsKnowledge = Object.hasOwn($unset, 'knowledgeNodeIds');
+    const touchesKnowledgePair = setsTag || setsKnowledge || unsetsTag || unsetsKnowledge;
+
     if (!DEDICATED_STRUCTURED_PROBLEM_KINDS.has(problemKind) && !managedProgramming && !convertedProgramming && !startsProgrammingConversion) {
+        if (requiresPublishedPublicNode && (Object.hasOwn($set, 'hidden') || Object.hasOwn($unset, 'hidden') || setsKnowledge || unsetsKnowledge)) {
+            const effectiveIds = setsKnowledge
+                ? $set.knowledgeNodeIds
+                : resolveProblemKnowledgeNodeIds(current, `problem ${context.domainId}/${context.pid}`);
+            await assertProblemHasPublishedPublicMindmapNode(effectiveIds, {
+                docId: context.pid,
+                pid: current.pid,
+            });
+        }
         return false;
     }
 
-    const setsTag = Object.hasOwn($set, 'tag');
-    const setsMap = Object.hasOwn($set, 'knowledgeMapId');
-    const setsKnowledge = Object.hasOwn($set, 'knowledgeNodeIds');
-    const unsetsTag = Object.hasOwn($unset, 'tag');
-    const unsetsMap = Object.hasOwn($unset, 'knowledgeMapId');
-    const unsetsKnowledge = Object.hasOwn($unset, 'knowledgeNodeIds');
-    const touchesKnowledgePair = setsTag || setsMap || setsKnowledge || unsetsTag || unsetsMap || unsetsKnowledge;
-    if (!touchesKnowledgePair && !options.requireKnowledgePair) return false;
-
-    if (!setsTag || !setsMap || !setsKnowledge || unsetsTag || unsetsMap || unsetsKnowledge) {
-        deny(
-            context,
-            problemKind,
-            stage,
-            fields.filter((field) => ['tag', 'knowledgeMapId', 'knowledgeNodeIds'].includes(canonicalRoot(field) || '')),
-            'incomplete-knowledge-pair',
-            'knowledgeNodeIds',
-            localizedErrorText`结构化题所属导图、节点与标签必须一起派生保存`,
-        );
+    if (!touchesKnowledgePair && !options.requireKnowledgePair) {
+        if (requiresPublishedPublicNode && (Object.hasOwn($set, 'hidden') || Object.hasOwn($unset, 'hidden'))) {
+            const existingIds = resolveProblemKnowledgeNodeIds(current, `problem ${context.domainId}/${context.pid}`);
+            await assertProblemHasPublishedPublicMindmapNode(existingIds, {
+                docId: context.pid,
+                pid: current.pid,
+            });
+        }
+        return false;
     }
 
-    if (current.knowledgeMapId && String(current.knowledgeMapId) !== String($set.knowledgeMapId) && options.allowMapChange !== true) {
+    if (!setsTag || !setsKnowledge || unsetsTag || unsetsKnowledge) {
         deny(
             context,
             problemKind,
             stage,
-            ['knowledgeMapId'],
-            'implicit-map-change',
-            'knowledgeMapId',
-            localizedErrorText`更换所属导图必须单独预览并确认`,
+            fields.filter((field) => ['tag', 'knowledgeNodeIds'].includes(canonicalRoot(field) || '')),
+            'incomplete-knowledge-pair',
+            'knowledgeNodeIds',
+            localizedErrorText`结构化题知识节点与标签必须一起派生保存`,
         );
     }
 
@@ -154,31 +176,36 @@ export async function canonicalizeStructuredKnowledgePatch(
         require('./managed-problem-authoring') as {
             materializeKnowledgeMindmapTags(
                 input: unknown,
-                options: { knowledgeMapId: unknown; requireMap: true; requirePublicMap: true },
-            ): Promise<{ mapId: ObjectId; nodeIds: ObjectId[]; tags: string[] }>;
+                options: { required: false; requirePublished?: boolean; field: 'knowledgeNodeIds' },
+            ): Promise<{ mapId?: ObjectId; mapIds: ObjectId[]; nodeIds: ObjectId[]; tags: string[] }>;
         }
     ).materializeKnowledgeMindmapTags($set.knowledgeNodeIds, {
-        knowledgeMapId: $set.knowledgeMapId,
-        requireMap: true,
-        requirePublicMap: true,
+        required: false,
+        requirePublished: requiresPublishedPublicNode,
+        field: 'knowledgeNodeIds',
     });
-    if (!knowledge.nodeIds.length && options.allowEmptyKnowledgeNodes !== true && current.codeEvaluationStatus !== 'draft') {
-        deny(
-            context,
-            problemKind,
-            stage,
-            ['tag', 'knowledgeNodeIds'],
-            'empty-knowledge-selection',
-            'knowledgeNodeIds',
-            localizedErrorText`显式标签编辑至少需要一个知识导图节点`,
-        );
+
+    // Hard gate & reverse-removal protection:
+    // - Hidden, non-managed, non-schoolBank problems may keep `knowledgeNodeIds: []`.
+    // - Public (`hidden !== true`) or `schoolBank` problems MUST retain >= 1 published public mindmap node.
+    if (requiresPublishedPublicNode) {
+        const wasPublishedOrSchoolBank = current.hidden !== true || readProblemSchoolBank(current.schoolBank) !== null;
+        await assertProblemHasPublishedPublicMindmapNode(knowledge.nodeIds, {
+            docId: context.pid,
+            pid: current.pid,
+            message: wasPublishedOrSchoolBank
+                ? localizedErrorText`已公开或已共享到学校题库的题目至少需要保留 1 个已发布公共知识导图节点`
+                : localizedErrorText`公开到题库前至少需要挂载 1 个已发布公共知识导图节点`,
+        });
     }
-    const preservesMapOnlyProgrammingTags = problemKind === 'programming' && !knowledge.nodeIds.length && options.allowEmptyKnowledgeNodes === true;
+
+    const preservesEmptyProgrammingTags =
+        problemKind === 'programming' && !knowledge.nodeIds.length && (options.allowEmptyKnowledgeNodes === true || !requiresPublishedPublicNode);
     const templates =
-        problemKind === 'programming' && !preservesMapOnlyProgrammingTags
+        problemKind === 'programming' && !preservesEmptyProgrammingTags
             ? await (require('./problem-source-template') as typeof import('./problem-source-template')).listManagedSourceTemplates(context.domainId)
             : [];
-    const canonicalTags = preservesMapOnlyProgrammingTags
+    const canonicalTags = preservesEmptyProgrammingTags
         ? Array.isArray($set.tag)
             ? [...$set.tag]
             : []
@@ -201,18 +228,20 @@ export async function canonicalizeStructuredKnowledgePatch(
             localizedErrorText`结构化题标签与知识导图派生结果不一致`,
         );
     }
-    $set.knowledgeMapId = knowledge.mapId;
+    if (Object.hasOwn($set, 'knowledgeMapId') && !$set.knowledgeMapId) {
+        delete $set.knowledgeMapId;
+    }
     $set.knowledgeNodeIds = knowledge.nodeIds;
     $set.tag = canonicalTags;
     logger.info(
-        'Structured knowledge write canonicalized domain=%s pid=%d kind=%s actor=%s operation=%s stage=%s map=%s nodes=%d tags=%d result=allowed',
+        'Structured knowledge write canonicalized domain=%s pid=%d kind=%s actor=%s operation=%s stage=%s maps=%d nodes=%d tags=%d result=allowed',
         context.domainId,
         context.pid,
         problemKind,
         context.actor ?? '-',
         context.operation,
         stage,
-        String(knowledge.mapId),
+        knowledge.mapIds.length,
         knowledge.nodeIds.length,
         canonicalTags.length,
     );

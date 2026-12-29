@@ -207,6 +207,10 @@ class TestLogger {
         return undefined;
     }
 
+    info() {
+        return undefined;
+    }
+
     warn() {
         return undefined;
     }
@@ -420,7 +424,7 @@ describe('crawler problem ACL', () => {
         expect(calls.oplogs.some((call) => call[1] === 'problem.managed.write.denied')).to.equal(true);
     });
 
-    it('acquires one canonical write claim before testdata and retains it through publish', async () => {
+    it('keeps crawled testdata hidden without failing when the problem has no published public mindmap node', async () => {
         loadedAcl.maintainedPids.add(30);
         keyRecord = { domainId: 'token-domain', cid: 1, problemId: 'A', docId: 30, timeLimit: '1s', memoryLimit: '256m' };
         problemDocs.set(30, {
@@ -428,6 +432,29 @@ describe('crawler problem ACL', () => {
             docId: 30,
             owner: 7,
             hidden: true,
+            knowledgeNodeIds: [],
+            data: [{ name: 'old.in' }],
+        });
+        const handler = makeHandler('crawler_testdata');
+        await handler.prepare();
+        await handler.post({}, [{ cid: 1, problemId: 'A', cases: [{ input: '1', output: '2' }] }]);
+        expect(handler.response.body.results).to.deep.equal([{ cid: 1, problemId: 'A', docId: 30, ok: true, cases: 1, hidden: true }]);
+        expect(calls.edits).to.deep.equal([]);
+        expect(calls.addTestdata.some((entry) => entry[2] === 'config.yaml')).to.equal(true);
+    });
+
+    it('acquires one canonical write claim before testdata and retains it through publish when a published public node exists', async () => {
+        loadedAcl.maintainedPids.add(30);
+        (global as any).Hydro.model.mindmap = {
+            hasPublishedPublicMindmapNode: async (ids: unknown) => Array.isArray(ids) && ids.includes('507f1f77bcf86cd799439011'),
+        };
+        keyRecord = { domainId: 'token-domain', cid: 1, problemId: 'A', docId: 30, timeLimit: '1s', memoryLimit: '256m' };
+        problemDocs.set(30, {
+            domainId: 'token-domain',
+            docId: 30,
+            owner: 7,
+            hidden: true,
+            knowledgeNodeIds: ['507f1f77bcf86cd799439011'],
             data: [{ name: 'old.in' }],
         });
         const handler = makeHandler('crawler_testdata');

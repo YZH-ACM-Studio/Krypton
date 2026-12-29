@@ -43,7 +43,6 @@ interface ProblemReviewDocument {
   pid?: string | number;
   title?: string;
   difficulty?: string | number;
-  knowledgeMapId?: unknown;
   structureRevision: number;
   sourceMeta?: ManagedSourceMetaView;
   pidNamespaceId?: string;
@@ -122,7 +121,7 @@ function ReviewActionPanel({
 }) {
   const metadataDraft = pdoc.managedAuthoring?.metadataStatus === 'draft';
   const initialIds = (pdoc.managedAuthoring?.selectedMindmapNodeIds || []).map(String);
-  const options = mindmapOptions.filter((option) => option.mapId === String(pdoc.knowledgeMapId || ''));
+  const options = mindmapOptions;
   const optionById = new Map(options.map((option) => [option.id, option]));
   const [formalTitle, setFormalTitle] = useState(String(pdoc.managedAuthoring?.workingTitle || ''));
   const [difficulty, setDifficulty] = useState(String(pdoc.difficulty ?? 0));
@@ -186,12 +185,12 @@ function ReviewActionPanel({
               getKey={(option) => option.id}
               getLabel={(option) => option.label}
               getDescription={(option) => option.tags.join('、')}
-              placeholder={options.length ? '搜索当前导图节点' : '当前导图没有可选节点'}
+              placeholder={options.length ? '搜索已发布的公共知识导图节点（支持跨导图多选）' : '暂无可选公共导图节点'}
               disabled={!options.length}
               minHeight={44}
             />
             <p className="text-xs text-fg-subtle">
-              节点归属固定在“{options[0]?.mapTitle || '当前导图'}”；发布时服务端会重新读取节点并生成系统标签。
+              支持跨多个已发布公共知识导图选择节点；发布时至少需保留 1 个已发布公共节点，服务端会重新读取节点并生成系统标签。
             </p>
           </div>
         }

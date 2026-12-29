@@ -9,6 +9,7 @@ const ACCOUNT_LIST_PATH = '/admin/accounts';
 const ACCOUNT_LIST_RETURN_PARAMS = [
     'q',
     'status',
+    'accountType',
     'admin',
     'security',
     'binding',

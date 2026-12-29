@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { ChevronDown, Trophy, Upload } from 'lucide-react';
+import { Trophy, Upload } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Page, PageHeader } from '@/components/ui/page';
@@ -7,11 +7,6 @@ import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 
 // ─── Page-data payloads (produced server-side by the matching plugins) ─────
-
-/** `fps-importer` FpsProblemImportHandler.get → listKnowledgeMapsForProblemSelection(). */
-interface FpsImportPageData {
-  knowledgeMaps?: Array<{ id: string; title: string }>;
-}
 
 /** `telegram` plugin login handler → `{ botLogin: config.botLogin }`. */
 interface TelegramLoginPageData {
@@ -47,9 +42,6 @@ interface XcpcioBoardWindow extends Window {
 }
 
 export function FpsImportPage() {
-  const data = useBootstrap().page.data as FpsImportPageData;
-  const knowledgeMaps: Array<{ id: string; title: string }> = data.knowledgeMaps || [];
-  const defaultMapId = knowledgeMaps.length === 1 ? knowledgeMaps[0].id : '';
   return (
     <Page width="form">
       <PageHeader title="从 FPS 文件导入题目" />
@@ -68,30 +60,9 @@ export function FpsImportPage() {
               className="mt-4 text-sm text-fg file:mr-3 file:rounded-md file:border-0 file:bg-surface-active file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-fg"
             />
           </div>
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="fps-knowledge-map" className="text-sm font-medium text-fg">
-              所属导图
-            </label>
-            <div className="relative">
-              {/* ds-allow DS005: SimpleSelect 把空值写成隐藏域，required 不校验隐藏域，挡不住空的 knowledgeMapId；没有组件或 token 能保住这个原生必填选项。 */}
-              <select
-                id="fps-knowledge-map"
-                name="knowledgeMapId"
-                defaultValue={defaultMapId}
-                required
-                className="h-(--control-md) w-full appearance-none rounded-md border border-line-strong bg-surface pr-8 pl-2.5 text-sm text-fg shadow-xs outline-none focus-visible:border-brand focus-visible:ring-3 focus-visible:ring-ring/40"
-              >
-                <option value="">请选择导图</option>
-                {knowledgeMaps.map((map) => (
-                  <option key={map.id} value={map.id}>
-                    {map.title}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="pointer-events-none absolute top-1/2 right-2 size-4 -translate-y-1/2 text-fg-subtle" />
-            </div>
-            <p className="text-xs text-fg-subtle">导入题先保持隐藏，随后逐题选择同图知识节点。</p>
-          </div>
+          <p className="text-xs text-fg-subtle">
+            导入题先保持隐藏，导入后可在题目编辑页跨公共知识导图选择知识点。
+          </p>
           <div className="flex justify-end">
             <Button type="submit" variant="primary">
               <Upload />

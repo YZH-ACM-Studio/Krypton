@@ -2,6 +2,7 @@ import { Dictionary, escapeRegExp } from 'lodash';
 import { LRUCache } from 'lru-cache';
 import { Filter } from 'mongodb';
 import { Context } from '../context';
+import { ForbiddenError, localizedErrorText } from '../error';
 import { DomainDoc } from '../interface';
 import { Logger } from '../logger';
 import bus, { parallelAllSettled } from '../service/bus';
@@ -50,6 +51,37 @@ function invalidateDomainCache(domainId: string, extraHosts: string[] = []) {
 interface DomainUserArg {
     _id: number;
     priv: number;
+}
+
+async function assertNoVirtualAccountTargets(uid: MaybeArray<number>): Promise<void> {
+    const ids = (Array.isArray(uid) ? [...new Set(uid)] : [uid]).filter(
+        (id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
+    );
+    if (!ids.length) return;
+    const userColl = (UserModel as { coll?: { findOne?: (...args: any[]) => Promise<any> } })?.coll;
+    if (typeof userColl?.findOne === 'function') {
+        const virtual = await userColl.findOne({ _id: { $in: ids }, isVirtual: true }, { projection: { _id: 1 } });
+        if (virtual) {
+            throw new ForbiddenError(localizedErrorText`虚拟账号不可加入域或修改域角色`);
+        }
+        return;
+    }
+    const dbUserColl = db.collection('user') as { findOne?: (...args: any[]) => Promise<any> };
+    if (typeof dbUserColl?.findOne === 'function') {
+        const virtual = await dbUserColl.findOne({ _id: { $in: ids }, isVirtual: true }, { projection: { _id: 1 } });
+        if (virtual) {
+            throw new ForbiddenError(localizedErrorText`虚拟账号不可加入域或修改域角色`);
+        }
+        return;
+    }
+    if (typeof UserModel?.getMulti === 'function') {
+        const cursor = UserModel.getMulti({ _id: { $in: ids }, isVirtual: true } as any, ['_id', 'isVirtual'] as any);
+        const rows =
+            typeof cursor?.project === 'function' ? await cursor.project({ _id: 1, isVirtual: 1 }).toArray() : await cursor.toArray();
+        if (Array.isArray(rows) && rows.some((row: any) => row?.isVirtual === true)) {
+            throw new ForbiddenError(localizedErrorText`虚拟账号不可加入域或修改域角色`);
+        }
+    }
 }
 
 class DomainModel {
@@ -181,6 +213,7 @@ class DomainModel {
 
     @ArgMethod
     static async setUserRole(domainId: string, uid: MaybeArray<number>, role: string, autojoin = false) {
+        await assertNoVirtualAccountTargets(uid);
         const update = { $set: { role, ...(autojoin ? { join: true } : {}) } };
         if (!Array.isArray(uid)) {
             const res = await collUser.findOneAndUpdate({ domainId, uid }, update, {
@@ -211,6 +244,7 @@ class DomainModel {
     }
 
     static async setJoin(domainId: string, uid: MaybeArray<number>, join: boolean) {
+        await assertNoVirtualAccountTargets(uid);
         if (!Array.isArray(uid)) {
             await DomainModel.updateUserInDomain(domainId, uid, { $set: { join } });
             return;

@@ -1,18 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createElement } from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
-import { MindmapApiError, mindmapProblemHref, mutateMindmap } from '../src/pages/mindmap/api';
-import { AdminMindmapPage } from '../src/pages/mindmap/admin.tsx';
+import { MindmapApiError, mindmapProblemHref, mutateAdminNode } from '../src/pages/mindmap/api';
 import { computeMindmapLayout, resolveRootBranchSides } from '../src/pages/mindmap/layout';
 import { flattenMindmapTree, mergeMindmapTagDraft, planDrop } from '../src/pages/mindmap/tree';
 import type { MindmapNode } from '../src/pages/mindmap/types.ts';
 
 const workspaceRoot = resolve(import.meta.dirname, '../../..');
-const version = '2026-07-16T00:00:00.000Z';
+const version = '2026-12-29T00:00:00.000Z';
 
 function read(relativePath: string): string {
   return readFileSync(resolve(workspaceRoot, relativePath), 'utf8');
@@ -25,7 +20,6 @@ function makeNode(id: string, parentId: string | null, order: number, extra: Par
     parentId,
     topic: id,
     tags: [],
-    problemIds: [],
     order,
     createdAt: version,
     updatedAt: version,
@@ -33,57 +27,82 @@ function makeNode(id: string, parentId: string | null, order: number, extra: Par
   };
 }
 
-describe('p2.16 and P2.28 mindmap workspace contracts', () => {
-  it('keeps the public page read-only and registers a separate administrator template', () => {
+describe('v3 multi-map dual-track mindmap workspace contracts', () => {
+  it('enforces three isolated entrypoints, resolver registrations, and zero legacy single-tree or virtualAttribution UI', () => {
     const publicPage = read('packages/ui-next/src/pages/mindmap/index.tsx');
     const adminPage = read('packages/ui-next/src/pages/mindmap/admin.tsx');
+    const teacherEditor = read('packages/ui-next/src/pages/teach/mindmaps/editor.tsx');
     const canvas = read('packages/ui-next/src/pages/mindmap/canvas.tsx');
     const resolver = read('packages/ui-next/src/pages/resolver.tsx');
     const sidebar = read('packages/ui-next/src/components/layout/sidebar.tsx');
+    const inspector = read('packages/ui-next/src/pages/mindmap/inspector.tsx');
+    const types = read('packages/ui-next/src/pages/mindmap/types.ts');
     const combined = [
       publicPage,
       adminPage,
-      read('packages/ui-next/src/pages/mindmap/inspector.tsx'),
+      inspector,
       read('packages/ui-next/src/pages/mindmap/outline.tsx'),
+      teacherEditor,
     ].join('\n');
 
-    expect(publicPage).to.include('currentCourse?.canEdit');
-    expect(publicPage).to.include('courseEditHref(currentCourse.id)');
-    expect(publicPage).not.to.include('编辑模式');
-    expect(publicPage).to.include('ariaLabel="课程"');
-    expect(publicPage).to.include('/mindmap?course=');
+    // Public page is strictly read-only
+    expect(publicPage).not.to.include('courseEditHref');
+    expect(publicPage).not.to.include('virtualAttribution');
+    expect(publicPage).not.to.match(/<MindmapCanvas[\s\S]*?editable=\{/);
+    expect(publicPage).to.include('virtualOwnerUid');
     expect(publicPage).to.include('side="bottom"');
     expect(publicPage).to.include('<Sheet');
-    expect(publicPage).not.to.match(/<MindmapCanvas[\s\S]*?editable=\{/);
+
+    // Canvas stays read-only by default
     expect(canvas).to.include('editable = false');
     expect(canvas).to.include('nodesDraggable={editable}');
-    expect(adminPage.includes('staleMapId')).to.equal(false);
-    expect(adminPage.includes('当前链接里的导图已不可用')).to.equal(false);
-    expect(adminPage.includes('新建导图')).to.equal(false);
-    expect(adminPage.includes('设为默认')).to.equal(false);
-    expect(adminPage.includes('删除整张导图')).to.equal(false);
-    expect(adminPage.includes('ariaLabel="切换知识导图"')).to.equal(false);
+
+    // Admin page manages multiple public maps with 3-state visibility, virtual accounts, and batch migrate
+    expect(adminPage).to.include('新建公共导图');
+    expect(adminPage).to.include('staleMapId');
     expect(adminPage).to.include('<MindmapOutline');
     expect(adminPage).to.include('<MindmapCanvas');
     expect(adminPage).to.include('<MindmapInspector');
-    expect(adminPage).to.include('mutateKnowledgeMap');
-    expect(adminPage).to.include('expectedMapUpdatedAt: config.updatedAt');
+    expect(adminPage).to.include('migrateAdminNodeProblems');
+    expect(adminPage).not.to.include('ownerUids');
+    expect(adminPage).not.to.include('virtualAttribution');
+    expect(adminPage).not.to.include('mindmap:merge-courses');
     for (const panel of ['outline', 'preview', 'inspector']) {
       expect(adminPage).to.include(`data-mindmap-panel="${panel}"`);
     }
     expect(adminPage).to.include('data-mindmap-canvas');
     expect(adminPage).to.include('aria-label="导图管理工作区"');
-    const inspector = read('packages/ui-next/src/pages/mindmap/inspector.tsx');
     expect(inspector).to.include('createPortal');
     expect(inspector).to.include('data-mindmap-problem-search="results"');
     expect(adminPage).to.include('<MiniTabs');
     expect(canvas).to.match(/aria-label=\{data\.collapsed/);
 
+    // Teacher editor forbids tags input and uses PublicMindmapNodePickerDialog
+    expect(teacherEditor).to.include('PublicMindmapNodePickerDialog');
+    expect(teacherEditor).to.include('UpstreamPullDiffDialog');
+    expect(teacherEditor).not.to.include('mergeMindmapTagDraft');
+
+    // Resolver registers v3 templates and drops mindmap_course_edit.html
+    expect(resolver).to.include("'mindmap_main.html': MindmapPage");
     expect(resolver).to.include("'admin_mindmap.html': AdminMindmapPage");
-    const handler = read('packages/krypton-mindmap/src/handler.ts');
-    expect(handler).to.include('staleMapId');
-    expect(handler).not.to.include('if (requested && !config) throw new NotFoundError');
-    expect(sidebar).to.include("href: '/admin/mindmap'");
+    expect(resolver).to.include("'teach_mindmaps.html': TeachMindmapsPage");
+    expect(resolver).to.include("'teach_mindmap_edit.html': TeachMindmapEditPage");
+    expect(resolver).not.to.include('mindmap_course_edit.html');
+    expect(resolver).not.to.include('CourseNodeMindmapEditPage');
+
+    // Sidebar exposes 我的导图 & 公共导图管理 (with PRIV_MANAGE_PUBLIC_MINDMAP) and drops mindmap_course_edit.html
+    expect(sidebar).to.include('/teach/mindmaps');
+    expect(sidebar).to.include('/admin/mindmap');
+    expect(sidebar).to.include('PRIV_MANAGE_PUBLIC_MINDMAP');
+    expect(sidebar).not.to.include('mindmap_course_edit.html');
+
+    // Types cleanly drop legacy single-tree fields
+    expect(types).not.to.include('courseVisibility');
+    expect(types).not.to.include('ownerUids');
+    expect(types).not.to.include('coursePins');
+    expect(types).not.to.include('virtualAttribution');
+
+    // No browser modal dialogs or localStorage hacks
     expect(combined).not.to.match(/\b(?:prompt|confirm|alert)\s*\(/);
     expect(combined).not.to.match(/localStorage|autosave|undo/i);
   });
@@ -97,7 +116,12 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
       makeNode('d', 'root', 40),
     ];
 
-    expect(Object.fromEntries(resolveRootBranchSides(nodes, 'root'))).to.deep.equal({ a: 'right', c: 'left', b: 'left', d: 'right' });
+    expect(Object.fromEntries(resolveRootBranchSides(nodes, 'root'))).to.deep.equal({
+      a: 'right',
+      c: 'left',
+      b: 'left',
+      d: 'right',
+    });
     expect(Object.fromEntries(resolveRootBranchSides(nodes.slice().reverse(), 'root'))).to.deep.equal({
       a: 'right',
       c: 'left',
@@ -115,7 +139,11 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
       makeNode('a2', 'a', 20),
     ];
 
-    expect(flattenMindmapTree(nodes, 'root', new Set(), '目标').map((entry) => entry.node._id)).to.deep.equal(['root', 'a', 'a1']);
+    expect(flattenMindmapTree(nodes, 'root', new Set(), '目标').map((entry) => entry.node._id)).to.deep.equal([
+      'root',
+      'a',
+      'a1',
+    ]);
     expect(planDrop(nodes, 'a2', 'b', 'inside')).to.deep.equal({ newParentId: 'b', targetIndex: 0 });
     expect(planDrop(nodes, 'b', 'a', 'before')).to.deep.equal({ newParentId: 'root', targetIndex: 0 });
     expect(planDrop(nodes, 'a', 'b', 'after')).to.deep.equal({ newParentId: 'root', targetIndex: 1 });
@@ -176,9 +204,6 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
     expect(positions.get('leaf')!.y).to.be.greaterThan(positions.get('left')!.y);
     expect(positions.get('left')!.x).not.to.equal(positions.get('right')!.x);
     expect(down.edges.every((edge) => edge.sourceHandle === 'src-bottom' && edge.targetHandle === 'tgt-top')).to.equal(true);
-
-    const inspector = read('packages/ui-next/src/pages/mindmap/inspector.tsx');
-    expect(inspector).to.include("layoutDirection === 'RIGHT' && isRootBranch");
   });
 
   it('builds domain-aware problem links for global reference errors', () => {
@@ -198,7 +223,10 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
             status: 409,
             params: [
               '移动会改变继承标签',
-              { reason: 'inherited-tags-change', problems: [{ domainId: 'course-a', docId: 7, pid: 'C7', title: '受影响题目', hidden: true }] },
+              {
+                reason: 'inherited-tags-change',
+                problems: [{ domainId: 'course-a', docId: 7, pid: 'C7', title: '受影响题目', hidden: true }],
+              },
             ],
             message: '移动会改变继承标签。',
           },
@@ -208,7 +236,7 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
     try {
       let failure: unknown;
       try {
-        await mutateMindmap('move', {});
+        await mutateAdminNode('move', {});
       } catch (error) {
         failure = error;
       }
@@ -222,104 +250,5 @@ describe('p2.16 and P2.28 mindmap workspace contracts', () => {
     } finally {
       globalThis.fetch = previousFetch;
     }
-  });
-
-  it('posts the map id and nested title fields when saving settings', async () => {
-    const previousFetch = globalThis.fetch;
-    const page = {
-      nodes: [
-        {
-          _id: 'root',
-          mapId: 'map-merged',
-          parentId: null,
-          topic: '知识图谱',
-          tags: [],
-          problemIds: [],
-          order: 0,
-          createdAt: version,
-          updatedAt: version,
-        },
-      ],
-      config: {
-        _id: 'map-merged',
-        title: '知识图谱',
-        rootNodeId: 'root',
-        visibility: 'public',
-        layoutDirection: 'RIGHT',
-        createdAt: version,
-        updatedAt: version,
-      },
-      referenceCounts: {},
-    };
-    const requests: Array<{ url: string; body: string }> = [];
-    globalThis.fetch = async (input, init) => {
-      const url = String(input);
-      const body = init?.body instanceof URLSearchParams ? init.body.toString() : String(init?.body || '');
-      if (init?.method === 'POST') requests.push({ url, body });
-      const saved = {
-        ...page,
-        config: { ...page.config, title: '知识图谱修订', layoutDirection: 'RIGHT' },
-      };
-      const payload = url.includes('node-problems') ? { problems: [] } : saved;
-      return new Response(JSON.stringify(payload), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    };
-    const bootstrap: KryptonBootstrap = {
-      appName: 'Krypton',
-      siteName: 'Krypton OJ',
-      locale: 'zh_CN',
-      theme: 'light',
-      generatedAt: version,
-      user: { id: 2, name: 'root', signedIn: true } as KryptonBootstrap['user'],
-      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
-      urls: { home: '/' } as KryptonBootstrap['urls'],
-      udict: {},
-      page: { templateName: 'admin_mindmap.html', data: page },
-    };
-    try {
-      const user = userEvent.setup();
-      render(createElement(BootstrapProvider, { bootstrap }, createElement(AdminMindmapPage)));
-      await user.type(screen.getByRole('textbox', { name: '导图名称' }), '修订');
-      await waitFor(() => {
-        const save = screen.getByRole('button', { name: '保存设置' });
-        if (!(save instanceof HTMLButtonElement)) throw new Error('save settings is not a button');
-        expect(save.disabled).to.equal(false);
-      });
-      await user.click(screen.getByRole('button', { name: '保存设置' }));
-      await waitFor(() => {
-        expect(requests.length).to.equal(1);
-      });
-      const request = requests[0];
-      if (!request) throw new Error('missing map settings request');
-      expect(new URL(request.url, 'http://localhost').pathname).to.equal('/admin/mindmap/maps');
-      const form = new URLSearchParams(request.body);
-      expect(form.get('operation')).to.equal('update');
-      expect(JSON.parse(form.get('payload') || '{}')).to.deep.equal({
-        id: 'map-merged',
-        expectedUpdatedAt: version,
-        fields: { title: '知识图谱修订', layoutDirection: 'RIGHT' },
-      });
-    } finally {
-      globalThis.fetch = previousFetch;
-    }
-  });
-
-  it('describes course nodes instead of multiple maps', () => {
-    const adminPage = read('packages/ui-next/src/pages/mindmap/admin.tsx');
-    const inspector = read('packages/ui-next/src/pages/mindmap/inspector.tsx');
-    const api = read('packages/ui-next/src/pages/mindmap/api.ts');
-    const types = read('packages/ui-next/src/pages/mindmap/types.ts');
-    const ui = [adminPage, inspector, api].join('\n');
-
-    expect(ui.includes('/admin/mindmap/course-nodes')).to.equal(true);
-    expect(types.includes('courseVisibility')).to.equal(true);
-    expect(types.includes('ownerUids')).to.equal(true);
-    expect(types.includes('coursePins')).to.equal(false);
-    expect(types.includes('isDefault')).to.equal(false);
-    expect(ui.includes('对学生公开')).to.equal(true);
-    expect(ui.includes('负责教师可以编辑这门课下面的知识点，不能改课程节点本身')).to.equal(true);
-    expect(ui.includes('收录题：把不是挂在这个知识点上的题也算进来')).to.equal(true);
   });
 });

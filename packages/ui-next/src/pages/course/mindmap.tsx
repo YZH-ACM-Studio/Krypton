@@ -6,10 +6,11 @@ import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { domainPath } from '@/lib/domain-path';
 import { practiceProblemEntryUrl } from '@/lib/practice-integrity';
 import { mindmapProblemHref } from '../mindmap/api';
 import { MindmapCanvas } from '../mindmap/canvas';
-import type { KnowledgeMap, MindmapNode } from '../mindmap/types';
+import type { MindmapConfig, MindmapNode } from '../mindmap/types';
 import { problemsForCourseMindmapNode } from './mindmap-state';
 import { readCourseMindmapData, type CourseMindmapData, type CourseMindmapProblem } from './types';
 
@@ -78,7 +79,7 @@ function CourseProblemPanel({
                       {problem.chapters.map((chapter) => (
                         <a
                           key={chapter.id}
-                          href={`/course/${encodeURIComponent(tid)}?chapter=${encodeURIComponent(String(chapter.id))}`}
+                          href={domainPath(`/course/${encodeURIComponent(tid)}?chapter=${encodeURIComponent(String(chapter.id))}`)}
                           className="rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                         >
                           <Badge variant="outline" size="sm">
@@ -102,44 +103,41 @@ function CourseProblemPanel({
   );
 }
 
-/** Canvas still wants a map root. The student payload omits layout and keeps the course node out of `nodes`. */
 const CANVAS_STAMP = '1970-01-01T00:00:00.000Z';
 
-function courseMindmapCanvas(data: CourseMindmapData): { nodes: MindmapNode[]; config: KnowledgeMap } {
-  const rootId = data.courseNode.id;
+function courseMindmapCanvas(data: CourseMindmapData): { nodes: MindmapNode[]; config: MindmapConfig } {
+  const rootId = data.map.rootNodeId;
+  const hasRootInList = data.nodes.some((node) => node.id === rootId);
   const root: MindmapNode = {
     _id: rootId,
-    mapId: rootId,
+    mapId: data.map.id,
     parentId: null,
-    topic: data.courseNode.title,
+    topic: data.map.title,
     tags: [],
-    problemIds: [],
     order: 0,
     createdAt: CANVAS_STAMP,
     updatedAt: CANVAS_STAMP,
   };
   const children = data.nodes.map((node): MindmapNode => ({
     _id: node.id,
-    mapId: rootId,
-    parentId: node.parentId ?? rootId,
+    mapId: data.map.id,
+    parentId: node.id === rootId ? null : (node.parentId ?? rootId),
     topic: node.title,
     ...(node.description !== undefined ? { description: node.description } : {}),
     tags: [],
-    problemIds: [],
     order: node.order,
     createdAt: CANVAS_STAMP,
     updatedAt: CANVAS_STAMP,
   }));
-  const config: KnowledgeMap = {
-    _id: rootId,
-    title: data.courseNode.title,
+  const config: MindmapConfig = {
+    _id: data.map.id,
+    title: data.map.title,
     rootNodeId: rootId,
-    visibility: 'public',
-    layoutDirection: 'RIGHT',
+    layoutDirection: data.map.layoutDirection,
     createdAt: CANVAS_STAMP,
     updatedAt: CANVAS_STAMP,
   };
-  return { nodes: [root, ...children], config };
+  return { nodes: hasRootInList ? children : [root, ...children], config };
 }
 
 export function CourseMindmapView({
@@ -169,13 +167,13 @@ export function CourseMindmapView({
       <Panel flush>
         <EmptyState
           icon={<Network />}
-          title="本课程尚未绑定课程节点"
-          description="课程内容不受影响。绑定课程节点后，这里会显示这门课的知识点。"
+          title="本课程尚未绑定知识导图"
+          description="课程内容不受影响。绑定公共导图或教师导图后，这里会展示本课对应的知识结构。"
           action={canManage ? (
             <Button asChild variant="secondary">
-              <a href={`/course/${encodeURIComponent(tid)}/edit?tab=mindmap#course-mindmap-settings`}>
+              <a href={domainPath(`/course/${encodeURIComponent(tid)}/edit?tab=mindmap`)}>
                 <Pencil strokeWidth={1.75} />
-                前往课程设置
+                前往导图设置
               </a>
             </Button>
           ) : undefined}
@@ -195,7 +193,7 @@ export function CourseMindmapView({
                 <Network className="size-4" strokeWidth={1.75} />
               </span>
               <div className="min-w-0">
-                <h2 className="truncate text-sm font-semibold leading-5 text-fg">{mindmap.courseNode.title}</h2>
+                <h2 className="truncate text-sm font-semibold leading-5 text-fg">{mindmap.map.title}</h2>
                 <p className="text-xs text-fg-subtle tabular">
                   {mindmap.usedNodeIds.length} 个直接使用节点 · {mindmap.problems.length} 道可见题目
                 </p>

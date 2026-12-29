@@ -180,6 +180,7 @@ function linkLabels(scope: HTMLElement): string[] {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, '', '/');
 });
 
 describe('student sets sidebar entries', () => {
@@ -225,11 +226,12 @@ describe('student sets sidebar entries', () => {
     const teaching = groupAt(0);
     expect(teaching.querySelector('p')?.textContent).toBe('教学');
     const labels = linkLabels(teaching);
-    expect(labels).toEqual(['题目集', '课程', '我的用户组', '组队批次']);
+    expect(labels).toEqual(['题目集', '课程', '我的导图', '我的用户组', '组队批次']);
     const groupsIndex = labels.indexOf('我的用户组');
     const batchIndex = labels.indexOf('组队批次');
     expect(groupsIndex).toBeGreaterThanOrEqual(0);
     expect(batchIndex).toBe(groupsIndex + 1);
+    expect(within(teaching).getByRole('link', { name: '我的导图' })).toHaveAttribute('href', '/teach/mindmaps');
     expect(within(teaching).getByRole('link', { name: '组队批次' })).toHaveAttribute('href', '/teams');
     expect(within(teaching).getByRole('link', { name: '题目集' })).toHaveAttribute('href', '/teach');
     expect(within(mainGroup()).getByRole('link', { name: '协作' })).toHaveAttribute('href', '/permits/inbox');
@@ -323,9 +325,10 @@ describe('sidebar entry gates', () => {
     renderSidebar(true, 'main.html');
     const teaching = groupAt(0);
     expect(teaching.querySelector('p')?.textContent).toBe('教学');
-    expect(linkLabels(teaching)).toEqual(['题目集', '课程', '我的用户组']);
+    expect(linkLabels(teaching)).toEqual(['题目集', '课程', '我的导图', '我的用户组']);
     expect(within(teaching).getByRole('link', { name: '题目集' })).toHaveAttribute('href', '/teach');
     expect(within(teaching).getByRole('link', { name: '课程' })).toHaveAttribute('href', '/teach/courses');
+    expect(within(teaching).getByRole('link', { name: '我的导图' })).toHaveAttribute('href', '/teach/mindmaps');
     expect(within(teaching).getByRole('link', { name: '我的用户组' })).toHaveAttribute('href', '/user-groups');
     const nav = screen.getByRole('navigation', { name: '主导航' });
     expect(within(nav).queryByRole('link', { name: '组队批次' })).toBeNull();
@@ -397,5 +400,91 @@ describe('sidebar entry gates', () => {
     if (!link) throw new TypeError('admin_teachers.html must show 教师');
     expect(link).toHaveAttribute('aria-current', 'page');
     expect(link).toHaveAttribute('href', '/admin/teachers');
+  });
+
+  it('shows 公共导图管理 for PRIV_MANAGE_PUBLIC_MINDMAP and highlights mindmap routes accurately', () => {
+    renderIdentity(identity({
+      role: 'teacher',
+      canTeach: true,
+      priv: PRIV.PRIV_MANAGE_PUBLIC_MINDMAP,
+      name: 'public-mindmap-admin',
+    }), 'admin_mindmap.html');
+    const admin = groupLabeled('管理');
+    const adminLink = within(admin).getByRole('link', { name: '公共导图管理' });
+    expect(adminLink).toHaveAttribute('href', '/admin/mindmap');
+    expect(adminLink).toHaveAttribute('aria-current', 'page');
+    expect(within(admin).queryByRole('link', { name: '账号管理' })).toBeNull();
+
+    cleanup();
+    renderIdentity(identity({
+      role: 'teacher',
+      canTeach: true,
+      priv: 0,
+      name: 'teacher',
+    }), 'teach_mindmap_edit.html');
+    const myMapsLink = within(groupLabeled('教学')).getByRole('link', { name: '我的导图' });
+    expect(myMapsLink).toHaveAttribute('href', '/teach/mindmaps');
+    expect(myMapsLink).toHaveAttribute('aria-current', 'page');
+    expect(screen.queryByRole('link', { name: '公共导图管理' })).toBeNull();
+  });
+
+  it('drops retired course_mindmap_edit.html, highlights 题库 on problem_self_check.html, and prefixes links with domainPath under /d/:domainId/', () => {
+    // 1. course_mindmap_edit.html no longer activates 课程
+    renderSidebar(true, 'course_mindmap_edit.html');
+    expect(screen.getByRole('link', { name: '课程' })).not.toHaveAttribute('aria-current', 'page');
+
+    // 2. problem_self_check.html activates 题库
+    cleanup();
+    renderIdentity(
+      { ...identity({ canTeach: false, role: 'default', name: 'student' }), canBrowseProblemBank: true },
+      'problem_self_check.html',
+    );
+    expect(screen.getByRole('link', { name: '题库' })).toHaveAttribute('aria-current', 'page');
+
+    // 3. Domain-prefixed routes under /d/class-a/
+    cleanup();
+    window.history.replaceState(null, '', '/d/class-a/');
+    renderSidebar(false, 'main.html');
+    expect(screen.getByRole('link', { name: '课程' })).toHaveAttribute('href', '/d/class-a/course');
+    expect(screen.getByRole('link', { name: '任务' })).toHaveAttribute('href', '/d/class-a/tasks');
+    expect(screen.getByRole('link', { name: '文件收集' })).toHaveAttribute('href', '/d/class-a/collect');
+    expect(screen.getByRole('link', { name: '协作' })).toHaveAttribute('href', '/d/class-a/permits/inbox');
+    expect(screen.getByRole('link', { name: '荣誉榜' })).toHaveAttribute('href', '/d/class-a/rankboard');
+
+    cleanup();
+    renderIdentity(
+      {
+        ...identity({
+          canTeach: true,
+          role: 'default',
+          priv: PRIV.PRIV_EDIT_SYSTEM,
+          canManageAnnouncements: true,
+          name: 'root',
+        }),
+        canManageTasks: true,
+        canManageCollect: true,
+        canManageRedemptionCodes: true,
+        canManageExamInfrastructure: true,
+        canManageRankboard: true,
+      },
+      'main.html',
+    );
+    const teaching = groupLabeled('教学');
+    expect(within(teaching).getByRole('link', { name: '我的用户组' })).toHaveAttribute('href', '/d/class-a/user-groups');
+    expect(within(teaching).getByRole('link', { name: '组队批次' })).toHaveAttribute('href', '/d/class-a/teams');
+    const admin = groupLabeled('管理');
+    expect(within(admin).getByRole('link', { name: '教师' })).toHaveAttribute('href', '/d/class-a/admin/teachers');
+    expect(within(admin).getByRole('link', { name: '任务管理' })).toHaveAttribute('href', '/d/class-a/admin/tasks');
+    expect(within(admin).getByRole('link', { name: '文件收集' })).toHaveAttribute('href', '/d/class-a/admin/collect');
+    expect(within(admin).getByRole('link', { name: '兑换码' })).toHaveAttribute('href', '/d/class-a/manage/redemption-codes');
+    expect(within(admin).getByRole('link', { name: '荣誉管理' })).toHaveAttribute(
+      'href',
+      '/d/class-a/admin/rankboard?section=people',
+    );
+    expect(within(admin).getByRole('link', { name: '用户绑定' })).toHaveAttribute('href', '/d/class-a/admin/userbind/schools');
+    expect(within(admin).getByRole('link', { name: '反作弊' })).toHaveAttribute('href', '/d/class-a/admin/vigil');
+    expect(within(admin).getByRole('link', { name: '统计中心' })).toHaveAttribute('href', '/d/class-a/admin/stats');
+    expect(within(admin).getByRole('link', { name: '赛时通过率' })).toHaveAttribute('href', '/d/class-a/manage/realpass');
+    expect(within(admin).getByRole('link', { name: '账号管理' })).toHaveAttribute('href', '/d/class-a/admin/accounts');
   });
 });

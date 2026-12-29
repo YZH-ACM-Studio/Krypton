@@ -298,10 +298,10 @@ describe('course chapters generated from the owned mindmap', () => {
         expect(postCopy).to.include('stripCourseMindmapChapterSources');
         expect(handler).to.include('async postGenerateChapters(');
         expect(handler).to.include('applyMindmapToChapters');
-        expect(handler).to.include('请先创建本课导图，再生成章节');
+        expect(handler).to.include('请先绑定知识导图，再生成章节');
     });
 
-    it('prunes a private course mindmap subtree to authorized nodes and their ancestors only (A69)', () => {
+    it('prunes a course mindmap subtree to authorized nodes and their ancestors only, preserving root when root is directly hit', () => {
         const mod = require('../src/lib/course-mindmap-chapters') as {
             projectAuthorizedCourseMindmapSubtree?: (
                 nodes: Array<{ id: string; parentId: string | null; title: string; order: number; description?: string }>,
@@ -319,5 +319,13 @@ describe('course chapters generated from the owned mindmap', () => {
         const projected = mod.projectAuthorizedCourseMindmapSubtree!(allNodes, [hex('1')]);
         expect(projected.map((item) => item.id)).to.deep.equal([hex('a'), hex('1')]);
         expect(mod.projectAuthorizedCourseMindmapSubtree!(allNodes, [])).to.deep.equal([]);
+
+        // When the root node itself is included in `nodes` and ONLY the root node is hit, preserve the root instead of returning []
+        const withRoot = [
+            { id: hex('0'), parentId: null, title: '导图根', order: 0 },
+            { id: hex('a'), parentId: hex('0'), title: '分支A', order: 0 },
+            { id: hex('1'), parentId: hex('a'), title: '叶子1', order: 0 },
+        ];
+        expect(mod.projectAuthorizedCourseMindmapSubtree!(withRoot, [hex('0')]).map((item) => item.id)).to.deep.equal([hex('0')]);
     });
 });

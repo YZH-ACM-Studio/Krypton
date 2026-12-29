@@ -233,34 +233,29 @@ describe('p3.8 course workspace', () => {
     expect(homeworkBody).to.include("body.set('chapter', String(state.fromCourse.chapterId))");
   });
 
-  it('binds one public mindmap and keeps ordinary chapter requests lazy', () => {
+  it('binds a public or teacher mindmap and keeps ordinary chapter requests lazy', () => {
     const handler = readFileSync(resolve(root, '../hydrooj/src/handler/course.ts'), 'utf8');
     const mindmapTab = readFileSync(resolve(root, 'src/pages/course/workbench/mindmap-tab.tsx'), 'utf8');
     const workbenchModel = readFileSync(resolve(root, 'src/pages/course/workbench/model.ts'), 'utf8');
     const detail = readFileSync(resolve(root, 'src/pages/course/detail.tsx'), 'utf8');
     const mindmap = readFileSync(resolve(root, 'src/pages/course/mindmap.tsx'), 'utf8');
+    const teacherEditor = readFileSync(resolve(root, 'src/pages/teach/mindmaps/editor.tsx'), 'utf8');
     expect(handler).to.include("activeView === 'mindmap' ? courseMindmapForView");
-    expect(handler).to.include('storedCourseNodeId(tdoc.knowledgeCourseNodeId)');
-    expect(handler).to.include('getListViewableAuthorized');
-    expect(handler).to.include('matchedCourseNodeIds');
-    expect(mindmapTab).to.include('name="knowledgeCourseNodeId"');
-    expect(mindmapTab).to.include("const UNBOUND_LABEL = '不绑定'");
-    expect(mindmapTab).to.include("const HIDDEN_HINT = '隐藏'");
-    expect(mindmapTab).not.to.include('创建本课导图');
+    expect(mindmapTab).to.include('name="mindmapId"');
+    expect(mindmapTab).not.to.include('name="knowledgeCourseNodeId"');
     expect(mindmapTab).to.include('从知识点生成章节');
     expect(mindmapTab).to.include("operation: 'generate_chapters'");
+    expect(mindmapTab).to.include("operation: 'fork_public_mindmap'");
+    expect(mindmapTab).to.include("operation: 'clone_teacher_mindmap'");
     expect(workbenchModel).to.include('sourceMindmapNodeId');
-    expect(mindmapTab).not.to.include('删除本课导图');
     expect(mindmapTab).to.include('请先保存课程');
-    const mindmapEditor = readFileSync(resolve(root, 'src/pages/course/mindmap-editor.tsx'), 'utf8');
-    expect(mindmapEditor).to.include('<CourseNodeEditor');
-    expect(mindmapEditor).to.include('nodeId={initial.courseNode.id}');
-    const nodeEditor = readFileSync(resolve(root, 'src/pages/course/node-editor/editor.tsx'), 'utf8');
-    expect(nodeEditor).to.include('expectedUpdatedAt: node.updatedAt');
+    expect(mindmapTab).to.include('<TeacherMindmapEditor');
+    expect(teacherEditor).to.include('expectedUpdatedAt: node.updatedAt');
+    expect(detail).to.match(/\/course\/\$\{tid\}\/edit\?tab=mindmap/);
+    expect(detail).not.to.match(/\/course\/\$\{tid\}\/edit#course-mindmap-settings/);
     expect(handler).to.include('staleReferencedProblemSetIds');
     expect(handler).to.include('liveReferencedPidsForCourseGet');
     expect(detail).to.include('staleReferencedProblemSetIds');
-    expect(handler).to.include("throw new ValidationError('knowledgeCourseNodeId', null, localizedErrorText`绑定的课程节点不存在`)");
     const editHandler = handler.slice(handler.indexOf('class CourseEditHandler'), handler.indexOf('class CourseFilesHandler'));
     expect(editHandler).to.include('canManageCourse(this.user, this.tdoc, PERM.PERM_EDIT_COURSE)');
     expect(editHandler).to.include('await assertCourseAccessible(authoritativeDomainId, this.user._id, this.tdoc)');

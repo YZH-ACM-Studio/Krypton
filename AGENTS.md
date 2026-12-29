@@ -61,15 +61,14 @@
 
 ## 知识导图 schema 约束
 
-- 全站只有一棵知识图谱：`mindmap.maps` 恰好一条文档（无 `isDefault`、`ownerDomainId`、`ownerCourseId`），`rootNodeId` 指向唯一总根。总根的直接子节点是课程节点，代表学科；课程节点必须带 `courseVisibility`（`public` / `hidden` / `private`）与 `ownerUids`（负责教师，升序去重），其它节点不得带这两个字段。`private` 课程节点仅系统管理员与该节点 `ownerUids` 可在导图与组卷可见/管理，仅维护绑定课程的教师只读，其他教师与学生不可见且直访拒绝，多课绑定同一 `private` 节点时学生端仅投影本课章节内授权子树；既有 `hidden` 课程保持原组卷权限。数据不满足时导图接口一律 fail closed，禁止请求路径回填。
-- 总根与课程节点的增删、改名、排序、公开状态与负责教师只有 `PRIV_EDIT_SYSTEM`。课程节点子树内的节点由管理员或该课程节点负责教师维护；跨课程移动只有管理员；有课程绑定或仍有子节点的课程节点不能删除。
-- 题目可以挂任何课程节点下的知识点（含隐藏），可以跨课程多挂；标签只由路径上各节点自己的 `tags` 推导。节点的 `problemIds`（docId 字符串）是共用的「收录题」，与题目自带的知识点一起构成归属口径：`knowledgeNodeIds` ∪ `managedAuthoring.selectedMindmapNodeIds` ∪ 节点收录。`coursePins` 已废止。
-- 课程只通过可选的 `TrainingDoc.knowledgeCourseNodeId` 绑定一个课程节点；同一课程节点可被多门课绑定。生成章节、学生课程导图都只用该课程节点子树；学生视图只投影本课章节内、当前用户可见、且归属命中该子树的题。复制课程不复制绑定，删除课程不删节点。
-- 公开导图页只显示总根与公开课程节点；隐藏课程节点只有管理员与负责教师在导图页可见，老师组卷时可见。
-- 多图到单树的迁移只允许通过 `mindmap:merge-courses` 的备份、只读 plan、指纹、人工确认、CAS apply、verify 流程执行；源码与迁移是不可拆部署单元，必须停服完成。
-- `/mindmap` 的课程节点视图另带 `mine`（`ownerUids` 含当前用户，或当前用户拥有 / 维护的本域课程绑定了该节点）与 `canEdit`；未登录两者都是 `false`；未带 `?course=` 时优先打开可见的「算法」课程节点（也识别原名称「算法知识图谱」），其次选节点顺序上第一个 `mine`，最后选顺序最小的公开课程；下拉里 `mine` 排在前面并提示「我的」，当前课程 `canEdit` 时显示「编辑」到 `/mindmap/:id/edit`。
-- 课程工作台「导图」页签在页内编辑这门课绑定的课程节点，与原 `/mindmap/:nodeId/edit` 共用同一个编辑器组件。
-- 不能编辑该子树、但拥有或维护绑定了该节点的本域课程的人，可以只读读取 `GET /mindmap/:nodeId/edit`（`canEdit: false`）；`/api/mindmap/problems` 在原有「看得见该课程节点」（公开节点不限调用者，隐藏节点仍是管理员与负责教师）之外，再对这批人放行，这两类之外仍拒绝；写操作权限不变。
+- `mindmap.maps` 支持多张独立导图（`kind: 'public' | 'teacher'`），每图各自维护唯一根节点 `rootNodeId` 与 `updatedAt` 乐观锁 CAS。公共导图全局共享（无 `domainId`），采用三态 `publicVisibility`（`draft` / `teachers_only` / `public`）并可归属虚拟账号（`ownerUid`，`null` 为平台公共）；教师导图按 `(domainId, ownerUid)` 归属本域真实教师。已废除全站单树 `getMergedMap()`、旧 `courseVisibility`、旧 `ownerUids`、旧 `coursePins`、节点 `problemIds` 与 `TrainingDoc.knowledgeCourseNodeId`。
+- 公共导图管理权限固定为全局特权 `PRIV_EDIT_SYSTEM || PRIV_MANAGE_PUBLIC_MINDMAP`（`1 << 26`），集中在 `/admin/mindmap` 管理；`/mindmap` 仅面向全员只读展示 `public` 公共导图（无编辑入口、不混入私人图）；课程工作台「导图」页签与 `/teach/mindmaps` 仅支持教师本人编辑自己的教师导图，`/mindmap/:nodeId/edit` 等旧共享子树路径固定返回 HTTP 410。
+- 双轨挂题指针：公共轨 `ProblemDoc.knowledgeNodeIds` 仅允许指向 `kind: 'public'` 非根节点（允许多公共图挂载，废除单值 `knowledgeMapId`），且是全局 `ProblemDoc.tag` 的唯一推导源；教师轨节点仅存有序去重 `problemDocIds`（上限 500、恒无全局 `tags`、绝不写 `ProblemDoc.tag`），读取端按调用者实时 ACL 过滤并向编辑者标记 `ok | unshared | archived | deleted` 支持一键清理，且不阻断原题取消共享、归档或删除。
+- 课程通过可选 `TrainingDoc.mindmapId` 绑定已发布公共导图（只读跟随）或本人教师导图；首次自定义只读公共图时触发 CoW 派生为本人教师导图（节点记录 `sourcePublicNodeId`）并原子切换课程 `mindmapId`、重映射章节 `sourceMindmapNodeId`；上游同步采用手动纯增量 Pull Diff（仅追加勾选的新增节点与可用题指针，不覆写或删除本地改动）。课程协管与 `PERM_EDIT_COURSE` 对所管课程绑定的他人教师导图仅享只读查看、生成章节与一键克隆到自己名下，禁止原地修改原图。学生 `/course/:tid?view=mindmap` 统一按本课章节内学生可见题投影授权分支；删课不删导图，复制课程按显式 `mindmapCopyMode`（`keep_public | reuse_own | clone_own | none`）处理，跨教师复制强制剥离他人教师导图与章节来源。
+- 「公开到学校」（`ProblemDoc.schoolBank` 全域口径）、`teach-share` 联动共享（仅自动共享分享者本人非托管、未归档隐藏题，超管亦不得拉入他人或托管隐藏题）与公开到题库（`hidden: false`，含托管发布；赛后自动公开遇缺节点 fail-safe 保持隐藏）强制要求至少挂载 1 个已发布公共导图（`public` / `teachers_only`）非根节点（支持单题开启 `schoolBank` 原子附带挂载并保留私有节点指针）；点对点 `problem.shareGrants` 显式豁免。已共享或已公开题禁止移除最后 1 个已发布公共节点；未共享隐藏非托管私题允许 `knowledgeNodeIds: []`。公共节点删/改 `tags`/改继承标签跨父移动与公共图降级回 `draft` 仅受公开题、`schoolBank` 题或托管引用保护，支持批量迁移 `migratePublicNodeProblems` 并重算 `tag`。
+- 源码与停服迁移 `mindmap:migrate-v3` 是不可拆部署单元，严格执行备份、只读 `plan`（导出孤岛 `schoolBank` 清单与 SHA-256 指纹）、人工确认、带闸门 CAS `apply`（自动下架孤岛 `schoolBank`、清理旧单树与残留字段、写入 `mindmap.migration_v3_done` 并建 8 项 v3 索引）、`verify`；未迁移或半迁移库一律 fail closed（HTTP 503 `MindmapMigrationRequiredError`），启动跳过冲突建索引，禁止请求路径静默回填。
+- 真实不可登录虚拟账号取代未部署的 `krypton.virtualAttributions`：直接作为 `user` 集合中带独立正整数 UID（`> 2`）、`isVirtual: true`、`priv: 0`、保留邮箱域 `@virtual.krypton.invalid` 且不写 `domain.user` 的真实账号。仅 `PRIV_EDIT_SYSTEM` 可在 `/admin/accounts` 管理（新建/改名/改简介/启停）并经 `/p/:pid/virtual-owner` 带 CAS 与 `oplog` 转移题目 `owner`；托管题 `owner` 可指向虚拟账号，同时在 `problem.permits(role='author')` 保留真实执笔教师。
+- 虚拟账号全链路 fail-closed 拦截密码登录、WebAuthn、OAuth、Vigil、找回密码、Session、API Token、代理（Impersonate）、域角色、用户组、教师/协作者指派与私信，并排除于所有排名、花名册、强制绑定、用户组候选人、任务候选人与外站评分。`/user/:uid` 展示虚拟主页（徽章、简介、公开导图与经 ACL 过滤的公开题，隐藏统计/排名/绑定徽章/私信）；`/p`、`/mindmap`、`BankPane`、`PracticeBankPane` 对教师开放 `?virtualOwnerUid=` 筛选（严格叠加在完整 ACL 之后，禁止借此探测真实教师私题）。
 
 ## 结构化代码单源码协议
 
@@ -506,7 +505,7 @@
 
 ## 学校题库协议
 
-- `ProblemDoc.schoolBank = { sharedBy, sharedAt }` 表示所有者把隐藏题共享到学校题库；缺字段即未共享，禁止回填。只有题目所有者（非托管题）或系统管理员能开关。
+- `ProblemDoc.schoolBank = { sharedBy, sharedAt }` 表示所有者把隐藏题共享到学校题库（域级生效）；缺字段即未共享，禁止回填。只有题目所有者（非托管题）或系统管理员能开关，开启及 `teach-share` 联动共享均强制要求题目已挂载至少 1 个已发布公共知识导图非根节点（点对点 `problem.shareGrants` 豁免），且已开启时禁止移除最后 1 个已发布公共节点。
 - 能浏览题库且有出题权限的人，选题范围是原范围 ∪ 公开题 ∪ 已共享隐藏题，并可打开已共享隐藏题的题面；题库浏览列表口径不变。学生在容器外永远看不到共享隐藏题。共享不授予修改权。
 - 组卷台的题目预览只对选题范围内的题返回，基础客观题带标准答案。
 
@@ -539,11 +538,11 @@
 
 ## 组卷台知识点树协议
 
-- 组卷台左栏「课程 → 知识点 → 题」只通过 `/teach-api/knowledge-tree` 与 `/teach-api/bank` 读取；数据源是导图插件的 `listTeachKnowledgeSources`。数据源是知识图谱的课程节点。
+- 组卷台 `BankPane` 与练习 `PracticeBankPane` 左侧「公共导图 / 我的导图」双树只通过 `/teach-api/knowledge-tree` 与 `/teach-api/bank` 读取；数据源是导图插件的 `listTeachKnowledgeSources`（分别返回已发布公共导图 `publicMaps` 与本域本人教师导图 `myMaps`，并支持叠加在 ACL 之后的 `?virtualOwnerUid=` 筛选）。
 - 「全选筛选结果」按当前条件读取全部分页，核对数量、重复题目与筛选条件后，用当前结果替换此前的勾选。加载失败时保留原选择。已在固定区或其它池的题保留原位置并提示跳过数量。在同一池内排序只改题序，移入已有且同分的池时采用该池分值。历史混分池保留原分并提示教师统一配分，不能靠排序消除冲突。固定题与随机池混排时，成绩页按实际试卷展示总分。
 - 清空旧分配只更新分配信息。切页确认时暂停自动保存，确认放弃后立即卸载旧表单，再读取当前数据。已发出的保存完成前不接受放弃操作。旧设置只提交修改字段，保存前核对原赛制。无及格线、题单与配分均未变的混分历史卷可以改期，发布和重新组卷仍要求同池同分。切到题目页时重读当前试卷，确认切换 ACM 前核对题单版本，取消抽题后同步更新题目页和导出中心并清除旧样卷。随机卷同值跨版本重试只接受上一版、相同轮次及仍有待完成任务的请求。
 - 旧组卷页和管理页保存配分时核对打开时的试卷版本，单题或批量改分都校验抽题等分和及格线。重算失败后部分改分只接受原选择和对应的完整目标卷重试。整表和组卷共用逐题显隐进度。同域共享题按题串行核对场次，锁内重读本场，公开前复查其他场次的隐藏要求。旧 OI 和 ACM 原页续办先核对原版、已存版及题序与配分，只处理未完成的显隐和重算。
-- 题目归属口径与导图节点面板一致：`knowledgeNodeIds`、`managedAuthoring.selectedMindmapNodeIds` 或节点收录（`problemIds`）；题数包含全部子孙，同一题只计一次，并且只计当前用户能选、当前类型能用的题。包含直接收录在课程节点本身的题。
+- 题目归属口径与双轨指针一致：公共导图树按 `knowledgeNodeIds`（及有权草稿的 `managedAuthoring.selectedMindmapNodeIds`）统计，我的导图树按节点 `problemDocIds` 与当前用户可选范围交集统计；题数包含全部子孙，同一题只计一次，并且只计当前用户能选、当前类型能用的题。
 
 ## 真实性训练可信完成协议
 
@@ -670,5 +669,5 @@ schema v2 可显式声明 `training: null`，表示仅入题库；预检不查�
 - **轮次时钟、正式受理、15 秒失联只读与 30 秒自动保存**：`contest.examControls`、`contest.examControlOps`、`contest.examFeedbackFacts` 与 `packages/common/exam-control.ts` 为唯一作答控制事实源（锁序严格 `withContestEditBoundary -> withContestTeamBoundary -> withSetParticipantBoundary`，严禁持锁调用 Vigil HTTP）。所有关闭路径持久化显式 `closeReason`（`student_hand_in | timeout | admin_force_hand_in | legacy_unknown`），恢复仅作用于最近开卷轮次，且只要本轮或全场曾开放新增反馈/自由补题/答案即不可逆锁存阻断恢复；已受理提交继续评测回写，未受理旧 `expectedControlVersion` 写请求即使恢复后仍拒收。普通网页与 `exam-mode`（含 `problem-detail`/`problem-submit`）每页仅维护唯一轻量轮询器请求 `GET /:prefix/:tid/round/control-status`（`Cache-Control: no-store`，不含题面与答案）：仅以 HTTP 200 OJ 确认为准，连续 15 秒未确认切只读并保留本地草稿（健康视频流或本机时钟不计确认，仅视频断流不切只读）；候考暂停与 `networkWait.obscurePaper` 在前后端双侧隐藏题面并阻断自动开卷；启用结束前自动保存时按最新 `effectiveDeadlineAt` 在 `D-30s` 执行一次，暂停跳过且在最后 30 秒恢复则补做一次，恢复同时延至新窗口则重排不补做，暂停至截止不补交。
 - **个人解封、单机网络锁 `network.policy.window@1` 与换机/备用机**：`client_required` 场次按每名学生单独计算普通浏览器解封时刻 `max(T, D) + B` 并按 `(domainId, uid)` 精确失效封锁缓存（带代际防并发旧读回填，互不影响同场其他学生或并发场次）。Vigil Server 与 Client 保持既有 `network.policy@1/apply` 不可变窗口与全场不可变 `targetRef` 清单，新增独立版本化带签名能力 `network.policy.window@1`（`adjust_network_policy_window` / `release_network_policy_window`）支持单机原地延长/调减/按租约回落并受 `max(baseHardEndAt, *otherActiveLeases)` 保护；缺少该能力的旧客户端明确回报 `capability_not_supported` 且不影响原全场锁路径。单机状态机严格区分 `not_sent | sent | unknown | failed | applied | awaiting_release | released | capability_not_supported`，`clientConfirmed: true` 仅在匹配 `desiredWindowRevision` 的实时终端状态确认后成立（在线遥测优先于历史回执）。换机审批与激活入场双阶段核验同校、有效登记与有效座位绑定（`exam.endpointSeatBindings`），合格名单外备用机单独下发策略不扩大全场目标；新机确认前保持 `switch_machine_lock_pending` 遮蔽且不补时，离线旧机标 `awaiting_release` 不阻塞新机并在重连补发释放前复核当前占用。
 - **机房活动开卷边界、考中追加固定题与正式补答**：仅关联未归档本域 `type:'krypton'` 机房考试活动的已发布配置化题集开放考中追加（纯课程结业考试维持原规则）；尚无人正式开卷可按原规则增删，首份开卷后仅允许通过 `contest.midExamAppendBatches` 以稳定 `batchId` 幂等全场追加固定题（支持崩溃窗口 A/B 恢复与 `persistVisibility`）或既有错题剔除，禁止删除/替换/重排或重抽已有随机池与旧配额卷。主动交卷（`closeReason === 'student_hand_in'`）、未锁分且未过有效截止的轮次在追加后进入仅补答新增题状态（强制交卷 `admin_force_hand_in`、未重开超时与 `legacy_unknown` 严禁开放补答）：锁定原题在前端与服务端对单题/混合保存、代码提交、自测及 30 秒自动保存全部原子拒绝 `exam_control_original_problem_locked`；补答交回仅清空本次 `supplementPids` 且保留原 `roundNo`、关闭时间与补考次数；计分、重算、导出、榜单、概况通过率（经 `appendedBatchOrder` 透传）与自由补题均按各轮实际发卷与补答事实保持一致。
-- **非登录虚拟署名、任务指定建组、赛后设置与概况下钻**：`krypton.virtualAttributions` 维护独立不可登录虚拟署名目录，可挂载题目与课程节点且不改写真实作者、`ownerUids`、权限或历史，按署名筛选一律先权限过滤再匹配。任务支持 `assignMode: 'self_or_admin' | 'admin_only'`、多源去重预检与限 `PRIV_EDIT_SYSTEM` 的本次名单一次性建组（`tasks.assignGroupOps` + 确定性 `plannedGroupId` 幂等重放与外部改组保护，后续与任务解耦）。新建作业/考试/比赛客观题默认 `after_deadline` 反馈，复制继承原值；普通网页 `postExamBufferMinutes` 与客户端 `clientLoginBlockAfterMinutes` 统一在「截止与赛后」面板维护并无损往返旧三态开关，全场开放条件与已开放事实由 `resolveContestAfterDeadlineState` 与 `contest.examFeedbackFacts` 统一收敛。概况页按固定题区/抽题池汇总并逐题分页（加权总题次，零尝试示「—」），点击逐题人数下钻名单与 `problemStatsFor` 共用 `problemParticipantsFor` 且严格要求同时具备 `canViewGrades && canViewRoster`。
+- **任务指定建组、赛后设置与概况下钻**（原未部署 `krypton.virtualAttributions` 已由「知识导图 schema 约束」中的真实不可登录虚拟账号取代）：任务支持 `assignMode: 'self_or_admin' | 'admin_only'`、多源去重预检与限 `PRIV_EDIT_SYSTEM` 的本次名单一次性建组（`tasks.assignGroupOps` + 确定性 `plannedGroupId` 幂等重放与外部改组保护，后续与任务解耦）。新建作业/考试/比赛客观题默认 `after_deadline` 反馈，复制继承原值；普通网页 `postExamBufferMinutes` 与客户端 `clientLoginBlockAfterMinutes` 统一在「截止与赛后」面板维护并无损往返旧三态开关，全场开放条件与已开放事实由 `resolveContestAfterDeadlineState` 与 `contest.examFeedbackFacts` 统一收敛。概况页按固定题区/抽题池汇总并逐题分页（加权总题次，零尝试示「—」），点击逐题人数下钻名单与 `problemStatsFor` 共用 `problemParticipantsFor` 且严格要求同时具备 `canViewGrades && canViewRoster`。
 

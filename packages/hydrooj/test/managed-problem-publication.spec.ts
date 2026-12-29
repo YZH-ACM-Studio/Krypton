@@ -14,6 +14,19 @@ class TestValidationError extends Error {
 let topology = 'Single';
 let problemDoc: any;
 let trainingDoc: any;
+let hasPublishedPublicNode = true;
+const savedHydro = (global as any).Hydro;
+(global as any).Hydro = {
+    ...(savedHydro || {}),
+    model: {
+        ...((savedHydro && savedHydro.model) || {}),
+        mindmap: {
+            async hasPublishedPublicMindmapNode() {
+                return hasPublishedPublicNode;
+            },
+        },
+    },
+};
 let casMode: 'success' | 'null' | 'throw-after-write' | 'throw-before-write' = 'success';
 let attachMode: 'success' | 'throw-after-write' = 'success';
 let pullMode: 'success' | 'throw' = 'success';
@@ -186,6 +199,7 @@ async function captureFailure(work: Promise<unknown>) {
 }
 
 beforeEach(() => {
+    hasPublishedPublicNode = true;
     topology = 'Single';
     casMode = 'success';
     attachMode = 'success';
@@ -505,5 +519,13 @@ describe('P2.14 managed problem publication persistence', () => {
         } finally {
             documentColl.updateOne = originalUpdateOne;
         }
+    });
+
+    it('rejects publishing (finalHidden: false) when no published public mindmap node is present', async () => {
+        hasPublishedPublicNode = false;
+        const err = await captureFailure(publication.commitManagedProblemPublication(input(false)));
+        expect(err?.name).to.equal('PUBLIC_MINDMAP_NODE_REQUIRED');
+        expect(calls.problemUpdates).to.have.lengthOf(0);
+        expect(calls.updates).to.have.lengthOf(0);
     });
 });

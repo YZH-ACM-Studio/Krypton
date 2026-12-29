@@ -1,6 +1,20 @@
 import { isRecord } from '@hydrooj/common';
 import { groupRefPlainLabel, type GroupRefOption } from '@/components/teach/group-ref-picker';
-import type { CourseNodeVisibility } from '../mindmap/types';
+import {
+  readMindmapNode,
+  readPublicMindmap,
+  readPublicVisibility,
+  readTeacherMindmap,
+  readVirtualAccountSummary,
+  type BoundCourseSummary,
+  type MindmapKind,
+  type MindmapLayoutDirection,
+  type MindmapNode,
+  type PublicMindmap,
+  type PublicMindmapVisibility,
+  type TeacherMindmap,
+  type VirtualAccountSummary,
+} from '../mindmap/types';
 
 export type CourseExamGate = 'percent' | 'chapter' | 'all';
 
@@ -57,9 +71,7 @@ export interface CourseRecord {
   pid?: string | number;
   rule?: string;
   uname?: string;
-  /** Course editor parser still copies this. The mindmap tab submits knowledgeCourseNodeId. */
   mindmapId?: string | number;
-  knowledgeCourseNodeId?: string | number;
 }
 
 export function courseAssignsUserGroups(course: Pick<CourseRecord, 'courseGroupIds'>): boolean {
@@ -308,6 +320,8 @@ export interface ChapterDraft {
   sourceMindmapBody?: string;
 }
 
+/* ─── Course Mindmap Student View (`/course/:tid?view=mindmap`) ─── */
+
 export interface CourseMindmapProblem {
   domainId: string;
   docId: number;
@@ -317,7 +331,6 @@ export interface CourseMindmapProblem {
   chapters: Array<{ id: number; title: string }>;
 }
 
-/** Course-node subtree node from courseMindmapForView. First-layer parentId is null. */
 export interface CourseMindmapNode {
   id: string;
   parentId: string | null;
@@ -326,18 +339,85 @@ export interface CourseMindmapNode {
   description?: string;
 }
 
+export interface CourseMindmapMapMeta {
+  id: string;
+  kind: MindmapKind;
+  title: string;
+  rootNodeId: string;
+  layoutDirection: MindmapLayoutDirection;
+  publicVisibility?: PublicMindmapVisibility;
+}
+
 export interface CourseMindmapCourseNode {
   id: string;
   title: string;
-  visibility: CourseNodeVisibility;
+  kind: MindmapKind;
 }
 
-/** Student course mindmap. No map config; the course node is the subtree root. */
+/** Unified student course mindmap projection (public or teacher bound mindmap). */
 export interface CourseMindmapData {
+  map: CourseMindmapMapMeta;
   courseNode: CourseMindmapCourseNode;
   nodes: CourseMindmapNode[];
   problems: CourseMindmapProblem[];
   usedNodeIds: string[];
+}
+
+/* ─── Course Workbench Mindmap Workspace (`GET /course/:tid/edit`) ─── */
+
+export type CourseMindmapBindingState =
+  | 'unbound'
+  | 'public_readonly'
+  | 'teacher_owned'
+  | 'teacher_readonly_other';
+
+export type CourseMindmapCopyMode = 'keep_public' | 'reuse_own' | 'clone_own' | 'none';
+
+export interface CourseMindmapUpstreamSummary {
+  _id: string;
+  title: string;
+  publicVisibility: PublicMindmapVisibility;
+  updatedAt: string;
+  hasUpdates: boolean;
+}
+
+export interface CourseAvailablePublicMap {
+  _id: string;
+  kind: 'public';
+  title: string;
+  description?: string;
+  publicVisibility: 'public' | 'teachers_only';
+  ownerUid: number | null;
+  virtualOwner?: VirtualAccountSummary;
+  order: number;
+  updatedAt: string;
+}
+
+export interface CourseAvailableTeacherMap {
+  _id: string;
+  kind: 'teacher';
+  title: string;
+  description?: string;
+  sourcePublicMapId: string | null;
+  sourcePublicMapSyncedAt: string | null;
+  updatedAt: string;
+}
+
+export type CourseBoundMindmap = PublicMindmap | (TeacherMindmap & { ownerName?: string });
+
+export interface CourseMindmapWorkspace {
+  bindingState: CourseMindmapBindingState;
+  boundMindmapId: string | null;
+  mindmap: CourseBoundMindmap | null;
+  nodes: MindmapNode[];
+  canEditStructure: boolean;
+  canForkPublic: boolean;
+  canCloneToOwn: boolean;
+  canGenerateChapters: boolean;
+  boundCourses: BoundCourseSummary[];
+  upstreamPublicMap: CourseMindmapUpstreamSummary | null;
+  availablePublicMaps: CourseAvailablePublicMap[];
+  availableTeacherMaps: CourseAvailableTeacherMap[];
 }
 
 function readMindmapText(value: unknown, field: string): string {
@@ -350,16 +430,39 @@ function readMindmapNodeId(value: unknown, field: string): string {
   return value;
 }
 
+function readMindmapKind(value: unknown, field: string): MindmapKind {
+  if (value !== 'public' && value !== 'teacher') throw new TypeError(`${field} is invalid`);
+  return value;
+}
+
+function readCourseMindmapMapMeta(value: unknown): CourseMindmapMapMeta {
+  if (!isRecord(value)) throw new TypeError('map must be an object');
+  const layoutDirection = value.layoutDirection;
+  if (layoutDirection !== 'RIGHT' && layoutDirection !== 'DOWN') {
+    throw new TypeError('map.layoutDirection is invalid');
+  }
+  const title = readMindmapText(value.title, 'map.title');
+  if (title.trim() === '') throw new TypeError('map.title must be a string');
+  const publicVisibility =
+    value.publicVisibility !== undefined ? readPublicVisibility(value.publicVisibility, 'map.publicVisibility is invalid') : undefined;
+  return {
+    id: readMindmapNodeId(value.id, 'map.id'),
+    kind: readMindmapKind(value.kind, 'map.kind'),
+    title,
+    rootNodeId: readMindmapNodeId(value.rootNodeId, 'map.rootNodeId'),
+    layoutDirection,
+    ...(publicVisibility ? { publicVisibility } : {}),
+  };
+}
+
 function readCourseMindmapCourseNode(value: unknown): CourseMindmapCourseNode {
   if (!isRecord(value)) throw new TypeError('courseNode must be an object');
-  const visibility = value.visibility;
-  if (visibility !== 'public' && visibility !== 'hidden' && visibility !== 'private') throw new TypeError('courseNode.visibility is invalid');
   const title = readMindmapText(value.title, 'courseNode.title');
   if (title.trim() === '') throw new TypeError('courseNode.title must be a string');
   return {
     id: readMindmapNodeId(value.id, 'courseNode.id'),
     title,
-    visibility,
+    kind: readMindmapKind(value.kind, 'courseNode.kind'),
   };
 }
 
@@ -409,17 +512,144 @@ function readCourseMindmapProblem(value: unknown, index: number): CourseMindmapP
   };
 }
 
-/** Fail closed on the student mindmap payload from courseMindmapForView. */
+/** Fail closed on the unified student mindmap payload from `GET /course/:tid?view=mindmap`. */
 export function readCourseMindmapData(value: unknown): CourseMindmapData {
   if (!isRecord(value)) throw new TypeError('课程导图数据无效');
+  const map = readCourseMindmapMapMeta(value.map);
   const courseNode = readCourseMindmapCourseNode(value.courseNode);
   if (!Array.isArray(value.nodes)) throw new TypeError('nodes must be an array');
   const nodes = value.nodes.map((node, index) => readCourseMindmapNode(node, index));
   if (new Set(nodes.map((node) => node.id)).size !== nodes.length) throw new TypeError('课程导图节点 id 重复');
-  if (nodes.some((node) => node.id === courseNode.id)) throw new TypeError('课程导图包含课程节点自身');
   if (!Array.isArray(value.problems)) throw new TypeError('problems must be an array');
   const problems = value.problems.map((problem, index) => readCourseMindmapProblem(problem, index));
   if (!Array.isArray(value.usedNodeIds)) throw new TypeError('usedNodeIds must be an array');
   const usedNodeIds = value.usedNodeIds.map((id, index) => readMindmapNodeId(id, `usedNodeIds[${index}]`));
-  return { courseNode, nodes, problems, usedNodeIds };
+  return { map, courseNode, nodes, problems, usedNodeIds };
+}
+
+function readAvailablePublicMap(value: unknown, index: number): CourseAvailablePublicMap {
+  if (!isRecord(value) || value.kind !== 'public') throw new TypeError(`availablePublicMaps[${index}] is invalid`);
+  const vis = value.publicVisibility;
+  if (vis !== 'public' && vis !== 'teachers_only') throw new TypeError(`availablePublicMaps[${index}].publicVisibility is invalid`);
+  let ownerUid: number | null = null;
+  if (value.ownerUid !== null && value.ownerUid !== undefined) {
+    if (typeof value.ownerUid !== 'number' || !Number.isSafeInteger(value.ownerUid) || value.ownerUid < 1) {
+      throw new TypeError(`availablePublicMaps[${index}].ownerUid is invalid`);
+    }
+    ownerUid = value.ownerUid;
+  }
+  const virtualOwner =
+    Object.hasOwn(value, 'virtualOwner') && value.virtualOwner != null
+      ? readVirtualAccountSummary(value.virtualOwner)
+      : undefined;
+  const order = typeof value.order === 'number' && Number.isFinite(value.order) ? value.order : 0;
+  return {
+    _id: readMindmapNodeId(value._id, `availablePublicMaps[${index}]._id`),
+    kind: 'public',
+    title: readMindmapText(value.title, `availablePublicMaps[${index}].title`),
+    ...(typeof value.description === 'string' ? { description: value.description } : {}),
+    publicVisibility: vis,
+    ownerUid,
+    ...(virtualOwner ? { virtualOwner } : {}),
+    order,
+    updatedAt: readMindmapText(value.updatedAt, `availablePublicMaps[${index}].updatedAt`),
+  };
+}
+
+function readAvailableTeacherMap(value: unknown, index: number): CourseAvailableTeacherMap {
+  if (!isRecord(value) || value.kind !== 'teacher') throw new TypeError(`availableTeacherMaps[${index}] is invalid`);
+  return {
+    _id: readMindmapNodeId(value._id, `availableTeacherMaps[${index}]._id`),
+    kind: 'teacher',
+    title: readMindmapText(value.title, `availableTeacherMaps[${index}].title`),
+    ...(typeof value.description === 'string' ? { description: value.description } : {}),
+    sourcePublicMapId: typeof value.sourcePublicMapId === 'string' ? value.sourcePublicMapId : null,
+    sourcePublicMapSyncedAt: typeof value.sourcePublicMapSyncedAt === 'string' ? value.sourcePublicMapSyncedAt : null,
+    updatedAt: readMindmapText(value.updatedAt, `availableTeacherMaps[${index}].updatedAt`),
+  };
+}
+
+function readBoundMindmap(value: unknown): CourseBoundMindmap | null {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) throw new TypeError('mindmapWorkspace.mindmap is invalid');
+  if (value.kind === 'public') return readPublicMindmap(value);
+  if (value.kind === 'teacher') {
+    const base = readTeacherMindmap(value);
+    const ownerName = typeof value.ownerName === 'string' ? value.ownerName : undefined;
+    return { ...base, ...(ownerName ? { ownerName } : {}) };
+  }
+  throw new TypeError('mindmapWorkspace.mindmap.kind is invalid');
+}
+
+function readUpstreamSummary(value: unknown): CourseMindmapUpstreamSummary | null {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value) || typeof value.hasUpdates !== 'boolean') {
+    throw new TypeError('mindmapWorkspace.upstreamPublicMap is invalid');
+  }
+  return {
+    _id: readMindmapNodeId(value._id, 'upstreamPublicMap._id'),
+    title: readMindmapText(value.title, 'upstreamPublicMap.title'),
+    publicVisibility: readPublicVisibility(value.publicVisibility, 'upstreamPublicMap.publicVisibility is invalid'),
+    updatedAt: readMindmapText(value.updatedAt, 'upstreamPublicMap.updatedAt'),
+    hasUpdates: value.hasUpdates,
+  };
+}
+
+/** Fail closed on `mindmapWorkspace` from `GET /course/:tid/edit` or mindmap POST mutations. */
+export function readCourseMindmapWorkspace(value: unknown): CourseMindmapWorkspace {
+  if (!isRecord(value)) throw new TypeError('mindmapWorkspace must be an object');
+  const bindingState = value.bindingState;
+  if (
+    bindingState !== 'unbound' &&
+    bindingState !== 'public_readonly' &&
+    bindingState !== 'teacher_owned' &&
+    bindingState !== 'teacher_readonly_other'
+  ) {
+    throw new TypeError('mindmapWorkspace.bindingState is invalid');
+  }
+  const boundMindmapId =
+    value.boundMindmapId === null || value.boundMindmapId === undefined
+      ? null
+      : readMindmapNodeId(value.boundMindmapId, 'mindmapWorkspace.boundMindmapId');
+  const mindmap = readBoundMindmap(value.mindmap);
+  if (!Array.isArray(value.nodes)) throw new TypeError('mindmapWorkspace.nodes must be an array');
+  const nodes = value.nodes.map(readMindmapNode);
+  if (
+    typeof value.canEditStructure !== 'boolean' ||
+    typeof value.canForkPublic !== 'boolean' ||
+    typeof value.canCloneToOwn !== 'boolean' ||
+    typeof value.canGenerateChapters !== 'boolean'
+  ) {
+    throw new TypeError('mindmapWorkspace capability flags are invalid');
+  }
+  const boundCourses: BoundCourseSummary[] = Array.isArray(value.boundCourses)
+    ? value.boundCourses.map((course, idx) => {
+        if (!isRecord(course)) throw new TypeError(`mindmapWorkspace.boundCourses[${idx}] is invalid`);
+        return {
+          tid: readMindmapNodeId(course.tid, `boundCourses[${idx}].tid`),
+          title: readMindmapText(course.title, `boundCourses[${idx}].title`),
+        };
+      })
+    : [];
+  const upstreamPublicMap = readUpstreamSummary(value.upstreamPublicMap);
+  const availablePublicMaps = Array.isArray(value.availablePublicMaps)
+    ? value.availablePublicMaps.map(readAvailablePublicMap)
+    : [];
+  const availableTeacherMaps = Array.isArray(value.availableTeacherMaps)
+    ? value.availableTeacherMaps.map(readAvailableTeacherMap)
+    : [];
+  return {
+    bindingState,
+    boundMindmapId,
+    mindmap,
+    nodes,
+    canEditStructure: value.canEditStructure,
+    canForkPublic: value.canForkPublic,
+    canCloneToOwn: value.canCloneToOwn,
+    canGenerateChapters: value.canGenerateChapters,
+    boundCourses,
+    upstreamPublicMap,
+    availablePublicMaps,
+    availableTeacherMaps,
+  };
 }

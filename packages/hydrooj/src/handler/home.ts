@@ -13,6 +13,7 @@ import {
     BadRequestError,
     BlacklistedError,
     DomainAlreadyExistsError,
+    ForbiddenError,
     InvalidTokenError,
     NotFoundError,
     PermissionError,
@@ -209,8 +210,13 @@ export class HomeHandler extends Handler {
 
     async getRanking(domainId: string, limit = 50) {
         if (!this.user.hasPerm(PERM.PERM_VIEW_RANKING)) return [];
+        const virtualModel = (global as any).Hydro?.model?.virtualAccount;
+        const virtualUids: number[] =
+            typeof virtualModel?.listVirtualAccountUids === 'function' ? await virtualModel.listVirtualAccountUids() : [];
+        const uidFilter: Record<string, unknown> = { $gt: SUPERADMIN_UID };
+        if (virtualUids.length) uidFilter.$nin = virtualUids;
         const dudocs = await domain
-            .getMultiUserInDomain(domainId, { join: true, uid: { $gt: SUPERADMIN_UID }, rp: { $gt: 0 } })
+            .getMultiUserInDomain(domainId, { join: true, uid: uidFilter, rp: { $gt: 0 } })
             .sort({ rp: -1 })
             .project({ uid: 1 })
             .limit(limit)
@@ -840,6 +846,9 @@ export class HomeMessagesHandler extends Handler {
         this.checkPriv(PRIV.PRIV_SEND_MESSAGE);
         const udoc = await user.getById('system', uid);
         if (!udoc) throw new UserNotFoundError(uid);
+        if (udoc.isVirtual === true || udoc._udoc?.isVirtual === true) {
+            throw new ForbiddenError(localizedErrorText`不能向虚拟账号发送私信`);
+        }
         if (udoc.avatar) udoc.avatarUrl = avatar(udoc.avatar);
         const mdoc = await message.send(this.user._id, uid, content, message.FLAG_UNREAD);
         this.back({ mdoc, udoc });

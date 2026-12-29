@@ -298,6 +298,7 @@ function previewBody(docId: number): Record<string, unknown> | null {
 }
 
 function route(url: URL, method: string): Response | Promise<Response> {
+  if (url.pathname === '/api/virtual-accounts') return jsonResponse({ items: [], canManage: false });
   if (url.pathname === '/teach-api/knowledge-tree') return jsonResponse(tree);
   if (url.pathname === '/teach-api/bank') {
     const page = Number(url.searchParams.get('page') ?? '1');
@@ -613,7 +614,9 @@ describe('compose bank pane', () => {
 
     expect(await screen.findByRole('button', { name: '图论' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '题库' })).toBeInTheDocument();
-    expect(screen.getByText('课程')).toBeInTheDocument();
+    expect(screen.getByText('导图')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: '公共导图' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: '我的导图' })).toBeInTheDocument();
     const boxes = screen.getAllByRole('combobox');
     expect(boxes.some((box) => (box.textContent ?? '').includes('算法知识图谱'))).toBe(true);
     expect(boxes.some((box) => (box.textContent ?? '').includes('空课程'))).toBe(false);
@@ -656,8 +659,9 @@ describe('compose bank pane', () => {
     expect(bankCalls.length).toBeGreaterThan(0);
     const query = new URL(latestBankUrl(), ORIGIN).searchParams;
     expect(query.get('type')).toBe('acm');
-    expect(query.get('course')).toBe('algo');
-    expect(query.get('node')).toBe('graph');
+    expect(query.get('knowledgeSource')).toBe('public');
+    expect(query.get('knowledgeMapId')).toBe('algo');
+    expect(query.get('knowledgeNodeId')).toBe('graph');
     await waitFor(() => {
       expect(loadedDocIds(onItemsLoaded).sort((left, right) => left - right)).toEqual([11, 12]);
     });
@@ -1069,26 +1073,74 @@ describe('compose bank pane', () => {
     expect(warning.closest('[role="status"]')).not.toBeNull();
     expect(within(dialog).queryByText('选项27')).toBeNull();
     expect(screen.getByRole('region', { name: '题库' })).toBeInTheDocument();
-    expect(screen.getByText('课程')).toBeInTheDocument();
+    expect(screen.getByText('导图')).toBeInTheDocument();
     expect(screen.getAllByText('选项很多的单选题').length).toBeGreaterThan(0);
   });
 
-  it('filters teach knowledge tree and bank items by virtualAttributionId and displays attribution badge while preserving real ownerName (MAP.2 A72/X10)', async () => {
-    const attrId = '67d000000000000000000021';
-    tree = {
-      ...algoTree(),
-      virtualAttributions: [
-        { id: attrId, name: '计算机学院教研室', active: true },
-        { id: '67d000000000000000000022', name: '已停用教研组', active: false },
+  it('switches between 公共导图 and 我的导图 tabs, sends knowledgeSource/knowledgeMapId/knowledgeNodeId, and filters by virtualOwnerUid from /api/virtual-accounts', async () => {
+    const virtualUid = 9021;
+    const virtualCatalog = [
+      { uid: virtualUid, uname: '计算机学院教研室', bio: '课程组', active: true },
+      { uid: 9022, uname: '已停用教研组', bio: '', active: false },
+    ];
+    const dualTree = {
+      publicMaps: [
+        {
+          kind: 'public',
+          id: 'pub-algo',
+          mapId: 'pub-algo',
+          rootNodeId: 'pub-algo-root',
+          title: '算法知识图谱',
+          publicVisibility: 'public',
+          ownerUid: virtualUid,
+          virtualOwner: virtualCatalog[0],
+          total: 2,
+          nodes: [knowledgeNode('graph', '图论', 2)],
+        },
       ],
-    } as typeof tree;
+      myMaps: [
+        {
+          kind: 'teacher',
+          id: 'my-map-1',
+          mapId: 'my-map-1',
+          rootNodeId: 'my-map-1-root',
+          title: '王老师的期末复习图',
+          domainId: 'system',
+          ownerUid: 42,
+          sourcePublicMapId: 'pub-algo',
+          sourcePublicMapSyncedAt: '2026-12-29T00:00:00.000Z',
+          total: 1,
+          nodes: [knowledgeNode('my-node-1', '期末必刷', 1)],
+        },
+      ],
+      virtualAccounts: virtualCatalog,
+    };
     bankItems = [
       {
         ...HIDDEN_SHARED,
-        virtualAttributionId: attrId,
-        virtualAttribution: { id: attrId, name: '计算机学院教研室', active: true },
+        virtualOwnerUid: virtualUid,
+        virtualOwner: virtualCatalog[0],
+        hasPublishedPublicNode: true,
       } as TeachBankItem,
     ];
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const parsed = new URL(url, ORIGIN);
+        if (parsed.pathname.endsWith('/api/virtual-accounts')) {
+          captured.push({ url, method: requestMethod(input, init), body: '' });
+          return jsonResponse({ items: virtualCatalog, canManage: false });
+        }
+        if (parsed.pathname.endsWith('/teach-api/knowledge-tree')) {
+          captured.push({ url, method: requestMethod(input, init), body: '' });
+          return jsonResponse(dualTree);
+        }
+        return originalFetch(input, init);
+      }),
+    );
 
     const { user } = renderLoaded({ type: 'exam' });
     await openNode(user, '图论');
@@ -1098,60 +1150,96 @@ describe('compose bank pane', () => {
     expect(within(row).getByText('共享自郑老师')).toBeInTheDocument();
     expect(within(row).getByText('计算机学院教研室')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('combobox', { name: '展示署名' }));
+    // Filter by virtualOwnerUid
+    await user.click(screen.getByRole('combobox', { name: '归属虚拟账号' }));
     await user.click(screen.getByRole('option', { name: '计算机学院教研室' }));
 
     await waitFor(() => {
       const matchedBank = captured.some((req) => {
         const parsed = new URL(req.url, ORIGIN);
-        return parsed.pathname.endsWith('/teach-api/bank') && parsed.searchParams.get('virtualAttributionId') === attrId;
+        return parsed.pathname.endsWith('/teach-api/bank') && parsed.searchParams.get('virtualOwnerUid') === String(virtualUid);
       });
       const matchedTree = captured.some((req) => {
         const parsed = new URL(req.url, ORIGIN);
-        return parsed.pathname.endsWith('/teach-api/knowledge-tree') && parsed.searchParams.get('virtualAttributionId') === attrId;
+        return parsed.pathname.endsWith('/teach-api/knowledge-tree') && parsed.searchParams.get('virtualOwnerUid') === String(virtualUid);
       });
       expect(matchedBank).toBe(true);
       expect(matchedTree).toBe(true);
     });
+
+    // Switch to 我的导图 tab and drill into teacher node
+    await user.click(screen.getByRole('tab', { name: '我的导图' }));
+    expect(screen.queryByRole('combobox', { name: '归属虚拟账号' })).toBeNull();
+    await openNode(user, '期末必刷');
+    await waitFor(() => {
+      const query = new URL(latestBankUrl(), ORIGIN).searchParams;
+      expect(query.get('knowledgeSource')).toBe('teacher');
+      expect(query.get('knowledgeMapId')).toBe('my-map-1');
+      expect(query.get('knowledgeNodeId')).toBe('my-node-1');
+      expect(query.get('virtualOwnerUid')).toBeNull();
+    });
   });
 
-  it('falls back to 全部课程 and still queries /teach-api/bank when virtualAttributionId filter yields zero visible courses (MAP.2 A72/A73 Scenario A)', async () => {
-    const attrId = '67d000000000000000000031';
-    const catalog = [{ id: attrId, name: '计算机学院教研室', active: true }];
-    tree = {
-      ...algoTree(),
-      virtualAttributions: catalog,
-    } as typeof tree;
-    const unattachedPublic = bankItem({
-      docId: 99,
-      pid: 'P0099',
-      title: '未挂课程的公开署名题',
-      kind: 'programming',
-      courseId: null,
-      nodePath: [],
-    });
-    bankItems = [
-      {
-        ...unattachedPublic,
-        virtualAttributionId: attrId,
-        virtualAttribution: { id: attrId, name: '计算机学院教研室', active: true },
-      } as TeachBankItem,
-    ];
+  it('does not refetch knowledge-tree when switching tracks without virtualOwnerUid, and clears stale nodeId when virtualOwnerUid switches to another map', async () => {
+    const virtualA = { uid: 9041, uname: '虚拟组 A', bio: '', active: true };
+    const virtualB = { uid: 9042, uname: '虚拟组 B', bio: '', active: true };
+    const mapA = {
+      kind: 'public',
+      id: 'map-a',
+      mapId: 'map-a',
+      rootNodeId: 'map-a-root',
+      title: '导图 A',
+      publicVisibility: 'public',
+      ownerUid: virtualA.uid,
+      virtualOwner: virtualA,
+      total: 1,
+      nodes: [knowledgeNode('node-a1', '节点 A1', 1)],
+    };
+    const mapB = {
+      kind: 'public',
+      id: 'map-b',
+      mapId: 'map-b',
+      rootNodeId: 'map-b-root',
+      title: '导图 B',
+      publicVisibility: 'public',
+      ownerUid: virtualB.uid,
+      virtualOwner: virtualB,
+      total: 1,
+      nodes: [knowledgeNode('node-b1', '节点 B1', 1)],
+    };
+    const myMap = {
+      kind: 'teacher',
+      id: 'my-map-2',
+      mapId: 'my-map-2',
+      rootNodeId: 'my-map-2-root',
+      title: '我的专属图',
+      domainId: 'system',
+      ownerUid: 42,
+      sourcePublicMapId: null,
+      sourcePublicMapSyncedAt: null,
+      total: 1,
+      nodes: [knowledgeNode('my-node-2', '我的节点', 1)],
+    };
+    bankItems = [TRAVERSAL];
 
     const originalFetch = globalThis.fetch;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url = requestUrl(input);
         const parsed = new URL(url, ORIGIN);
-        if (
-          parsed.pathname.endsWith('/teach-api/knowledge-tree') &&
-          parsed.searchParams.get('virtualAttributionId') === attrId
-        ) {
-          captured.push({ url, method: init?.method || 'GET', body: '' });
-          return new Response(JSON.stringify({ courses: [], virtualAttributions: catalog }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
+        if (parsed.pathname.endsWith('/api/virtual-accounts')) {
+          captured.push({ url, method: requestMethod(input, init), body: '' });
+          return jsonResponse({ items: [virtualA, virtualB], canManage: false });
+        }
+        if (parsed.pathname.endsWith('/teach-api/knowledge-tree')) {
+          captured.push({ url, method: requestMethod(input, init), body: '' });
+          const filterUid = parsed.searchParams.get('virtualOwnerUid');
+          const publicMaps = filterUid === String(virtualB.uid) ? [mapB] : [mapA];
+          return jsonResponse({
+            publicMaps,
+            myMaps: [myMap],
+            virtualAccounts: [virtualA, virtualB],
           });
         }
         return originalFetch(input, init);
@@ -1159,28 +1247,171 @@ describe('compose bank pane', () => {
     );
 
     const { user } = renderLoaded({ type: 'exam' });
-    // Initially viewing tree for default course 'algo'
+    await screen.findByRole('button', { name: '节点 A1' });
+    const initialTreeCalls = callsTo('/teach-api/knowledge-tree').length;
+
+    // Switching 公共导图 <-> 我的导图 without virtualOwnerUid must not refetch knowledge-tree
+    await user.click(screen.getByRole('tab', { name: '我的导图' }));
+    await screen.findByRole('button', { name: '我的节点' });
+    await user.click(screen.getByRole('tab', { name: '公共导图' }));
+    await screen.findByRole('button', { name: '节点 A1' });
+    expect(callsTo('/teach-api/knowledge-tree')).toHaveLength(initialTreeCalls);
+
+    // Open node-a1 in map-a, then switch virtualOwnerUid to virtualB (whose tree only has map-b)
+    await openNode(user, '节点 A1');
+    await screen.findByText('图的遍历');
+    await user.click(screen.getByRole('combobox', { name: '归属虚拟账号' }));
+    await user.click(screen.getByRole('option', { name: '虚拟组 B' }));
+
+    // Must switch to map-b and reset nodeId (back to tree view showing 节点 B1) without ever sending map-b + node-a1
+    expect(await screen.findByRole('button', { name: '节点 B1' })).toBeInTheDocument();
+    const invalidMismatchedBankCall = callsTo('/teach-api/bank').some((req) => {
+      const params = new URL(req.url, ORIGIN).searchParams;
+      return params.get('knowledgeMapId') === 'map-b' && params.get('knowledgeNodeId') === 'node-a1';
+    });
+    expect(invalidMismatchedBankCall).toBe(false);
+  });
+
+  it('falls back to 全部导图 and queries /teach-api/bank when virtualOwnerUid filter yields zero visible public maps', async () => {
+    const virtualUid = 9031;
+    const catalog = [{ uid: virtualUid, uname: '计算机学院教研室', bio: '', active: true }];
+    const unattachedPublic = bankItem({
+      docId: 99,
+      pid: 'P0099',
+      title: '未挂公共导图的虚拟归属题',
+      kind: 'programming',
+      courseId: null,
+      nodePath: [],
+    });
+    bankItems = [
+      {
+        ...unattachedPublic,
+        virtualOwnerUid: virtualUid,
+        virtualOwner: catalog[0],
+      } as TeachBankItem,
+    ];
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const parsed = new URL(url, ORIGIN);
+        if (parsed.pathname.endsWith('/api/virtual-accounts')) {
+          captured.push({ url, method: requestMethod(input, init), body: '' });
+          return jsonResponse({ items: catalog, canManage: false });
+        }
+        if (
+          parsed.pathname.endsWith('/teach-api/knowledge-tree') &&
+          parsed.searchParams.get('virtualOwnerUid') === String(virtualUid)
+        ) {
+          captured.push({ url, method: requestMethod(input, init), body: '' });
+          return jsonResponse({ publicMaps: [], myMaps: [], virtualAccounts: catalog });
+        }
+        return originalFetch(input, init);
+      }),
+    );
+
+    const { user } = renderLoaded({ type: 'exam' });
     await screen.findByText('图论');
 
-    // Switch to virtualAttributionId whose attributed course is private (server returns courses: [])
-    await user.click(screen.getByRole('combobox', { name: '展示署名' }));
+    await user.click(screen.getByRole('combobox', { name: '归属虚拟账号' }));
     await user.click(screen.getByRole('option', { name: '计算机学院教研室' }));
 
-    // Must fall back to course=all, keep course combobox usable, NEVER dead-end on 没有课程/还没有课程, and display P0099
-    await screen.findByText('未挂课程的公开署名题');
-    expect(screen.queryByText('还没有课程')).toBeNull();
-    expect(screen.queryByText('没有课程')).toBeNull();
-    expect(screen.getByRole('combobox', { name: '课程' })).toBeInTheDocument();
+    await screen.findByText('未挂公共导图的虚拟归属题');
+    expect(screen.getByRole('combobox', { name: '导图' })).toBeInTheDocument();
     expect(
       captured.some((req) => {
         const parsed = new URL(req.url, ORIGIN);
         return (
           parsed.pathname.endsWith('/teach-api/bank') &&
-          parsed.searchParams.get('course') === 'all' &&
-          parsed.searchParams.get('node') === 'all' &&
-          parsed.searchParams.get('virtualAttributionId') === attrId
+          parsed.searchParams.get('knowledgeSource') === 'all' &&
+          parsed.searchParams.get('knowledgeMapId') === 'all' &&
+          parsed.searchParams.get('knowledgeNodeId') === 'all' &&
+          parsed.searchParams.get('virtualOwnerUid') === String(virtualUid)
         );
       }),
     ).toBe(true);
+  });
+
+  it('opens PublicMindmapNodePickerDialog in BankPreview when enabling schoolBank hits PUBLIC_MINDMAP_NODE_REQUIRED', async () => {
+    bankItems = [MINE_SINGLE];
+    const originalFetch = globalThis.fetch;
+    let shareAttempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = requestMethod(input, init);
+        const parsed = new URL(url, ORIGIN);
+        const body = await requestBody(input, init);
+        if (parsed.pathname === '/problem/school-bank/public-nodes') {
+          captured.push({ url, method, body });
+          return jsonResponse({
+            nodes: [
+              {
+                id: 'pub-node-graph',
+                mapId: 'algo',
+                mapTitle: '算法知识图谱',
+                publicVisibility: 'public',
+                title: '图论',
+                pathText: '算法知识图谱 / 图论',
+                tags: ['图论'],
+              },
+            ],
+          });
+        }
+        if (parsed.pathname === '/problem/school-bank' && method === 'POST') {
+          captured.push({ url, method, body });
+          shareAttempt += 1;
+          if (shareAttempt === 1) {
+            return jsonResponse(
+              {
+                code: 'PUBLIC_MINDMAP_NODE_REQUIRED',
+                missingPublicNodeDocIds: [MINE_SINGLE.docId],
+                missingPublicNodePids: [MINE_SINGLE.pid],
+                error: {
+                  name: 'PUBLIC_MINDMAP_NODE_REQUIRED',
+                  errorCode: 'PUBLIC_MINDMAP_NODE_REQUIRED',
+                  code: 409,
+                  status: 409,
+                  params: ['请先挂载公共节点'],
+                  message: '请先挂载公共节点',
+                },
+              },
+              409,
+            );
+          }
+          return jsonResponse({
+            changed: [MINE_SINGLE.docId],
+            unchanged: [],
+            knowledgeNodeIds: ['pub-node-graph'],
+            tag: ['图论'],
+          });
+        }
+        return originalFetch(input, init);
+      }),
+    );
+
+    const { user } = renderLoaded({ type: 'exam' });
+    await openNode(user, '图论');
+    await screen.findByText('我的单选题');
+    const preview = await openPreview(user, '我的单选题');
+
+    await user.click(within(preview).getByRole('switch', { name: '共享到学校题库' }));
+    const picker = await screen.findByRole('dialog', { name: '选择公共知识导图节点' });
+    await user.click(await within(picker).findByRole('checkbox', { name: '算法知识图谱 / 图论' }));
+    await user.click(within(picker).getByRole('button', { name: '挂载并共享到学校题库' }));
+
+    await waitFor(() => {
+      const posts = sharePosts();
+      expect(posts).toHaveLength(2);
+      expect(JSON.parse(posts[1].body)).toEqual({
+        docId: MINE_SINGLE.docId,
+        enabled: true,
+        publicMindmapNodeIds: ['pub-node-graph'],
+      });
+    });
+    expect(within(preview).getByRole('switch', { name: '共享到学校题库' })).toBeChecked();
   });
 });

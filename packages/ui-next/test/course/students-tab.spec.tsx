@@ -88,7 +88,6 @@ function pageData(course: { courseGroupIds?: Array<string | number>; courseHidde
     canCreateQuiz: false,
     canCreatePractice: true,
     files: [],
-    mindmaps: [],
   };
   return data;
 }

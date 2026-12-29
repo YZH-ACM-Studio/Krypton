@@ -214,6 +214,12 @@ async function bindStudentRecord(record: StudentRecord, userId: number, extraGro
     if (record.boundUserId && record.boundUserId !== userId) {
         throw new ValidationError('studentRecord', null, localizedErrorText`Already bound to another user`);
     }
+    if (typeof (UserModel as any).coll?.findOne === 'function') {
+        const targetUser = await UserModel.coll.findOne({ _id: userId } as any, { projection: { _id: 1, isVirtual: 1 } });
+        if ((targetUser as any)?.isVirtual === true) {
+            throw new ValidationError('userId', null, localizedErrorText`虚拟账号不能绑定学生信息`);
+        }
+    }
     const school = await schoolsColl.findOne({ _id: record.schoolId });
     if (!school) throw new NotFoundError(localizedErrorText`School`);
 

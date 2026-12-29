@@ -93,6 +93,13 @@ export interface Udoc extends Record<string, any> {
     loginat: Date;
     ip: string[];
     loginip: string;
+    /** Non-login organizational/course-group account in `user` collection used solely as ownership identity. */
+    isVirtual?: boolean;
+    /** Non-null when this virtual account is disabled for new assignments (existing attributions remain visible). */
+    virtualDisabledAt?: Date | null;
+    /** Monotonic CAS revision for virtual account metadata/active mutations. */
+    virtualRevision?: number;
+    bio?: string;
 }
 
 export interface VUdoc {
@@ -343,9 +350,9 @@ declare module './model/problem' {
         };
         /** Equality-only partial-index discriminator; absent on all non-batch and legacy problems. */
         hasBatchImportIdentity?: true;
-        /** The one knowledge map that owns this problem's canonical knowledge selections. */
+        /** @deprecated Legacy single-map pointer; kept read-only for migration. Problems may span multiple public mindmaps. */
         knowledgeMapId?: ObjectId;
-        /** Canonical knowledge selections for dedicated structured problems; `tag` is server-derived from these nodes. */
+        /** Canonical public mindmap node selections (may span multiple public mindmaps); `tag` is server-derived from these nodes. */
         knowledgeNodeIds?: ObjectId[];
         /** Explicit lifecycle for function and compile-mode program-fill problems. */
         codeEvaluationStatus?: 'draft' | 'ready';
@@ -740,7 +747,9 @@ export interface TrainingDoc extends Omit<Tdoc, 'docType'> {
     kind?: 'training' | 'course' | 'problem_set';
     /** 课程可见范围：绑定的 userbind 班级 id（空 = 全域可见）。仅 course。 */
     courseGroupIds?: ObjectId[];
-    /** 课程绑定的课程节点。缺省 = 未绑定。必须指向一个课程节点。 */
+    /** 课程绑定的导图 ID（可指向公共图或教师个人图）。缺省 = 未绑定。 */
+    mindmapId?: ObjectId;
+    /** @deprecated 旧全站单树课程节点绑定；仅保留作只读迁移识别，新读写统一使用 `mindmapId`。 */
     knowledgeCourseNodeId?: ObjectId;
     /** 课程学期等元信息（自由文本），仅展示用。仅 course。 */
     term?: string;
@@ -1346,6 +1355,7 @@ export interface Model {
         'redemptionService' | 'normalizeRedemptionCode' | 'canCreateRedemption' | 'canManageAllRedemptions'
     >;
     user: typeof import('./model/user').default;
+    virtualAccount: typeof import('./model/virtual-account').default;
     oauth: typeof import('./model/oauth').default;
     storage: typeof import('./model/storage').default;
     rp: typeof import('./script/rating').RpTypes;

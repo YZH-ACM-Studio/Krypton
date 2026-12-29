@@ -1310,8 +1310,13 @@ async function batchGetStudentsByUids(domainId: string, uids: readonly number[])
     return out;
 }
 
+function isVirtualUserDoc(udoc: any): boolean {
+    return Boolean(udoc && typeof udoc === 'object' && (udoc.isVirtual === true || udoc._udoc?.isVirtual === true));
+}
+
 function classifyUserAvailability(udoc: any, uid: number): TaskAssignSkipReasonCode | null {
     if (!udoc || udoc._id !== uid) return 'user_not_found';
+    if (isVirtualUserDoc(udoc)) return 'user_inactive';
     if (typeof udoc.priv === 'number' && (udoc.priv & PRIV.PRIV_USER_PROFILE) === 0) return 'user_inactive';
     if (udoc.role === 'guest') return 'user_not_in_domain';
     return null;
@@ -2209,10 +2214,10 @@ export class AdminTasksAssignStudentSearchHandler extends Handler {
                     : Promise.resolve([]),
                 userBindModel.listStudents(domainId, { boundOnly: true, query: trimmed, limit: cap }),
             ]);
-            if (hasNumericUid && exactUser && exactUser._id === numericUid) addUid(numericUid);
-            if (exactByUname?._id) addUid(exactByUname._id);
+            if (hasNumericUid && exactUser && exactUser._id === numericUid && !isVirtualUserDoc(exactUser)) addUid(numericUid);
+            if (exactByUname?._id && !isVirtualUserDoc(exactByUname)) addUid(exactByUname._id);
             for (const u of prefixMatches || []) {
-                if (u?._id) addUid(u._id);
+                if (u?._id && !isVirtualUserDoc(u)) addUid(u._id);
             }
             for (const st of studentPage.docs || []) {
                 if (st.boundUserId) {
@@ -2223,11 +2228,11 @@ export class AdminTasksAssignStudentSearchHandler extends Handler {
             if (orderedUids.length < cap && (UserModel as any).coll && typeof (UserModel as any).coll.find === 'function') {
                 const escapedLower = trimmed.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
                 const subMatches = await (UserModel as any).coll
-                    .find({ unameLower: { $regex: escapedLower } }, { projection: { _id: 1 } })
+                    .find({ unameLower: { $regex: escapedLower }, isVirtual: { $ne: true } }, { projection: { _id: 1, isVirtual: 1 } })
                     .limit(cap)
                     .toArray();
                 for (const u of subMatches || []) {
-                    if (u?._id) addUid(u._id);
+                    if (u?._id && !isVirtualUserDoc(u)) addUid(u._id);
                 }
             }
         }

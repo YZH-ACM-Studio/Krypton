@@ -60,6 +60,7 @@ let contributionAssignFailures: Array<Error | null> = [];
 const assignedIds = new Set<string>();
 let grantFailures: Array<Error | null> = [];
 let userGetResults: any[] = [];
+let userListOverride: ((uids: number[]) => Record<number, any>) | null = null;
 
 function rowsMatchingTargets(rows: any[], filter: any) {
     const targetUids = filter.uid?.$in;
@@ -309,6 +310,7 @@ const hydroojStub = {
         },
         async getList(...args: any[]) {
             calls.userList.push(args);
+            if (userListOverride) return userListOverride(args[1] || []);
             return Object.fromEntries((args[1] || []).map((uid: number) => [uid, { _id: uid, uname: `u${uid}` }]));
         },
     },
@@ -1288,5 +1290,85 @@ describe('permit handler authoritative domain boundary', () => {
         const failure = new Error('contest lookup failed');
         lookup.mock.mockImplementation(async () => { throw failure; });
         expect(await capture(() => makeHandler('my_verify_inbox').get({ domainId: 'system' }))).to.equal(failure);
+    });
+
+    it('rejects virtual account targets across problem permit, collaborator, contribution, bulk, and contest verifier grants', async () => {
+        const virtualUid = 500;
+        const resetCalls = () => {
+            for (const entries of Object.values(calls)) entries.length = 0;
+        };
+        try {
+            // 1. ProblemPermitGrantHandler.post
+            resetCalls();
+            userListOverride = (uids) =>
+                Object.fromEntries(uids.map((uid) => [uid, { _id: uid, uname: `u${uid}`, isVirtual: uid === virtualUid }]));
+            const permitErr = await capture(() =>
+                makeHandler('problem_permit_grant').post({ domainId: 'system' }, 42, virtualUid, undefined, 'verifier', '', 'v-permit'),
+            );
+            expect(permitErr).to.be.instanceOf(Error);
+            expect(calls.grant).to.have.lengthOf(0);
+            expect(calls.message).to.have.lengthOf(0);
+
+            // 2. ProblemCollaboratorsHandler.post
+            resetCalls();
+            const collabErr = await capture(() =>
+                makeHandler('problem_collaborators').post(
+                    { domainId: 'system' },
+                    42,
+                    virtualUid,
+                    undefined,
+                    'verifier',
+                    undefined,
+                    undefined,
+                    '',
+                    'v-collab',
+                ),
+            );
+            expect(collabErr).to.be.instanceOf(Error);
+            expect(calls.grant).to.have.lengthOf(0);
+            expect(calls.message).to.have.lengthOf(0);
+
+            // 3. ProblemContributionHandler.post
+            resetCalls();
+            userGetResults = [{ _id: virtualUid, uname: 'v500', _udoc: { isVirtual: true } }];
+            const contribErr = await capture(() =>
+                makeHandler('problem_contribution').post({ domainId: 'system' }, 42, virtualUid, 'data', '', 'v-contrib'),
+            );
+            expect(contribErr).to.be.instanceOf(Error);
+            expect(calls.contributionAssign).to.have.lengthOf(0);
+            expect(calls.message).to.have.lengthOf(0);
+
+            // 4. ProblemContributionBulkHandler.post
+            resetCalls();
+            userGetResults = [{ _id: virtualUid, uname: 'v500', isVirtual: true }];
+            const bulkErr = await capture(() =>
+                makeHandler('problem_contribution_bulk').post(
+                    { domainId: 'system' },
+                    [42],
+                    JSON.stringify({ 42: 0 }),
+                    virtualUid,
+                    'data',
+                    '',
+                    'v-bulk',
+                    undefined,
+                    undefined,
+                ),
+            );
+            expect(bulkErr).to.be.instanceOf(Error);
+            expect(calls.contributionAssign).to.have.lengthOf(0);
+            expect(calls.message).to.have.lengthOf(0);
+
+            // 5. ContestVerifierAddHandler.post
+            resetCalls();
+            userGetResults = [{ _id: virtualUid, uname: 'v500', isVirtual: true }];
+            const contestErr = await capture(() =>
+                makeHandler('contest_verifier_add').post({ domainId: 'system' }, contestId, virtualUid, 'verifier', '', 'v-contest'),
+            );
+            expect(contestErr).to.be.instanceOf(Error);
+            expect(calls.message).to.have.lengthOf(0);
+        } finally {
+            userListOverride = null;
+            userGetResults = [];
+        }
     });
 });

@@ -170,6 +170,7 @@ interface AutoBindCandidateUserDoc {
     studentId?: unknown;
     realName?: unknown;
     isTemporary?: unknown;
+    isVirtual?: unknown;
     parentSchoolId?: unknown;
     boundStudentRecordId?: unknown;
 }
@@ -208,18 +209,19 @@ async function prefetchAutoBindCandidates(
         const chunk = uniqueStudentIds.slice(i, i + AUTO_BIND_CANDIDATE_BATCH_SIZE);
         const docs = await UserModel.coll
             .find(
-                { studentId: { $in: chunk, $type: 'string' }, realName: { $type: 'string' } } as any,
-                { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
+                { studentId: { $in: chunk, $type: 'string' }, realName: { $type: 'string' }, isVirtual: { $ne: true } } as any,
+                { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, isVirtual: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
             )
             .toArray();
         for (const doc of docs as AutoBindCandidateUserDoc[]) {
+            if (doc.isVirtual === true) continue;
             if (typeof doc.studentId !== 'string' || typeof doc.realName !== 'string') continue;
             const key = autoBindIdentityKey(doc.studentId, doc.realName);
             const bucket = usersByIdentity.get(key);
             if (bucket) bucket.push(doc);
             else usersByIdentity.set(key, [doc]);
 
-            if (options.includeOccupiedBindings && Number.isSafeInteger(doc._id) && Number(doc._id) > 1 && doc.isTemporary !== true) {
+            if (options.includeOccupiedBindings && Number.isSafeInteger(doc._id) && Number(doc._id) > 1 && doc.isTemporary !== true && doc.isVirtual !== true) {
                 candidateUids.add(Number(doc._id));
                 const boundRef = doc.boundStudentRecordId;
                 if (boundRef) {
@@ -292,14 +294,14 @@ async function findAutoBindCandidateUsers(
         ? prefetchCache.usersByIdentity.get(autoBindIdentityKey(studentId, realName)) ?? []
         : await UserModel.coll
               .find(
-                  { studentId, realName } as any,
-                  { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
+                  { studentId, realName, isVirtual: { $ne: true } } as any,
+                  { projection: { _id: 1, studentId: 1, realName: 1, isTemporary: 1, isVirtual: 1, parentSchoolId: 1, boundStudentRecordId: 1 } },
               )
               .toArray();
 
     const matched = rawUsers.filter((u: any) => {
         if (!Number.isSafeInteger(u._id) || u._id <= 1) return false;
-        if (u.isTemporary === true) return false;
+        if (u.isTemporary === true || u.isVirtual === true) return false;
         if (normalizeStudentId(String(u.studentId || '')) !== studentId) return false;
         if (normalizeRealName(String(u.realName || '')) !== realName) return false;
         return isUserCompatibleWithSchool(u, schoolId);
@@ -2621,8 +2623,8 @@ export async function resolveStudentConflict(input: ResolveConflictInput): Promi
             throw new ValidationError('targetUid', null, localizedErrorText`必须指定有效的目标 OJ UID`);
         }
         const user = await UserModel.coll.findOne({ _id: uid } as any);
-        if (!user || (user as any).isTemporary === true) {
-            throw new ValidationError('targetUid', null, localizedErrorText`目标 OJ 用户不存在或为临时账号`);
+        if (!user || (user as any).isTemporary === true || (user as any).isVirtual === true) {
+            throw new ValidationError('targetUid', null, localizedErrorText`目标 OJ 用户不存在或不可绑定学生`);
         }
 
         let record = conflict.existingStudentRecordId

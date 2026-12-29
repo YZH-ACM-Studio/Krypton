@@ -27,6 +27,12 @@ function userIsTemporary(user: Handler['user'] | undefined): boolean {
     return rec.isTemporary === true || rec._udoc?.isTemporary === true;
 }
 
+function userIsVirtual(user: Handler['user'] | undefined): boolean {
+    if (!user) return false;
+    const rec = user as Handler['user'] & { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return rec.isVirtual === true || rec._udoc?.isVirtual === true;
+}
+
 async function currentCanonicalBindingWithSchool(domainId: string, userId: number) {
     const student = await userBindModel.findStudentByUserId(domainId, userId);
     return {
@@ -354,6 +360,10 @@ export class AdminSchoolDetailHandler extends UserbindAdminHandler {
         if (!user) {
             warnAdminRejection(domainId, this.user._id, 'add_staff', 'user_not_found');
             throw new ValidationError('uid', null, localizedErrorText`用户不存在`);
+        }
+        if (userIsVirtual(user)) {
+            warnAdminRejection(domainId, this.user._id, 'add_staff', 'virtual_account');
+            throw new ValidationError('uid', null, localizedErrorText`虚拟账号不能添加为学校教职工`);
         }
         try {
             await userBindModel.addSchoolStaff(domainId, schoolId, uid);
@@ -701,6 +711,10 @@ export class AdminGroupDetailHandler extends UserbindAdminHandler {
         if (!user) {
             warnAdminRejection(domainId, this.user._id, 'transfer_owner', 'user_not_found');
             throw new ValidationError('ownerUid', null, localizedErrorText`用户不存在`);
+        }
+        if (userIsVirtual(user)) {
+            warnAdminRejection(domainId, this.user._id, 'transfer_owner', 'virtual_account');
+            throw new ValidationError('ownerUid', null, localizedErrorText`虚拟账号不能作为用户组负责人`);
         }
         // 范围 actor 只带目标用户的 _id，不带 parentSchoolId，也不是当前管理员。
         const inScope = await isSchoolInStaffScope(domainId, { _id: ownerUid }, group.schoolId);
@@ -1566,6 +1580,12 @@ export function applyHandlers(ctx: Context) {
     // 学号/姓名/学校只认 userbind。绑定状态对所有访客可见；
     // 身份字段仅登录用户可见，避免未登录爬成花名册。
     ctx.on('handler/after/UserDetail#get', async (h) => {
+        if (
+            h.response?.body?.isVirtualAccount === true ||
+            (h.response?.body?.udoc as { isVirtual?: unknown } | undefined)?.isVirtual === true
+        ) {
+            return;
+        }
         const uid = h.response?.body?.udoc?._id;
         if (typeof uid !== 'number') return;
         const domainId = (h.args as any)?.domainId || (h as Handler).domain?._id || 'system';
@@ -1600,6 +1620,7 @@ export function applyHandlers(ctx: Context) {
             uid: user?._id || 0,
             role: user?.role || 'default',
             isTemporary: userIsTemporary(user),
+            isVirtual: userIsVirtual(user),
             hasEditSystem: !!user?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM),
             bound: false,
         };

@@ -171,9 +171,9 @@ describe('P2.12 YAGNI lifecycle contract', () => {
         const publishEnd = source.indexOf('static createProblemByKind', publishStart);
         const publish = source.slice(publishStart, publishEnd);
 
-        expect(create).to.include('prepared = await prepareManagedProblemDraft(domainId, input)');
+        expect(create).to.include('prepared = await prepareManagedProblemDraft(domainId,');
         expect(create).to.include('domain=%s actor=%d template=%o training=%o chapter=%o stage=create-validate error=%o');
-        expect(publish).to.include('prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc)');
+        expect(publish).to.include('prepared = await prepareManagedProblemPublication(input.domainId, candidatePdoc');
         expect(publish).to.include('domain=%s pid=%d publicPid=%s actor=%d template=%o training=%o chapter=%o stage=publish-validate error=%o');
     });
 
@@ -240,19 +240,19 @@ describe('P2.12 YAGNI lifecycle contract', () => {
         );
     });
 
-    it('keeps the canonical knowledge triple atomic after unchanged-field filtering', () => {
+    it('keeps the canonical knowledge pair atomic after unchanged-field filtering', () => {
         const source = readFileSync(resolve(root, 'src/model/problem.ts'), 'utf8');
         const start = source.indexOf('private static async editAuthorizedWithSnapshot');
         const end = source.indexOf('static async saveStructuredProblem(input', start);
         const method = source.slice(start, end);
 
-        expect(method).to.include("const canonicalKnowledgeFields = ['tag', 'knowledgeMapId', 'knowledgeNodeIds'] as const");
+        expect(method).to.include("const canonicalKnowledgeFields = ['tag', 'knowledgeNodeIds'] as const");
         expect(method).to.include('canonicalKnowledgeFields.every((field) => Object.hasOwn(input.$set, field))');
         expect(method).to.include('canonicalKnowledgeFields.some((field) => !isEqual(before[field], input.$set[field]))');
         expect(method).to.include('Object.fromEntries(canonicalKnowledgeFields.map((field) => [field, input.$set[field]]))');
     });
 
-    it('completes a code-evaluation draft against persisted knowledge when the selection is unchanged', () => {
+    it('completes a hidden code-evaluation draft without requiring public knowledge nodes until publish', () => {
         const source = readFileSync(resolve(root, 'src/model/problem.ts'), 'utf8');
         const snapshotStart = source.indexOf('private static async editAuthorizedWithSnapshot');
         const saveStart = source.indexOf('static async saveStructuredProblem(input', snapshotStart);
@@ -260,13 +260,10 @@ describe('P2.12 YAGNI lifecycle contract', () => {
         const saveEnd = source.indexOf('static async saveStructuredProblemMetadata', saveStart);
         const save = source.slice(saveStart, saveEnd);
 
-        expect(snapshot).to.include("'knowledgeMapId'");
         expect(snapshot).to.include("'knowledgeNodeIds'");
-        expect(save).to.include('const effectiveKnowledgeMapId = input.metadata?.knowledgeMapId ?? before.knowledgeMapId');
-        expect(save).to.include('const effectiveKnowledgeNodeIds = input.metadata?.knowledgeNodeIds ?? before.knowledgeNodeIds');
-        expect(save.indexOf('if (!effectiveKnowledgeMapId || !effectiveKnowledgeNodeIds?.length)')).to.be.lessThan(
-            save.indexOf('assertProblemReadyForUseWithTrace('),
-        );
+        expect(snapshot).to.include("'schoolBank'");
+        expect(save).to.include('assertProblemReadyForUseWithTrace(');
+        expect(source).to.include('assertProblemHasPublishedPublicMindmapNode(');
     });
 
     it('records only actual fields changed by a structured save', () => {
@@ -506,7 +503,7 @@ describe('P2.12 YAGNI lifecycle contract', () => {
         expect(method).to.include('tag: preview.nextTags');
         expect(method).to.include('knowledgeNodeIds: preview.selectedNodeIds');
         expect(method).to.include("'managedAuthoring.selectedMindmapNodeIds': preview.selectedNodeIds");
-        expect(method).to.include("commitProblemWriteClaimUpdate(claim, tagPatch as Partial<ProblemDoc>, {}, 'tag'");
+        expect(method).to.include("commitProblemWriteClaimUpdate(claim, tagPatch as Partial<ProblemDoc>, { knowledgeMapId: '' }, 'tag'");
         expect(method).to.include('expectedTag: current.tag || []');
         expect(method).to.include('if (!result) throw new ProblemTagConflictError(input.pid)');
         expect(method).to.include("{ capability: 'tag' }");

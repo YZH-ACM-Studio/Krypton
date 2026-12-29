@@ -152,13 +152,15 @@ async function autoBindStudentRecords(
         .find(
             {
                 studentId: { $in: studentIds },
+                isVirtual: { $ne: true },
             } as any,
-            { projection: { _id: 1, studentId: 1, realName: 1 } },
+            { projection: { _id: 1, studentId: 1, realName: 1, isVirtual: 1 } },
         )
         .toArray();
 
     const usersByKey = new Map<string, Array<{ _id: number; studentId?: string; realName?: string }>>();
     for (const user of users) {
+        if ((user as any).isVirtual === true) continue;
         const studentId = String(user.studentId || '').trim();
         const realName = String(user.realName || '').trim();
         if (!studentId || !realName) continue;
@@ -816,15 +818,18 @@ export async function searchBindableUsers(domainId: string, schoolId: ObjectId, 
     const users = await UserModel.coll
         .find(
             {
+                isVirtual: { $ne: true },
                 studentId: { $exists: true, $ne: '' },
                 realName: { $exists: true, $ne: '' },
                 $or: [{ studentId: { $regex: regex } }, { realName: { $regex: regex } }, { uname: { $regex: regex } }],
             } as any,
-            { projection: { _id: 1, uname: 1, studentId: 1, realName: 1 } },
+            { projection: { _id: 1, uname: 1, studentId: 1, realName: 1, isVirtual: 1 } },
         )
         .limit(limit)
         .toArray();
-    return users.map((u: any) => ({
+    return users
+        .filter((u: any) => u.isVirtual !== true)
+        .map((u: any) => ({
         _id: u._id,
         uname: u.uname,
         studentId: u.studentId,
@@ -853,12 +858,15 @@ export async function importUsersToSchool(domainId: string, schoolId: ObjectId, 
     const uniqueUserIds = Array.from(new Set(userIds.filter((id) => Number.isSafeInteger(id) && id > 0)));
     if (uniqueUserIds.length === 0) return report;
 
-    const users = await UserModel.coll.find({ _id: { $in: uniqueUserIds } }, { projection: { _id: 1, studentId: 1, realName: 1 } }).toArray();
+    const users = await UserModel.coll
+        .find({ _id: { $in: uniqueUserIds }, isVirtual: { $ne: true } } as any, { projection: { _id: 1, studentId: 1, realName: 1, isVirtual: 1 } })
+        .toArray();
     const docs: StudentRecord[] = [];
     const autoBindCandidates: StudentRecord[] = [];
     const seenStudentIds = new Set<string>();
 
     for (const user of users as any[]) {
+        if (user.isVirtual === true) continue;
         const studentId = String(user.studentId || '').trim();
         const realName = String(user.realName || '').trim();
         if (!studentId || !realName) {

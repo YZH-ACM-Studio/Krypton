@@ -423,7 +423,7 @@ export function CourseDetailPage() {
             <a
               href={domainPath(
                 activeView === 'mindmap'
-                  ? `/course/${tid}/edit#course-mindmap-settings`
+                  ? `/course/${tid}/edit?tab=mindmap`
                   : activeView === 'portrait'
                     ? `/course/${tid}/edit?tab=portrait`
                     : `/course/${tid}/edit?chapter=${activeChapter?._id || ''}`,

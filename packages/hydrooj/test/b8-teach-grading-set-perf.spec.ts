@@ -482,25 +482,26 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
 
 describe('PERF-127: teach-bank narrowed tree query, single-pass O(P) counting, and lazy preview', () => {
     it('narrows teachKnowledgeTree problem query to linked/pinned problems, counts in O(P), and skips mindmap on 404 preview', async () => {
-        const mapOid = new ObjectId();
         const coursesCount = 15;
         const nodesPerCourse = 100;
-        const sources: Array<{
-            courseId: string;
-            title: string;
-            hidden: boolean;
+        const publicMaps: Array<{
+            kind: 'public';
             mapId: string;
+            title: string;
             rootNodeId: string;
-            pinnedDocIds: number[];
-            nodes: Array<{ id: string; parentId: string | null; title: string; order: number; pinnedDocIds: number[] }>;
+            order: number;
+            publicVisibility: 'public';
+            ownerUid: null;
+            nodes: Array<{ id: string; parentId: string | null; title: string; order: number; tags: string[] }>;
         }> = [];
         const leafNodeIds: ObjectId[] = [];
         const rootChildIds: ObjectId[] = [];
         const pinnedDocId = 99999;
 
         for (let c = 0; c < coursesCount; c += 1) {
-            const courseId = new ObjectId().toHexString();
-            const nodes: Array<{ id: string; parentId: string | null; title: string; order: number; pinnedDocIds: number[] }> = [];
+            const mapId = new ObjectId().toHexString();
+            const rootNodeId = new ObjectId().toHexString();
+            const nodes: Array<{ id: string; parentId: string | null; title: string; order: number; tags: string[] }> = [];
             let parentId: string | null = null;
             for (let n = 0; n < nodesPerCourse; n += 1) {
                 const nodeOid = new ObjectId();
@@ -512,22 +513,51 @@ describe('PERF-127: teach-bank narrowed tree query, single-pass O(P) counting, a
                     parentId: n % 4 === 0 ? null : parentId,
                     title: `C${c}-N${n}`,
                     order: n,
-                    pinnedDocIds: c === 0 && n === 3 ? [pinnedDocId] : [],
+                    tags: [],
                 });
                 parentId = id;
             }
-            sources.push({
-                courseId,
+            publicMaps.push({
+                kind: 'public',
+                mapId,
                 title: `Course ${c}`,
-                hidden: false,
-                mapId: mapOid.toHexString(),
-                rootNodeId: courseId,
-                pinnedDocIds: [],
+                rootNodeId,
+                order: c,
+                publicVisibility: 'public',
+                ownerUid: null,
                 nodes,
             });
         }
 
-        // 1,500 linked problems + 1 pinned-only problem + 3,000 unlinked problems
+        const teacherMapId = new ObjectId().toHexString();
+        const teacherRootId = new ObjectId().toHexString();
+        const teacherNodeId = new ObjectId().toHexString();
+        const myMaps = [
+            {
+                kind: 'teacher' as const,
+                mapId: teacherMapId,
+                domainId: 'domain',
+                ownerUid: 42,
+                title: 'Teacher Map',
+                rootNodeId: teacherRootId,
+                order: 0,
+                sourcePublicMapId: null,
+                sourcePublicMapSyncedAt: null,
+                rootProblemDocIds: [] as number[],
+                nodes: [
+                    {
+                        id: teacherNodeId,
+                        parentId: null,
+                        title: 'Pinned Leaf',
+                        order: 0,
+                        tags: [] as string[],
+                        problemDocIds: [pinnedDocId],
+                    },
+                ],
+            },
+        ];
+
+        // 1,500 linked problems + 1 teacher-pointed problem
         const linkedProblems: Array<Record<string, unknown>> = [];
         for (let i = 1; i <= 1500; i += 1) {
             const c = i % coursesCount;
@@ -536,7 +566,6 @@ describe('PERF-127: teach-bank narrowed tree query, single-pass O(P) counting, a
                 pid: `P${i}`,
                 title: `Problem ${i}`,
                 owner: 42,
-                knowledgeMapId: mapOid,
                 knowledgeNodeIds: [leafNodeIds[c], rootChildIds[c]],
             });
         }
@@ -551,7 +580,7 @@ describe('PERF-127: teach-bank narrowed tree query, single-pass O(P) counting, a
         hydroHost.Hydro.model.mindmap = {
             listTeachKnowledgeSources: async () => {
                 mindmapListCalls += 1;
-                return sources;
+                return { publicMaps, myMaps };
             },
         };
 
@@ -601,19 +630,23 @@ describe('PERF-127: teach-bank narrowed tree query, single-pass O(P) counting, a
             const tree = await mod.teachKnowledgeTree('domain', actor, { type: 'homework' });
             const elapsedMs = performance.now() - start;
 
-            expect(tree.courses.length).to.equal(coursesCount);
-            // Course 0 gets 100 linked problems + 1 pinned problem = 101; others get 100 each.
-            expect(tree.courses[0].total).to.equal(101);
-            expect(tree.courses[0].nodes[0].count).to.equal(101);
-            expect(tree.courses[1].total).to.equal(100);
+            expect(tree.publicMaps.length).to.equal(coursesCount);
+            // Each of the 15 public maps gets 100 linked problems; the teacher map gets 1 pointed problem.
+            expect(tree.publicMaps[0].total).to.equal(100);
+            expect(tree.publicMaps[0].nodes[0].count).to.equal(100);
+            expect(tree.publicMaps[1].total).to.equal(100);
+            expect(tree.myMaps.length).to.equal(1);
+            expect(tree.myMaps[0].total).to.equal(1);
+            expect(tree.myMaps[0].nodes[0].count).to.equal(1);
+            expect(tree.virtualAccounts).to.deep.equal([]);
             expect(elapsedMs).to.be.lessThan(200);
 
-            // Verify narrowed query includes $or over knowledgeNodeIds, selectedMindmapNodeIds, and pinned docIds.
+            // Verify narrowed query includes $or over knowledgeNodeIds, selectedMindmapNodeIds, and teacher pointer docIds.
             const andClauses = (capturedQuery as { $and?: unknown[] } | null)?.$and ?? [];
             const linkedOr = andClauses.find(
                 (clause) => typeof clause === 'object' && clause !== null && '$or' in clause
                     && Array.isArray((clause as { $or?: unknown[] }).$or)
-                    && (clause as { $or: Record<string, unknown>[] }).$or.some((item) => 'knowledgeMapId' in item),
+                    && (clause as { $or: Record<string, unknown>[] }).$or.some((item) => 'knowledgeNodeIds' in item),
             ) as { $or: Record<string, unknown>[] } | undefined;
             expect(linkedOr).to.not.equal(undefined);
             expect(linkedOr!.$or.some((item) => 'knowledgeNodeIds' in item)).to.equal(true);

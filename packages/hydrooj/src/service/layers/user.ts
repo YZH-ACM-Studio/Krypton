@@ -9,7 +9,7 @@ export default async (ctx: KoaContext, next) => {
     // Older proctor lockouts persisted a BSON null when clearing the guest scope.
     if (ctx.session.uid === 0 && ctx.session.scope === null) ctx.session.scope = PERM.PERM_ALL.toString();
     let user = await UserModel.getById(domainId, ctx.session.uid, ctx.session.scope);
-    if (!user) {
+    if (!user || user.isVirtual === true || user._udoc?.isVirtual === true) {
         ctx.session.uid = 0;
         ctx.session.scope = PERM.PERM_ALL.toString();
         user = await UserModel.getById(domainId, ctx.session.uid, ctx.session.scope);

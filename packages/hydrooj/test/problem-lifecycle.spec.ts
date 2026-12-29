@@ -453,7 +453,7 @@ describe('P2.12 minimal problem lifecycle', () => {
             statuses: 5,
             problemReferences: 6,
             solutionsDiscussions: 15,
-            mindmap: 9,
+            mindmap: 0,
             tasks: 10,
             paperDrafts: 11,
             contestRounds: 17,
@@ -464,11 +464,11 @@ describe('P2.12 minimal problem lifecycle', () => {
             contributions: 14,
             testdataSources: 6,
         });
-        expect(lifecycle.problemReferenceCount(report)).to.equal(177);
+        expect(lifecycle.problemReferenceCount(report)).to.equal(168);
+        expect(collectionQueries.map((item) => item.name)).to.not.include('mindmap.nodes');
         expect(collectionQueries.map((item) => item.name)).to.include.members([
             'record',
             'record.stat',
-            'mindmap.nodes',
             'tasks.tasks',
             'vigil.paper_draft',
             'contest.rounds',

@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, ManagedProblemMetadataConflictError, ValidationError } from '../error';
 import type { ProblemDoc, TrainingNode } from '../interface';
+import { sha256 } from '../lib/problem-batch-import';
 import { computeProgrammingTagNormalizationPreview } from '../lib/problem-tag-backfill-facts';
 import {
     deriveProgrammingStatementContent,
@@ -22,12 +23,14 @@ import db from '../service/db';
 import * as document from './document';
 import {
     deriveManagedSourceTags,
+    isCanonicalManagedSourceTag,
     isManagedAnnualSourceTag,
     managedFixedSourceTags,
     normalizeManagedSourceMeta,
     type ManagedSourceMeta,
     type ManagedSourceTemplate,
 } from './managed-problem-source';
+import { assertProblemHasPublishedPublicMindmapNode } from '../lib/teach-fields';
 
 export { classifyLegacyProgrammingTags, resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 export type { KnowledgeMindmapOption, LegacyProgrammingTagClassification } from '../lib/problem-tag-canonical';
@@ -50,7 +53,8 @@ export interface CanonicalProblemTagOption {
 }
 
 export interface ProgrammingTagNormalizationPreview {
-    knowledgeMapId: ObjectId;
+    knowledgeMapId?: ObjectId;
+    knowledgeMapIds?: ObjectId[];
     knowledgeMapTitle: string;
     sourceTags: string[];
     selectedNodeIds: ObjectId[];
@@ -123,7 +127,7 @@ export interface PreparedManagedProblemDraft {
     programmingStatement?: ProgrammingStatement;
     difficulty: number;
     sourceMeta: ManagedSourceMeta;
-    knowledgeMapId: ObjectId;
+    knowledgeMapId?: ObjectId;
     selectedMindmapNodeIds: ObjectId[];
     pendingTrainingPlacement?: ManagedTrainingPlacement;
     tags: string[];
@@ -133,7 +137,7 @@ export interface PreparedManagedProblemDraft {
 
 export interface PreparedManagedProblemPublication {
     sourceMeta: ManagedSourceMeta;
-    knowledgeMapId: ObjectId;
+    knowledgeMapId?: ObjectId;
     selectedMindmapNodeIds: ObjectId[];
     pendingTrainingPlacement?: ManagedTrainingPlacement;
     tags: string[];
@@ -144,27 +148,9 @@ export interface MindmapVisibilityActor {
     hasPriv: (...privs: number[]) => boolean;
 }
 
-interface MindmapNodeRecord {
-    _id: ObjectId;
-    mapId: ObjectId;
-    parentId: ObjectId | null;
-    topic: string;
-    tags: string[];
-    courseVisibility?: 'public' | 'hidden' | 'private';
-    ownerUids?: number[];
-    updatedAt: Date;
-}
-
-interface KnowledgeMapRecord {
-    _id: ObjectId;
-    title: string;
-    rootNodeId: ObjectId;
-    visibility: 'hidden' | 'public';
-    updatedAt: Date;
-}
-
 export interface MindmapPathVersion {
     id: string;
+    mapId?: string;
     parentId: string | null;
     topic: string;
     updatedAt: string;
@@ -179,70 +165,65 @@ interface PidCounterDoc {
 
 export const managedPidCountersColl = db.collection<PidCounterDoc>('problem.pid_counters');
 
-interface HydroMindmapSnapshotStamp {
+interface PublicMindmapRecord {
+    _id: ObjectId;
+    kind?: 'public' | 'teacher';
+    title: string;
+    rootNodeId: ObjectId;
+    publicVisibility?: 'draft' | 'teachers_only' | 'public';
+    visibility?: 'hidden' | 'public';
+    order?: number;
+    updatedAt?: Date;
+}
+
+interface PublishedPublicNodeOptionRecord {
+    id: string;
     mapId: string;
-    mapUpdatedAtMs: number;
-    nodeCount: number;
-    maxNodeUpdatedAtMs: number;
-    latestNodeId: string | null;
-}
-
-interface HydroMindmapSnapshot {
-    config: KnowledgeMapRecord;
-    nodes: MindmapNodeRecord[];
-    byId?: ReadonlyMap<string, MindmapNodeRecord>;
-    stamp?: HydroMindmapSnapshotStamp;
-}
-
-interface HydroMindmapMaterializeResult {
-    mapId: ObjectId;
     mapTitle: string;
+    publicVisibility: 'draft' | 'teachers_only' | 'public';
+    ownerUid: number | null;
+    parentId: string | null;
+    topic: string;
+    label: string;
+    tags: string[];
+    inheritedTags: string[];
+    depth: number;
+    order: number;
+}
+
+interface HydroMindmapMaterializeV3Result {
     nodeIds: ObjectId[];
-    nodePaths: Array<{ id: string; label: string }>;
+    mapIds: ObjectId[];
+    nodePaths: Array<{ id: string; mapId: string; mapTitle: string; label: string }>;
     tags: string[];
     pathVersion?: MindmapPathVersion[];
 }
 
-interface HydroMindmapMaterializeOptions {
-    required?: boolean;
-    requirePublicMap?: boolean;
-    field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
-    includePathVersion?: boolean;
-    snapshot?: HydroMindmapSnapshot;
-    actor?: MindmapVisibilityActor | null;
-    filterUnauthorizedPrivate?: boolean;
-}
-
-type HydroMindmapMaterialize = (mapId: unknown, nodeIds: unknown, options?: HydroMindmapMaterializeOptions) => Promise<HydroMindmapMaterializeResult>;
-
-interface HydroMindmapService {
-    materialize?: HydroMindmapMaterialize;
-    getMergedMap?: () => Promise<KnowledgeMapRecord>;
-    listPublicMaps?: () => Promise<KnowledgeMapRecord[]>;
-    canSelectCourseNodeForProblem?: (
-        actor: MindmapVisibilityActor | null | undefined,
-        course: { id: string; title: string; order: number; visibility: 'public' | 'hidden' | 'private'; ownerUids: number[] },
-        options?: { includeHidden?: boolean },
-    ) => boolean;
-    getPublicSnapshot?: (
-        id?: ObjectId | string | null,
+interface HydroMindmapServiceV3 {
+    listPublicMindmaps?: (options?: {
+        actor?: MindmapVisibilityActor | null;
+        visibilities?: Array<'draft' | 'teachers_only' | 'public'>;
+        ownerUid?: number | null;
+        internalUnfiltered?: boolean;
+    }) => Promise<PublicMindmapRecord[]>;
+    listPublishedPublicNodeOptions?: (options?: {
+        actor?: MindmapVisibilityActor | null;
+        includeDraft?: boolean;
+        onlyPublic?: boolean;
+    }) => Promise<PublishedPublicNodeOptionRecord[]>;
+    materializeKnowledgeMindmapTags?: (
+        nodeIds: unknown,
         options?: {
+            required?: boolean;
+            requirePublished?: boolean;
+            requireOwnTags?: boolean;
+            field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
+            includePathVersion?: boolean;
             actor?: MindmapVisibilityActor | null;
-            includeHiddenCourses?: boolean;
-            includePrivateCourses?: boolean;
-            withStamp?: boolean;
-            cachedSnapshot?: {
-                config: KnowledgeMapRecord;
-                nodes: MindmapNodeRecord[];
-                stamp: HydroMindmapSnapshotStamp;
-            };
+            filterUnauthorized?: boolean;
         },
-    ) => Promise<{
-        config: KnowledgeMapRecord;
-        nodes: MindmapNodeRecord[];
-        stamp?: HydroMindmapSnapshotStamp;
-        reused?: boolean;
-    } | null>;
+    ) => Promise<HydroMindmapMaterializeV3Result>;
+    hasPublishedPublicMindmapNode?: (knowledgeNodeIds: unknown) => Promise<boolean>;
 }
 
 interface SourceTemplateStamp {
@@ -255,106 +236,30 @@ interface ProgrammingTagNormalizationBatchState {
     domainId: string;
     sourceTemplates?: Awaited<ReturnType<typeof listManagedSourceTemplates>>;
     sourceTemplateStamp?: SourceTemplateStamp;
-    mindmapSnapshot?: HydroMindmapSnapshot & { stamp: HydroMindmapSnapshotStamp };
 }
 
 const normalizationBatchStorage = new AsyncLocalStorage<ProgrammingTagNormalizationBatchState>();
 
 /**
- * Reuse one validated mindmap snapshot and source-template catalog across a
- * batch of tag normalizations within a single request (e.g. POST /api/tagger/apply),
+ * Reuse one validated source-template catalog across a batch of tag
+ * normalizations within a single request (e.g. POST /api/tagger/apply),
  * re-checking live stamps on every call so mid-batch mutations immediately invalidate.
  */
 export function withProgrammingTagNormalizationBatch<T>(domainId: string, fn: () => Promise<T>): Promise<T> {
     return normalizationBatchStorage.run({ domainId }, fn);
 }
 
-function getHydroMindmapService(): HydroMindmapService | undefined {
+function getHydroMindmapService(): HydroMindmapServiceV3 | undefined {
     const hydro = globalThis as typeof globalThis & {
-        Hydro?: { model?: { mindmap?: HydroMindmapService } };
+        Hydro?: { model?: { mindmap?: HydroMindmapServiceV3 } };
     };
     return hydro.Hydro?.model?.mindmap;
 }
 
-function getMindmapMaterialize(): HydroMindmapMaterialize {
-    const hydro = globalThis as typeof globalThis & {
-        Hydro?: { model?: { mindmap?: HydroMindmapService } };
-    };
-    const materialize = hydro.Hydro?.model?.mindmap?.materialize;
-    if (typeof materialize !== 'function') {
-        throw new TypeError('krypton-mindmap materialize is not registered');
-    }
-    return materialize;
-}
-
-function requireCanonicalMapRecord(raw: unknown): KnowledgeMapRecord {
-    if (!raw || typeof raw !== 'object') {
-        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱元数据无效`);
-    }
-    const map = raw as Partial<KnowledgeMapRecord>;
-    const id = normalizeMapId(map._id, 'knowledgeMapId');
-    const rootNodeId = normalizeMapId(map.rootNodeId, 'rootNodeId');
-    if (!id || !rootNodeId || typeof map.title !== 'string' || !map.title.trim() || map.visibility !== 'public') {
-        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱元数据无效`);
-    }
-    return {
-        _id: id,
-        title: map.title,
-        rootNodeId,
-        visibility: map.visibility,
-        updatedAt: map.updatedAt instanceof Date ? map.updatedAt : new Date(0),
-    };
-}
-
-async function loadMergedMindmapMeta(): Promise<KnowledgeMapRecord> {
+function requireMindmapService(): HydroMindmapServiceV3 {
     const service = getHydroMindmapService();
-    try {
-        if (typeof service?.getMergedMap === 'function') {
-            return requireCanonicalMapRecord(await service.getMergedMap());
-        }
-        if (typeof service?.listPublicMaps === 'function') {
-            const maps = await service.listPublicMaps();
-            if (!Array.isArray(maps) || maps.length !== 1) {
-                throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱尚未合并或不可用`);
-            }
-            return requireCanonicalMapRecord(maps[0]);
-        }
-    } catch (error) {
-        rethrowKnowledgeMaterializeError(error);
-    }
-    throw new TypeError('krypton-mindmap read service is not registered');
-}
-
-async function loadCanonicalMindmapSnapshot(
-    requestedMapId: ObjectId | null,
-    options: {
-        includeHiddenCourses: boolean;
-        actor?: MindmapVisibilityActor | null;
-        includePrivateCourses?: boolean;
-    },
-): Promise<HydroMindmapSnapshot | null> {
-    const service = getHydroMindmapService();
-    if (typeof service?.getPublicSnapshot !== 'function') {
-        throw new TypeError('krypton-mindmap getPublicSnapshot is not registered');
-    }
-    let raw: { config: KnowledgeMapRecord; nodes: MindmapNodeRecord[] } | null;
-    try {
-        raw = await service.getPublicSnapshot(requestedMapId, {
-            includeHiddenCourses: options.includeHiddenCourses,
-            ...(options.actor !== undefined ? { actor: options.actor } : {}),
-            ...(options.includePrivateCourses ? { includePrivateCourses: true } : {}),
-        });
-    } catch (error) {
-        rethrowKnowledgeMaterializeError(error);
-    }
-    if (!raw) return null;
-    const config = requireCanonicalMapRecord(raw.config);
-    if (!Array.isArray(raw.nodes)) {
-        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱节点数据无效`);
-    }
-    const nodes = raw.nodes;
-    const byId = new Map<string, MindmapNodeRecord>(nodes.map((node) => [node._id.toHexString(), node]));
-    return { config, nodes, byId };
+    if (!service) throw new TypeError('krypton-mindmap service is not registered');
+    return service;
 }
 
 function sameSourceTemplateStamp(left: SourceTemplateStamp, right: SourceTemplateStamp): boolean {
@@ -399,53 +304,6 @@ async function batchSourceTemplates(
         batch.sourceTemplateStamp = undefined;
     }
     return templates;
-}
-
-async function batchMindmapSnapshot(
-    batch: ProgrammingTagNormalizationBatchState | undefined,
-): Promise<HydroMindmapSnapshot | undefined> {
-    if (!batch) return undefined;
-    const service = getHydroMindmapService();
-    if (typeof service?.getPublicSnapshot !== 'function') return undefined;
-    const cached = batch.mindmapSnapshot;
-    let raw: Awaited<ReturnType<NonNullable<HydroMindmapService['getPublicSnapshot']>>>;
-    try {
-        raw = await service.getPublicSnapshot(null, {
-            includeHiddenCourses: true,
-            includePrivateCourses: true,
-            withStamp: true,
-            ...(cached
-                ? {
-                      cachedSnapshot: {
-                          config: cached.config,
-                          nodes: cached.nodes,
-                          stamp: cached.stamp,
-                      },
-                  }
-                : {}),
-        });
-    } catch (error) {
-        batch.mindmapSnapshot = undefined;
-        rethrowKnowledgeMaterializeError(error);
-    }
-    if (!raw) {
-        batch.mindmapSnapshot = undefined;
-        return undefined;
-    }
-    if (raw.reused && cached) return cached;
-    const config = requireCanonicalMapRecord(raw.config);
-    if (!Array.isArray(raw.nodes)) {
-        batch.mindmapSnapshot = undefined;
-        throw new ManagedProblemMetadataConflictError(localizedErrorText`知识图谱节点数据无效`);
-    }
-    const byId = new Map<string, MindmapNodeRecord>(raw.nodes.map((node) => [node._id.toHexString(), node]));
-    const fresh: HydroMindmapSnapshot = { config, nodes: raw.nodes, byId, stamp: raw.stamp };
-    if (raw.stamp) {
-        batch.mindmapSnapshot = { ...fresh, stamp: raw.stamp };
-    } else {
-        batch.mindmapSnapshot = undefined;
-    }
-    return fresh;
 }
 
 function isNamedError(error: unknown, name: string): error is Error & { params?: unknown[] } {
@@ -531,24 +389,18 @@ function knowledgeMindmapListRequest(
     includeHiddenMaps: boolean;
     includeHiddenCourses: boolean;
     actor: MindmapVisibilityActor | null;
-    includePrivateCourses: boolean;
 } {
-    // Positional calls never name includeHidden/actor/includePrivate, so they keep
-    // public+hidden course subtrees and fail closed on private courses.
-    const optionKeys = ['includeHidden', 'mapId', 'actor', 'includePrivate'];
+    const optionKeys = ['includeHidden', 'mapId', 'actor', 'includePrivate', 'includeDraft'];
     if (!isPlainObject(mapIdInput) || !optionKeys.some((key) => Object.hasOwn(mapIdInput, key))) {
         return {
             mapId: mapIdInput,
             includeHiddenMaps,
             includeHiddenCourses: true,
             actor: null,
-            includePrivateCourses: false,
         };
     }
     const flag = mapIdInput.includeHidden;
     if (flag !== undefined && typeof flag !== 'boolean') throw new TypeError('includeHidden must be a boolean');
-    const includePrivate = mapIdInput.includePrivate;
-    if (includePrivate !== undefined && typeof includePrivate !== 'boolean') throw new TypeError('includePrivate must be a boolean');
     const rawActor = mapIdInput.actor;
     let actor: MindmapVisibilityActor | null = null;
     if (rawActor !== undefined && rawActor !== null) {
@@ -563,160 +415,85 @@ function knowledgeMindmapListRequest(
     }
     return {
         mapId: mapIdInput.mapId,
-        includeHiddenMaps,
+        includeHiddenMaps: includeHiddenMaps || mapIdInput.includeDraft === true,
         includeHiddenCourses: flag !== false,
         actor,
-        includePrivateCourses: includePrivate === true,
     };
 }
 
-function nodeHasSelectableTag(node: MindmapNodeRecord): boolean {
-    return Array.isArray(node.tags) && node.tags.some((tag) => typeof tag === 'string' && tag.trim());
-}
-
-function buildNodePath(node: MindmapNodeRecord, byId: ReadonlyMap<string, MindmapNodeRecord>, expectedRootNodeId: ObjectId): MindmapNodeRecord[] {
-    const path: MindmapNodeRecord[] = [];
-    const visited = new Set<string>();
-    let current: MindmapNodeRecord | undefined = node;
-    while (current) {
-        const id = current._id.toHexString();
-        if (visited.has(id)) throw new ManagedProblemMetadataConflictError(localizedErrorText`导图存在循环`);
-        visited.add(id);
-        path.push(current);
-        if (!current.parentId) break;
-        current = byId.get(current.parentId.toHexString());
-        if (!current) throw new ManagedProblemMetadataConflictError(localizedErrorText`导图祖先节点已删除`);
-    }
-    path.reverse();
-    if (!path[0]?._id.equals(expectedRootNodeId) || path[0].parentId !== null) {
-        throw new ManagedProblemMetadataConflictError(localizedErrorText`导图节点不属于该图的唯一根节点`);
-    }
-    return path;
-}
-
 export interface PartitionedKnowledgeNodes {
-    /** Node IDs visible to the actor (plus any genuinely deleted/broken IDs so they are not silently hidden). */
     visibleNodeIds: string[];
-    /** Existing `private` course node IDs the actor is unauthorized to see (masked on read, preserved on write). */
     preservedPrivateNodeIds: string[];
 }
 
-function canActorSelectPrivateCourseNode(
-    service: HydroMindmapService | undefined,
-    actor: MindmapVisibilityActor | null | undefined,
-    courseNode: MindmapNodeRecord,
-    includeHidden = true,
-): boolean {
-    const owners = Array.isArray(courseNode.ownerUids) ? courseNode.ownerUids : [];
-    if (typeof service?.canSelectCourseNodeForProblem === 'function') {
-        return service.canSelectCourseNodeForProblem(
-            actor,
-            {
-                id: courseNode._id.toHexString(),
-                title: courseNode.topic,
-                order: 0,
-                visibility: 'private',
-                ownerUids: owners,
-            },
-            { includeHidden },
-        );
-    }
-    return Boolean(actor && (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || (actor._id > 0 && owners.includes(actor._id))));
-}
-
 /**
- * Split stored problem knowledge node IDs into:
- * - `visibleNodeIds`: nodes the actor can see (plus any missing/corrupted IDs so genuine staleness stays visible)
- * - `preservedPrivateNodeIds`: live nodes under a `private` course the actor is NOT authorized to view/edit
+ * In v3, `ProblemDoc.knowledgeNodeIds` exclusively stores public mindmap nodes
+ * (never teacher private mindmap nodes). Retained as a compatibility projection.
  */
 export async function partitionKnowledgeNodeIdsForActor(
-    knowledgeMapId: unknown,
+    _knowledgeMapId: unknown,
     nodeIdsInput: unknown,
-    actor: MindmapVisibilityActor | null | undefined,
-    options: { snapshot?: HydroMindmapSnapshot } = {},
+    _actor: MindmapVisibilityActor | null | undefined,
 ): Promise<PartitionedKnowledgeNodes> {
     const nodeIds = normalizeNodeIds(nodeIdsInput ?? [], false, 'knowledgeNodeIds');
-    if (!nodeIds.length) return { visibleNodeIds: [], preservedPrivateNodeIds: [] };
-    if (actor && actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) {
-        return { visibleNodeIds: nodeIds, preservedPrivateNodeIds: [] };
-    }
-    const requestedMapId = normalizeMapId(knowledgeMapId);
-    if (!requestedMapId) return { visibleNodeIds: nodeIds, preservedPrivateNodeIds: [] };
-    const snapshot = options.snapshot
-        ?? await loadCanonicalMindmapSnapshot(requestedMapId, {
-            includeHiddenCourses: true,
-            includePrivateCourses: true,
-        });
-    if (!snapshot || !snapshot.config._id.equals(requestedMapId)) {
-        return { visibleNodeIds: nodeIds, preservedPrivateNodeIds: [] };
-    }
-    const map = snapshot.config;
-    const byId = snapshot.byId ?? new Map(snapshot.nodes.map((node) => [node._id.toHexString(), node]));
-    const service = getHydroMindmapService();
-    const visibleNodeIds: string[] = [];
-    const preservedPrivateNodeIds: string[] = [];
-    for (const id of nodeIds) {
-        const node = byId.get(id);
-        if (!node) {
-            visibleNodeIds.push(id);
-            continue;
-        }
-        let path: MindmapNodeRecord[];
-        try {
-            path = buildNodePath(node, byId, map.rootNodeId);
-        } catch {
-            visibleNodeIds.push(id);
-            continue;
-        }
-        if (path.length >= 2 && path[1].courseVisibility === 'private' && !canActorSelectPrivateCourseNode(service, actor, path[1])) {
-            preservedPrivateNodeIds.push(id);
-        } else {
-            visibleNodeIds.push(id);
-        }
-    }
-    return { visibleNodeIds, preservedPrivateNodeIds };
+    return { visibleNodeIds: nodeIds, preservedPrivateNodeIds: [] };
 }
 
 export async function listKnowledgeMapsForProblemSelection(includeHidden = false): Promise<KnowledgeMapOption[]> {
-    void includeHidden;
-    const map = await loadMergedMindmapMeta();
-    return [{ id: map._id.toHexString(), title: map.title, visibility: map.visibility }];
+    const service = requireMindmapService();
+    if (typeof service.listPublicMindmaps !== 'function') {
+        throw new TypeError('krypton-mindmap listPublicMindmaps is not registered');
+    }
+    let maps: PublicMindmapRecord[];
+    try {
+        maps = await service.listPublicMindmaps({
+            visibilities: includeHidden ? ['public', 'teachers_only', 'draft'] : ['public', 'teachers_only'],
+            internalUnfiltered: true,
+        });
+    } catch (error) {
+        rethrowKnowledgeMaterializeError(error);
+    }
+    return maps.map((map) => ({
+        id: map._id.toHexString(),
+        title: map.title,
+        visibility: map.publicVisibility === 'public' ? 'public' : 'hidden',
+    }));
 }
 
 export async function listKnowledgeMindmapOptions(mapIdInput?: unknown, includeHidden = false): Promise<KnowledgeMindmapOption[]> {
     const request = knowledgeMindmapListRequest(mapIdInput, includeHidden);
     const requestedMapId = normalizeMapId(request.mapId);
-    const snapshot = await loadCanonicalMindmapSnapshot(requestedMapId, {
-        includeHiddenCourses: request.includeHiddenCourses,
-        actor: request.actor,
-        includePrivateCourses: request.includePrivateCourses,
-    });
-    if (!snapshot) throw new ManagedProblemMetadataConflictError(localizedErrorText`所属导图不存在或不可选`);
-    const service = getHydroMindmapService();
-    const map = snapshot.config;
-    const nodes = snapshot.nodes;
-    const byId = snapshot.byId ?? new Map(nodes.map((node) => [node._id.toHexString(), node]));
+    const service = requireMindmapService();
+    if (typeof service.listPublishedPublicNodeOptions !== 'function') {
+        throw new TypeError('krypton-mindmap listPublishedPublicNodeOptions is not registered');
+    }
+    const canSeeDraft =
+        request.includeHiddenMaps &&
+        Boolean(
+            request.actor &&
+                (request.actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || request.actor.hasPriv(PRIV.PRIV_MANAGE_PUBLIC_MINDMAP)),
+        );
+    let rawOptions: PublishedPublicNodeOptionRecord[];
+    try {
+        rawOptions = await service.listPublishedPublicNodeOptions({
+            actor: request.actor,
+            onlyPublic: !request.includeHiddenCourses,
+            includeDraft: canSeeDraft,
+        });
+    } catch (error) {
+        rethrowKnowledgeMaterializeError(error);
+    }
+    const requestedMapHex = requestedMapId?.toHexString();
     const options: KnowledgeMindmapOption[] = [];
-    for (const node of nodes) {
-        if (!nodeHasSelectableTag(node)) continue;
-        const path = buildNodePath(node, byId, map.rootNodeId);
-        if (path.length < 2) continue;
-        const courseNode = path[1];
-        const visibility = courseNode.courseVisibility;
-        if (visibility !== 'public' && visibility !== 'hidden' && visibility !== 'private') {
-            throw new ManagedProblemMetadataConflictError(localizedErrorText`课程节点缺少公开状态`);
-        }
-        if (!request.includeHiddenCourses && visibility !== 'public') continue;
-        if (visibility === 'private' && !request.includePrivateCourses) {
-            if (!canActorSelectPrivateCourseNode(service, request.actor, courseNode, request.includeHiddenCourses)) continue;
-        }
-        const labelPath = path.slice(1);
+    for (const option of rawOptions) {
+        if (option.depth === 0) continue;
+        if (requestedMapHex && option.mapId !== requestedMapHex) continue;
         options.push({
-            id: node._id.toHexString(),
-            mapId: map._id.toHexString(),
-            mapTitle: map.title,
-            label: labelPath.map((part) => part.topic).join(' / '),
-            tags: [...new Set(node.tags.map((tag) => tag.trim()).filter(Boolean))],
+            id: option.id,
+            mapId: option.mapId,
+            mapTitle: option.mapTitle,
+            label: option.label,
+            tags: [...new Set((option.tags || []).map((tag) => tag.trim()).filter(Boolean))],
         });
     }
     return options.sort((left, right) => left.mapTitle.localeCompare(right.mapTitle, 'zh-CN') || left.label.localeCompare(right.label, 'zh-CN'));
@@ -731,18 +508,20 @@ function requireStoredProblemTags(input: unknown): string[] {
     return [...input];
 }
 
-/** Re-read the live tree and build the exact atomic replacement shown in the confirmation dialog. */
+/** Re-read live public mindmaps and build the exact atomic replacement shown in the confirmation dialog. */
 export async function previewProgrammingTagNormalization(input: {
     domainId: string;
     docId: number;
     problemKind?: unknown;
     structureRevision?: number;
     currentTags: unknown;
-    currentKnowledgeMapId: unknown;
+    currentKnowledgeMapId?: unknown;
     currentKnowledgeNodeIds: unknown;
-    targetKnowledgeMapId: unknown;
+    targetKnowledgeMapId?: unknown;
     selectedNodeIds: unknown;
     actor?: MindmapVisibilityActor | null;
+    allowEmpty?: boolean;
+    requirePublished?: boolean;
 }): Promise<ProgrammingTagNormalizationPreview> {
     const currentTags = requireStoredProblemTags(input.currentTags);
     const currentKnowledgeNodeIds = normalizeNodeIds(input.currentKnowledgeNodeIds ?? [], false, 'knowledgeNodeIds');
@@ -751,51 +530,97 @@ export async function previewProgrammingTagNormalization(input: {
     }
     const store = normalizationBatchStorage.getStore();
     const activeBatch = store && store.domainId === input.domainId ? store : undefined;
-    const [snapshot, templates] = await Promise.all([
-        batchMindmapSnapshot(activeBatch),
-        batchSourceTemplates(input.domainId, activeBatch),
-    ]);
-    const currentKnowledgeMapId = normalizeMapId(input.currentKnowledgeMapId);
-    if (!currentKnowledgeMapId) throw new ManagedProblemMetadataConflictError(localizedErrorText`题目缺少所属导图，请先完成站点迁移`);
-    const targetMapId = normalizeMapId(input.targetKnowledgeMapId);
-    const sameMap = Boolean(targetMapId && currentKnowledgeMapId.equals(targetMapId));
+    const templates = await batchSourceTemplates(input.domainId, activeBatch);
+
     const knowledge = await materializeKnowledgeMindmapState(input.selectedNodeIds, {
-        required: true,
-        knowledgeMapId: input.targetKnowledgeMapId,
-        requireMap: true,
-        requirePublicMap: true,
+        required: input.allowEmpty !== true,
+        requirePublished: input.requirePublished === true,
         field: 'knowledgeNodeIds',
         includePathVersion: true,
-        ...(snapshot ? { snapshot } : {}),
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
-        ...(input.actor !== undefined && sameMap && currentKnowledgeNodeIds.length
-            ? { preserveUnauthorizedPrivateFrom: currentKnowledgeNodeIds }
-            : {}),
     });
-    return computeProgrammingTagNormalizationPreview({
-        domainId: input.domainId,
-        docId: input.docId,
-        problemKind: input.problemKind,
-        structureRevision: input.structureRevision ?? null,
-        currentTags,
-        currentKnowledgeMapId,
-        currentKnowledgeNodeIds,
-        targetKnowledgeMapId: knowledge.mapId,
+
+    if (input.requirePublished === true) {
+        await assertProblemHasPublishedPublicMindmapNode(knowledge.nodeIds, { docId: input.docId });
+    }
+
+    const currentMapId = normalizeMapId(input.currentKnowledgeMapId);
+    const targetMapId = normalizeMapId(input.targetKnowledgeMapId);
+    if (currentMapId && targetMapId && knowledge.mapIds.length === 1 && knowledge.mapIds[0].equals(targetMapId)) {
+        const legacyPreview = computeProgrammingTagNormalizationPreview({
+            domainId: input.domainId,
+            docId: input.docId,
+            problemKind: input.problemKind,
+            structureRevision: input.structureRevision ?? null,
+            currentTags,
+            currentKnowledgeMapId: currentMapId,
+            currentKnowledgeNodeIds,
+            targetKnowledgeMapId: targetMapId,
+            knowledgeMapTitle: knowledge.mapTitle,
+            selectedNodeIds: knowledge.nodeIds,
+            knowledgeTags: knowledge.tags,
+            mindmapPathVersion: knowledge.pathVersion,
+            sourceTemplates: templates,
+        });
+        return {
+            ...legacyPreview,
+            knowledgeMapIds: knowledge.mapIds,
+        };
+    }
+
+    const sourceTags =
+        input.problemKind === undefined || input.problemKind === 'programming'
+            ? currentTags.filter((tag) => isCanonicalManagedSourceTag(tag, templates))
+            : [];
+    const nextTags = [...new Set([...sourceTags, ...knowledge.tags])];
+    const currentSet = new Set(currentTags);
+    const nextSet = new Set(nextTags);
+    const retainedTags = currentTags.filter((tag) => nextSet.has(tag));
+    const addedTags = nextTags.filter((tag) => !currentSet.has(tag));
+    const removedTags = currentTags.filter((tag) => !nextSet.has(tag));
+    const mindmapPathVersion = knowledge.pathVersion.map(({ id, mapId, parentId, topic, updatedAt }) => ({
+        id,
+        ...(mapId ? { mapId } : {}),
+        parentId,
+        topic,
+        updatedAt,
+    }));
+    const selectedNodeIdStrings = knowledge.nodeIds.map((id) => id.toHexString());
+    const targetKnowledgeMapIds = knowledge.mapIds.map((id) => id.toHexString());
+    const fingerprint = sha256(
+        JSON.stringify({
+            domainId: input.domainId,
+            docId: input.docId,
+            problemKind: input.problemKind ?? 'programming',
+            structureRevision: input.structureRevision ?? null,
+            currentTags,
+            currentKnowledgeNodeIds,
+            targetKnowledgeMapIds,
+            selectedNodeIds: selectedNodeIdStrings,
+            nextTags,
+            mindmapPathVersion,
+        }),
+    );
+    return {
+        ...(knowledge.mapId ? { knowledgeMapId: knowledge.mapId } : {}),
+        knowledgeMapIds: knowledge.mapIds,
         knowledgeMapTitle: knowledge.mapTitle,
+        sourceTags,
         selectedNodeIds: knowledge.nodeIds,
-        knowledgeTags: knowledge.tags,
-        mindmapPathVersion: knowledge.pathVersion,
-        sourceTemplates: templates,
-    });
+        nextTags,
+        retainedTags,
+        addedTags,
+        removedTags,
+        fingerprint,
+        mindmapPathVersion,
+    };
 }
 
 /**
  * Shared P2.14 canonical tag directory.
  *
- * Knowledge choices come from live tagged mindmap nodes and retain their full
- * path. Source choices come from the managed source templates above; only
- * registered annual tags already present on a problem are included. The
- * payload deliberately contains no problem counts.
+ * Strictly reads ONLY `kind: 'public', publicVisibility: 'public'` mindmaps
+ * for algorithm tags (used by `krypton-tasks` `tag_ac_count` and problem search).
  */
 export async function listCanonicalProblemTagOptions(domainId: string): Promise<CanonicalProblemTagOption[]> {
     const [mindmapOptions, existingProblemTags] = await Promise.all([
@@ -807,7 +632,7 @@ export async function listCanonicalProblemTagOptions(domainId: string): Promise<
     for (const option of mindmapOptions) {
         for (const tag of option.tags) {
             const paths = knowledgePaths.get(tag) || new Set<string>();
-            paths.add(`${option.mapTitle} / ${option.label}`);
+            paths.add(option.label);
             knowledgePaths.set(tag, paths);
         }
     }
@@ -832,92 +657,68 @@ export async function listCanonicalProblemTagOptions(domainId: string): Promise<
     );
 }
 
-/** Re-read the live tree and materialize every tagged ancestor of each selection. */
+/** Re-read live public mindmaps and materialize every tagged ancestor across multiple public maps. */
 async function materializeKnowledgeMindmapState(
     nodeIdsInput: unknown,
     options: {
         required?: boolean;
+        requirePublished?: boolean;
+        requireOwnTags?: boolean;
         requireMap?: boolean;
         allowSolePublicMap?: boolean;
         requirePublicMap?: boolean;
         knowledgeMapId?: unknown;
         field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
         includePathVersion?: boolean;
-        snapshot?: HydroMindmapSnapshot;
         actor?: MindmapVisibilityActor | null;
+        filterUnauthorized?: boolean;
         filterUnauthorizedPrivate?: boolean;
-        preserveUnauthorizedPrivateFrom?: unknown;
     } = {},
 ): Promise<{
-    mapId: ObjectId;
+    mapId?: ObjectId;
+    mapIds: ObjectId[];
     mapTitle: string;
     nodeIds: ObjectId[];
-    nodePaths: Array<{ id: string; label: string }>;
+    nodePaths: Array<{ id: string; mapId: string; mapTitle: string; label: string }>;
     tags: string[];
     pathVersion: MindmapPathVersion[];
 }> {
     const field = options.field || 'knowledgeNodeIds';
-    const nodeIds = normalizeNodeIds(
-        nodeIdsInput,
-        options.required === true && options.preserveUnauthorizedPrivateFrom === undefined,
-        field,
-    );
-    let mapId = normalizeMapId(options.knowledgeMapId);
-    if (!mapId && options.allowSolePublicMap) {
-        const map = await loadMergedMindmapMeta();
-        mapId = map._id;
+    const nodeIds = normalizeNodeIds(nodeIdsInput, options.required === true, field);
+    if (!nodeIds.length) {
+        return {
+            mapIds: [],
+            mapTitle: '',
+            nodeIds: [],
+            nodePaths: [],
+            tags: [],
+            pathVersion: [],
+        };
     }
-    if (!mapId) {
-        if (options.requireMap !== false) throw new ValidationError('knowledgeMapId');
-        throw new TypeError('materializeKnowledgeMindmapState requires a knowledge map');
+    const service = requireMindmapService();
+    if (typeof service.materializeKnowledgeMindmapTags !== 'function') {
+        throw new TypeError('krypton-mindmap materializeKnowledgeMindmapTags is not registered');
     }
-    let preservedPrivateNodeIds: string[] = [];
-    if (options.actor !== undefined && options.preserveUnauthorizedPrivateFrom !== undefined) {
-        const partitioned = await partitionKnowledgeNodeIdsForActor(
-            mapId,
-            options.preserveUnauthorizedPrivateFrom,
-            options.actor,
-            { snapshot: options.snapshot },
-        );
-        preservedPrivateNodeIds = partitioned.preservedPrivateNodeIds;
-    }
-    const submittedRequired = options.required === true && preservedPrivateNodeIds.length === 0;
-    if (submittedRequired && !nodeIds.length) throw new ValidationError(field);
     try {
-        const submitted = await getMindmapMaterialize()(mapId, nodeIds, {
-            required: submittedRequired,
-            requirePublicMap: options.requirePublicMap,
-            field,
-            includePathVersion: preservedPrivateNodeIds.length === 0 && options.includePathVersion === true,
-            ...(options.snapshot ? { snapshot: options.snapshot } : {}),
-            ...(options.actor !== undefined ? { actor: options.actor } : {}),
-            ...(options.filterUnauthorizedPrivate ? { filterUnauthorizedPrivate: true } : {}),
-        });
-        if (!preservedPrivateNodeIds.length) {
-            return {
-                mapId: submitted.mapId,
-                mapTitle: submitted.mapTitle,
-                nodeIds: submitted.nodeIds,
-                nodePaths: submitted.nodePaths,
-                tags: submitted.tags,
-                pathVersion: submitted.pathVersion ?? [],
-            };
-        }
-        const mergedIds = [...new Set([...submitted.nodeIds.map((id) => id.toHexString()), ...preservedPrivateNodeIds])].sort();
-        const merged = await getMindmapMaterialize()(mapId, mergedIds, {
+        const result = await service.materializeKnowledgeMindmapTags(nodeIds, {
             required: options.required === true,
-            requirePublicMap: options.requirePublicMap,
+            requirePublished: options.requirePublished === true,
+            requireOwnTags: options.requireOwnTags === true,
             field,
             includePathVersion: options.includePathVersion === true,
-            ...(options.snapshot ? { snapshot: options.snapshot } : {}),
+            ...(options.actor !== undefined ? { actor: options.actor } : {}),
+            ...(options.filterUnauthorized || options.filterUnauthorizedPrivate ? { filterUnauthorized: true } : {}),
         });
+        const mapIds = Array.isArray(result.mapIds) ? result.mapIds : [];
+        const mapTitle = result.nodePaths[0]?.mapTitle || '';
         return {
-            mapId: merged.mapId,
-            mapTitle: merged.mapTitle,
-            nodeIds: merged.nodeIds,
-            nodePaths: merged.nodePaths,
-            tags: merged.tags,
-            pathVersion: merged.pathVersion ?? [],
+            ...(mapIds[0] ? { mapId: mapIds[0] } : {}),
+            mapIds,
+            mapTitle,
+            nodeIds: result.nodeIds,
+            nodePaths: result.nodePaths,
+            tags: result.tags,
+            pathVersion: result.pathVersion ?? [],
         };
     } catch (error) {
         rethrowKnowledgeMaterializeError(error);
@@ -928,38 +729,53 @@ export async function materializeKnowledgeMindmapTags(
     nodeIdsInput: unknown,
     options: {
         required?: boolean;
+        requirePublished?: boolean;
+        requireOwnTags?: boolean;
         requireMap?: boolean;
         allowSolePublicMap?: boolean;
         requirePublicMap?: boolean;
         knowledgeMapId?: unknown;
         field?: 'knowledgeNodeIds' | 'mindmapNodeIds';
         actor?: MindmapVisibilityActor | null;
+        filterUnauthorized?: boolean;
         filterUnauthorizedPrivate?: boolean;
         preserveUnauthorizedPrivateFrom?: unknown;
     } = {},
-): Promise<{ mapId: ObjectId; mapTitle: string; nodeIds: ObjectId[]; nodePaths: Array<{ id: string; label: string }>; tags: string[] }> {
-    const { mapId, mapTitle, nodeIds, nodePaths, tags } = await materializeKnowledgeMindmapState(nodeIdsInput, options);
-    return { mapId, mapTitle, nodeIds, nodePaths, tags };
+): Promise<{
+    mapId?: ObjectId;
+    mapIds: ObjectId[];
+    mapTitle: string;
+    nodeIds: ObjectId[];
+    nodePaths: Array<{ id: string; mapId: string; mapTitle: string; label: string }>;
+    tags: string[];
+}> {
+    const { mapId, mapIds, mapTitle, nodeIds, nodePaths, tags } = await materializeKnowledgeMindmapState(nodeIdsInput, options);
+    return { ...(mapId ? { mapId } : {}), mapIds, mapTitle, nodeIds, nodePaths, tags };
 }
 
 export function materializeManagedMindmapTags(
     nodeIdsInput: unknown,
-    knowledgeMapId?: unknown,
+    _knowledgeMapId?: unknown,
     required = true,
     actor?: MindmapVisibilityActor | null,
-): Promise<{ mapId: ObjectId; mapTitle: string; nodeIds: ObjectId[]; nodePaths: Array<{ id: string; label: string }>; tags: string[] }> {
+    options: { requirePublished?: boolean } = {},
+): Promise<{
+    mapId?: ObjectId;
+    mapIds: ObjectId[];
+    mapTitle: string;
+    nodeIds: ObjectId[];
+    nodePaths: Array<{ id: string; mapId: string; mapTitle: string; label: string }>;
+    tags: string[];
+}> {
     return materializeKnowledgeMindmapTags(nodeIdsInput, {
         required,
-        requireMap: true,
-        allowSolePublicMap: !knowledgeMapId,
-        requirePublicMap: true,
-        knowledgeMapId,
+        requirePublished: options.requirePublished === true,
         field: 'mindmapNodeIds',
         ...(actor !== undefined ? { actor } : {}),
     });
 }
 
-/** Re-read live mindmap nodes before any managed draft patch reaches Mongo. */
+/** Re-read live public mindmap nodes before any managed draft patch reaches Mongo. */
 export async function canonicalizeManagedDraftMindmapPatch(
     current: Pick<ProblemDoc, 'authoringMode' | 'managedAuthoring' | 'knowledgeMapId'>,
     $set: Partial<ProblemDoc>,
@@ -969,23 +785,11 @@ export async function canonicalizeManagedDraftMindmapPatch(
     if (current.managedAuthoring?.metadataStatus !== 'draft' || $set.managedAuthoring?.metadataStatus !== 'draft') {
         throw new ValidationError('knowledgeNodeIds', null, localizedErrorText`只有托管草稿可以提交知识节点建议`);
     }
-    const existingIds = current.managedAuthoring?.selectedMindmapNodeIds ?? [];
-    let submittedIds = $set.managedAuthoring.selectedMindmapNodeIds;
-    if (actor !== undefined && existingIds.length) {
-        const partitioned = await partitionKnowledgeNodeIdsForActor(current.knowledgeMapId, existingIds, actor);
-        if (partitioned.preservedPrivateNodeIds.length) {
-            const preservedSet = new Set(partitioned.preservedPrivateNodeIds);
-            const normalizedSubmitted = normalizeNodeIds(submittedIds ?? [], false, 'knowledgeNodeIds');
-            submittedIds = normalizedSubmitted.filter((id) => !preservedSet.has(id)).map((id) => new ObjectId(id));
-        }
-    }
+    const submittedIds = $set.managedAuthoring.selectedMindmapNodeIds ?? [];
     const materialized = await materializeKnowledgeMindmapTags(submittedIds, {
         required: false,
-        requireMap: true,
-        requirePublicMap: true,
-        knowledgeMapId: current.knowledgeMapId,
         field: 'knowledgeNodeIds',
-        ...(actor !== undefined ? { actor, preserveUnauthorizedPrivateFrom: existingIds } : {}),
+        ...(actor !== undefined ? { actor } : {}),
     });
     $set.managedAuthoring = {
         ...$set.managedAuthoring,
@@ -1138,7 +942,7 @@ export async function prepareManagedProblemDraft(domainId: string, input: Manage
     const templates = await listManagedSourceTemplates(domainId);
     const sourceMeta = normalizeManagedSourceMeta(input.sourceMeta, templates);
     await getManagedSourceTemplate(domainId, sourceMeta.template, true);
-    const mindmap = await materializeManagedMindmapTags(input.mindmapNodeIds, input.knowledgeMapId, false, input.actor);
+    const mindmap = await materializeManagedMindmapTags(input.mindmapNodeIds, undefined, false, input.actor);
     const pendingTrainingPlacement = await validateManagedTrainingPlacement(domainId, sourceMeta.template, input.pendingTrainingPlacement);
     const sourceTags = deriveManagedSourceTags(sourceMeta, templates);
     const authorUid = input.authorUid === undefined ? undefined : parseInteger(input.authorUid, 'authorUid', 1, Number.MAX_SAFE_INTEGER);
@@ -1150,7 +954,7 @@ export async function prepareManagedProblemDraft(domainId: string, input: Manage
         ...(programmingStatement ? { programmingStatement } : {}),
         difficulty,
         sourceMeta,
-        knowledgeMapId: mindmap.mapId,
+        ...(mindmap.mapId ? { knowledgeMapId: mindmap.mapId } : {}),
         selectedMindmapNodeIds: mindmap.nodeIds,
         ...(pendingTrainingPlacement ? { pendingTrainingPlacement } : {}),
         tags: [...new Set([...sourceTags, ...mindmap.tags])],
@@ -1164,13 +968,16 @@ export async function prepareManagedProblemPublication(
     domainId: string,
     pdoc: Pick<ProblemDoc, 'docId' | 'sourceMeta' | 'managedAuthoring' | 'knowledgeMapId'>,
     actor?: MindmapVisibilityActor | null,
+    options: { requirePublished?: boolean } = {},
 ): Promise<PreparedManagedProblemPublication> {
     const templates = await listManagedSourceTemplates(domainId);
     let sourceMeta: ManagedSourceMeta;
     let mindmap: Awaited<ReturnType<typeof materializeManagedMindmapTags>>;
     try {
         sourceMeta = normalizeManagedSourceMeta(pdoc.sourceMeta, templates);
-        mindmap = await materializeManagedMindmapTags(pdoc.managedAuthoring?.selectedMindmapNodeIds, pdoc.knowledgeMapId, true, actor);
+        mindmap = await materializeManagedMindmapTags(pdoc.managedAuthoring?.selectedMindmapNodeIds, undefined, true, actor, {
+            requirePublished: options.requirePublished !== false,
+        });
     } catch (error) {
         if (error instanceof ManagedProblemMetadataConflictError) throw error;
         const conflict = new ManagedProblemMetadataConflictError(localizedErrorText`来源或算法标签已失效`);
@@ -1208,7 +1015,7 @@ export async function prepareManagedProblemPublication(
     }
     return {
         sourceMeta,
-        knowledgeMapId: mindmap.mapId,
+        ...(mindmap.mapId ? { knowledgeMapId: mindmap.mapId } : {}),
         selectedMindmapNodeIds: mindmap.nodeIds,
         ...(pendingTrainingPlacement ? { pendingTrainingPlacement } : {}),
         tags: [...new Set([...deriveManagedSourceTags(sourceMeta, templates), ...mindmap.tags])],

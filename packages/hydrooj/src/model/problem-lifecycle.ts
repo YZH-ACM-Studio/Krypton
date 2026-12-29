@@ -397,10 +397,6 @@ export interface ProblemReferenceChecker {
     count: (target: ProblemReferenceTarget) => Promise<number>;
 }
 
-interface MindmapNodeRefDoc {
-    problemIds?: string[];
-}
-
 interface TaskRefDoc {
     domainId: string;
     graph?: { nodes?: Array<{ params?: { problemId?: unknown } }> };
@@ -483,11 +479,8 @@ const DEFAULT_PROBLEM_REFERENCE_CHECKERS: readonly ProblemReferenceChecker[] = [
                 parentId: pid,
             }),
     },
-    {
-        id: 'mindmap.nodes',
-        bucket: 'mindmap',
-        count: ({ aliases }) => db.collection<MindmapNodeRefDoc>('mindmap.nodes').countDocuments({ problemIds: { $in: aliases } }),
-    },
+    // Teacher mindmap `problemDocIds` are lightweight pointers and never block hard delete
+    // (the mindmap reader marks deleted problems as status='deleted' for one-click cleanup).
     {
         id: 'tasks.tasks',
         bucket: 'tasks',

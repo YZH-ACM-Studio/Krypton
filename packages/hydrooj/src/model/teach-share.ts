@@ -11,9 +11,13 @@ import {
 import type { Tdoc, TrainingDoc } from '../interface';
 import { resolveStaffSchoolScope, type StaffScopeActor } from '../lib/staff-school-scope';
 import { assertTeachView, loadTeachContainer, type TeachActor, type TeachDoc } from '../lib/teach-access';
+import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
 import {
+    canAutoShareProblemInContainer,
+    hasProblemPublishedPublicMindmapNode,
     normalizeSchoolShareIds,
     parseTeachSchoolShared,
+    PublicMindmapNodeRequiredError,
     readProblemSchoolBank,
     type TeachSchoolShared,
 } from '../lib/teach-fields';
@@ -21,7 +25,7 @@ import { Logger } from '../logger';
 import { studentDirectory, type StudentDirectorySchool } from '../service/student-directory';
 import { PRIV } from './builtin';
 import * as document from './document';
-import { canToggleProblemSchoolBank, isProblemInSchoolBank, setProblemSchoolBank } from './problem-school-bank';
+import { isProblemInSchoolBank, setProblemSchoolBank } from './problem-school-bank';
 import user from './user';
 
 const logger = new Logger('teach-share');
@@ -55,8 +59,10 @@ export interface TeachShareState {
     actorHasSchool: boolean;
     isSystemAdmin: boolean;
     availableSchools: TeachShareSchoolOption[];
-    ownHiddenUnshared: Array<{ docId: number; pid: string; title: string }>;
+    ownHiddenUnshared: Array<{ docId: number; pid: string; title: string; hasPublishedPublicNode: boolean }>;
     othersHiddenUnshared: Array<{ docId: number; pid: string; title: string; ownerName: string }>;
+    missingPublicNodeDocIds: number[];
+    missingPublicNodePids: string[];
 }
 
 export interface ShareProblem {
@@ -68,6 +74,8 @@ export interface ShareProblem {
     authoringMode: 'managed' | undefined;
     archivedAt: unknown;
     schoolBank: unknown;
+    knowledgeNodeIds?: unknown;
+    managedAuthoring?: unknown;
 }
 
 export interface ShareCodeUnshareableProblem extends ShareProblem {
@@ -188,6 +196,8 @@ function readShareProblem(raw: unknown): ShareProblem {
         authoringMode: raw.authoringMode === 'managed' ? 'managed' : undefined,
         archivedAt: raw.archivedAt,
         schoolBank: raw.schoolBank,
+        ...(Object.hasOwn(raw, 'knowledgeNodeIds') ? { knowledgeNodeIds: raw.knowledgeNodeIds } : {}),
+        ...(Object.hasOwn(raw, 'managedAuthoring') ? { managedAuthoring: raw.managedAuthoring } : {}),
     };
 }
 
@@ -230,11 +240,68 @@ async function classifyProblems(domainId: string, actor: TeachActor, type: Teach
     for (const docId of pids) {
         const problem = found.get(docId);
         if (!problem || !problem.hidden || problemInSchoolBank(problem.schoolBank)) continue;
-        const toggle = canToggleProblemSchoolBank(actor, { owner: problem.owner, authoringMode: problem.authoringMode });
-        if (toggle) own.push(problem);
+        // Strict ownership boundary: even PRIV_EDIT_SYSTEM administrators MUST NOT
+        // silently auto-share another teacher's hidden problem or a managed hidden problem.
+        if (canAutoShareProblemInContainer(actor, problem)) own.push(problem);
         else others.push(problem);
     }
     return { own, others, missing };
+}
+
+async function filterDocIdsWithPublishedPublicNodes(
+    entries: ReadonlyArray<{ id: string; knowledgeNodeIds: ReadonlyArray<unknown> }>,
+): Promise<Set<string>> {
+    const nonEmpty = entries.filter((entry) => entry.knowledgeNodeIds.length > 0);
+    if (!nonEmpty.length) return new Set();
+    const hydro = globalThis as typeof globalThis & {
+        Hydro?: {
+            model?: {
+                mindmap?: {
+                    filterHasPublishedPublicMindmapNodes?: (
+                        items: ReadonlyArray<{ id: string; knowledgeNodeIds?: ReadonlyArray<unknown> }>,
+                    ) => Promise<Set<string>>;
+                };
+            };
+        };
+    };
+    const batchChecker = hydro.Hydro?.model?.mindmap?.filterHasPublishedPublicMindmapNodes;
+    if (typeof batchChecker === 'function') {
+        return await batchChecker(nonEmpty);
+    }
+    const flags = await Promise.all(nonEmpty.map((entry) => hasProblemPublishedPublicMindmapNode(entry.knowledgeNodeIds)));
+    const matched = new Set<string>();
+    nonEmpty.forEach((entry, index) => {
+        if (flags[index]) matched.add(entry.id);
+    });
+    return matched;
+}
+
+async function checkOwnHiddenPublicNodes(
+    domainId: string,
+    problems: readonly ShareProblem[],
+): Promise<{
+    hasPublishedByDocId: Map<number, boolean>;
+    missingPublicNodeDocIds: number[];
+    missingPublicNodePids: string[];
+}> {
+    const hasPublishedByDocId = new Map<number, boolean>();
+    const missingPublicNodeDocIds: number[] = [];
+    const missingPublicNodePids: string[] = [];
+    if (!problems.length) return { hasPublishedByDocId, missingPublicNodeDocIds, missingPublicNodePids };
+    const entries = problems.map((problem) => ({
+        id: String(problem.docId),
+        knowledgeNodeIds: resolveProblemKnowledgeNodeIds(problem, `problem ${domainId}/${problem.docId}`),
+    }));
+    const publishedIds = await filterDocIdsWithPublishedPublicNodes(entries);
+    for (const problem of problems) {
+        const hasPublished = publishedIds.has(String(problem.docId));
+        hasPublishedByDocId.set(problem.docId, hasPublished);
+        if (!hasPublished) {
+            missingPublicNodeDocIds.push(problem.docId);
+            missingPublicNodePids.push(problem.pid);
+        }
+    }
+    return { hasPublishedByDocId, missingPublicNodeDocIds, missingPublicNodePids };
 }
 
 /**
@@ -457,9 +524,12 @@ async function stateFor(domainId: string, actor: TeachActor, type: TeachType, do
         classifyProblems(domainId, actor, type, doc),
         loadSchoolContext(domainId, actor),
     ]);
-    const names = await namesFor(domainId, [
-        ...classified.others.map((problem) => problem.owner),
-        ...(shared ? [shared.sharedBy] : []),
+    const [names, publicNodeStatus] = await Promise.all([
+        namesFor(domainId, [
+            ...classified.others.map((problem) => problem.owner),
+            ...(shared ? [shared.sharedBy] : []),
+        ]),
+        checkOwnHiddenPublicNodes(domainId, classified.own),
     ]);
     const sharedByName = shared ? names.get(shared.sharedBy) : undefined;
     if (shared && !sharedByName) teacherValidation('schoolShared', localizedErrorText`题目集的学校共享数据无效。`);
@@ -488,13 +558,20 @@ async function stateFor(domainId: string, actor: TeachActor, type: TeachType, do
         actorHasSchool: schoolContext.actorScope.length > 0,
         isSystemAdmin: schoolContext.isSystemAdmin,
         availableSchools,
-        ownHiddenUnshared: classified.own.map((problem) => ({ docId: problem.docId, pid: problem.pid, title: problem.title })),
+        ownHiddenUnshared: classified.own.map((problem) => ({
+            docId: problem.docId,
+            pid: problem.pid,
+            title: problem.title,
+            hasPublishedPublicNode: publicNodeStatus.hasPublishedByDocId.get(problem.docId) === true,
+        })),
         othersHiddenUnshared: classified.others.map((problem) => ({
             docId: problem.docId,
             pid: problem.pid,
             title: problem.title,
             ownerName: names.get(problem.owner) ?? DELETED_USER_NAME,
         })),
+        missingPublicNodeDocIds: publicNodeStatus.missingPublicNodeDocIds,
+        missingPublicNodePids: publicNodeStatus.missingPublicNodePids,
     };
 }
 
@@ -530,6 +607,23 @@ export async function updateTeachShare(
     if (classified.others.length) {
         teacherValidation('shared', localizedErrorText`题目集里有别人的隐藏题还没共享，不能共享：${othersList(classified.others)}`);
     }
+    const ownPublicNodeStatus = await checkOwnHiddenPublicNodes(domainId, classified.own);
+    if (ownPublicNodeStatus.missingPublicNodeDocIds.length) {
+        logger.warn(
+            'Teach container share rejected missing public mindmap node domain=%s actor=%d id=%s missing=%o stage=gate result=denied',
+            domainId,
+            actor._id,
+            id.toHexString(),
+            ownPublicNodeStatus.missingPublicNodePids,
+        );
+        throw new PublicMindmapNodeRequiredError(
+            localizedErrorText`以下隐藏题尚未挂载已发布公共知识导图节点，请先挂载后再共享：${ownPublicNodeStatus.missingPublicNodePids.join('、')}`,
+            {
+                missingPublicNodeDocIds: ownPublicNodeStatus.missingPublicNodeDocIds,
+                missingPublicNodePids: ownPublicNodeStatus.missingPublicNodePids,
+            },
+        );
+    }
     if (classified.own.length && command.shareOwnProblems !== true) {
         teacherValidation('shareOwnProblems', localizedErrorText`需要先把你自己的 ${classified.own.length} 道隐藏题共享到学校题库`);
     }
@@ -538,7 +632,11 @@ export async function updateTeachShare(
     if (command.shareOwnProblems === true && !sameIdSet(command.expectedOwnDocIds, ownDocIds)) {
         teacherValidation('expectedOwnDocIds', localizedErrorText`题目集里的题刚刚有变化，请重新打开共享`);
     }
-    if (ownDocIds.length) await setProblemSchoolBank(domainId, actor, ownDocIds, true);
+    let bankChanged: number[] = [];
+    if (ownDocIds.length) {
+        const bankResult = await setProblemSchoolBank(domainId, actor, ownDocIds, true);
+        bankChanged = Array.isArray(bankResult?.changed) ? bankResult.changed : [];
+    }
     const shouldWriteShare = !existing || !sameObjectIdList(existing.schoolIds, targetSchoolIds);
     if (shouldWriteShare) {
         try {
@@ -548,6 +646,27 @@ export async function updateTeachShare(
                 schoolIds: targetSchoolIds,
             });
         } catch (error) {
+            if (bankChanged.length) {
+                try {
+                    await setProblemSchoolBank(domainId, actor, bankChanged, false);
+                    logger.warn(
+                        'Teach container school share rolled back schoolBank domain=%s actor=%d id=%s rolledBackDocIds=%s',
+                        domainId,
+                        actor._id,
+                        id.toHexString(),
+                        bankChanged.join(','),
+                    );
+                } catch (rollbackError) {
+                    logger.error(
+                        'Teach container school share rollback failed domain=%s actor=%d id=%s docIds=%s error=%o',
+                        domainId,
+                        actor._id,
+                        id.toHexString(),
+                        bankChanged.join(','),
+                        rollbackError,
+                    );
+                }
+            }
             logger.error(
                 'Teach container school share write failed domain=%s actor=%d id=%s docIds=%s pids=%s',
                 domainId,

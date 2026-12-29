@@ -122,9 +122,9 @@ describe('P2.30 problem import capability boundary', () => {
         canImport = true;
         const handler = makeHandler();
         handler.request.files.file = { filepath: '/tmp/problem.zip' };
-        handler.request.body = { knowledgeMapId: 'map-1' };
+        handler.request.body = { keepUser: false };
 
-        await handler.post('system', false, 'map-1');
+        await handler.post('system', false);
 
         expect(importCalls).to.have.lengthOf(1);
         expect(importCalls[0][0]).to.equal('system');
@@ -133,21 +133,25 @@ describe('P2.30 problem import capability boundary', () => {
             actorUser: handler.user,
             keepOriginalAuthor: false,
             delSource: true,
-            knowledgeMapId: 'map-1',
         });
+        expect(Object.hasOwn(importCalls[0][2], 'knowledgeMapId')).to.equal(false);
     });
 
-    it('rejects stale import controls and delegated ownership without administrator authority', async () => {
+    it('rejects stale import controls (including dead knowledgeMapId) and delegated ownership without administrator authority', async () => {
         canImport = true;
         const handler = makeHandler();
         handler.request.files.file = { filepath: '/tmp/problem.zip' };
-        handler.request.body = { knowledgeMapId: 'map-1', preferredPrefix: 'P' };
+        handler.request.body = { preferredPrefix: 'P' };
 
-        expect(await captureFailure(() => handler.post('system', false, 'map-1'))).to.be.instanceOf(TestValidationError);
+        expect(await captureFailure(() => handler.post('system', false))).to.be.instanceOf(TestValidationError);
         expect(importCalls).to.deep.equal([]);
 
-        handler.request.body = { knowledgeMapId: 'map-1', keepUser: true };
-        expect(await captureFailure(() => handler.post('system', true, 'map-1'))).to.be.instanceOf(TestPermissionError);
+        handler.request.body = { knowledgeMapId: 'map-1' };
+        expect(await captureFailure(() => handler.post('system', false))).to.be.instanceOf(TestValidationError);
+        expect(importCalls).to.deep.equal([]);
+
+        handler.request.body = { keepUser: true };
+        expect(await captureFailure(() => handler.post('system', true))).to.be.instanceOf(TestPermissionError);
         expect(importCalls).to.deep.equal([]);
     });
 
@@ -156,9 +160,9 @@ describe('P2.30 problem import capability boundary', () => {
         importFailure = new Error('fixture import failed');
         const handler = makeHandler();
         handler.request.files.file = { filepath: '/tmp/problem.zip' };
-        handler.request.body = { knowledgeMapId: 'map-1' };
+        handler.request.body = {};
 
-        const failure = await captureFailure(() => handler.post('system', false, 'map-1'));
+        const failure = await captureFailure(() => handler.post('system', false));
 
         expect(failure).to.equal(importFailure);
         expect(messages).to.have.lengthOf(1);

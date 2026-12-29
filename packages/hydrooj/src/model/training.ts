@@ -128,13 +128,25 @@ export async function add(
     extra: Partial<TrainingDoc> = {},
 ) {
     const kind = resolveWritableTrainingKind(extra.kind);
+    if (Object.hasOwn(extra, 'knowledgeCourseNodeId') && extra.knowledgeCourseNodeId !== undefined) {
+        throw new TypeError('training knowledgeCourseNodeId is deprecated; use mindmapId');
+    }
+    const cleanExtra: Partial<TrainingDoc> = { ...extra };
+    delete cleanExtra.knowledgeCourseNodeId;
+    if (Object.hasOwn(cleanExtra, 'mindmapId')) {
+        if (cleanExtra.mindmapId === null || cleanExtra.mindmapId === undefined) {
+            delete cleanExtra.mindmapId;
+        } else if (!(cleanExtra.mindmapId instanceof ObjectId)) {
+            throw new TypeError('training mindmapId must be an ObjectId');
+        }
+    }
     const tid = await document.add(domainId, content, owner, document.TYPE_TRAINING, null, null, null, {
         dag,
         title,
         description,
         attend: 0,
         pin,
-        ...extra,
+        ...cleanExtra,
         kind,
     });
     logger.info('Training document created domain=%s tid=%s kind=%s owner=%d stage=add result=success', domainId, tid, kind, owner);
@@ -145,8 +157,22 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Traini
     if (Object.hasOwn($set, 'kind') || Object.hasOwn($unset, 'kind')) {
         throw new TypeError('training document kind cannot be edited');
     }
-    const updated = await document.set(domainId, document.TYPE_TRAINING, tid, $set, $unset as any);
-    if (updated && isProblemSetKind(updated.kind) && Object.hasOwn($set, 'dag')) {
+    if (Object.hasOwn($set, 'knowledgeCourseNodeId')) {
+        throw new TypeError('training knowledgeCourseNodeId is deprecated; use mindmapId');
+    }
+    const nextSet: Partial<TrainingDoc> = { ...$set };
+    const nextUnset: Partial<Record<keyof TrainingDoc, 1>> = { ...$unset };
+    if (Object.hasOwn(nextSet, 'mindmapId')) {
+        const value = nextSet.mindmapId as unknown;
+        if (value === null || value === undefined) {
+            delete nextSet.mindmapId;
+            nextUnset.mindmapId = 1;
+        } else if (!(value instanceof ObjectId)) {
+            throw new TypeError('training mindmapId must be an ObjectId');
+        }
+    }
+    const updated = await document.set(domainId, document.TYPE_TRAINING, tid, nextSet, nextUnset as any);
+    if (updated && isProblemSetKind(updated.kind) && Object.hasOwn(nextSet, 'dag')) {
         const { activeUids } = await teachCollaborator.listActiveSyncVerifyUids(
             domainId,
             teachCollaborator.TEACH_COLLAB_DOC_TYPE_TRAINING,
@@ -166,18 +192,47 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Traini
     return updated;
 }
 
-/** Change a course-node binding only while the course still exists and still has the observed id. Never upserts. */
-export async function casCourseKnowledgeNode(
+/** Validate that `actor` can bind `mapId` to a course in `domainId` via `Hydro.model.mindmap.canBindMindmapToCourse`. */
+export async function assertCanBindMindmapToCourse(
+    domainId: string,
+    actor: { _id: number; hasPriv(...privs: number[]): boolean; hasPerm?(...perms: bigint[]): boolean },
+    mapId: ObjectId,
+    options: { currentBoundMapId?: string | null } = {},
+) {
+    const mindmap = (global as any).Hydro?.model?.mindmap as
+        | {
+              getMindmapById?: (id: ObjectId | string) => Promise<any>;
+              canBindMindmapToCourse?: (
+                  a: unknown,
+                  m: unknown,
+                  d: string,
+                  o?: { currentBoundMapId?: string | null },
+              ) => boolean;
+          }
+        | undefined;
+    if (typeof mindmap?.getMindmapById !== 'function' || typeof mindmap?.canBindMindmapToCourse !== 'function') {
+        throw new TypeError('mindmap model service is unavailable');
+    }
+    const map = await mindmap.getMindmapById(mapId);
+    if (!map || !mindmap.canBindMindmapToCourse(actor, map, domainId, options)) {
+        throw new ValidationError('mindmapId', null, localizedErrorText`只能绑定已发布的公共导图或本人的教师导图`);
+    }
+    return map;
+}
+
+/** Change a course mindmap binding only while the course still exists and still has the observed mindmapId. Never upserts. */
+export async function casCourseMindmap(
     domainId: string,
     tid: ObjectId,
     expected: ObjectId | null,
     next: ObjectId | null,
+    extra?: { dag?: TrainingNode[] },
 ): Promise<boolean> {
     if (expected !== null && !(expected instanceof ObjectId)) {
-        throw new TypeError('course knowledge node compare-and-set expected value is invalid');
+        throw new TypeError('course mindmap compare-and-set expected value is invalid');
     }
     if (next !== null && !(next instanceof ObjectId)) {
-        throw new TypeError('course knowledge node compare-and-set next value is invalid');
+        throw new TypeError('course mindmap compare-and-set next value is invalid');
     }
     const filter: Record<string, unknown> = {
         domainId,
@@ -185,13 +240,19 @@ export async function casCourseKnowledgeNode(
         docId: tid,
         kind: 'course',
     };
-    if (expected instanceof ObjectId) filter.knowledgeCourseNodeId = expected;
-    else filter.$or = [{ knowledgeCourseNodeId: { $exists: false } }, { knowledgeCourseNodeId: null }];
-    const update = next ? { $set: { knowledgeCourseNodeId: next } } : { $unset: { knowledgeCourseNodeId: '' } };
+    if (expected instanceof ObjectId) filter.mindmapId = expected;
+    else filter.$or = [{ mindmapId: { $exists: false } }, { mindmapId: null }];
+    const $set: Record<string, unknown> = {};
+    const $unset: Record<string, '' | 1> = { knowledgeCourseNodeId: '' };
+    if (next) $set.mindmapId = next;
+    else $unset.mindmapId = '';
+    if (extra?.dag !== undefined) $set.dag = extra.dag;
+    const update: Record<string, unknown> = { $unset };
+    if (Object.keys($set).length) update.$set = $set;
     const updated = await document.coll.findOneAndUpdate(filter as Filter<TrainingDoc>, update, { upsert: false, returnDocument: 'after' });
     if (!updated) {
         logger.warn(
-            'Course knowledge node compare-and-set missed domain=%s tid=%s expected=%s next=%s',
+            'Course mindmap compare-and-set missed domain=%s tid=%s expected=%s next=%s',
             domainId,
             tid,
             expected instanceof ObjectId ? expected.toHexString() : 'none',
@@ -200,7 +261,7 @@ export async function casCourseKnowledgeNode(
         return false;
     }
     logger.info(
-        'Course knowledge node compare-and-set domain=%s tid=%s expected=%s next=%s result=success',
+        'Course mindmap compare-and-set domain=%s tid=%s expected=%s next=%s result=success',
         domainId,
         tid,
         expected instanceof ObjectId ? expected.toHexString() : 'none',
@@ -690,7 +751,8 @@ global.Hydro.model.training = {
     withProblemSetKind,
     add,
     edit,
-    casCourseKnowledgeNode,
+    assertCanBindMindmapToCourse,
+    casCourseMindmap,
     assignCourseOwnership,
     ensureProblemBatchChapter,
     assertProblemBatchChapterAudit,

@@ -6,6 +6,30 @@ export interface ProfileCompletionItem {
     subtitle?: string;
 }
 
+export interface PublicProfileMindmapNode {
+    id: string;
+    title: string;
+    kind?: 'public' | 'teacher' | string;
+    publicVisibility?: 'public' | 'teachers_only' | 'draft' | string;
+    mapId?: string;
+    href?: string;
+    subtitle?: string;
+}
+
+export interface ProfileMindmapService {
+    listPublicMindmaps?: (options?: {
+        visibilities?: ReadonlyArray<'public' | 'teachers_only' | 'draft'>;
+        internalUnfiltered?: boolean;
+    }) => Promise<ReadonlyArray<{ _id: unknown; kind?: unknown; publicVisibility?: unknown; title?: unknown; rootNodeId?: unknown }>>;
+    getPublicMindmapSnapshot?: (
+        mapId: unknown,
+        options?: { internalUnfiltered?: boolean },
+    ) => Promise<{
+        config?: { _id?: unknown; kind?: unknown; publicVisibility?: unknown; title?: unknown; rootNodeId?: unknown };
+        nodes?: ReadonlyArray<{ _id?: unknown; parentId?: unknown; topic?: unknown }>;
+    } | null>;
+}
+
 export function rankCompletionItems(items: readonly ProfileCompletionItem[], limit = 20): ProfileCompletionItem[] {
     return items
         .filter((item) => item.count > 0)
@@ -96,36 +120,64 @@ function normalizedDocIdText(raw: unknown): string | null {
     return null;
 }
 
-function nodeIncludedDocIds(node: { id: string; problemIds?: unknown }): string[] {
-    const raw = node.problemIds;
-    if (raw === undefined) return [];
-    if (!Array.isArray(raw)) {
-        throw new TypeError(`invalid problemIds for node ${node.id}`);
-    }
-    const docIds: string[] = [];
-    for (const [index, value] of raw.entries()) {
-        if (typeof value !== 'string' || !POSITIVE_DOC_ID_TEXT.test(value)) {
-            throw new TypeError(`invalid problemIds[${index}] for node ${node.id}`);
-        }
-        const parsed = Number(value);
-        if (!Number.isSafeInteger(parsed)) {
-            throw new TypeError(`invalid problemIds[${index}] for node ${node.id}`);
-        }
-        if (!docIds.includes(value)) docIds.push(value);
-    }
-    return docIds;
+function isEligiblePublicProfileNode(node: PublicProfileMindmapNode): boolean {
+    if (node.kind !== undefined && node.kind !== 'public') return false;
+    if (node.publicVisibility !== undefined && node.publicVisibility !== 'public') return false;
+    return true;
 }
 
-function knowledgeMapIdString(value: unknown): string | undefined {
-    if (value === undefined || value === null || value === '') return undefined;
-    if (typeof (value as { toHexString?: unknown }).toHexString === 'function') {
-        const hex = String((value as { toHexString(): string }).toHexString()).trim();
-        return hex || undefined;
+/**
+ * Load all non-root knowledge nodes strictly from site-wide public mindmaps
+ * (`kind: 'public', publicVisibility: 'public'`). Never reads `draft`,
+ * `teachers_only`, or teacher personal mindmaps, and never calls `getMergedMap`.
+ */
+export async function loadPublicProfileMindmapNodes(
+    mindmapService?: ProfileMindmapService | null,
+): Promise<PublicProfileMindmapNode[]> {
+    const service = mindmapService ?? ((global as any).Hydro?.model?.mindmap as ProfileMindmapService | undefined);
+    if (typeof service?.listPublicMindmaps !== 'function' || typeof service?.getPublicMindmapSnapshot !== 'function') {
+        return [];
     }
-    const id = typeof value === 'string' ? value.trim() : String(value).trim();
-    return id || undefined;
+    const rawMaps = await service.listPublicMindmaps({ visibilities: ['public'], internalUnfiltered: true });
+    if (!Array.isArray(rawMaps) || !rawMaps.length) return [];
+    const eligibleMaps = rawMaps.filter((map) => map?.kind === 'public' && map?.publicVisibility === 'public');
+    if (!eligibleMaps.length) return [];
+
+    const publicNodes: PublicProfileMindmapNode[] = [];
+    for (const map of eligibleMaps) {
+        const snapshot = await service.getPublicMindmapSnapshot(map._id, { internalUnfiltered: true });
+        if (!snapshot?.config || snapshot.config.kind !== 'public' || snapshot.config.publicVisibility !== 'public') continue;
+        const mapId = normalizedNodeId(snapshot.config._id ?? map._id, 'mapId', 'public mindmap');
+        const mapTitle = String(snapshot.config.title || map.title || '').trim();
+        const rootId = normalizedNodeId(snapshot.config.rootNodeId ?? map.rootNodeId, 'rootNodeId', `public mindmap ${mapId}`);
+        const seenNodeIds = new Set<string>();
+        for (const node of snapshot.nodes || []) {
+            const nodeId = normalizedNodeId(node._id, 'nodeId', `public mindmap ${mapId}`);
+            if (seenNodeIds.has(nodeId)) throw new TypeError(`mindmap node duplicated ${nodeId} map=${mapId}`);
+            seenNodeIds.add(nodeId);
+            if (nodeId === rootId || node.parentId === null) continue;
+            const topic = String(node.topic || '').trim();
+            if (!topic) throw new TypeError(`mindmap node ${nodeId} topic must be non-empty`);
+            publicNodes.push({
+                id: nodeId,
+                title: topic,
+                kind: 'public',
+                publicVisibility: 'public',
+                mapId,
+                href: `/mindmap?map=${mapId}&node=${nodeId}`,
+                ...(eligibleMaps.length > 1 && mapTitle && mapTitle !== topic ? { subtitle: mapTitle } : {}),
+            });
+        }
+    }
+    return publicNodes;
 }
 
+/**
+ * Compute per-node AC completion counts strictly over publicly visible public mindmap nodes
+ * (`kind: 'public', publicVisibility: 'public'`) using canonical `knowledgeNodeIds` and
+ * `managedAuthoring.selectedMindmapNodeIds`. Multi-public-map mounts are all counted; legacy
+ * `problemIds` and teacher `problemDocIds` pointers are never included.
+ */
 export function knowledgeNodeCompletionCounts(input: {
     problems: ReadonlyArray<{
         authoringMode?: unknown;
@@ -134,26 +186,12 @@ export function knowledgeNodeCompletionCounts(input: {
         managedAuthoring?: unknown;
         docId?: unknown;
     }>;
-    publicNodes: ReadonlyArray<{
-        id: string;
-        title: string;
-        href?: string;
-        subtitle?: string;
-        knowledgeMapId?: string;
-        problemIds?: unknown;
-    }>;
+    publicNodes: ReadonlyArray<PublicProfileMindmapNode>;
 }): ProfileCompletionItem[] {
-    const nodes = new Map(input.publicNodes.map((node) => [node.id, node]));
-    const includedNodesByDocId = new Map<string, Set<string>>();
+    const nodes = new Map<string, PublicProfileMindmapNode>();
     for (const node of input.publicNodes) {
-        for (const docId of nodeIncludedDocIds(node)) {
-            let set = includedNodesByDocId.get(docId);
-            if (!set) {
-                set = new Set<string>();
-                includedNodesByDocId.set(docId, set);
-            }
-            set.add(node.id);
-        }
+        if (!isEligiblePublicProfileNode(node)) continue;
+        nodes.set(node.id, node);
     }
     const countedDocsByNode = new Map<string, Set<string>>();
     const recordHit = (nodeId: string, dedupProblemKey: string) => {
@@ -167,19 +205,9 @@ export function knowledgeNodeCompletionCounts(input: {
     for (const [problemIndex, problem] of input.problems.entries()) {
         const docIdText = normalizedDocIdText(problem.docId);
         const dedupProblemKey = docIdText !== null ? `doc:${docIdText}` : `idx:${problemIndex}`;
-        const problemMapId = knowledgeMapIdString(problem.knowledgeMapId);
         for (const id of problemKnowledgeNodeIds(problem)) {
-            const node = nodes.get(id);
-            if (!node) continue;
-            const nodeMapId = knowledgeMapIdString(node.knowledgeMapId);
-            if (problemMapId && nodeMapId && problemMapId !== nodeMapId) continue;
+            if (!nodes.has(id)) continue;
             recordHit(id, dedupProblemKey);
-        }
-        if (docIdText !== null) {
-            const includedNodes = includedNodesByDocId.get(docIdText);
-            if (includedNodes) {
-                for (const id of includedNodes) recordHit(id, dedupProblemKey);
-            }
         }
     }
     return rankCompletionItems(

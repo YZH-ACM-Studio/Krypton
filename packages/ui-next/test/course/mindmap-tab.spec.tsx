@@ -1,65 +1,23 @@
 import type { FormEvent } from 'react';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ToastProvider } from '@/components/ui/toast';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
-import { CourseEditPage } from '../../src/pages/course/editor.tsx';
-import type { ChapterDraft, CourseRecord } from '../../src/pages/course/types.ts';
+import type { ChapterDraft, CourseMindmapWorkspace } from '../../src/pages/course/types.ts';
 import { CourseMindmapTab } from '../../src/pages/course/workbench/mindmap-tab.tsx';
 import type { CourseEditorPageData } from '../../src/pages/course/workbench/model.ts';
 
 const COURSE_ID = '64b8000000000000000000c1';
-const PUBLIC_ID = '64b8000000000000000000d1';
-const HIDDEN_ID = '64b8000000000000000000d2';
-const ROOT_ID = '64b8000000000000000000aa';
-const LOOP_ID = '64b8000000000000000000e3';
-const ARRAY_ID = '64b8000000000000000000e4';
-const MAP_ID = '64b8000000000000000000cc';
-const PUBLIC_TITLE = '程序设计基础(I)';
-const HIDDEN_TITLE = '实验室安全与防护';
-const VERSION = '2026-10-16T00:00:00.000Z';
-const FIELD = 'knowledgeCourseNodeId';
-const UNBOUND_LABEL = '不绑定';
-const HIDDEN_HINT = '隐藏';
-const GENERATE_LABEL = '从知识点生成章节';
-const EDIT_LABEL = '编辑这门课的知识点';
-const LOCKED_NOTE = '只有负责教师和管理员能编辑这门课的知识点';
-const EMPTY_TITLE = '这门课还没绑定课程节点';
-const BIND_HINT = '换节点随课程一起保存';
-const SEARCH_PLACEHOLDER = '搜索知识点';
-const SAVE_BEFORE_EDIT = '保存课程后才能编辑新的课程节点。';
-const CANVAS_HINT = '双击 改名 · 拖动 换位置 · Tab 加子节点 · Enter 加同级 · Del 删除';
-const READONLY_NOTICE = '只有这门课节点的负责教师和管理员能编辑知识点。你可以浏览、搜索、看每个知识点的题，也能用它生成章节。';
-const CHAPTER_LINK = '第 3 章 · 循环结构';
-const GENERATE_MESSAGE = '已有视频、题目或收集的章节会保留。';
-const EDIT_PATH = `/course/${COURSE_ID}/edit`;
-const SNAPSHOT_PATH = `/mindmap/${PUBLIC_ID}/edit`;
-const REMOVED_BUTTONS = ['新建专属导图', '创建本课导图', '删除本课导图', '编辑本课导图'] as const;
-
-interface EditorCourseNode {
-  id: string;
-  title: string;
-  visibility: 'public' | 'hidden' | 'private';
-  canEdit: boolean;
-}
-
-interface BoundCourseNode {
-  id: string;
-  title: string;
-  canEdit: boolean;
-}
-
-/** Editor GET adds these fields beside the existing page data. model.ts does not declare them. */
-interface MindmapTabPageData extends CourseEditorPageData {
-  courseNodes: EditorCourseNode[];
-  boundCourseNode: BoundCourseNode | null;
-}
-
-interface RecordedCall {
-  method: string;
-  pathname: string;
-  body: string;
-}
+const PUB_MAP_ID = '64b8000000000000000000a1';
+const PUB_ROOT_ID = '64b8000000000000000000a2';
+const PUB_NODE_1 = '64b8000000000000000000a3';
+const TMAP_OWN_ID = '64b8000000000000000000b1';
+const TMAP_ROOT_ID = '64b8000000000000000000b2';
+const TMAP_NODE_1 = '64b8000000000000000000b3';
+const TMAP_OTHER_ID = '64b8000000000000000000d1';
+const VERSION = '2026-12-29T00:00:00.000Z';
+const NEXT_VERSION = '2026-12-29T01:00:00.000Z';
 
 const CHAPTERS: ChapterDraft[] = [
   {
@@ -70,150 +28,201 @@ const CHAPTERS: ChapterDraft[] = [
     videos: [],
     sections: [],
     tids: '',
+    sourceMindmapNodeId: PUB_NODE_1,
   },
 ];
-
-const COURSE_NODES: EditorCourseNode[] = [
-  { id: PUBLIC_ID, title: PUBLIC_TITLE, visibility: 'public', canEdit: true },
-  { id: HIDDEN_ID, title: HIDDEN_TITLE, visibility: 'hidden', canEdit: false },
-];
-
-const calls: RecordedCall[] = [];
-let snapshotCanEdit = true;
 
 function keepFormMounted(event: FormEvent<HTMLFormElement>): void {
   event.preventDefault();
 }
 
-function boundNode(id: string, title: string, canEdit: boolean): BoundCourseNode {
-  return { id, title, canEdit };
-}
-
-/** Same keys `parseCourseEditor` returns. The GET-only `courseNodes` and `boundCourseNode` are absent. */
-function parsedEditorData(): CourseEditorPageData {
-  const data: CourseEditorPageData & { canCreatePractice: boolean } = {
-    page_name: 'course_edit',
-    tdoc: {
-      docId: COURSE_ID,
-      title: '图论',
-    },
-    groupOptions: [],
-    attachedGroups: [],
-    canManageOwnGroups: false,
-    canManageFiles: false,
-    canCreateQuiz: false,
-    canCreatePractice: true,
-    files: [],
-    mindmaps: [],
-  };
-  return data;
-}
-
-/** Course editor GET body. `parseCourseEditor` drops `courseNodes` and `boundCourseNode`. */
-function editorGetBody(binding: BoundCourseNode): Record<string, unknown> {
+function unboundWorkspace(): CourseMindmapWorkspace {
   return {
-    page_name: 'course_edit',
-    tdoc: {
-      docId: COURSE_ID,
-      title: '图论',
-      knowledgeCourseNodeId: binding.id,
-    },
-    groupOptions: [],
-    attachedGroups: [],
-    canManageOwnGroups: false,
-    canManageFiles: false,
-    canCreateQuiz: false,
-    canCreatePractice: true,
-    files: [],
-    mindmaps: [],
-    courseNodes: COURSE_NODES,
-    boundCourseNode: binding,
-  };
-}
-
-function coursePageData(): Record<string, unknown> {
-  return {
-    ...editorGetBody(boundNode(PUBLIC_ID, PUBLIC_TITLE, true)),
-    chapters: JSON.stringify([
-      { _id: 1, title: '绪论', content: '', pids: [], videos: [], sections: [] },
-      { _id: 2, title: '分支', content: '', pids: [], videos: [], sections: [] },
+    bindingState: 'unbound',
+    boundMindmapId: null,
+    mindmap: null,
+    nodes: [],
+    canEditStructure: false,
+    canForkPublic: false,
+    canCloneToOwn: false,
+    canGenerateChapters: false,
+    boundCourses: [],
+    upstreamPublicMap: null,
+    availablePublicMaps: [
       {
-        _id: 3,
-        title: '循环结构',
-        content: '',
-        pids: [],
-        videos: [],
-        sections: [],
-        sourceMindmapNodeId: LOOP_ID,
+        _id: PUB_MAP_ID,
+        kind: 'public',
+        title: '公共算法导图',
+        publicVisibility: 'public',
+        ownerUid: null,
+        order: 1,
+        updatedAt: VERSION,
       },
-    ]),
-  };
-}
-
-function mindNode(
-  id: string,
-  parentId: string | null,
-  order: number,
-  topic: string,
-  extra: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    _id: id,
-    mapId: MAP_ID,
-    parentId,
-    topic,
-    tags: [],
-    problemIds: [],
-    order,
-    createdAt: VERSION,
-    updatedAt: VERSION,
-    ...extra,
-  };
-}
-
-function editorSnapshot(): Record<string, unknown> {
-  return {
-    canEdit: snapshotCanEdit,
-    courseNode: {
-      id: PUBLIC_ID,
-      title: PUBLIC_TITLE,
-      order: 1,
-      visibility: 'public',
-      ownerUids: [3],
-    },
-    nodes: [
-      mindNode(PUBLIC_ID, ROOT_ID, 1, PUBLIC_TITLE, {
-        courseVisibility: 'public',
-        ownerUids: [3],
-      }),
-      mindNode(LOOP_ID, PUBLIC_ID, 1, '循环结构', { description: '先写循环条件。' }),
-      mindNode(ARRAY_ID, PUBLIC_ID, 2, '一维数组'),
     ],
-    referenceCounts: {
-      [PUBLIC_ID]: 20,
-      [LOOP_ID]: 17,
-      [ARRAY_ID]: 3,
-    },
-    config: {
-      _id: MAP_ID,
-      title: '知识图谱',
-      rootNodeId: ROOT_ID,
-      visibility: 'public',
+    availableTeacherMaps: [
+      {
+        _id: TMAP_OWN_ID,
+        kind: 'teacher',
+        title: '我的课程导图',
+        sourcePublicMapId: null,
+        sourcePublicMapSyncedAt: null,
+        updatedAt: VERSION,
+      },
+    ],
+  };
+}
+
+function publicReadonlyWorkspace(): CourseMindmapWorkspace {
+  return {
+    ...unboundWorkspace(),
+    bindingState: 'public_readonly',
+    boundMindmapId: PUB_MAP_ID,
+    mindmap: {
+      _id: PUB_MAP_ID,
+      kind: 'public',
+      title: '公共算法导图',
+      rootNodeId: PUB_ROOT_ID,
       layoutDirection: 'RIGHT',
+      order: 1,
+      publicVisibility: 'public',
+      ownerUid: null,
       createdAt: VERSION,
       updatedAt: VERSION,
     },
+    nodes: [
+      {
+        _id: PUB_ROOT_ID,
+        mapId: PUB_MAP_ID,
+        parentId: null,
+        topic: '公共算法导图',
+        tags: [],
+        order: 0,
+        createdAt: VERSION,
+        updatedAt: VERSION,
+      },
+      {
+        _id: PUB_NODE_1,
+        mapId: PUB_MAP_ID,
+        parentId: PUB_ROOT_ID,
+        topic: '贪心算法',
+        tags: ['贪心'],
+        order: 10,
+        createdAt: VERSION,
+        updatedAt: VERSION,
+      },
+    ],
+    canEditStructure: false,
+    canForkPublic: true,
+    canCloneToOwn: false,
+    canGenerateChapters: true,
   };
 }
 
-function tabBootstrap(data: unknown): KryptonBootstrap {
+function teacherOwnedWorkspace(): CourseMindmapWorkspace {
+  return {
+    ...unboundWorkspace(),
+    bindingState: 'teacher_owned',
+    boundMindmapId: TMAP_OWN_ID,
+    mindmap: {
+      _id: TMAP_OWN_ID,
+      kind: 'teacher',
+      domainId: 'system',
+      ownerUid: 7,
+      title: '公共算法导图（我的副本）',
+      rootNodeId: TMAP_ROOT_ID,
+      layoutDirection: 'RIGHT',
+      order: 0,
+      sourcePublicMapId: PUB_MAP_ID,
+      sourcePublicMapSyncedAt: VERSION,
+      createdAt: VERSION,
+      updatedAt: VERSION,
+    },
+    nodes: [
+      {
+        _id: TMAP_ROOT_ID,
+        mapId: TMAP_OWN_ID,
+        parentId: null,
+        topic: '公共算法导图（我的副本）',
+        tags: [],
+        sourcePublicNodeId: PUB_ROOT_ID,
+        problemDocIds: [],
+        order: 0,
+        createdAt: VERSION,
+        updatedAt: VERSION,
+      },
+      {
+        _id: TMAP_NODE_1,
+        mapId: TMAP_OWN_ID,
+        parentId: TMAP_ROOT_ID,
+        topic: '贪心算法',
+        tags: [],
+        sourcePublicNodeId: PUB_NODE_1,
+        problemDocIds: [],
+        order: 10,
+        createdAt: VERSION,
+        updatedAt: VERSION,
+      },
+    ],
+    canEditStructure: true,
+    canForkPublic: false,
+    canCloneToOwn: true,
+    canGenerateChapters: true,
+    boundCourses: [{ tid: COURSE_ID, title: '算法课' }],
+    upstreamPublicMap: {
+      _id: PUB_MAP_ID,
+      title: '公共算法导图',
+      publicVisibility: 'public',
+      updatedAt: NEXT_VERSION,
+      hasUpdates: true,
+    },
+  };
+}
+
+function teacherOtherWorkspace(): CourseMindmapWorkspace {
+  return {
+    ...teacherOwnedWorkspace(),
+    bindingState: 'teacher_readonly_other',
+    boundMindmapId: TMAP_OTHER_ID,
+    mindmap: {
+      ...(teacherOwnedWorkspace().mindmap as Extract<CourseMindmapWorkspace['mindmap'], { kind: 'teacher' }>),
+      _id: TMAP_OTHER_ID,
+      ownerUid: 99,
+      ownerName: '王老师',
+      title: '王老师的算法导图',
+    },
+    canEditStructure: false,
+    canCloneToOwn: true,
+    canGenerateChapters: true,
+  };
+}
+
+function makePageData(mindmapWorkspace: CourseMindmapWorkspace): CourseEditorPageData {
+  return {
+    page_name: 'course_edit',
+    tdoc: {
+      docId: COURSE_ID,
+      title: '算法课',
+      ...(mindmapWorkspace.boundMindmapId ? { mindmapId: mindmapWorkspace.boundMindmapId } : {}),
+    },
+    groupOptions: [],
+    attachedGroups: [],
+    canManageOwnGroups: false,
+    canManageFiles: false,
+    canCreateQuiz: false,
+    canCreatePractice: true,
+    files: [],
+    mindmapWorkspace,
+  };
+}
+
+function tabBootstrap(data: CourseEditorPageData): KryptonBootstrap {
   return {
     appName: 'Krypton',
     siteName: 'Krypton OJ',
     locale: 'zh_CN',
     theme: 'light',
     generatedAt: VERSION,
-    user: { id: 2, name: 'root', signedIn: true } as KryptonBootstrap['user'],
+    user: { id: 7, name: 'teacher', signedIn: true } as KryptonBootstrap['user'],
     domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
     urls: { home: '/' } as KryptonBootstrap['urls'],
     udict: {},
@@ -221,469 +230,384 @@ function tabBootstrap(data: unknown): KryptonBootstrap {
   };
 }
 
-function clearEditorBootstrap(): void {
-  Reflect.deleteProperty(window, '__KRYPTON_BOOTSTRAP__');
-}
-
-function pageData(binding: BoundCourseNode | null): MindmapTabPageData {
-  const tdoc: CourseRecord = {
-    docId: COURSE_ID,
-    title: '图论',
-  };
-  if (binding) Object.assign(tdoc, { knowledgeCourseNodeId: binding.id });
-  const data: MindmapTabPageData & { canCreatePractice: boolean } = {
-    page_name: 'course_edit',
-    tdoc,
-    groupOptions: [],
-    attachedGroups: [],
-    canManageOwnGroups: false,
-    canManageFiles: false,
-    canCreateQuiz: false,
-    canCreatePractice: true,
-    files: [],
-    mindmaps: [{ _id: '64b8000000000000000000aa', title: '旧公开图', visibility: 'public' }],
-    courseOwnedMindmap: {
-      _id: '64b8000000000000000000bb',
-      title: '本课导图',
-      updatedAt: VERSION,
-    },
-    courseNodes: COURSE_NODES,
-    boundCourseNode: binding,
-  };
-  return data;
-}
-
-function formValue(container: HTMLElement, name: string): string {
-  const form = container.querySelector('form');
-  if (!(form instanceof HTMLFormElement)) throw new TypeError('expected a form');
-  const values = [...new FormData(form).getAll(name)].filter((item): item is string => typeof item === 'string');
-  expect(values, name).toHaveLength(1);
-  const value = values[0];
-  if (value === undefined) throw new TypeError(`expected ${name}`);
-  return value;
-}
-
-function renderTab(
-  data: CourseEditorPageData,
-  active = true,
-  bootstrapData: unknown = data,
-): { container: HTMLElement; onDirty: ReturnType<typeof vi.fn> } {
-  const onDirty = vi.fn();
-  const bootstrap = tabBootstrap(bootstrapData);
-  window.__KRYPTON_BOOTSTRAP__ = bootstrap;
+function renderTab(workspace: CourseMindmapWorkspace, options?: { dirty?: boolean }) {
+  const data = makePageData(workspace);
+  const onChaptersSynced = vi.fn();
+  const onWorkspaceChange = vi.fn();
   const view = render(
-    <BootstrapProvider bootstrap={bootstrap}>
-      <form onSubmit={keepFormMounted}>
-        <CourseMindmapTab
-          data={data}
-          chapters={CHAPTERS}
-          onDirty={onDirty}
-          onChaptersReplaced={vi.fn()}
-          active={active}
-        />
-      </form>
-    </BootstrapProvider>,
+    <ToastProvider>
+      <BootstrapProvider bootstrap={tabBootstrap(data)}>
+        <form onSubmit={keepFormMounted}>
+          <CourseMindmapTab
+            data={data}
+            chapters={CHAPTERS}
+            dirty={options?.dirty ?? false}
+            onDirty={vi.fn()}
+            active
+            onChaptersReplaced={vi.fn()}
+            onChaptersSynced={onChaptersSynced}
+            onWorkspaceChange={onWorkspaceChange}
+          />
+        </form>
+      </BootstrapProvider>
+    </ToastProvider>,
   );
-  return { container: view.container, onDirty };
+  return { ...view, onChaptersSynced, onWorkspaceChange };
 }
-
-function renderCoursePage(): void {
-  const data = coursePageData();
-  const bootstrap = tabBootstrap(data);
-  window.__KRYPTON_BOOTSTRAP__ = bootstrap;
-  render(
-    <BootstrapProvider bootstrap={bootstrap}>
-      <CourseEditPage />
-    </BootstrapProvider>,
-  );
-}
-
-function expectNoExclusiveMapUi(): void {
-  for (const name of REMOVED_BUTTONS) {
-    expect(screen.queryByRole('button', { name })).toBeNull();
-    expect(screen.queryByRole('link', { name })).toBeNull();
-  }
-  expect(screen.queryByText('这是本课专属导图', { exact: false })).toBeNull();
-  expect(screen.queryByText('不绑定知识导图')).toBeNull();
-  expect(screen.queryByText('保存课程后才能创建本课导图')).toBeNull();
-}
-
-function requestUrl(input: RequestInfo | URL): URL {
-  if (typeof input === 'string') return new URL(input, 'http://krypton.local');
-  if (input instanceof URL) return input;
-  if (typeof Request !== 'undefined' && input instanceof Request) return new URL(input.url);
-  throw new TypeError('unexpected fetch input');
-}
-
-async function readRequestBody(body: BodyInit | null | undefined): Promise<string> {
-  if (body == null) return '';
-  if (typeof body === 'string') return body;
-  if (body instanceof URLSearchParams) return body.toString();
-  if (typeof FormData !== 'undefined' && body instanceof FormData) {
-    const params = new URLSearchParams();
-    for (const [key, value] of body.entries()) {
-      if (typeof value === 'string') params.append(key, value);
-    }
-    return params.toString();
-  }
-  if (body instanceof Blob) return body.text();
-  return '';
-}
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function postedOperation(operation: string): RecordedCall[] {
-  return calls.filter((call) => {
-    if (call.method !== 'POST' || call.pathname !== EDIT_PATH) return false;
-    return new URLSearchParams(call.body).get('operation') === operation;
-  });
-}
-
-/** Course save posts the editor form. Chapter generation is the only other post on that path. */
-function courseSavePosts(): RecordedCall[] {
-  return calls.filter((call) => {
-    if (call.method !== 'POST' || call.pathname !== EDIT_PATH) return false;
-    return new URLSearchParams(call.body).get('operation') !== 'generate_chapters';
-  });
-}
-
-function snapshotGets(): RecordedCall[] {
-  return calls.filter((call) => call.method === 'GET' && call.pathname === SNAPSHOT_PATH);
-}
-
-function outlineItem(topic: string): HTMLElement {
-  const found = screen.getAllByRole('treeitem').find((item) => item.textContent?.includes(topic));
-  if (!found) throw new Error(`outline is missing ${topic}`);
-  return found;
-}
-
-function courseNodeChoice(): HTMLElement {
-  return screen.getByRole('combobox', { name: '课程节点' });
-}
-
-/** Let a hidden editor finish its mount-time snapshot request if it started one. */
-async function settlePaint(): Promise<void> {
-  await act(async () => {
-    await new Promise<void>((done) => {
-      setTimeout(done, 20);
-    });
-  });
-}
-
-function installLocation(): () => void {
-  const assign = vi.fn();
-  const saved = window.location;
-  Object.defineProperty(window, 'location', {
-    configurable: true,
-    value: {
-      ...saved,
-      href: saved.href,
-      origin: saved.origin,
-      pathname: saved.pathname,
-      search: saved.search,
-      hash: saved.hash,
-      assign,
-    },
-  });
-  return () => {
-    Object.defineProperty(window, 'location', { configurable: true, value: saved });
-  };
-}
-
-beforeEach(() => {
-  calls.length = 0;
-  snapshotCanEdit = true;
-  vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async (input, init) => {
-    const url = requestUrl(input);
-    const method = (init?.method || 'GET').toUpperCase();
-    const body = await readRequestBody(init?.body);
-    calls.push({ method, pathname: url.pathname, body });
-    if (method === 'GET' && url.pathname === SNAPSHOT_PATH) return jsonResponse(editorSnapshot());
-    if (method === 'GET' && url.pathname === '/api/mindmap/problems') return jsonResponse({ problems: [] });
-    if (method === 'POST' && url.pathname === EDIT_PATH) {
-      return jsonResponse({ createdChapters: 1, createdSections: 0, notices: [] });
-    }
-    if (method === 'GET') return jsonResponse({ published: null, draft: null });
-    return jsonResponse({ message: '未桩的请求' }, 404);
-  }));
-});
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  clearEditorBootstrap();
-  snapshotCanEdit = true;
-  window.history.replaceState(null, '', '/');
 });
 
-describe('course mindmap tab', () => {
-  it('submits knowledgeCourseNodeId and marks hidden course nodes', async () => {
+describe('course workbench mindmap tab (v3)', () => {
+  it('shows 未绑定 badge and submits hidden mindmapId empty string when unbound', () => {
+    const { container } = renderTab(unboundWorkspace());
+    expect(screen.getByText('未绑定')).toBeInTheDocument();
+    expect(screen.getByText('这门课尚未绑定知识导图')).toBeInTheDocument();
+    const form = container.querySelector('form')!;
+    expect(new FormData(form).get('mindmapId')).toBe('');
+    expect(form.querySelector('[name="knowledgeCourseNodeId"]')).toBeNull();
+  });
+
+  it('shows 公共导图 · 只读 badge, opens CoW confirm dialog, and forks into editable teacher_owned state', async () => {
     const user = userEvent.setup();
-    const { container, onDirty } = renderTab(pageData(null), true);
-    expect(formValue(container, FIELD)).toBe('');
-    expect(container.querySelector('[name="mindmapId"]')).toBeNull();
-    expectNoExclusiveMapUi();
-    expect(screen.getByText('课程节点')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: GENERATE_LABEL })).toBeNull();
-    expect(screen.queryByRole('link', { name: EDIT_LABEL })).toBeNull();
-    expect(screen.queryByText(LOCKED_NOTE)).toBeNull();
+    const posted: Array<Record<string, string>> = [];
+    const forkedWorkspace = teacherOwnedWorkspace();
 
-    const choice = courseNodeChoice();
-    expect(choice).toHaveTextContent(UNBOUND_LABEL);
-    await user.click(choice);
-    const options = screen.getAllByRole('option');
-    expect(options[0]).toHaveTextContent(UNBOUND_LABEL);
-    expect(screen.getByRole('option', { name: PUBLIC_TITLE })).not.toHaveTextContent(HIDDEN_HINT);
-    expect(screen.getByRole('option', { name: HIDDEN_TITLE })).toHaveTextContent(HIDDEN_HINT);
-
-    await user.click(screen.getByRole('option', { name: HIDDEN_TITLE }));
-    expect(formValue(container, FIELD)).toBe(HIDDEN_ID);
-    expect(onDirty).toHaveBeenCalled();
-
-    await user.click(courseNodeChoice());
-    await user.click(screen.getByRole('option', { name: UNBOUND_LABEL }));
-    expect(formValue(container, FIELD)).toBe('');
-  });
-
-  it('shows an empty state and does not load a snapshot when no course node is bound', () => {
-    renderTab(pageData(null), true);
-    expect(screen.getByText(EMPTY_TITLE)).toBeInTheDocument();
-    expect(courseNodeChoice()).toBeInTheDocument();
-    expect(calls.filter((call) => call.pathname.startsWith('/mindmap/'))).toHaveLength(0);
-  });
-
-  it('embeds the outline, canvas, and properties and loads the edit snapshot when a course node is bound', async () => {
-    const user = userEvent.setup();
-    // The real course form posts and reloads on submit. The isolated tab harness swallows that.
-    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit?tab=mindmap`);
-    renderCoursePage();
-    const outline = await screen.findByRole('region', { name: '大纲' });
-    expect(screen.getByRole('region', { name: '画布' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '知识点属性' })).toBeInTheDocument();
-    expect(snapshotGets().length).toBeGreaterThan(0);
-    expect(screen.queryByRole('link', { name: EDIT_LABEL })).toBeNull();
-    expect(screen.queryByText(LOCKED_NOTE)).toBeNull();
-    expect(screen.queryByText(READONLY_NOTICE)).toBeNull();
-    expect(screen.getByText(BIND_HINT)).toBeInTheDocument();
-    expect(screen.getByText(CANVAS_HINT)).toBeInTheDocument();
-    expect(within(outline).queryByPlaceholderText(SEARCH_PLACEHOLDER)).toBeNull();
-
-    await user.type(screen.getByPlaceholderText(SEARCH_PLACEHOLDER), '循环');
-    await waitFor(() => {
-      expect(outlineItem('循环结构')).not.toHaveAttribute('data-dimmed');
-      expect(outlineItem('一维数组')).toHaveAttribute('data-dimmed', 'true');
-    });
-
-    const addChild = within(outline).getByRole('button', { name: '子节点' });
-    expect(addChild).toBeEnabled();
-    await user.click(addChild);
-    await settlePaint();
-    expect(courseSavePosts()).toHaveLength(0);
-    expect(screen.getByRole('region', { name: '大纲' })).toBeInTheDocument();
-  });
-
-  it('asks to save the course before editing a newly chosen course node', async () => {
-    const user = userEvent.setup();
-    const { container } = renderTab(pageData(boundNode(PUBLIC_ID, PUBLIC_TITLE, true)), true);
-    await user.click(courseNodeChoice());
-    await user.click(screen.getByRole('option', { name: HIDDEN_TITLE }));
-    expect(formValue(container, FIELD)).toBe(HIDDEN_ID);
-    expect(screen.getByRole('button', { name: GENERATE_LABEL })).toBeDisabled();
-    expect(screen.getByText(SAVE_BEFORE_EDIT)).toBeInTheDocument();
-    expect(screen.queryByRole('region', { name: '大纲' })).toBeNull();
-  });
-
-  it('disables chapter generation while the course node choice is unsaved', async () => {
-    const user = userEvent.setup();
-    renderTab(pageData(boundNode(PUBLIC_ID, PUBLIC_TITLE, true)), true);
-    expect(screen.getByRole('button', { name: GENERATE_LABEL })).toBeEnabled();
-    await user.click(courseNodeChoice());
-    await user.click(screen.getByRole('option', { name: HIDDEN_TITLE }));
-    expect(screen.getByRole('button', { name: GENERATE_LABEL })).toBeDisabled();
-  });
-
-  it('posts generate_chapters only after confirmation', async () => {
-    const restoreLocation = installLocation();
-    const user = userEvent.setup();
-    try {
-      renderTab(pageData(boundNode(PUBLIC_ID, PUBLIC_TITLE, true)), true);
-      const generate = screen.getByRole('button', { name: GENERATE_LABEL });
-      expect(generate).toHaveAttribute('data-variant', 'secondary');
-      await user.click(generate);
-      const cancelled = await screen.findByRole('dialog');
-      expect(within(cancelled).getByText(GENERATE_MESSAGE, { exact: false })).toBeInTheDocument();
-      await user.click(within(cancelled).getByRole('button', { name: '取消' }));
-      await waitFor(() => {
-        expect(screen.queryByRole('dialog')).toBeNull();
-      });
-      expect(postedOperation('generate_chapters')).toHaveLength(0);
-      expect(postedOperation('create_mindmap')).toHaveLength(0);
-      expect(postedOperation('delete_mindmap')).toHaveLength(0);
-
-      await user.click(screen.getByRole('button', { name: GENERATE_LABEL }));
-      const confirmed = await screen.findByRole('dialog');
-      await user.click(within(confirmed).getByRole('button', { name: '生成' }));
-      await waitFor(() => {
-        expect(postedOperation('generate_chapters')).toHaveLength(1);
-      });
-    } finally {
-      restoreLocation();
-    }
-  });
-
-  it('shows the snapshot readonly notice instead of a new-window edit link', async () => {
-    snapshotCanEdit = false;
-    renderTab(pageData(boundNode(PUBLIC_ID, PUBLIC_TITLE, true)), true);
-    expect(screen.queryByRole('link', { name: EDIT_LABEL })).toBeNull();
-    expect(screen.queryByText(LOCKED_NOTE)).toBeNull();
-    expect(await screen.findByText(READONLY_NOTICE)).toBeInTheDocument();
-    expect(screen.queryByText(CANVAS_HINT)).toBeNull();
-    expect(screen.getByRole('region', { name: '大纲' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '画布' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '知识点属性' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: GENERATE_LABEL })).toBeEnabled();
-  });
-
-  it('does not draw the canvas or load the snapshot until the mindmap tab is opened', async () => {
-    const user = userEvent.setup();
-    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit`);
-    renderCoursePage();
-    expect(screen.getByRole('tab', { name: '章节', selected: true })).toBeTruthy();
-    expect(new URL(window.location.href).searchParams.has('tab')).toBe(false);
-
-    await settlePaint();
-    expect(document.querySelector('[aria-label="画布"]')).toBeNull();
-    expect(snapshotGets()).toHaveLength(0);
-
-    await user.click(screen.getByRole('tab', { name: '导图' }));
-    expect(await screen.findByRole('region', { name: '大纲' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '画布' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: '知识点属性' })).toBeInTheDocument();
-    await waitFor(() => {
-      expect(snapshotGets().length).toBeGreaterThan(0);
-    });
-  });
-
-  it('opens the matching chapter from the mindmap tab and drops the tab query', async () => {
-    const user = userEvent.setup();
-    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit?tab=mindmap`);
-    renderCoursePage();
-    expect(screen.getByRole('tab', { name: '导图', selected: true })).toBeTruthy();
-
-    const outline = await screen.findByRole('region', { name: '大纲' });
-    await user.click(within(outline).getByRole('treeitem', { name: /循环结构/ }));
-    await user.click(await screen.findByRole('button', { name: CHAPTER_LINK }));
-
-    await waitFor(() => {
-      expect(screen.getByRole('tab', { name: '章节', selected: true })).toBeTruthy();
-      const url = new URL(window.location.href);
-      expect(url.searchParams.has('tab')).toBe(false);
-      expect(url.searchParams.get('chapter')).toBe('3');
-      expect(screen.getByRole('textbox', { name: '章节标题' })).toHaveValue('循环结构');
-    });
-    expect(screen.getByRole('button', { name: '循环结构' })).toHaveAttribute('aria-current', 'true');
-
-    window.history.back();
-    await waitFor(() => {
-      expect(screen.getByRole('tab', { name: '导图', selected: true })).toBeTruthy();
-      expect(new URL(window.location.href).searchParams.get('tab')).toBe('mindmap');
-      expect(screen.queryByRole('textbox', { name: '章节标题' })).toBeNull();
-    });
-  });
-
-  it('does not submit an empty knowledgeCourseNodeId when the editor payload omitted the binding', () => {
-    clearEditorBootstrap();
-    expect(window.__KRYPTON_BOOTSTRAP__).toBeUndefined();
-    let container: HTMLElement | undefined;
-    try {
-      container = renderTab(parsedEditorData(), true).container;
-    } catch (error) {
-      expect(error).toBeInstanceOf(Error);
-      return;
-    }
-    const form = container.querySelector('form');
-    if (!(form instanceof HTMLFormElement)) throw new TypeError('expected a form');
-    const values = [...new FormData(form).getAll(FIELD)].filter((item): item is string => typeof item === 'string');
-    expect(values.includes('')).toBe(false);
-  });
-
-  it('reads the bound course node from the editor get payload', async () => {
-    const user = userEvent.setup();
-    const binding = boundNode(PUBLIC_ID, PUBLIC_TITLE, true);
-    const { container } = renderTab(parsedEditorData(), true, editorGetBody(binding));
-    expect(formValue(container, FIELD)).toBe(PUBLIC_ID);
-    expect(screen.getByRole('button', { name: GENERATE_LABEL })).toBeInTheDocument();
-    await user.click(courseNodeChoice());
-    expect(screen.getByRole('option', { name: PUBLIC_TITLE })).not.toHaveTextContent(HIDDEN_HINT);
-    expect(screen.getByRole('option', { name: HIDDEN_TITLE })).toHaveTextContent(HIDDEN_HINT);
-  });
-
-  it('keeps knowledgeCourseNodeId in the form while the tab is inactive', () => {
-    const { container } = renderTab(pageData(boundNode(PUBLIC_ID, PUBLIC_TITLE, true)), false);
-    expect(screen.queryByRole('combobox', { name: '课程节点' })).toBeNull();
-    expect(screen.getByRole('combobox', { name: '课程节点', hidden: true })).toBeInTheDocument();
-    expect(formValue(container, FIELD)).toBe(PUBLIC_ID);
-    expect(container.querySelector('[name="mindmapId"]')).toBeNull();
-  });
-
-  it('memoizes CourseMindmapTab and locks chapter generation from parent dirty state without scanning FormData', async () => {
-    expect(Reflect.get(CourseMindmapTab, '$$typeof')).toBe(Symbol.for('react.memo'));
-
-    const user = userEvent.setup();
-    window.history.replaceState(null, '', `/course/${COURSE_ID}/edit`);
-    renderCoursePage();
-
-    const formDataSpy = vi.spyOn(globalThis, 'FormData');
-    await user.type(screen.getByRole('textbox', { name: '章节标题' }), '修订');
-    expect(formDataSpy).not.toHaveBeenCalled();
-
-    await user.click(screen.getByRole('tab', { name: '导图' }));
-    expect(await screen.findByRole('button', { name: GENERATE_LABEL })).toBeDisabled();
-    expect(formDataSpy).not.toHaveBeenCalled();
-  });
-
-  it('renders a private course node option with a private hint in the mindmap tab', async () => {
-    const user = userEvent.setup();
-    const privateId = '64b8000000000000000000d9';
-    const privLeafId = '64b8000000000000000000da';
-    vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async (input) => {
-      const url = requestUrl(input);
-      if (url.pathname === `/mindmap/${privateId}/edit`) {
-        return jsonResponse({
-          canEdit: false,
-          courseNode: { id: privateId, title: '私人实验课', order: 3, visibility: 'private', ownerUids: [7] },
-          nodes: [
-            mindNode(privateId, ROOT_ID, 3, '私人实验课', { courseVisibility: 'private', ownerUids: [7] }),
-            mindNode(privLeafId, privateId, 1, '私有考点'),
-          ],
-          referenceCounts: { [privateId]: 0, [privLeafId]: 0 },
-          config: {
-            _id: MAP_ID,
-            title: '知识图谱',
-            rootNodeId: ROOT_ID,
-            visibility: 'public',
-            layoutDirection: 'RIGHT',
-            createdAt: VERSION,
-            updatedAt: VERSION,
-          },
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
+        if (init?.method === 'POST' && url.pathname === `/course/${COURSE_ID}/edit`) {
+          const params = new URLSearchParams(String(init.body || ''));
+          posted.push(Object.fromEntries(params.entries()));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              mindmapId: TMAP_OWN_ID,
+              remappedChapters: 1,
+              chapters: JSON.stringify([
+                { _id: 1, title: '第 1 章', content: '', pids: [], tids: [], sourceMindmapNodeId: TMAP_NODE_1 },
+              ]),
+              mindmapWorkspace: forkedWorkspace,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ problems: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
         });
-      }
-      if (url.pathname === '/api/mindmap/problems') return jsonResponse({ problems: [] });
-      return jsonResponse({});
-    }));
-    const data: MindmapTabPageData = {
-      ...parsedEditorData(),
-      courseNodes: [...COURSE_NODES, { id: privateId, title: '私人实验课', visibility: 'private', canEdit: false }],
-      boundCourseNode: boundNode(privateId, '私人实验课', false),
-    };
-    renderTab(data, true);
-    expect(await screen.findByText('私有考点')).toBeInTheDocument();
-    await user.click(courseNodeChoice());
-    expect(screen.getByRole('option', { name: '私人实验课' })).toHaveTextContent('私人');
+      }),
+    );
+
+    const { container, onChaptersSynced, onWorkspaceChange } = renderTab(publicReadonlyWorkspace());
+    expect(screen.getByText('公共导图 · 只读')).toBeInTheDocument();
+    expect(new FormData(container.querySelector('form')!).get('mindmapId')).toBe(PUB_MAP_ID);
+
+    await user.click(screen.getByRole('button', { name: /在此基础上自定义（派生到我名下）/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/自动重映射现有课程章节与小节的知识点关联/)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /确认派生并开始编辑/ }));
+
+    await waitFor(() => {
+      expect(posted).toHaveLength(1);
+    });
+    expect(posted[0]).toMatchObject({
+      operation: 'fork_public_mindmap',
+      publicMapId: PUB_MAP_ID,
+    });
+    expect(await screen.findByText('本人教师导图 · 可编辑')).toBeInTheDocument();
+    expect(onChaptersSynced).toHaveBeenCalledTimes(1);
+    expect(onWorkspaceChange).toHaveBeenCalledWith(forkedWorkspace);
+    expect(new FormData(container.querySelector('form')!).get('mindmapId')).toBe(TMAP_OWN_ID);
+  });
+
+  it('shows 本人教师导图 · 可编辑 badge, Pull Diff button, and embedded TeacherMindmapEditor', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ problems: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })),
+    );
+    renderTab(teacherOwnedWorkspace());
+    expect(screen.getByText('本人教师导图 · 可编辑')).toBeInTheDocument();
+    expect(screen.getByText(/上游《公共算法导图》有更新/)).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /检查上游更新/ }).length).toBeGreaterThan(0);
+    expect(screen.getByRole('link', { name: /独立页编辑/ })).toHaveAttribute('href', `/teach/mindmaps/${TMAP_OWN_ID}/edit`);
+  });
+
+  it('shows 他人教师导图 · 只读 badge with generate chapters and clone to own dialog', async () => {
+    const user = userEvent.setup();
+    const posted: Array<Record<string, string>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
+        if (init?.method === 'POST' && url.pathname === `/course/${COURSE_ID}/edit`) {
+          const params = new URLSearchParams(String(init.body || ''));
+          posted.push(Object.fromEntries(params.entries()));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              mindmapId: TMAP_OWN_ID,
+              boundToCourse: true,
+              mindmapWorkspace: teacherOwnedWorkspace(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ problems: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    renderTab(teacherOtherWorkspace());
+    expect(screen.getByText('他人教师导图 · 只读')).toBeInTheDocument();
+    expect(screen.getByText('归属：王老师')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '从知识点生成章节' })).toBeEnabled();
+
+    await user.click(screen.getAllByRole('button', { name: /复制一份到我名下/ })[0]!);
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /确认复制/ }));
+
+    await waitFor(() => {
+      expect(posted).toHaveLength(1);
+    });
+    expect(posted[0]).toMatchObject({
+      operation: 'clone_teacher_mindmap',
+      sourceMapId: TMAP_OTHER_ID,
+      bindToCourse: 'true',
+    });
+  });
+
+  it('always sends expectedMindmapId="" when binding from unbound state so CAS cannot be bypassed', async () => {
+    const user = userEvent.setup();
+    const posted: Array<Record<string, string>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
+        if (init?.method === 'POST' && url.pathname === `/course/${COURSE_ID}/edit`) {
+          const params = new URLSearchParams(String(init.body || ''));
+          posted.push(Object.fromEntries(params.entries()));
+          return new Response(
+            JSON.stringify({ ok: true, mindmapId: PUB_MAP_ID, mindmapWorkspace: publicReadonlyWorkspace() }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ problems: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    renderTab(unboundWorkspace());
+    await user.click(screen.getByRole('button', { name: /选择并绑定导图/ }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /确认绑定/ }));
+
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toEqual({
+      operation: 'bind_mindmap',
+      mindmapId: PUB_MAP_ID,
+      expectedMindmapId: '',
+    });
+  });
+
+  it('blocks bind, unbind, create, fork, and clone when dirty=true without calling server or overwriting chapters', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async () =>
+      new Response(JSON.stringify({ problems: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Unbound: bind, fork, create all blocked
+    const unbound = renderTab(unboundWorkspace(), { dirty: true });
+    expect(screen.getByText(/请先保存课程修改/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /选择并绑定导图/ }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/请先保存课程修改，再变更课程绑定的知识导图/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /基于公共导图派生/ }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/请先保存课程修改，再派生个人导图/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /新建空白教师导图/ }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/请先保存课程修改，再新建教师导图/)).toBeInTheDocument();
+    expect(unbound.onChaptersSynced).not.toHaveBeenCalled();
+
+    // 2. Public readonly: fork, bind(change), unbind all blocked
+    cleanup();
+    const pub = renderTab(publicReadonlyWorkspace(), { dirty: true });
+    await user.click(screen.getByRole('button', { name: /在此基础上自定义（派生到我名下）/ }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /更换导图/ }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /解绑/ }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/请先保存课程修改，再解绑知识导图/)).toBeInTheDocument();
+    expect(pub.onChaptersSynced).not.toHaveBeenCalled();
+
+    // 3. Teacher other: clone blocked
+    cleanup();
+    const other = renderTab(teacherOtherWorkspace(), { dirty: true });
+    await user.click(screen.getAllByRole('button', { name: /复制一份到我名下/ })[0]!);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/请先保存课程修改，再复制教师导图/)).toBeInTheDocument();
+    expect(other.onChaptersSynced).not.toHaveBeenCalled();
+
+    const postCalls = fetchMock.mock.calls.filter(([, init]) => (init?.method || 'GET').toUpperCase() === 'POST');
+    expect(postCalls).toHaveLength(0);
+  });
+
+  it('preserves collapsed outline state and editor error when typing in course mindmap search box', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
+        if (init?.method === 'POST' && url.pathname === '/api/mindmap/teacher/nodes') {
+          return new Response(
+            JSON.stringify({
+              error: {
+                name: 'MindmapConflictError',
+                errorCode: 'MindmapConflictError',
+                code: 409,
+                status: 409,
+                message: '导图版本冲突',
+                params: [],
+              },
+            }),
+            {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ problems: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    renderTab(teacherOwnedWorkspace());
+    const outline = await screen.findByRole('region', { name: '大纲' });
+    expect(within(outline).getByText('贪心算法')).toBeInTheDocument();
+
+    // Trigger an editor error by attempting to save a node edit
+    const inspector = screen.getByRole('region', { name: '节点属性与题目' });
+    const topicInput = within(inspector).getByLabelText('名称');
+    await user.clear(topicInput);
+    await user.type(topicInput, '改名后');
+    await user.click(within(inspector).getByRole('button', { name: /保存节点/ }));
+    expect(await screen.findByText('导图版本冲突')).toBeInTheDocument();
+
+    // Collapse the root node in the outline
+    const collapseButton = within(outline).getByRole('button', { name: '收起节点' });
+    await user.click(collapseButton);
+    expect(within(outline).queryByText('贪心算法')).toBeNull();
+
+    // Typing in the CourseMindmapTab search box must NOT re-expand the outline or clear the error
+    await user.type(screen.getByPlaceholderText('搜索知识点'), '贪');
+    expect(within(outline).queryByText('贪心算法')).toBeNull();
+    expect(screen.getByText('导图版本冲突')).toBeInTheDocument();
+  });
+
+  it('clears upstream update badge after empty incremental sync ("标记为已同步") without updater side effects', async () => {
+    const user = userEvent.setup();
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const SYNCED_AT = '2026-12-29T02:00:00.000Z';
+    const pullApplyPayloads: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
+        const method = (init?.method || 'GET').toUpperCase();
+        if (method === 'GET' && url.pathname === `/api/mindmap/teacher/${TMAP_OWN_ID}/upstream-diff`) {
+          return new Response(
+            JSON.stringify({
+              teacherMapId: TMAP_OWN_ID,
+              teacherMapUpdatedAt: VERSION,
+              hasUpstream: true,
+              sourcePublicMapId: PUB_MAP_ID,
+              sourcePublicMapTitle: '公共算法导图',
+              sourcePublicMapUpdatedAt: NEXT_VERSION,
+              sourcePublicMapSyncedAt: VERSION,
+              newNodes: [],
+              newProblemsByNode: [],
+              deletedUpstreamNodes: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (method === 'POST' && url.pathname === `/api/mindmap/teacher/${TMAP_OWN_ID}/upstream-diff`) {
+          const params = new URLSearchParams(String(init?.body || ''));
+          pullApplyPayloads.push(JSON.parse(params.get('payload') || '{}') as Record<string, unknown>);
+          const ws = teacherOwnedWorkspace();
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              addedNodeIds: [],
+              updatedNodeIds: [],
+              addedProblemCount: 0,
+              map: {
+                ...(ws.mindmap as Extract<CourseMindmapWorkspace['mindmap'], { kind: 'teacher' }>),
+                updatedAt: SYNCED_AT,
+                sourcePublicMapSyncedAt: SYNCED_AT,
+              },
+              nodes: ws.nodes,
+              canEdit: true,
+              canClone: true,
+              boundCourses: ws.boundCourses,
+              sourcePublicMapSummary: {
+                _id: PUB_MAP_ID,
+                title: '公共算法导图',
+                publicVisibility: 'public',
+                updatedAt: NEXT_VERSION,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ problems: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    try {
+      const { onWorkspaceChange } = renderTab(teacherOwnedWorkspace());
+      expect(screen.getByText('上游《公共算法导图》有更新')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /检查上游更新/ }));
+      const dialog = await screen.findByRole('dialog');
+      const markSyncedBtn = await within(dialog).findByRole('button', { name: /标记为已同步/ });
+      expect(markSyncedBtn).toBeEnabled();
+      await user.click(markSyncedBtn);
+
+      await waitFor(() => expect(pullApplyPayloads).toHaveLength(1));
+      expect(pullApplyPayloads[0]).toEqual({
+        expectedUpdatedAt: VERSION,
+        addPublicNodeIds: [],
+        addProblemsByNodeId: {},
+      });
+      await waitFor(() => {
+        expect(screen.getByText('派生自《公共算法导图》')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('上游《公共算法导图》有更新')).toBeNull();
+      expect(onWorkspaceChange).toHaveBeenCalledTimes(1);
+      expect(
+        consoleErrorSpy.mock.calls.some((args) => String(args[0] ?? '').includes('Cannot update a component')),
+      ).toBe(false);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

@@ -21,6 +21,8 @@ import { ObjectId } from 'mongodb';
 import { Context, Handler, OplogModel, param, PERM, PermissionError, Types } from 'hydrooj';
 import { localizedErrorText, ForbiddenError } from '../error';
 import { requireAuthToken } from '../lib/auth-token';
+import { resolveProblemKnowledgeNodeIds } from '../lib/problem-tag-canonical';
+import { hasProblemPublishedPublicMindmapNode } from '../lib/teach-fields';
 import { Logger } from '../logger';
 import problem from '../model/problem';
 import db from '../service/db';
@@ -105,7 +107,7 @@ class CrawlerProblemHandler extends CrawlerApiHandler {
         problemId: string,
         timeLimit: string,
         memoryLimit: string,
-        knowledgeMapId: string,
+        _knowledgeMapId: string,
     ) {
         this.checkPerm(PERM.PERM_CREATE_PROBLEM);
         const domainId = this.crawlerDomain;
@@ -143,12 +145,10 @@ class CrawlerProblemHandler extends CrawlerApiHandler {
         }
 
         const realPid = (pid || '').trim();
-        const knowledge = await problem.resolveProgrammingKnowledgeMap(knowledgeMapId);
         // Create HIDDEN atomically (no judge testdata yet). Passing meta.hidden
         // avoids a create-visible-then-flip window that would briefly publish +
         // ES-index the problem (and leave it permanently visible if the flip threw).
         const docId = await problem.addTrustedProgrammingProblem(domainId, realPid, t, content, this.user._id, [], {
-            knowledgeMapId: knowledge.mapId,
             knowledgeNodeIds: [],
         });
         try {
@@ -261,6 +261,7 @@ class CrawlerTestdataHandler extends CrawlerApiHandler {
                     throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
                 }
                 const yamlCases: { input: string; output: string }[] = [];
+                let publishedThisItem = false;
 
                 await problem.withAuthorizedStructuralWriteClaim(domainId, rec.docId, this.user, 'crawler-testdata-replace', async (claim) => {
                     const cur = await problem.get(domainId, rec.docId);
@@ -286,10 +287,23 @@ class CrawlerTestdataHandler extends CrawlerApiHandler {
                         subtasks: [{ score: 100, type: 'min', cases: yamlCases }],
                     };
                     await problem.addTestdataWithClaim(claim, 'config.yaml', yaml.dump(config), this.user._id);
-                    await problem.editWithClaim(claim, { hidden: false });
+                    const nodeIds = resolveProblemKnowledgeNodeIds(cur, `problem ${domainId}/${rec.docId}`);
+                    const canAutoPublish = nodeIds.length > 0 && (await hasProblemPublishedPublicMindmapNode(nodeIds));
+                    if (canAutoPublish) {
+                        await problem.editWithClaim(claim, { hidden: false });
+                        publishedThisItem = true;
+                    } else {
+                        logger.warn(
+                            'Crawler testdata uploaded; problem kept hidden pending published public mindmap node domain=%s docId=%d actor=%d cases=%d stage=crawler-testdata result=kept-hidden',
+                            domainId,
+                            rec.docId,
+                            this.user._id,
+                            yamlCases.length,
+                        );
+                    }
                 });
-                unhidden++;
-                results.push({ cid, problemId, docId: rec.docId, ok: true, cases: yamlCases.length });
+                if (publishedThisItem) unhidden++;
+                results.push({ cid, problemId, docId: rec.docId, ok: true, cases: yamlCases.length, hidden: !publishedThisItem });
             } catch (e: any) {
                 results.push({
                     cid,

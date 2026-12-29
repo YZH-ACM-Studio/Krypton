@@ -132,14 +132,35 @@ const { PERM, PRIV } = require('../src/model/builtin.ts') as typeof import('../s
 Module._load = originalLoad;
 
 (global.Hydro.model as { mindmap?: Record<string, unknown> }).mindmap = {
-    async listCourseNodes() {
+    async getMindmapById() {
+        return null;
+    },
+    async listAllNodes() {
         return [];
     },
-    async listTeachKnowledgeSources() {
+    async listPublicMindmaps() {
         return [];
     },
-    canEditCourseSubtree() {
+    async listTeacherMindmaps() {
+        return [];
+    },
+    canBindMindmapToCourse() {
         return false;
+    },
+    canEditTeacherMindmap() {
+        return false;
+    },
+    canForkPublicMindmap() {
+        return false;
+    },
+    canCloneTeacherMindmap() {
+        return false;
+    },
+    canGenerateCourseChaptersFromMindmap() {
+        return false;
+    },
+    async getMindmapSourceForCourse() {
+        return null;
     },
 };
 

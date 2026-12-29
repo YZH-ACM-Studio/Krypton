@@ -197,10 +197,19 @@ async function membershipRole(domainId: string, uid: number): Promise<string | n
     return membership.role;
 }
 
+function isVirtualAccount(user: unknown): boolean {
+    if (!user || typeof user !== 'object') return false;
+    const rec = user as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return rec.isVirtual === true || rec._udoc?.isVirtual === true;
+}
+
 async function requireAccount(domainId: string, actorUid: number, uid: number) {
     const user = await UserModel.getById(domainId, uid);
     if (!user) {
         reject(domainId, actorUid, uid, 'load_user', 'user_not_found', localizeError(new NotFoundError(uid), '用户不存在'));
+    }
+    if (isVirtualAccount(user)) {
+        reject(domainId, actorUid, uid, 'load_user', 'virtual_account', new ValidationError('uid', null, localizedErrorText`虚拟账号不能设为老师。`));
     }
     return user;
 }

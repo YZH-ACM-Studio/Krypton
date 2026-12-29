@@ -38,13 +38,14 @@ const Module = requireFromTest('module') as {
 };
 
 interface MindmapModelSurface {
-    getPublicKnowledgeMap(id: ObjectId | string): Promise<Record<string, unknown> | null>;
-    getPublicKnowledgeMapSnapshot(
-        id?: ObjectId | string | null,
-        options?: { actor?: { _id: number; hasPriv: (...privs: number[]) => boolean } | null; includeHiddenCourses?: boolean },
+    listPublicMindmaps(options?: Record<string, unknown>): Promise<Array<Record<string, unknown>>>;
+    getPublicMindmapSnapshot(
+        id: ObjectId | string,
+        options?: { actor?: { _id: number; hasPriv: (...privs: number[]) => boolean; hasPerm?: (...perms: bigint[]) => boolean } | null; internalUnfiltered?: boolean },
     ): Promise<{ config: Record<string, unknown>; nodes: Array<Record<string, unknown>> } | null>;
-    listKnowledgeMaps(includeHidden?: boolean): Promise<Array<Record<string, unknown>>>;
-    materialize(mapIdInput: unknown, nodeIdsInput: unknown, options?: Record<string, unknown>): Promise<Record<string, unknown>>;
+    listPublishedPublicNodeOptions(options?: Record<string, unknown>): Promise<Array<Record<string, unknown>>>;
+    materializeKnowledgeMindmapTags(nodeIdsInput: unknown, options?: Record<string, unknown>): Promise<Record<string, unknown>>;
+    hasPublishedPublicMindmapNode(knowledgeNodeIds: unknown): Promise<boolean>;
 }
 
 function loadIsolated<T>(
@@ -299,146 +300,148 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
         const now = new Date('2026-10-01T00:00:00.000Z');
         const mapId = new ObjectId('650000000000000000000001');
         const rootId = new ObjectId('650000000000000000000010');
-        const pubCourseId = new ObjectId('650000000000000000000011');
         const pubNodeId = new ObjectId('650000000000000000000012');
-        const hiddenCourseId = new ObjectId('650000000000000000000013');
-        const hiddenNodeId = new ObjectId('650000000000000000000014');
+        const teachersOnlyMapId = new ObjectId('650000000000000000000002');
+        const teachersOnlyRootId = new ObjectId('650000000000000000000013');
+        const teachersOnlyNodeId = new ObjectId('650000000000000000000014');
+        const draftMapId = new ObjectId('650000000000000000000003');
+        const draftRootId = new ObjectId('650000000000000000000015');
+        const draftNodeId = new ObjectId('650000000000000000000016');
 
         const maps: Array<Record<string, any>> = [
             {
                 _id: mapId,
-                title: '知识图谱',
+                kind: 'public',
+                publicVisibility: 'public',
+                title: '算法',
                 rootNodeId: rootId,
-                visibility: 'public',
                 layoutDirection: 'RIGHT',
+                order: 0,
+                ownerUid: null,
+                createdAt: now,
+                updatedAt: now,
+            },
+            {
+                _id: teachersOnlyMapId,
+                kind: 'public',
+                publicVisibility: 'teachers_only',
+                title: '校内教研专题',
+                rootNodeId: teachersOnlyRootId,
+                layoutDirection: 'RIGHT',
+                order: 1,
+                ownerUid: null,
+                createdAt: now,
+                updatedAt: now,
+            },
+            {
+                _id: draftMapId,
+                kind: 'public',
+                publicVisibility: 'draft',
+                title: '草稿竞赛专题',
+                rootNodeId: draftRootId,
+                layoutDirection: 'RIGHT',
+                order: 2,
+                ownerUid: null,
                 createdAt: now,
                 updatedAt: now,
             },
         ];
         const nodes: Array<Record<string, any>> = [
-            { _id: rootId, mapId, parentId: null, topic: '知识图谱', tags: [], problemIds: [], order: 0, createdAt: now, updatedAt: now },
-            {
-                _id: pubCourseId,
-                mapId,
-                parentId: rootId,
-                topic: '算法',
-                tags: ['算法'],
-                problemIds: [],
-                courseVisibility: 'public',
-                ownerUids: [7],
-                order: 1,
-                createdAt: now,
-                updatedAt: now,
-            },
-            {
-                _id: pubNodeId,
-                mapId,
-                parentId: pubCourseId,
-                topic: '二分',
-                tags: ['二分'],
-                problemIds: [],
-                order: 1,
-                createdAt: now,
-                updatedAt: now,
-            },
-            {
-                _id: hiddenCourseId,
-                mapId,
-                parentId: rootId,
-                topic: '隐藏竞赛专题',
-                tags: ['机密专题'],
-                problemIds: [],
-                courseVisibility: 'hidden',
-                ownerUids: [8],
-                order: 2,
-                createdAt: now,
-                updatedAt: now,
-            },
-            {
-                _id: hiddenNodeId,
-                mapId,
-                parentId: hiddenCourseId,
-                topic: '隐藏子知识点',
-                tags: ['机密子项'],
-                problemIds: [],
-                order: 1,
-                createdAt: now,
-                updatedAt: now,
-            },
+            { _id: rootId, mapId, parentId: null, topic: '算法', tags: ['算法'], order: 0, createdAt: now, updatedAt: now },
+            { _id: pubNodeId, mapId, parentId: rootId, topic: '二分', tags: ['二分'], order: 1, createdAt: now, updatedAt: now },
+            { _id: teachersOnlyRootId, mapId: teachersOnlyMapId, parentId: null, topic: '校内教研专题', tags: ['校内教研'], order: 0, createdAt: now, updatedAt: now },
+            { _id: teachersOnlyNodeId, mapId: teachersOnlyMapId, parentId: teachersOnlyRootId, topic: '教研子项', tags: ['教研子项'], order: 1, createdAt: now, updatedAt: now },
+            { _id: draftRootId, mapId: draftMapId, parentId: null, topic: '草稿竞赛专题', tags: ['机密专题'], order: 0, createdAt: now, updatedAt: now },
+            { _id: draftNodeId, mapId: draftMapId, parentId: draftRootId, topic: '草稿子知识点', tags: ['机密子项'], order: 1, createdAt: now, updatedAt: now },
         ];
-        return { now, mapId, rootId, pubCourseId, pubNodeId, hiddenCourseId, hiddenNodeId, maps, nodes };
+        return { now, mapId, rootId, pubNodeId, teachersOnlyMapId, teachersOnlyRootId, teachersOnlyNodeId, draftMapId, draftRootId, draftNodeId, maps, nodes };
+    }
+
+    function sameMongoVal(left: unknown, right: unknown): boolean {
+        if (left instanceof ObjectId && right instanceof ObjectId) return left.equals(right);
+        if (left instanceof ObjectId && typeof right === 'string') return left.toHexString() === right;
+        if (typeof left === 'string' && right instanceof ObjectId) return left === right.toHexString();
+        return left === right;
+    }
+
+    function matchDocFilter(doc: Record<string, any>, filter: Record<string, any> = {}): boolean {
+        for (const [key, expected] of Object.entries(filter)) {
+            if (key === '$or' && Array.isArray(expected)) {
+                if (!expected.some((clause) => matchDocFilter(doc, clause))) return false;
+                continue;
+            }
+            if (key === '$and' && Array.isArray(expected)) {
+                if (!expected.every((clause) => matchDocFilter(doc, clause))) return false;
+                continue;
+            }
+            const actual = doc[key];
+            if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date) && !Array.isArray(expected)) {
+                if ('$exists' in expected && Boolean(expected.$exists) !== (actual !== undefined)) return false;
+                if ('$in' in expected && Array.isArray(expected.$in) && !expected.$in.some((item: unknown) => sameMongoVal(actual, item))) return false;
+                if ('$nin' in expected && Array.isArray(expected.$nin) && expected.$nin.some((item: unknown) => sameMongoVal(actual, item))) return false;
+                continue;
+            }
+            if (!sameMongoVal(actual, expected)) return false;
+        }
+        return true;
     }
 
     function createMindmapModelHarness(fixture: ReturnType<typeof buildMindmapFixture>) {
         let nodeFindCalls = 0;
-        let nodeStampQueries = 0;
         let mapFindCalls = 0;
+
+        const makeMockCollection = (rows: () => Array<Record<string, any>>, onFind: () => void) => ({
+            find(filter: Record<string, any> = {}) {
+                onFind();
+                let limit = Number.POSITIVE_INFINITY;
+                let sortSpec: Record<string, 1 | -1> | null = null;
+                const chain = {
+                    sort(spec: Record<string, 1 | -1>) {
+                        sortSpec = spec;
+                        return chain;
+                    },
+                    limit(n: number) {
+                        limit = n;
+                        return chain;
+                    },
+                    project() {
+                        return chain;
+                    },
+                    toArray: async () => {
+                        const matched = rows().filter((row) => matchDocFilter(row, filter));
+                        if (sortSpec) {
+                            const entries = Object.entries(sortSpec);
+                            matched.sort((a, b) => {
+                                for (const [k, dir] of entries) {
+                                    const av = a[k];
+                                    const bv = b[k];
+                                    if (sameMongoVal(av, bv)) continue;
+                                    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+                                    return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
+                                }
+                                return 0;
+                            });
+                        }
+                        return matched.slice(0, limit).map((row) => ({
+                            ...row,
+                            ...(Array.isArray(row.tags) ? { tags: [...row.tags] } : {}),
+                        }));
+                    },
+                };
+                return chain;
+            },
+            findOne: async (filter: Record<string, any> = {}) => {
+                const found = rows().find((row) => matchDocFilter(row, filter));
+                return found ? { ...found, ...(Array.isArray(found.tags) ? { tags: [...found.tags] } : {}) } : null;
+            },
+            countDocuments: async (filter: Record<string, any> = {}) => rows().filter((row) => matchDocFilter(row, filter)).length,
+        });
 
         const dbStub = {
             collection(name: string) {
-                if (name === 'mindmap.maps') {
-                    return {
-                        find() {
-                            mapFindCalls += 1;
-                            let limit = Number.POSITIVE_INFINITY;
-                            const chain = {
-                                limit(n: number) {
-                                    limit = n;
-                                    return chain;
-                                },
-                                toArray: async () => fixture.maps.slice(0, limit).map((m) => ({ ...m })),
-                            };
-                            return chain;
-                        },
-                    };
-                }
-                if (name === 'mindmap.nodes') {
-                    return {
-                        countDocuments: async (filter: { mapId?: ObjectId; coursePins?: { $exists?: boolean } } = {}) => {
-                            let rows = fixture.nodes;
-                            if (filter.mapId) rows = rows.filter((n) => n.mapId.equals(filter.mapId!));
-                            if (filter.coursePins?.$exists) {
-                                return rows.filter((n) => Object.hasOwn(n, 'coursePins')).length;
-                            }
-                            return rows.length;
-                        },
-                        find(filter: { mapId?: ObjectId } = {}) {
-                            let sortSpec: Record<string, 1 | -1> | null = null;
-                            let limit = Number.POSITIVE_INFINITY;
-                            const chain = {
-                                sort(spec: Record<string, 1 | -1>) {
-                                    sortSpec = spec;
-                                    return chain;
-                                },
-                                limit(n: number) {
-                                    limit = n;
-                                    return chain;
-                                },
-                                project() {
-                                    return chain;
-                                },
-                                toArray: async () => {
-                                    if (limit === 1) nodeStampQueries += 1;
-                                    else nodeFindCalls += 1;
-                                    const matched = fixture.nodes
-                                        .filter((n) => !filter.mapId || n.mapId.equals(filter.mapId));
-                                    if (sortSpec && Object.hasOwn(sortSpec, 'updatedAt')) {
-                                        const dir = sortSpec.updatedAt === -1 ? -1 : 1;
-                                        matched.sort((a, b) => {
-                                            const diff = (a.updatedAt.getTime() - b.updatedAt.getTime()) * dir;
-                                            if (diff !== 0) return diff;
-                                            return a._id.toHexString().localeCompare(b._id.toHexString()) * dir;
-                                        });
-                                    }
-                                    return matched.slice(0, limit)
-                                        .map((n) => ({ ...n, tags: [...n.tags], ...(n.ownerUids ? { ownerUids: [...n.ownerUids] } : {}) }));
-                                },
-                            };
-                            return chain;
-                        },
-                    };
-                }
-                return { find: () => ({ toArray: async () => [] }) };
+                if (name === 'mindmap.maps') return makeMockCollection(() => fixture.maps, () => { mapFindCalls += 1; });
+                if (name === 'mindmap.nodes') return makeMockCollection(() => fixture.nodes, () => { nodeFindCalls += 1; });
+                return { find: () => ({ toArray: async () => [] }), findOne: async () => null };
             },
         };
 
@@ -449,6 +452,8 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
             localizedErrorText,
             NotFoundError: class NotFoundError extends Error {},
             PrivilegeError: class PrivilegeError extends Error {},
+            PermissionError,
+            PERM,
             PRIV,
             ObjectId,
             db: dbStub,
@@ -463,21 +468,20 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
                 }
                 return undefined;
             },
-            ['../../krypton-mindmap/src/db.ts', '../../krypton-mindmap/src/course-nodes.ts', '../../krypton-mindmap/src/error.ts'],
+            ['../../krypton-mindmap/src/db.ts', '../../krypton-mindmap/src/access.ts', '../../krypton-mindmap/src/error.ts'],
         );
 
         const service = {
-            getPublicMap: mindmapModel.getPublicKnowledgeMap,
-            getPublicSnapshot: mindmapModel.getPublicKnowledgeMapSnapshot,
-            listPublicMaps: () => mindmapModel.listKnowledgeMaps(false),
-            materialize: mindmapModel.materialize,
-            getMergedMap: async () => (await mindmapModel.listKnowledgeMaps(false))[0],
+            listPublicMindmaps: mindmapModel.listPublicMindmaps,
+            getPublicMindmapSnapshot: mindmapModel.getPublicMindmapSnapshot,
+            listPublishedPublicNodeOptions: mindmapModel.listPublishedPublicNodeOptions,
+            materializeKnowledgeMindmapTags: mindmapModel.materializeKnowledgeMindmapTags,
+            hasPublishedPublicMindmapNode: mindmapModel.hasPublishedPublicMindmapNode,
         };
 
         return {
             service,
             get nodeFindCalls() { return nodeFindCalls; },
-            get nodeStampQueries() { return nodeStampQueries; },
             get mapFindCalls() { return mapFindCalls; },
         };
     }
@@ -495,7 +499,7 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
         },
     };
 
-    it('ARCH-041: strips hidden course subtrees for non-admin tagger tokens and fails closed on unmerged/corrupt mindmap data', async () => {
+    it('ARCH-041: enforces v3 publicVisibility matrix on tagger/authoring reads and fails closed on unmigrated/legacy mindmap data', async () => {
         const fixture = buildMindmapFixture();
         const harness = createMindmapModelHarness(fixture);
         const previousMindmap = hydroGlobal.Hydro!.model!.mindmap;
@@ -582,48 +586,63 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
         const MindmapHandlerCls = routes.tagger_mindmap;
 
         try {
-            const nonAdminHandler = new MindmapHandlerCls();
-            nonAdminHandler.response = { status: 200, body: {} };
-            await nonAdminHandler.prepare();
-            await nonAdminHandler.get({}, fixture.mapId.toHexString());
+            // Non-manager tagger token sees public map, NOT teachers_only or draft (TaggerMindmapHandler scopes actor to {_id, hasPriv})
+            const nonManagerHandler = new MindmapHandlerCls();
+            nonManagerHandler.response = { status: 200, body: {} };
+            await nonManagerHandler.prepare();
+            await nonManagerHandler.get({}, fixture.mapId.toHexString());
             expect(rawMindmapDbTouched).to.equal(false);
-            const nonAdminNodeIds = nonAdminHandler.response.body.nodes.map((n: { id: string }) => n.id);
-            expect(nonAdminNodeIds).to.include(fixture.pubCourseId.toHexString());
-            expect(nonAdminNodeIds).to.include(fixture.pubNodeId.toHexString());
-            expect(nonAdminNodeIds).to.not.include(fixture.hiddenCourseId.toHexString());
-            expect(nonAdminNodeIds).to.not.include(fixture.hiddenNodeId.toHexString());
+            expect(nonManagerHandler.response.body.nodes.map((n: { id: string }) => n.id)).to.include(fixture.pubNodeId.toHexString());
 
-            currentActor = makeCourseActor(8, false);
-            const ownerHandler = new MindmapHandlerCls();
-            ownerHandler.response = { status: 200, body: {} };
-            await ownerHandler.prepare();
-            await ownerHandler.get({}, fixture.mapId.toHexString());
-            const ownerNodeIds = ownerHandler.response.body.nodes.map((n: { id: string }) => n.id);
-            expect(ownerNodeIds).to.include(fixture.hiddenCourseId.toHexString());
-            expect(ownerNodeIds).to.include(fixture.hiddenNodeId.toHexString());
+            nonManagerHandler.response = { status: 200, body: {} };
+            await nonManagerHandler.get({}, fixture.teachersOnlyMapId.toHexString());
+            expect(nonManagerHandler.response.status).to.equal(404);
 
+            nonManagerHandler.response = { status: 200, body: {} };
+            await nonManagerHandler.get({}, fixture.draftMapId.toHexString());
+            expect(nonManagerHandler.response.status).to.equal(404);
+
+            // Admin sees teachers_only and draft maps too
             currentActor = makeCourseActor(1, true);
             const adminHandler = new MindmapHandlerCls();
             adminHandler.response = { status: 200, body: {} };
             await adminHandler.prepare();
-            await adminHandler.get({}, fixture.mapId.toHexString());
-            expect(adminHandler.response.body.nodes.map((n: { id: string }) => n.id)).to.include(fixture.hiddenNodeId.toHexString());
+            await adminHandler.get({}, fixture.teachersOnlyMapId.toHexString());
+            expect(adminHandler.response.status).to.equal(200);
+            expect(adminHandler.response.body.nodes.map((n: { id: string }) => n.id)).to.include(fixture.teachersOnlyNodeId.toHexString());
 
-            const allOptions = await authoringMod.listKnowledgeMindmapOptions({ includeHidden: true });
-            expect(allOptions.map((o) => o.id)).to.include(fixture.hiddenNodeId.toHexString());
-            const publicOptions = await authoringMod.listKnowledgeMindmapOptions({ includeHidden: false });
-            expect(publicOptions.map((o) => o.id)).to.not.include(fixture.hiddenNodeId.toHexString());
-            expect(publicOptions.map((o) => o.id)).to.include(fixture.pubNodeId.toHexString());
+            adminHandler.response = { status: 200, body: {} };
+            await adminHandler.get({}, fixture.draftMapId.toHexString());
+            expect(adminHandler.response.status).to.equal(200);
+            expect(adminHandler.response.body.nodes.map((n: { id: string }) => n.id)).to.include(fixture.draftNodeId.toHexString());
 
-            fixture.maps.push({ ...fixture.maps[0], _id: new ObjectId(), title: '第二张图' });
-            expect((await captureError(() => adminHandler.get({}, fixture.mapId.toHexString())) as Error)?.name).to.equal('MindmapNotMergedError');
-            expect((await captureError(() => authoringMod.listKnowledgeMindmapOptions()) as Error)?.name).to.equal('MindmapNotMergedError');
-            expect((await captureError(() => authoringMod.listKnowledgeMapsForProblemSelection()) as Error)?.name).to.equal('MindmapNotMergedError');
+            // listKnowledgeMindmapOptions visibility gating
+            const teacherActor = makeCourseActor(42, false);
+            const publishedOptions = await authoringMod.listKnowledgeMindmapOptions({ includeHidden: true, actor: teacherActor });
+            expect(publishedOptions.map((o) => o.id)).to.include(fixture.pubNodeId.toHexString());
+            expect(publishedOptions.map((o) => o.id)).to.include(fixture.teachersOnlyNodeId.toHexString());
+            expect(publishedOptions.map((o) => o.id)).to.not.include(fixture.draftNodeId.toHexString());
+
+            const publicOnlyOptions = await authoringMod.listKnowledgeMindmapOptions({ includeHidden: false, actor: teacherActor });
+            expect(publicOnlyOptions.map((o) => o.id)).to.include(fixture.pubNodeId.toHexString());
+            expect(publicOnlyOptions.map((o) => o.id)).to.not.include(fixture.teachersOnlyNodeId.toHexString());
+            expect(publicOnlyOptions.map((o) => o.id)).to.not.include(fixture.draftNodeId.toHexString());
+
+            const adminDraftOptions = await authoringMod.listKnowledgeMindmapOptions({ includeHidden: true, includeDraft: true, actor: currentActor });
+            expect(adminDraftOptions.map((o) => o.id)).to.include(fixture.draftNodeId.toHexString());
+
+            // Fail closed on unmigrated legacy map doc
+            fixture.maps.push({ _id: new ObjectId(), title: '旧版未迁移图', isDefault: true, rootNodeId: new ObjectId(), createdAt: fixture.now, updatedAt: fixture.now });
+            expect((await captureError(() => adminHandler.get({}, fixture.mapId.toHexString())) as Error)?.name).to.equal('MindmapMigrationRequiredError');
+            expect((await captureError(() => authoringMod.listKnowledgeMindmapOptions()) as Error)?.name).to.equal('MindmapMigrationRequiredError');
+            expect((await captureError(() => authoringMod.listKnowledgeMapsForProblemSelection()) as Error)?.name).to.equal('MindmapMigrationRequiredError');
             fixture.maps.pop();
 
+            // Fail closed on legacy courseVisibility field on a node
+            fixture.nodes[1].courseVisibility = 'public';
+            expect((await captureError(() => adminHandler.get({}, fixture.mapId.toHexString())) as Error)?.name).to.equal('MindmapMigrationRequiredError');
+            expect((await captureError(() => authoringMod.listKnowledgeMindmapOptions()) as Error)?.name).to.equal('MindmapMigrationRequiredError');
             delete fixture.nodes[1].courseVisibility;
-            expect((await captureError(() => adminHandler.get({}, fixture.mapId.toHexString())) as Error)?.name).to.equal('MindmapConflictError');
-            expect(await captureError(() => authoringMod.listKnowledgeMindmapOptions())).to.be.instanceOf(ManagedProblemMetadataConflictError);
 
             delete hydroGlobal.Hydro!.model!.mindmap;
             expect(await captureError(() => adminHandler.get({}, fixture.mapId.toHexString()))).to.be.instanceOf(TypeError);
@@ -635,7 +654,7 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
         }
     });
 
-    it('PERF-114: 200 canonicalEdit items scan mindmap.nodes and source_templates O(1) times (<=2) and batch-load problems once', async () => {
+    it('PERF-114: 200 canonicalEdit items scan source_templates O(1) times (<=2) and batch-load problems once', async () => {
         const fixture = buildMindmapFixture();
         const harness = createMindmapModelHarness(fixture);
         const previousMindmap = hydroGlobal.Hydro!.model!.mindmap;
@@ -802,19 +821,16 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
             expect(handler.response.body.results.every((r: { ok: boolean }) => r.ok)).to.equal(true);
             expect(problemGetMultiCalls).to.equal(1);
             expect(problemGetCalls).to.equal(0);
-            expect(harness.nodeFindCalls).to.be.at.most(2);
-            expect(harness.nodeFindCalls).to.equal(1);
             expect(sourceTemplateReads).to.be.at.most(2);
             expect(sourceTemplateReads).to.equal(1);
             expect(problemDocs.get(1)!.tag).to.deep.equal(['PAT甲级', '算法', '二分']);
-            expect(harness.nodeStampQueries).to.be.greaterThan(0);
         } finally {
             if (previousMindmap === undefined) delete hydroGlobal.Hydro!.model!.mindmap;
             else hydroGlobal.Hydro!.model!.mindmap = previousMindmap;
         }
     });
 
-    it('PERF-114 (R2): invalidates mid-batch mindmap and source-template caches immediately (<100ms) on node rename, node delete, and template edit', async () => {
+    it('PERF-114 (R2): reflects mid-batch mindmap mutations and invalidates source-template cache immediately (<100ms) on template edit', async () => {
         const fixture = buildMindmapFixture();
         const harness = createMindmapModelHarness(fixture);
         const templates = installSourceTemplateFixture().map((t) => ({
@@ -882,23 +898,20 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
             // Capture stale fingerprints before the batch starts.
             const initialPreview = await authoringMod.previewProgrammingTagNormalization(baseInput(1));
             expect(initialPreview.nextTags).to.deep.equal(['PAT甲级', '算法', '二分']);
-            const scansBeforeBatch = harness.nodeFindCalls;
             const tplReadsBeforeBatch = sourceTemplateReads;
 
             await authoringMod.withProgrammingTagNormalizationBatch('system', async () => {
-                // 1) First item populates the batch cache.
+                // 1) First item populates the source-template batch cache.
                 const p1 = await authoringMod.previewProgrammingTagNormalization(baseInput(1));
                 expect(p1.fingerprint).to.equal(initialPreview.fingerprint);
-                expect(harness.nodeFindCalls).to.equal(scansBeforeBatch + 1);
                 expect(sourceTemplateReads).to.equal(tplReadsBeforeBatch + 1);
 
-                // 2) Second item with NO mutations reuses both caches (0 extra full tree scans / template reads).
+                // 2) Second item with NO mutations reuses template cache (0 extra template reads).
                 const p1Repeat = await authoringMod.previewProgrammingTagNormalization(baseInput(2));
                 expect(p1Repeat.nextTags).to.deep.equal(['PAT甲级', '算法', '二分']);
-                expect(harness.nodeFindCalls).to.equal(scansBeforeBatch + 1);
                 expect(sourceTemplateReads).to.equal(tplReadsBeforeBatch + 1);
 
-                // 3) Mid-batch (<100ms) node rename/retag WITHOUT bumping map.updatedAt must immediately invalidate!
+                // 3) Mid-batch (<100ms) node rename/retag immediately reflects and breaks stale CAS fingerprint!
                 const startedAt = Date.now();
                 const targetNode = fixture.nodes.find((n) => n._id.equals(fixture.pubNodeId))!;
                 targetNode.topic = '二分查找（新）';
@@ -907,24 +920,20 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
 
                 const p2AfterRename = await authoringMod.previewProgrammingTagNormalization(baseInput(2));
                 expect(Date.now() - startedAt).to.be.lessThan(100);
-                expect(harness.nodeFindCalls).to.equal(scansBeforeBatch + 2);
                 expect(p2AfterRename.nextTags).to.deep.equal(['PAT甲级', '算法', '二分进阶']);
                 expect(p2AfterRename.fingerprint).to.not.equal(initialPreview.fingerprint);
-                // Simulating applyProgrammingTagNormalization's CAS check: stale fingerprint MUST fail.
                 const casErr = await captureError(async () => {
                     if (p2AfterRename.fingerprint !== initialPreview.fingerprint) throw new ProblemTagConflictError(2);
                 });
                 expect(casErr).to.be.instanceOf(ProblemTagConflictError);
 
-                // 4) Mid-batch (<100ms) node delete WITHOUT bumping map.updatedAt or surviving nodes' updatedAt must invalidate via count!
+                // 4) Mid-batch (<100ms) unrelated node delete keeps source templates cached while deleting target node fails closed
                 const deleteStart = Date.now();
-                const hiddenIdx = fixture.nodes.findIndex((n) => n._id.equals(fixture.hiddenNodeId));
-                fixture.nodes.splice(hiddenIdx, 1);
+                const draftIdx = fixture.nodes.findIndex((n) => n._id.equals(fixture.draftNodeId));
+                fixture.nodes.splice(draftIdx, 1);
 
                 await authoringMod.previewProgrammingTagNormalization(baseInput(3));
                 expect(Date.now() - deleteStart).to.be.lessThan(100);
-                expect(harness.nodeFindCalls).to.equal(scansBeforeBatch + 3);
-                // Source templates were still untouched.
                 expect(sourceTemplateReads).to.equal(tplReadsBeforeBatch + 1);
 
                 // 5) Mid-batch (<100ms) source_templates edit must immediately invalidate template cache and break CAS!
@@ -941,9 +950,15 @@ describe('ARCH-041 + PERF-114 + PERF-115: canonical mindmap reads, batched tagge
                 });
                 expect(Date.now() - tplStart).to.be.lessThan(100);
                 expect(sourceTemplateReads).to.equal(tplReadsBeforeBatch + 2);
-                // Because 'PAT甲级' is no longer a known source template tag, it is no longer preserved as canonical source tag.
                 expect(p3AfterTplEdit.nextTags).to.deep.equal(['算法', '二分进阶']);
                 expect(p3AfterTplEdit.fingerprint).to.not.equal(p3BeforeTplEdit.fingerprint);
+
+                // 6) Deleting the selected target node fails closed immediately with ManagedProblemMetadataConflictError
+                const targetIdx = fixture.nodes.findIndex((n) => n._id.equals(fixture.pubNodeId));
+                fixture.nodes.splice(targetIdx, 1);
+                expect(await captureError(() => authoringMod.previewProgrammingTagNormalization(baseInput(4)))).to.be.instanceOf(
+                    ManagedProblemMetadataConflictError,
+                );
             });
         } finally {
             if (previousMindmap === undefined) delete hydroGlobal.Hydro!.model!.mindmap;

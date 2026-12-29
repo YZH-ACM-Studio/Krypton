@@ -21,15 +21,18 @@ import {
   Trophy,
   User as UserIcon,
 } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Progress, Stat } from '@/components/ui/display';
+import { EmptyState } from '@/components/ui/empty-state';
 import { Page, PageHeader } from '@/components/ui/page';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime, makeInitials, replaceRouteTokens, toDate } from '@/lib/format';
 import { useColorMode } from '@/lib/use-color-mode';
 import type { ExternalRatingHistoryPoint } from './user-rating-chart';
@@ -56,9 +59,37 @@ interface UserProfileDocument {
   avatarUrl?: string;
   displayName?: string;
   role?: string;
+  roleLabel?: string;
+  isVirtual?: boolean;
+  active?: boolean;
+  disabledAt?: string | null;
   rank?: string | number;
   regat?: unknown;
   timezone?: string;
+}
+
+interface VirtualAccountProfile {
+  uid: number;
+  uname: string;
+  bio: string;
+  active: boolean;
+  disabledAt: string | null;
+}
+
+interface VirtualMindmapSummary {
+  id: string;
+  title: string;
+  description?: string;
+  order?: number;
+  updatedAt?: string;
+}
+
+interface VirtualProblemSummary {
+  docId: number;
+  pid?: string;
+  title: string;
+  difficulty?: number;
+  tag: string[];
 }
 
 interface UserContestDocument {
@@ -129,6 +160,12 @@ type ExternalRatingHistoryBySite = Record<ExternalRatingSiteId, ExternalRatingHi
 
 interface UserPageData {
   udoc?: UserProfileDocument;
+  isVirtualAccount?: unknown;
+  virtualAccount?: unknown;
+  virtualMindmaps?: unknown;
+  virtualProblems?: unknown;
+  virtualProblemTotal?: unknown;
+  canSendMessage?: unknown;
   profileStats?: unknown;
   sdoc?: { updateAt?: unknown };
   pdocs?: unknown[];
@@ -369,10 +406,116 @@ function codeforcesProfileUrl(handle: string): string {
   return `https://codeforces.com/profile/${encodeURIComponent(handle)}`;
 }
 
+function readVirtualAccountProfile(raw: unknown, udoc: UserProfileDocument): VirtualAccountProfile {
+  const source = isRecord(raw) ? raw : {};
+  const rawUid = source.uid ?? udoc._id;
+  const uid =
+    typeof rawUid === 'number' && Number.isSafeInteger(rawUid) && rawUid > 0
+      ? rawUid
+      : typeof rawUid === 'string' && /^[1-9]\d*$/.test(rawUid.trim())
+        ? Number(rawUid.trim())
+        : 0;
+  const uname = readOptionalString(source.uname) ?? readOptionalString(udoc.uname) ?? '虚拟/课程组账号';
+  const bio = typeof source.bio === 'string' ? source.bio.trim() : typeof udoc.bio === 'string' ? udoc.bio.trim() : '';
+  const active =
+    typeof source.active === 'boolean'
+      ? source.active
+      : typeof udoc.active === 'boolean'
+        ? udoc.active
+        : true;
+  const disabledAt =
+    typeof source.disabledAt === 'string' && source.disabledAt.trim()
+      ? source.disabledAt
+      : typeof udoc.disabledAt === 'string' && udoc.disabledAt.trim()
+        ? udoc.disabledAt
+        : null;
+  return { uid, uname, bio, active, disabledAt };
+}
+
+function readVirtualMindmaps(raw: unknown): VirtualMindmapSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const items: VirtualMindmapSummary[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const id = readOptionalString(entry.id);
+    const title = readOptionalString(entry.title);
+    if (!id || !title) continue;
+    const description = readOptionalString(entry.description);
+    const updatedAt = readOptionalString(entry.updatedAt);
+    const order = typeof entry.order === 'number' && Number.isFinite(entry.order) ? entry.order : undefined;
+    items.push({
+      id,
+      title,
+      ...(description ? { description } : {}),
+      ...(order !== undefined ? { order } : {}),
+      ...(updatedAt ? { updatedAt } : {}),
+    });
+  }
+  return items;
+}
+
+function readVirtualProblems(raw: unknown): VirtualProblemSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const items: VirtualProblemSummary[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const rawDocId = entry.docId;
+    const docId =
+      typeof rawDocId === 'number' && Number.isSafeInteger(rawDocId) && rawDocId > 0
+        ? rawDocId
+        : typeof rawDocId === 'string' && /^[1-9]\d*$/.test(rawDocId.trim())
+          ? Number(rawDocId.trim())
+          : 0;
+    const pid = readOptionalString(entry.pid);
+    if (!docId && !pid) continue;
+    const title = readOptionalString(entry.title) ?? '未命名题目';
+    const difficulty =
+      typeof entry.difficulty === 'number' && Number.isFinite(entry.difficulty) && entry.difficulty > 0
+        ? entry.difficulty
+        : undefined;
+    const tag = Array.isArray(entry.tag)
+      ? entry.tag.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : [];
+    items.push({
+      docId,
+      ...(pid ? { pid } : {}),
+      title,
+      ...(difficulty !== undefined ? { difficulty } : {}),
+      tag,
+    });
+  }
+  return items;
+}
+
+function readVirtualProblemTotal(raw: unknown, fallback: number): number {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return Math.max(raw, fallback);
+  }
+  return fallback;
+}
+
+function readUserPageData(raw: unknown): UserPageData {
+  return isRecord(raw) ? (raw as UserPageData) : {};
+}
+
 export function UserDetailPage() {
   const bs = useBootstrap();
-  const data = bs.page.data as UserPageData;
+  const data = readUserPageData(bs.page.data);
   const udoc = data.udoc || {};
+  if (data.isVirtualAccount === true) {
+    const virtualProblems = readVirtualProblems(data.virtualProblems);
+    return (
+      <VirtualAccountProfileView
+        profile={readVirtualAccountProfile(data.virtualAccount, udoc)}
+        avatarUrl={udoc.avatarUrl || (udoc.avatar && /^https?:|^\//.test(udoc.avatar) ? udoc.avatar : null)}
+        mindmaps={readVirtualMindmaps(data.virtualMindmaps)}
+        problems={virtualProblems}
+        problemTotal={readVirtualProblemTotal(data.virtualProblemTotal, virtualProblems.length)}
+        locale={bs.locale}
+        problemDetailTemplate={bs.urls.problemDetail}
+      />
+    );
+  }
   const sdoc = data.sdoc || {};
   const stats = readProfileStatistics(data.profileStats);
   const problemSetCompletions = data.problemSetCompletions || [];
@@ -384,6 +527,7 @@ export function UserDetailPage() {
     ? ''
     : `${replaceRouteTokens(bs.urls.userDetail, { UID: String(udoc._id) })}/solutions`;
   const isSelfProfile = !!data.isSelfProfile || Number(udoc._id) === Number(bs.user.id);
+  const canSendMessage = data.canSendMessage !== false && bs.user.signedIn && Boolean(udoc._id);
   const externalRatingView = readExternalRatingView(data);
   const canViewPrivateExternalRating =
     isSelfProfile
@@ -462,7 +606,7 @@ export function UserDetailPage() {
                 </Badge>
               </>
             )}
-            actions={isSelfProfile || (bs.user.signedIn && udoc._id) ? (
+            actions={isSelfProfile || canSendMessage ? (
               <>
                 {isSelfProfile ? (
                   <Button asChild variant="secondary" size="sm">
@@ -472,7 +616,7 @@ export function UserDetailPage() {
                     </a>
                   </Button>
                 ) : null}
-                {bs.user.signedIn && udoc._id ? (
+                {canSendMessage && udoc._id ? (
                   <Button asChild variant="secondary" size="sm">
                     <a href={`/home/messages?target=${udoc._id}`} target="_blank" rel="noreferrer">
                       <MessageSquare />
@@ -615,6 +759,136 @@ export function UserDetailPage() {
             </Panel>
           ) : null}
         </div>
+      </div>
+    </Page>
+  );
+}
+
+function VirtualAccountProfileView({
+  profile,
+  avatarUrl,
+  mindmaps,
+  problems,
+  problemTotal,
+  locale,
+  problemDetailTemplate,
+}: {
+  profile: VirtualAccountProfile;
+  avatarUrl: string | null;
+  mindmaps: VirtualMindmapSummary[];
+  problems: VirtualProblemSummary[];
+  problemTotal: number;
+  locale: string;
+  problemDetailTemplate: string;
+}) {
+  const isProblemsTruncated = problems.length > 0 && problemTotal > problems.length;
+  return (
+    <Page width="wide">
+      <div className="flex min-w-0 items-start gap-4">
+        <Avatar className="size-16">
+          {avatarUrl ? <AvatarImage src={avatarUrl} alt={profile.uname} /> : null}
+          <AvatarFallback className="text-lg">{makeInitials(profile.uname)}</AvatarFallback>
+        </Avatar>
+        <div className="min-w-0 flex-1">
+          <PageHeader
+            title={profile.uname}
+            description="不可登录归属主体，用于公共知识导图与公开题库归属展示"
+            meta={(
+              <>
+                <Badge tone="brand" size="sm">虚拟/课程组账号</Badge>
+                {!profile.active ? <Badge tone="danger" size="sm">已停用</Badge> : null}
+                <Badge variant="outline" size="sm" className="font-mono">
+                  UID {profile.uid || '?'}
+                </Badge>
+              </>
+            )}
+          />
+        </div>
+      </div>
+
+      {!profile.active ? (
+        <Alert tone="warning">
+          该虚拟/课程组账号已停用{profile.disabledAt ? `（${formatDateTime(profile.disabledAt, locale)}）` : ''}，不可新指定为公共知识导图或题目归属；既有公开内容仍保留展示。
+        </Alert>
+      ) : null}
+
+      {profile.bio ? (
+        <Panel title={<span className="inline-flex items-center gap-1.5"><UserIcon className="size-4 text-fg-subtle" />简介</span>}>
+          <Suspense fallback={<div className="min-h-12" aria-busy="true" />}>
+            <LazyMarkdownView content={profile.bio} preferredLang={locale} />
+          </Suspense>
+        </Panel>
+      ) : null}
+
+      <div className="grid w-full min-w-0 gap-6 xl:grid-cols-2">
+        <Panel
+          flush
+          title={<span className="inline-flex items-center gap-1.5"><Network className="size-4 text-fg-subtle" />公开知识导图</span>}
+          actions={<span className="text-xs font-normal tabular text-fg-subtle">{mindmaps.length}</span>}
+        >
+          {mindmaps.length ? (
+            <div className="divide-y divide-line-subtle">
+              {mindmaps.map((map) => (
+                <a
+                  key={map.id}
+                  href={domainPath(`/mindmap?map=${encodeURIComponent(map.id)}`)}
+                  className="flex min-h-12 flex-col gap-1 px-4 py-3 text-sm transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover"
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="min-w-0 truncate font-medium text-fg">{map.title}</span>
+                    {map.updatedAt ? (
+                      <span className="shrink-0 text-2xs tabular text-fg-subtle">
+                        {formatDateTime(map.updatedAt, locale)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {map.description ? (
+                    <p className="line-clamp-2 text-xs text-fg-muted">{map.description}</p>
+                  ) : null}
+                </a>
+              ))}
+            </div>
+          ) : (
+            <EmptyState compact title="暂无公开知识导图" description="该虚拟/课程组账号名下尚未公开发布知识导图。" />
+          )}
+        </Panel>
+
+        <Panel
+          flush
+          title={<span className="inline-flex items-center gap-1.5"><BookOpen className="size-4 text-fg-subtle" />当前域公开题目</span>}
+          description={isProblemsTruncated ? `仅展示前 ${problems.length} 题（共 ${problemTotal} 题）` : undefined}
+          actions={<span className="text-xs font-normal tabular text-fg-subtle">{problemTotal}</span>}
+        >
+          {problems.length ? (
+            <div className="divide-y divide-line-subtle">
+              {problems.map((item) => {
+                const displayPid = item.pid || String(item.docId);
+                const href = domainPath(replaceRouteTokens(problemDetailTemplate || '/p/__PID__', { PID: displayPid }));
+                return (
+                  <a
+                    key={String(item.docId || displayPid)}
+                    href={href}
+                    className="flex min-h-12 flex-col gap-1.5 px-4 py-3 text-sm transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="shrink-0 font-mono text-xs text-fg-subtle">{displayPid}</span>
+                      <span className="min-w-0 flex-1 truncate font-medium text-fg">{item.title}</span>
+                    </div>
+                    {item.tag.length ? (
+                      <div className="flex flex-wrap gap-1">
+                        {item.tag.slice(0, 4).map((tag) => (
+                          <Badge key={tag} variant="outline" size="sm">{tag}</Badge>
+                        ))}
+                      </div>
+                    ) : null}
+                  </a>
+                );
+              })}
+            </div>
+          ) : (
+            <EmptyState compact title="暂无当前域公开题目" description="该虚拟/课程组账号在当前域下暂无可见的公开题目。" />
+          )}
+        </Panel>
       </div>
     </Page>
   );

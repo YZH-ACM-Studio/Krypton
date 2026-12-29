@@ -374,6 +374,20 @@ describe('Upstream Hydro 5.1.3 core sync regressions', () => {
                     if (request === '../model/system') return { __esModule: true, default: { get: (k: string) => settings.get(k) } };
                     if (request === '../model/blacklist') return { __esModule: true, default: { get: async () => false } };
                     if (request === '../model/oplog') return { log: async () => undefined };
+                    if (request === '../model/virtual-account') {
+                        return {
+                            isVirtualAccountDoc: (udoc: any) =>
+                                Boolean(udoc && (udoc.isVirtual === true || udoc._udoc?.isVirtual === true)),
+                            isReservedVirtualAccountEmail: (mail: unknown) => {
+                                if (typeof mail !== 'string') return false;
+                                const lower = mail.trim().toLowerCase();
+                                const at = lower.lastIndexOf('@');
+                                if (at <= 0) return false;
+                                const dom = lower.slice(at + 1);
+                                return dom === 'virtual.krypton.invalid' || dom.endsWith('.virtual.krypton.invalid');
+                            },
+                        };
+                    }
                     if (request === '../script/deleteUser') return { assertUserHasNoSharedAssets: async () => undefined };
                     if (request.startsWith('../model/') || (request.startsWith('../lib/') && request !== '../lib/collect-signing-return')) {
                         return {};

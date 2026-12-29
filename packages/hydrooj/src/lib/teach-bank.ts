@@ -7,7 +7,6 @@ import {
     isTeachType,
     judgePointMaximum,
     parseProblemKind,
-    PRIV,
     TEACH_ALLOWED_KINDS,
     type ProblemKind,
     type TeachType,
@@ -15,7 +14,7 @@ import {
 import { parseMemoryMB, parseTimeMS } from '@hydrooj/utils';
 import { localizeError, localizedErrorText, type LocalizedErrorText, NotFoundError, ValidationError } from '../error';
 import { readProblemSchoolBank } from './teach-fields';
-import { readPinnedDocIds } from './knowledge-pins';
+import { resolveProblemKnowledgeNodeIds } from './problem-tag-canonical';
 import { parseProblemConfigObject } from './problem-config';
 import { setProblemFact } from './set-problem-fact';
 import { parseConfig } from './testdataConfig';
@@ -28,8 +27,9 @@ const PAGE_SIZE = 30;
 const MAX_EXCLUDE = 500;
 const UNREGISTERED = 'krypton-mindmap listTeachKnowledgeSources is not registered';
 const SOURCES = ['all', 'school', 'mine'] as const;
+const KNOWLEDGE_SOURCES = ['all', 'public', 'teacher'] as const;
 
-const TREE_PROJECTION: (keyof ProblemDoc)[] = ['docId', 'knowledgeMapId', 'knowledgeNodeIds', 'managedAuthoring'];
+const TREE_PROJECTION: (keyof ProblemDoc)[] = ['docId', 'knowledgeNodeIds', 'managedAuthoring'];
 const LIST_PROJECTION: (keyof ProblemDoc)[] = [
     'docId',
     'pid',
@@ -41,9 +41,8 @@ const LIST_PROJECTION: (keyof ProblemDoc)[] = [
     'nAccept',
     'hidden',
     'owner',
-    'virtualAttributionId',
+    'authoringMode',
     'schoolBank',
-    'knowledgeMapId',
     'knowledgeNodeIds',
     'managedAuthoring',
     'config',
@@ -51,6 +50,15 @@ const LIST_PROJECTION: (keyof ProblemDoc)[] = [
 const PREVIEW_PROJECTION: (keyof ProblemDoc)[] = [...LIST_PROJECTION, 'content'];
 
 type BankSource = (typeof SOURCES)[number];
+export type TeachKnowledgeSourceTrack = (typeof KNOWLEDGE_SOURCES)[number];
+export type TeachPublicVisibility = 'public' | 'teachers_only';
+
+export interface TeachVirtualOwnerSummary {
+    uid: number;
+    uname: string;
+    bio: string;
+    active: boolean;
+}
 
 export interface TeachKnowledgeNode {
     id: string;
@@ -59,25 +67,46 @@ export interface TeachKnowledgeNode {
     children: TeachKnowledgeNode[];
 }
 
-export interface TeachVirtualAttribution {
+export interface TeachPublicKnowledgeMap {
+    kind: 'public';
     id: string;
-    name: string;
-    active: boolean;
-}
-
-export interface TeachKnowledgeCourse {
-    id: string;
+    mapId: string;
+    rootNodeId: string;
     title: string;
-    hidden: boolean;
+    description?: string;
+    publicVisibility: TeachPublicVisibility;
+    ownerUid: number | null;
+    virtualOwner?: TeachVirtualOwnerSummary;
     total: number;
     nodes: TeachKnowledgeNode[];
-    virtualAttributionId?: string;
-    virtualAttribution?: TeachVirtualAttribution;
+}
+
+export interface TeachTeacherKnowledgeMap {
+    kind: 'teacher';
+    id: string;
+    mapId: string;
+    rootNodeId: string;
+    title: string;
+    description?: string;
+    domainId: string;
+    ownerUid: number;
+    sourcePublicMapId: string | null;
+    sourcePublicMapSyncedAt: string | null;
+    total: number;
+    nodes: TeachKnowledgeNode[];
 }
 
 export interface TeachKnowledgeTree {
-    courses: TeachKnowledgeCourse[];
-    virtualAttributions?: TeachVirtualAttribution[];
+    publicMaps: TeachPublicKnowledgeMap[];
+    myMaps: TeachTeacherKnowledgeMap[];
+    virtualAccounts: TeachVirtualOwnerSummary[];
+}
+
+export interface TeachBankPlacement {
+    source: 'public' | 'teacher';
+    mapId: string;
+    mapTitle: string;
+    nodePath: string[];
 }
 
 export interface TeachBankItem {
@@ -92,12 +121,16 @@ export interface TeachBankItem {
     hidden: boolean;
     mine: boolean;
     schoolShared: boolean;
+    hasPublishedPublicNode: boolean;
+    ownerUid: number;
     ownerName: string;
+    virtualOwnerUid?: number;
+    virtualOwner?: TeachVirtualOwnerSummary;
+    mapId: string | null;
     courseId: string | null;
     nodePath: string[];
+    publicPlacements: TeachBankPlacement[];
     rawMax: number | null;
-    virtualAttributionId?: string;
-    virtualAttribution?: TeachVirtualAttribution;
 }
 
 export interface TeachBankPage {
@@ -121,27 +154,49 @@ interface SourceNode {
     parentId: string | null;
     title: string;
     order: number;
-    pinnedDocIds: number[];
+    tags: string[];
+    problemDocIds: number[];
+    sourcePublicNodeId?: string | null;
 }
 
-type CourseVisibility = 'public' | 'hidden' | 'private';
-
-interface Source {
-    courseId: string;
-    title: string;
-    hidden: boolean;
-    visibility: CourseVisibility;
-    ownerUids: number[];
-    virtualAttributionId?: string;
+interface PublicSource {
+    kind: 'public';
     mapId: string;
+    title: string;
+    description?: string;
     rootNodeId: string;
-    pinnedDocIds: number[];
+    order: number;
+    publicVisibility: TeachPublicVisibility;
+    ownerUid: number | null;
     nodes: SourceNode[];
 }
 
-interface ValidatedSource {
-    source: Source;
+interface TeacherSource {
+    kind: 'teacher';
+    mapId: string;
+    domainId: string;
+    ownerUid: number;
+    title: string;
+    description?: string;
+    rootNodeId: string;
+    order: number;
+    sourcePublicMapId: string | null;
+    sourcePublicMapSyncedAt: string | null;
+    rootProblemDocIds: number[];
+    nodes: SourceNode[];
+}
+
+interface ValidatedMap<T extends PublicSource | TeacherSource> {
+    source: T;
     byId: Map<string, SourceNode>;
+    childrenByParent: Map<string | null, SourceNode[]>;
+    preorder: Map<string, number>;
+}
+
+interface DualValidatedSources {
+    publicMaps: ValidatedMap<PublicSource>[];
+    myMaps: ValidatedMap<TeacherSource>[];
+    publicNodeIdSet: Set<string>;
 }
 
 interface TreeNode {
@@ -152,47 +207,55 @@ interface TreeNode {
     children: TreeNode[];
 }
 
-interface TreeCourse {
-    source: Source;
+interface PublicTreeMap {
+    validated: ValidatedMap<PublicSource>;
     roots: TreeNode[];
     nodeCount: number;
 }
 
-interface GlobalNodeTarget {
-    courseIndex: number;
-    mapId: string;
-    node: TreeNode | null;
+interface TeacherTreeMap {
+    validated: ValidatedMap<TeacherSource>;
+    roots: TreeNode[];
+    nodeCount: number;
 }
 
-interface GlobalPinTarget {
-    courseIndex: number;
-    node: TreeNode | null;
+interface DualTreeIndex {
+    publicMaps: PublicTreeMap[];
+    myMaps: TeacherTreeMap[];
+    publicNodeLookup: Map<string, Array<{ mapIndex: number; node: TreeNode | null }>>;
+    publicNodeOids: ObjectId[];
+    teacherPointersByDoc: Map<number, Array<{ mapIndex: number; node: TreeNode | null }>>;
+    allTeacherPointerDocIds: number[];
 }
 
-interface GlobalTreeIndex {
-    courses: TreeCourse[];
-    nodeLookup: Map<string, GlobalNodeTarget[]>;
-    pinsByDoc: Map<number, GlobalPinTarget[]>;
-    allPinnedDocIds: number[];
-    mapOids: ObjectId[];
-}
-
-interface Placement {
-    courseId: string | null;
+interface ResolvedPlacement {
+    mapId: string | null;
     nodePath: string[];
+    publicPlacements: TeachBankPlacement[];
 }
 
 interface BankQuery {
     type: TeachType;
-    course: string;
-    node: string;
+    knowledgeSource: TeachKnowledgeSourceTrack;
+    knowledgeMapId: string;
+    knowledgeNodeId: string;
     source: BankSource;
     kind: ProblemKind | 'all';
     difficulty: number | 'all';
     q: string;
     exclude: number[];
     page: number;
-    virtualAttributionId: ObjectId | null;
+    virtualOwnerUid: number | null;
+}
+
+interface VirtualAccountService {
+    parseVirtualAccountUid?: (raw: unknown, field?: string) => number | null;
+    getVirtualAccountByUid?: (uid: unknown) => Promise<TeachVirtualOwnerSummary | null>;
+    getVirtualAccountsByUids?: (
+        uids: ReadonlyArray<number | string | null | undefined>,
+    ) => Promise<Map<number, TeachVirtualOwnerSummary>>;
+    listVirtualAccounts?: (options?: { includeInactive?: boolean }) => Promise<TeachVirtualOwnerSummary[]>;
+    toVirtualAccountSummary?: (view: TeachVirtualOwnerSummary) => TeachVirtualOwnerSummary;
 }
 
 function invalid(field: string, detail: LocalizedErrorText): never {
@@ -211,160 +274,126 @@ function hexId(value: unknown, label: string): string {
     return value.toLowerCase();
 }
 
-function readSourceNode(value: unknown): SourceNode {
-    if (!isRecord(value)) throw new TypeError('teach knowledge node is invalid');
-    const id = hexId(value.id, 'node');
-    let parentId: string | null;
-    if (value.parentId === null) parentId = null;
-    else parentId = hexId(value.parentId, 'parent');
-    if (typeof value.title !== 'string') throw new TypeError('teach knowledge node title is invalid');
-    if (typeof value.order !== 'number' || !Number.isFinite(value.order)) throw new TypeError('teach knowledge node order is invalid');
-    const pinnedDocIds = readPinnedDocIds(value.pinnedDocIds, `teach knowledge node ${id} pins`);
-    return { id, parentId, title: value.title, order: value.order, pinnedDocIds };
-}
-
-function readSourceVisibility(value: Record<string, unknown>, hidden: boolean): CourseVisibility {
-    if (!Object.hasOwn(value, 'visibility') || value.visibility === undefined) {
-        return hidden ? 'hidden' : 'public';
-    }
-    if (value.visibility === 'public' || value.visibility === 'hidden' || value.visibility === 'private') {
-        return value.visibility;
-    }
-    throw new TypeError('teach knowledge source visibility is invalid');
-}
-
-function readSourceOwnerUids(value: Record<string, unknown>, visibility: CourseVisibility): number[] {
-    if (!Object.hasOwn(value, 'ownerUids') || value.ownerUids === undefined) {
-        if (visibility === 'private') throw new TypeError('teach knowledge source ownerUids is invalid');
-        return [];
-    }
-    if (!Array.isArray(value.ownerUids)) throw new TypeError('teach knowledge source ownerUids is invalid');
-    const owners: number[] = [];
-    for (const uid of value.ownerUids) {
-        if (typeof uid !== 'number' || !Number.isSafeInteger(uid) || uid < 1) {
-            throw new TypeError('teach knowledge source ownerUids is invalid');
+function readPositiveDocIds(value: unknown, label: string): number[] {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) throw new TypeError(`${label} must be an array`);
+    const out: number[] = [];
+    const seen = new Set<number>();
+    for (const item of value) {
+        if (typeof item !== 'number' || !Number.isSafeInteger(item) || item < 1) {
+            throw new TypeError(`${label} contains an invalid docId`);
         }
-        owners.push(uid);
-    }
-    return owners;
-}
-
-function readSource(value: unknown): Source {
-    if (!isRecord(value)) throw new TypeError('teach knowledge source is invalid');
-    const courseId = hexId(value.courseId, 'course');
-    const mapId = hexId(value.mapId, 'map');
-    const rootNodeId = hexId(value.rootNodeId, 'root');
-    if (typeof value.title !== 'string') throw new TypeError('teach knowledge source title is invalid');
-    if (typeof value.hidden !== 'boolean') throw new TypeError('teach knowledge source hidden is invalid');
-    const visibility = readSourceVisibility(value, value.hidden);
-    const ownerUids = readSourceOwnerUids(value, visibility);
-    let virtualAttributionId: string | undefined;
-    if (Object.hasOwn(value, 'virtualAttributionId') && value.virtualAttributionId !== undefined && value.virtualAttributionId !== null && value.virtualAttributionId !== '') {
-        virtualAttributionId = hexId(value.virtualAttributionId, 'source virtualAttributionId');
-    }
-    if (!Array.isArray(value.nodes)) throw new TypeError('teach knowledge source nodes are invalid');
-    const nodes = value.nodes.map((node) => readSourceNode(node));
-    for (const node of nodes) {
-        if (node.id === rootNodeId) throw new TypeError(`teach knowledge node repeats the root node=${node.id}`);
-        if (node.parentId === rootNodeId) node.parentId = null;
-    }
-    const pinnedDocIds = readPinnedDocIds(value.pinnedDocIds, `teach knowledge course ${courseId} pins`);
-    return {
-        courseId,
-        title: value.title,
-        hidden: value.hidden,
-        visibility,
-        ownerUids,
-        ...(virtualAttributionId ? { virtualAttributionId } : {}),
-        mapId,
-        rootNodeId,
-        pinnedDocIds,
-        nodes,
-    };
-}
-
-interface TeachVirtualAttributionService {
-    getVirtualAttributionsByIds?: (
-        ids: ReadonlyArray<ObjectId | string | null | undefined>,
-    ) => Promise<Map<string, TeachVirtualAttribution>>;
-    listVirtualAttributions?: (options?: { activeOnly?: boolean }) => Promise<TeachVirtualAttribution[]>;
-}
-
-function virtualAttributionService(): TeachVirtualAttributionService | undefined {
-    return (global.Hydro?.model as { virtualAttribution?: TeachVirtualAttributionService } | undefined)?.virtualAttribution;
-}
-
-async function resolveVirtualAttributions(ids: readonly string[]): Promise<Map<string, TeachVirtualAttribution>> {
-    const unique = [...new Set(ids.filter(Boolean))];
-    if (!unique.length) return new Map();
-    const service = virtualAttributionService();
-    if (typeof service?.getVirtualAttributionsByIds !== 'function') {
-        throw new TypeError('virtualAttribution service is not registered');
-    }
-    const raw = await service.getVirtualAttributionsByIds(unique);
-    const out = new Map<string, TeachVirtualAttribution>();
-    for (const [key, value] of raw.entries()) {
-        if (typeof value?.id === 'string' && typeof value?.name === 'string' && typeof value?.active === 'boolean') {
-            out.set(key, { id: value.id, name: value.name, active: value.active });
-        }
+        if (seen.has(item)) continue;
+        seen.add(item);
+        out.push(item);
     }
     return out;
 }
 
-async function listTeachVirtualAttributions(): Promise<TeachVirtualAttribution[]> {
-    const service = virtualAttributionService();
-    if (typeof service?.listVirtualAttributions !== 'function') return [];
-    const listed = await service.listVirtualAttributions();
-    if (!Array.isArray(listed)) return [];
-    return listed
-        .filter((item) => typeof item?.id === 'string' && typeof item?.name === 'string' && typeof item?.active === 'boolean')
-        .map((item) => ({ id: item.id, name: item.name, active: item.active }));
+function readSourceNode(value: unknown, kind: 'public' | 'teacher'): SourceNode {
+    if (!isRecord(value)) throw new TypeError('teach knowledge node is invalid');
+    const id = hexId(value.id, 'node');
+    const parentId = value.parentId === null ? null : hexId(value.parentId, 'parent');
+    if (typeof value.title !== 'string') throw new TypeError('teach knowledge node title is invalid');
+    if (typeof value.order !== 'number' || !Number.isFinite(value.order)) throw new TypeError('teach knowledge node order is invalid');
+    const tags = Array.isArray(value.tags) ? value.tags.filter((t): t is string => typeof t === 'string') : [];
+    const problemDocIds = kind === 'teacher' ? readPositiveDocIds(value.problemDocIds, `teach knowledge node ${id} problemDocIds`) : [];
+    const sourcePublicNodeId =
+        kind === 'teacher' && value.sourcePublicNodeId !== undefined
+            ? value.sourcePublicNodeId === null
+                ? null
+                : hexId(value.sourcePublicNodeId, 'sourcePublicNodeId')
+            : undefined;
+    return {
+        id,
+        parentId,
+        title: value.title,
+        order: value.order,
+        tags: kind === 'public' ? tags : [],
+        problemDocIds,
+        ...(sourcePublicNodeId !== undefined ? { sourcePublicNodeId } : {}),
+    };
 }
 
-function parseVirtualAttributionFilter(value: unknown): ObjectId | null {
-    if (value === undefined || value === null || value === '' || value === 'all') return null;
-    if (typeof value !== 'string') invalid('virtualAttributionId', localizedErrorText`展示署名筛选无效。`);
-    const trimmed = value.trim();
-    if (!trimmed || trimmed === 'all') return null;
-    if (!/^[0-9a-fA-F]{24}$/.test(trimmed)) invalid('virtualAttributionId', localizedErrorText`展示署名筛选无效。`);
-    return new ObjectId(trimmed.toLowerCase());
-}
-
-function canUseTeachSource(
-    actor: ProblemAclUser,
-    source: Source,
-    checker: unknown,
-): boolean {
-    if (typeof checker === 'function') {
-        const allowed: unknown = checker(actor, {
-            id: source.courseId,
-            title: source.title,
-            order: 0,
-            visibility: source.visibility,
-            ownerUids: source.ownerUids,
-        });
-        if (typeof allowed !== 'boolean') throw new TypeError('krypton-mindmap canUseCourseNodeInTeach returned a non-boolean');
-        return allowed;
+function readPublicSource(value: unknown): PublicSource {
+    if (!isRecord(value) || value.kind !== 'public') throw new TypeError('teach public knowledge source is invalid');
+    const mapId = hexId(value.mapId, 'public mapId');
+    const rootNodeId = hexId(value.rootNodeId, 'public rootNodeId');
+    if (typeof value.title !== 'string') throw new TypeError('teach public knowledge title is invalid');
+    if (value.publicVisibility !== 'public' && value.publicVisibility !== 'teachers_only') {
+        throw new TypeError('teach public knowledge publicVisibility is invalid');
     }
-    if (source.visibility === 'public' || source.visibility === 'hidden') return true;
-    if (source.visibility !== 'private') return false;
-    return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || (actor._id > 0 && source.ownerUids.includes(actor._id));
+    const order = typeof value.order === 'number' && Number.isFinite(value.order) ? value.order : 0;
+    const ownerUid =
+        value.ownerUid === undefined || value.ownerUid === null
+            ? null
+            : typeof value.ownerUid === 'number' && Number.isSafeInteger(value.ownerUid) && value.ownerUid > 0
+              ? value.ownerUid
+              : (() => {
+                    throw new TypeError('teach public knowledge ownerUid is invalid');
+                })();
+    if (!Array.isArray(value.nodes)) throw new TypeError('teach public knowledge nodes are invalid');
+    const nodes = value.nodes.map((node) => readSourceNode(node, 'public'));
+    for (const node of nodes) {
+        if (node.id === rootNodeId) throw new TypeError(`teach knowledge node repeats the root node=${node.id}`);
+        if (node.parentId === rootNodeId) node.parentId = null;
+    }
+    return {
+        kind: 'public',
+        mapId,
+        title: value.title,
+        ...(typeof value.description === 'string' && value.description ? { description: value.description } : {}),
+        rootNodeId,
+        order,
+        publicVisibility: value.publicVisibility,
+        ownerUid,
+        nodes,
+    };
 }
 
-async function loadSources(actor: ProblemAclUser): Promise<Source[]> {
-    const mindmap = (global.Hydro?.model as {
-        mindmap?: {
-            listTeachKnowledgeSources?: unknown;
-            canUseCourseNodeInTeach?: unknown;
-        };
-    } | undefined)?.mindmap;
-    const list = mindmap?.listTeachKnowledgeSources;
-    if (typeof list !== 'function') throw new TypeError(UNREGISTERED);
-    const value: unknown = await list({ actor });
-    if (!Array.isArray(value)) throw new TypeError('krypton-mindmap listTeachKnowledgeSources returned a non-array');
-    return value
-        .map((item) => readSource(item))
-        .filter((source) => canUseTeachSource(actor, source, mindmap?.canUseCourseNodeInTeach));
+function readTeacherSource(value: unknown): TeacherSource {
+    if (!isRecord(value) || value.kind !== 'teacher') throw new TypeError('teach teacher knowledge source is invalid');
+    const mapId = hexId(value.mapId, 'teacher mapId');
+    const rootNodeId = hexId(value.rootNodeId, 'teacher rootNodeId');
+    if (typeof value.domainId !== 'string' || !value.domainId.trim()) throw new TypeError('teach teacher knowledge domainId is invalid');
+    if (typeof value.ownerUid !== 'number' || !Number.isSafeInteger(value.ownerUid) || value.ownerUid < 1) {
+        throw new TypeError('teach teacher knowledge ownerUid is invalid');
+    }
+    if (typeof value.title !== 'string') throw new TypeError('teach teacher knowledge title is invalid');
+    const order = typeof value.order === 'number' && Number.isFinite(value.order) ? value.order : 0;
+    const sourcePublicMapId =
+        value.sourcePublicMapId === undefined || value.sourcePublicMapId === null
+            ? null
+            : hexId(value.sourcePublicMapId, 'sourcePublicMapId');
+    const sourcePublicMapSyncedAt =
+        value.sourcePublicMapSyncedAt === undefined || value.sourcePublicMapSyncedAt === null
+            ? null
+            : typeof value.sourcePublicMapSyncedAt === 'string'
+              ? value.sourcePublicMapSyncedAt
+              : (() => {
+                    throw new TypeError('teach teacher knowledge sourcePublicMapSyncedAt is invalid');
+                })();
+    const rootProblemDocIds = readPositiveDocIds(value.rootProblemDocIds, `teach teacher map ${mapId} rootProblemDocIds`);
+    if (!Array.isArray(value.nodes)) throw new TypeError('teach teacher knowledge nodes are invalid');
+    const nodes = value.nodes.map((node) => readSourceNode(node, 'teacher'));
+    for (const node of nodes) {
+        if (node.id === rootNodeId) throw new TypeError(`teach knowledge node repeats the root node=${node.id}`);
+        if (node.parentId === rootNodeId) node.parentId = null;
+    }
+    return {
+        kind: 'teacher',
+        mapId,
+        domainId: value.domainId,
+        ownerUid: value.ownerUid,
+        title: value.title,
+        ...(typeof value.description === 'string' && value.description ? { description: value.description } : {}),
+        rootNodeId,
+        order,
+        sourcePublicMapId,
+        sourcePublicMapSyncedAt,
+        rootProblemDocIds,
+        nodes,
+    };
 }
 
 function compareNodes(left: SourceNode, right: SourceNode): number {
@@ -373,7 +402,13 @@ function compareNodes(left: SourceNode, right: SourceNode): number {
     return left.id < right.id ? -1 : 1;
 }
 
-function validateSource(source: Source): ValidatedSource {
+function addToBucket<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+    const bucket = map.get(key);
+    if (bucket) bucket.push(value);
+    else map.set(key, [value]);
+}
+
+function validateMapSource<T extends PublicSource | TeacherSource>(source: T): ValidatedMap<T> {
     const { nodes } = source;
     const byId = new Map<string, SourceNode>();
     const indexById = new Map<string, number>();
@@ -398,7 +433,7 @@ function validateSource(source: Source): ValidatedSource {
             cur = parentId === null ? undefined : indexById.get(parentId);
         }
         if (cur !== undefined && state[cur] === 1) {
-            throw new TypeError(`teach knowledge unreachable nodes map=${source.mapId}`);
+            throw new TypeError(`teach knowledge cycle map=${source.mapId}`);
         }
         let mark: number | undefined = i;
         while (mark !== undefined && state[mark] === 1) {
@@ -407,71 +442,179 @@ function validateSource(source: Source): ValidatedSource {
             mark = parentId === null ? undefined : indexById.get(parentId);
         }
     }
-    return { source, byId };
+    const childrenByParent = new Map<string | null, SourceNode[]>();
+    for (const node of nodes) addToBucket(childrenByParent, node.parentId, node);
+    for (const list of childrenByParent.values()) list.sort(compareNodes);
+    const preorder = new Map<string, number>();
+    const visit = (node: SourceNode): void => {
+        preorder.set(node.id, preorder.size);
+        for (const child of childrenByParent.get(node.id) ?? []) visit(child);
+    };
+    for (const root of childrenByParent.get(null) ?? []) visit(root);
+    return { source, byId, childrenByParent, preorder };
 }
 
-function addToBucket<K, V>(map: Map<K, V[]>, key: K, value: V): void {
-    const bucket = map.get(key);
-    if (bucket) bucket.push(value);
-    else map.set(key, [value]);
+async function loadDualSources(domainId: string, actor: ProblemAclUser): Promise<DualValidatedSources> {
+    const mindmap = (global.Hydro?.model as {
+        mindmap?: { listTeachKnowledgeSources?: unknown };
+    } | undefined)?.mindmap;
+    const list = mindmap?.listTeachKnowledgeSources;
+    if (typeof list !== 'function') throw new TypeError(UNREGISTERED);
+    const raw: unknown = await list({ domainId, actor });
+    if (!isRecord(raw) || !Array.isArray(raw.publicMaps) || !Array.isArray(raw.myMaps)) {
+        throw new TypeError('krypton-mindmap listTeachKnowledgeSources returned an invalid payload');
+    }
+    const publicMaps = raw.publicMaps.map((entry) => validateMapSource(readPublicSource(entry)));
+    const myMaps = raw.myMaps
+        .map((entry) => readTeacherSource(entry))
+        .filter((src) => src.domainId === domainId && src.ownerUid === actor._id)
+        .map((src) => validateMapSource(src));
+
+    const publicNodeIdSet = new Set<string>();
+    for (const entry of publicMaps) {
+        for (const nodeId of entry.byId.keys()) publicNodeIdSet.add(nodeId);
+    }
+    return { publicMaps, myMaps, publicNodeIdSet };
 }
 
-function buildGlobalTreeIndex(validated: readonly ValidatedSource[]): GlobalTreeIndex {
-    const courses: TreeCourse[] = [];
-    const nodeLookup = new Map<string, GlobalNodeTarget[]>();
-    const pinsByDoc = new Map<number, GlobalPinTarget[]>();
-    const allPinned = new Set<number>();
-    const mapIdSet = new Set<string>();
+function virtualAccountService(): VirtualAccountService | undefined {
+    return (global.Hydro?.model as { virtualAccount?: VirtualAccountService } | undefined)?.virtualAccount;
+}
 
-    for (let courseIndex = 0; courseIndex < validated.length; courseIndex += 1) {
-        const { source } = validated[courseIndex];
-        mapIdSet.add(source.mapId);
-        addToBucket(nodeLookup, source.rootNodeId, { courseIndex, mapId: source.mapId, node: null });
-        for (const docId of source.pinnedDocIds) {
-            allPinned.add(docId);
-            addToBucket(pinsByDoc, docId, { courseIndex, node: null });
-        }
-        const byParent = new Map<string | null, SourceNode[]>();
-        for (const node of source.nodes) addToBucket(byParent, node.parentId, node);
-        for (const list of byParent.values()) list.sort(compareNodes);
+function normalizeVirtualOwnerSummary(raw: unknown): TeachVirtualOwnerSummary | null {
+    if (!isRecord(raw)) return null;
+    if (typeof raw.uid !== 'number' || !Number.isSafeInteger(raw.uid) || raw.uid <= 0) return null;
+    if (typeof raw.uname !== 'string' || !raw.uname) return null;
+    if (typeof raw.active !== 'boolean') return null;
+    return {
+        uid: raw.uid,
+        uname: raw.uname,
+        bio: typeof raw.bio === 'string' ? raw.bio : '',
+        active: raw.active,
+    };
+}
 
+async function resolveVirtualOwnersByUids(uids: readonly number[]): Promise<Map<number, TeachVirtualOwnerSummary>> {
+    const unique = [...new Set(uids.filter((uid) => Number.isSafeInteger(uid) && uid > 0))];
+    const out = new Map<number, TeachVirtualOwnerSummary>();
+    if (!unique.length) return out;
+    const service = virtualAccountService();
+    if (typeof service?.getVirtualAccountsByUids !== 'function') return out;
+    const loaded = await service.getVirtualAccountsByUids(unique);
+    if (!(loaded instanceof Map)) return out;
+    for (const [uid, value] of loaded.entries()) {
+        const normalized = normalizeVirtualOwnerSummary(value);
+        if (normalized) out.set(uid, normalized);
+    }
+    return out;
+}
+
+async function listCatalogVirtualAccounts(): Promise<TeachVirtualOwnerSummary[]> {
+    const service = virtualAccountService();
+    if (typeof service?.listVirtualAccounts !== 'function') return [];
+    const listed = await service.listVirtualAccounts({ includeInactive: true });
+    if (!Array.isArray(listed)) return [];
+    const out: TeachVirtualOwnerSummary[] = [];
+    for (const item of listed) {
+        const normalized = normalizeVirtualOwnerSummary(item);
+        if (normalized) out.push(normalized);
+    }
+    return out;
+}
+
+/**
+ * Validate `?virtualOwnerUid=` filter (Q10 / Plan §4.3):
+ * Must parse as a positive integer AND exist as a real virtual account (`isVirtual: true`,
+ * active or inactive for history). Regular teacher UIDs are strictly rejected so teachers
+ * cannot probe another real teacher's private bank via `virtualOwnerUid`.
+ */
+async function parseAndValidateVirtualOwnerUid(value: unknown): Promise<number | null> {
+    if (value === undefined || value === null || value === '' || value === 'all') return null;
+    const service = virtualAccountService();
+    let uid: number | null;
+    if (typeof service?.parseVirtualAccountUid === 'function') {
+        uid = service.parseVirtualAccountUid(value, 'virtualOwnerUid');
+    } else if (typeof value === 'string' && /^[1-9]\d*$/.test(value.trim())) {
+        uid = Number(value.trim());
+    } else if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+        uid = value;
+    } else {
+        invalid('virtualOwnerUid', localizedErrorText`虚拟账号 UID 无效。`);
+    }
+    if (uid === null) return null;
+    if (typeof service?.getVirtualAccountByUid !== 'function') {
+        invalid('virtualOwnerUid', localizedErrorText`虚拟账号服务不可用。`);
+    }
+    const existing = await service.getVirtualAccountByUid(uid);
+    if (!existing) {
+        invalid('virtualOwnerUid', localizedErrorText`虚拟账号不存在。`);
+    }
+    return uid;
+}
+
+function buildDualTreeIndex(dual: DualValidatedSources): DualTreeIndex {
+    const publicMaps: PublicTreeMap[] = [];
+    const myMaps: TeacherTreeMap[] = [];
+    const publicNodeLookup = new Map<string, Array<{ mapIndex: number; node: TreeNode | null }>>();
+    const publicNodeIdSet = new Set<string>();
+    const teacherPointersByDoc = new Map<number, Array<{ mapIndex: number; node: TreeNode | null }>>();
+    const allTeacherPointers = new Set<number>();
+
+    for (let mapIndex = 0; mapIndex < dual.publicMaps.length; mapIndex += 1) {
+        const validated = dual.publicMaps[mapIndex];
+        const { childrenByParent } = validated;
         let preorder = 0;
         const build = (node: SourceNode, parent: TreeNode | null): TreeNode => {
             const built: TreeNode = { id: node.id, title: node.title, preorder, parent, children: [] };
             preorder += 1;
-            addToBucket(nodeLookup, node.id, { courseIndex, mapId: source.mapId, node: built });
-            for (const docId of node.pinnedDocIds) {
-                allPinned.add(docId);
-                addToBucket(pinsByDoc, docId, { courseIndex, node: built });
-            }
-            const children = byParent.get(node.id);
-            if (children) built.children = children.map((child) => build(child, built));
+            publicNodeIdSet.add(node.id);
+            addToBucket(publicNodeLookup, node.id, { mapIndex, node: built });
+            built.children = (childrenByParent.get(node.id) ?? []).map((child) => build(child, built));
             return built;
         };
-        const roots = (byParent.get(null) ?? []).map((node) => build(node, null));
-        courses.push({ source, roots, nodeCount: preorder });
+        const roots = (childrenByParent.get(null) ?? []).map((node) => build(node, null));
+        publicMaps.push({ validated, roots, nodeCount: preorder });
+    }
+
+    for (let mapIndex = 0; mapIndex < dual.myMaps.length; mapIndex += 1) {
+        const validated = dual.myMaps[mapIndex];
+        const { source, childrenByParent } = validated;
+        for (const docId of source.rootProblemDocIds) {
+            allTeacherPointers.add(docId);
+            addToBucket(teacherPointersByDoc, docId, { mapIndex, node: null });
+        }
+        let preorder = 0;
+        const build = (node: SourceNode, parent: TreeNode | null): TreeNode => {
+            const built: TreeNode = { id: node.id, title: node.title, preorder, parent, children: [] };
+            preorder += 1;
+            for (const docId of node.problemDocIds) {
+                allTeacherPointers.add(docId);
+                addToBucket(teacherPointersByDoc, docId, { mapIndex, node: built });
+            }
+            built.children = (childrenByParent.get(node.id) ?? []).map((child) => build(child, built));
+            return built;
+        };
+        const roots = (childrenByParent.get(null) ?? []).map((node) => build(node, null));
+        myMaps.push({ validated, roots, nodeCount: preorder });
     }
 
     return {
-        courses,
-        nodeLookup,
-        pinsByDoc,
-        allPinnedDocIds: [...allPinned],
-        mapOids: [...mapIdSet].map((id) => new ObjectId(id)),
+        publicMaps,
+        myMaps,
+        publicNodeLookup,
+        publicNodeOids: [...publicNodeIdSet].map((id) => new ObjectId(id)),
+        teacherPointersByDoc,
+        allTeacherPointerDocIds: [...allTeacherPointers],
     };
 }
 
-function computePreorder(entry: ValidatedSource): Map<string, number> {
-    const byParent = new Map<string | null, SourceNode[]>();
-    for (const node of entry.source.nodes) addToBucket(byParent, node.parentId, node);
-    for (const list of byParent.values()) list.sort(compareNodes);
-    const preorder = new Map<string, number>();
-    const visit = (node: SourceNode): void => {
-        preorder.set(node.id, preorder.size);
-        for (const child of byParent.get(node.id) ?? []) visit(child);
-    };
-    for (const root of byParent.get(null) ?? []) visit(root);
-    return preorder;
+function renderTreeNodes(nodes: readonly TreeNode[], counts: Int32Array): TeachKnowledgeNode[] {
+    return nodes.map((node) => ({
+        id: node.id,
+        title: node.title,
+        count: counts[node.preorder] ?? 0,
+        children: renderTreeNodes(node.children, counts),
+    }));
 }
 
 function pathOfNode(nodeId: string, byId: ReadonlyMap<string, SourceNode>): string[] {
@@ -485,87 +628,114 @@ function pathOfNode(nodeId: string, byId: ReadonlyMap<string, SourceNode>): stri
     return path;
 }
 
-function hexOf(value: ObjectId | null | undefined): string | null {
-    if (value == null) return null;
-    return value.toHexString();
+function earliestNodePath(matchedIds: ReadonlySet<string>, entry: ValidatedMap<PublicSource | TeacherSource>): string[] {
+    let bestId: string | null = null;
+    let bestOrder = Number.POSITIVE_INFINITY;
+    for (const id of matchedIds) {
+        const order = entry.preorder.get(id) ?? Number.POSITIVE_INFINITY;
+        if (order < bestOrder) {
+            bestOrder = order;
+            bestId = id;
+        }
+    }
+    return bestId ? pathOfNode(bestId, entry.byId) : [];
 }
 
-function resolvePlacements(docs: readonly ProblemDoc[], validated: readonly ValidatedSource[]): Map<number, Placement> {
-    const placements = new Map<number, Placement>();
-    if (!docs.length || !validated.length) return placements;
+function resolvePlacements(
+    docs: readonly ProblemDoc[],
+    dual: DualValidatedSources,
+    preferred: { source: 'public' | 'teacher'; mapId: string } | null = null,
+): Map<number, ResolvedPlacement> {
+    const placements = new Map<number, ResolvedPlacement>();
+    if (!docs.length) return placements;
 
-    const hits = docs.map((doc) => {
-        const nodeIds: string[] = [];
-        for (const id of doc.knowledgeNodeIds ?? []) nodeIds.push(id.toHexString());
-        for (const id of doc.managedAuthoring?.selectedMindmapNodeIds ?? []) nodeIds.push(id.toHexString());
-        return { docId: readDocId(doc), mapId: hexOf(doc.knowledgeMapId), nodeIds };
-    });
+    const docIds = new Set(docs.map((doc) => readDocId(doc)));
+    const teacherMatchesByMap = new Map<string, Map<number, { matchedRoot: boolean; matchedNodes: Set<string> }>>();
+    for (const entry of dual.myMaps) {
+        const perDoc = new Map<number, { matchedRoot: boolean; matchedNodes: Set<string> }>();
+        const ensure = (docId: number) => {
+            let slot = perDoc.get(docId);
+            if (!slot) {
+                slot = { matchedRoot: false, matchedNodes: new Set<string>() };
+                perDoc.set(docId, slot);
+            }
+            return slot;
+        };
+        for (const docId of entry.source.rootProblemDocIds) {
+            if (docIds.has(docId)) ensure(docId).matchedRoot = true;
+        }
+        for (const node of entry.source.nodes) {
+            for (const docId of node.problemDocIds) {
+                if (docIds.has(docId)) ensure(docId).matchedNodes.add(node.id);
+            }
+        }
+        teacherMatchesByMap.set(entry.source.mapId, perDoc);
+    }
 
-    let unresolved = hits;
-    for (const entry of validated) {
-        if (!unresolved.length) break;
-        const { source, byId } = entry;
-        const unresolvedDocIds = new Set(unresolved.map((hit) => hit.docId));
-        const pinnedNodesByDoc = new Map<number, string[]>();
-        const pinnedRootDocs = new Set<number>();
-        for (const pin of source.pinnedDocIds) {
-            if (unresolvedDocIds.has(pin)) pinnedRootDocs.add(pin);
+    for (const doc of docs) {
+        const docId = readDocId(doc);
+        const docNodeIds: string[] = [];
+        for (const oid of doc.knowledgeNodeIds ?? []) docNodeIds.push(oid.toHexString());
+        for (const oid of doc.managedAuthoring?.selectedMindmapNodeIds ?? []) docNodeIds.push(oid.toHexString());
+
+        const publicPlacements: TeachBankPlacement[] = [];
+        for (const entry of dual.publicMaps) {
+            let matchedRoot = false;
+            const matchedNodes = new Set<string>();
+            for (const id of docNodeIds) {
+                if (id === entry.source.rootNodeId) matchedRoot = true;
+                else if (entry.byId.has(id)) matchedNodes.add(id);
+            }
+            if (!matchedRoot && matchedNodes.size === 0) continue;
+            publicPlacements.push({
+                source: 'public',
+                mapId: entry.source.mapId,
+                mapTitle: entry.source.title,
+                nodePath: matchedNodes.size > 0 ? earliestNodePath(matchedNodes, entry) : [],
+            });
         }
-        for (const node of source.nodes) {
-            for (const pin of node.pinnedDocIds) {
-                if (unresolvedDocIds.has(pin)) addToBucket(pinnedNodesByDoc, pin, node.id);
+
+        let primaryMapId: string | null = null;
+        let primaryNodePath: string[] = [];
+
+        if (preferred?.source === 'teacher') {
+            const entry = dual.myMaps.find((m) => m.source.mapId === preferred.mapId);
+            const hit = entry ? teacherMatchesByMap.get(entry.source.mapId)?.get(docId) : undefined;
+            if (entry && hit && (hit.matchedRoot || hit.matchedNodes.size > 0)) {
+                primaryMapId = entry.source.mapId;
+                primaryNodePath = hit.matchedNodes.size > 0 ? earliestNodePath(hit.matchedNodes, entry) : [];
+            }
+        } else if (preferred?.source === 'public') {
+            const hit = publicPlacements.find((p) => p.mapId === preferred.mapId);
+            if (hit) {
+                primaryMapId = hit.mapId;
+                primaryNodePath = [...hit.nodePath];
             }
         }
 
-        let preorder: Map<string, number> | null = null;
-        const nextUnresolved: typeof hits = [];
-        for (const hit of unresolved) {
-            let matchedRoot = pinnedRootDocs.has(hit.docId);
-            const matchedNodes = new Set<string>(pinnedNodesByDoc.get(hit.docId));
-            if (hit.mapId === source.mapId) {
-                for (const id of hit.nodeIds) {
-                    if (id === source.rootNodeId) matchedRoot = true;
-                    else if (byId.has(id)) matchedNodes.add(id);
-                }
-            }
-            if (!matchedRoot && matchedNodes.size === 0) {
-                nextUnresolved.push(hit);
-                continue;
-            }
-            if (matchedNodes.size === 0) {
-                placements.set(hit.docId, { courseId: source.courseId, nodePath: [] });
-                continue;
-            }
-            if (matchedNodes.size === 1) {
-                const [onlyId] = matchedNodes;
-                placements.set(hit.docId, { courseId: source.courseId, nodePath: pathOfNode(onlyId, byId) });
-                continue;
-            }
-            preorder ??= computePreorder(entry);
-            let bestId: string | null = null;
-            let bestOrder = Number.POSITIVE_INFINITY;
-            for (const id of matchedNodes) {
-                const order = preorder.get(id) ?? Number.POSITIVE_INFINITY;
-                if (order < bestOrder) {
-                    bestOrder = order;
-                    bestId = id;
-                }
-            }
-            placements.set(hit.docId, { courseId: source.courseId, nodePath: bestId ? pathOfNode(bestId, byId) : [] });
+        if (primaryMapId === null && publicPlacements.length > 0) {
+            primaryMapId = publicPlacements[0].mapId;
+            primaryNodePath = [...publicPlacements[0].nodePath];
         }
-        unresolved = nextUnresolved;
+
+        if (primaryMapId === null) {
+            for (const entry of dual.myMaps) {
+                const hit = teacherMatchesByMap.get(entry.source.mapId)?.get(docId);
+                if (!hit || (!hit.matchedRoot && hit.matchedNodes.size === 0)) continue;
+                primaryMapId = entry.source.mapId;
+                primaryNodePath = hit.matchedNodes.size > 0 ? earliestNodePath(hit.matchedNodes, entry) : [];
+                break;
+            }
+        }
+
+        placements.set(docId, {
+            mapId: primaryMapId,
+            nodePath: primaryNodePath,
+            publicPlacements,
+        });
     }
 
     return placements;
-}
-
-function renderTreeNodes(nodes: readonly TreeNode[], counts: Int32Array): TeachKnowledgeNode[] {
-    return nodes.map((node) => ({
-        id: node.id,
-        title: node.title,
-        count: counts[node.preorder] ?? 0,
-        children: renderTreeNodes(node.children, counts),
-    }));
 }
 
 function kindFilter(type: TeachType, selected: ProblemKind | 'all'): Filter<ProblemDoc> {
@@ -635,12 +805,24 @@ function parseSource(value: unknown): BankSource {
     return value as BankSource;
 }
 
-function parseIdOrAll(value: unknown, field: 'course' | 'node'): string {
+function parseKnowledgeSource(rawSource: unknown, rawTreeScope: unknown): TeachKnowledgeSourceTrack {
+    const candidate = rawSource !== undefined && rawSource !== null && rawSource !== '' ? rawSource : rawTreeScope;
+    if (candidate === undefined || candidate === null || candidate === '') return 'all';
+    if (candidate === 'mine') return 'teacher';
+    if (typeof candidate !== 'string' || !(KNOWLEDGE_SOURCES as readonly string[]).includes(candidate)) {
+        invalid('knowledgeSource', localizedErrorText`知识导图来源筛选无效。`);
+    }
+    return candidate as TeachKnowledgeSourceTrack;
+}
+
+function parseIdOrAll(value: unknown, field: 'knowledgeMapId' | 'knowledgeNodeId'): string {
     if (value === undefined || value === null || value === '') return 'all';
     if (typeof value !== 'string') {
-        invalid(field, field === 'course' ? localizedErrorText`课程筛选无效。` : localizedErrorText`知识点筛选无效。`);
+        invalid(field, field === 'knowledgeMapId' ? localizedErrorText`导图筛选无效。` : localizedErrorText`知识点筛选无效。`);
     }
-    return value;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === 'all') return 'all';
+    return trimmed.toLowerCase();
 }
 
 function parseQueryText(value: unknown): string {
@@ -669,73 +851,163 @@ function teachType(value: unknown): TeachType {
     return value;
 }
 
-function parseBankQuery(args: Record<string, unknown>): BankQuery {
+async function parseBankQuery(args: Record<string, unknown>): Promise<BankQuery> {
     const type = teachType(args.type);
+    const rawMap = args.knowledgeMapId ?? args.mapId ?? args.course;
+    const rawNode = args.knowledgeNodeId ?? args.nodeId ?? args.node;
     return {
         type,
-        course: parseIdOrAll(args.course, 'course'),
-        node: parseIdOrAll(args.node, 'node'),
+        knowledgeSource: parseKnowledgeSource(args.knowledgeSource, args.treeScope),
+        knowledgeMapId: parseIdOrAll(rawMap, 'knowledgeMapId'),
+        knowledgeNodeId: parseIdOrAll(rawNode, 'knowledgeNodeId'),
         source: parseSource(args.source),
         kind: parseKind(type, args.kind),
         difficulty: parseDifficulty(args.difficulty),
         q: parseQueryText(args.q),
         exclude: parseExclude(args.exclude),
         page: parsePage(args.page),
-        virtualAttributionId: parseVirtualAttributionFilter(args.virtualAttributionId),
+        virtualOwnerUid: await parseAndValidateVirtualOwnerUid(args.virtualOwnerUid),
     };
 }
 
-function findCourse(sources: readonly ValidatedSource[], courseId: string): ValidatedSource {
-    const wanted = courseId.toLowerCase();
-    const found = sources.find((entry) => entry.source.courseId === wanted);
-    if (!found) invalid('course', localizedErrorText`课程不存在。`);
-    return found;
-}
-
-function courseScope(entry: ValidatedSource, nodeId: string): { ids: string[]; pins: number[] } {
-    const { source, byId } = entry;
-    if (nodeId === 'all' || nodeId.toLowerCase() === source.rootNodeId) {
-        const pins = new Set<number>(source.pinnedDocIds);
-        for (const node of source.nodes) {
-            for (const pin of node.pinnedDocIds) pins.add(pin);
-        }
-        return { ids: [source.rootNodeId, ...byId.keys()], pins: [...pins] };
+function collectSubtreeIds(entry: ValidatedMap<PublicSource | TeacherSource>, nodeId: string): string[] {
+    if (nodeId === 'all' || nodeId === entry.source.rootNodeId) {
+        return [...entry.byId.keys()];
     }
-    const target = byId.get(nodeId.toLowerCase());
-    if (!target) invalid('node', localizedErrorText`知识点不存在。`);
-    const childrenByParent = new Map<string, SourceNode[]>();
-    for (const node of source.nodes) {
-        if (node.parentId !== null) addToBucket(childrenByParent, node.parentId, node);
-    }
+    const target = entry.byId.get(nodeId);
+    if (!target) invalid('knowledgeNodeId', localizedErrorText`知识点不存在。`);
     const ids: string[] = [];
-    const pins = new Set<number>();
-    const stack: SourceNode[] = [target];
-    while (stack.length > 0) {
-        const current = stack.pop();
-        if (!current) break;
-        ids.push(current.id);
-        for (const pin of current.pinnedDocIds) pins.add(pin);
-        for (const child of childrenByParent.get(current.id) ?? []) stack.push(child);
-    }
-    return { ids, pins: [...pins] };
-}
-
-function courseMembershipFilter(entry: ValidatedSource, nodeId: string): Filter<ProblemDoc> {
-    const scope = courseScope(entry, nodeId);
-    const objectIds = scope.ids.map((id) => new ObjectId(id));
-    const selected: Filter<ProblemDoc> = {
-        knowledgeMapId: new ObjectId(entry.source.mapId),
-        $or: [
-            { knowledgeNodeIds: { $in: objectIds } },
-            { 'managedAuthoring.selectedMindmapNodeIds': { $in: objectIds } },
-        ],
+    const walk = (node: SourceNode): void => {
+        ids.push(node.id);
+        for (const child of entry.childrenByParent.get(node.id) ?? []) walk(child);
     };
-    return scope.pins.length ? { $or: [selected, { docId: { $in: scope.pins } }] } : selected;
+    walk(target);
+    return ids;
 }
 
-function listFilter(actor: ProblemAclUser, query: BankQuery, course: ValidatedSource | null): Filter<ProblemDoc> {
+function collectOrderedTeacherPointerDocIds(entry: ValidatedMap<TeacherSource>, nodeId: string): number[] {
+    const ordered: number[] = [];
+    const seen = new Set<number>();
+    const append = (docIds: readonly number[]) => {
+        for (const docId of docIds) {
+            if (seen.has(docId)) continue;
+            seen.add(docId);
+            ordered.push(docId);
+        }
+    };
+    const walk = (node: SourceNode): void => {
+        append(node.problemDocIds);
+        for (const child of entry.childrenByParent.get(node.id) ?? []) walk(child);
+    };
+    if (nodeId === 'all' || nodeId === entry.source.rootNodeId) {
+        append(entry.source.rootProblemDocIds);
+        for (const root of entry.childrenByParent.get(null) ?? []) walk(root);
+        return ordered;
+    }
+    const target = entry.byId.get(nodeId);
+    if (!target) invalid('knowledgeNodeId', localizedErrorText`知识点不存在。`);
+    walk(target);
+    return ordered;
+}
+
+type ResolvedKnowledgeScope =
+    | { kind: 'none' }
+    | { kind: 'public'; nodeOids: ObjectId[]; preferredMapId: string | null }
+    | { kind: 'teacher'; pointerDocIds: number[]; preferredMapId: string | null };
+
+function resolveKnowledgeScope(dual: DualValidatedSources, query: BankQuery): ResolvedKnowledgeScope {
+    const { knowledgeSource, knowledgeMapId, knowledgeNodeId } = query;
+
+    if (knowledgeSource === 'public') {
+        if (knowledgeMapId !== 'all') {
+            const found = dual.publicMaps.find((m) => m.source.mapId === knowledgeMapId);
+            if (!found) invalid('knowledgeMapId', localizedErrorText`公共导图不存在。`);
+            const ids = collectSubtreeIds(found, knowledgeNodeId);
+            return { kind: 'public', nodeOids: ids.map((id) => new ObjectId(id)), preferredMapId: found.source.mapId };
+        }
+        if (knowledgeNodeId !== 'all') {
+            const found = dual.publicMaps.find((m) => m.source.rootNodeId === knowledgeNodeId || m.byId.has(knowledgeNodeId));
+            if (!found) invalid('knowledgeNodeId', localizedErrorText`知识点不存在。`);
+            const ids = collectSubtreeIds(found, knowledgeNodeId);
+            return { kind: 'public', nodeOids: ids.map((id) => new ObjectId(id)), preferredMapId: found.source.mapId };
+        }
+        const allIds: ObjectId[] = [];
+        for (const m of dual.publicMaps) {
+            for (const id of m.byId.keys()) allIds.push(new ObjectId(id));
+        }
+        return { kind: 'public', nodeOids: allIds, preferredMapId: null };
+    }
+
+    if (knowledgeSource === 'teacher') {
+        if (knowledgeMapId !== 'all') {
+            const found = dual.myMaps.find((m) => m.source.mapId === knowledgeMapId);
+            if (!found) invalid('knowledgeMapId', localizedErrorText`教师导图不存在。`);
+            return {
+                kind: 'teacher',
+                pointerDocIds: collectOrderedTeacherPointerDocIds(found, knowledgeNodeId),
+                preferredMapId: found.source.mapId,
+            };
+        }
+        if (knowledgeNodeId !== 'all') {
+            const found = dual.myMaps.find((m) => m.source.rootNodeId === knowledgeNodeId || m.byId.has(knowledgeNodeId));
+            if (!found) invalid('knowledgeNodeId', localizedErrorText`知识点不存在。`);
+            return {
+                kind: 'teacher',
+                pointerDocIds: collectOrderedTeacherPointerDocIds(found, knowledgeNodeId),
+                preferredMapId: found.source.mapId,
+            };
+        }
+        const ordered: number[] = [];
+        const seen = new Set<number>();
+        for (const m of dual.myMaps) {
+            for (const docId of collectOrderedTeacherPointerDocIds(m, 'all')) {
+                if (seen.has(docId)) continue;
+                seen.add(docId);
+                ordered.push(docId);
+            }
+        }
+        return { kind: 'teacher', pointerDocIds: ordered, preferredMapId: null };
+    }
+
+    // knowledgeSource === 'all'
+    if (knowledgeMapId !== 'all') {
+        const pub = dual.publicMaps.find((m) => m.source.mapId === knowledgeMapId);
+        if (pub) {
+            const ids = collectSubtreeIds(pub, knowledgeNodeId);
+            return { kind: 'public', nodeOids: ids.map((id) => new ObjectId(id)), preferredMapId: pub.source.mapId };
+        }
+        const mine = dual.myMaps.find((m) => m.source.mapId === knowledgeMapId);
+        if (mine) {
+            return {
+                kind: 'teacher',
+                pointerDocIds: collectOrderedTeacherPointerDocIds(mine, knowledgeNodeId),
+                preferredMapId: mine.source.mapId,
+            };
+        }
+        invalid('knowledgeMapId', localizedErrorText`导图不存在。`);
+    }
+    if (knowledgeNodeId !== 'all') {
+        const pub = dual.publicMaps.find((m) => m.source.rootNodeId === knowledgeNodeId || m.byId.has(knowledgeNodeId));
+        if (pub) {
+            const ids = collectSubtreeIds(pub, knowledgeNodeId);
+            return { kind: 'public', nodeOids: ids.map((id) => new ObjectId(id)), preferredMapId: pub.source.mapId };
+        }
+        const mine = dual.myMaps.find((m) => m.source.rootNodeId === knowledgeNodeId || m.byId.has(knowledgeNodeId));
+        if (mine) {
+            return {
+                kind: 'teacher',
+                pointerDocIds: collectOrderedTeacherPointerDocIds(mine, knowledgeNodeId),
+                preferredMapId: mine.source.mapId,
+            };
+        }
+        invalid('knowledgeNodeId', localizedErrorText`知识点不存在。`);
+    }
+    return { kind: 'none' };
+}
+
+function commonListFilter(actor: ProblemAclUser, query: BankQuery): Filter<ProblemDoc> {
+    // Security-first: ACL scope ALWAYS precedes every business filter (including virtualOwnerUid).
     let filter = baseFilter(actor, query.type, query.kind);
-    if (course) filter = withAnd(filter, courseMembershipFilter(course, query.node));
     if (query.source === 'mine') filter = withAnd(filter, { owner: actor._id });
     else if (query.source === 'school') {
         filter = withAnd(filter, {
@@ -744,8 +1016,6 @@ function listFilter(actor: ProblemAclUser, query: BankQuery, course: ValidatedSo
         });
     }
     if (query.difficulty !== 'all') {
-        // Missing difficulty is the legacy unset value and matches difficulty 0.
-        // `$in: [0, undefined]` is dropped by the Mongo driver, so test the field directly.
         filter = withAnd(
             filter,
             query.difficulty === 0 ? { $or: [{ difficulty: 0 }, { difficulty: { $exists: false } }] } : { difficulty: query.difficulty },
@@ -753,7 +1023,7 @@ function listFilter(actor: ProblemAclUser, query: BankQuery, course: ValidatedSo
     }
     if (query.q) filter = withAnd(filter, textFilter(query.q));
     if (query.exclude.length) filter = withAnd(filter, { docId: { $nin: query.exclude } });
-    if (query.virtualAttributionId) filter = withAnd(filter, { virtualAttributionId: query.virtualAttributionId });
+    if (query.virtualOwnerUid !== null) filter = withAnd(filter, { owner: query.virtualOwnerUid });
     return filter;
 }
 
@@ -796,9 +1066,10 @@ function readText(value: unknown, field: string, fallback: string | null): strin
 async function judgedRawMaxOf(doc: ProblemDoc, kind: ProblemKind): Promise<number | null> {
     if (kind !== 'programming' && kind !== 'function' && kind !== 'program_fill') return null;
     try {
-        const parsed = typeof doc.config === 'object' && doc.config !== null && !Array.isArray(doc.config) && 'maxScore' in doc.config
-            ? doc.config
-            : await parseConfig((doc.config ?? {}) as string | Record<string, any>, []);
+        const parsed =
+            typeof doc.config === 'object' && doc.config !== null && !Array.isArray(doc.config) && 'maxScore' in doc.config
+                ? doc.config
+                : await parseConfig((doc.config ?? {}) as string | Record<string, any>, []);
         const fact = setProblemFact({ problemKind: doc.problemKind, config: parsed });
         if (!fact.judged) return null;
         return judgePointMaximum(fact.kind, parsed);
@@ -810,16 +1081,18 @@ async function judgedRawMaxOf(doc: ProblemDoc, kind: ProblemKind): Promise<numbe
 async function itemOf(
     doc: ProblemDoc,
     actor: ProblemAclUser,
-    placements: ReadonlyMap<number, Placement>,
+    placements: ReadonlyMap<number, ResolvedPlacement>,
     names: ReadonlyMap<number, string>,
-    attributions: ReadonlyMap<string, TeachVirtualAttribution>,
+    virtualOwners: ReadonlyMap<number, TeachVirtualOwnerSummary>,
+    publicNodeIdSet: ReadonlySet<string>,
 ): Promise<TeachBankItem> {
     const docId = readDocId(doc);
     const owner = readOwner(doc);
-    const place = placements.get(docId) ?? { courseId: null, nodePath: [] };
+    const place = placements.get(docId) ?? { mapId: null, nodePath: [], publicPlacements: [] };
     const kind = effectiveProblemKind(doc);
-    const attrHex = hexOf(doc.virtualAttributionId);
-    const attr = attrHex ? attributions.get(attrHex) : undefined;
+    const virtualOwner = virtualOwners.get(owner);
+    const resolvedKnowledgeNodeIds = resolveProblemKnowledgeNodeIds(doc, `problem ${docId}`);
+    const hasPublishedPublicNode = resolvedKnowledgeNodeIds.some((id) => publicNodeIdSet.has(id));
     return {
         docId,
         pid: readText(doc.pid, 'pid', String(doc.docId)),
@@ -832,12 +1105,15 @@ async function itemOf(
         hidden: doc.hidden === true,
         mine: owner === actor._id,
         schoolShared: readProblemSchoolBank(doc.schoolBank) !== null,
-        ownerName: names.get(owner) ?? '',
-        courseId: place.courseId,
+        hasPublishedPublicNode,
+        ownerUid: owner,
+        ownerName: names.get(owner) || virtualOwner?.uname || '',
+        ...(virtualOwner ? { virtualOwnerUid: owner, virtualOwner } : {}),
+        mapId: place.mapId,
+        courseId: place.mapId,
         nodePath: [...place.nodePath],
+        publicPlacements: place.publicPlacements.map((p) => ({ ...p, nodePath: [...p.nodePath] })),
         rawMax: await judgedRawMaxOf(doc, kind),
-        ...(attrHex ? { virtualAttributionId: attrHex } : {}),
-        ...(attr ? { virtualAttribution: attr } : {}),
     };
 }
 
@@ -885,52 +1161,71 @@ function missingProblem(docId: number): never {
 function treeQueryFilter(
     actor: ProblemAclUser,
     type: TeachType,
-    index: GlobalTreeIndex,
-    filterAttrId: ObjectId | null = null,
+    index: DualTreeIndex,
+    filterVirtualOwnerUid: number | null,
 ): Filter<ProblemDoc> {
     let base = baseFilter(actor, type, 'all');
-    if (filterAttrId) base = withAnd(base, { virtualAttributionId: filterAttrId });
-    if (index.courses.length === 0) return withAnd(base, { docId: { $in: [] } });
-    const mapMatch = index.mapOids.length === 1 ? index.mapOids[0] : { $in: index.mapOids };
-    const linkedClauses: Filter<ProblemDoc>[] = [
-        { knowledgeMapId: mapMatch, knowledgeNodeIds: { $exists: true, $ne: [] } },
-        { knowledgeMapId: mapMatch, 'managedAuthoring.selectedMindmapNodeIds': { $exists: true, $ne: [] } },
-    ];
-    if (index.allPinnedDocIds.length > 0) {
-        linkedClauses.push({ docId: { $in: index.allPinnedDocIds } });
+    if (filterVirtualOwnerUid !== null) base = withAnd(base, { owner: filterVirtualOwnerUid });
+    const linkedClauses: Filter<ProblemDoc>[] = [];
+    if (index.publicNodeOids.length > 0) {
+        linkedClauses.push(
+            { knowledgeNodeIds: { $in: index.publicNodeOids } },
+            { 'managedAuthoring.selectedMindmapNodeIds': { $in: index.publicNodeOids } },
+        );
     }
-    return withAnd(base, { $or: linkedClauses });
+    if (index.allTeacherPointerDocIds.length > 0) {
+        linkedClauses.push({ docId: { $in: index.allTeacherPointerDocIds } });
+    }
+    if (!linkedClauses.length) return withAnd(base, { docId: { $in: [] } });
+    return withAnd(base, linkedClauses.length === 1 ? linkedClauses[0] : { $or: linkedClauses });
 }
 
-export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachKnowledgeTree> {
+export async function teachKnowledgeTree(
+    domainId: string,
+    actor: ProblemAclUser,
+    args: Record<string, unknown>,
+): Promise<TeachKnowledgeTree> {
     const type = teachType(args.type);
-    const filterAttrId = parseVirtualAttributionFilter(args.virtualAttributionId);
-    // Security-first: loadSources(actor) filters course visibility BEFORE virtualAttributionId filtering (A72/X10).
-    const allVisible = (await loadSources(actor)).map((source) => validateSource(source));
-    const filterHex = filterAttrId?.toHexString() ?? null;
-    const index = buildGlobalTreeIndex(allVisible);
-    const courseAttrIds = allVisible
-        .map((entry) => entry.source.virtualAttributionId)
-        .filter((id): id is string => Boolean(id));
-    const [docs, attributionMap, catalogAttributions] = await Promise.all([
-        problem.getMulti(domainId, treeQueryFilter(actor, type, index, filterAttrId), TREE_PROJECTION).toArray(),
-        resolveVirtualAttributions(courseAttrIds),
-        listTeachVirtualAttributions(),
+    const filterVirtualOwnerUid = await parseAndValidateVirtualOwnerUid(args.virtualOwnerUid);
+    const dual = await loadDualSources(domainId, actor);
+    const index = buildDualTreeIndex(dual);
+
+    const publicOwnerUids = dual.publicMaps
+        .map((m) => m.source.ownerUid)
+        .filter((uid): uid is number => typeof uid === 'number' && uid > 0);
+    const [docs, virtualOwners, virtualAccounts] = await Promise.all([
+        problem.getMulti(domainId, treeQueryFilter(actor, type, index, filterVirtualOwnerUid), TREE_PROJECTION).toArray(),
+        resolveVirtualOwnersByUids(publicOwnerUids),
+        listCatalogVirtualAccounts(),
     ]);
-    const courseCounts = new Int32Array(index.courses.length);
-    const courseSeen = new Int32Array(index.courses.length);
-    const nodeCounts = index.courses.map((course) => new Int32Array(course.nodeCount));
-    const nodeSeen = index.courses.map((course) => new Int32Array(course.nodeCount));
+
+    const pubMapCounts = new Int32Array(index.publicMaps.length);
+    const pubMapSeen = new Int32Array(index.publicMaps.length);
+    const pubNodeCounts = index.publicMaps.map((m) => new Int32Array(m.nodeCount));
+    const pubNodeSeen = index.publicMaps.map((m) => new Int32Array(m.nodeCount));
+
+    const myMapCounts = new Int32Array(index.myMaps.length);
+    const myMapSeen = new Int32Array(index.myMaps.length);
+    const myNodeCounts = index.myMaps.map((m) => new Int32Array(m.nodeCount));
+    const myNodeSeen = index.myMaps.map((m) => new Int32Array(m.nodeCount));
+
     const seenDocIds = new Set<number>();
     let stamp = 0;
 
-    const mark = (courseIndex: number, node: TreeNode | null): void => {
-        if (courseSeen[courseIndex] !== stamp) {
-            courseSeen[courseIndex] = stamp;
-            courseCounts[courseIndex] += 1;
+    const mark = (
+        mapCounts: Int32Array,
+        mapSeen: Int32Array,
+        nodeCounts: Int32Array[],
+        nodeSeen: Int32Array[],
+        mapIndex: number,
+        node: TreeNode | null,
+    ): void => {
+        if (mapSeen[mapIndex] !== stamp) {
+            mapSeen[mapIndex] = stamp;
+            mapCounts[mapIndex] += 1;
         }
-        const counts = nodeCounts[courseIndex];
-        const seen = nodeSeen[courseIndex];
+        const counts = nodeCounts[mapIndex];
+        const seen = nodeSeen[mapIndex];
         let current = node;
         while (current) {
             if (seen[current.preorder] === stamp) break;
@@ -946,56 +1241,65 @@ export async function teachKnowledgeTree(domainId: string, actor: ProblemAclUser
         seenDocIds.add(docId);
         stamp += 1;
 
-        const pins = index.pinsByDoc.get(docId);
-        if (pins) {
-            for (const target of pins) mark(target.courseIndex, target.node);
+        for (const oid of doc.knowledgeNodeIds ?? []) {
+            for (const target of index.publicNodeLookup.get(oid.toHexString()) ?? []) {
+                mark(pubMapCounts, pubMapSeen, pubNodeCounts, pubNodeSeen, target.mapIndex, target.node);
+            }
         }
-
-        const mapId = hexOf(doc.knowledgeMapId);
-        if (mapId !== null) {
-            const attached = doc.knowledgeNodeIds;
-            if (attached) {
-                for (const oid of attached) {
-                    const targets = index.nodeLookup.get(oid.toHexString());
-                    if (!targets) continue;
-                    for (const target of targets) {
-                        if (target.mapId === mapId) mark(target.courseIndex, target.node);
-                    }
-                }
+        for (const oid of doc.managedAuthoring?.selectedMindmapNodeIds ?? []) {
+            for (const target of index.publicNodeLookup.get(oid.toHexString()) ?? []) {
+                mark(pubMapCounts, pubMapSeen, pubNodeCounts, pubNodeSeen, target.mapIndex, target.node);
             }
-            const selected = doc.managedAuthoring?.selectedMindmapNodeIds;
-            if (selected) {
-                for (const oid of selected) {
-                    const targets = index.nodeLookup.get(oid.toHexString());
-                    if (!targets) continue;
-                    for (const target of targets) {
-                        if (target.mapId === mapId) mark(target.courseIndex, target.node);
-                    }
-                }
-            }
+        }
+        for (const target of index.teacherPointersByDoc.get(docId) ?? []) {
+            mark(myMapCounts, myMapSeen, myNodeCounts, myNodeSeen, target.mapIndex, target.node);
         }
     }
 
-    const visibleCourses: TeachKnowledgeCourse[] = [];
-    for (let courseIndex = 0; courseIndex < index.courses.length; courseIndex += 1) {
-        const course = index.courses[courseIndex];
-        const attrId = course.source.virtualAttributionId;
-        if (filterHex && attrId !== filterHex && courseCounts[courseIndex] === 0) continue;
-        const attr = attrId ? attributionMap.get(attrId) : undefined;
-        visibleCourses.push({
-            id: course.source.courseId,
-            title: course.source.title,
-            hidden: course.source.hidden,
-            total: courseCounts[courseIndex],
-            nodes: renderTreeNodes(course.roots, nodeCounts[courseIndex]),
-            ...(attrId ? { virtualAttributionId: attrId } : {}),
-            ...(attr ? { virtualAttribution: attr } : {}),
+    const publicMaps: TeachPublicKnowledgeMap[] = [];
+    for (let mapIndex = 0; mapIndex < index.publicMaps.length; mapIndex += 1) {
+        const entry = index.publicMaps[mapIndex];
+        const src = entry.validated.source;
+        const total = pubMapCounts[mapIndex];
+        if (filterVirtualOwnerUid !== null && src.ownerUid !== filterVirtualOwnerUid && total === 0) continue;
+        const virtualOwner = src.ownerUid !== null ? virtualOwners.get(src.ownerUid) : undefined;
+        publicMaps.push({
+            kind: 'public',
+            id: src.mapId,
+            mapId: src.mapId,
+            rootNodeId: src.rootNodeId,
+            title: src.title,
+            ...(src.description ? { description: src.description } : {}),
+            publicVisibility: src.publicVisibility,
+            ownerUid: src.ownerUid,
+            ...(virtualOwner ? { virtualOwner } : {}),
+            total,
+            nodes: renderTreeNodes(entry.roots, pubNodeCounts[mapIndex]),
         });
     }
 
+    const myMaps: TeachTeacherKnowledgeMap[] = index.myMaps.map((entry, mapIndex) => {
+        const src = entry.validated.source;
+        return {
+            kind: 'teacher',
+            id: src.mapId,
+            mapId: src.mapId,
+            rootNodeId: src.rootNodeId,
+            title: src.title,
+            ...(src.description ? { description: src.description } : {}),
+            domainId: src.domainId,
+            ownerUid: src.ownerUid,
+            sourcePublicMapId: src.sourcePublicMapId,
+            sourcePublicMapSyncedAt: src.sourcePublicMapSyncedAt,
+            total: myMapCounts[mapIndex],
+            nodes: renderTreeNodes(entry.roots, myNodeCounts[mapIndex]),
+        };
+    });
+
     return {
-        courses: visibleCourses,
-        ...(catalogAttributions.length ? { virtualAttributions: catalogAttributions } : {}),
+        publicMaps,
+        myMaps,
+        virtualAccounts,
     };
 }
 
@@ -1004,37 +1308,79 @@ function readTotal(value: unknown): number {
     return value;
 }
 
-async function bankPage(
-    query: BankQuery,
-    total: number,
-    pageDocs: ProblemDoc[],
-    actor: ProblemAclUser,
-    placements: ReadonlyMap<number, Placement>,
-    names: ReadonlyMap<number, string>,
-    attributions: ReadonlyMap<string, TeachVirtualAttribution>,
-): Promise<TeachBankPage> {
+export async function teachBankPage(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPage> {
+    const query = await parseBankQuery(args);
+    const dual = await loadDualSources(domainId, actor);
+    const scope = resolveKnowledgeScope(dual, query);
+    const base = commonListFilter(actor, query);
+    const skip = (query.page - 1) * PAGE_SIZE;
+
+    let pageDocs: ProblemDoc[];
+    let total: number;
+    let preferred: { source: 'public' | 'teacher'; mapId: string } | null = null;
+
+    if (scope.kind === 'teacher') {
+        if (scope.preferredMapId) preferred = { source: 'teacher', mapId: scope.preferredMapId };
+        if (!scope.pointerDocIds.length) {
+            return { items: [], page: query.page, pageCount: 1, total: 0 };
+        }
+        const orderIndex = new Map<number, number>();
+        scope.pointerDocIds.forEach((docId, idx) => orderIndex.set(docId, idx));
+        const filter = withAnd(base, { docId: { $in: scope.pointerDocIds } });
+        const matchedIdDocs = await problem.getMulti(domainId, filter, ['docId']).toArray();
+        const matchedDocIds = matchedIdDocs.map((doc) => readDocId(doc));
+        matchedDocIds.sort(
+            (left, right) =>
+                (orderIndex.get(left) ?? Number.POSITIVE_INFINITY) -
+                (orderIndex.get(right) ?? Number.POSITIVE_INFINITY),
+        );
+        total = matchedDocIds.length;
+        const pageDocIds = matchedDocIds.slice(skip, skip + PAGE_SIZE);
+        if (!pageDocIds.length) {
+            pageDocs = [];
+        } else {
+            const hydrated = await problem
+                .getMulti(domainId, withAnd(base, { docId: { $in: pageDocIds } }), LIST_PROJECTION)
+                .toArray();
+            hydrated.sort(
+                (left, right) =>
+                    (orderIndex.get(readDocId(left)) ?? Number.POSITIVE_INFINITY) -
+                    (orderIndex.get(readDocId(right)) ?? Number.POSITIVE_INFINITY),
+            );
+            pageDocs = hydrated;
+        }
+    } else {
+        let filter = base;
+        if (scope.kind === 'public') {
+            if (scope.preferredMapId) preferred = { source: 'public', mapId: scope.preferredMapId };
+            filter = scope.nodeOids.length
+                ? withAnd(base, {
+                      $or: [
+                          { knowledgeNodeIds: { $in: scope.nodeOids } },
+                          { 'managedAuthoring.selectedMindmapNodeIds': { $in: scope.nodeOids } },
+                      ],
+                  })
+                : withAnd(base, { docId: { $in: [] } });
+        }
+        const [docs, counted] = await Promise.all([
+            problem.getMulti(domainId, filter, LIST_PROJECTION).sort({ docId: -1 }).skip(skip).limit(PAGE_SIZE).toArray(),
+            problem.count(domainId, filter),
+        ]);
+        pageDocs = docs;
+        total = readTotal(counted);
+    }
+
+    const placements = resolvePlacements(pageDocs, dual, preferred);
+    const ownerUids = pageDocs.map((doc) => readOwner(doc));
+    const [names, virtualOwners] = await Promise.all([ownerNames(domainId, pageDocs), resolveVirtualOwnersByUids(ownerUids)]);
     return {
-        items: await Promise.all(pageDocs.map((doc) => itemOf(doc, actor, placements, names, attributions))),
+        items: await Promise.all(
+            pageDocs.map((doc) => itemOf(doc, actor, placements, names, virtualOwners, dual.publicNodeIdSet)),
+        ),
         page: query.page,
         pageCount: Math.max(1, Math.ceil(total / PAGE_SIZE)),
         total,
     };
-}
-
-export async function teachBankPage(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPage> {
-    const query = parseBankQuery(args);
-    const validated = (await loadSources(actor)).map((source) => validateSource(source));
-    const course = query.course === 'all' ? null : findCourse(validated, query.course);
-    const filter = listFilter(actor, query, course);
-    const skip = (query.page - 1) * PAGE_SIZE;
-    const [docs, total] = await Promise.all([
-        problem.getMulti(domainId, filter, LIST_PROJECTION).sort({ docId: -1 }).skip(skip).limit(PAGE_SIZE).toArray(),
-        problem.count(domainId, filter),
-    ]);
-    const placements = resolvePlacements(docs, validated);
-    const attrIds = docs.map((doc) => hexOf(doc.virtualAttributionId)).filter((id): id is string => id !== null);
-    const [names, attributions] = await Promise.all([ownerNames(domainId, docs), resolveVirtualAttributions(attrIds)]);
-    return bankPage(query, readTotal(total), docs, actor, placements, names, attributions);
 }
 
 export async function teachBankPreview(domainId: string, actor: ProblemAclUser, args: Record<string, unknown>): Promise<TeachBankPreview> {
@@ -1046,16 +1392,16 @@ export async function teachBankPreview(domainId: string, actor: ProblemAclUser, 
     if (!Number.isSafeInteger(docId) || docId < 1) missingProblem(0);
     const doc = await problem.getMulti(domainId, withAnd(baseFilter(actor, type, 'all'), { docId }), PREVIEW_PROJECTION).limit(1).next();
     if (!doc) missingProblem(docId);
-    const attrHex = hexOf(doc.virtualAttributionId);
-    const [validated, names, attributions] = await Promise.all([
-        loadSources(actor).then((list) => list.map((source) => validateSource(source))),
+    const owner = readOwner(doc);
+    const [dual, names, virtualOwners] = await Promise.all([
+        loadDualSources(domainId, actor),
         ownerNames(domainId, [doc]),
-        resolveVirtualAttributions(attrHex ? [attrHex] : []),
+        resolveVirtualOwnersByUids([owner]),
     ]);
-    const placements = resolvePlacements([doc], validated);
+    const placements = resolvePlacements([doc], dual, null);
     const kind = effectiveProblemKind(doc);
     return {
-        item: await itemOf(doc, actor, placements, names, attributions),
+        item: await itemOf(doc, actor, placements, names, virtualOwners, dual.publicNodeIdSet),
         content: readContent(doc),
         objective: objectiveOf(kind, doc.config),
         limits: limitsOf(doc.config),

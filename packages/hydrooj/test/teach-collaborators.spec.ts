@@ -329,13 +329,15 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         const originalLoad = Module._load;
         const sentMessages: Array<{ from: number; to: number; body: string }> = [];
         const oplogs: Array<{ type: string; payload: Record<string, unknown> }> = [];
-        const users: Record<number, { _id: number; uname: string }> = {
+        const virtualUid = 500;
+        const users: Record<number, { _id: number; uname: string; isVirtual?: boolean }> = {
             [ownerUid]: { _id: ownerUid, uname: 'owner' },
             [managerUid]: { _id: managerUid, uname: 'mgr' },
             [restrictedManagerUid]: { _id: restrictedManagerUid, uname: 'restricted' },
             [taUid]: { _id: taUid, uname: 'ta' },
             [verifierUid]: { _id: verifierUid, uname: 'verifier' },
             [viewerUid]: { _id: viewerUid, uname: 'viewer' },
+            [virtualUid]: { _id: virtualUid, uname: '算法课程组', isVirtual: true },
         };
         const contestDoc = {
             _id: contestId,
@@ -560,6 +562,21 @@ describe('teach.collaborators model, handler, anti-escalation, cascade & migrati
         };
         await subsetH.post(domainId, 'acm', contestId.toHexString());
         expect(await teachCollaborator.isActiveCollaborator(domainId, 30, contestId, viewerUid)).to.equal(true);
+
+        // 3a-2. Owner CANNOT add a virtual account as collaborator (and sends no message)
+        const msgCountBeforeVirtual = sentMessages.length;
+        const virtualGrantH = new TeachCollaboratorsHandler();
+        virtualGrantH.user = ownerActor;
+        virtualGrantH.request = {
+            body: {
+                uid: virtualUid,
+                preset: 'verifier',
+                syncProblemVerify: false,
+            },
+        };
+        await rejects(virtualGrantH.post(domainId, 'acm', contestId.toHexString()), { name: 'ValidationError' });
+        expect(await teachCollaborator.isActiveCollaborator(domainId, 30, contestId, virtualUid)).to.equal(false);
+        expect(sentMessages.length).to.equal(msgCountBeforeVirtual);
 
         // 3b. Restricted manager CANNOT escalate by granting edit_content (not held)
         let escalateErr: unknown = null;

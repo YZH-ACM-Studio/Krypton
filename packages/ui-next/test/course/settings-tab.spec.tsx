@@ -151,7 +151,6 @@ function savedCourse(): CourseEditorPageData {
     ownerUser: { _id: 7, uname: 'teacher', displayName: '张老师' },
     maintainerUsers: [],
     files: [{ name: FILE_NAME, size: 128 }],
-    mindmaps: [],
   };
   return data;
 }
@@ -369,5 +368,120 @@ describe('course settings tab', () => {
     await flushEffects();
     expect(copyPosts(calls)).toHaveLength(0);
     expect(FormDataSpy).not.toHaveBeenCalled();
+  });
+
+  it('opens CourseCopyDialog with mindmapCopyMode choices when copying a course bound to own teacher mindmap', async () => {
+    const courseWithTeacherMap: CourseEditorPageData = {
+      ...savedCourse(),
+      mindmapWorkspace: {
+        bindingState: 'teacher_owned',
+        boundMindmapId: '64b7c3a2e4b0f96d1a2c3d11',
+        mindmap: {
+          _id: '64b7c3a2e4b0f96d1a2c3d11',
+          kind: 'teacher',
+          domainId: 'system',
+          ownerUid: 7,
+          title: '我的线性代数导图',
+          rootNodeId: '64b7c3a2e4b0f96d1a2c3d12',
+          layoutDirection: 'RIGHT',
+          order: 0,
+          sourcePublicMapId: null,
+          sourcePublicMapSyncedAt: null,
+          createdAt: '2026-12-29T00:00:00.000Z',
+          updatedAt: '2026-12-29T00:00:00.000Z',
+        },
+        nodes: [],
+        canEditStructure: true,
+        canForkPublic: false,
+        canCloneToOwn: true,
+        canGenerateChapters: true,
+        boundCourses: [],
+        upstreamPublicMap: null,
+        availablePublicMaps: [],
+        availableTeacherMaps: [],
+      },
+    };
+    const { user, calls } = renderSettings(courseWithTeacherMap);
+    await user.click(screen.getByRole('button', { name: '复制为新课程' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('radio', { name: /共用我的当前教师导图/ })).toBeChecked();
+    await user.click(within(dialog).getByRole('radio', { name: /克隆一份新的教师导图/ }));
+    await user.click(within(dialog).getByRole('button', { name: /确认复制/ }));
+
+    await waitFor(() => {
+      expect(copyPosts(calls)).toHaveLength(1);
+    });
+    const body = new URLSearchParams(copyPosts(calls)[0]!.body);
+    expect(body.get('operation')).toBe('copy');
+    expect(body.get('mindmapCopyMode')).toBe('clone_own');
+  });
+
+  it('prefixes edit, copy, delete, assign, and file endpoints with /d/:domainId/', async () => {
+    const savedLocation = window.location;
+    const assign = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...savedLocation, pathname: `/d/cs101/course/${COURSE_ID}/edit`, assign, reload: vi.fn() },
+    });
+    const fetchCalls: RecordedCall[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const entry: RecordedCall = { method: requestMethod(input, init), pathname: url.pathname, body: '' };
+        fetchCalls.push(entry);
+        entry.body = await readRequestBody(init?.body);
+        if (url.pathname.includes('/practice-integrity/')) return jsonResponse({ published: null, draft: null });
+        if (entry.method === 'POST' && new URLSearchParams(entry.body).get('operation') === 'assign') {
+          return jsonResponse({
+            ok: true,
+            expectedOwner: 7,
+            owner: { _id: 7, uname: 'teacher', displayName: '张老师' },
+            maintainers: [],
+          });
+        }
+        if (entry.method === 'POST') return jsonResponse({ ok: true, tid: COPIED_COURSE_ID });
+        return jsonResponse({ files: [{ name: FILE_NAME }] });
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(
+      <BootstrapProvider bootstrap={pageBootstrap(savedCourse())}>
+        <form id={FORM_ID} method="post" action={`/d/cs101/course/${COURSE_ID}/edit`} onSubmit={(event) => event.preventDefault()}>
+          <CourseSettingsTab data={savedCourse()} dirty={false} onDirty={() => undefined} active />
+        </form>
+      </BootstrapProvider>,
+    );
+
+    const deleteForm = formsWithOperation('delete')[0];
+    expect(deleteForm?.getAttribute('action')).toBe(`/d/cs101/course/${COURSE_ID}/edit`);
+
+    expect(screen.getByRole('link', { name: `下载${FILE_NAME}` })).toHaveAttribute(
+      'href',
+      `/d/cs101/course/${COURSE_ID}/file/${encodeURIComponent(FILE_NAME)}`,
+    );
+
+    await user.click(screen.getByRole('button', { name: '保存分配' }));
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'POST' && c.pathname === `/d/cs101/course/${COURSE_ID}/edit` && c.body.includes('operation=assign'))).toBe(true);
+    });
+
+    await user.click(screen.getByRole('button', { name: `删除${FILE_NAME}` }));
+    const deleteFileDialog = await screen.findByRole('dialog');
+    await user.click(within(deleteFileDialog).getByRole('button', { name: '删除' }));
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'POST' && c.pathname === `/d/cs101/course/${COURSE_ID}/file` && c.body.includes('operation=delete_files'))).toBe(true);
+    });
+
+    await user.click(screen.getByRole('button', { name: '复制为新课程' }));
+    await waitFor(() => {
+      expect(copyPosts(fetchCalls)).toHaveLength(1);
+    });
+    expect(copyPosts(fetchCalls)[0]?.pathname).toBe(`/d/cs101/course/${COURSE_ID}/edit`);
+    await waitFor(() => {
+      expect(assign).toHaveBeenCalledWith(`/d/cs101/course/${COPIED_COURSE_ID}/edit`);
+    });
   });
 });

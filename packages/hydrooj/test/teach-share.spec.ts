@@ -556,11 +556,18 @@ installStub('../src/service/student-directory.ts', directoryExports);
 installStub('../src/logger.ts', { Logger: CapturingLogger, logger: new CapturingLogger(), __esModule: true, default: CapturingLogger });
 installStub('../src/service/server.ts', serverApi);
 
+const DEFAULT_PUB_NODE = new ObjectId('677100000000000000000001');
 hydroHost.Hydro.model.contest = contestApi;
 hydroHost.Hydro.model.training = trainingApi;
 hydroHost.Hydro.model.document = documentApi;
 hydroHost.Hydro.model.problem = problemApi;
 hydroHost.Hydro.model.user = userApi;
+hydroHost.Hydro.model.mindmap = {
+    async hasPublishedPublicMindmapNode(ids: unknown) {
+        if (!Array.isArray(ids) || !ids.length) return false;
+        return ids.some((id) => (id instanceof ObjectId ? id.equals(DEFAULT_PUB_NODE) : String(id) === DEFAULT_PUB_NODE.toHexString()));
+    },
+};
 
 function isTeachShare(filename: string | undefined): boolean {
     if (!filename) return false;
@@ -591,6 +598,7 @@ function resetFixtures(): void {
 }
 
 function putProblem(docId: number, fields: Record<string, unknown>): void {
+    const isManaged = fields.authoringMode === 'managed';
     problems.set(docId, {
         domainId,
         pid: `P${docId}`,
@@ -598,6 +606,8 @@ function putProblem(docId: number, fields: Record<string, unknown>): void {
         owner: ownerUid,
         hidden: false,
         problemKind: 'programming',
+        knowledgeNodeIds: [DEFAULT_PUB_NODE],
+        ...(isManaged ? { managedAuthoring: { selectedMindmapNodeIds: [DEFAULT_PUB_NODE] } } : {}),
         ...fields,
         docId,
     });
@@ -978,7 +988,7 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
         expect(problems.get(61)?.schoolBank !== undefined).to.equal(true);
     });
 
-    it('puts a managed hidden problem with the other teachers and lets an admin share any hidden problem', async () => {
+    it('blocks managed hidden problems and prevents admin penetration on another teacher hidden problem', async () => {
         putProblem(71, { pid: 'M71', title: '托管隐藏题', owner: ownerUid, hidden: true, authoringMode: 'managed' });
         const owned = putHomework([71]);
         const ownerState = stateOf(await callShare('get', homeworkOwner, 'homework', owned));
@@ -992,13 +1002,42 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
         expect(errorText(blocked)).to.include('题目集里有别人的隐藏题还没共享，不能共享：');
         expectNoWrites();
 
+        // System admin MUST NOT silently penetrate another teacher's hidden problem
         problems.clear();
         putProblem(72, { pid: 'H72', title: otherHiddenTitle, owner: otherUid, hidden: true });
         const foreign = putHomework([72]);
         const adminState = stateOf(await callShare('get', systemAdmin, 'homework', foreign));
         expect(adminState.canShare).to.equal(true);
-        expect(docIdsOf(rowsOf(adminState.ownHiddenUnshared, 'ownHiddenUnshared'))).to.deep.equal([72]);
-        expect(docIdsOf(rowsOf(adminState.othersHiddenUnshared, 'othersHiddenUnshared'))).to.deep.equal([]);
+        expect(docIdsOf(rowsOf(adminState.ownHiddenUnshared, 'ownHiddenUnshared'))).to.deep.equal([]);
+        expect(docIdsOf(rowsOf(adminState.othersHiddenUnshared, 'othersHiddenUnshared'))).to.deep.equal([72]);
+        const adminBlocked = await rejectionOf(() => callShare('post', systemAdmin, 'homework', foreign, {
+            shared: true,
+            schoolIds: [ownerSchoolId.toHexString()],
+            shareOwnProblems: true,
+            expectedOwnDocIds: [],
+        }));
+        expect(errorField(adminBlocked)).to.equal('shared');
+        expectNoWrites();
+    });
+
+    it('rejects whole batch with 409 PUBLIC_MINDMAP_NODE_REQUIRED when an own hidden problem lacks a published public mindmap node', async () => {
+        putProblem(73, { pid: 'H73', title: '有公共节点题', owner: ownerUid, hidden: true, knowledgeNodeIds: [DEFAULT_PUB_NODE] });
+        putProblem(74, { pid: 'H74', title: '缺公共节点题', owner: ownerUid, hidden: true, knowledgeNodeIds: [] });
+        const tid = putHomework([73, 74]);
+
+        const state = stateOf(await callShare('get', homeworkOwner, 'homework', tid));
+        expect(state.missingPublicNodeDocIds).to.deep.equal([74]);
+        expect(state.missingPublicNodePids).to.deep.equal(['H74']);
+
+        const postRes = expectRecord(await callShare('post', homeworkOwner, 'homework', tid, {
+            shared: true,
+            shareOwnProblems: true,
+            expectedOwnDocIds: [73, 74],
+        }), 'postRes');
+        expect(postRes.code).to.equal('PUBLIC_MINDMAP_NODE_REQUIRED');
+        expect(postRes.missingPublicNodeDocIds).to.deep.equal([74]);
+        expect(postRes.missingPublicNodePids).to.deep.equal(['H74']);
+        expectNoWrites();
     });
 
     it('reads a hidden problem from a practice stage', async () => {
@@ -1024,10 +1063,17 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
         expect(docIdsOf(rowsOf(state.ownHiddenUnshared, 'ownHiddenUnshared'))).to.deep.equal([]);
     });
 
-    it('rethrows the container write error and does not roll back the school bank', async () => {
+    it('rolls back newly enabled schoolBank problems when container share write fails and rethrows the error', async () => {
         putProblem(51, { pid: 'H51', title: ownHiddenTitle, owner: ownerUid, hidden: true });
         putProblem(52, { pid: 'H52', title: '自己的隐藏题乙', owner: ownerUid, hidden: true });
-        const tid = putHomework([51, 52]);
+        putProblem(53, {
+            pid: 'H53',
+            title: '早已入校本库',
+            owner: ownerUid,
+            hidden: true,
+            schoolBank: { sharedBy: ownerUid, sharedAt: storedSharedAt },
+        });
+        const tid = putHomework([51, 52, 53]);
         const failure = new Error('share-write-failed');
         shareWriteFailure = failure;
         const error = await rejectionOf(() => callShare('post', homeworkOwner, 'homework', tid, {
@@ -1036,17 +1082,48 @@ describe('school sharing of problem sets', { concurrency: false }, () => {
             expectedOwnDocIds: [51, 52],
         }));
         expect(error).to.equal(failure);
-        expect(bankCalls().length).to.equal(1);
+        expect(bankCalls().length).to.equal(2);
         expect(bankCalls()[0]?.shared).to.equal(true);
         expect([...(bankCalls()[0]?.docIds ?? [])].sort((left, right) => left - right)).to.deep.equal([51, 52]);
+        expect(bankCalls()[1]?.shared).to.equal(false);
+        expect([...(bankCalls()[1]?.docIds ?? [])].sort((left, right) => left - right)).to.deep.equal([51, 52]);
         expect(shareSets().length).to.equal(0);
         expect(shareUnsets().length).to.equal(0);
-        expect(trace.some((item) => item.kind === 'rollback' || (item.kind === 'bank' && item.shared === false))).to.equal(false);
-        expect(problems.get(51)?.schoolBank !== undefined).to.equal(true);
-        expect(problems.get(52)?.schoolBank !== undefined).to.equal(true);
+        expect(problems.get(51)?.schoolBank).to.equal(undefined);
+        expect(problems.get(52)?.schoolBank).to.equal(undefined);
+        // Already-shared problem 53 was not part of changed and stays in schoolBank
+        expect(problems.get(53)?.schoolBank).to.not.equal(undefined);
         const errors = loggedText(errorLines);
         expect(errors.includes('51') || errors.includes('H51')).to.equal(true);
         expect(errors.includes('52') || errors.includes('H52')).to.equal(true);
         expect(errors.includes(ownHiddenTitle)).to.equal(false);
+    });
+
+    it('uses batch filterHasPublishedPublicMindmapNodes when registered instead of per-problem queries', async () => {
+        putProblem(61, { pid: 'H61', title: '题61', owner: ownerUid, hidden: true, knowledgeNodeIds: [new ObjectId()] });
+        putProblem(62, { pid: 'H62', title: '题62', owner: ownerUid, hidden: true, knowledgeNodeIds: [new ObjectId()] });
+        const tid = putHomework([61, 62]);
+        let batchCalls = 0;
+        let singleCalls = 0;
+        const prevMindmap = hydroHost.Hydro?.model?.mindmap;
+        hydroHost.Hydro!.model!.mindmap = {
+            ...(isRecord(prevMindmap) ? prevMindmap : {}),
+            async hasPublishedPublicMindmapNode() {
+                singleCalls += 1;
+                return true;
+            },
+            async filterHasPublishedPublicMindmapNodes(entries: ReadonlyArray<{ id: string }>) {
+                batchCalls += 1;
+                return new Set(entries.map((entry) => entry.id));
+            },
+        };
+        try {
+            const state = stateOf(await callShare('get', homeworkOwner, 'homework', tid));
+            expect(batchCalls).to.equal(1);
+            expect(singleCalls).to.equal(0);
+            expect(rowsOf(state.ownHiddenUnshared, 'ownHiddenUnshared').every((row) => row.hasPublishedPublicNode === true)).to.equal(true);
+        } finally {
+            hydroHost.Hydro!.model!.mindmap = prevMindmap;
+        }
     });
 });

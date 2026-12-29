@@ -34,7 +34,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { SimpleTooltip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
-import { canSeeAdminAffordance, isTeacherRole } from '@/lib/perms';
+import { canSeeAdminAffordance, hasAnyPriv, isTeacherRole, PRIV } from '@/lib/perms';
 
 interface NavItem {
   label: string;
@@ -123,12 +123,11 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
     'course_main.html',
     'course_detail.html',
     'course_edit.html',
-    'course_mindmap_edit.html',
     'course_videos.html',
   ];
   const studentCourseNav: NavItem = {
     label: '课程',
-    href: '/course',
+    href: domainPath('/course'),
     icon: BookMarked,
     templates: courseTemplates,
   };
@@ -160,8 +159,14 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
         },
         teachingCourseNav,
         {
+          label: '我的导图',
+          href: domainPath('/teach/mindmaps'),
+          icon: Network,
+          templates: ['teach_mindmaps.html', 'teach_mindmap_edit.html'],
+        },
+        {
           label: '我的用户组',
-          href: '/user-groups',
+          href: domainPath('/user-groups'),
           icon: Users,
           templates: ['teacher_user_groups.html', 'teacher_user_group_detail.html'],
         },
@@ -170,7 +175,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
           : [
               {
                 label: '组队批次',
-                href: '/teams',
+                href: domainPath('/teams'),
                 icon: Users,
                 templates: ['team_batches.html', 'team_batch_manage.html'],
               },
@@ -210,13 +215,14 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
                   'problem_files.html',
                   'problem_solution.html',
                   'problem_statistics.html',
+                  'problem_self_check.html',
                   'problem_import.html',
                   'problem_import_fps.html',
                 ],
               },
             ]
           : []),
-        { label: '导图', href: '/mindmap', icon: Network, templates: ['mindmap_main.html'] },
+        { label: '导图', href: domainPath('/mindmap'), icon: Network, templates: ['mindmap_main.html'] },
         ...(bs.user.canTeach
           ? []
           : [
@@ -247,9 +253,9 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
               },
               studentCourseNav,
             ]),
-        { label: '任务', href: '/tasks', icon: ListChecks, templates: ['tasks_center.html', 'tasks_my.html', 'tasks_detail.html'] },
-        { label: '文件收集', href: '/collect', icon: FolderUp, templates: ['collect_main.html', 'collect_detail.html'] },
-        { label: '协作', href: '/permits/inbox', icon: ShieldCheck, templates: ['my_verify_inbox.html'] },
+        { label: '任务', href: domainPath('/tasks'), icon: ListChecks, templates: ['tasks_center.html', 'tasks_my.html', 'tasks_detail.html'] },
+        { label: '文件收集', href: domainPath('/collect'), icon: FolderUp, templates: ['collect_main.html', 'collect_detail.html'] },
+        { label: '协作', href: domainPath('/permits/inbox'), icon: ShieldCheck, templates: ['my_verify_inbox.html'] },
         ...(bs.user.canViewDiscussion === true
           ? [
               {
@@ -262,7 +268,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
           : []),
         { label: '记录', href: bs.urls.records, icon: Clock, templates: ['record_main.html', 'record_detail.html'] },
         { label: '排名', href: bs.urls.ranking, icon: Medal, templates: ['ranking.html'] },
-        { label: '荣誉榜', href: '/rankboard', icon: Award, templates: ['rankboard_main.html', 'rankboard_detail.html'] },
+        { label: '荣誉榜', href: domainPath('/rankboard'), icon: Award, templates: ['rankboard_main.html', 'rankboard_detail.html'] },
       ],
     },
     // Admin entries: gate per-item. Default users + guests see nothing here;
@@ -296,7 +302,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (canSeeAdminAffordance(userCtx, 'systemAdmin')) {
         adminItems.push({
           label: '教师',
-          href: '/admin/teachers',
+          href: domainPath('/admin/teachers'),
           icon: UserCog,
           templates: ['admin_teachers.html'],
         });
@@ -312,7 +318,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (bs.user.canManageTasks) {
         adminItems.push({
           label: '任务管理',
-          href: '/admin/tasks',
+          href: domainPath('/admin/tasks'),
           icon: ListChecks,
           templates: [
             'admin_tasks.html',
@@ -328,7 +334,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (bs.user.canManageCollect) {
         adminItems.push({
           label: '文件收集',
-          href: '/admin/collect',
+          href: domainPath('/admin/collect'),
           icon: FolderUp,
           templates: ['admin_collect.html', 'admin_collect_edit.html', 'admin_collect_stats.html'],
         });
@@ -336,7 +342,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (bs.user.canManageRedemptionCodes) {
         adminItems.push({
           label: '兑换码',
-          href: '/manage/redemption-codes',
+          href: domainPath('/manage/redemption-codes'),
           icon: KeyRound,
           templates: ['redemption_code_manage.html'],
         });
@@ -352,21 +358,23 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
       if (bs.user.canImportRankboard || bs.user.canManageRankboard) {
         adminItems.push({
           label: '荣誉管理',
-          href: '/admin/rankboard?section=people',
+          href: domainPath('/admin/rankboard?section=people'),
           icon: Award,
           templates: ['admin_rankboard.html', 'admin_rankboard_person.html', 'admin_rankboard_awards.html'],
         });
       }
-      if (canSeeAdminAffordance(userCtx, 'systemAdmin')) {
+      if (hasAnyPriv(userCtx.priv, PRIV.PRIV_EDIT_SYSTEM, PRIV.PRIV_MANAGE_PUBLIC_MINDMAP)) {
         adminItems.push({
-          label: '导图管理',
-          href: '/admin/mindmap',
+          label: '公共导图管理',
+          href: domainPath('/admin/mindmap'),
           icon: Network,
           templates: ['admin_mindmap.html'],
         });
+      }
+      if (canSeeAdminAffordance(userCtx, 'systemAdmin')) {
         adminItems.push({
           label: '用户绑定',
-          href: '/admin/userbind/schools',
+          href: domainPath('/admin/userbind/schools'),
           icon: UserRoundCog,
           badge: Number((bs.page.data as { pendingBindingRequests?: unknown }).pendingBindingRequests || 0),
           templates: [
@@ -383,7 +391,7 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
         });
         adminItems.push({
           label: '反作弊',
-          href: '/admin/vigil',
+          href: domainPath('/admin/vigil'),
           icon: ShieldAlert,
           templates: [
             'admin_vigil_overview.html',
@@ -395,19 +403,19 @@ export function Sidebar({ open, onClose, collapsed }: { open: boolean; onClose: 
         });
         adminItems.push({
           label: '统计中心',
-          href: '/admin/stats',
+          href: domainPath('/admin/stats'),
           icon: BarChart3,
           templates: ['admin_stats.html'],
         });
         adminItems.push({
           label: '赛时通过率',
-          href: '/manage/realpass',
+          href: domainPath('/manage/realpass'),
           icon: BarChart3,
           templates: ['manage_realpass.html'],
         });
         adminItems.push({
           label: '账号管理',
-          href: '/admin/accounts',
+          href: domainPath('/admin/accounts'),
           icon: UserRoundCog,
           templates: ['admin_accounts.html', 'admin_account_detail.html'],
         });

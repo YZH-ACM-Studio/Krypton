@@ -31,6 +31,12 @@ import { Handler, param, Types } from '../service/server';
 
 const logger = new Logger('teach-collaborator-handler');
 
+function isVirtualUser(udoc: unknown): boolean {
+    if (!udoc || typeof udoc !== 'object') return false;
+    const candidate = udoc as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return candidate.isVirtual === true || candidate._udoc?.isVirtual === true;
+}
+
 const MAX_COLLABORATOR_BATCH_SIZE = 50;
 const DELETED_USER_NAME = '已删除的用户';
 
@@ -259,6 +265,9 @@ class TeachCollaboratorsHandler extends Handler {
                 const found = targets[targetUid];
                 if (!found || found._id !== targetUid) {
                     throw new ValidationError('uid', null, localizedErrorText`目标用户 ${targetUid} 不存在。`);
+                }
+                if (isVirtualUser(found)) {
+                    throw new ValidationError('uid', null, localizedErrorText`不能将虚拟账号添加为协作者。`);
                 }
                 if (targetUid === doc.owner) {
                     throw new ValidationError('uid', null, localizedErrorText`不能将题目集所有者添加为协作者。`);

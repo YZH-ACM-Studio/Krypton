@@ -1,4 +1,11 @@
 import { isPlainObject, isTeachType, type TeachType } from '@hydrooj/common';
+import {
+    CreateError as Err,
+    localizedErrorText,
+    UserFacingError,
+    type HydroError,
+    type LocalizedErrorText,
+} from '@hydrooj/framework/error';
 import { ObjectId } from 'mongodb';
 
 export interface TeachSchoolShared {
@@ -143,4 +150,114 @@ export function readCopiedFrom(raw: unknown): TeachCopiedFrom | null {
         copiedBy,
         copiedAt,
     };
+}
+
+export const PUBLIC_MINDMAP_NODE_REQUIRED = 'PUBLIC_MINDMAP_NODE_REQUIRED' as const;
+
+const PublicMindmapNodeRequiredErrorBase = Err(
+    PUBLIC_MINDMAP_NODE_REQUIRED,
+    UserFacingError,
+    function (this: HydroError) {
+        return typeof this.params[0] === 'string' && this.params[0]
+            ? this.params[0]
+            : '请先至少挂载 1 个已发布公共知识导图节点后再公开';
+    },
+    409,
+);
+
+export class PublicMindmapNodeRequiredError extends PublicMindmapNodeRequiredErrorBase {
+    readonly errorCode = PUBLIC_MINDMAP_NODE_REQUIRED;
+    readonly reasonCode = PUBLIC_MINDMAP_NODE_REQUIRED;
+    readonly missingPublicNodeDocIds: number[];
+    readonly missingPublicNodePids: string[];
+
+    constructor(
+        message: string | LocalizedErrorText = localizedErrorText`请先至少挂载 1 个已发布公共知识导图节点后再公开`,
+        options: { missingPublicNodeDocIds?: readonly number[]; missingPublicNodePids?: readonly string[] } = {},
+    ) {
+        const missingPublicNodeDocIds = [...(options.missingPublicNodeDocIds || [])];
+        const missingPublicNodePids = [...(options.missingPublicNodePids || [])];
+        super(message, {
+            code: PUBLIC_MINDMAP_NODE_REQUIRED,
+            missingPublicNodeDocIds,
+            missingPublicNodePids,
+        });
+        this.missingPublicNodeDocIds = missingPublicNodeDocIds;
+        this.missingPublicNodePids = missingPublicNodePids;
+    }
+}
+
+export function isPublicMindmapNodeRequiredError(error: unknown): error is PublicMindmapNodeRequiredError {
+    return (
+        error instanceof PublicMindmapNodeRequiredError ||
+        Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === PUBLIC_MINDMAP_NODE_REQUIRED)
+    );
+}
+
+export function toPublicMindmapNodeRequiredEnvelope(error: PublicMindmapNodeRequiredError) {
+    const missingDocIds = Array.isArray(error.missingPublicNodeDocIds) ? [...error.missingPublicNodeDocIds] : [];
+    const missingPids = Array.isArray(error.missingPublicNodePids) ? [...error.missingPublicNodePids] : [];
+    return {
+        code: PUBLIC_MINDMAP_NODE_REQUIRED,
+        missingPublicNodeDocIds: missingDocIds,
+        missingPublicNodePids: missingPids,
+        error: {
+            name: PUBLIC_MINDMAP_NODE_REQUIRED,
+            errorCode: PUBLIC_MINDMAP_NODE_REQUIRED,
+            code: 409,
+            status: 409,
+            params: [
+                error.message,
+                {
+                    code: PUBLIC_MINDMAP_NODE_REQUIRED,
+                    missingPublicNodeDocIds: missingDocIds,
+                    missingPublicNodePids: missingPids,
+                },
+            ],
+            message: error.message,
+        },
+    };
+}
+
+export function isProblemInSchoolBankDoc(pdoc: { schoolBank?: unknown }): boolean {
+    return readProblemSchoolBank(pdoc.schoolBank) !== null;
+}
+
+/**
+ * Container-level automatic sharing (teach-share) NEVER allows admin penetration:
+ * only the actor's own non-managed, non-archived hidden problems may be auto-shared.
+ */
+export function canAutoShareProblemInContainer(
+    actor: { _id: number },
+    pdoc: { owner: number; authoringMode?: unknown; archivedAt?: unknown },
+): boolean {
+    return pdoc.owner === actor._id && pdoc.authoringMode !== 'managed' && pdoc.archivedAt == null;
+}
+
+export async function hasProblemPublishedPublicMindmapNode(knowledgeNodeIds: unknown): Promise<boolean> {
+    const hydro = globalThis as typeof globalThis & {
+        Hydro?: { model?: { mindmap?: { hasPublishedPublicMindmapNode?: (ids: unknown) => Promise<boolean> } } };
+    };
+    const checker = hydro.Hydro?.model?.mindmap?.hasPublishedPublicMindmapNode;
+    if (typeof checker !== 'function') {
+        throw new TypeError('krypton-mindmap hasPublishedPublicMindmapNode is not registered');
+    }
+    return Boolean(await checker(knowledgeNodeIds));
+}
+
+export async function assertProblemHasPublishedPublicMindmapNode(
+    knowledgeNodeIds: unknown,
+    options: { docId?: number; pid?: string; message?: LocalizedErrorText } = {},
+): Promise<void> {
+    if (await hasProblemPublishedPublicMindmapNode(knowledgeNodeIds)) return;
+    const missingPublicNodeDocIds = options.docId !== undefined ? [options.docId] : [];
+    const displayPid = options.pid || (options.docId !== undefined ? `P${options.docId}` : '');
+    const missingPublicNodePids = displayPid ? [displayPid] : [];
+    throw new PublicMindmapNodeRequiredError(
+        options.message
+            ?? (displayPid
+                ? localizedErrorText`题目 ${displayPid} 尚未挂载已发布公共知识导图节点，无法公开或共享到学校题库`
+                : localizedErrorText`请先至少挂载 1 个已发布公共知识导图节点后再公开或共享到学校题库`),
+        { missingPublicNodeDocIds, missingPublicNodePids },
+    );
 }

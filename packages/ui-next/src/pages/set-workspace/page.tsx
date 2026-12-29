@@ -11,6 +11,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { useMediaQuery } from '@/components/ui/media';
 import { useBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
+import { useVigilPage } from '@/lib/vigil-page';
 import {
   controlBannerInfo,
   isControlReadOnly,
@@ -880,7 +881,9 @@ function EndSaveBanner({
 const ProblemBody = memo(ProblemBodyImpl);
 
 /** Inside Suspense so the fallback never counts as a usable first screen. */
-function WorkspaceMounted() {
+function WorkspaceMounted({ tid }: { tid: string }) {
+  const bs = useBootstrap();
+  useVigilPage(bs.page.data, bs.domain.id, bs.user.id, tid);
   useEffect(() => {
     window.dispatchEvent(new Event('krypton:workspace'));
   }, []);
@@ -1267,7 +1270,10 @@ export function SetWorkspacePage(): ReactElement {
     && (ws.action.canSubmit || (pollerEnabled && ws.officialRound !== null && ws.officialRound !== undefined && ws.phase === 'answering'));
 
   let body: ReactElement;
-  if (other) body = other;
+  if (controlSnapshot?.status.readiness?.blocking.length && !controlSnapshot.status.networkWait.waiting) {
+    const info = controlBannerInfo(controlSnapshot);
+    body = <LockScreen icon={Monitor} title={info?.title ?? '等待考试设备就绪'} description={info?.detail} />;
+  } else if (other) body = other;
   else if (ws.locked) {
     body = (
       <LockedProblems
@@ -1432,7 +1438,7 @@ export function SetWorkspacePage(): ReactElement {
         ) : null}
         <Suspense fallback={<div className="min-h-0 flex-1" aria-busy="true" />}>
           {body}
-          {ws.mode === 'client' && (other || !waitingForDrafts) ? <WorkspaceMounted /> : null}
+          {ws.mode === 'client' && (other || !waitingForDrafts) ? <WorkspaceMounted tid={ws.tid} /> : null}
         </Suspense>
       </div>
       {startOpen ? (

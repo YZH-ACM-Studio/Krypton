@@ -658,6 +658,22 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
         const reopened31 = (await setRoundModel.listRounds(domainId, tid, 'u:31'))[0];
         assert.equal(reopened31.state, 'open');
         assert.deepEqual(reopened31.paperPids, r1.paperPids);
+        const revocation = {
+            operationId: 'undo-31', roundNo: 1, roundId: r1._id.toHexString(), closedAt: closed31.closedAt!.toISOString(),
+            controlVersion: 1, closeReason: 'student_hand_in',
+        };
+        assert.deepEqual((await examControlModel.getParticipantControl(domainId, tid, 31)).finishRevocation, revocation);
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 31, operationId: 'pause-after-undo-31',
+            action: 'pause', expectedControlVersion: 1, expectedRoundNo: 1, now: atMin(43),
+        });
+        const later = (await examControlModel.listParticipantControls(domainId, tid, [31])).get(31);
+        assert.equal(later?.controlVersion, 2);
+        assert.deepEqual(later?.finishRevocation, revocation);
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 31, operationId: 'resume-after-undo-31',
+            action: 'resume', expectedControlVersion: 2, expectedRoundNo: 1, now: atMin(44),
+        });
         assert.equal((await setRoundModel.getOfficialAnswers(domainId, reopened31)).length, 1);
 
         // 2) A21: admin_force_hand_in works even while paused, and CANNOT be undone or reopened via timeout/extend
@@ -756,6 +772,7 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
             action: 'reopen_timeout_round', expectedControlVersion: 0, expectedRoundNo: 1, extendMinutes: 10, now: atMin(63),
         });
         assert.equal(reopened36.ok, true);
+        assert.equal((await examControlModel.getParticipantControl(domainId, tid, 36)).finishRevocation?.closeReason, 'timeout');
         assert.equal(reopened36.timeSnapshot.effectiveDeadline?.getTime(), atMin(73).getTime());
         assert.equal((await setRoundModel.listRounds(domainId, tid, 'u:36'))[0].state, 'open');
 
@@ -770,6 +787,25 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
             }),
             (err: { controlCode?: string; code?: number }) => err.code === 403 && err.controlCode === 'exam_control_after_deadline_feedback_opened',
         );
+    });
+
+    it('carries the exact pre-upgrade client finish stamp through undo and later controls', async () => {
+        contestDoc.entryMode = 'client_required';
+        const round = await openStudentRound(31, atMin(0));
+        await setRoundModel.handInRound(round, contestDoc.setConfig.settings, atMin(40), T_END, { closeReason: 'student_hand_in' });
+        statuses.set(31, { clientFinishedAt: atMin(40), clientFinishedSessionId: 'ses_finished' });
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 31, operationId: 'undo-31',
+            action: 'undo_hand_in', expectedControlVersion: 0, expectedRoundNo: 1, now: atMin(42),
+        });
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 31, operationId: 'pause-after-undo-31',
+            action: 'pause', expectedControlVersion: 1, expectedRoundNo: 1, now: atMin(43),
+        });
+        const control = await examControlModel.getParticipantControl(domainId, tid, 31);
+        assert.equal(control.controlVersion, 2);
+        assert.equal(control.finishRevocation?.sessionId, 'ses_finished');
+        assert.equal(control.finishRevocation?.roundId, round._id.toHexString());
     });
 
     it('supports legacy rule=exam pause, extension, reduction, student_hand_in undo (respecting examShowVerdict Q18), and admin_force_hand_in ban', async () => {

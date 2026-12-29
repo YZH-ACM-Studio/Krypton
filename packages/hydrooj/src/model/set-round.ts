@@ -10,6 +10,7 @@ import {
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
+import { requireReady } from './exam-readiness';
 import { localizedErrorText, ProblemNotFoundError, ValidationError } from '../error';
 import type { ProblemDict, RecordDoc, Tdoc } from '../interface';
 import { captureIssuedStatements, registerIssuedStatements } from '../lib/issued-paper';
@@ -685,6 +686,12 @@ export async function openOrResumeRound(input: {
                 resumingExistingOpenRound: hasOpen,
             });
         }
+        const opened = existing.find((round) => round.state === 'open');
+        const expected = opened
+            ? { roundId: opened._id.toHexString(), roundNo: opened.roundNo }
+            : { roundId: null, roundNo: (existing.at(-1)?.roundNo ?? 0) + 1 };
+        const verify = () => requireReady(input.domainId, input.tid.toHexString(), input.uid, expected, input.expectedControlVersion);
+        await verify();
         const activeBatches = (await listMidExamAppendBatches(input.domainId, input.tid, tdoc as { midExamAppendCount?: number }))
             .filter((batch) => isMidExamBatchCommittedToContest(batch, tdoc));
         const appendedPids = appendedFixedPidsFromBatches(activeBatches, input.poolPids);
@@ -707,6 +714,8 @@ export async function openOrResumeRound(input: {
         if (decision.action === 'resume') {
             const open = existing.find((round) => round.roundNo === decision.roundNo);
             if (!open) deny('set_round_closed');
+            const remember = await verify();
+            if (remember) await remember({ roundId: open._id.toHexString(), roundNo: open.roundNo });
             return open;
         }
         const finalPaperPids = appendedPids.length
@@ -725,7 +734,9 @@ export async function openOrResumeRound(input: {
         if (!input.contestTeamId && input.settings.codePolicy !== 'acm') {
             doc.issuedStatements = await captureIssuedStatements(tdoc, doc.paperPids);
         }
+        const remember = await verify();
         await rounds.insertOne(doc);
+        if (remember) await remember({ roundId: doc._id.toHexString(), roundNo: doc.roundNo });
         if (existing.some((prior) => Array.isArray(prior.supplementPids) && prior.supplementPids.length > 0)) {
             await rounds.updateMany(
                 { domainId: input.domainId, tid: input.tid, participantKey: key, _id: { $ne: doc._id }, supplementPids: { $exists: true } },
@@ -786,6 +797,10 @@ export async function saveOfficialKind(input: OfficialSaveRequest & {
             supplementPids = round.supplementPids!;
         }
         await finishPending(round);
+        if (input.contestTeamId) {
+            await requireReady(input.domainId, input.tid.toHexString(), input.uid,
+                { roundId: round._id.toHexString(), roundNo: round.roundNo }, input.expectedControlVersion);
+        }
         if (!input.contestTeamId) {
             const examControl = require('./exam-control') as typeof import('./exam-control');
             await examControl.assertParticipantCanWrite(input.domainId, input.tid, input.uid, {
@@ -1076,6 +1091,9 @@ export async function bindCodeSubmitToRound(
         if (tdoc.setPoints?.[pid]?.excluded) throw new ValidationError('pid', null, localizedErrorText`这道题已从本卷剔除。`);
         if (!targetRound.paperPids.includes(pid)) deny('set_round_problem');
         const deadline = roundEffectiveEnd(config.settings, tdoc.endAt, targetRound);
+        if (contestTeamId && !options.bypassPauseForAdminForce) {
+            await requireReady(domainId, tid.toHexString(), uid, { roundId: targetRound._id.toHexString(), roundNo: targetRound.roundNo });
+        }
         if (!contestTeamId && !options.bypassPauseForAdminForce) {
             const examControl = require('./exam-control') as typeof import('./exam-control');
             await examControl.assertParticipantCanWrite(domainId, tid, uid, {

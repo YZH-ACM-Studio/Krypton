@@ -67,7 +67,7 @@ import {
     type SetWorkspaceWithControl,
     type StudentExamControlProjection,
 } from '../lib/set-student-state';
-import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { participantKey, withSetParticipantBoundary, withVigilIdentity } from '../lib/set-participant-boundary';
 import { setProblemFact } from '../lib/set-problem-fact';
 import { isActiveSupplementRound, readParticipantRound } from '../model/set-round';
 import { withContestTeamReadBoundary } from '../model/contest-team-gate';
@@ -94,6 +94,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { projectAndAbsolutizeStudentPdict } from '../lib/workspace-files';
 import { buildExamModeRecordCodePayload } from '../lib/exam-mode-record';
 import { logExamWorkspace, readExamLoad } from '../lib/exam-load';
+import { pendingVigilPage, resolveVigilPage } from '../lib/vigil-page';
 import {
     asExamPaperDate,
     canRetakeExamPaper,
@@ -143,6 +144,7 @@ import { ConnectionHandler, subscribe } from '../service/server';
 import {
     classifyVigilBridgeFailure,
     closeSessionOnVigil,
+    confirmVisiblePageOnVigil,
     getSelectStatusOnVigil,
     selectContestOnVigil,
     syncStudentPersonalDeadlineOnVigil,
@@ -962,6 +964,9 @@ async function loadActiveClientSessionForHandler(handler: { session?: Record<str
 }
 
 interface RebindVigilClientSessionContestInput {
+    bindingEpoch?: number;
+    bindingRevision?: number | null;
+    expectedBindingEpoch?: number;
     sid?: string;
     vigilSessionId?: string;
     domainId: string;
@@ -991,6 +996,10 @@ interface RebindVigilClientSessionContestResult {
 async function callRebindVigilClientSessionContest(
     input: RebindVigilClientSessionContestInput,
 ): Promise<RebindVigilClientSessionContestResult> {
+    return withVigilIdentity(input.domainId, input.uid, () => rebindUnderIdentity(input));
+}
+
+async function rebindUnderIdentity(input: RebindVigilClientSessionContestInput) {
     const vg = getVigilGuardModel();
     if (typeof vg?.rebindVigilClientSessionContest === 'function') {
         return await vg.rebindVigilClientSessionContest(input);
@@ -2172,11 +2181,35 @@ async function recordGenuineExamEntry(domainId: string, tid: ObjectId, uid: numb
     await examControl.recordExamParticipantEntry(domainId, tid, uid, now);
 }
 
+function pageIdentity(handler: Handler, sid: string) {
+    return { sid, domainId: handler.domain._id, uid: handler.user._id, vigilSessionId: handler.session?.examSessionId };
+}
+
+async function describeClientPage(handler: Handler) {
+    const workspace = handler.response.body?.workspace;
+    if (handler.request.method !== 'get' || handler.request.json || handler.response.redirect
+        || workspace?.mode !== 'client' || !handler.session?.examSessionId) return;
+    const { session, sid } = await loadActiveClientSessionForHandler(handler, handler.domain._id);
+    const view = pendingVigilPage(pageIdentity(handler, sid), workspace, session, handler.args.__start);
+    if (view) handler.response.body.vigilPage = view;
+}
+
+class ClientPageHandler extends Handler {
+    async post() {
+        const { session, sid } = await loadActiveClientSessionForHandler(this, this.domain._id);
+        const mark = resolveVigilPage(this.request.body, pageIdentity(this, sid), session);
+        if (!mark) throw new ValidationError('target_changed');
+        await confirmVisiblePageOnVigil(mark);
+        this.response.body = { confirmed: true, page: mark.page, trace: mark.trace };
+    }
+}
+
 class PaperLayoutHandler extends PaperBaseHandler {
     examLoad?: ReturnType<typeof logExamWorkspace>;
 
-    after() {
+    async after() {
         this.examLoad = logExamWorkspace(this, 'paper');
+        await describeClientPage(this);
     }
 
     protected allowsClientOnlyView(): boolean {
@@ -3060,6 +3093,7 @@ class PaperFinalizeHandler extends PaperBaseHandler {
                     });
                     await vg.invalidateLockoutCache?.(domainId, this.user._id);
                     let unbindFailureReason = 'unbind_rejected';
+                    let unboundEpoch: number | undefined;
                     try {
                         const unbindResult = await unbindContestOnVigil({
                             sessionId: sess.vigilSessionId,
@@ -3070,6 +3104,10 @@ class PaperFinalizeHandler extends PaperBaseHandler {
                         });
                         if (unbindResult.status === 'unbound') {
                             vigilUnbound = true;
+                            unboundEpoch = unbindResult.bindingEpoch;
+                        } else if (unbindResult.reason === 'pending_switch') {
+                            await OplogModel.log(this, 'vigil.session_unbind_pending', { tid: this.tid, sessionId: sess.vigilSessionId });
+                            return { closed: false, unboundToSelector: false, redirect: null };
                         } else {
                             unbindFailureReason = unbindResult.reason || 'unbind_rejected';
                         }
@@ -3085,6 +3123,8 @@ class PaperFinalizeHandler extends PaperBaseHandler {
                             uid: this.user._id,
                             contestId: null,
                             expectedContestId: this.tid,
+                            expectedBindingEpoch: sess.bindingEpoch,
+                            bindingEpoch: unboundEpoch,
                             scopeOverrideContestIds: preservedOverrides,
                         });
                         if (rebound.rebound) {
@@ -3177,6 +3217,9 @@ class ExamModeHomeHandler extends Handler {
         const isAdmin = this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
         const { session: activeClientSession } = await loadActiveClientSessionForHandler(this as any, authoritativeDomainId);
         const hasClientSession = Boolean(activeClientSession);
+        const page = hasClientSession && this.session?.examSessionId
+            ? pendingVigilPage(pageIdentity(this, resolveClientSessionKey(this)), null, activeClientSession, this.args.__start)
+            : null;
         const currentContestId = asObjectIdOrNull(activeClientSession?.contestId)?.toHexString() ?? null;
 
         let contests: any[] = [];
@@ -3230,6 +3273,7 @@ class ExamModeHomeHandler extends Handler {
             // the renamed "contests" view (all rules) — old name retained
             // for backward-compat with template references.
             exams: contests,
+            ...(page ? { vigilPage: page } : {}),
             contests,
             isAdmin,
             hasClientSession,
@@ -3430,8 +3474,9 @@ class ExamModeEntryHandler extends Handler {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
     }
 
-    after() {
+    async after() {
         this.examLoad = logExamWorkspace(this, 'entry');
+        await describeClientPage(this);
     }
 
     /** Same bound workspace URL. Timing reports never load a paper or start a round. */
@@ -4414,6 +4459,10 @@ async function completeLocalContestBinding(input: {
         domainId,
         uid,
         contestId: tid,
+        expectedContestId: prevBoundContestId,
+        expectedBindingEpoch: session.bindingEpoch,
+        bindingEpoch: vigilResult.bindingEpoch,
+        bindingRevision: vigilResult.bindingRevision,
         role: {
             participationMode: role.participationMode,
             teamId: role.teamId ?? null,
@@ -4494,6 +4543,7 @@ async function completeLocalContestBinding(input: {
                 uid,
                 contestId: prevBoundContestId,
                 expectedContestId: tid,
+                expectedBindingEpoch: vigilResult.bindingEpoch,
                 ...(prevBoundContestId
                     ? {
                         role: session.participationMode === 'team'
@@ -4539,6 +4589,19 @@ async function completeLocalContestBinding(input: {
             if (previousExamContestId !== undefined) (handler as any).session.examContestId = previousExamContestId;
             else delete (handler as any).session.examContestId;
         }
+        const confirmRestoration = async (bindingEpoch?: number, bindingRevision?: number | null) => {
+            if (bindingEpoch === undefined) return;
+            const restored = await callRebindVigilClientSessionContest({
+                sid, vigilSessionId: session.vigilSessionId, domainId, uid, contestId: prevBoundContestId,
+                expectedContestId: prevBoundContestId, expectedBindingEpoch: vigilResult.bindingEpoch,
+                bindingEpoch, bindingRevision, role: {
+                    participationMode: session.participationMode, teamId: session.teamId, role: session.teamRole || 'individual',
+                    teamRevision: session.teamRevision, capabilities: session.capabilities,
+                },
+                scopeOverrideContestIds: priorOverrideIds,
+            });
+            if (!restored.rebound) await OplogModel.log(handler, 'exam_mode.rollback_binding_changed', { tid, bindingEpoch });
+        };
         if (prevBoundContestId === null) {
             let vigilUnbound = false;
             let failReason = 'unbind_rejected';
@@ -4551,6 +4614,7 @@ async function completeLocalContestBinding(input: {
                     allowEmptyRemaining: true,
                 });
                 if (unbindRes.status === 'unbound') {
+                    await confirmRestoration(unbindRes.bindingEpoch, unbindRes.bindingRevision);
                     vigilUnbound = true;
                 } else {
                     failReason = unbindRes.reason || 'unbind_rejected';
@@ -4580,6 +4644,7 @@ async function completeLocalContestBinding(input: {
                         machineId: rollbackMachineId,
                     });
                     if (revertRes.status === 'bound' && revertRes.ojContestId.toLowerCase() === prevHex) {
+                        await confirmRestoration(revertRes.bindingEpoch, revertRes.bindingRevision);
                         vigilReverted = true;
                     } else {
                         failReason = revertRes.status === 'rejected'
@@ -4739,6 +4804,7 @@ async function completeLocalContestBinding(input: {
                         controlVersion: studentControl.controlVersion,
                         roundNo: studentControl.roundNo,
                         closeReason: studentControl.closeReason,
+                        finishRevocation: studentControl.finishRevocation,
                         seatLabel: studentControl.seatLabel,
                     });
                 }
@@ -5201,6 +5267,7 @@ class ExamModeSelectStatusHandler extends Handler {
 
 export async function apply(ctx: Context) {
     ctx.Connection('exam_mode_team_role_conn', '/exam-mode/team-role-conn', ExamModeTeamRoleConnectionHandler, PRIV.PRIV_USER_PROFILE);
+    ctx.Route('exam_mode_visible', '/api/exam-mode/visible', ClientPageHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_home', '/exam-mode', ExamModeHomeHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_select', '/api/exam-mode/select', ExamModeSelectHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('exam_mode_select_status', '/api/exam-mode/select-status', ExamModeSelectStatusHandler, PRIV.PRIV_USER_PROFILE);

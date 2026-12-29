@@ -188,9 +188,9 @@ export function parseVigilFacts(value: unknown): VigilPackageFacts {
         const name = id(item.name);
         const version = int(item.version);
         const allowed = actionNames(plane, name, version);
-        const actions = distinct(list(item.actions, (raw) => choice(raw, allowed), 32), id).sort();
+        const actions = distinct<string>(list(item.actions, (raw) => choice(raw, allowed), 32), id).sort();
         const limits = dictionary(item.limits, (raw) => (Array.isArray(raw)
-            ? distinct(list(raw, id, 32), id).sort() : int(raw, Number.MAX_SAFE_INTEGER, 0)));
+            ? distinct<string>(list(raw, id, 32), id).sort() : int(raw, Number.MAX_SAFE_INTEGER, 0)));
         return { name, version, actions, limits, available: bool(item.available) };
     }, 32, 0), (v) => v.name);
     capabilities.sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -311,4 +311,23 @@ export function parseVigilFact(value: unknown): VigilFact {
         measuredAt, validUntil, sourceRev: int(row.sourceRev),
         ...('reason' in row && { reason: label(row.reason, 256) }),
     };
+}
+
+export const VIGIL_CHECK_LABEL: Readonly<Record<VigilCheck, string>> = {
+    build: '客户端版本', service: '常驻服务', network: '网络连通性', display: '屏幕采集', disk: '磁盘空间',
+    ffmpeg: '录制组件', cameraFrame: '摄像头取帧', microphone: '麦克风', recording: '录像就绪',
+};
+
+export interface VigilReadinessView {
+    blocking: VigilCheck[];
+    warnings: VigilCheck[];
+    excepted: VigilCheck[];
+}
+
+export function parseVigilReadinessView(raw: unknown): VigilReadinessView {
+    const row = record(raw, 'blocking warnings excepted');
+    const items = (value: unknown) => list(value, (item) => choice(item, VIGIL_CHECKS), VIGIL_CHECKS.length, 0);
+    const result = { blocking: items(row.blocking), warnings: items(row.warnings), excepted: items(row.excepted) };
+    distinct([...result.blocking, ...result.warnings, ...result.excepted], (item) => item);
+    return result;
 }

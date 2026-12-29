@@ -75,7 +75,7 @@ class Handler {
     domain?: { _id: string; host?: string | string[] };
     response: { status?: number; body?: unknown; redirect?: string } = {};
     session: Record<string, unknown> = {};
-    request: { ip: string; host?: string } = { ip: '127.0.0.1' };
+    request: { ip: string; host?: string; body?: unknown } = { ip: '127.0.0.1' };
 }
 type EntryHandler = Handler & Record<'get' | 'post', (...args: unknown[]) => Promise<void>>;
 const routes = new Map<string, new () => EntryHandler>();
@@ -86,6 +86,7 @@ before(async () => {
     (global as any).Hydro = { model: { vigilguard: guard }, module: {} };
     const Module = require('module');
     const handler = require.resolve('../src/handler/vigil-integration.ts');
+    const entryHandler = require.resolve('../src/handler/vigil-entry.ts');
     const userModel = require.resolve('../src/model/user.ts');
     const bridge = require.resolve('../src/service/vigil-bridge.ts');
     const original = Module._load;
@@ -101,7 +102,7 @@ before(async () => {
         if (parent?.filename === bridge && request === '../model/system') {
             return { __esModule: true, default: { get: (key: string) => key === 'vigil.baseUrl' ? 'https://vigil.test' : 'test-key' } };
         }
-        if (parent?.filename === handler) {
+        if (parent?.filename === handler || parent?.filename === entryHandler) {
             if (request === 'hydrooj') {
                 const OplogModel = { log: async (_handler: Handler, key: string) => audit.push(key) };
                 const UserModel = require(userModel).default;
@@ -157,11 +158,13 @@ before(async () => {
         return original.call(this, request, parent, main);
     };
     try {
-        await require(handler).apply({
+        for (const path of [handler, entryHandler]) {
+ await require(path).apply({
             Route(name: string, _path: string, ctor: new () => EntryHandler) {
                 routes.set(name, ctor);
             },
         });
+}
     } finally {
         Module._load = original;
         delete require.cache[userModel];
@@ -273,6 +276,32 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             };
         });
 
+        it('waits only for activation and persists the exact confirmed binding before entering the requested waiting room', async (t) => {
+            const update = t.mock.method(sessions, 'updateOne');
+            reply = () => attempts === 1 ? Response.json({ valid: false, reason: 'activation_pending' }) : Response.json({
+                ...verified, directedContestId: String(tid), bindingEpoch: 6, bindingRevision: 4,
+            });
+            const response = await run();
+            expect(attempts).to.equal(2);
+            const redirect = method === 'get' ? response.redirect : (response.body as { redirect: string }).redirect;
+            expect(redirect).to.equal(`/d/course/exam-mode/${tid}`);
+            expect((update.mock.calls[0].arguments as unknown[])[1]).to.have.property('$set').that.deep.includes({
+                bindingEpoch: 6, bindingRevision: 4,
+            });
+            expect((update.mock.calls[0].arguments as unknown[])[0]).to.deep.include({
+                active: true, contestId: tid, uid: 42, $or: [{ bindingEpoch: { $exists: false } }, { bindingEpoch: { $lte: 6 } }],
+            });
+        });
+
+        it('refuses mixed target or malformed binding and control projection before attendance', async () => {
+            for (const extras of [{ directedContestId: String(otherTid) }, { bindingEpoch: 0 },
+                { bindingRevision: -1 }, { controlSnapshot: { seatLabel: 'D2' } }]) {
+                reply = () => Response.json({ ...verified, ...extras });
+                await run();
+                expect(calls).to.deep.equal([]);
+            }
+        });
+
         it('preserves bound contestId and auto-attendance while still redirecting to domain /exam-mode', async (t) => {
             const update = t.mock.method(sessions, 'updateOne');
             const response = await run();
@@ -281,7 +310,9 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             expect(entry.session.sessionId).to.match(/^[\da-f]{32}$/);
             expect(update.mock.callCount()).to.equal(1);
             const args = update.mock.calls[0].arguments as unknown[];
-            expect(args[0]).to.deep.equal({ vigilSessionId: 'test-session' });
+            expect(args[0]).to.deep.equal({
+                vigilSessionId: 'test-session', domainId: 'course', uid: 42, active: true, machineId: '', bindingEpoch: { $exists: false },
+            });
             expect(args[1]).to.have.property('$set').that.deep.includes({
                 sid: entry.session.sessionId,
                 domainId: 'course',
@@ -557,6 +588,7 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
             const args = attach.mock.calls[0].arguments as unknown[];
             expect(args[0]).to.deep.equal({
                 vigilSessionId: 'test-session', domainId: 'course', contestId: tid, uid: 42, active: true, participationMode: 'team',
+                machineId: '', bindingEpoch: { $exists: false },
             });
             expect(args).to.have.lengthOf(2);
             expect(audit).to.deep.equal(['vigilguard.write_fail']);
@@ -564,3 +596,59 @@ for (const [route, method] of [['vigil_launch', 'get'], ['vigil_exchange_access_
         });
     });
 }
+
+describe('isolated web login', () => {
+    it('accepts the native form only from a fresh context and never projects a service credential to the page', async () => {
+        const entry = new (routes.get('vigil_entry')!)();
+        const context = 's'.repeat(43);
+        const requests: Record<string, unknown>[] = [];
+        global.fetch = async (url, init) => {
+            expect(String(url)).to.equal('https://vigil.test/api/integrations/oj/client-entry');
+            const body = JSON.parse(String(init?.body));
+            requests.push(body);
+            if (body.action === 'redeem') return Response.json({ status: 'ready', domainId: 'course', context, pending: false });
+            return Response.json({ status: 'pending_approval', sessionId: 'private' });
+        };
+        entry.domain = { _id: 'system' };
+        entry.request.body = { machineId: 'pc-2', ticket: 't'.repeat(43) };
+        await entry.post();
+        expect(requests).to.have.length(1);
+        expect(entry.response.redirect).to.equal('/vigil-entry');
+        await entry.get();
+        const view = entry.response.body as { nonce: string };
+        expect(view.nonce).to.match(/^[a-f0-9]{32}$/);
+        expect(JSON.stringify(view)).not.to.include(context);
+        const action = new (routes.get('vigil_entry_action')!)();
+        action.session = entry.session;
+        action.domain = entry.domain;
+        const fields = { studentIdInput: 'S-1', realNameInput: '李同学' };
+        const form = { nonce: view.nonce, action: 'login', ...fields };
+        for (const bad of [{ ...form, nonce: 'other' }, { ...form, machineId: 'pc-1' }, { ...form, approvalId: 'other' }]) {
+            action.request.body = bad;
+            await action.post();
+            expect(action.response.status).to.equal(400);
+        }
+        expect(requests).to.have.length(1);
+        action.request.body = form;
+        action.response = {};
+        await action.post();
+        expect(requests[1]).to.deep.equal({ action: 'login', machineId: 'pc-2', key: context, fields });
+        expect(action.response.body).to.deep.equal({ status: 'pending_approval' });
+        action.session.uid = 42;
+        await action.post();
+        expect(action.response.status).to.equal(403);
+        expect(requests).to.have.length(2);
+    });
+
+    it('starts a verified shell by native POST without putting either credential in the redirect', async () => {
+        const launch = new (routes.get('vigil_launch')!)();
+        launch.request.body = { session: 'test-session', token: 'one-shot' };
+        global.fetch = async (_url, init) => {
+            expect(JSON.parse(String(init?.body))).to.deep.equal({ sessionId: 'test-session', accessToken: 'one-shot' });
+            return Response.json({ ...verified, ojContestId: '' });
+        };
+        await launch.post();
+        expect(launch.response.redirect).to.equal('/d/course/exam-mode');
+        expect(launch.session.recreate).to.equal(true);
+    });
+});

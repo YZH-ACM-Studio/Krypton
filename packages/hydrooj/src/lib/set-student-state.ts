@@ -18,6 +18,7 @@ import {
     type SetProblemFact,
     type StudentEntryStage,
     type StudentWriteDecision,
+    type VigilReadinessView,
 } from '@hydrooj/common';
 import type { ObjectId } from 'mongodb';
 import { localizedErrorText, ValidationError } from '../error';
@@ -25,8 +26,10 @@ import type { Tdoc } from '../interface';
 import type { ParticipantControlView } from '../model/exam-control';
 import ProblemModel from '../model/problem';
 import RecordModel from '../model/record';
+import { readinessForStudent } from '../model/exam-readiness';
 import { getOfficialAnswers, participantKey, settleParticipantRounds, type RoundDoc } from '../model/set-round';
 import { resolveContestAfterDeadline } from './contest-correction';
+import { legacyExamRoundId } from './exam-paper';
 import { withSetParticipantBoundary } from './set-participant-boundary';
 import { loadPaperProblemFacts, loadSetProblemFacts } from './set-paper-facts';
 import { createSetPermissionReader } from './set-permissions';
@@ -52,6 +55,7 @@ export interface StudentExamControlNetworkWait {
 }
 
 export interface StudentExamControlProjection {
+    readiness?: VigilReadinessView;
     domainId: string;
     tid: string;
     serverNow: string;
@@ -200,6 +204,26 @@ function resolveStudentNetworkWait(
 
 /** Build lightweight, client-safe student control status for configured sets, legacy exams and legacy contests/homeworks. */
 export function buildStudentExamControlStatus(input: BuildStudentExamControlInput): StudentExamControlProjection {
+    const base = studentControl(input);
+    const existing = base.roundState === 'open' || base.supplementPids.length > 0;
+    if (!existing && base.roundState === 'closed' && !base.canStart) return base;
+    const intent = existing
+        ? { roundId: base.roundId ?? legacyExamRoundId(input.tsdoc), roundNo: base.roundNo ?? 1 }
+        : { roundId: null, roundNo: (base.roundNo ?? 0) + 1 };
+    const decision = readinessForStudent(base.domainId, base.tid, input.uid, intent, base.controlVersion);
+    if (!decision) return base;
+    const { blocking, warnings, excepted } = decision;
+    base.readiness = { blocking, warnings, excepted };
+    if (blocking.length) {
+        base.canStart = false;
+        base.canWrite = false;
+        base.obscurePaper = true;
+        if (!base.paused && !base.networkWait.waiting) base.blockReason = 'exam_control_readiness_wait';
+    }
+    return base;
+}
+
+function studentControl(input: BuildStudentExamControlInput): StudentExamControlProjection {
     const { tdoc, now, control, statusUrl } = input;
     const tid = tdoc.docId.toHexString();
     const paused = control.paused === true;

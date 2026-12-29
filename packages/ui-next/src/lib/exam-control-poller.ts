@@ -4,6 +4,9 @@ import {
   isDisconnectReadOnly,
   isRecord,
   NETWORK_WAIT_REASONS,
+  parseVigilReadinessView,
+  VIGIL_CHECK_LABEL,
+  type VigilReadinessView,
   ROUND_CLOSE_REASONS,
   STUDENT_ENTRY_STAGES,
   type ExamControlErrorCode,
@@ -52,6 +55,7 @@ export interface StudentExamControlStatus {
   earlyHandInAllowed: boolean;
   statusUrl: string;
   blockReason: ExamControlErrorCode | null;
+  readiness?: VigilReadinessView;
 }
 
 export interface ExamControlSnapshot {
@@ -191,6 +195,7 @@ export function parseStudentExamControl(raw: unknown): StudentExamControlStatus 
     earlyHandInAllowed: requireBoolean(raw.earlyHandInAllowed, 'examControl.earlyHandInAllowed'),
     statusUrl: requireString(raw.statusUrl, 'examControl.statusUrl'),
     blockReason: blockReasonRaw ?? null,
+    ...(raw.readiness === undefined ? {} : { readiness: parseVigilReadinessView(raw.readiness) }),
   };
 }
 
@@ -225,7 +230,8 @@ function statusMeaningfullyChanged(prev: StudentExamControlStatus, next: Student
     || prev.canStart !== next.canStart
     || prev.obscurePaper !== next.obscurePaper
     || prev.earlyHandInAllowed !== next.earlyHandInAllowed
-    || prev.blockReason !== next.blockReason;
+    || prev.blockReason !== next.blockReason
+    || JSON.stringify(prev.readiness) !== JSON.stringify(next.readiness);
 }
 
 const CONTROL_MESSAGE_SET = new Set<string>(
@@ -323,6 +329,21 @@ export function controlBannerInfo(snapshot: ExamControlSnapshot | null): ExamCon
       tone: 'warning',
       title: '教师已暂停作答',
       detail: '当前可继续阅读题面，编辑、保存、提交、自测与交卷已禁用；本地修改已保留，解除暂停后无需刷新自动恢复。',
+    };
+  }
+  if (st.readiness?.blocking.length) {
+    const names = st.readiness.blocking.map((item) => VIGIL_CHECK_LABEL[item]).join('、');
+    return {
+      tone: 'warning',
+      title: '等待考试设备就绪',
+      detail: `${names}尚未通过，复测通过后自动放行。${st.roundState === 'open' ? '本轮继续计时。' : '开卷前不启动个人计时。'}`,
+    };
+  }
+  if (st.readiness?.warnings.length) {
+    return {
+      tone: 'info',
+      title: '设备提醒',
+      detail: `${st.readiness.warnings.map((item) => VIGIL_CHECK_LABEL[item]).join('、')}需要复查。可以继续作答，请告知监考教师。`,
     };
   }
   return null;

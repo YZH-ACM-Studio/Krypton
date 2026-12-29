@@ -306,6 +306,34 @@ describe('REQ-2 slice 1: vigil.client_sessions null-safety, scopeOverride isolat
         }
     });
 
+    it('refuses a delayed exchange after takeover, deletion, or switching to another epoch', async () => {
+        try {
+            const contestId = new ObjectId();
+            const principal = { domainId: 'system', contestId, uid: 100, clientProtocolVersion: 2, clientVersion: '2.0' };
+            const role = { participationMode: 'individual' as const, role: 'individual' as const };
+            const launch = (machineId: string) => helpers.activateVigilClientSession({
+                ...principal, sessionId: machineId, machineId, role,
+            });
+            const exchange = (machineId: string, bindingEpoch: number, tid: ObjectId | null = contestId) => helpers.persistVigilClientSession({
+                ...principal, sid: `sid-${machineId}-${bindingEpoch}`, vigilSessionId: machineId, machineId, contestId: tid,
+                bindingEpoch, bindingRevision: 2, isTemporary: false, scopeOverride: false, participationMode: 'individual',
+            });
+            await launch('A');
+            await launch('B');
+            await exchange('B', 3);
+            for (const attempt of [() => exchange('A', 1), () => exchange('B', 1), () => exchange('B', 3, null)]) {
+                expect(await attempt().catch((e: unknown) => e)).to.be.instanceOf(Error);
+            }
+            expect(await coll.countDocuments({ active: true })).to.equal(1);
+            expect((await helpers.currentClientSession('sid-B-3'))?.bindingEpoch).to.equal(3);
+            await coll.deleteOne({ vigilSessionId: 'B' });
+            expect(await exchange('B', 3).catch((e: unknown) => e)).to.be.instanceOf(Error);
+            expect(await coll.countDocuments({ active: true })).to.equal(0);
+        } finally {
+            restoreHydro();
+        }
+    });
+
     it('rebinds in place across null -> A -> B (team, displacing prior machine) -> A (individual) -> null without colliding with unique indexes', async () => {
         try {
             const tidA = new ObjectId();
@@ -314,6 +342,7 @@ describe('REQ-2 slice 1: vigil.client_sessions null-safety, scopeOverride isolat
 
             // Seed an unbound shell session for uid=200 on machine m_new.
             await helpers.persistVigilClientSession({
+                bindingEpoch: 1, bindingRevision: 1,
                 sid: 'hydro-shell-200',
                 vigilSessionId: 'v-shell-200',
                 domainId: 'system',
@@ -355,6 +384,7 @@ describe('REQ-2 slice 1: vigil.client_sessions null-safety, scopeOverride isolat
 
             // 1. Bind null -> tidA (individual) in place using sid + vigilSessionId.
             const bindA = await helpers.rebindVigilClientSessionContest({
+                bindingEpoch: 2, bindingRevision: 1,
                 sid: 'hydro-shell-200',
                 vigilSessionId: 'v-shell-200',
                 domainId: 'system',
@@ -372,6 +402,7 @@ describe('REQ-2 slice 1: vigil.client_sessions null-safety, scopeOverride isolat
 
             // 2. Switch tidA -> tidB (team captain) in place; must displace v-old-machine BEFORE updating so oneActiveTeamClientSession succeeds.
             const switchB = await helpers.rebindVigilClientSessionContest({
+                bindingEpoch: 3, bindingRevision: 1,
                 sid: 'hydro-shell-200',
                 domainId: 'system',
                 uid: 200,
@@ -401,12 +432,20 @@ describe('REQ-2 slice 1: vigil.client_sessions null-safety, scopeOverride isolat
 
             // 3. Switch tidB (team) -> tidA (individual, role omitted): clears stale team authority.
             const backToA = await helpers.rebindVigilClientSessionContest({
+                bindingEpoch: 4, bindingRevision: 1,
                 sid: 'hydro-shell-200',
                 domainId: 'system',
                 uid: 200,
                 contestId: tidA,
             });
             expect(backToA.rebound).to.equal(true);
+            expect(backToA.session!.bindingEpoch).to.equal(4);
+            for (const epochs of [{ bindingEpoch: 2 }, { expectedBindingEpoch: 2, bindingEpoch: 5 }, { bindingEpoch: 4 }]) {
+                const stale = await helpers.rebindVigilClientSessionContest({
+                    sid: 'hydro-shell-200', domainId: 'system', uid: 200, contestId: tidB, expectedContestId: tidA, ...epochs,
+                });
+                expect(stale.rebound).to.equal(false);
+            }
             expect(backToA.session!.participationMode).to.equal('individual');
             expect(backToA.session!.teamId).to.equal(null);
             expect(backToA.session!.teamRole).to.equal('individual');

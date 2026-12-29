@@ -16,6 +16,8 @@ import type { ObjectId } from 'hydrooj';
  * selector, or be bound to at most one `(domainId, contestId)` at a time.
  */
 export interface ClientSessionDoc {
+    bindingEpoch?: number;
+    bindingRevision?: number | null;
     _id: ObjectId;
     /** Stable Hydro-session key, usually `session.sessionId` for Qt-launched sessions. */
     sid: string;

@@ -7,6 +7,11 @@ import * as contestLockout from '../src/lib/contest-lockout';
 import { requirePublishedForStudent } from '../src/lib/set-publication';
 import { usesAcmScoring } from '../src/model/contest-participation';
 
+const finishRevocation = {
+    operationId: 'undo-42', roundNo: 1, roundId: '64a000000000000000000888', closedAt: '2026-12-28T09:52:00.000Z',
+    controlVersion: 1, closeReason: 'student_hand_in' as const,
+};
+
 describe('contest-lockout personal browser unlock window (LINK.1 Q6 / A06 / A19)', () => {
     const base = new Date('2026-12-28T10:00:00.000Z');
     const baseContest: any = {
@@ -123,6 +128,7 @@ describe('vigil-bridge personal deadline sync & lockout invalidation (LINK.1 Q3 
             ojUserId: 42,
             vigilEnabled: true,
             operationId: 'op_1',
+            finishRevocation,
             action: 'extend_deadline',
             expectedSessionId: 'ses_a',
             effectiveDeadlineAt: new Date('2026-12-28T10:20:00.000Z'),
@@ -147,6 +153,7 @@ describe('vigil-bridge personal deadline sync & lockout invalidation (LINK.1 Q3 
         expect(requests[0].token).to.equal('svc-secret-token');
         expect(requests[0].body.expectedSessionId).to.equal('ses_a');
         expect(requests[0].body.controlVersion).to.equal(3);
+        expect(requests[0].body.finishRevocation).to.deep.equal(finishRevocation);
     });
 
     it('reports HTTP 409 expected_session_mismatch as session_mismatch without retrying (A41)', async () => {
@@ -712,6 +719,7 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
             },
         ]);
         controlsByUid.set(42, {
+            finishRevocation,
             firstEnteredAt: new Date(now - 60 * 60_000),
             paused: false,
             pausedAt: null,
@@ -736,6 +744,7 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
         expect(lookupA.response.body.found).to.equal(true);
         expect(lookupA.response.body.eligibleContests).to.have.lengthOf(1);
         const entry = lookupA.response.body.eligibleContests[0];
+        expect(entry.studentControl.finishRevocation).to.deep.equal(finishRevocation);
         // CRITICAL: global endAt MUST stay T, never overwritten with personal extension!
         expect(new Date(entry.endAt).getTime()).to.equal(contestEndAt.getTime());
         expect(entry.studentControl).to.include({

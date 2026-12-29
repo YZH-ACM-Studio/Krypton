@@ -195,6 +195,10 @@ export const EXAM_CONTROL_TEXT = Object.freeze({
         zh: '作答状态已变更，旧请求未受理，请确认最新状态后重新提交。',
         en: 'The control state changed before this request was accepted. Reload status and submit again.',
     },
+    exam_control_readiness_wait: {
+        zh: '这台电脑还有必过项未通过，请等待复测或联系监考教师。',
+        en: 'Required checks are pending on this computer. Wait for a retest or contact the proctor.',
+    },
     exam_control_network_wait: {
         zh: '正在等待终端确认网络锁生效，确认前不能查看试题或作答。',
         en: 'Waiting for endpoint network lock confirmation before displaying questions or accepting writes.',

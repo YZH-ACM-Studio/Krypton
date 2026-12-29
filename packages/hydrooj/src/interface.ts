@@ -1152,6 +1152,8 @@ export interface VigilClientSessionCapabilities {
 }
 
 export interface VigilClientSessionDoc {
+    bindingEpoch?: number;
+    bindingRevision?: number | null;
     _id: ObjectId;
     sid: string;
     vigilSessionId: string;

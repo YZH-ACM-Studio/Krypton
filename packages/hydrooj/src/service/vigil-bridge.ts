@@ -1451,7 +1451,113 @@ export async function executeRecordingDelete(
     });
 }
 
+export function readinessOnVigil(target: import('@hydrooj/common').VigilSitting, policyRev: number) {
+    return fetchVigilJson(`${baseUrl()}/api/integrations/oj/readiness`, {
+        method: 'POST', body: { target, policyRev }, retries: 1, timeout: 2000,
+    });
+}
+
+export async function confirmVisiblePageOnVigil(page: NonNullable<ReturnType<typeof import('../lib/vigil-page').resolveVigilPage>>) {
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/client-page`, {
+        method: 'POST', body: page, timeout: 4000, retries: 1,
+    });
+    if (bridgeRecord(raw, 'Vigil page confirmation missing.').confirmed !== true) {
+        throw new VigilProtocolError('Vigil page confirmation rejected.');
+    }
+}
+
+export type EntryCommand = 'redeem' | 'login' | 'confirm' | 'status';
+export type EntryResult =
+    | { status: 'ready'; domainId: string; context: string; pending: boolean }
+    | { status: 'ready' | 'opening' | 'pending_approval' | 'pending_switch' | 'takeover_required' }
+    | { status: 'too_early'; waitUntil: string; upcoming: { title: string; waitUntil: string }[] }
+    | { status: 'rejected' | 'error'; reason: string };
+
+export async function clientEntryOnVigil(
+    machineId: string, key: string, action: EntryCommand, fields: Record<string, string>,
+): Promise<EntryResult> {
+    const error = 'Vigil entry response was malformed.';
+    const data = bridgeRecord(await fetchVigilJson(`${baseUrl()}/api/integrations/oj/client-entry`, {
+        method: 'POST', body: { machineId, key, action, fields }, retries: 1, timeout: action === 'login' || action === 'confirm' ? 20000 : 5000,
+    }), error);
+    const { status, domainId, context, pending, reason, waitUntil } = data;
+    if (status === 'rejected' || status === 'error') {
+        if (typeof reason !== 'string' || !/^[a-z0-9_]{1,96}$/.test(reason)) throw new VigilProtocolError(error);
+        return { status, reason };
+    }
+    if (action === 'redeem') {
+        if (status !== 'ready' || typeof domainId !== 'string' || !domainId || domainId.length > 64
+            || typeof context !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(context) || typeof pending !== 'boolean') {
+            throw new VigilProtocolError(error);
+        }
+        return { status, domainId, context, pending };
+    }
+    if (status === 'too_early' && typeof waitUntil === 'string' && Number.isFinite(Date.parse(waitUntil))
+        && Array.isArray(data.upcoming) && data.upcoming.length) {
+        const upcoming = data.upcoming.map((item) => {
+            const row = bridgeRecord(item, error);
+            if (typeof row.title !== 'string' || typeof row.waitUntil !== 'string'
+                || !Number.isFinite(Date.parse(row.waitUntil))) throw new VigilProtocolError(error);
+            return { title: row.title, waitUntil: row.waitUntil };
+        });
+        return { status, waitUntil, upcoming };
+    }
+    if (status === 'ready' || status === 'opening' || status === 'pending_approval' || status === 'pending_switch'
+        || status === 'takeover_required') return { status };
+    throw new VigilProtocolError(error);
+}
+
+export interface ConfirmedControl {
+    controlVersion: number;
+    paused: boolean;
+    roundNo: number | null;
+    closeReason: string | null;
+    baseDeadlineAt: string | null;
+    effectiveDeadlineAt: string | null;
+    seatLabel: string | null;
+}
+
+const CONTROL_KEYS = [
+    'controlVersion', 'paused', 'roundNo', 'closeReason', 'baseDeadlineAt', 'effectiveDeadlineAt', 'seatLabel',
+] as const;
+
+function parseControlSnapshot(value: unknown, error: string): ConfirmedControl {
+    const { controlVersion, paused, roundNo, closeReason, baseDeadlineAt, effectiveDeadlineAt, seatLabel } = exactBridgeRecord(value, CONTROL_KEYS, error);
+    const time = (v: unknown): v is string | null => v === null
+        || (typeof v === 'string' && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v);
+    if (typeof controlVersion !== 'number' || !Number.isSafeInteger(controlVersion) || controlVersion < 0 || typeof paused !== 'boolean'
+        || (roundNo !== null && (typeof roundNo !== 'number' || !Number.isSafeInteger(roundNo) || roundNo <= 0))
+        || (closeReason !== null && typeof closeReason !== 'string')
+        || (seatLabel !== null && typeof seatLabel !== 'string') || !time(baseDeadlineAt) || !time(effectiveDeadlineAt)) {
+        throw new VigilProtocolError(error);
+    }
+    return {
+        controlVersion, paused, baseDeadlineAt, effectiveDeadlineAt,
+        roundNo: typeof roundNo === 'number' ? roundNo : null,
+        closeReason: typeof closeReason === 'string' ? closeReason : null,
+        seatLabel: typeof seatLabel === 'string' ? seatLabel : null,
+    };
+}
+
+export function sameConfirmedControl(prior: ConfirmedControl | undefined, current: ConfirmedControl) {
+    return prior !== undefined && CONTROL_KEYS.every((key) => prior[key] === current[key]);
+}
+
+function parseBindingVersion(data: Record<string, unknown>, error: string): { bindingEpoch?: number; bindingRevision?: number | null } {
+    const { bindingEpoch, bindingRevision } = data;
+    if (bindingEpoch === undefined && bindingRevision === undefined) return {};
+    if (typeof bindingEpoch !== 'number' || !Number.isSafeInteger(bindingEpoch) || bindingEpoch <= 0
+        || (bindingRevision != null && (typeof bindingRevision !== 'number' || !Number.isSafeInteger(bindingRevision) || bindingRevision <= 0))) {
+        throw new VigilProtocolError(error);
+    }
+    return { bindingEpoch, ...(bindingRevision !== undefined ? { bindingRevision: typeof bindingRevision === 'number' ? bindingRevision : null } : {}) };
+}
+
 export interface VerifiedVigilSession {
+    bindingEpoch?: number;
+    bindingRevision?: number | null;
+    directedContestId?: string;
+    controlSnapshot?: ConfirmedControl;
     valid: true;
     ojUserId: number;
     ojDomainId: string;
@@ -1467,13 +1573,19 @@ export interface VerifiedVigilSession {
 export type VigilAccessVerification = { valid: false } | VerifiedVigilSession;
 
 export async function verifyAccessTokenWithVigil(sessionId: string, accessToken: string): Promise<VigilAccessVerification> {
-    // Verification consumes the token. Retrying after a lost response would report it as expired.
-    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/verify-access-token`, {
-        method: 'POST',
-        body: { sessionId, accessToken },
-        retries: 1,
-    });
     const malformed = 'Vigil token verification response was malformed.';
+    const verify = async () => bridgeRecord(await fetchVigilJson(`${baseUrl()}/api/integrations/oj/verify-access-token`, {
+        method: 'POST', body: { sessionId, accessToken }, retries: 1,
+    }), malformed);
+    // Only this explicit pre-activation result guarantees the one-use credential is unconsumed.
+    let raw = await verify();
+    const started = Date.now();
+    for (let retry = 0; retry < 19 && Date.now() - started < 30000; retry++) {
+        const delay = Math.min(2000, 100 * 2 ** retry);
+        if (raw.valid !== false || raw.reason !== 'activation_pending') break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        raw = await verify();
+    }
     const {
         valid, ojUserId, ojContestId = null, ojDomainId = 'system', machineId = '', clientProtocolVersion = 0,
         clientVersion = '', isTemporary = false, scopeOverride = false, scopeOverrideContestIds,
@@ -1487,6 +1599,9 @@ export async function verifyAccessTokenWithVigil(sessionId: string, accessToken:
     } else {
         throw new VigilProtocolError(malformed);
     }
+    const { directedContestId, controlSnapshot } = raw;
+    if (directedContestId !== undefined && (!normalizedContestId || directedContestId !== normalizedContestId)) throw new VigilProtocolError(malformed);
+    if (controlSnapshot !== undefined && !normalizedContestId) throw new VigilProtocolError(malformed);
     let normalizedOverrideContestIds: string[] | undefined;
     if (scopeOverrideContestIds !== undefined) {
         if (!Array.isArray(scopeOverrideContestIds)) throw new VigilProtocolError(malformed);
@@ -1516,6 +1631,9 @@ export async function verifyAccessTokenWithVigil(sessionId: string, accessToken:
         ojUserId,
         ojDomainId,
         ojContestId: normalizedContestId,
+        ...parseBindingVersion(raw, malformed),
+        ...(typeof directedContestId === 'string' ? { directedContestId } : {}),
+        ...(controlSnapshot !== undefined ? { controlSnapshot: parseControlSnapshot(controlSnapshot, malformed) } : {}),
         machineId,
         clientProtocolVersion,
         clientVersion,
@@ -1544,6 +1662,8 @@ export type VigilSelectTeamRole = 'captain' | 'member' | 'individual' | 'none';
 export type VigilSelectContestResult =
     | {
         status: 'bound';
+        bindingEpoch?: number;
+        bindingRevision?: number | null;
         sessionId: string;
         ojContestId: string;
         teamRole: VigilSelectTeamRole | null;
@@ -1590,6 +1710,8 @@ export interface VigilUnbindContestPayload {
 export type VigilUnbindContestResult =
     | {
         status: 'unbound';
+        bindingEpoch?: number;
+        bindingRevision?: number | null;
         sessionId: string;
         previousContestId?: string | null;
         message?: string | null;
@@ -1682,6 +1804,7 @@ function parseVigilSelectContestResult(
         const teamCapabilities = parseOptionalTeamCapabilities(rec.teamCapabilities, malformed);
         const result: Extract<VigilSelectContestResult, { status: 'bound' }> = {
             status: 'bound',
+            ...parseBindingVersion(rec, malformed),
             sessionId,
             ojContestId,
             teamRole,
@@ -1712,8 +1835,13 @@ function parseVigilSelectContestResult(
         if (message !== undefined) result.message = message;
         return result;
     }
-    if (status === 'pending_approval') {
-        const requestId = bridgeString(rec.requestId, malformed)!;
+    if (status === 'pending_switch' || status === 'pending_approval') {
+        const transition = status === 'pending_switch';
+        const requestId = bridgeString(transition ? rec.operationId : rec.requestId, malformed)!;
+        if (transition && (!BIND_OPERATION.test(requestId) || rec.sessionId !== expected.expectedSessionId || !rec.ojContestId)) {
+            throw new VigilProtocolError(malformed);
+        }
+        if (!transition && requestId.startsWith('bind_')) throw new VigilProtocolError(malformed);
         if (expected.expectedRequestId && requestId !== expected.expectedRequestId) {
             throw new VigilProtocolError('Vigil contest selection request identity mismatch.');
         }
@@ -1793,6 +1921,7 @@ function parseVigilUnbindContestResult(
         const message = parseOptionalNullableText(rec.message, malformed);
         return {
             status: 'unbound',
+            ...parseBindingVersion(rec, malformed),
             sessionId,
             ...(previousContestId !== undefined ? { previousContestId } : {}),
             ...(message !== undefined ? { message } : {}),
@@ -1876,6 +2005,15 @@ export async function selectContestOnVigil(payload: VigilSelectContestPayload): 
     });
 }
 
+const BIND_OPERATION = /^bind_[a-f0-9]{32}$/;
+
+async function observeTransition(sessionId: string, operationId: string) {
+    if (!BIND_OPERATION.test(operationId)) throw new VigilProtocolError('Invalid Vigil transition id.');
+    return await fetchVigilJson(`${baseUrl()}/api/integrations/oj/transition-status`, {
+        method: 'POST', body: { sessionId, operationId }, retries: 1, timeout: 10_000,
+    });
+}
+
 export async function getSelectStatusOnVigil(query: VigilSelectStatusQuery): Promise<VigilSelectContestResult> {
     const requestId = typeof query.requestId === 'string' ? query.requestId.trim() : '';
     const sessionId = typeof query.sessionId === 'string' ? query.sessionId.trim() : '';
@@ -1888,7 +2026,8 @@ export async function getSelectStatusOnVigil(query: VigilSelectStatusQuery): Pro
     });
     let raw: unknown;
     try {
-        raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/select-status?${params.toString()}`, {
+        raw = requestId.startsWith('bind_') ? await observeTransition(sessionId, requestId)
+            : await fetchVigilJson(`${baseUrl()}/api/integrations/oj/select-status?${params.toString()}`, {
             retries: 1,
             timeout: 10_000,
         });
@@ -1956,6 +2095,19 @@ export async function unbindContestOnVigil(payload: VigilUnbindContestPayload): 
         const rejected = rejectedFromVigilClientHttpError(error);
         if (rejected) return { ...rejected, sessionId };
         throw error;
+    }
+    let operationId: string | undefined;
+    for (const delay of [150, 350, 800, 1500, 0]) {
+        const rec = bridgeRecord(raw, 'Invalid Vigil unbind response.');
+        if (rec.status !== 'pending_switch') break;
+        if (rec.sessionId !== sessionId || typeof rec.operationId !== 'string' || !BIND_OPERATION.test(rec.operationId)
+            || (operationId && rec.operationId !== operationId) || (rec.ojContestId != null && rec.ojContestId !== '')) {
+            throw new VigilProtocolError('Vigil unbind transition mismatch.');
+        }
+        if (!delay) return { status: 'rejected', reason: 'pending_switch', sessionId };
+        operationId = rec.operationId;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        raw = await observeTransition(sessionId, operationId);
     }
     return parseVigilUnbindContestResult(raw, {
         expectedSessionId: sessionId,
@@ -2141,6 +2293,7 @@ export interface VigilPersonalDeadlineSyncPayload {
     roundNo?: number | null;
     closeReason?: string | null;
     seatLabel?: string | null;
+    finishRevocation?: import('../model/exam-control').FinishRevocation;
     clearStudentFinished?: boolean;
     actorUid?: number | null;
 }
@@ -2176,6 +2329,7 @@ export interface ExamControlVigilSyncInput {
     roundNo?: number | null;
     closeReason?: string | null;
     seatLabel?: string | null;
+    finishRevocation?: import('../model/exam-control').FinishRevocation;
     clearStudentFinished?: boolean;
     actorUid?: number | null;
 }
@@ -2334,6 +2488,7 @@ export async function syncExamControlChangeWithVigil(
         ...(input.roundNo !== undefined ? { roundNo: input.roundNo } : {}),
         ...(input.closeReason !== undefined ? { closeReason: input.closeReason } : {}),
         ...(input.seatLabel !== undefined ? { seatLabel: input.seatLabel } : {}),
+        ...(input.finishRevocation && { finishRevocation: input.finishRevocation }),
         clearStudentFinished: Boolean(input.clearStudentFinished),
         ...(input.actorUid !== undefined ? { actorUid: input.actorUid } : {}),
     };

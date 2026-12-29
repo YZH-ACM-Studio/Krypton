@@ -485,9 +485,6 @@ describe('Req 2 exam-mode selector, select APIs, exclusive removal, and multi-co
             if (request === '../model/contest-team-status') return { get: async () => null };
             if (request === '../model/contest-team-code') return { markNotified: async () => true };
             if (request === '../model/contest-team-gate') return { withContestTeamReadBoundary: (_d: string, _t: any, fn: any) => fn() };
-            if (request === '../lib/set-participant-boundary') {
-                return { participantKey: (uid: number) => `u:${uid}`, withSetParticipantBoundary: (_d: string, _t: any, _k: any, fn: any) => fn() };
-            }
             if (request === '../model/document') {
                 return {
                     TYPE_CONTEST: 30,

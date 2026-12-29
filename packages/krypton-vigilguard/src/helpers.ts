@@ -59,6 +59,8 @@ function getClientSessionsColl(): ClientSessionReadWriteCollection {
 }
 
 export interface PersistVigilClientSessionInput {
+    bindingEpoch?: number;
+    bindingRevision?: number | null;
     sid: string;
     vigilSessionId: string;
     domainId: string;
@@ -102,6 +104,9 @@ export interface RebindVigilClientSessionRoleInput {
 }
 
 export interface RebindVigilClientSessionContestInput {
+    bindingEpoch?: number;
+    expectedBindingEpoch?: number;
+    bindingRevision?: number | null;
     sid?: string;
     vigilSessionId?: string;
     domainId: string;
@@ -433,6 +438,7 @@ export async function persistVigilClientSession(
     const now = input.now ?? new Date();
     const binding = {
         sid: input.sid,
+        ...(input.bindingEpoch !== undefined ? { bindingEpoch: input.bindingEpoch, bindingRevision: input.bindingRevision ?? null } : {}),
         machineId: input.machineId,
         clientProtocolVersion: input.clientProtocolVersion,
         clientVersion: input.clientVersion,
@@ -451,10 +457,21 @@ export async function persistVigilClientSession(
         active: true,
         participationMode: input.participationMode,
     };
-    if (input.participationMode === 'team') {
-        const attached = await coll.updateOne(identity, { $set: binding });
+    const version = input.bindingEpoch;
+    if (version !== undefined && (!Number.isSafeInteger(version) || version < 1)) {
+        throw new TypeError('Invalid Vigil binding epoch.');
+    }
+    if (input.participationMode === 'team' || (contestId && version !== undefined)) {
+        // Only notify-session-opened can activate a bound session. Token exchange attaches the
+        // browser to that exact machine without recreating a session displaced during attendance.
+        const attached = await coll.updateOne({
+            ...identity, machineId: input.machineId,
+            ...(version !== undefined ? {
+                $or: [{ bindingEpoch: { $exists: false } }, { bindingEpoch: { $lte: version } }],
+            } : { bindingEpoch: { $exists: false } }),
+        }, { $set: binding });
         if (attached.matchedCount !== 1) {
-            throw new Error(`Vigil team session was not activated before token exchange: ${input.vigilSessionId}`);
+            throw new Error(`Vigil session was not activated before token exchange: ${input.vigilSessionId}`);
         }
         return;
     }
@@ -462,7 +479,13 @@ export async function persistVigilClientSession(
         ? { teamId: null, teamRole: 'none' as const, teamRevision: null, capabilities: null }
         : {};
     await coll.updateOne(
-        { vigilSessionId: input.vigilSessionId },
+        {
+            vigilSessionId: input.vigilSessionId, domainId: input.domainId, uid: input.uid,
+            active: true, machineId: input.machineId,
+            ...(version === undefined ? { bindingEpoch: { $exists: false } } : {
+                $or: [{ bindingEpoch: { $exists: false } }, { bindingEpoch: { $lt: version } }, { bindingEpoch: version, contestId: null }],
+            }),
+        },
         {
             $set: {
                 ...identity,
@@ -592,6 +615,15 @@ export async function rebindVigilClientSessionContest(
     }
 
     const previousContestId = existing.contestId ?? null;
+    const sameTarget = !targetContestId ? previousContestId === null : contestIdEquals(previousContestId, targetContestId);
+    if ((input.expectedBindingEpoch !== undefined && existing.bindingEpoch !== input.expectedBindingEpoch)
+        || (input.bindingEpoch !== undefined && (
+            !Number.isSafeInteger(input.bindingEpoch) || input.bindingEpoch < 1
+            || input.bindingEpoch < (existing.bindingEpoch ?? 0)
+            || (input.bindingEpoch === existing.bindingEpoch && !sameTarget)
+        ))) {
+        return { rebound: false, session: existing, previousContestId, displacedCount: 0 };
+    }
     if (hasExpectedContestId) {
         const matchesExpected = expectedContestId === null
             ? previousContestId === null
@@ -615,6 +647,8 @@ export async function rebindVigilClientSessionContest(
 
     const $set: Record<string, unknown> = {
         contestId: targetContestId,
+        ...(input.bindingEpoch === undefined ? {} : { bindingEpoch: input.bindingEpoch }),
+        ...(input.bindingRevision === undefined ? {} : { bindingRevision: input.bindingRevision }),
         active: true,
         participationMode,
         teamId,
@@ -673,6 +707,8 @@ export async function rebindVigilClientSessionContest(
         active: { $ne: false },
         contestId: previousContestId,
     };
+    if (existing.bindingEpoch !== undefined) updateFilter.bindingEpoch = existing.bindingEpoch;
+    else if (input.bindingEpoch !== undefined) updateFilter.bindingEpoch = { $exists: false };
     if (existing.vigilSessionId) updateFilter.vigilSessionId = existing.vigilSessionId;
     if (existing.sid) updateFilter.sid = existing.sid;
     if (existing.expiresAt instanceof Date) updateFilter.expiresAt = { $gt: now };

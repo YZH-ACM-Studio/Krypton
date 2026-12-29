@@ -27,7 +27,6 @@ import {
     NO_NETWORK_WAIT,
     personalLimitMs,
     readStoredSetConfig,
-    resolveNetworkWaitState,
     resolvePostEndAccess,
     resolvePostEndPracticeKind,
     resolveRoundCloseReason,
@@ -50,6 +49,8 @@ import {
     type StudentEntryStage,
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
+import { cloneDateSafe, computeEffectiveNetworkWait } from '../lib/exam-network-wait';
+import { requireReady } from './exam-readiness';
 import type { Context } from '../context';
 import {
     localizeError,
@@ -153,7 +154,18 @@ export type ExamControlActionResult = ExamControlOperationResult & {
     networkWindow?: ExamControlNetworkWindowRecord | null;
 };
 
+export interface FinishRevocation {
+    operationId: string;
+    sessionId?: string;
+    controlVersion: number;
+    roundNo: number;
+    roundId: string;
+    closedAt: string;
+    closeReason: 'student_hand_in' | 'timeout';
+}
+
 export interface ExamParticipantControlDoc {
+    finishRevocation?: FinishRevocation;
     _id: ObjectId;
     domainId: string;
     tid: ObjectId;
@@ -211,6 +223,7 @@ export interface ExamContestFeedbackFactsDoc {
 }
 
 export interface ParticipantControlView {
+    finishRevocation?: FinishRevocation;
     firstEnteredAt: Date | null;
     paused: boolean;
     pausedAt: Date | null;
@@ -293,12 +306,6 @@ function defaultControlView(): ParticipantControlView {
     };
 }
 
-function cloneDateSafe(value: Date | string | null | undefined): Date | null {
-    if (value === null || value === undefined) return null;
-    const parsed = value instanceof Date ? new Date(value.getTime()) : new Date(String(value));
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
 function cloneNetworkWindowRecord(
     raw: ExamControlNetworkWindowRecord | null | undefined,
 ): ExamControlNetworkWindowRecord | null {
@@ -339,122 +346,7 @@ export function networkSyncStateFromWindowStatus(
     return 'pending';
 }
 
-export function computeEffectiveNetworkWait(
-    control: Pick<ParticipantControlView, 'networkWait' | 'networkWindow' | 'pendingReleaseEndpoints'>,
-    effectiveDeadline: Date | null,
-    now: Date,
-): NetworkWaitState {
-    const oldPending =
-        control.networkWait.oldEndpointReleasePending === true
-        || (Array.isArray(control.pendingReleaseEndpoints) && control.pendingReleaseEndpoints.length > 0);
-    const win = control.networkWindow;
-    if (effectiveDeadline && now.getTime() >= effectiveDeadline.getTime()) {
-        return {
-            waiting: false,
-            reason: 'none',
-            obscurePaper: false,
-            confirmedLockUntil: win?.confirmedLockUntil
-                ? new Date(win.confirmedLockUntil.getTime())
-                : (control.networkWait.confirmedLockUntil
-                    ? new Date(control.networkWait.confirmedLockUntil.getTime())
-                    : null),
-            endpointId: win?.endpointId ?? control.networkWait.endpointId ?? null,
-            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    const isSwitchPending =
-        control.networkWait.waiting
-        && control.networkWait.reason === 'switch_machine_lock_pending';
-    if (!win || !effectiveDeadline) {
-        const rawConfirmed = cloneDateSafe(control.networkWait.confirmedLockUntil);
-        if (
-            !control.networkWait.waiting
-            && rawConfirmed !== null
-            && effectiveDeadline !== null
-            && rawConfirmed.getTime() < effectiveDeadline.getTime()
-            && now.getTime() >= rawConfirmed.getTime()
-        ) {
-            return resolveNetworkWaitState({
-                networkLockActive: true,
-                switchPendingConfirmation: false,
-                confirmedLockUntil: rawConfirmed,
-                effectiveDeadline,
-                now,
-                lastApplyFailed: control.networkWait.reason === 'lock_apply_failed',
-                endpointId: control.networkWait.endpointId ?? null,
-                oldEndpointReleasePending: oldPending,
-            });
-        }
-        return {
-            ...control.networkWait,
-            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    if (
-        isSwitchPending
-        && control.networkWait.endpointId
-        && win.endpointId !== control.networkWait.endpointId
-    ) {
-        return {
-            ...control.networkWait,
-            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    const lastApplyFailed =
-        win.executionStatus === 'failed' || win.executionStatus === 'capability_not_supported';
-    // Q10: After machine switch (roster or qualified spare), student MUST wait & obscure paper
-    // until the new machine genuinely confirms network lock enforcement (clientConfirmed === true),
-    // even if now < baseHardEndAt!
-    const requiresSwitchConfirm = isSwitchPending || win.switchPending === true;
-    if (requiresSwitchConfirm && !win.clientConfirmed) {
-        return {
-            waiting: true,
-            reason: lastApplyFailed ? 'lock_apply_failed' : 'switch_machine_lock_pending',
-            obscurePaper: true,
-            confirmedLockUntil: win.confirmedLockUntil ? new Date(win.confirmedLockUntil.getTime()) : null,
-            endpointId: win.endpointId,
-            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    if (win.confirmedLockUntil === null) {
-        if (!win.clientConfirmed) {
-            return {
-                waiting: true,
-                reason: requiresSwitchConfirm
-                    ? (lastApplyFailed ? 'lock_apply_failed' : 'switch_machine_lock_pending')
-                    : (lastApplyFailed ? 'lock_apply_failed' : 'extend_lock_expired_pending'),
-                obscurePaper: true,
-                confirmedLockUntil: null,
-                endpointId: win.endpointId,
-                ...(oldPending ? { oldEndpointReleasePending: true } : {}),
-            };
-        }
-        return {
-            waiting: false,
-            reason: 'none',
-            obscurePaper: false,
-            confirmedLockUntil: null,
-            endpointId: win.endpointId,
-            ...(oldPending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    const resolved = resolveNetworkWaitState({
-        networkLockActive: true,
-        confirmedLockUntil: win.confirmedLockUntil,
-        effectiveDeadline,
-        now,
-        lastApplyFailed,
-        endpointId: win.endpointId,
-        oldEndpointReleasePending: oldPending,
-    });
-    if (resolved.waiting && requiresSwitchConfirm && !lastApplyFailed) {
-        return {
-            ...resolved,
-            reason: 'switch_machine_lock_pending',
-        };
-    }
-    return resolved;
-}
+export { computeEffectiveNetworkWait };
 
 function cloneVigilSyncRecord(raw: ExamControlVigilSyncRecord | null | undefined): ExamControlVigilSyncRecord | null {
     if (!raw || typeof raw !== 'object') return null;
@@ -492,6 +384,7 @@ function toControlView(doc: ExamParticipantControlDoc | null): ParticipantContro
         networkWait: doc.networkWait ? { ...doc.networkWait } : { ...NO_NETWORK_WAIT },
         networkWindow: cloneNetworkWindowRecord(doc.networkWindow),
         vigilSync: cloneVigilSyncRecord(doc.vigilSync),
+        ...(doc.finishRevocation && { finishRevocation: { ...doc.finishRevocation } }),
         roundFeedbackFacts: doc.roundFeedbackFacts ? { ...doc.roundFeedbackFacts } : {},
     };
 }
@@ -974,6 +867,7 @@ export async function assertParticipantCanOpenRound(
     if (control.paused && !options.resumingExistingOpenRound) {
         throw new ExamControlActionError('exam_control_paused');
     }
+    await requireReady(domainId, tid.toHexString(), uid, undefined, control.controlVersion);
     return { ...control, networkWait: effectiveWait };
 }
 
@@ -1011,6 +905,7 @@ export async function assertParticipantCanWrite(
     if ('code' in decision) {
         throw new ExamControlActionError(decision.code);
     }
+    if (decision.mode !== 'idempotent_replay') await requireReady(domainId, tid.toHexString(), uid, undefined, control.controlVersion);
     return { mode: decision.mode, control: { ...control, networkWait: effectiveWait } };
 }
 
@@ -1022,6 +917,7 @@ export async function assertParticipantCanPretestInContest(
     contestTeamId?: ObjectId | null,
     options: { now?: Date; expectedControlVersion?: number; effectiveDeadline?: Date | null } = {},
 ): Promise<void> {
+    await requireReady(domainId, tid.toHexString(), uid);
     if (contestTeamId) return;
     const control = await getParticipantControl(domainId, tid, uid);
     if (
@@ -2168,6 +2064,22 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
             }
 
             let beforeState: ExamControlStateSummary;
+            const nextControlVersion = control.controlVersion + 1;
+            let finishRevocation = control.finishRevocation;
+            function revokeFinish(
+                roundId: string, closedAt: Date | null, reason: RoundCloseReason | null,
+                status: Record<string, unknown> | null,
+            ) {
+                if (!input.expectedRoundNo || !closedAt || (reason !== 'student_hand_in' && reason !== 'timeout')) {
+                    throw new ExamControlActionError('exam_control_no_round_to_reopen');
+                }
+                finishRevocation = {
+                    operationId, controlVersion: nextControlVersion, roundId, roundNo: input.expectedRoundNo,
+                    closeReason: reason, closedAt: closedAt.toISOString(),
+                    ...(!!status?.clientFinishedAt && typeof status.clientFinishedSessionId === 'string'
+                        && status.clientFinishedSessionId && { sessionId: status.clientFinishedSessionId }),
+                };
+            }
             let afterPaused = control.paused;
             let afterPausedAt = control.pausedAt;
             let afterPausedBy = control.pausedBy;
@@ -2366,6 +2278,10 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         throw new ExamControlActionError('exam_control_round_already_open');
                     }
                     const nextDeadline = eligibility.newDeadline ?? view.effectiveDeadline;
+                    const finishedStatus = contest.isClientRequired(liveTdoc)
+                        ? await contest.getStatus(input.domainId, input.tid, input.targetUid) as Record<string, unknown> | null
+                        : null;
+                    revokeFinish(latest._id.toHexString(), latest.closedAt, resolveRoundCloseReason(latest.closeReason), finishedStatus);
                     const existingHistory: NonNullable<import('./set-round').RoundDoc['reopenHistory']> =
                         Array.isArray(latest.reopenHistory) ? latest.reopenHistory : [];
                     const updated = await roundsColl.updateOne(
@@ -2580,6 +2496,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     const nextDeadline = eligibility.newDeadline ?? legacy.effectiveDeadline;
                     const wasFinalized = isExamPaperFinalized(status);
                     const nextUsed = wasFinalized ? Math.max(0, examAttemptsUsed(status) - 1) : examAttemptsUsed(status);
+                    if (!legacy.startedAt) throw new ExamControlActionError('exam_control_no_round_to_reopen');
+                    revokeFinish(`legacy.${legacy.startedAt.getTime()}.${nextUsed}`, legacy.closedAt, legacy.closeReason, status);
                     const updateFilter: Record<string, unknown> = {
                         domainId: input.domainId,
                         docType: document.TYPE_CONTEST,
@@ -2636,7 +2554,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     : [];
             }
 
-            const nextControlVersion = control.controlVersion + 1;
+            const revocationPatch = finishRevocation ? { finishRevocation } : {};
             if (existingControlDoc) {
                 const saved = await controlsColl().updateOne(
                     {
@@ -2652,6 +2570,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                             pausedAt: afterPausedAt,
                             pausedBy: afterPausedBy,
                             controlVersion: nextControlVersion,
+                            ...revocationPatch,
                             updatedAt: now,
                             updatedBy: input.actor._id,
                         },
@@ -2669,6 +2588,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     pausedAt: afterPausedAt,
                     pausedBy: afterPausedBy,
                     controlVersion: nextControlVersion,
+                    ...revocationPatch,
                     networkWait: { ...NO_NETWORK_WAIT },
                     updatedAt: now,
                     updatedBy: input.actor._id,
@@ -2794,6 +2714,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     controlVersion: nextControlVersion,
                     roundNo: afterRoundNo,
                     closeReason: afterCloseReason,
+                    finishRevocation,
                     clearStudentFinished: input.action === 'undo_hand_in' || input.action === 'reopen_timeout_round',
                 },
             };
@@ -2820,6 +2741,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
             controlVersion: committed.postCommitSync.controlVersion,
             roundNo: committed.postCommitSync.roundNo,
             closeReason: committed.postCommitSync.closeReason,
+            finishRevocation: committed.postCommitSync.finishRevocation,
             clearStudentFinished: committed.postCommitSync.clearStudentFinished,
             actorUid: input.actor._id,
         });

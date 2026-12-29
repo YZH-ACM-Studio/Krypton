@@ -1,0 +1,297 @@
+import { createHash } from 'node:crypto';
+import { type Collection, type Document, MongoServerError, ObjectId } from 'mongodb';
+import { Logger } from '@hydrooj/utils';
+import { NO_NETWORK_WAIT, parseVigilSitting, type VigilCheck, type VigilSitting } from '@hydrooj/common';
+import { localizedErrorText, ValidationError } from '../error';
+import type { VigilClientSessionDoc } from '../interface';
+import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
+import { withContestEditReadBoundary } from '../lib/contest-edit-boundary';
+import { computeEffectiveNetworkWait } from '../lib/exam-network-wait';
+import type { ParticipantControlView } from './exam-control';
+import type { ExamEventDoc } from './exam-event';
+import type { EndpointSeatBindingDoc } from './endpoint-seat-binding';
+import {
+    admissionFor, approveChecks, decideReadiness, parseChecks, readReadinessFrame,
+    type Admission, type GateApproval, type GateIntent, type GatePolicy, type ReadinessContext, type ReadinessFrame,
+} from './exam-readiness';
+
+const logger = new Logger('vigil-readiness');
+
+interface Database {
+    collection<T extends Document = Document>(name: string): Collection<T>;
+}
+
+interface Owner {
+    domainId: string;
+    tid: ObjectId;
+    uid: number;
+    sessionId: string;
+    sid?: string;
+}
+
+interface PolicyTarget {
+    domainId: string;
+    tid: ObjectId;
+    schoolId: ObjectId;
+    eventId: ObjectId;
+}
+
+interface PolicyRow extends PolicyTarget, GatePolicy {
+    _id: ObjectId;
+    updatedAt: Date;
+    actorUid: number;
+}
+
+interface ApprovalRow extends GateApproval {
+    _id: string;
+    key: string;
+    fingerprint: string;
+}
+
+interface AdmissionRow extends Admission {
+    _id: string;
+    updatedAt: Date;
+}
+
+interface RoundRow {
+    _id: ObjectId;
+    domainId: string;
+    tid: ObjectId;
+    participantKey: string;
+    roundNo: number;
+    state: 'open' | 'closed';
+    closeReason?: string;
+    supplementPids?: number[];
+    effectiveDeadlineAt?: Date;
+}
+
+export type ApprovalCommand = Omit<GateApproval, 'approvedAt'>;
+export interface Prepared extends ReadinessContext {
+    owner: Owner;
+    participant: string;
+    version: string;
+}
+
+function fingerprint(parts: unknown) {
+    return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function changed(): never {
+    throw new ValidationError('target_changed', null, localizedErrorText`考生、座位或规则已经变化，请刷新后重试。`);
+}
+
+function intentOf(row: RoundRow): GateIntent {
+    const continuing = row.state === 'open' || (row.closeReason === 'student_hand_in' && row.supplementPids?.length);
+    return continuing ? { roundId: row._id.toHexString(), roundNo: row.roundNo } : { roundId: null, roundNo: row.roundNo + 1 };
+}
+
+function sameIntent(a: GateIntent, b: GateIntent) {
+    return a.roundId === b.roundId && a.roundNo === b.roundNo;
+}
+
+function stalePolicy(): never {
+    throw new ValidationError('expectedRevision', null, localizedErrorText`检查规则已更新，请重新核对。`);
+}
+
+type FrameSource = (target: VigilSitting, revision: number) => Promise<unknown>;
+type LegacySource = (domainId: string, tid: ObjectId, uid: number) => Promise<GateIntent | null>;
+
+export class ReadinessRepository {
+    constructor(private db: Database, private facts: FrameSource, private legacy: LegacySource) {}
+
+    private get policies() { return this.db.collection<PolicyRow>('exam.readiness.policies'); }
+    private get approvals() { return this.db.collection<ApprovalRow>('exam.readiness.approvals'); }
+    private get admissions() { return this.db.collection<AdmissionRow>('exam.readiness.admissions'); }
+    private get events() { return this.db.collection<ExamEventDoc>('exam.events'); }
+    private get sessions() { return this.db.collection<VigilClientSessionDoc>('vigil.client_sessions'); }
+
+    async indexes() {
+        await this.policies.createIndex({ domainId: 1, tid: 1, schoolId: 1 }, { name: 'exam_gate_by_school' });
+        await this.approvals.createIndex({ key: 1, policyRev: 1, 'intent.roundNo': 1, approvedAt: -1 }, { name: 'exam_gate_grants' });
+    }
+
+    async readPolicy(target: PolicyTarget): Promise<GatePolicy> {
+        const { eventId, domainId, tid, schoolId } = target;
+        const row = await this.policies.findOne({ _id: eventId, domainId, tid, schoolId });
+        return row ? { revision: row.revision, required: parseChecks(row.required, true) } : { revision: 0, required: [] };
+    }
+
+    async policy(input: PolicyTarget & { expectedRevision: number; actorUid: number; required: VigilCheck[] }) {
+        const { domainId, tid, schoolId, eventId, actorUid, expectedRevision } = input;
+        const required = parseChecks(input.required, true);
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isSafeInteger(actorUid) || actorUid <= 0) stalePolicy();
+        const event = await this.events.findOne({
+            _id: eventId, domainId, schoolId, type: 'krypton', contestId: tid, lifecycle: { $in: ['draft', 'scheduled'] },
+        });
+        if (!event) changed();
+        const values = { domainId, tid, schoolId, eventId, required, actorUid, updatedAt: new Date(), revision: expectedRevision + 1 };
+        if (expectedRevision === 0) {
+            try {
+                await this.policies.insertOne({ _id: eventId, ...values });
+            } catch (error) {
+                if (error instanceof MongoServerError && error.code === 11000) stalePolicy();
+                throw error;
+            }
+        } else {
+            const result = await this.policies.updateOne({ _id: eventId, domainId, tid, schoolId, revision: expectedRevision }, { $set: values });
+            if (!result.matchedCount) stalePolicy();
+        }
+        logger.info('policy event=%s revision=%d actor=%d required=%d', eventId, values.revision, actorUid, required.length);
+        return values;
+    }
+
+    private async local(owner: Owner) {
+        const { domainId, tid, uid, sessionId } = owner;
+        const row = await this.sessions.findOne({
+            domainId, uid, contestId: tid, vigilSessionId: sessionId, active: true, expiresAt: { $gt: new Date() },
+            ...(owner.sid && { sid: owner.sid }),
+        });
+        if (!row) changed();
+        const candidates = await this.policies.find({ domainId, tid }).limit(201).toArray();
+        if (!candidates.length) return null;
+        if (candidates.length > 200) throw new Error('exam_gate_policy_limit');
+        const seat = await this.db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').findOne({
+            domainId, status: 'active', endpointId: row.machineId,
+        }, { projection: { schoolId: 1, revision: 1 } });
+        if (!seat || seat.revision !== row.bindingRevision) changed();
+        const events = await this.events.find({
+            domainId, type: 'krypton', contestId: tid, lifecycle: 'scheduled', schoolId: seat.schoolId,
+            _id: { $in: candidates.map((policy) => policy.eventId) },
+        }, { projection: { revision: 1 } }).limit(2).toArray();
+        if (!events.length) return null;
+        if (events.length !== 1) throw new ValidationError('eventId', null, localizedErrorText`本校同一题集关联了多份开卷检查规则，请联系考务核对。`);
+        const [event] = events;
+        const policy = candidates.find((item) => item.eventId.equals(event._id));
+        if (!policy || !policy.schoolId.equals(seat.schoolId)) changed();
+        const target = parseVigilSitting({
+            domainId, tid: tid.toHexString(), uid, sessionId, machineId: row.machineId,
+            bindingRev: seat.revision, bindingEpoch: row.bindingEpoch, eventId: event._id.toHexString(),
+        });
+        const participant = participantKey(uid, row.participationMode === 'team' ? row.teamId : null);
+        const [control, round] = await Promise.all([
+            this.db.collection<ParticipantControlView>('contest.examControls').findOne({ domainId, tid, uid }, {
+                projection: { controlVersion: 1, paused: 1, networkWait: 1, networkWindow: 1 },
+            }),
+            this.db.collection<RoundRow>('contest.rounds').findOne({ domainId, tid, participantKey: participant }, {
+                sort: { roundNo: -1 }, projection: { roundNo: 1, state: 1, closeReason: 1, supplementPids: 1, effectiveDeadlineAt: 1 },
+            }),
+        ]);
+        const controlVersion = control?.controlVersion ?? 0;
+        if (!Number.isSafeInteger(controlVersion) || controlVersion < 0) changed();
+        const intent = round ? intentOf(round) : await this.legacy(domainId, tid, uid) ?? { roundId: null, roundNo: 1 };
+        const now = new Date();
+        const network = computeEffectiveNetworkWait({
+            networkWait: control?.networkWait ?? NO_NETWORK_WAIT, networkWindow: control?.networkWindow ?? null, pendingReleaseEndpoints: [],
+        }, round?.effectiveDeadlineAt ?? control?.networkWindow?.desiredHardEndAt ?? null, now);
+        const hardStop = control?.paused ? 'paused' as const : network.waiting ? 'network' as const
+            : round?.state === 'open' && round.effectiveDeadlineAt && round.effectiveDeadlineAt <= now ? 'deadline' as const : undefined;
+        const version = fingerprint([target, participant, event.revision, policy.revision, controlVersion, hardStop]);
+        const key = fingerprint([domainId, tid, uid, event._id]);
+        return { version, key, target, participant, policy: { revision: policy.revision, required: parseChecks(policy.required, true) }, controlVersion, intent, hardStop };
+    }
+
+    private async fetch(target: VigilSitting, revision: number): Promise<ReadinessFrame | null> {
+        let response: unknown;
+        try {
+            response = await this.facts(target, revision);
+        } catch (error) {
+            logger.warn('readiness missing event=%s epoch=%d revision=%d error=%s',
+                target.eventId, target.bindingEpoch, revision, error instanceof Error ? error.name : 'unknown');
+            return null;
+        }
+        return readReadinessFrame(response, target, revision);
+    }
+
+    /** Fetch remote facts before entering contest/team/participant boundaries. */
+    async prepare(owner: Owner): Promise<Prepared | null> {
+        const local = await this.local(owner);
+        if (!local) return null;
+        const { version, key, target, participant, policy, controlVersion, intent } = local;
+        const [frame, admission, approvals] = await Promise.all([
+            this.fetch(target, policy.revision),
+            this.admissions.findOne({ _id: key }),
+            this.approvals.find({ key, policyRev: policy.revision, 'intent.roundNo': intent.roundNo,
+                'target.machineId': target.machineId, 'target.bindingRev': target.bindingRev })
+                .sort({ approvedAt: -1, _id: -1 }).limit(32).toArray(),
+        ]);
+        let previous = admission?.updatedAt;
+        const current: ReadinessContext['current'] = { target, policy, controlVersion, intent, hardStop: local.hardStop, frame, admission, approvals, now: Date.now() };
+        const revalidate = async () => {
+            const live = await this.local(owner);
+            return live?.version === version && sameIntent(live.intent, current.intent);
+        };
+        return {
+            current, version, owner, participant, revalidate,
+            remember: async (accepted) => {
+                const live = await this.local(owner);
+                if (live?.version !== version || live.hardStop || !sameIntent(live.intent, accepted.intent)) changed();
+                const updatedAt = new Date(Math.max(Date.now(), (previous?.getTime() ?? 0) + 1));
+                let applied = false;
+                try {
+                    const result = await this.admissions.updateOne({
+                        _id: key, ...(previous ? { updatedAt: previous } : { updatedAt: { $exists: false } }),
+                    }, { $set: { ...accepted, updatedAt } }, { upsert: !previous });
+                    applied = !!(result.matchedCount || result.upsertedCount);
+                } catch (error) {
+                    if (!(error instanceof MongoServerError) || error.code !== 11000) throw error;
+                }
+                if (applied) previous = updatedAt;
+                else {
+                    // Two readiness polls may observe the same successful resume.
+                    const existing = await this.admissions.findOne({ _id: key });
+                    if (!existing || !sameIntent(existing.intent, accepted.intent)
+                        || fingerprint(existing.target) !== fingerprint(accepted.target)
+                        || existing.policyRev !== accepted.policyRev || existing.bootId !== accepted.bootId
+                        || existing.processId !== accepted.processId || fingerprint(existing.approvals) !== fingerprint(accepted.approvals)) changed();
+                    previous = existing.updatedAt;
+                }
+                Object.assign(current, { intent: accepted.intent, admission: accepted });
+                logger.info('admitted event=%s epoch=%d revision=%d round=%d exceptions=%d',
+                    target.eventId, target.bindingEpoch, policy.revision, accepted.intent.roundNo, accepted.approvals.length);
+            },
+        };
+    }
+
+    async admitResume(scope: Prepared) {
+        const { current, owner, participant } = scope;
+        if (!current.intent.roundId || !current.frame?.bootId || Date.parse(current.frame.validUntil) <= Date.now()) return;
+        const decision = decideReadiness({ ...current, now: Date.now() });
+        if (!decision.mayResume || decision.action === 'reconnect') return;
+        await withSetParticipantBoundary(owner.domainId, owner.tid, participant, async () => {
+            if (!await scope.revalidate()) changed();
+            const admission = admissionFor({ ...current, now: Date.now() }, current.intent);
+            await scope.remember(admission);
+            current.admission = admission;
+        });
+    }
+
+    async approve(scope: Prepared, request: ApprovalCommand, authorize: () => Promise<void>) {
+        const { owner, current, participant } = scope;
+        const { domainId, tid, uid } = owner;
+        const key = fingerprint([domainId, tid, uid, new ObjectId(current.target.eventId)]);
+        const commandId = fingerprint([domainId, tid, request.operationId]);
+        const id = fingerprint([request.actorUid, request.confirmed, request.target, request.intent.roundId, request.intent.roundNo,
+            request.policyRev, request.controlVersion, request.reason, request.items]);
+        return withContestEditReadBoundary(domainId, tid, () => withSetParticipantBoundary(domainId, tid, participant, async () => {
+            await authorize();
+            if (request.policyRev !== current.policy.revision || request.controlVersion !== current.controlVersion
+                || fingerprint(request.target) !== fingerprint(current.target)
+                || !sameIntent(request.intent, current.intent) || !await scope.revalidate()) changed();
+            const existing = await this.approvals.findOne({ _id: commandId });
+            if (existing) {
+                if (existing.fingerprint !== id) changed();
+                return existing;
+            }
+            const latest = await this.approvals.find({ key, policyRev: request.policyRev, 'intent.roundNo': current.intent.roundNo,
+                'target.machineId': current.target.machineId, 'target.bindingRev': current.target.bindingRev })
+                .sort({ approvedAt: -1, _id: -1 }).limit(32).toArray();
+            const fresh = { ...current, approvals: latest, now: Date.now() };
+            if (!request.items.every((item) => decideReadiness(fresh).blocking.includes(item))) changed();
+            const grant = approveChecks(fresh, request);
+            await this.approvals.insertOne({ ...grant, _id: commandId, key, fingerprint: id });
+            logger.info('exception operation=%s actor=%d revision=%d round=%d items=%s',
+                grant.operationId, grant.actorUid, grant.policyRev, grant.intent.roundNo, grant.items.join(','));
+            return grant;
+        }));
+    }
+}

@@ -46,3 +46,11 @@ export async function withSetParticipantBoundary<T>(
         if (tails.get(key) === current) tails.delete(key);
     }
 }
+
+/**
+ * Session changes and recovery writes share one student key across contests and teams.
+ * Acquire this after any contest and participant boundaries. Never wait on Vigil while holding it.
+ */
+export function withVigilIdentity<T>(domainId: string, uid: number, work: () => Promise<T>) {
+    return withSetParticipantBoundary(domainId, 'vigil:identity', participantKey(uid), work);
+}

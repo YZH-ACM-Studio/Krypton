@@ -886,7 +886,7 @@ describe('VigilStudentFinishHandler unified teardown without N+1 scans', () => {
                                 }
                                 return {
                                     find: () => ({ project() { return this; }, toArray: async () => [] }),
-                                    findOne: async () => null,
+                                    findOne: async () => name === 'vigil.client_sessions' ? { domainId: 'course', uid: 42 } : null,
                                 };
                             },
                         },
@@ -977,5 +977,46 @@ describe('VigilStudentFinishHandler unified teardown without N+1 scans', () => {
         expect(result.finalizedIds).to.deep.equal([]);
         expect(result.deleteCalls).to.deep.equal(['ses_exit']);
         expect(result.documentFindCalls).to.equal(0);
+    });
+});
+
+describe('confirmed GUI binding', () => {
+    it('observes the same operation from pending to applied without resending the selection', async () => {
+        const sessionId = 'ses_1';
+        const operationId = `bind_${'e'.repeat(32)}`;
+        const ojContestId = 'b'.repeat(24);
+        const pending = { status: 'pending_switch', operationId, sessionId, ojContestId };
+        let step = 0;
+        await withBridge(async (url, init) => {
+            if (step++ === 0) {
+                expect(String(url)).to.match(/\/select-contest$/);
+                return Response.json(pending);
+            }
+            expect(String(url)).to.match(/\/transition-status$/);
+            expect(JSON.parse(String(init?.body))).to.deep.equal({ sessionId, operationId });
+            if (step === 2) return Response.json(pending);
+            return Response.json({ status: 'bound', sessionId, ojContestId, bindingEpoch: 9, bindingRevision: 3 });
+        }, async (bridge) => {
+            const result = await bridge.selectContestOnVigil({ sessionId, ojContestId, ojUserId: 2, domainId: 'course', machineId: 'pc' });
+            expect(result).to.include({ requestId: operationId, status: 'pending_approval', ojContestId });
+            const poll = () => bridge.getSelectStatusOnVigil({ requestId: operationId, sessionId });
+            expect(await poll()).to.include({ requestId: operationId, status: 'pending_approval', ojContestId });
+            expect(await poll()).to.include({ status: 'bound', ojContestId, bindingEpoch: 9, bindingRevision: 3 });
+        });
+    });
+
+    it('skips sync only for identical authoritative control fields', async () => {
+        await withBridge(async () => { throw new Error('unexpected request'); }, async (bridge) => {
+            const fields = {
+                paused: false, controlVersion: 1, roundNo: 1, seatLabel: 'D1', closeReason: null,
+                effectiveDeadlineAt: null, baseDeadlineAt: null,
+            };
+            expect(bridge.sameConfirmedControl({ ...fields }, fields)).to.equal(true);
+            expect(bridge.sameConfirmedControl(undefined, fields)).to.equal(false);
+            for (const change of [
+                { paused: true }, { controlVersion: 2 }, { roundNo: 2 }, { seatLabel: 'D2' }, { closeReason: 'timeout' },
+                { effectiveDeadlineAt: '2026-12-29T20:10:00.000Z' }, { baseDeadlineAt: '2026-12-29T20:10:00.000Z' },
+            ]) expect(bridge.sameConfirmedControl(fields, { ...fields, ...change })).to.equal(false);
+        });
     });
 });

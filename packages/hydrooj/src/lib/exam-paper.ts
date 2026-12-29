@@ -70,6 +70,11 @@ export function legacyExamAttemptTag(status?: ExamPaperStatusClock | null): stri
     return startAt ? `${startAt.getTime()}.${examAttemptsUsed(status)}` : null;
 }
 
+export function legacyExamRoundId(status?: ExamPaperStatusClock | null): string | null {
+    const tag = legacyExamAttemptTag(status);
+    return tag ? `legacy.${tag}` : null;
+}
+
 export function canRetakeExamPaper(
     tdoc: ExamPaperContestClock & { statusRecalcToken?: string }, status: ExamPaperStatusClock | null | undefined, now: Date,
 ) {

@@ -41,6 +41,7 @@ hydroHost.app = hydroHost.app ?? {
 };
 
 interface MockStatusDoc {
+    examAttemptsUsed?: number;
     attend?: number;
     startAt?: Date | null;
     paperFinalizedAt?: Date;
@@ -750,6 +751,28 @@ describe('TIME.3 backend student control-status, obscurePaper and submit gating'
         expect(ended.body.closeReason).to.equal('timeout');
         expect(ended.body.canWrite).to.equal(false);
         expect(ended.body.effectiveDeadlineAt).to.equal('2026-10-18T10:00:00.000Z');
+    });
+
+    it('keeps the exception for this legacy attempt and excludes the next attempt at the same timestamp', async () => {
+        const { approveChecks, withReadiness } = require('../src/model/exam-readiness') as typeof import('../src/model/exam-readiness');
+        const startAt = new Date('2026-10-18T09:05:00.000Z');
+        currentTdoc = makeLegacyExamTdoc();
+        currentTsdoc = { attend: 1, startAt, examAttemptsUsed: 1 };
+        currentControl = makeDefaultControl({ controlVersion: 3 });
+        const current: import('../src/model/exam-readiness').ReadinessInput = {
+            target: { domainId: DOMAIN, tid: TID.toHexString(), uid: UID, machineId: 'pc', sessionId: 's', bindingRev: 1, bindingEpoch: 1, eventId: 'a'.repeat(24) },
+            policy: { revision: 1, required: ['recording'] }, frame: null, admission: null, approvals: [], controlVersion: 3,
+            now: Date.now(), intent: { roundId: `legacy.${startAt.getTime()}.1`, roundNo: 2 },
+        };
+        current.approvals.push(approveChecks(current, {
+            items: ['recording'], operationId: 'approval1', actorUid: 3, reason: 'checked', confirmed: true,
+        }));
+        await withReadiness({ current, revalidate: async () => true, remember: async () => {} }, async () => {
+            const route = () => invokeControlStatusRoute('paper', '2026-10-18T09:20:00.000Z');
+            expect((await route()).body.canWrite).to.equal(true);
+            currentTsdoc = { attend: 1, startAt, examAttemptsUsed: 2 };
+            expect((await route()).body.blockReason).to.equal('exam_control_readiness_wait');
+        });
     });
 
     it('supports legacy rule===exam and legacy rule===acm contests on control-status route', async () => {

@@ -134,6 +134,7 @@ const DomainJoinPage = lazyPage(loadDomainMisc, 'DomainJoinPage');
 const BsodPage = lazyPage(loadError, 'BsodPage');
 const ErrorPage = lazyPage(loadError, 'ErrorPage');
 const ExamContestPage = lazyPage(() => import('@/pages/exam-mode/contest'), 'ExamContestPage');
+const VigilEntryPage = lazyPage(() => import('@/pages/exam-mode/entry'), 'VigilEntryPage');
 const ExamModeHomePage = lazyPage(() => import('@/pages/exam-mode/index'), 'ExamModeHomePage');
 const ContestWorkspacePage = lazyPage(() => import('@/pages/exam-mode/workspace'), 'ContestWorkspacePage');
 const ExamClassroomPage = lazyPage(() => import('@/pages/exam-classroom'), 'ExamClassroomPage');
@@ -426,6 +427,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
   '_spike-webview.html': SpikeWebViewProbePage,
 
   // Phase 2: exam-mode (paper workflow)
+  'vigil_entry.html': VigilEntryPage,
   'exam_mode_home.html': ExamModeHomePage,
   'exam_contest.html': ExamContestPage,
   'exam_paper.html': SetWorkspacePage,

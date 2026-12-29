@@ -869,3 +869,34 @@ it('CORE-03: handInRound closing open round and settleInside timeout settlement 
     assert.equal(afterTimeout?.closeReason, 'timeout');
     assert.equal(afterTimeout?.supplementPids, undefined);
 });
+
+it('rechecks required device and recording facts before issuing a configured individual or team paper', async () => {
+    const { withReadiness } = require('../src/model/exam-readiness') as typeof import('../src/model/exam-readiness');
+    const target = {
+        domainId, tid: tid.toHexString(), eventId: new ObjectId().toHexString(), uid: 1,
+        machineId: 'pc', sessionId: 's1', bindingRev: 7, bindingEpoch: 1,
+    };
+    const input = {
+        domainId, tid, uid: 1, settings: config.settings, now: baseTime, beginAt: contestDoc.beginAt,
+        endAt: contestDoc.endAt, poolPids: [1], poolKinds: new Map([[1, 'single' as const]]), randomInt: () => 0,
+    };
+    const current = {
+        target, policy: { revision: 1, required: ['recording' as const] }, frame: null, admission: null, approvals: [],
+        intent: { roundId: null, roundNo: 1 }, now: Date.now(), controlVersion: 0,
+    };
+    const remember = async () => { assert.fail('blocked admission must not persist'); };
+    for (const contestTeamId of [new ObjectId(), null]) {
+        await withReadiness({ current, revalidate: async () => true, remember }, async () => {
+            await assert.rejects(model.openOrResumeRound({ ...input, contestTeamId }), (e: { params: string[] }) => e.params?.[0] === 'exam_control_readiness_wait');
+        });
+        assert.equal(coll('contest.rounds').docs.length, 0);
+        assert.equal(claimed.length, 0);
+    }
+    const first = round();
+    await withReadiness({ current, revalidate: async () => true, remember }, async () => {
+        await assert.rejects(model.openOrResumeRound(input), (e: { params: string[] }) => e.params?.[0] === 'exam_control_readiness_wait');
+        await assert.rejects(model.saveOfficialKind(save(first)), (e: { params: string[] }) => e.params?.[0] === 'exam_control_readiness_wait');
+    });
+    assert.equal(coll('contest.rounds').docs.length, 1);
+    assert.equal(coll('contest.rounds').docs[0].startedAt.getTime(), first.startedAt.getTime());
+});

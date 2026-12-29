@@ -1,0 +1,174 @@
+import { strict as assert } from 'node:assert';
+import Module from 'node:module';
+import { it } from 'node:test';
+import { ObjectId } from 'mongodb';
+import { createDraftConfig } from '@hydrooj/common';
+import type { RecoveryTarget } from '../src/lib/exam-recovery-contract';
+
+interface Endpoint {
+    request: { body: unknown; query: { pid?: string } };
+    response: { body: RecoveryTarget & { items: Array<{ pid: number; problemRev: string; answerRev: string; body?: unknown; status: string }> } };
+    get(): Promise<void>;
+    post(): Promise<void>;
+}
+
+for (const legacy of [true, false]) {
+    it(`only the active student on the issued ${legacy ? 'legacy' : 'configured'} paper can recover`, async () => {
+        const tid = new ObjectId();
+        const now = Date.now();
+        const tdoc = {
+            domainId: 'school', docId: tid, rule: 'exam', pids: [1, 2], beginAt: new Date(now - 120000), endAt: new Date(now + 60000),
+            ...legacy ? {} : { setConfig: { ...createDraftConfig('exam'), publication: 'published' } },
+        };
+        const examJournalAfter = new ObjectId();
+        const status = { examJournalAfter, startAt: new Date(now - 1000), attend: 1 };
+        const round = { _id: new ObjectId(), paperPids: [1, 2], state: 'open', startedAt: status.startAt };
+        const machine = {
+            domainId: 'school', contestId: tid, uid: 202, machineId: 'pc-1', vigilSessionId: 's1',
+            active: true, expiresAt: tdoc.endAt, bindingEpoch: 1,
+        };
+        const restoreGlobal = Object.getOwnPropertyDescriptor(globalThis, 'Hydro');
+        const loaded = Module as unknown as { _load: (request: string, parent: NodeModule, main: boolean) => unknown };
+        const original = loaded._load;
+        const path = require.resolve('../src/handler/exam-recovery-draft');
+        let paused = false;
+        const official: { pid: number; createdAt: Date; lockedKinds: string[] }[] = [];
+        const submissions: { _id: number; rid: ObjectId }[] = [];
+        let draft: Record<string, unknown> | undefined;
+        const writes: string[] = [];
+        let notify!: () => void;
+        let release!: () => void;
+        const saving = new Promise<void>((resolve) => { notify = resolve; });
+        const finish = new Promise<void>((resolve) => { release = resolve; });
+        const db = {
+            collection(name: string) {
+                assert.ok(['contest.rounds', 'contest.answers', 'contest.recoveryDrafts'].includes(name));
+                return {
+                    findOne: async (filter: Record<string, unknown>) => {
+                        assert.equal(name, 'contest.rounds');
+                        assert.equal(filter.participantKey, 'u:202');
+                        return round;
+                    },
+                    find: (filter: Record<string, unknown>) => ({
+                        toArray: async () => {
+                            if (name !== 'contest.recoveryDrafts') return [];
+                            assert.equal(filter.uid, 202);
+                            return draft ? [draft] : [];
+                        },
+                    }),
+                    insertOne: async (row: Record<string, unknown>) => {
+                        notify();
+                        await finish;
+                        writes.push(name);
+                        draft = row;
+                    },
+                };
+            },
+        };
+        const modules: Record<string, unknown> = {
+            '../service/server': { Handler: class {} },
+            '../service/db': { __esModule: true, default: db },
+            '../model/contest': { get: async () => tdoc, getStatus: async () => status, isClientFinished: () => false },
+            '../model/contest-team': {},
+            '../model/exam-control': { assertParticipantCanWrite: async () => {
+                if (paused) throw new Error('paused');
+                return { control: { controlVersion: 4 } };
+            } },
+            '../model/paper-draft': { coll: { find: () => ({ toArray: async () => official }) } },
+            '../model/problem': { getMulti: (_domain: string, match: { docId: { $in: number[] } }) => ({
+                batchSize: () => match.docId.$in.map((docId) => ({ docId, problemKind: docId === 2 ? 'single' : docId === 3 ? 'true_false' : 'programming', config: { type: 'default' } })),
+            }) },
+            '../model/record': { coll: { aggregate: ([{ $match }]: { $match: Record<string, unknown> }[]) => ({
+                toArray: async () => {
+                    if (!legacy) return [];
+                    assert.equal($match.uid, 202);
+                    assert.equal($match.contest, tid);
+                    assert.deepEqual($match._id, { $gt: examJournalAfter });
+                    return submissions;
+                },
+            }) } },
+            '../model/system': { get: () => 4096 },
+            '../model/set-round': { isActiveSupplementRound: () => false },
+            '../lib/set-participation-access': { assertSetAudience: async () => {}, assertSetParticipation: async () => ({ hasClient: true, status }) },
+        };
+        try {
+            loaded._load = function inject(id, parent, main) {
+                if (Object.hasOwn(modules, id) && parent.filename.includes('exam-recovery-draft')) return modules[id];
+                return original.call(this, id, parent, main);
+            };
+            Object.defineProperty(globalThis, 'Hydro', { configurable: true, value: { model: { vigilguard: {
+                clientSessionKeyFromSession: () => 'login',
+                currentClientSession: async () => machine,
+            } } } });
+            delete require.cache[path];
+            const endpoint = require(path) as typeof import('../src/handler/exam-recovery-draft');
+            const routes = new Map<string, object>();
+            await endpoint.apply({ Route: (_name, route, HandlerClass) => { routes.set(route, HandlerClass.prototype); } });
+            assert.equal(routes.size, 2);
+            const handler: Endpoint = Object.assign(Object.create(routes.get('/paper/:tid/round/recovery-drafts')!), {
+                checkPriv() {}, domain: { _id: 'school' }, user: { _id: 202 }, session: {},
+                request: { params: { tid: tid.toHexString() }, query: {} }, response: {},
+            });
+            await handler.get();
+            const { items, ...target } = handler.response.body;
+            assert.deepEqual(items.map((row) => row.pid), [1, 2]);
+            const put = {
+                pid: 1, action: 'put', kind: 'program', language: 'cc', body: 'unsubmitted',
+                operationId: 'first_edit', baseAnswerRev: items[0].answerRev, expectedRev: 0, problemRev: items[0].problemRev,
+            };
+            handler.request.body = { ...target, items: [put] };
+            const writing = handler.post();
+            await Promise.race([saving, writing]);
+            const { withVigilIdentity } = require('../src/lib/set-participant-boundary') as typeof import('../src/lib/set-participant-boundary');
+            const switched = withVigilIdentity('school', 202, async () => writes.push('switch'));
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            release();
+            await Promise.all([writing, switched]);
+            handler.request.query.pid = '1';
+            await handler.get();
+            assert.equal(handler.response.body.items[0].body, 'unsubmitted');
+            handler.request.query.pid = '3';
+            await assert.rejects(handler.get());
+            handler.request.query.pid = '1';
+            machine.bindingEpoch = 3;
+            await assert.rejects(handler.post());
+            machine.uid = 203;
+            await assert.rejects(handler.get());
+            machine.uid = 202;
+            machine.active = false;
+            await assert.rejects(handler.get());
+            machine.active = true;
+            paused = true;
+            await assert.rejects(handler.get(), /paused/);
+            if (legacy) {
+                paused = false;
+                tdoc.pids.push(3);
+                official.push(...[1, 2].map((pid) => ({ pid, createdAt: new Date(), lockedKinds: ['single'] })));
+                delete handler.request.query.pid;
+                await handler.get();
+                assert.deepEqual(handler.response.body.items.map((row) => row.pid), [1]);
+                const { items: [program], ...current } = handler.response.body;
+                for (const pid of [2, 3]) {
+                    handler.request.query.pid = String(pid);
+                    await assert.rejects(handler.get());
+                    handler.request.body = { ...current, items: [{ ...put, pid }] };
+                    await assert.rejects(handler.post());
+                }
+                handler.request.query.pid = '1';
+                await handler.get();
+                assert.equal(handler.response.body.items[0].body, 'unsubmitted');
+                const previous = program.answerRev;
+                submissions.push({ _id: 1, rid: new ObjectId() });
+                await handler.get();
+                assert.notEqual(handler.response.body.items[0].answerRev, previous);
+                assert.equal(handler.response.body.items[0].status, 'draft_conflict');
+            }
+            assert.deepEqual(writes, ['contest.recoveryDrafts', 'switch']);
+        } finally {
+            loaded._load = original;
+            delete require.cache[path];
+            if (restoreGlobal) Object.defineProperty(globalThis, 'Hydro', restoreGlobal);
+            else Reflect.deleteProperty(globalThis, 'Hydro');
+        }
+    });
+}

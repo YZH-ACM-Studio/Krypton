@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import {
+  controlBannerInfo,
+  parseStudentExamControl,
   isProblemControlReadOnly,
   isProblemLockedBySupplement,
   supplementLockedBannerInfo,
@@ -788,4 +790,21 @@ describe('exam-mode shell control poller, obscurePaper and domainPath', () => {
     expect(screen.getByRole('button', { name: '运行自测' })).not.toBeDisabled();
     expect(screen.getByRole('textbox', { name: /第 1 空/ })).not.toBeDisabled();
   });
+});
+
+it('separates an admission wait from a non-blocking camera warning during an open round', () => {
+  const snapshot: ExamControlSnapshot = {
+    status: parseStudentExamControl({ ...makeControl(), canWrite: false, obscurePaper: true,
+      blockReason: 'exam_control_readiness_wait', readiness: { blocking: ['recording'], warnings: [], excepted: [] } }),
+    disconnectedReadOnly: false, unconfirmedMs: 0, lastOjConfirmedMonoMs: 0, lastPollError: null,
+    initialBootObscured: false, reloadRequired: false,
+  };
+  expect(controlBannerInfo(snapshot)?.detail).toContain('录像');
+  expect(isProblemControlReadOnly(snapshot, 1)).toBe(true);
+  snapshot.status = parseStudentExamControl({ ...makeControl(),
+    readiness: { blocking: [], warnings: ['cameraFrame'], excepted: ['recording'] } });
+  expect(controlBannerInfo(snapshot)?.detail).toContain('摄像头');
+  expect(isProblemControlReadOnly(snapshot, 1)).toBe(false);
+  expect(() => parseStudentExamControl({ ...makeControl(),
+    readiness: { blocking: ['unknown'], warnings: [], excepted: [] } })).toThrow();
 });

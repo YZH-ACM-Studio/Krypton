@@ -1,8 +1,7 @@
 /**
  * /exam-mode index — exam selector inside the standalone exam shell.
  *
- * Students always land here first after Vigil authentication (never skipping
- * the selector). Clicking an eligible exam calls `POST /api/exam-mode/select`
+ * Students with multiple eligible exams choose here. Clicking an eligible exam calls `POST /api/exam-mode/select`
  * to bind/switch the active Vigil + OJ client session, supporting:
  *  - `bound`: redirects straight into the exam workspace/paper
  *  - `pending_approval`: displays waiting UI and polls `GET /api/exam-mode/select-status`
@@ -39,6 +38,7 @@ import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
+import { useVigilPage } from '@/lib/vigil-page';
 import { fetchHydroResponse, formatHydroErrorResponse } from '@/lib/error-presenter';
 import { scheduleClockTarget, useExamClock } from '@/lib/exam-server-clock';
 
@@ -325,6 +325,7 @@ function parseJsonBody(rawText: string): unknown {
 
 export function ExamModeHomePage() {
   const bs = useBootstrap();
+  useVigilPage(bs.page.data, bs.domain.id, bs.user.id, '');
   const clock = useExamClock(bs.generatedAt);
   const data = useMemo(() => parseExamHomeData(bs.page.data), [bs.page.data]);
   const initialNowRef = useRef<number | null>(null);
@@ -684,7 +685,7 @@ export function ExamModeHomePage() {
         {pendingApproval ? (
           <Alert
             tone="info"
-            title="正在等待监考教师审批"
+            title={pendingApproval.requestId.startsWith('bind_') ? '正在确认考试设置' : '正在等待监考教师审批'}
             action={(
               <Button
                 type="button"
@@ -698,7 +699,9 @@ export function ExamModeHomePage() {
           >
             <div className="space-y-1">
               <p>
-                已提交「{pendingApproval.examTitle}」入场申请，审批通过后将自动进入考试，请保持当前页面开启。
+                {pendingApproval.requestId.startsWith('bind_')
+                  ? `客户端确认「${pendingApproval.examTitle}」的考试设置后将自动进入，请保持当前页面开启。`
+                  : `已提交「${pendingApproval.examTitle}」入场申请，审批通过后将自动进入考试，请保持当前页面开启。`}
               </p>
               {pendingApproval.message && CJK_RE.test(pendingApproval.message) ? (
                 <p className="text-xs text-fg-subtle">{pendingApproval.message}</p>

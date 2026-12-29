@@ -82,6 +82,7 @@ import {
     parseVigilExamNetworkProjection,
     parseVigilSingleMachineWindowProjection,
     previewRecordingDelete,
+    sameConfirmedControl,
     syncStudentPersonalDeadlineOnVigil,
     unbindContestOnVigil,
     type VerifiedVigilSession,
@@ -91,6 +92,7 @@ import {
     vigilProtocolLocalizedMessage,
 } from '../service/vigil-bridge';
 import { studentDirectory } from '../service/student-directory';
+import { withVigilIdentity } from '../lib/set-participant-boundary';
 import { ensureVigilContestParticipation } from '../lib/vigil-integration-attendance';
 import { logExamLaunch } from '../lib/exam-load';
 import {
@@ -152,6 +154,7 @@ export interface VigilStudentNetworkWindowProjection {
 }
 
 export interface VigilStudentControlProjection {
+    finishRevocation?: ParticipantControlView['finishRevocation'];
     contestId: string;
     domainId: string;
     uid: number;
@@ -577,6 +580,7 @@ async function resolveSeatInfoForStudent(
 }
 
 interface ControlProjectionInput {
+    finishRevocation?: ParticipantControlView['finishRevocation'];
     firstEnteredAt: Date | null;
     paused: boolean;
     controlVersion: number;
@@ -604,6 +608,7 @@ function normalizeControlProjectionInput(ctrl: Partial<ParticipantControlView> |
         firstEnteredAt: ctrl.firstEnteredAt ?? null,
         paused: Boolean(ctrl.paused),
         controlVersion: Number(ctrl.controlVersion ?? 0),
+        ...(ctrl.finishRevocation && { finishRevocation: ctrl.finishRevocation }),
         pendingReleaseEndpoints: ctrl.pendingReleaseEndpoints ?? [],
         networkWait: ctrl.networkWait ?? { ...NO_NETWORK_WAIT },
         networkWindow: ctrl.networkWindow ?? null,
@@ -811,6 +816,7 @@ function buildVigilStudentControlProjection(input: {
         browserUnlockAt,
         paused: control.paused,
         controlVersion: control.controlVersion,
+        ...(control.finishRevocation && { finishRevocation: control.finishRevocation }),
         roundNo: summary.roundNo,
         roundState: summary.roundState,
         closeReason: summary.closeReason,
@@ -961,6 +967,8 @@ interface VigilClientSessionWriteHelpers {
             machineId: string;
             clientProtocolVersion?: number;
             clientVersion?: string;
+            bindingEpoch?: number;
+            bindingRevision?: number | null;
             participationMode: 'individual' | 'team';
             isTemporary: boolean;
             scopeOverride: boolean;
@@ -1062,7 +1070,7 @@ async function persistVigilClientSession(
     const scopeOverrideContestId = contestId && hasAnyOverride && scopeOverrideContestIds.some((id) => id.equals(contestId))
         ? contestId
         : (scopeOverrideContestIds[0] ?? null);
-    await loadVigilClientSessionHelpers().persistVigilClientSession(
+    await withVigilIdentity(result.ojDomainId, result.ojUserId, () => loadVigilClientSessionHelpers().persistVigilClientSession(
         {
             sid,
             vigilSessionId,
@@ -1072,6 +1080,8 @@ async function persistVigilClientSession(
             machineId: result.machineId,
             clientProtocolVersion: result.clientProtocolVersion,
             clientVersion: result.clientVersion,
+            bindingEpoch: result.bindingEpoch,
+            bindingRevision: result.bindingRevision,
             participationMode,
             isTemporary: result.isTemporary,
             scopeOverride: hasAnyOverride,
@@ -1079,7 +1089,7 @@ async function persistVigilClientSession(
             scopeOverrideContestIds,
         },
         clientSessionsColl,
-    );
+    ));
 }
 
 export async function resolveVigilContestRole(domainId: string, contestId: string, uid: number): Promise<VigilContestRoleResolution> {
@@ -1120,7 +1130,7 @@ async function activateVigilClientSession(
     role: VigilContestRoleResolution,
 ) {
     const coll = db.collection('vigil.client_sessions');
-    await loadVigilClientSessionHelpers().activateVigilClientSession(
+    await withVigilIdentity(domainId, uid, () => loadVigilClientSessionHelpers().activateVigilClientSession(
         {
             sessionId,
             domainId,
@@ -1132,7 +1142,7 @@ async function activateVigilClientSession(
             role,
         },
         coll,
-    );
+    ));
 }
 
 async function rollbackActivatedVigilClientSession(
@@ -1156,7 +1166,7 @@ async function rollbackActivatedVigilClientSession(
     }>,
 ) {
     const coll = db.collection('vigil.client_sessions');
-    return await loadVigilClientSessionHelpers().rollbackActivatedVigilClientSession(
+    return await withVigilIdentity(domainId, uid, () => loadVigilClientSessionHelpers().rollbackActivatedVigilClientSession(
         {
             sessionId,
             domainId,
@@ -1166,7 +1176,7 @@ async function rollbackActivatedVigilClientSession(
             priorActiveSessions,
         },
         coll,
-    );
+    ));
 }
 
 function roleAccessError(role: VigilContestRoleResolution, clientProtocolVersion: number): { status: number; error: string } | null {
@@ -1179,10 +1189,11 @@ function roleAccessError(role: VigilContestRoleResolution, clientProtocolVersion
 
 async function deleteLocalClientSession(vigilSessionId: string) {
     if (!vigilSessionId) return 0;
-    return await loadVigilClientSessionHelpers().deleteClientSessionByVigilSessionId(
-        vigilSessionId,
-        db.collection('vigil.client_sessions'),
-    );
+    const coll = db.collection('vigil.client_sessions');
+    const owner = await coll.findOne({ vigilSessionId }, { projection: { domainId: 1, uid: 1 } });
+    if (!owner) return 0;
+    return withVigilIdentity(owner.domainId, owner.uid, () =>
+        loadVigilClientSessionHelpers().deleteClientSessionByVigilSessionId(vigilSessionId, coll));
 }
 
 async function verifyStudentFinishIdentity(
@@ -2496,7 +2507,9 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
             }
             nextStage('bind');
             const sid = randomBytes(16).toString('hex');
-            await persistVigilClientSession(sid, result, sessionId, null);
+            await persistVigilClientSession(sid, {
+                ...result, bindingEpoch: unbindResult.bindingEpoch ?? result.bindingEpoch,
+            }, sessionId, null);
             handler.session.sessionId = sid;
             handler.session.examSessionId = sessionId;
             delete handler.session.examContestId;
@@ -2531,7 +2544,7 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
                 && Date.parse(studentControl.effectiveDeadlineAt) > tdoc.endAt.getTime()
             ),
         );
-        if (hasNonDefaultControl && tdoc.vigilEnabled) {
+        if (tdoc.vigilEnabled && (hasNonDefaultControl || result.controlSnapshot) && !sameConfirmedControl(result.controlSnapshot, studentControl)) {
             await syncStudentPersonalDeadlineOnVigil({
                 domainId,
                 contestId,
@@ -2541,6 +2554,7 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
                 baseDeadlineAt: studentControl.baseDeadlineAt,
                 paused: studentControl.paused,
                 controlVersion: studentControl.controlVersion,
+                finishRevocation: studentControl.finishRevocation,
                 roundNo: studentControl.roundNo,
                 closeReason: studentControl.closeReason,
                 seatLabel: studentControl.seatLabel,
@@ -2557,7 +2571,8 @@ async function enterVigilSession(handler: Handler, sessionId: string, accessToke
 
         nextStage('redirect');
         logExamLaunch(handler.session, sid, result.clientVersion, phases);
-        return { ok: true as const, redirect, role, studentControl };
+        const destination = result.directedContestId === contestId ? `${redirect}/${contestId}` : redirect;
+        return { ok: true as const, redirect: destination, role, studentControl };
     } catch (error) {
         if (stage === 'role' && error instanceof UserFacingError && error.code < 500) {
             return entryFailure(403, 'role_resolution_failed', '无法确认比赛角色', '请联系考务确认比赛设置和参赛资格。');
@@ -2600,6 +2615,22 @@ class VigilExchangeAccessTokenHandler extends Handler {
 
 class VigilExamModeLaunchHandler extends Handler {
     noCheckPermView = true;
+
+    async post() {
+        const { session, token } = this.request.body || {};
+        if (typeof session !== 'string' || typeof token !== 'string' || !session || !token || session.length > 128 || token.length > 512) {
+            throw new ValidationError('session');
+        }
+        const result = await enterVigilSession(this, session, token);
+        if (result.ok === false) {
+            this.response.status = result.status;
+            this.response.body = { error: result.message };
+            return;
+        }
+        this.session.recreate = true;
+        delete this.session.vigilEntry;
+        this.response.redirect = result.redirect;
+    }
 
     @param('session', Types.String)
     @param('token', Types.String)

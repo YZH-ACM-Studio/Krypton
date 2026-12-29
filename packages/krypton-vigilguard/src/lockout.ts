@@ -219,6 +219,7 @@ function requestQueryValue(ctx: KoaContext, key: string): string {
 const EXAM_MODE_API_PATHS = new Set([
     '/api/exam-mode/select',
     '/api/exam-mode/select-status',
+    '/api/exam-mode/visible',
 ]);
 
 function isExamModeSelectorPath(path: string): boolean {

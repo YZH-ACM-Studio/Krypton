@@ -4,10 +4,8 @@ import {
     effectiveRoundDeadline,
     formalSetEnd,
     isRecord,
-    NO_NETWORK_WAIT,
     planRoundEntry,
     readStoredSetConfig,
-    resolveNetworkWaitState,
     resolveRoundCloseReason,
     roundEffectiveEnd,
     scoreboardRoundMaximum,
@@ -108,27 +106,12 @@ export interface BuildStudentExamControlInput {
     statusUrl: string;
 }
 
-function defaultParticipantControl(): ParticipantControlView {
-    return {
-        firstEnteredAt: null,
-        paused: false,
-        pausedAt: null,
-        pausedBy: null,
-        controlVersion: 0,
-        networkWait: { ...NO_NETWORK_WAIT },
-        vigilSync: null,
-        roundFeedbackFacts: {},
-    };
+function readExamControlModel(): typeof import('../model/exam-control') {
+    return require('../model/exam-control') as typeof import('../model/exam-control');
 }
 
-function readExamControlModel(): Partial<typeof import('../model/exam-control')> {
-    return require('../model/exam-control') as Partial<typeof import('../model/exam-control')>;
-}
-
-async function readParticipantControlSafe(domainId: string, tid: ObjectId, uid: number): Promise<ParticipantControlView> {
-    const model = readExamControlModel();
-    if (typeof model.getParticipantControl !== 'function') return defaultParticipantControl();
-    return model.getParticipantControl(domainId, tid, uid);
+function readParticipantControl(domainId: string, tid: ObjectId, uid: number): Promise<ParticipantControlView> {
+    return readExamControlModel().getParticipantControl(domainId, tid, uid);
 }
 
 function parseSingleControlVersion(value: unknown): number | undefined {
@@ -206,107 +189,12 @@ function resolveStudentNetworkWait(
     effectiveDeadline: Date | null,
     now: Date,
 ): StudentExamControlNetworkWait {
-    const model = require('../model/exam-control') as Partial<typeof import('../model/exam-control')>;
-    if (typeof model.computeEffectiveNetworkWait === 'function') {
-        const computed = model.computeEffectiveNetworkWait(control, effectiveDeadline, now);
-        return {
-            waiting: computed.waiting === true,
-            reason: computed.reason,
-            obscurePaper: computed.obscurePaper === true,
-            confirmedLockUntil: toIsoOrNull(computed.confirmedLockUntil),
-        };
-    }
-
-    // Fallback only when an isolated unit test stubs `../model/exam-control` without `computeEffectiveNetworkWait`.
-    const raw = control.networkWait ?? NO_NETWORK_WAIT;
-    const win = control.networkWindow ?? null;
-    const rawConfirmed = validDateOrNull(raw.confirmedLockUntil);
-    const winConfirmed = validDateOrNull(win?.confirmedLockUntil);
-    if (effectiveDeadline !== null && now.getTime() >= effectiveDeadline.getTime()) {
-        return {
-            waiting: false,
-            reason: 'none',
-            obscurePaper: false,
-            confirmedLockUntil: toIsoOrNull(winConfirmed ?? rawConfirmed),
-        };
-    }
-    const isSwitchPending = raw.waiting === true && raw.reason === 'switch_machine_lock_pending';
-    if (win && effectiveDeadline !== null) {
-        if (isSwitchPending && raw.endpointId && win.endpointId !== raw.endpointId) {
-            return {
-                waiting: true,
-                reason: raw.reason,
-                obscurePaper: raw.obscurePaper === true,
-                confirmedLockUntil: toIsoOrNull(rawConfirmed),
-            };
-        }
-        const lastApplyFailed = win.executionStatus === 'failed' || win.executionStatus === 'capability_not_supported';
-        if (winConfirmed === null) {
-            if (!win.clientConfirmed) {
-                return {
-                    waiting: true,
-                    reason: isSwitchPending
-                        ? (lastApplyFailed ? 'lock_apply_failed' : 'switch_machine_lock_pending')
-                        : (lastApplyFailed ? 'lock_apply_failed' : 'extend_lock_expired_pending'),
-                    obscurePaper: true,
-                    confirmedLockUntil: null,
-                };
-            }
-            return {
-                waiting: false,
-                reason: 'none',
-                obscurePaper: false,
-                confirmedLockUntil: null,
-            };
-        }
-        const resolved = resolveNetworkWaitState({
-            networkLockActive: true,
-            confirmedLockUntil: winConfirmed,
-            effectiveDeadline,
-            now,
-            lastApplyFailed,
-        });
-        return {
-            waiting: resolved.waiting,
-            reason: resolved.waiting && isSwitchPending && !lastApplyFailed ? 'switch_machine_lock_pending' : resolved.reason,
-            obscurePaper: resolved.obscurePaper,
-            confirmedLockUntil: winConfirmed.toISOString(),
-        };
-    }
-    if (raw.waiting === true) {
-        return {
-            waiting: true,
-            reason: raw.reason,
-            obscurePaper: raw.obscurePaper === true,
-            confirmedLockUntil: toIsoOrNull(rawConfirmed),
-        };
-    }
-    if (
-        rawConfirmed !== null
-        && effectiveDeadline !== null
-        && rawConfirmed.getTime() < effectiveDeadline.getTime()
-        && now.getTime() >= rawConfirmed.getTime()
-    ) {
-        const computed = resolveNetworkWaitState({
-            networkLockActive: true,
-            switchPendingConfirmation: false,
-            confirmedLockUntil: rawConfirmed,
-            effectiveDeadline,
-            now,
-            lastApplyFailed: raw.reason === 'lock_apply_failed',
-        });
-        return {
-            waiting: computed.waiting,
-            reason: computed.reason,
-            obscurePaper: computed.obscurePaper,
-            confirmedLockUntil: rawConfirmed.toISOString(),
-        };
-    }
+    const computed = readExamControlModel().computeEffectiveNetworkWait(control, effectiveDeadline, now);
     return {
-        waiting: false,
-        reason: 'none',
-        obscurePaper: false,
-        confirmedLockUntil: toIsoOrNull(rawConfirmed),
+        waiting: computed.waiting === true,
+        reason: computed.reason,
+        obscurePaper: computed.obscurePaper === true,
+        confirmedLockUntil: toIsoOrNull(computed.confirmedLockUntil),
     };
 }
 
@@ -609,7 +497,7 @@ export async function loadStudentExamControlProjection(input: {
     statusUrl: string;
 }): Promise<StudentExamControlProjection> {
     const now = input.now ?? new Date();
-    const control = await readParticipantControlSafe(input.tdoc.domainId, input.tdoc.docId, input.uid);
+    const control = await readParticipantControl(input.tdoc.domainId, input.tdoc.docId, input.uid);
     let rounds = input.rounds;
     if (input.tdoc.setConfig !== undefined && rounds === undefined) {
         rounds = await withSetParticipantBoundary(
@@ -693,7 +581,7 @@ export async function loadSetStudentState(
         const permissionsFor = createSetPermissionReader(tdoc.domainId, uid);
         const [permissions, control, rounds] = await Promise.all([
             permissionsFor(config),
-            readParticipantControlSafe(tdoc.domainId, tdoc.docId, uid),
+            readParticipantControl(tdoc.domainId, tdoc.docId, uid),
             settleParticipantRounds(tdoc.domainId, tdoc.docId, uid, teamId, now),
         ]);
         const round = rounds.find((entry) => entry.state === 'open') ?? rounds[rounds.length - 1] ?? null;

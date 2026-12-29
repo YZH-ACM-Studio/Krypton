@@ -1212,4 +1212,43 @@ describe('exam-control pause, disconnect, auto-save, network-wait, write accepta
         expect(commonIndex.isContestAfterDeadlineOpen).to.equal(isContestAfterDeadlineOpen);
         expect(commonIndex.effectivePostExamBufferMinutes).to.equal(effectivePostExamBufferMinutes);
     });
+
+    it('CORE-06(c): validateReducedDeadline permits active supplement_answering closed rounds and rejects non-supplement closed rounds', () => {
+        const d0 = t('2026-12-28T10:00:00.000Z');
+        const extended = t('2026-12-28T10:30:00.000Z');
+        const target = t('2026-12-28T10:15:00.000Z');
+        const now = t('2026-12-28T10:05:00.000Z');
+
+        const deniedWithoutSupplement = validateReducedDeadline({
+            baseDeadline: d0,
+            currentDeadline: extended,
+            targetDeadline: target,
+            now,
+            roundState: 'closed',
+        });
+        expect(deniedWithoutSupplement.ok).to.equal(false);
+        if ('code' in deniedWithoutSupplement) expect(deniedWithoutSupplement.code).to.equal('exam_control_round_not_open');
+
+        const allowedSupplement = validateReducedDeadline({
+            baseDeadline: d0,
+            currentDeadline: extended,
+            targetDeadline: target,
+            now,
+            roundState: 'closed',
+            hasActiveSupplement: true,
+        });
+        expect(allowedSupplement.ok).to.equal(true);
+        if (allowedSupplement.ok) expect(allowedSupplement.deadline.getTime()).to.equal(target.getTime());
+
+        const expiredSupplement = validateReducedDeadline({
+            baseDeadline: d0,
+            currentDeadline: extended,
+            targetDeadline: target,
+            now: extended,
+            roundState: 'closed',
+            hasActiveSupplement: true,
+        });
+        expect(expiredSupplement.ok).to.equal(false);
+        if ('code' in expiredSupplement) expect(expiredSupplement.code).to.equal('exam_control_round_not_open');
+    });
 });

@@ -170,43 +170,6 @@ bindContestWorkspacePaperBridge({
 const parsedProblemConfig = parseProblemConfigObject;
 const logger = new Logger('paper');
 
-async function loadControlProjection(
-    input: Parameters<typeof loadStudentExamControlProjection>[0],
-): Promise<StudentExamControlProjection | null> {
-    return typeof loadStudentExamControlProjection === 'function' ? loadStudentExamControlProjection(input) : null;
-}
-
-function withExamControl(
-    workspace: SetWorkspace,
-    examControl: StudentExamControlProjection | null,
-): SetWorkspaceWithControl {
-    return typeof attachExamControlToWorkspace === 'function'
-        ? attachExamControlToWorkspace(workspace, examControl)
-        : (examControl ? { ...workspace, examControl } : workspace);
-}
-
-function parseControlVersion(body: unknown, query?: unknown): number | undefined {
-    if (typeof parseOptionalExpectedControlVersion === 'function') {
-        return parseOptionalExpectedControlVersion(body, query);
-    }
-    const read = (source: unknown): unknown => (
-        source && typeof source === 'object' && !Array.isArray(source)
-            ? (source as Record<string, unknown>).expectedControlVersion
-            : undefined
-    );
-    const raw = read(body) ?? read(query);
-    if (raw === undefined || raw === null || raw === '') return undefined;
-    const parsed = typeof raw === 'number'
-        ? raw
-        : typeof raw === 'string' && /^\d+$/.test(raw.trim())
-            ? Number(raw.trim())
-            : Number.NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
-    }
-    return parsed;
-}
-
 function examPaperPidsOrThrow(tdoc: any, tsdoc: any, allowUnfrozenPool = false): number[] {
     try {
         return resolveExamPaperPids(tdoc, tsdoc);
@@ -704,6 +667,19 @@ class PaperBaseHandler extends Handler {
             throw new PermissionError(PERM.PERM_ATTEND_CONTEST);
         }
 
+        const now = new Date();
+        const formal = formalPaperDoc(this.tdoc);
+        const formalEnd = formal.endAt instanceof Date && !Number.isNaN(formal.endAt.getTime()) ? formal.endAt : null;
+        const beforeFormalEnd = formalEnd !== null && now.getTime() < formalEnd.getTime();
+        let activeExtendedPromise: Promise<boolean> | undefined;
+        const inActiveWindow = async () => {
+            if (beforeFormalEnd) return true;
+            if (activeExtendedPromise === undefined) {
+                activeExtendedPromise = hasActiveExtendedRound(this.tdoc, this.user._id, now);
+            }
+            return activeExtendedPromise;
+        };
+
         if (!isAdminBypass) {
             if (vg?.effectiveContestAccess) {
                 const result = await vg.effectiveContestAccess(authoritativeDomainId, this.tdoc, this.user._id, sid);
@@ -716,7 +692,11 @@ class PaperBaseHandler extends Handler {
                         throw new ContestNotFoundError(authoritativeDomainId, tid);
                     }
                     if (result.reason === 'client_only') {
-                        if (contest.isDone(this.tdoc) || this.allowsClientOnlyView()) {
+                        const writing = this.request.method !== 'get';
+                        if (writing) {
+                            throw new PermissionError(PERM.PERM_ATTEND_CONTEST);
+                        }
+                        if (this.allowsClientOnlyView() || !(await inActiveWindow())) {
                             this.clientOnlyView = true;
                         } else {
                             throw new PermissionError(PERM.PERM_ATTEND_CONTEST);
@@ -727,7 +707,7 @@ class PaperBaseHandler extends Handler {
         }
 
         let tsdoc = this.tsdoc;
-        if (!isAdminBypass && !contest.isDone(this.tdoc) && contest.isClientRequired(this.tdoc) && contest.isClientFinished(tsdoc)) {
+        if (!isAdminBypass && contest.isClientRequired(this.tdoc) && contest.isClientFinished(tsdoc) && await inActiveWindow()) {
             throw new ContestClientFinishedError();
         }
         await assertCourseExamWatchGate({ domainId: authoritativeDomainId, user: this.user, contest: this.tdoc });
@@ -798,7 +778,7 @@ class PaperBaseHandler extends Handler {
     }
 
     protected optionalControlVersion(): number | undefined {
-        return parseControlVersion(this.request.body, this.request.query);
+        return parseOptionalExpectedControlVersion(this.request.body, this.request.query);
     }
 
     protected withOpenExamAttempt<T>(domainId: string, stage: string, write: (acceptedAt: Date) => Promise<T>) {
@@ -953,7 +933,7 @@ async function decorateExamMode(
         if (tsdoc === null && tdoc.setConfig === undefined) {
             tsdoc = await contest.getStatus(currentDomainId, tdoc.docId, handler.user._id);
         }
-        resolvedExamControl = await loadControlProjection({
+        resolvedExamControl = await loadStudentExamControlProjection({
             tdoc,
             uid: handler.user._id,
             tsdoc,
@@ -1231,7 +1211,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const legacyFormalClosed = Boolean(formal.legacyDeadline && formal.endAt instanceof Date && now >= formal.endAt);
         const canRetakeLegacy = !this.examPaperAdminPreview && !legacyFormalClosed && canRetakeExamPaper(formal, this.tsdoc, now);
         const examControl = !this.examPaperAdminPreview && !this.clientOnlyView
-            ? await loadControlProjection({
+            ? await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 now,
@@ -1244,7 +1224,13 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const obscuredByControl = examControl?.obscurePaper === true;
         const paperStarted = isExamPaperStarted(this.tsdoc);
         const paperFinalized = isExamPaperFinalized(this.tsdoc);
-        const canViewPaper = !obscuredByControl && !isExamDraftsClearing(this.tsdoc) && (!this.clientOnlyView || contest.isDone(this.tdoc))
+        const legacyFormalEnd = formal.endAt instanceof Date && !Number.isNaN(formal.endAt.getTime()) ? formal.endAt : null;
+        const legacyBeforeFormalEnd = legacyFormalEnd !== null && now.getTime() < legacyFormalEnd.getTime();
+        const studentHasActiveRound = !this.examPaperAdminPreview && (!legacyBeforeFormalEnd || contest.isDone(this.tdoc, this.tsdoc))
+            ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
+            : false;
+        const canViewPaper = !obscuredByControl && !isExamDraftsClearing(this.tsdoc)
+            && (!this.clientOnlyView || (!legacyBeforeFormalEnd && !studentHasActiveRound))
             && (paperStarted || this.examPaperAdminPreview);
         const visible = canViewPaper ? examPaperPidsOrThrow(this.tdoc, this.tsdoc, this.examPaperAdminPreview) : [];
         const edition = await workspaceEdition(this.tdoc, this.user._id, this.examPaperAdminPreview ? null : this.tsdoc, null, visible);
@@ -1268,9 +1254,6 @@ class PaperLayoutHandler extends PaperBaseHandler {
             afterDeadlineOpen: afterDeadline.open,
             afterDeadlineAt,
         });
-        const studentHasActiveRound = contest.isDone(this.tdoc, this.tsdoc) && !this.examPaperAdminPreview
-            ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
-            : false;
         const postContestViewClosed = contest.isDone(this.tdoc, this.tsdoc)
             && !allowsPostContestView(this.tdoc)
             && !this.examPaperAdminPreview
@@ -1279,7 +1262,6 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const messages = workspaceMessages(await contest.getMultiClarification(domainId, this.tid, this.user._id),
             this.user._id, this.tdoc.rule, workspaceProblemRows);
         const studentRow = await resolveExamModeStudent(this, domainId);
-        const legacyFormalEnd = formal.endAt instanceof Date && !Number.isNaN(formal.endAt.getTime()) ? formal.endAt : null;
         if (shouldRecordGenuineExamEntry({
             uid: this.user._id,
             isStaffOrCollaborator: this.examPaperAdminPreview,
@@ -1346,7 +1328,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
         });
         if (!this.examPaperAdminPreview) bindLegacyExamUrls(workspace, this.tsdoc);
         workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
-        const workspaceWithControl = withExamControl(workspace, examControl);
+        const workspaceWithControl = attachExamControlToWorkspace(workspace, examControl);
         await this.renderWorkspace({ ...formal, endAt: examPaperPersonalEnd(formal, this.tsdoc) }, workspaceWithControl, obscuredByControl ? {} : pdict, edition);
     }
 
@@ -1379,7 +1361,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
             });
         const examControl = mode === 'preview' || this.clientOnlyView
             ? null
-            : official?.examControl ?? await loadControlProjection({
+            : official?.examControl ?? await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 now,
@@ -1443,7 +1425,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
             }),
         });
         if (config.purpose !== 'contest') workspace.urls.practice = await setPracticeLink(this, this.tdoc, mode === 'browser');
-        const workspaceWithControl = withExamControl(workspace, examControl);
+        const workspaceWithControl = attachExamControlToWorkspace(workspace, examControl);
         await this.renderWorkspace(this.tdoc, workspaceWithControl, examControl?.obscurePaper ? {} : pdict, edition);
     }
 }
@@ -1456,7 +1438,7 @@ class PaperDraftListHandler extends PaperBaseHandler {
         assertPaperProblemsReadable(this);
         assertExamPaperDraftReadable(this);
         if (!this.examPaperAdminPreview) {
-            const examControl = await loadControlProjection({
+            const examControl = await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 tsdoc: this.tsdoc ?? null,
@@ -2194,7 +2176,7 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
         ? await hasActiveExtendedRound(tdoc, handler.user._id, now)
         : false;
     const examControl = !manager && !isAdminBypass
-        ? await loadControlProjection({
+        ? await loadStudentExamControlProjection({
             tdoc,
             uid: handler.user._id,
             now,
@@ -2287,7 +2269,7 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
             useRoundRoutes: storedSetConfigOrNull(tdoc) !== null,
         }),
     });
-    const workspaceWithControl = withExamControl(workspace, examControl);
+    const workspaceWithControl = attachExamControlToWorkspace(workspace, examControl);
     const statementsOpen = workspaceWithControl.locked === null && !obscuredByControl;
     const visiblePdict = statementsOpen ? projected : {};
     handler.response.body = {
@@ -2375,7 +2357,7 @@ class ExamModeEntryHandler extends Handler {
         // students must not receive problem ids/titles/statements in the bootstrap JSON.
         const now = new Date();
         const examControl = !isAdminBypass && !previewMode
-            ? await loadControlProjection({
+            ? await loadStudentExamControlProjection({
                 tdoc,
                 uid: this.user._id,
                 now,
@@ -2516,7 +2498,7 @@ class ExamModeEntryHandler extends Handler {
                 useRoundRoutes: storedSetConfigOrNull(tdoc) !== null,
             }),
         });
-        const workspaceWithControl = withExamControl(workspace, examControl);
+        const workspaceWithControl = attachExamControlToWorkspace(workspace, examControl);
         const statementsOpen = workspaceWithControl.locked === null && !obscuredByControl;
         const visiblePdict = statementsOpen ? projectedPdict : {};
         this.response.body = {
@@ -2600,7 +2582,7 @@ class ExamModeProblemListHandler extends ContestProblemListHandler {
             return;
         }
         const examControl = !isAdminBypass && !previewMode
-            ? await loadControlProjection({
+            ? await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 tsdoc: tsdoc ?? null,
@@ -2672,7 +2654,7 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
             return;
         }
         if (!isAdminBypass && !access.previewMode && this.tdoc) {
-            const examControl = await loadControlProjection({
+            const examControl = await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 tsdoc: tsdoc ?? null,
@@ -2738,7 +2720,7 @@ class ExamModePrintHandler extends ContestPrintHandler {
             return;
         }
         if (!access.isAdminBypass && !access.previewMode && this.tdoc) {
-            const examControl = await loadControlProjection({
+            const examControl = await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 tsdoc: tsdoc ?? null,
@@ -2784,7 +2766,7 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
             return;
         }
         if (!isAdminBypass && !access.previewMode && this.tdoc) {
-            const examControl = await loadControlProjection({
+            const examControl = await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 tsdoc: tsdoc ?? null,

@@ -1,7 +1,7 @@
 import { after, beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, roundEffectiveEnd, SET_DEFAULT_PERMISSIONS, type OfficialAnswer, type SetSettings } from '@hydrooj/common';
+import { createDraftConfig, NO_NETWORK_WAIT, roundEffectiveEnd, SET_DEFAULT_PERMISSIONS, type OfficialAnswer, type SetSettings } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
 import type { RoundDoc } from '../src/model/set-round';
 import type { SetWorkspace } from '../src/lib/set-workspace';
@@ -18,11 +18,24 @@ const problems = new Map<number, object>();
 const records = [{ pid: 2, status: 1 }];
 const examControlId = require.resolve('../src/model/exam-control.ts');
 const prevExamControl = require.cache[examControlId];
+const realComputeEffectiveNetworkWait = (require('../src/model/exam-control.ts') as typeof import('../src/model/exam-control')).computeEffectiveNetworkWait;
+const defaultParticipantControl = () => ({
+    firstEnteredAt: null,
+    paused: false,
+    pausedAt: null,
+    pausedBy: null,
+    controlVersion: 0,
+    networkWait: { ...NO_NETWORK_WAIT },
+    vigilSync: null,
+    roundFeedbackFacts: {},
+});
 require.cache[examControlId] = {
     id: examControlId,
     filename: examControlId,
     loaded: true,
     exports: {
+        getParticipantControl: async () => defaultParticipantControl(),
+        computeEffectiveNetworkWait: realComputeEffectiveNetworkWait,
         resolveContestAfterDeadlineState: async (_d: string, _tid: ObjectId, _now: Date, doc: Tdoc) => ({
             open: afterDeadlineOpen,
             bufferEndAt: doc.endAt,
@@ -217,6 +230,6 @@ describe('formal workspace and reload projection', () => {
         expect(obscured.answers).to.deep.equal([]);
         expect(obscured.drafts.size).to.equal(0);
         expect(obscured.examControl.obscurePaper).to.equal(true);
-        delete (require.cache[examControlId]!.exports as Record<string, unknown>).getParticipantControl;
+        (require.cache[examControlId]!.exports as Record<string, unknown>).getParticipantControl = async () => defaultParticipantControl();
     });
 });

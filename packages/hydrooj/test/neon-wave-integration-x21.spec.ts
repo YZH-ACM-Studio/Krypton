@@ -112,7 +112,13 @@ function getField(doc: unknown, path: string): unknown {
     let cursor: unknown = doc;
     for (let i = 0; i < parts.length; i += 1) {
         const part = parts[i];
-        if (Array.isArray(cursor)) return cursor.map((item) => getField(item, parts.slice(i).join('.')));
+        if (Array.isArray(cursor)) {
+            if (/^\d+$/.test(part)) {
+                cursor = cursor[Number(part)];
+                continue;
+            }
+            return cursor.map((item) => getField(item, parts.slice(i).join('.')));
+        }
         if (cursor && typeof cursor === 'object') cursor = (cursor as Record<string, unknown>)[part];
         else return undefined;
     }
@@ -140,6 +146,10 @@ function unsetField(doc: Record<string, unknown>, path: string): void {
 
 function matchesFilter(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
     for (const [key, expected] of Object.entries(filter)) {
+        if (key === '$or') {
+            if (!(expected as Record<string, unknown>[]).some((clause) => matchesFilter(doc, clause))) return false;
+            continue;
+        }
         const actual = getField(doc, key);
         if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date) && !Array.isArray(expected)) {
             const ops = expected as Record<string, unknown>;

@@ -214,8 +214,16 @@ hydroHost.Hydro = {
     },
 };
 
+let settleCalls = 0;
+let listControlStatusCalls = 0;
+let participantBoundaryCalls = 0;
+
+const originalLoad = Module._load;
+const realExamControl = originalLoad.call(Module, '../src/model/exam-control', module, false) as typeof import('../src/model/exam-control');
+
 const examControlStub = {
     ExamControlActionError: StubExamControlActionError,
+    computeEffectiveNetworkWait: realExamControl.computeEffectiveNetworkWait,
     getParticipantControl: async () => currentControl,
     resolveContestAfterDeadlineState: async (_d: string, _tid: ObjectId, _now: Date, doc: Tdoc) => ({
         open: afterDeadlineOpen,
@@ -288,6 +296,7 @@ const contestStub = {
     requirePublishedForStudent: () => {},
     isClientRequired: (doc: Tdoc) => (doc as { entryMode?: string }).entryMode === 'client_required',
     isClientFinished: (st: MockStatusDoc | null) => Boolean(st?.clientFinishedAt),
+    isNotStarted: (doc: Tdoc) => Date.now() < doc.beginAt.getTime(),
     isDone: (doc: Tdoc) => Date.now() >= doc.endAt.getTime(),
     isOngoing: (doc: Tdoc) => Date.now() >= doc.beginAt.getTime() && Date.now() < doc.endAt.getTime(),
     canShowSelfRecordForUser: async () => true,
@@ -295,7 +304,6 @@ const contestStub = {
     getParticipationMode: () => 'individual',
 };
 
-const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule | null | undefined, main: boolean) {
     const parentFile = parent?.filename || '';
     if (request === '../model/exam-control' || request === './exam-control') return examControlStub;
@@ -325,7 +333,14 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         if (request === '../model/set-round') {
             return {
                 participantKey: (uid: number) => `u:${uid}`,
-                settleParticipantRounds: async () => currentRounds,
+                settleParticipantRounds: async () => {
+                    settleCalls += 1;
+                    return currentRounds;
+                },
+                listRoundsForControlStatus: async () => {
+                    listControlStatusCalls += 1;
+                    return currentRounds;
+                },
                 getOfficialAnswers: async () => currentAnswers,
                 readParticipantRound: async () => currentRounds[currentRounds.length - 1] ?? null,
                 saveOfficialKind: async () => {
@@ -386,6 +401,15 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         if (request === '../lib/contest-edit-boundary') {
             return { withContestEditReadBoundary: async (_d: string, _tid: ObjectId, fn: () => Promise<unknown>) => fn() };
         }
+        if (request === '../lib/set-participant-boundary' || request === './set-participant-boundary') {
+            return {
+                participantKey: (uid: number) => `u:${uid}`,
+                withSetParticipantBoundary: async (_d: string, _tid: ObjectId, _key: string, fn: () => Promise<unknown>) => {
+                    participantBoundaryCalls += 1;
+                    return fn();
+                },
+            };
+        }
         if (request === '../service/server') {
             return {
                 Handler: class StubHandler {
@@ -403,7 +427,19 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
                 __esModule: true,
                 default: {
                     STAT_QUERY: { time: 1 },
-                    add: async (_d: string, pid: number, _uid: number, _lang: string, _code: string, _addTask: boolean, args: Record<string, unknown>) => {
+                    add: async (d: string, pid: number, uid: number, _lang: string, _code: string, _addTask: boolean, args: Record<string, unknown>) => {
+                        // Mirror CORE-12: legacy non-exam contest writes enforce assertParticipantCanWrite atomically inside record.add
+                        if (
+                            args.contest
+                            && args.type !== 'pretest'
+                            && !args.bypassLegacyControlCheck
+                            && !currentTdoc.setConfig
+                            && currentTdoc.rule !== 'exam'
+                        ) {
+                            await examControlStub.assertParticipantCanWrite(d, args.contest as ObjectId, uid, {
+                                expectedControlVersion: args.expectedControlVersion,
+                            });
+                        }
                         recordAddCalls.push({ pid, args });
                         return RID;
                     },
@@ -551,6 +587,8 @@ async function invokeProblemSubmit(opts: {
     query?: Record<string, unknown>;
     nowIso?: string;
 }) {
+    const prevTdoc = currentTdoc;
+    currentTdoc = opts.tdoc;
     const handler = Object.create(problemHandlerMod.ProblemSubmitHandler.prototype);
     handler.domain = { _id: DOMAIN };
     handler.user = makeStudentUser();
@@ -577,19 +615,23 @@ async function invokeProblemSubmit(opts: {
     handler.recordProblemSetEnrollment = async () => {};
     handler.url = () => '/record/1';
 
-    await withFixedTime(opts.nowIso ?? '2026-10-18T09:15:00.000Z', () =>
-        handler.post(
-            DOMAIN,
-            'cpp',
-            'int main(){return 0;}',
-            opts.pretest ?? false,
-            opts.pretest ? ['1 2'] : [],
-            opts.tdoc.docId,
-            '',
-            false,
-        ),
-    );
-    return handler.response.body;
+    try {
+        await withFixedTime(opts.nowIso ?? '2026-10-18T09:15:00.000Z', () =>
+            handler.post(
+                DOMAIN,
+                'cpp',
+                'int main(){return 0;}',
+                opts.pretest ?? false,
+                opts.pretest ? ['1 2'] : [],
+                opts.tdoc.docId,
+                '',
+                false,
+            ),
+        );
+        return handler.response.body;
+    } finally {
+        currentTdoc = prevTdoc;
+    }
 }
 
 describe('TIME.3 backend student control-status, obscurePaper and submit gating', () => {
@@ -986,5 +1028,118 @@ describe('TIME.3 backend student control-status, obscurePaper and submit gating'
         expect(forcedErr).to.be.instanceOf(StubExamControlActionError);
         expect((forcedErr as StubExamControlActionError).controlCode).to.equal('exam_control_force_hand_in_irreversible');
         expect(recordAddCalls).to.have.length(1);
+    });
+
+    it('CORE-09: GET /:prefix/:tid/round/control-status avoids participant write boundary & settleParticipantRounds and derives timeout read-only', async () => {
+        settleCalls = 0;
+        listControlStatusCalls = 0;
+        participantBoundaryCalls = 0;
+
+        // Round in DB is still state='open' with effectiveDeadlineAt=10:00; polling at 10:05 MUST derive timeout read-only!
+        currentRounds[0].state = 'open';
+        currentRounds[0].effectiveDeadlineAt = new Date('2026-10-18T10:00:00.000Z');
+        const { body } = await invokeControlStatusRoute('paper', '2026-10-18T10:05:00.000Z');
+        expect(body.roundState).to.equal('closed');
+        expect(body.closeReason).to.equal('timeout');
+        expect(body.canWrite).to.equal(false);
+        expect(body.entryStage).to.equal('finished');
+        expect(settleCalls).to.equal(0, 'control-status hot path must NOT call settleParticipantRounds');
+        expect(participantBoundaryCalls).to.equal(0, 'control-status hot path must NOT acquire withSetParticipantBoundary');
+        expect(listControlStatusCalls).to.equal(1, 'control-status hot path must use read-only listRoundsForControlStatus');
+    });
+
+    it('CORE-01 (set-answer.ts) + CORE-15 (set-student-state.ts): enforces client_required/clientFinished past formalEnd during extension and uses canonical computeEffectiveNetworkWait for switchPending', async () => {
+        // CORE-15: authoritative switchPending=true && clientConfirmed=false with future confirmedLockUntil MUST obscure paper!
+        const switchCtrl = makeDefaultControl({
+            controlVersion: 8,
+            networkWait: { waiting: false, reason: 'none', obscurePaper: false },
+            networkWindow: {
+                activityId: 'act-sw',
+                eventId: 'evt-sw',
+                executionId: 'exec-sw',
+                endpointId: 'm2',
+                networkPolicyRevision: 1,
+                desiredOperation: 'adjust',
+                desiredWindowRevision: 1,
+                confirmedWindowRevision: 0,
+                baseHardEndAt: new Date('2026-10-18T10:00:00.000Z'),
+                desiredHardEndAt: new Date('2026-10-18T10:20:00.000Z'),
+                confirmedLockUntil: new Date('2026-10-18T10:20:00.000Z'),
+                executionStatus: 'sent',
+                clientConfirmed: false,
+                projectionRevision: 1,
+                switchPending: true,
+                lastCommandId: null,
+                failureReason: null,
+                retryCount: 0,
+                alertSuppressedCount: 0,
+                updatedAt: new Date('2026-10-18T09:50:00.000Z'),
+            },
+        });
+        const statusSw = studentStateMod.buildStudentExamControlStatus({
+            tdoc: currentTdoc,
+            uid: UID,
+            now: new Date('2026-10-18T09:55:00.000Z'),
+            control: switchCtrl,
+            rounds: currentRounds,
+            statusUrl: `/paper/${TID.toHexString()}/round/control-status`,
+        });
+        expect(statusSw.networkWait.waiting).to.equal(true);
+        expect(statusSw.networkWait.reason).to.equal('switch_machine_lock_pending');
+        expect(statusSw.obscurePaper).to.equal(true);
+
+        // CORE-01 configured path: client_required + allowPostContestView=false past endAt during personal extension:
+        // ordinary browser (client: false) MUST be rejected with PermissionError on control-status,
+        // while valid client session (client: true) succeeds on both control-status and round/answers!
+        currentTdoc = makeConfiguredTdoc({
+            entryMode: 'client_required',
+            allowPostContestView: false,
+        });
+        currentRounds[0].state = 'open';
+        currentRounds[0].effectiveDeadlineAt = new Date('2026-10-18T10:30:00.000Z');
+        hasClientSession = false;
+        let browserDeniedErr: unknown = null;
+        try {
+            await invokeControlStatusRoute('paper', '2026-10-18T10:10:00.000Z', { client: false });
+        } catch (err) {
+            browserDeniedErr = err;
+        }
+        expect(browserDeniedErr).to.be.instanceOf(Error);
+        expect((browserDeniedErr as Error).name).to.equal('PermissionError');
+
+        hasClientSession = true;
+        const clientExtendedStatus = await invokeControlStatusRoute('paper', '2026-10-18T10:10:00.000Z', { client: true });
+        expect(clientExtendedStatus.body.roundState).to.equal('open');
+        expect(clientExtendedStatus.body.canWrite).to.equal(true);
+
+        const routes = await getRegisteredRoutes();
+        const AnswersHandler = routes.get('set_round_answers_paper')!.HandlerClass;
+        const answersHandler = Object.create(AnswersHandler.prototype);
+        answersHandler.domain = { _id: DOMAIN };
+        answersHandler.user = makeStudentUser();
+        answersHandler.session = { sessionId: 'client-sess-1' };
+        answersHandler.request = { method: 'get', params: { tid: TID.toHexString() }, query: {} };
+        answersHandler.response = { body: {} };
+        answersHandler.checkPriv = () => {};
+        await withFixedTime('2026-10-18T10:10:00.000Z', () => answersHandler.get());
+        expect(answersHandler.response.body.roundNo).to.equal(1);
+
+        // CORE-01 legacy path: client_required + clientFinishedAt during personal extension past endAt MUST throw ContestClientFinishedError
+        currentTdoc = makeLegacyExamTdoc({ entryMode: 'client_required' });
+        currentTsdoc = {
+            attend: 1,
+            startAt: new Date('2026-10-18T09:00:00.000Z'),
+            effectiveDeadlineAt: new Date('2026-10-18T10:30:00.000Z'),
+            clientFinishedAt: new Date('2026-10-18T09:50:00.000Z'),
+        };
+        hasClientSession = true;
+        let finishedErr: unknown = null;
+        try {
+            await invokeControlStatusRoute('paper', '2026-10-18T10:10:00.000Z');
+        } catch (err) {
+            finishedErr = err;
+        }
+        expect(finishedErr).to.be.instanceOf(Error);
+        expect((finishedErr as Error).name).to.equal('ContestClientFinishedError');
     });
 });

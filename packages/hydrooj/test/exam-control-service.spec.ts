@@ -26,32 +26,43 @@ function same(left: unknown, right: unknown): boolean {
     return left === right;
 }
 
+function readPath(doc: Document, path: string): unknown {
+    if (!path.includes('.')) return doc[path];
+    let cur: unknown = doc;
+    for (const part of path.split('.')) {
+        if (!cur || typeof cur !== 'object') return undefined;
+        cur = (cur as Document)[part];
+    }
+    return cur;
+}
+
 function matches(doc: Document, filter: Document): boolean {
     return Object.entries(filter).every(([key, expected]) => {
         if (key === '$or') {
             return (expected as Document[]).some((branch) => matches(doc, branch));
         }
+        const actual = readPath(doc, key);
         if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date)) {
             return Object.entries(expected).every(([op, val]) => {
-                if (op === '$lte') return +doc[key] <= +(val as Date);
-                if (op === '$lt') return +doc[key] < +(val as Date);
-                if (op === '$gte') return +doc[key] >= +(val as Date);
-                if (op === '$gt') return +doc[key] > +(val as Date);
-                if (op === '$in') return (val as unknown[]).some((item) => same(item, doc[key]));
-                if (op === '$ne') return !same(doc[key], val);
-                if (op === '$exists') return val ? doc[key] !== undefined : doc[key] === undefined;
+                if (op === '$lte') return +(actual as Date) <= +(val as Date);
+                if (op === '$lt') return +(actual as Date) < +(val as Date);
+                if (op === '$gte') return +(actual as Date) >= +(val as Date);
+                if (op === '$gt') return +(actual as Date) > +(val as Date);
+                if (op === '$in') return (val as unknown[]).some((item) => same(item, actual));
+                if (op === '$ne') return !same(actual, val);
+                if (op === '$exists') return val ? actual !== undefined : actual === undefined;
                 if (op === '$not') {
                     const inner = val as Document;
                     if ('$elemMatch' in inner) {
-                        const list = Array.isArray(doc[key]) ? doc[key] as Document[] : [];
+                        const list = Array.isArray(actual) ? actual as Document[] : [];
                         return !list.some((item) => matches(item, inner.$elemMatch as Document));
                     }
-                    return !matches({ [key]: doc[key] }, { [key]: inner });
+                    return !matches({ [key]: actual }, { [key]: inner });
                 }
                 throw new Error(`unexpected filter ${op}`);
             });
         }
-        return same(doc[key], expected);
+        return same(actual, expected);
     });
 }
 
@@ -170,6 +181,7 @@ const statuses = new Map<number, Document>();
 const collaborators = new Map<number, { active: boolean; preset: string; capabilities: TeachCollaboratorCapability[]; uid: number }>();
 const oplogs: Array<{ type: string; data: unknown }> = [];
 const persistedStatuses: Array<{ uid: number; projection: Document }> = [];
+const lockoutInvalidations: Array<{ domainId: string; uids: number[] }> = [];
 
 function makeActor(uid: number, opts: { admin?: boolean; ownerPerm?: boolean } = {}) {
     return {
@@ -249,6 +261,9 @@ stub('../src/model/teach-collaborator.ts', {
         return row ? clone(row) : null;
     },
     isActiveCollaborator: async (_d: string, _dt: number, _id: ObjectId, uid: number) => Boolean(collaborators.get(uid)?.active),
+    invalidateVigilLockoutCacheForUsers: (d: string, uids: readonly number[]) => {
+        lockoutInvalidations.push({ domainId: d, uids: [...uids] });
+    },
 });
 stub('../src/model/problem.ts', {
     __esModule: true,
@@ -293,6 +308,7 @@ beforeEach(() => {
     collaborators.clear();
     oplogs.length = 0;
     persistedStatuses.length = 0;
+    lockoutInvalidations.length = 0;
 
     // Anchor clock in the future so Date.now() never exceeds test deadlines inside saveOfficialKind/bindCodeSubmitToRound
     const futureBase = Math.max(Date.now() + 3_600_000, Date.parse('2027-01-10T09:00:00.000Z'));
@@ -1342,7 +1358,13 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
                 if (request === '../lib/issued-workspace') return { workspaceEdition: async () => ({ pids: [], views: new Map() }) };
                 if (request === '../lib/set-practice') return { setPracticeLink: async () => null };
                 if (request === '../lib/set-participation-access') return { assertSetParticipation: async () => ({}) };
-                if (request === '../lib/set-student-state') return { loadSetStudentState: async () => null, setWorkspaceState: () => ({}) };
+                if (request === '../lib/set-student-state') {
+                    return {
+                        loadSetStudentState: async () => null,
+                        setWorkspaceState: () => ({}),
+                        parseOptionalExpectedControlVersion: () => undefined,
+                    };
+                }
                 if (request === '../lib/course-exam-gate') return { assertCourseExamWatchGate: async () => undefined };
                 if (request === '../lib/workspace-files') return { projectAndAbsolutizeStudentPdict: () => ({}) };
                 if (request === '../service/server') return { ConnectionHandler: class {}, subscribe: () => () => undefined };
@@ -1395,6 +1417,193 @@ describe('TIME.2 exam-control service: extensions, reductions, reopen, undo, clo
         } finally {
             Module._load = originalLoad;
             delete require.cache[paperPath];
+        }
+    });
+
+    it('CORE-02 + CORE-03 + CORE-06(c) + CORE-08 + CORE-10 + CORE-14 + CORE-16 counterexamples', async () => {
+        // --- CORE-02: deadline-changing actions MUST call invalidateVigilLockoutCacheForUsers ---
+        const r80 = await setRoundModel.openOrResumeRound({
+            domainId, tid, uid: 80, settings: contestDoc.setConfig.settings,
+            beginAt: T_BEGIN, endAt: T_END, now: new Date(T_BEGIN.getTime() + 60_000),
+            poolPids: [1, 2], poolKinds: new Map([[1, 'single'], [2, 'programming']]), randomInt: () => 0,
+        });
+        const at10 = new Date(T_BEGIN.getTime() + 600_000);
+        // Pause (non-deadline) does NOT need deadline invalidation; extend/reduce/resume+extend/undo/reopen MUST invalidate
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c02-pause', action: 'pause',
+            expectedControlVersion: 0, expectedRoundNo: 1, now: at10,
+        });
+        assert.equal(lockoutInvalidations.length, 0);
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c02-resume-ext', action: 'resume',
+            expectedControlVersion: 1, expectedRoundNo: 1, extendMinutes: 20, now: at10,
+        });
+        assert.deepEqual(lockoutInvalidations, [{ domainId, uids: [80] }]);
+        lockoutInvalidations.length = 0;
+
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c02-ext', action: 'extend_deadline',
+            expectedControlVersion: 2, expectedRoundNo: 1, extendMinutes: 10, now: at10,
+        });
+        assert.deepEqual(lockoutInvalidations, [{ domainId, uids: [80] }]);
+        lockoutInvalidations.length = 0;
+
+        await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c02-red', action: 'reduce_deadline',
+            expectedControlVersion: 3, expectedRoundNo: 1, targetDeadline: new Date(T_END.getTime() + 1_200_000), now: at10,
+        });
+        assert.deepEqual(lockoutInvalidations, [{ domainId, uids: [80] }]);
+        lockoutInvalidations.length = 0;
+
+        // --- CORE-03 & CORE-06(c): active supplement round supports extend/reduce AND undo_hand_in clears supplementPids ---
+        problems.set(99, { docId: 99, problemKind: 'single', config: { type: 'objective', maxScore: 100, answers: { q1: ['A', 100] } } });
+        await setRoundModel.handInRound(r80, contestDoc.setConfig.settings, new Date(T_BEGIN.getTime() + 900_000), T_END, {
+            closeReason: 'student_hand_in', bypassControlChecks: true,
+        });
+        // Simulate mid-exam appended supplement pid 99 on student 80's closed voluntary hand-in round
+        await coll('contest.rounds').updateOne(
+            { _id: r80._id },
+            { $set: { paperPids: [1, 2, 99], supplementPids: [99] } },
+        );
+        const snapSupp = await examControlModel.readStudentControlSnapshot(domainId, tid, 80, { now: new Date(T_BEGIN.getTime() + 1_000_000) });
+        assert.equal(snapSupp.entryStage, 'supplement_answering');
+        assert.ok(snapSupp.allowedActions.includes('extend_deadline'), 'active supplement round must allow extend_deadline');
+        assert.ok(snapSupp.allowedActions.includes('reduce_deadline'), 'extended active supplement round must allow reduce_deadline');
+
+        // Extend active supplement round +15m
+        const suppExt = await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c06-supp-ext', action: 'extend_deadline',
+            expectedControlVersion: 4, expectedRoundNo: 1, extendMinutes: 15, now: new Date(T_BEGIN.getTime() + 1_000_000),
+        });
+        assert.equal(suppExt.ok, true);
+        assert.equal(suppExt.entryStage, 'supplement_answering');
+        assert.equal(suppExt.timeSnapshot.effectiveDeadline?.getTime(), T_END.getTime() + 2_100_000);
+
+        // Reduce active supplement round back to T_END + 20m
+        const suppRed = await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c06-supp-red', action: 'reduce_deadline',
+            expectedControlVersion: 5, expectedRoundNo: 1, targetDeadline: new Date(T_END.getTime() + 1_200_000),
+            now: new Date(T_BEGIN.getTime() + 1_000_000),
+        });
+        assert.equal(suppRed.ok, true);
+        assert.equal(suppRed.entryStage, 'supplement_answering');
+        assert.equal(suppRed.timeSnapshot.effectiveDeadline?.getTime(), T_END.getTime() + 1_200_000);
+
+        // Now undo_hand_in MUST unset supplementPids so second hand-in returns to 'finished' (not stuck in supplement_answering)
+        lockoutInvalidations.length = 0;
+        const undone80 = await examControlModel.applyExamControlAction({
+            domainId, tid, actor: owner, targetUid: 80, operationId: 'c03-undo', action: 'undo_hand_in',
+            expectedControlVersion: 6, expectedRoundNo: 1, now: new Date(T_BEGIN.getTime() + 1_100_000),
+        });
+        assert.equal(undone80.ok, true);
+        assert.deepEqual(lockoutInvalidations, [{ domainId, uids: [80] }]);
+        const r80Undone = await coll('contest.rounds').findOne({ _id: r80._id });
+        assert.equal(r80Undone?.state, 'open');
+        assert.equal(r80Undone?.supplementPids, undefined, 'undo_hand_in must clear supplementPids');
+
+        // Second hand-in must keep supplementPids undefined and NOT block after-deadline opening
+        await setRoundModel.handInRound(r80Undone as any, contestDoc.setConfig.settings, new Date(T_BEGIN.getTime() + 1_200_000), T_END, {
+            closeReason: 'student_hand_in', bypassControlChecks: true,
+        });
+        const r80ReClosed = await coll('contest.rounds').findOne({ _id: r80._id });
+        assert.equal(r80ReClosed?.supplementPids, undefined);
+        const afterReClose = await examControlModel.computeContestAfterDeadlineState(domainId, tid, new Date(T_END.getTime() + 60_000), contestDoc as any);
+        assert.equal(afterReClose.open, true);
+        assert.equal(afterReClose.blockingCount, 0);
+
+        // --- CORE-08: computeContestAfterDeadlineState skips examControls, uses $or+projection on rounds, and readStudentControlSnapshot short-circuits before bufferEndAt ---
+        const roundsColl = coll('contest.rounds');
+        const controlsCollMem = coll('contest.examControls');
+        const origRoundsFind = roundsColl.find.bind(roundsColl);
+        const origControlsFind = controlsCollMem.find.bind(controlsCollMem);
+        const roundsQueries: Array<{ filter: Document; options?: { projection?: Document } }> = [];
+        let controlsFindCount = 0;
+        roundsColl.find = ((filter: Document = {}, options?: { projection?: Document }) => {
+            roundsQueries.push({ filter, options });
+            return origRoundsFind(filter);
+        }) as typeof roundsColl.find;
+        controlsCollMem.find = ((filter: Document = {}) => {
+            controlsFindCount += 1;
+            return origControlsFind(filter);
+        }) as typeof controlsCollMem.find;
+        try {
+            // 1) computeContestAfterDeadlineState MUST NOT scan contest.examControls and MUST filter+project contest.rounds
+            await examControlModel.computeContestAfterDeadlineState(domainId, tid, new Date(T_END.getTime() + 60_000), contestDoc as any);
+            assert.equal(controlsFindCount, 0, 'computeContestAfterDeadlineState must never query contest.examControls');
+            assert.equal(roundsQueries.length, 1);
+            assert.ok(Array.isArray(roundsQueries[0].filter.$or), 'contest.rounds query must use $or filter');
+            assert.ok(roundsQueries[0].options?.projection && !('detail' in roundsQueries[0].options.projection), 'contest.rounds query must pass minimal projection');
+
+            // 2) readStudentControlSnapshot before bufferEndAt MUST NOT scan all contest.rounds for after-deadline
+            roundsQueries.length = 0;
+            await examControlModel.readStudentControlSnapshot(domainId, tid, 80, { now: new Date(T_BEGIN.getTime() + 1_300_000) });
+            assert.equal(
+                roundsQueries.some((q) => Array.isArray(q.filter.$or)),
+                false,
+                'readStudentControlSnapshot before bufferEndAt must short-circuit contest-wide after-deadline scan',
+            );
+        } finally {
+            roundsColl.find = origRoundsFind;
+            controlsCollMem.find = origControlsFind;
+        }
+
+        // --- CORE-10: latchContestFeedbackBeforeSettingsChange on legacy rule='exam' uses single bulkWrite ---
+        const legacyExamDoc: Record<string, unknown> & { setConfig?: unknown } = {
+            ...clone(contestDoc),
+            rule: 'exam',
+            examShowVerdict: true,
+        };
+        delete legacyExamDoc.setConfig;
+        await coll('document.status').insertOne({
+            domainId, docType: 30, docId: tid, uid: 91, startAt: T_BEGIN, paperFinalizedAt: at10, examAttemptsUsed: 1,
+        });
+        await coll('document.status').insertOne({
+            domainId, docType: 30, docId: tid, uid: 92, startAt: T_BEGIN, paperFinalizedAt: at10, examAttemptsUsed: 2,
+        });
+        let bulkWriteCalls = 0;
+        let bulkOpsCount = 0;
+        const origBulkWrite = controlsCollMem.bulkWrite.bind(controlsCollMem);
+        controlsCollMem.bulkWrite = (async (ops: any[]) => {
+            bulkWriteCalls += 1;
+            bulkOpsCount += ops.length;
+            return origBulkWrite(ops);
+        }) as typeof controlsCollMem.bulkWrite;
+        try {
+            await examControlModel.latchContestFeedbackBeforeSettingsChange(domainId, tid, legacyExamDoc as any, new Date(T_BEGIN.getTime() + 1_500_000));
+        } finally {
+            controlsCollMem.bulkWrite = origBulkWrite;
+        }
+        assert.equal(bulkWriteCalls, 1, 'legacy exam feedback latch must use single bulkWrite');
+        assert.equal(bulkOpsCount, 2, 'single bulkWrite must cover both finalized students');
+        const c91 = await examControlModel.getParticipantControl(domainId, tid, 91);
+        const c92 = await examControlModel.getParticipantControl(domainId, tid, 92);
+        assert.equal(c91.roundFeedbackFacts['1']?.objectiveNewFeedbackOpened, true);
+        assert.equal(c92.roundFeedbackFacts['2']?.objectiveNewFeedbackOpened, true);
+
+        // --- CORE-16: phantom answersAfterDeadline on tdoc MUST NOT open answers; only contest.examFeedbackFacts.answersOpened does ---
+        (contestDoc as Record<string, unknown>).answersAfterDeadline = true;
+        const snapPhantom = await examControlModel.readStudentControlSnapshot(domainId, tid, 80, { now: new Date(T_END.getTime() + 120_000) });
+        assert.equal(snapPhantom.feedbackFacts.answersOpened, false, 'phantom tdoc.answersAfterDeadline must not open answers');
+        await examControlModel.markContestFeedbackOpened(domainId, tid, { answersOpened: true }, new Date(T_END.getTime() + 120_000));
+        const snapLatched = await examControlModel.readStudentControlSnapshot(domainId, tid, 80, { now: new Date(T_END.getTime() + 120_000) });
+        assert.equal(snapLatched.feedbackFacts.answersOpened, true, 'persisted contest.examFeedbackFacts.answersOpened must open answers');
+
+        // --- CORE-14: exam-control MUST Fail Fast when DB service is unavailable (never silently return paused=false / eligible=true) ---
+        examControlModel.setExamControlDbForTest({
+            collection: () => ({}) as any,
+        });
+        try {
+            await assert.rejects(() => examControlModel.getParticipantControl(domainId, tid, 80), /unavailable|not booted/i);
+            await assert.rejects(
+                () => examControlModel.verifyContestSwitchEndpointEligibility({ domainId, tid, endpointId: 'ep-x' }),
+                /unavailable|not booted/i,
+            );
+            await assert.rejects(
+                () => examControlModel.latchMachineSwitchLockApplyFailed({ domainId, tid, uid: 80, endpointId: 'ep-x', failureReason: 'err' }),
+                /unavailable|not booted/i,
+            );
+        } finally {
+            examControlModel.setExamControlDbForTest(null);
         }
     });
 });

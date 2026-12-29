@@ -3,7 +3,7 @@ import { localizedErrorText } from '@hydrooj/framework';
 import { createDraftConfig } from '@hydrooj/common';
 import { ObjectId } from 'mongodb';
 import { readFileSync } from 'node:fs';
-import { beforeEach, describe, it } from 'node:test';
+import { after as afterAll, before as beforeAll, beforeEach, describe, it } from 'node:test';
 import { requirePublishedForStudent } from '../src/lib/set-publication';
 import { legacyPaperVersion } from '../src/lib/legacy-paper-edit';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
@@ -383,6 +383,35 @@ const errors = new Proxy(
 const contestPath = require.resolve('../src/handler/contest.ts');
 const settingsPath = require.resolve('../src/handler/set-settings.ts');
 const paperPath = require.resolve('../src/handler/paper.ts');
+const examControlPath = require.resolve('../src/model/exam-control.ts');
+let previousExamControlModule: NodeModule | undefined;
+beforeAll(() => {
+    previousExamControlModule = require.cache[examControlPath];
+    require.cache[examControlPath] = {
+        id: examControlPath,
+        filename: examControlPath,
+        loaded: true,
+        exports: {
+            __esModule: true,
+            async latchContestFeedbackBeforeSettingsChange() { return undefined; },
+            async latchContestFeedbackAfterSettingsChange() { return undefined; },
+            async hasActiveExtendedRoundForUser() { return false; },
+            async resolveContestAfterDeadlineState(_domainId: string, _tid: unknown, now = new Date(), preloadedTdoc?: { endAt?: Date }) {
+                const endAt = preloadedTdoc?.endAt instanceof Date ? preloadedTdoc.endAt : now;
+                return { open: now.getTime() >= endAt.getTime(), bufferEndAt: endAt, blockingCount: 0, latestBlockingDeadline: null };
+            },
+            async getParticipantControl() { return null; },
+            computeEffectiveNetworkWait() {
+                return { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null };
+            },
+            async recordExamParticipantEntry() { return undefined; },
+        },
+    } as unknown as NodeModule;
+});
+afterAll(() => {
+    if (previousExamControlModule) require.cache[examControlPath] = previousExamControlModule;
+    else delete require.cache[examControlPath];
+});
 const originalLoad = Module._load;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
     const fromContest = parent?.filename === contestPath;

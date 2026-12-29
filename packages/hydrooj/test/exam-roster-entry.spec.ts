@@ -472,6 +472,12 @@ const examControlStub = {
         controlsByKey.set(key, next);
         return { entered: true as const, firstEnteredAt: new Date(now.getTime()), newlyRecorded: true };
     },
+    computeEffectiveNetworkWait(control: any) {
+        return control?.networkWait ?? { ...NO_NETWORK_WAIT };
+    },
+    async hasActiveExtendedRoundForUser() {
+        return false;
+    },
     async assertParticipantCanOpenRound(domainId: string, tid: ObjectId, uid: number) {
         const ctrl = controlsByKey.get(controlKey(domainId, tid, uid));
         if (ctrl?.paused) {
@@ -1318,7 +1324,13 @@ describe('ROOM.2 genuine entry-gate rules in paper.ts & homework.ts (Q27 / Q28 /
                     return { workspaceEdition: async (_t: unknown, _u: unknown, _s: unknown, _r: unknown, pids: number[]) => ({ pids, views: new Map() }) };
                 }
                 if (request === '../lib/set-student-state') {
-                    return { loadSetStudentState: async () => ({ pids: [], round: null, permissions: null }), setWorkspaceState: () => ({}) };
+                    return {
+                        loadSetStudentState: async () => ({ pids: [], round: null, permissions: null }),
+                        setWorkspaceState: () => ({}),
+                        loadStudentExamControlProjection: async () => null,
+                        attachExamControlToWorkspace: (ws: unknown, ec: unknown) => (ec ? { ...(ws as object), examControl: ec } : ws),
+                        parseOptionalExpectedControlVersion: () => undefined,
+                    };
                 }
                 if (request === '../lib/set-workspace') {
                     return {

@@ -4,7 +4,6 @@ import {
     isRecord,
     activePaperPids,
     effectiveProblemKind,
-    formalSetEnd,
     readStoredSetConfig,
     resolveRoundCloseReason,
     roundEffectiveEnd,
@@ -32,7 +31,7 @@ import {
     buildStudentExamControlStatus,
     legacyFormalEndAt,
     loadSetStudentState,
-    parseOptionalExpectedControlVersion as parseStudentExpectedControlVersion,
+    parseOptionalExpectedControlVersion,
     setAnswerResponse,
 } from '../lib/set-student-state';
 import { confirmVigilContestAttendance } from '../lib/vigil-integration-attendance';
@@ -44,43 +43,19 @@ import { withContestTeamReadBoundary } from '../model/contest-team-gate';
 import ProblemModel from '../model/problem';
 import {
     handInRound,
+    listRoundsForControlStatus,
     openOrResumeRound,
     participantKey,
     projectParticipantStatus,
     readParticipantRound,
     saveOfficialKind,
-    settleParticipantRounds,
     wasOfficialSaveAccepted,
 } from '../model/set-round';
 import { Handler } from '../service/server';
 
 const logger = new Logger('set-answer');
 
-export function parseOptionalExpectedControlVersion(body: unknown, query?: unknown): number | undefined {
-    if (typeof parseStudentExpectedControlVersion === 'function') {
-        return parseStudentExpectedControlVersion(body, query);
-    }
-    const parseOne = (source: unknown): number | undefined => {
-        if (!isRecord(source)) return undefined;
-        const raw = source.expectedControlVersion;
-        if (raw === undefined || raw === null || raw === '') return undefined;
-        const parsed = typeof raw === 'number'
-            ? raw
-            : typeof raw === 'string' && /^\d+$/.test(raw.trim())
-                ? Number(raw.trim())
-                : Number.NaN;
-        if (!Number.isSafeInteger(parsed) || parsed < 0) {
-            throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
-        }
-        return parsed;
-    };
-    const fromBody = parseOne(body);
-    const fromQuery = parseOne(query);
-    if (fromBody !== undefined && fromQuery !== undefined && fromBody !== fromQuery) {
-        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号冲突。`);
-    }
-    return fromBody ?? fromQuery;
-}
+export { parseOptionalExpectedControlVersion };
 
 function examControlModel() {
     return require('../model/exam-control') as typeof import('../model/exam-control');
@@ -374,48 +349,36 @@ class SetRoundControlStatusHandler extends Handler {
             const staffOrCollaborator = isSetManager(tdoc, this.user)
                 || await teachPermissionsLib().isActiveTeachCollaboratorForContestDoc(domainId, uid, tdoc);
             if (access.clientOnlyView && !staffOrCollaborator) {
-                const formalEnd = formalSetEnd(config.settings.late, tdoc.endAt);
-                const activeExtended = now.getTime() >= tdoc.endAt.getTime()
-                    && await controlModel.hasActiveExtendedRoundForUser(tdoc, uid, now);
-                if (now.getTime() < formalEnd.getTime() || activeExtended) {
-                    const perm = config.purpose === 'homework' ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST;
-                    throw new PermissionError(perm);
+                const perm = config.purpose === 'homework' ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST;
+                throw new PermissionError(perm);
+            }
+            let contestTeamId: ObjectId | null = null;
+            let isTeamMember = false;
+            if (getParticipationMode(tdoc) === 'team' && !staffOrCollaborator) {
+                const team = await contestTeam.getTeamByMember(domainId, tid, uid);
+                if (team) {
+                    contestTeamId = team.teamId;
+                    isTeamMember = team.captainUid !== uid;
                 }
             }
-            const loadConfiguredStatus = async () => {
-                let contestTeamId: ObjectId | null = null;
-                let isTeamMember = false;
-                if (getParticipationMode(tdoc) === 'team' && !staffOrCollaborator) {
-                    const team = await contestTeam.getTeamByMember(domainId, tid, uid);
-                    if (team) {
-                        contestTeamId = team.teamId;
-                        isTeamMember = team.captainUid !== uid;
-                    }
-                }
-                return withSetParticipantBoundary(domainId, tid, participantKey(uid, contestTeamId), async () => {
-                    const permissionsFor = createSetPermissionReader(domainId, uid);
-                    const [permissions, control, rounds] = await Promise.all([
-                        permissionsFor(config),
-                        controlModel.getParticipantControl(domainId, tid, uid),
-                        settleParticipantRounds(domainId, tid, uid, contestTeamId, now),
-                    ]);
-                    const statusRoute = access.hasClient ? 'set_round_control_status_paper' : `set_round_control_status_${prefix}`;
-                    return buildStudentExamControlStatus({
-                        tdoc,
-                        uid,
-                        now,
-                        control,
-                        rounds,
-                        permissions,
-                        invitationRequired: !staffOrCollaborator && !!tdoc._code && !access.status?.attend,
-                        isTeamMember,
-                        statusUrl: this.url(statusRoute, { tid }),
-                    });
-                });
-            };
-            this.response.body = getParticipationMode(tdoc) === 'team'
-                ? await withContestTeamReadBoundary(domainId, tid, loadConfiguredStatus)
-                : await loadConfiguredStatus();
+            const permissionsFor = createSetPermissionReader(domainId, uid);
+            const [permissions, control, rounds] = await Promise.all([
+                permissionsFor(config),
+                controlModel.getParticipantControl(domainId, tid, uid),
+                listRoundsForControlStatus(domainId, tid, participantKey(uid, contestTeamId)),
+            ]);
+            const statusRoute = access.hasClient ? 'set_round_control_status_paper' : `set_round_control_status_${prefix}`;
+            this.response.body = buildStudentExamControlStatus({
+                tdoc,
+                uid,
+                now,
+                control,
+                rounds,
+                permissions,
+                invitationRequired: !staffOrCollaborator && !!tdoc._code && !access.status?.attend,
+                isTeamMember,
+                statusUrl: this.url(statusRoute, { tid }),
+            });
             return;
         }
 
@@ -440,15 +403,15 @@ class SetRoundControlStatusHandler extends Handler {
         }
         const formalEnd = legacyFormalEndAt(tdoc);
         const tsdoc = await contest.getStatus(domainId, tid, uid);
-        if (!staffOrCollaborator && contest.isClientRequired(tdoc) && !hasClient) {
-            const activeExtended = now.getTime() >= formalEnd.getTime()
-                && await controlModel.hasActiveExtendedRoundForUser(tdoc, uid, now);
-            if (now.getTime() < formalEnd.getTime() || activeExtended) {
+        if (!staffOrCollaborator && contest.isClientRequired(tdoc)) {
+            const activeWindow = now.getTime() < formalEnd.getTime()
+                || await controlModel.hasActiveExtendedRoundForUser(tdoc, uid, now);
+            if (!hasClient && activeWindow) {
                 throw new PermissionError(perm);
             }
-        }
-        if (!staffOrCollaborator && contest.isClientRequired(tdoc) && contest.isClientFinished(tsdoc) && now.getTime() < formalEnd.getTime()) {
-            throw new ContestClientFinishedError();
+            if (contest.isClientFinished(tsdoc) && activeWindow) {
+                throw new ContestClientFinishedError();
+            }
         }
         if (!staffOrCollaborator) {
             if (isHomework) await homeworkAccessModel().assertHomeworkAccess(domainId, tdoc, this.user, 'viewer');

@@ -497,8 +497,10 @@ describe('ADD.2 mid-exam supplement answering, scoring, and downstream consisten
         };
 
         const common = require('@hydrooj/common') as typeof import('@hydrooj/common');
+        const realExamControl = require('../src/model/exam-control') as typeof import('../src/model/exam-control');
         examControlModel = {
             ExamControlActionError: TestExamControlActionError,
+            computeEffectiveNetworkWait: realExamControl.computeEffectiveNetworkWait,
             async getParticipantControl(_d: string, _t: ObjectId, uid: number) {
                 return getControl(uid);
             },
@@ -880,7 +882,8 @@ describe('ADD.2 mid-exam supplement answering, scoring, and downstream consisten
         await appendBatch('batch-a67-1', [{ pid: 98, points: 10 }], atMin(15));
 
         const legacyRounds = await setRoundModel.listRounds(domainId, tid, 'u:32');
-        assert.deepEqual(legacyRounds[0].paperPids, [1, 2, 98]);
+        assert.deepEqual(legacyRounds[0].paperPids, [1, 2], 'CORE-06(b): legacy_unknown closed round must NOT have paperPids inflated');
+        assert.deepEqual(legacyRounds[0].skippedAppendBatchIds, ['batch-a67-1']);
         assert.equal(legacyRounds[0].supplementPids, undefined, 'legacy_unknown closed round before deadline must NEVER get supplementPids');
 
         const forcedRounds = await setRoundModel.listRounds(domainId, tid, 'u:30');
@@ -901,10 +904,11 @@ describe('ADD.2 mid-exam supplement answering, scoring, and downstream consisten
         assert.equal(forcedStatus.canWrite, false);
         assert.equal(forcedStatus.paperVersion, null);
 
-        // Timed-out student: paperPids includes 98 (110 max), but NO supplementPids, NO supplement_answering, NO write allowed!
+        // CORE-06(b): Timed-out student keeps original paperPids [1, 2] (not inflated), records skippedAppendBatchIds, NO supplementPids, NO write allowed!
         const timedOutRounds = await setRoundModel.listRounds(domainId, tid, 'u:31');
         assert.equal(timedOutRounds[0].closeReason, 'timeout');
-        assert.deepEqual(timedOutRounds[0].paperPids, [1, 2, 98]);
+        assert.deepEqual(timedOutRounds[0].paperPids, [1, 2]);
+        assert.deepEqual(timedOutRounds[0].skippedAppendBatchIds, ['batch-a67-1']);
         assert.equal(timedOutRounds[0].supplementPids, undefined, 'unreopened timed-out round must NEVER get supplementPids');
 
         const timedOutStatus = studentStateLib.buildStudentExamControlStatus({
@@ -1322,5 +1326,38 @@ describe('ADD.2 mid-exam supplement answering, scoring, and downstream consisten
         const openPractice = await practiceLib.practicePaperFor(mockActor, contestDoc as any, atMin(65));
         assert.ok(openPractice);
         assert.deepEqual(openPractice!.pids, [1, 2, 99, 101]);
+    });
+
+    it('CORE-06(b): timed-out closed round is skipped during mid-exam append and synced on demand once reopened via reopen_timeout_round', async () => {
+        contestDoc.setConfig.settings = makeSettings({
+            personalLimit: { hours: 0.2, requireFullWindow: false }, // 12 min personal limit
+        });
+
+        // Student 61 starts at 1m, times out at 13m
+        await openRound(61, atMin(1));
+        await setRoundModel.settleParticipantRounds(domainId, tid, 61, null, atMin(14));
+
+        // Append pid 98 (10 pts) at 15m: timed-out student 61 must NOT get pid 98 in paperPids, instead skippedAppendBatchIds=['batch-core06-reopen']
+        await appendBatch('batch-core06-reopen', [{ pid: 98, points: 10 }], atMin(15));
+        const beforeReopen = (await setRoundModel.listRounds(domainId, tid, 'u:61'))[0];
+        assert.deepEqual(beforeReopen.paperPids, [1, 2]);
+        assert.deepEqual(beforeReopen.skippedAppendBatchIds, ['batch-core06-reopen']);
+        assert.equal(beforeReopen.supplementPids, undefined);
+
+        // Once reopened to open state (with extended deadline), settleParticipant / syncMidExamBatchesForParticipantInside syncs the skipped batch!
+        await collections['contest.rounds'].updateOne(
+            { _id: beforeReopen._id },
+            {
+                $set: { state: 'open', closedAt: null, effectiveDeadlineAt: atMin(36), openSlot: 'u:61' },
+                $unset: { closeReason: '' },
+            },
+        );
+        await setRoundModel.settleParticipantRounds(domainId, tid, 61, null, atMin(16));
+        const afterReopen = (await setRoundModel.listRounds(domainId, tid, 'u:61'))[0];
+        assert.equal(afterReopen.state, 'open');
+        assert.deepEqual(afterReopen.paperPids, [1, 2, 98], 'reopened timed-out round must sync previously skipped mid-exam batch');
+        assert.ok(afterReopen.appliedBatchIds?.includes('batch-core06-reopen'));
+        assert.equal(afterReopen.skippedAppendBatchIds, undefined);
+        assert.equal(afterReopen.supplementPids, undefined);
     });
 });

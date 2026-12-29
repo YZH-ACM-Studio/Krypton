@@ -209,6 +209,33 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (fromHomework && request === '../interface') return {};
     if (fromHomework && request === '../model/builtin') return { PERM, PRIV };
     if (fromHomework && request === '../model/contest') return contestStub;
+    if (fromHomework && request === '../model/exam-control') {
+        return {
+            async latchContestFeedbackBeforeSettingsChange() { return undefined; },
+            async latchContestFeedbackAfterSettingsChange() { return undefined; },
+            async recordExamParticipantEntry() { return undefined; },
+            async assertParticipantCanOpenRound() { return undefined; },
+            async assertParticipantCanWrite() { return undefined; },
+            async hasActiveExtendedRoundForUser() { return false; },
+            async resolveContestAfterDeadlineState(_d: string, _t: ObjectId, now = new Date()) {
+                return { open: false, bufferEndAt: now, blockingCount: 0, latestBlockingDeadline: null };
+            },
+            async getParticipantControl() {
+                return {
+                    firstEnteredAt: null,
+                    paused: false,
+                    pausedAt: null,
+                    pausedBy: null,
+                    controlVersion: 0,
+                    networkWait: { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null },
+                    roundFeedbackFacts: {},
+                };
+            },
+            computeEffectiveNetworkWait(control: any) {
+                return control?.networkWait ?? { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null };
+            },
+        };
+    }
     if (fromHomework && request === '../model/set-round') return roundStub;
     if (fromHomework && request === '../lib/set-basic-edit') {
         return { assertSetBasicEdit: unexpectedFormalRound, planSetPaperEdit: unexpectedFormalRound };

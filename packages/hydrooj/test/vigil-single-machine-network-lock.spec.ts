@@ -38,11 +38,10 @@ if (!previousDbCache) {
     } as unknown as NodeModule;
 }
 
-const { supportsNetworkPolicyWindowCapability } = require('../src/model/exam-network-config') as typeof import('../src/model/exam-network-config');
 const {
-    deriveParticipantNetworkWaitFromWindow,
     ExamSingleMachineNetworkWindowService,
 } = require('../src/model/exam-network-execution') as typeof import('../src/model/exam-network-execution');
+const examNetExecRaw = require('../src/model/exam-network-execution') as Record<string, unknown>;
 const {
     parseVigilSingleMachineWindowProjection,
 } = require('../src/service/vigil-bridge') as typeof import('../src/service/vigil-bridge');
@@ -92,6 +91,10 @@ function unsetField(doc: Record<string, unknown>, path: string): void {
 
 function matchesFilter(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
     for (const [key, expected] of Object.entries(filter)) {
+        if (key === '$or') {
+            if (!(expected as Record<string, unknown>[]).some((clause) => matchesFilter(doc, clause))) return false;
+            continue;
+        }
         const actual = getField(doc, key);
         if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date) && !Array.isArray(expected)) {
             const ops = expected as Record<string, unknown>;
@@ -239,28 +242,6 @@ describe('LINK.2 single-machine network lock window protocol & OJ enforcement', 
         }
     });
 
-    it('capability helper distinguishes network.policy.window@1 from old network.policy@1 clients (X17)', () => {
-        assert.equal(
-            supportsNetworkPolicyWindowCapability([
-                { name: 'network.policy', version: 1, commands: ['apply_network_policy', 'get_network_policy_status', 'stop_network_policy'] },
-            ]),
-            false,
-        );
-        assert.equal(
-            supportsNetworkPolicyWindowCapability([
-                { name: 'network.policy', version: 1, commands: ['apply_network_policy', 'get_network_policy_status', 'stop_network_policy'] },
-                { name: 'network.policy.window', version: 1, commands: ['adjust_network_policy_window', 'release_network_policy_window'] },
-            ]),
-            true,
-        );
-        assert.equal(
-            supportsNetworkPolicyWindowCapability([
-                { name: 'network.policy.window', version: 1, commands: ['adjust_network_policy_window'] },
-            ]),
-            false,
-        );
-    });
-
     it('parseVigilSingleMachineWindowProjection enforces 8-state contract and blocks forged clientConfirmed', () => {
         const validSent = parseVigilSingleMachineWindowProjection(makeProjection({ executionStatus: 'sent', clientConfirmed: false }));
         assert.equal(validSent.executionStatus, 'sent');
@@ -311,95 +292,152 @@ describe('LINK.2 single-machine network lock window protocol & OJ enforcement', 
         assert.equal(unsupported.executionStatus, 'capability_not_supported');
     });
 
-    it('deriveParticipantNetworkWaitFromWindow enforces A12, A13, A15, and X17 timelines', () => {
+    it('OJ-02: computeEffectiveNetworkWait is the single source of truth for A12, A13, A15, and X17 timelines (dead deriveParticipantNetworkWaitFromWindow removed)', () => {
+        assert.equal('deriveParticipantNetworkWaitFromWindow' in examNetExecRaw, false);
+        const examControl = require('../src/model/exam-control') as typeof import('../src/model/exam-control');
         const baseEnd = new Date('2026-08-11T10:00:00.000Z');
         const extEnd = new Date('2026-08-11T10:20:00.000Z');
-
-        // A15 before 10:00 (09:55): confirmedLockUntil=10:00 -> keep answering!
-        const beforeCutoff = deriveParticipantNetworkWaitFromWindow({
-            networkLockActive: true,
-            window: {
+        const makeCtrl = (winPatch: Partial<NonNullable<import('../src/model/exam-control').ParticipantControlView['networkWindow']>>) => ({
+            networkWait: { waiting: false, reason: 'none' as const, obscurePaper: false },
+            networkWindow: {
+                activityId: 'exam:66b900000000000000000002',
+                eventId: '66b900000000000000000002',
+                executionId: '66b900000000000000000003',
                 endpointId: 'ep_12',
+                networkPolicyRevision: 1,
+                desiredOperation: 'adjust' as const,
+                desiredWindowRevision: 1,
+                confirmedWindowRevision: 0,
                 baseHardEndAt: baseEnd,
                 desiredHardEndAt: extEnd,
                 confirmedLockUntil: baseEnd,
-                executionStatus: 'sent',
+                executionStatus: 'sent' as const,
                 clientConfirmed: false,
+                lastCommandId: null,
+                failureReason: null,
+                retryCount: 0,
+                alertSuppressedCount: 0,
+                projectionRevision: 1,
+                updatedAt: new Date('2026-08-11T09:50:00.000Z'),
+                ...winPatch,
             },
-            effectiveDeadline: extEnd,
-            now: new Date('2026-08-11T09:55:00.000Z'),
         });
+
+        // A15 before 10:00 (09:55): confirmedLockUntil=10:00 -> keep answering!
+        const beforeCutoff = examControl.computeEffectiveNetworkWait(makeCtrl({}), extEnd, new Date('2026-08-11T09:55:00.000Z'));
         assert.equal(beforeCutoff.waiting, false);
         assert.equal(beforeCutoff.obscurePaper, false);
 
         // A15 at 10:00: original lock expired while extension unconfirmed -> wait & obscurePaper!
-        const atCutoff = deriveParticipantNetworkWaitFromWindow({
-            networkLockActive: true,
-            window: {
-                endpointId: 'ep_12',
-                baseHardEndAt: baseEnd,
-                desiredHardEndAt: extEnd,
-                confirmedLockUntil: baseEnd,
-                executionStatus: 'sent',
-                clientConfirmed: false,
-            },
-            effectiveDeadline: extEnd,
-            now: new Date('2026-08-11T10:00:00.000Z'),
-        });
+        const atCutoff = examControl.computeEffectiveNetworkWait(makeCtrl({}), extEnd, new Date('2026-08-11T10:00:00.000Z'));
         assert.equal(atCutoff.waiting, true);
         assert.equal(atCutoff.obscurePaper, true);
         assert.equal(atCutoff.reason, 'extend_lock_expired_pending');
 
         // X17 / failed at 10:00 -> lock_apply_failed & obscurePaper!
-        const failedAtCutoff = deriveParticipantNetworkWaitFromWindow({
-            networkLockActive: true,
-            window: {
-                endpointId: 'ep_12',
-                baseHardEndAt: baseEnd,
-                desiredHardEndAt: extEnd,
-                confirmedLockUntil: baseEnd,
-                executionStatus: 'capability_not_supported',
-                clientConfirmed: false,
-            },
-            effectiveDeadline: extEnd,
-            now: new Date('2026-08-11T10:00:00.000Z'),
-        });
+        const failedAtCutoff = examControl.computeEffectiveNetworkWait(
+            makeCtrl({ executionStatus: 'capability_not_supported' }),
+            extEnd,
+            new Date('2026-08-11T10:00:00.000Z'),
+        );
         assert.equal(failedAtCutoff.waiting, true);
         assert.equal(failedAtCutoff.obscurePaper, true);
         assert.equal(failedAtCutoff.reason, 'lock_apply_failed');
 
         // A15 at 10:03 after receipt confirms 10:20 -> resume answering immediately!
-        const confirmedAt1003 = deriveParticipantNetworkWaitFromWindow({
-            networkLockActive: true,
-            window: {
-                endpointId: 'ep_12',
-                baseHardEndAt: baseEnd,
-                desiredHardEndAt: extEnd,
-                confirmedLockUntil: extEnd,
-                executionStatus: 'applied',
-                clientConfirmed: true,
-            },
-            effectiveDeadline: extEnd,
-            now: new Date('2026-08-11T10:03:00.000Z'),
-        });
+        const confirmedAt1003 = examControl.computeEffectiveNetworkWait(
+            makeCtrl({ confirmedLockUntil: extEnd, executionStatus: 'applied', clientConfirmed: true }),
+            extEnd,
+            new Date('2026-08-11T10:03:00.000Z'),
+        );
         assert.equal(confirmedAt1003.waiting, false);
         assert.equal(confirmedAt1003.obscurePaper, false);
 
         // A13 at 10:21 (past effectiveDeadline=10:20): exam ended, never shown as waiting!
-        const afterDeadline = deriveParticipantNetworkWaitFromWindow({
-            networkLockActive: true,
-            window: {
-                endpointId: 'ep_12',
-                baseHardEndAt: baseEnd,
-                desiredHardEndAt: extEnd,
-                confirmedLockUntil: baseEnd,
-                executionStatus: 'failed',
-                clientConfirmed: false,
-            },
-            effectiveDeadline: extEnd,
-            now: new Date('2026-08-11T10:21:00.000Z'),
-        });
+        const afterDeadline = examControl.computeEffectiveNetworkWait(
+            makeCtrl({ executionStatus: 'failed' }),
+            extEnd,
+            new Date('2026-08-11T10:21:00.000Z'),
+        );
         assert.equal(afterDeadline.waiting, false);
+    });
+
+    it('XSVC-02: ExamSingleMachineNetworkWindowService.upsertProjection and reconcileParticipantNetworkWindowProjection recover from concurrent E11000 duplicate insert via CAS update', async () => {
+        // 1) Direct service test: concurrent rev=1 insert wins while rev=2 insert hits E11000
+        const coll = new MemoryColl<ExamSingleMachineNetworkWindowDoc & Record<string, unknown>>();
+        const origInsert = coll.insertOne.bind(coll);
+        let injectedRace = false;
+        coll.insertOne = async (doc: ExamSingleMachineNetworkWindowDoc & Record<string, unknown>) => {
+            if (!injectedRace && doc.projectionRevision === 2) {
+                injectedRace = true;
+                // Simulate concurrent winner inserting projectionRevision=1 right before our insertOne lands
+                await origInsert({
+                    ...doc,
+                    _id: new ObjectId(),
+                    projectionRevision: 1,
+                    executionStatus: 'sent',
+                    clientConfirmed: false,
+                    confirmedLockUntil: null,
+                });
+                const dupErr = Object.assign(new Error('E11000 duplicate key error collection: exam.networkWindows'), { code: 11000 });
+                throw dupErr;
+            }
+            return origInsert(doc);
+        };
+        const svc = new ExamSingleMachineNetworkWindowService(coll as never);
+        const recovered = await svc.upsertProjection(
+            makeProjection({
+                projectionRevision: 2,
+                executionStatus: 'applied',
+                clientConfirmed: true,
+                confirmedWindowRevision: 1,
+                confirmedLockUntil: '2026-08-11T10:20:00.000Z',
+            }),
+        );
+        assert.equal(recovered.changed, true);
+        assert.equal(recovered.window.projectionRevision, 2);
+        assert.equal(recovered.window.clientConfirmed, true);
+        assert.equal(recovered.window.executionStatus, 'applied');
+
+        // 2) End-to-end via reconcileParticipantNetworkWindowProjection
+        const memDb = new MemoryDb();
+        const examControl = require('../src/model/exam-control') as typeof import('../src/model/exam-control');
+        examControl.setExamControlDbForTest(memDb as never);
+        restoreCallbacks.push(() => examControl.setExamControlDbForTest(null));
+        const winColl = memDb.collection('exam.networkWindows');
+        const origWinInsert = winColl.insertOne.bind(winColl);
+        let winRaceInjected = false;
+        winColl.insertOne = async (doc: Record<string, unknown>) => {
+            if (!winRaceInjected && doc.projectionRevision === 2) {
+                winRaceInjected = true;
+                await origWinInsert({
+                    ...doc,
+                    _id: new ObjectId(),
+                    projectionRevision: 1,
+                    executionStatus: 'sent',
+                    clientConfirmed: false,
+                    confirmedLockUntil: null,
+                });
+                throw Object.assign(new Error('E11000 duplicate key error'), { code: 11000 });
+            }
+            return origWinInsert(doc);
+        };
+        const rec = await examControl.reconcileParticipantNetworkWindowProjection(
+            makeProjection({
+                projectionRevision: 2,
+                executionStatus: 'applied',
+                clientConfirmed: true,
+                confirmedWindowRevision: 1,
+                confirmedLockUntil: '2026-08-11T10:20:00.000Z',
+                affectedUids: [501],
+            }),
+            { now: new Date('2026-08-11T10:02:00.000Z') },
+        );
+        assert.equal(rec.changed, true);
+        assert.deepEqual(rec.updatedUids, [501]);
+        const storedWin = await winColl.findOne({ endpointId: 'ep_12' });
+        assert.equal(storedWin?.projectionRevision, 2);
+        assert.equal(storedWin?.clientConfirmed, true);
     });
 
     it('ExamSingleMachineNetworkWindowService enforces monotonic projectionRevision CAS', async () => {
@@ -1803,5 +1841,160 @@ describe('LINK.2 single-machine network lock window protocol & OJ enforcement', 
         assert.equal(backToBase.ok, true);
         assert.equal(dispatched.length, 2);
         assert.equal(dispatched[1].targetHardEndAt, fullEnd.toISOString());
+    });
+
+    it('CORE-07: reconcileStudentMachineSwitchNetworkLock timeout catch MUST NOT overwrite already-confirmed newer projectionRevision on new machine', async () => {
+        const memDb = new MemoryDb();
+        const examControl = require('../src/model/exam-control') as typeof import('../src/model/exam-control');
+        const vigilBridge = require('../src/service/vigil-bridge') as typeof import('../src/service/vigil-bridge');
+        const netConfigMod = require('../src/model/exam-network-config') as typeof import('../src/model/exam-network-config');
+
+        examControl.setExamControlDbForTest(memDb as never);
+        restoreCallbacks.push(() => examControl.setExamControlDbForTest(null));
+
+        const stubCache = (relPath: string, exportsObj: Record<string, unknown>) => {
+            const fullPath = require.resolve(relPath);
+            const prev = require.cache[fullPath];
+            require.cache[fullPath] = {
+                id: fullPath,
+                filename: fullPath,
+                loaded: true,
+                exports: exportsObj,
+            } as unknown as NodeModule;
+            restoreCallbacks.push(() => {
+                if (prev) require.cache[fullPath] = prev;
+                else delete require.cache[fullPath];
+            });
+        };
+
+        const tid = new ObjectId('66b900000000000000000707');
+        const eventId = new ObjectId('66b900000000000000000708');
+        const execId = new ObjectId('66b900000000000000000709');
+        const schoolId = new ObjectId('66b90000000000000000070a');
+        const startAt = new Date('2026-08-11T08:00:00.000Z');
+        const endAt = new Date('2026-08-11T10:00:00.000Z');
+        const tdoc = {
+            docId: tid,
+            docType: 30,
+            domainId: 'system',
+            title: 'CORE-07 Switch Race',
+            rule: 'exam',
+            entryMode: 'client_required',
+            vigilEnabled: true,
+            beginAt: startAt,
+            endAt,
+            setConfig: { ...createDraftConfig('exam'), publication: 'published' },
+        } as unknown as Tdoc;
+
+        await memDb.collection('exam.events').insertOne({
+            _id: eventId, domainId: 'system', schoolId, contestId: tid, lifecycle: 'scheduled',
+        });
+        await memDb.collection('exam.networkExecutions').insertOne({
+            _id: execId,
+            domainId: 'system',
+            eventId,
+            schoolId,
+            activityId: `exam:${eventId.toHexString()}`,
+            desiredState: 'active',
+            networkPolicyRevision: 1,
+            startAt,
+            hardEndAt: endAt,
+            policyRef: { id: new ObjectId(), revision: 1, sha256: 'd1' },
+            targetRef: { id: new ObjectId(), revision: 1, sha256: 't1' },
+            projection: {
+                items: [
+                    { endpointId: 'ep_m1', status: 'applied', appliedPolicyRevision: 1 },
+                    { endpointId: 'ep_m2', status: 'applied', appliedPolicyRevision: 1 },
+                ],
+            },
+        });
+        await memDb.collection('contest.examControls').insertOne({
+            _id: new ObjectId(),
+            domainId: 'system',
+            tid,
+            uid: 707,
+            firstEnteredAt: startAt,
+            paused: false,
+            pausedAt: null,
+            pausedBy: null,
+            controlVersion: 1,
+            lastMachineId: 'ep_m1',
+            pendingReleaseEndpoints: [],
+            networkWait: { waiting: false, reason: 'none', obscurePaper: false },
+            updatedAt: startAt,
+            updatedBy: null,
+        });
+
+        stubCache('../src/model/exam-network-config', {
+            ...netConfigMod,
+            loadExamPolicyRevisionByFrozenRef: async () => ({
+                policy: { mode: 'whitelist', allowDomains: ['oj.local'] },
+            }),
+        });
+        stubCache('../src/service/vigil-bridge', {
+            ...vigilBridge,
+            dispatchSingleMachineNetworkWindowOnVigil: async (payload: Record<string, unknown>) => {
+                if (payload.operation === 'release') {
+                    return makeProjection({
+                        contestId: tid.toHexString(),
+                        eventId: eventId.toHexString(),
+                        executionId: execId.toHexString(),
+                        activityId: `exam:${eventId.toHexString()}`,
+                        endpointId: 'ep_m1',
+                        desiredOperation: 'release',
+                        executionStatus: 'released',
+                        clientConfirmed: true,
+                        desiredWindowRevision: 1,
+                        confirmedWindowRevision: 1,
+                        projectionRevision: 1,
+                        affectedUids: [707],
+                    });
+                }
+                // While Step 3 adjust HTTP is in-flight, webhook delivers rev=2 clientConfirmed=true for ep_m2!
+                await examControl.reconcileParticipantNetworkWindowProjection(
+                    makeProjection({
+                        contestId: tid.toHexString(),
+                        eventId: eventId.toHexString(),
+                        executionId: execId.toHexString(),
+                        activityId: `exam:${eventId.toHexString()}`,
+                        endpointId: 'ep_m2',
+                        desiredOperation: 'adjust',
+                        baseHardEndAt: endAt.toISOString(),
+                        desiredHardEndAt: endAt.toISOString(),
+                        confirmedLockUntil: endAt.toISOString(),
+                        executionStatus: 'applied',
+                        clientConfirmed: true,
+                        desiredWindowRevision: 1,
+                        confirmedWindowRevision: 1,
+                        projectionRevision: 2,
+                        affectedUids: [707],
+                    }),
+                    { now: new Date('2026-08-11T09:10:01.000Z') },
+                );
+                // Then original HTTP call times out!
+                const timeoutErr = Object.assign(new Error('socket timeout'), { code: 'ETIMEDOUT' });
+                throw timeoutErr;
+            },
+        });
+
+        const switchRes = await examControl.reconcileStudentMachineSwitchNetworkLock({
+            domainId: 'system',
+            tid,
+            tdoc,
+            uid: 707,
+            sessionId: 'ses_m2_race',
+            newMachineId: 'ep_m2',
+            previousMachineIds: ['ep_m1'],
+            now: new Date('2026-08-11T09:10:00.000Z'),
+        });
+        assert.equal(switchRes.networkWindow?.projectionRevision, 2);
+        assert.equal(switchRes.networkWindow?.clientConfirmed, true);
+        assert.equal(switchRes.networkWindow?.executionStatus, 'applied');
+
+        const ctrlAfter = await examControl.getParticipantControl('system', tid, 707);
+        assert.equal(ctrlAfter.networkWindow?.projectionRevision, 2);
+        assert.equal(ctrlAfter.networkWindow?.clientConfirmed, true);
+        assert.equal(ctrlAfter.networkWait.waiting, false);
+        assert.equal(ctrlAfter.networkWait.obscurePaper, false);
     });
 });

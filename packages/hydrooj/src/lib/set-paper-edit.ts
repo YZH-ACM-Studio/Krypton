@@ -4,7 +4,7 @@ import {
     activePaperPids, effectiveProblemKind, isRecord,
     assertSetDrawPools, assertSetPublishable, examPaperQuotasEqual, findLatestOpenedRound,
     paperMaximum, paperProblemMaximum, parseExamPaperQuotas, parseSetDrawPools, presetSettings, readStoredSetConfig,
-    resolveRoundCloseReason, roundEffectiveEnd, roundPaperPoints,
+    RECALC_CONCURRENCY, resolveRoundCloseReason, roundEffectiveEnd, roundPaperPoints,
     setConfigMessage, setDrawRounds, storedSetConfigOrNull, validPaperPoints,
     type ProblemKind, type SetDraw, type SetPaperPoints, type SetPurpose,
 } from '@hydrooj/common';
@@ -378,7 +378,7 @@ function midExamAppendRequestFingerprint(items: readonly MidExamAppendItemInput[
 
 async function checkMidExamAfterDeadlineBlock(domainId: string, tid: ObjectId, tdoc: Tdoc, now: Date): Promise<string | null> {
     const examControl = require('../model/exam-control') as typeof import('../model/exam-control');
-    const afterDeadline = await examControl.computeContestAfterDeadlineState(domainId, tid, now, tdoc);
+    const afterDeadline = await examControl.resolveContestAfterDeadlineState(domainId, tid, now, tdoc, { latch: false });
     if (afterDeadline.open) {
         return '本场已达到全场统一截止后开放条件，不能再通过考中追加题目重新开放作答。';
     }
@@ -389,7 +389,6 @@ async function checkMidExamAfterDeadlineBlock(domainId: string, tid: ObjectId, t
         latch?.facts?.afterDeadlineFeedbackOpened
         || latch?.facts?.freePracticeOpened
         || latch?.facts?.answersOpened
-        || (tdoc as { answersPublished?: boolean }).answersPublished === true
     ) {
         return '本场已开放截止后反馈、自由补题或题目答案，不能再通过考中追加题目重新开放作答。';
     }
@@ -643,8 +642,16 @@ async function buildMidExamAppendPlan(input: {
             forcedSkippedCount++;
             continue;
         }
-        if (effectivelyClosed) closedSupplementableCount++;
-        else answeringCount++;
+        if (effectivelyClosed) {
+            // CORE-06(a): Only voluntary hand-ins strictly before effectiveDeadline enter supplement mode;
+            // timed-out, expired, or legacy_unknown closed rounds are skipped until explicitly reopened.
+            if (effectiveCloseReason !== 'student_hand_in' || now.getTime() >= effectiveDeadline.getTime()) {
+                continue;
+            }
+            closedSupplementableCount++;
+        } else {
+            answeringCount++;
+        }
 
         if (!isAcm && nextSetPoints) {
             const beforeMax = paperMaximum(previousPoints, latest.paperPids);
@@ -767,20 +774,51 @@ export async function applyMidExamAppend(input: {
                 .toArray();
             const participantKeys = [...new Set(allRounds.map((r) => r.participantKey))];
             const preloadedBatches = await setRound.listMidExamAppendBatches(input.domainId, input.tid, { midExamAppendCount: batchDoc.order });
-            for (const key of participantKeys) {
-                await setRound.settleAndSyncMidExamBatchForParticipant(
-                    input.domainId,
-                    input.tid,
-                    key,
-                    currentTdoc,
-                    now,
-                    preloadedBatches,
+            if (participantKeys.length > 0) {
+                let cursor = 0;
+                let failed = false;
+                const worker = async () => {
+                    try {
+                        while (!failed && cursor < participantKeys.length) {
+                            const key = participantKeys[cursor++];
+                            await setRound.settleAndSyncMidExamBatchForParticipant(
+                                input.domainId,
+                                input.tid,
+                                key,
+                                currentTdoc,
+                                now,
+                                preloadedBatches,
+                            );
+                        }
+                    } catch (error) {
+                        failed = true;
+                        throw error;
+                    }
+                };
+                const results = await Promise.allSettled(
+                    Array.from({ length: Math.min(RECALC_CONCURRENCY, participantKeys.length) }, worker),
                 );
+                for (const res of results) {
+                    if (res.status === 'rejected') throw res.reason;
+                }
             }
 
             // Compute exact counts across all rounds for this batchId (accurate even after partial crash recovery)
             const finalRounds = await db.collection<RoundDoc>('contest.rounds')
-                .find({ domainId: input.domainId, tid: input.tid })
+                .find(
+                    { domainId: input.domainId, tid: input.tid },
+                    {
+                        projection: {
+                            _id: 0,
+                            appliedBatchIds: 1,
+                            skippedAppendBatchIds: 1,
+                            'appendHistory.batchId': 1,
+                            'appendHistory.asSupplement': 1,
+                            'legacy.scoreLocked': 1,
+                            closeReason: 1,
+                        },
+                    },
+                )
                 .toArray();
             let affectedRoundCount = 0;
             let supplementRoundCount = 0;
@@ -793,7 +831,7 @@ export async function applyMidExamAppend(input: {
                     if (hist?.asSupplement) supplementRoundCount++;
                 } else if (round.skippedAppendBatchIds?.includes(batchDoc.batchId)) {
                     if (round.legacy?.scoreLocked) lockedSkippedCount++;
-                    else skippedForcedCount++;
+                    else if (resolveRoundCloseReason(round.closeReason) === 'admin_force_hand_in') skippedForcedCount++;
                 }
             }
             const completedBatch: MidExamAppendBatchDoc = {
@@ -955,7 +993,13 @@ export async function applyMidExamAppend(input: {
             items: normalizedItems,
             now,
         });
-        if (input.confirmFingerprint !== undefined && input.confirmFingerprint !== plan.preview.fingerprint) {
+        const confirmFingerprint = typeof input.confirmFingerprint === 'string'
+            ? input.confirmFingerprint.trim()
+            : '';
+        if (!confirmFingerprint) {
+            throw new ValidationError('confirmFingerprint', null, localizedErrorText`请先预览追加影响并确认后再提交。`);
+        }
+        if (confirmFingerprint !== plan.preview.fingerprint) {
             return { ok: false, confirmation: plan.preview };
         }
 

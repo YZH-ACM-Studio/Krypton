@@ -30,23 +30,34 @@ function same(left: unknown, right: unknown): boolean {
     return left === right;
 }
 
+function getField(doc: Document, key: string): unknown {
+    if (!key.includes('.')) return doc[key];
+    let current: unknown = doc;
+    for (const part of key.split('.')) {
+        if (current == null || typeof current !== 'object') return undefined;
+        current = (current as Record<string, unknown>)[part];
+    }
+    return current;
+}
+
 function matches(doc: Document, filter: Document): boolean {
     return Object.entries(filter).every(([key, expected]) => {
         if (key === '$or') return (expected as Document[]).some((clause) => matches(doc, clause));
+        const actual = getField(doc, key);
         if (expected && typeof expected === 'object' && !(expected instanceof ObjectId) && !(expected instanceof Date)) {
             return Object.entries(expected).every(([op, val]) => {
-                if (op === '$lte') return +doc[key] <= +(val as Date);
-                if (op === '$lt') return +doc[key] < +(val as Date);
-                if (op === '$gte') return +doc[key] >= +(val as Date);
-                if (op === '$gt') return +doc[key] > +(val as Date);
-                if (op === '$in') return (val as unknown[]).some((item) => same(item, doc[key]));
-                if (op === '$nin') return !(val as unknown[]).some((item) => same(item, doc[key]));
-                if (op === '$ne') return !same(doc[key], val);
-                if (op === '$exists') return val ? doc[key] !== undefined : doc[key] === undefined;
+                if (op === '$lte') return +(actual as Date) <= +(val as Date);
+                if (op === '$lt') return +(actual as Date) < +(val as Date);
+                if (op === '$gte') return +(actual as Date) >= +(val as Date);
+                if (op === '$gt') return +(actual as Date) > +(val as Date);
+                if (op === '$in') return (val as unknown[]).some((item) => same(item, actual));
+                if (op === '$nin') return !(val as unknown[]).some((item) => same(item, actual));
+                if (op === '$ne') return !same(actual, val);
+                if (op === '$exists') return val ? actual !== undefined : actual === undefined;
                 throw new Error(`unexpected filter operator ${op}`);
             });
         }
-        return same(doc[key], expected);
+        return same(actual, expected);
     });
 }
 
@@ -225,6 +236,7 @@ stub('../src/model/teach-collaborator.ts', {
     teachCollaboratorDocTypeFor: () => 30,
     getForUser: async () => null,
     isActiveCollaborator: async () => false,
+    invalidateVigilLockoutCacheForUsers: () => {},
 });
 stub('../src/model/problem.ts', {
     __esModule: true,

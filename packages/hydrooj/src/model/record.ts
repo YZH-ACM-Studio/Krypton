@@ -1,7 +1,16 @@
 import { pick, sum } from 'lodash';
 import moment from 'moment-timezone';
 import { Filter, FindOptions, MatchKeysAndValues, ObjectId, OnlyFieldsOfType, PushOperator, UpdateFilter } from 'mongodb';
-import { effectiveProblemKind, ProblemConfigFile, recalcChunks, STATUS_TEXTS } from '@hydrooj/common';
+import {
+    computeBaseRoundDeadline,
+    effectiveProblemKind,
+    effectiveRoundDeadline,
+    formalSetEnd,
+    ProblemConfigFile,
+    recalcChunks,
+    STATUS_TEXTS,
+    storedSetConfigOrNull,
+} from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { Context } from '../context';
 import { localizedErrorText, ProblemConfigError, ProblemNotFoundError, ValidationError } from '../error';
@@ -355,6 +364,8 @@ export default class RecordModel {
             legacyDraftAcceptedAt?: Date;
             /** Optional participant exam-control version captured when the write was initiated (Q30). */
             expectedControlVersion?: number;
+            /** Bypass legacy non-exam exam-control write check (e.g. homework manager before personal start). */
+            bypassLegacyControlCheck?: boolean;
             /** Optional metadata passed by legacy finalize / proctor paths. */
             meta?: Record<string, unknown>;
         } = { type: 'judge' },
@@ -502,13 +513,14 @@ export default class RecordModel {
             if (isContest && args.contest && !args.virtualAttemptId && !args.practiceContext && args.type !== 'verify') {
                 const { bindCodeSubmitToRound, participantKey } = require('./set-round') as typeof import('./set-round');
                 res = await withSetParticipantBoundary(domainId, args.contest, participantKey(uid, data.contestTeamId), async () => {
+                    const submitNow = new Date();
                     const binding = await bindCodeSubmitToRound(
                         domainId,
                         args.contest,
                         uid,
                         pid,
                         data.contestTeamId,
-                        new Date(),
+                        submitNow,
                         args.legacyDraftAcceptedAt,
                         {
                             expectedControlVersion: args.expectedControlVersion,
@@ -521,6 +533,40 @@ export default class RecordModel {
                             throw new ValidationError('type', null, localizedErrorText`非编程题请使用题目集的保存按钮提交答案。`);
                         }
                         data.setRoundId = binding.roundId;
+                    } else if (
+                        !data.contestTeamId
+                        && args.meta?.proctorForced !== true
+                        && args.bypassLegacyControlCheck !== true
+                        && args.type !== 'hack'
+                    ) {
+                        const contestModel = require('./contest') as typeof import('./contest');
+                        const tdoc = await contestModel.get(domainId, args.contest);
+                        if (tdoc && !storedSetConfigOrNull(tdoc) && tdoc.rule !== 'exam') {
+                            const tsdoc = await contestModel.getStatus(domainId, args.contest, uid);
+                            const legacyLate = (tdoc as { legacyDeadline?: { late?: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline?.late;
+                            const formalEnd = legacyLate ? formalSetEnd(legacyLate, tdoc.endAt) : tdoc.endAt;
+                            const durationHours = typeof tdoc.duration === 'number' && Number.isFinite(tdoc.duration) && tdoc.duration > 0
+                                ? tdoc.duration
+                                : null;
+                            const startedAt = tsdoc?.startAt instanceof Date && !Number.isNaN(tsdoc.startAt.getTime())
+                                ? tsdoc.startAt
+                                : null;
+                            const baseDeadline = startedAt && durationHours
+                                ? computeBaseRoundDeadline({ contestEndAt: formalEnd, startedAt, personalLimitMs: Math.round(durationHours * 3_600_000) })
+                                : formalEnd;
+                            const overrideDeadline = (tsdoc as { effectiveDeadlineAt?: unknown } | null)?.effectiveDeadlineAt;
+                            const effectiveDeadline = effectiveRoundDeadline(
+                                baseDeadline,
+                                overrideDeadline instanceof Date && !Number.isNaN(overrideDeadline.getTime()) ? overrideDeadline : null,
+                            );
+                            const { assertParticipantCanWrite } = require('./exam-control') as typeof import('./exam-control');
+                            await assertParticipantCanWrite(domainId, args.contest, uid, {
+                                roundState: 'open',
+                                now: binding?.acceptedAt ?? submitNow,
+                                effectiveDeadline,
+                                ...(args.expectedControlVersion === undefined ? {} : { expectedControlVersion: args.expectedControlVersion }),
+                            });
+                        }
                     }
                     return RecordModel.coll.insertOne(data);
                 });

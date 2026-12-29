@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { type Collection, type Document, ObjectId } from 'mongodb';
+import { type Collection, type Document, type Filter, ObjectId } from 'mongodb';
 import {
     asExamPaperDate,
     buildRoundTimeSnapshot,
@@ -87,44 +87,18 @@ export function setExamControlDbForTest(dbLike: ExamControlDbLike | null): void 
     overrideDb = dbLike;
 }
 
-function getRuntimeDb(): ExamControlDbLike | null {
-    if (overrideDb) return overrideDb;
-    if (boundDb) return boundDb;
-    const globalApp = (globalThis as { app?: { get?: (name: string) => unknown } }).app;
-    const appDb = globalApp?.get?.('db') as ExamControlDbLike | undefined;
-    if (appDb && typeof appDb.collection === 'function') return appDb;
-    try {
-        const dbId = require.resolve('../service/db');
-        const cached = require.cache[dbId]?.exports as { default?: ExamControlDbLike } | undefined;
-        if (cached?.default) {
-            const fn = cached.default.collection;
-            if (typeof fn === 'function') return cached.default;
-        }
-    } catch (error) {
-        if (!(error instanceof ReferenceError)) throw error;
-    }
-    return null;
-}
-
-function getOptionalColl<T extends Document = Document>(name: string): Collection<T> | null {
-    const dbService = getRuntimeDb();
-    if (!dbService) return null;
-    try {
-        const c = dbService.collection<T>(name);
-        if (!c || typeof c.find !== 'function' || typeof c.findOne !== 'function') return null;
-        return c;
-    } catch (error) {
-        if (error instanceof ReferenceError) return null;
-        throw error;
-    }
-}
-
 function requireColl<T extends Document = Document>(name: string): Collection<T> {
-    const dbService = getRuntimeDb();
-    if (!dbService) {
+    const dbService: ExamControlDbLike | undefined = overrideDb
+        ?? boundDb
+        ?? (require('../service/db') as { default?: ExamControlDbLike }).default;
+    if (!dbService || typeof dbService.collection !== 'function') {
         throw new Error(`exam-control collection ${name} is unavailable because db service is not booted`);
     }
-    return dbService.collection<T>(name);
+    const coll = dbService.collection<T>(name);
+    if (!coll || typeof coll.find !== 'function' || typeof coll.findOne !== 'function') {
+        throw new Error(`exam-control collection ${name} is unavailable because db service is not booted`);
+    }
+    return coll;
 }
 
 export class ExamControlActionError extends ValidationError {
@@ -296,7 +270,6 @@ export interface ApplyExamControlInput {
     targetDeadline?: Date;
     expectedSessionId?: string | null;
     now?: Date;
-    answersPublished?: boolean;
     oplogHandler?: unknown;
 }
 
@@ -393,6 +366,25 @@ export function computeEffectiveNetworkWait(
         control.networkWait.waiting
         && control.networkWait.reason === 'switch_machine_lock_pending';
     if (!win || !effectiveDeadline) {
+        const rawConfirmed = cloneDateSafe(control.networkWait.confirmedLockUntil);
+        if (
+            !control.networkWait.waiting
+            && rawConfirmed !== null
+            && effectiveDeadline !== null
+            && rawConfirmed.getTime() < effectiveDeadline.getTime()
+            && now.getTime() >= rawConfirmed.getTime()
+        ) {
+            return resolveNetworkWaitState({
+                networkLockActive: true,
+                switchPendingConfirmation: false,
+                confirmedLockUntil: rawConfirmed,
+                effectiveDeadline,
+                now,
+                lastApplyFailed: control.networkWait.reason === 'lock_apply_failed',
+                endpointId: control.networkWait.endpointId ?? null,
+                oldEndpointReleasePending: oldPending,
+            });
+        }
         return {
             ...control.networkWait,
             ...(oldPending ? { oldEndpointReleasePending: true } : {}),
@@ -560,9 +552,7 @@ export async function getParticipantControl(
     tid: ObjectId,
     uid: number,
 ): Promise<ParticipantControlView> {
-    const coll = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
-    if (!coll) return defaultControlView();
-    const doc = await coll.findOne({ domainId, tid, uid });
+    const doc = await controlsColl().findOne({ domainId, tid, uid });
     return toControlView(doc);
 }
 
@@ -572,8 +562,7 @@ export async function listParticipantControls(
     tid: ObjectId,
     uids?: readonly number[],
 ): Promise<Map<number, ParticipantControlView>> {
-    const coll = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
-    if (!coll) return new Map();
+    const coll = controlsColl();
     const filter: Record<string, unknown> = { domainId, tid };
     if (uids) {
         if (!uids.length) return new Map();
@@ -780,8 +769,6 @@ export async function reconcileParticipantNetworkWindowProjection(
         throw new ValidationError('projection', null, localizedErrorText`单机网络窗口投影标识无效。`);
     }
     const tid = new ObjectId(projection.contestId);
-    const eventId = new ObjectId(projection.eventId);
-    const executionId = new ObjectId(projection.executionId);
     const record: ExamControlNetworkWindowRecord = {
         activityId: projection.activityId,
         eventId: projection.eventId,
@@ -804,222 +791,154 @@ export async function reconcileParticipantNetworkWindowProjection(
         updatedAt: new Date(projection.updatedAt),
     };
 
-    let windowChanged = false;
-    const windowsColl = getOptionalColl<ExamSingleMachineNetworkWindowDoc>('exam.networkWindows');
-    if (windowsColl) {
-        const existingWin = await windowsColl.findOne({
-            domainId: projection.domainId,
-            activityId: projection.activityId,
-            endpointId: projection.endpointId,
-        });
-        if (!existingWin) {
-            await windowsColl.insertOne({
-                _id: new ObjectId(),
-                domainId: projection.domainId,
-                contestId: tid,
-                eventId,
-                executionId,
-                activityId: projection.activityId,
-                endpointId: projection.endpointId,
-                networkPolicyRevision: projection.networkPolicyRevision,
-                desiredOperation: projection.desiredOperation,
-                desiredWindowRevision: projection.desiredWindowRevision,
-                confirmedWindowRevision: projection.confirmedWindowRevision,
-                baseHardEndAt: record.baseHardEndAt,
-                desiredHardEndAt: record.desiredHardEndAt,
-                confirmedLockUntil: record.confirmedLockUntil,
-                executionStatus: record.executionStatus,
-                clientConfirmed: record.clientConfirmed,
-                lastCommandId: record.lastCommandId,
-                failureReason: record.failureReason,
-                retryCount: record.retryCount,
-                alertSuppressedCount: record.alertSuppressedCount,
-                projectionRevision: record.projectionRevision,
-                online: projection.online,
-                affectedUids: [...projection.affectedUids],
-                updatedAt: record.updatedAt,
-            });
-            windowChanged = true;
-        } else if (projection.projectionRevision > existingWin.projectionRevision) {
-            const updatedWin = await windowsColl.findOneAndUpdate(
-                {
-                    domainId: projection.domainId,
-                    activityId: projection.activityId,
-                    endpointId: projection.endpointId,
-                    projectionRevision: existingWin.projectionRevision,
-                },
-                {
-                    $set: {
-                        networkPolicyRevision: record.networkPolicyRevision,
-                        desiredOperation: record.desiredOperation,
-                        desiredWindowRevision: record.desiredWindowRevision,
-                        confirmedWindowRevision: record.confirmedWindowRevision,
-                        baseHardEndAt: record.baseHardEndAt,
-                        desiredHardEndAt: record.desiredHardEndAt,
-                        confirmedLockUntil: record.confirmedLockUntil,
-                        executionStatus: record.executionStatus,
-                        clientConfirmed: record.clientConfirmed,
-                        lastCommandId: record.lastCommandId,
-                        failureReason: record.failureReason,
-                        retryCount: record.retryCount,
-                        alertSuppressedCount: record.alertSuppressedCount,
-                        projectionRevision: record.projectionRevision,
-                        online: projection.online,
-                        affectedUids: [...projection.affectedUids],
-                        updatedAt: record.updatedAt,
-                    },
-                },
-                { returnDocument: 'after' },
-            );
-            windowChanged = Boolean(updatedWin);
-        }
-    }
+    const { ExamSingleMachineNetworkWindowService } = require('./exam-network-execution') as typeof import('./exam-network-execution');
+    const windowService = new ExamSingleMachineNetworkWindowService(
+        requireColl<ExamSingleMachineNetworkWindowDoc>('exam.networkWindows'),
+    );
+    const upsertedWindow = await windowService.upsertProjection(projection);
+    const windowChanged = upsertedWindow.changed;
 
     const uids = new Set<number>(projection.affectedUids);
-    const ctrlColl = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
-    if (ctrlColl) {
-        const boundControls = await ctrlColl.find({
-            domainId: projection.domainId,
-            tid,
-            'networkWindow.endpointId': projection.endpointId,
-        } as never).toArray();
-        for (const doc of boundControls) {
-            if (typeof doc.uid === 'number' && doc.uid > 0) uids.add(doc.uid);
-        }
+    const ctrlColl = controlsColl();
+    const boundControls = await ctrlColl.find({
+        domainId: projection.domainId,
+        tid,
+        'networkWindow.endpointId': projection.endpointId,
+    } as never).toArray();
+    for (const doc of boundControls) {
+        if (typeof doc.uid === 'number' && doc.uid > 0) uids.add(doc.uid);
     }
 
     const updatedUids: number[] = [];
-    if (ctrlColl) {
-        for (const uid of uids) {
-            await withSetParticipantBoundary(projection.domainId, tid, participantKey(uid), async () => {
-                const existing = await ctrlColl.findOne({ domainId: projection.domainId, tid, uid });
-                const priorWindow = existing?.networkWindow;
-                const existingPending = new Set<string>(
-                    Array.isArray(existing?.pendingReleaseEndpoints)
-                        ? existing.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-                        : [],
-                );
-                const isOtherEndpoint = Boolean(
-                    (priorWindow && priorWindow.endpointId !== record.endpointId)
-                    || (
-                        existing?.lastMachineId
-                        && existing.lastMachineId !== record.endpointId
-                        && record.desiredOperation === 'release'
-                    ),
-                );
-                if (isOtherEndpoint && existing) {
-                    // A14 / X19: A projection arriving for a PREVIOUS machine (e.g. old machine
-                    // reconnecting and releasing) MUST NEVER overwrite the student's current
-                    // active machine's networkWindow or clear/re-trigger its wait state!
-                    if (record.desiredOperation !== 'release' && !existingPending.has(record.endpointId)) {
-                        return;
-                    }
-                    const hadEndpoint = existingPending.has(record.endpointId);
-                    if (record.executionStatus === 'released' && record.clientConfirmed) {
-                        existingPending.delete(record.endpointId);
-                    } else if (
-                        record.desiredOperation === 'release'
-                        && (
-                            record.executionStatus === 'awaiting_release'
-                            || record.executionStatus === 'sent'
-                            || record.executionStatus === 'failed'
-                            || record.executionStatus === 'unknown'
-                            || record.executionStatus === 'not_sent'
-                        )
-                    ) {
-                        existingPending.add(record.endpointId);
-                    }
-                    const nextPending = Array.from(existingPending).sort();
-                    const prevOldFlag = existing.networkWait?.oldEndpointReleasePending === true;
-                    const nextOldFlag = nextPending.length > 0;
-                    if (
-                        hadEndpoint === existingPending.has(record.endpointId)
-                        && prevOldFlag === nextOldFlag
-                    ) {
-                        return;
-                    }
-                    const nextWait: NetworkWaitState = {
-                        ...(existing.networkWait ?? { ...NO_NETWORK_WAIT }),
-                    };
-                    if (nextOldFlag) {
-                        nextWait.oldEndpointReleasePending = true;
-                    } else {
-                        delete nextWait.oldEndpointReleasePending;
-                    }
-                    await ctrlColl.updateOne(
-                        { _id: existing._id, domainId: projection.domainId, tid, uid },
-                        {
-                            $set: {
-                                pendingReleaseEndpoints: nextPending,
-                                networkWait: nextWait,
-                                updatedAt: at,
-                            },
-                        },
-                    );
-                    updatedUids.push(uid);
+    for (const uid of uids) {
+        await withSetParticipantBoundary(projection.domainId, tid, participantKey(uid), async () => {
+            const existing = await ctrlColl.findOne({ domainId: projection.domainId, tid, uid });
+            const priorWindow = existing?.networkWindow;
+            const existingPending = new Set<string>(
+                Array.isArray(existing?.pendingReleaseEndpoints)
+                    ? existing.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                    : [],
+            );
+            const isOtherEndpoint = Boolean(
+                (priorWindow && priorWindow.endpointId !== record.endpointId)
+                || (
+                    existing?.lastMachineId
+                    && existing.lastMachineId !== record.endpointId
+                    && record.desiredOperation === 'release'
+                ),
+            );
+            if (isOtherEndpoint && existing) {
+                // A14 / X19: A projection arriving for a PREVIOUS machine (e.g. old machine
+                // reconnecting and releasing) MUST NEVER overwrite the student's current
+                // active machine's networkWindow or clear/re-trigger its wait state!
+                if (record.desiredOperation !== 'release' && !existingPending.has(record.endpointId)) {
                     return;
                 }
-                if (
-                    priorWindow
-                    && priorWindow.activityId === record.activityId
-                    && priorWindow.endpointId === record.endpointId
+                const hadEndpoint = existingPending.has(record.endpointId);
+                if (record.executionStatus === 'released' && record.clientConfirmed) {
+                    existingPending.delete(record.endpointId);
+                } else if (
+                    record.desiredOperation === 'release'
                     && (
-                        priorWindow.projectionRevision > record.projectionRevision
-                        || (
-                            priorWindow.projectionRevision === record.projectionRevision
-                            && priorWindow.executionStatus === record.executionStatus
-                            && priorWindow.clientConfirmed === record.clientConfirmed
-                            && priorWindow.desiredWindowRevision === record.desiredWindowRevision
-                            && priorWindow.confirmedWindowRevision === record.confirmedWindowRevision
-                        )
+                        record.executionStatus === 'awaiting_release'
+                        || record.executionStatus === 'sent'
+                        || record.executionStatus === 'failed'
+                        || record.executionStatus === 'unknown'
+                        || record.executionStatus === 'not_sent'
                     )
+                ) {
+                    existingPending.add(record.endpointId);
+                }
+                const nextPending = Array.from(existingPending).sort();
+                const prevOldFlag = existing.networkWait?.oldEndpointReleasePending === true;
+                const nextOldFlag = nextPending.length > 0;
+                if (
+                    hadEndpoint === existingPending.has(record.endpointId)
+                    && prevOldFlag === nextOldFlag
                 ) {
                     return;
                 }
-                const nextView = toControlView(existing);
-                const preserveSwitchPending = Boolean(
-                    priorWindow
-                    && priorWindow.endpointId === record.endpointId
-                    && priorWindow.switchPending === true
-                    && !record.clientConfirmed,
-                );
-                const nextRecord: ExamControlNetworkWindowRecord = {
-                    ...record,
-                    ...(preserveSwitchPending ? { switchPending: true } : {}),
+                const nextWait: NetworkWaitState = {
+                    ...(existing.networkWait ?? { ...NO_NETWORK_WAIT }),
                 };
-                nextView.networkWindow = nextRecord;
-                const effectiveWait = computeEffectiveNetworkWait(nextView, nextRecord.desiredHardEndAt, at);
-                if (existing) {
-                    await ctrlColl.updateOne(
-                        { _id: existing._id, domainId: projection.domainId, tid, uid },
-                        {
-                            $set: {
-                                networkWindow: nextRecord,
-                                networkWait: effectiveWait,
-                                updatedAt: at,
-                            },
-                        },
-                    );
+                if (nextOldFlag) {
+                    nextWait.oldEndpointReleasePending = true;
                 } else {
-                    await ctrlColl.insertOne({
-                        _id: new ObjectId(),
-                        domainId: projection.domainId,
-                        tid,
-                        uid,
-                        firstEnteredAt: null,
-                        paused: false,
-                        pausedAt: null,
-                        pausedBy: null,
-                        controlVersion: 0,
-                        networkWait: effectiveWait,
-                        networkWindow: nextRecord,
-                        updatedAt: at,
-                        updatedBy: null,
-                    });
+                    delete nextWait.oldEndpointReleasePending;
                 }
+                await ctrlColl.updateOne(
+                    { _id: existing._id, domainId: projection.domainId, tid, uid },
+                    {
+                        $set: {
+                            pendingReleaseEndpoints: nextPending,
+                            networkWait: nextWait,
+                            updatedAt: at,
+                        },
+                    },
+                );
                 updatedUids.push(uid);
-            });
-        }
+                return;
+            }
+            if (
+                priorWindow
+                && priorWindow.activityId === record.activityId
+                && priorWindow.endpointId === record.endpointId
+                && (
+                    priorWindow.projectionRevision > record.projectionRevision
+                    || (
+                        priorWindow.projectionRevision === record.projectionRevision
+                        && priorWindow.executionStatus === record.executionStatus
+                        && priorWindow.clientConfirmed === record.clientConfirmed
+                        && priorWindow.desiredWindowRevision === record.desiredWindowRevision
+                        && priorWindow.confirmedWindowRevision === record.confirmedWindowRevision
+                    )
+                )
+            ) {
+                return;
+            }
+            const nextView = toControlView(existing);
+            const preserveSwitchPending = Boolean(
+                priorWindow
+                && priorWindow.endpointId === record.endpointId
+                && priorWindow.switchPending === true
+                && !record.clientConfirmed,
+            );
+            const nextRecord: ExamControlNetworkWindowRecord = {
+                ...record,
+                ...(preserveSwitchPending ? { switchPending: true } : {}),
+            };
+            nextView.networkWindow = nextRecord;
+            const effectiveWait = computeEffectiveNetworkWait(nextView, nextRecord.desiredHardEndAt, at);
+            if (existing) {
+                await ctrlColl.updateOne(
+                    { _id: existing._id, domainId: projection.domainId, tid, uid },
+                    {
+                        $set: {
+                            networkWindow: nextRecord,
+                            networkWait: effectiveWait,
+                            updatedAt: at,
+                        },
+                    },
+                );
+            } else {
+                await ctrlColl.insertOne({
+                    _id: new ObjectId(),
+                    domainId: projection.domainId,
+                    tid,
+                    uid,
+                    firstEnteredAt: null,
+                    paused: false,
+                    pausedAt: null,
+                    pausedBy: null,
+                    controlVersion: 0,
+                    networkWait: effectiveWait,
+                    networkWindow: nextRecord,
+                    updatedAt: at,
+                    updatedBy: null,
+                });
+            }
+            updatedUids.push(uid);
+        });
     }
 
     return { changed: windowChanged || updatedUids.length > 0, updatedUids, record };
@@ -1130,13 +1049,29 @@ async function reloadLiveContestDoc(domainId: string, tid: ObjectId, fallback: T
     if (typeof cachedContest?.get === 'function') {
         return (await cachedContest.get(domainId, tid)) ?? fallback;
     }
-    const docColl = getOptionalColl<Tdoc>('document');
-    if (docColl) {
-        const live = await docColl.findOne({ domainId, docType: 30, docId: tid });
-        if (live) return live;
-    }
+    const docColl = requireColl<Tdoc>('document');
+    const live = await docColl.findOne({ domainId, docType: 30, docId: tid });
+    if (live) return live;
     return fallback;
 }
+
+const AFTER_DEADLINE_ROUND_PROJECTION = {
+    _id: 0,
+    state: 1,
+    startedAt: 1,
+    baseDeadlineAt: 1,
+    effectiveDeadlineAt: 1,
+    closeReason: 1,
+    supplementPids: 1,
+    'legacy.scoreLocked': 1,
+} as const;
+
+const AFTER_DEADLINE_LEGACY_STATUS_PROJECTION = {
+    _id: 0,
+    startAt: 1,
+    paperFinalizedAt: 1,
+    effectiveDeadlineAt: 1,
+} as const;
 
 /** Compute live contest after-deadline open state across all formal participants (Q4, Q5, Q14, Q16, Q34). */
 export async function computeContestAfterDeadlineState(
@@ -1153,57 +1088,56 @@ export async function computeContestAfterDeadlineState(
     const participants: ParticipantAfterDeadlineFact[] = [];
 
     if (config) {
-        const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
-        if (roundsColl) {
-            const roundDocs = await roundsColl.find({ domainId, tid }).toArray();
-            const controlDocs = await listParticipantControls(domainId, tid);
-            for (const round of roundDocs) {
-                const uid = round.participantKey.startsWith('u:') ? Number(round.participantKey.slice(2)) : null;
-                const ctrl = uid !== null && Number.isSafeInteger(uid) ? controlDocs.get(uid) : undefined;
-                const deadline = roundEffectiveEnd(config.settings, contestEndAt, round);
-                const closeReason = round.state === 'closed' ? resolveRoundCloseReason(round.closeReason) : null;
-                const hasPendingSupplement = round.state === 'closed'
-                    && closeReason === 'student_hand_in'
-                    && !round.legacy?.scoreLocked
-                    && Array.isArray(round.supplementPids)
-                    && round.supplementPids.length > 0;
-                if (round.state === 'open' || hasPendingSupplement) {
-                    participants.push({
-                        roundState: round.state,
-                        effectiveDeadline: deadline,
-                        hasPendingSupplement,
-                        closeReason,
-                        paused: ctrl?.paused === true,
-                        networkWait: ctrl ? computeEffectiveNetworkWait(ctrl, deadline, at) : undefined,
-                    });
-                }
+        const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
+        const roundDocs = await roundsColl.find(
+            {
+                domainId,
+                tid,
+                $or: [
+                    { state: 'open' },
+                    { closeReason: 'student_hand_in', 'supplementPids.0': { $exists: true } },
+                ],
+            } as never,
+            { projection: AFTER_DEADLINE_ROUND_PROJECTION },
+        ).toArray();
+        for (const round of roundDocs) {
+            const deadline = roundEffectiveEnd(config.settings, contestEndAt, round);
+            const closeReason = round.state === 'closed' ? resolveRoundCloseReason(round.closeReason) : null;
+            const hasPendingSupplement = round.state === 'closed'
+                && closeReason === 'student_hand_in'
+                && !round.legacy?.scoreLocked
+                && Array.isArray(round.supplementPids)
+                && round.supplementPids.length > 0;
+            if (round.state === 'open' || hasPendingSupplement) {
+                participants.push({
+                    roundState: round.state,
+                    effectiveDeadline: deadline,
+                    hasPendingSupplement,
+                    closeReason,
+                });
             }
         }
     } else if (tdoc.rule === 'exam') {
-        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
-        if (statusColl) {
-            const formalDoc = { ...tdoc, endAt: contestEndAt };
-            const statusDocs = await statusColl.find({
+        const statusColl = requireColl<Record<string, unknown>>('document.status');
+        const formalDoc = { ...tdoc, endAt: contestEndAt };
+        const statusDocs = await statusColl.find(
+            {
                 domainId,
                 docType: 30,
                 docId: tid,
                 startAt: { $exists: true },
                 paperFinalizedAt: { $exists: false },
-            }).toArray();
-            const controlDocs = await listParticipantControls(domainId, tid);
-            for (const status of statusDocs) {
-                const statusClock = status as unknown as import('@hydrooj/common').ExamPaperStatusClock;
-                if (!isExamPaperStarted(statusClock) || isExamPaperFinalized(statusClock)) continue;
-                const uid = typeof status.uid === 'number' ? status.uid : null;
-                const ctrl = uid !== null ? controlDocs.get(uid) : undefined;
-                const personalEnd = examPaperPersonalEnd(formalDoc, statusClock);
-                participants.push({
-                    roundState: 'open',
-                    effectiveDeadline: personalEnd,
-                    paused: ctrl?.paused === true,
-                    networkWait: ctrl ? computeEffectiveNetworkWait(ctrl, personalEnd, at) : undefined,
-                });
-            }
+            },
+            { projection: AFTER_DEADLINE_LEGACY_STATUS_PROJECTION },
+        ).toArray();
+        for (const status of statusDocs) {
+            const statusClock = status as unknown as import('@hydrooj/common').ExamPaperStatusClock;
+            if (!isExamPaperStarted(statusClock) || isExamPaperFinalized(statusClock)) continue;
+            const personalEnd = examPaperPersonalEnd(formalDoc, statusClock);
+            participants.push({
+                roundState: 'open',
+                effectiveDeadline: personalEnd,
+            });
         }
     }
 
@@ -1213,6 +1147,18 @@ export async function computeContestAfterDeadlineState(
         now: at,
         participants,
     });
+}
+
+async function evaluateContestAfterDeadlineOpen(
+    domainId: string,
+    tid: ObjectId,
+    now: Date,
+    tdoc: Tdoc,
+): Promise<boolean> {
+    const contestEndAt = contestFormalEnd(tdoc);
+    const bufferEndAt = contestBufferEndAt(contestEndAt, bufferConfigOf(tdoc));
+    if (now.getTime() < bufferEndAt.getTime()) return false;
+    return (await computeContestAfterDeadlineState(domainId, tid, now, tdoc)).open;
 }
 
 /** Check whether a single user still holds an active personal extension past `tdoc.endAt` (for `authorization.afterEnd = false`). */
@@ -1230,8 +1176,7 @@ export async function hasActiveExtendedRoundForUser(
             return false;
         }
         const formalEnd = contestFormalEnd(tdoc);
-        const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
-        if (!roundsColl) return false;
+        const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
         const rounds = await roundsColl.find({
             domainId: tdoc.domainId,
             tid: tdoc.docId,
@@ -1240,8 +1185,7 @@ export async function hasActiveExtendedRoundForUser(
         return rounds.some((round) => isRoundActiveAt(config.settings, formalEnd, round, at));
     }
     if (tdoc.rule === 'exam' && tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())) {
-        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
-        if (!statusColl) return false;
+        const statusColl = requireColl<Record<string, unknown>>('document.status');
         const status = await statusColl.findOne({
             domainId: tdoc.domainId,
             docType: 30,
@@ -1288,6 +1232,7 @@ function deriveContestLevelFeedbackPatch(
     const freePracticeEnabled = isFreePracticeConfigured(tdoc);
     if (config) {
         if (config.publication !== 'published') return {};
+        // answersOpened is reserved solely via contest.examFeedbackFacts.answersOpened (no phantom Tdoc fields).
         const derived = deriveFeedbackOpenedFacts({
             feedback: config.settings.feedback,
             roundClosedAt: null,
@@ -1295,7 +1240,6 @@ function deriveContestLevelFeedbackPatch(
             contestAfterDeadlineOpen: afterDeadlineOpen,
             freePracticeEnabled,
             answersPublished: false,
-            answersAfterDeadlineEnabled: Boolean((tdoc as { answersAfterDeadline?: boolean }).answersAfterDeadline),
         });
         return pickBlockingFeedbackPatch(derived);
     }
@@ -1343,8 +1287,7 @@ export async function resolveContestAfterDeadlineState(
     const candidatePatch = deriveContestLevelFeedbackPatch(tdoc, true, at);
     if (!hasBlockingFeedbackPatch(candidatePatch)) return initial;
 
-    const feedbackColl = getOptionalColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts');
-    if (!feedbackColl) return initial;
+    const feedbackColl = contestFeedbackColl();
     const existingDoc = await feedbackColl.findOne({ domainId, tid });
     if (!hasUnlatchedFacts(existingDoc?.facts, candidatePatch)) return initial;
 
@@ -1386,13 +1329,8 @@ export async function latchContestFeedbackBeforeSettingsChange(
     if (!(beforeTdoc.endAt instanceof Date) || Number.isNaN(beforeTdoc.endAt.getTime())) return;
     const beforeConfig = storedSetConfigOrNull(beforeTdoc);
     if (beforeConfig && beforeConfig.publication !== 'published') return;
-    if (!getOptionalColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts')) return;
 
-    const beforeFormalEnd = contestFormalEnd(beforeTdoc);
-    const beforeBufferEnd = contestBufferEndAt(beforeFormalEnd, bufferConfigOf(beforeTdoc));
-    const beforeAfterDeadlineOpen = at.getTime() >= beforeBufferEnd.getTime()
-        ? (await computeContestAfterDeadlineState(domainId, tid, at, beforeTdoc)).open
-        : false;
+    const beforeAfterDeadlineOpen = await evaluateContestAfterDeadlineOpen(domainId, tid, at, beforeTdoc);
     const beforeContestPatch = deriveContestLevelFeedbackPatch(beforeTdoc, beforeAfterDeadlineOpen, at);
     if (hasBlockingFeedbackPatch(beforeContestPatch)) {
         await markContestFeedbackOpened(domainId, tid, beforeContestPatch, at);
@@ -1410,8 +1348,8 @@ export async function latchContestFeedbackBeforeSettingsChange(
         const codeAfterRound = code.reveal !== 'none' && code.when === 'after_round';
         if (objAfterRound || codeAfterRound) {
             const formalEnd = contestFormalEnd(beforeTdoc);
-            const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
-            const roundDocs = roundsColl ? await roundsColl.find({ domainId, tid }).toArray() : [];
+            const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
+            const roundDocs = await roundsColl.find({ domainId, tid }).toArray();
             const ops: Array<{ updateOne: { filter: Record<string, unknown>; update: Record<string, unknown> } }> = [];
             for (const round of roundDocs) {
                 const isClosedAtNow = round.state === 'closed'
@@ -1434,7 +1372,7 @@ export async function latchContestFeedbackBeforeSettingsChange(
                     },
                 });
             }
-            if (roundsColl && ops.length) {
+            if (ops.length) {
                 await roundsColl.bulkWrite(ops);
                 logger.info(
                     'exam_control round feedback latched before settings change domain=%s tid=%s rounds=%d',
@@ -1445,19 +1383,79 @@ export async function latchContestFeedbackBeforeSettingsChange(
             }
         }
     } else if (beforeTdoc.rule === 'exam' && examShowsVerdict(beforeTdoc)) {
-        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
-        if (!statusColl) return;
-        const statuses = await statusColl.find({
-            domainId,
-            docType: 30,
-            docId: tid,
-            paperFinalizedAt: { $exists: true },
-        }).toArray();
+        const statusColl = requireColl<Record<string, unknown>>('document.status');
+        const statuses = await statusColl.find(
+            {
+                domainId,
+                docType: 30,
+                docId: tid,
+                paperFinalizedAt: { $exists: true },
+            },
+            { projection: { _id: 0, uid: 1, examAttemptsUsed: 1 } },
+        ).toArray();
+        const targets: Array<{ uid: number; roundKey: string }> = [];
+        const seenUids = new Set<number>();
         for (const status of statuses) {
-            const uid = typeof status.uid === 'number' ? status.uid : null;
-            if (uid === null) continue;
+            const uid = typeof status.uid === 'number' && Number.isSafeInteger(status.uid) ? status.uid : null;
+            if (uid === null || seenUids.has(uid)) continue;
+            seenUids.add(uid);
             const roundNo = Math.max(1, examAttemptsUsed(status as unknown as import('@hydrooj/common').ExamPaperStatusClock));
-            await markRoundFeedbackOpened(domainId, tid, uid, roundNo, { objectiveNewFeedbackOpened: true }, at);
+            targets.push({ uid, roundKey: String(roundNo) });
+        }
+        if (!targets.length) return;
+        const ctrlColl = controlsColl();
+        const existingControls = await ctrlColl.find(
+            { domainId, tid, uid: { $in: targets.map((t) => t.uid) } },
+            { projection: { _id: 1, uid: 1, roundFeedbackFacts: 1 } },
+        ).toArray();
+        const existingByUid = new Map(existingControls.map((doc) => [doc.uid, doc]));
+        const ops: Array<{ updateOne: { filter: Record<string, unknown>; update: Record<string, unknown>; upsert?: boolean } }> = [];
+        for (const { uid, roundKey } of targets) {
+            const existing = existingByUid.get(uid);
+            const prior = existing?.roundFeedbackFacts?.[roundKey];
+            if (prior?.objectiveNewFeedbackOpened === true) continue;
+            const merged = mergeFeedbackOpenedFacts(
+                mergeFeedbackOpenedFacts(emptyFeedbackOpenedFacts(), prior),
+                { objectiveNewFeedbackOpened: true },
+            );
+            if (existing) {
+                const nextMap = { ...(existing.roundFeedbackFacts ?? {}), [roundKey]: merged };
+                ops.push({
+                    updateOne: {
+                        filter: { _id: existing._id, domainId, tid, uid },
+                        update: { $set: { roundFeedbackFacts: nextMap, updatedAt: at } },
+                    },
+                });
+            } else {
+                ops.push({
+                    updateOne: {
+                        filter: { domainId, tid, uid },
+                        update: {
+                            $set: { roundFeedbackFacts: { [roundKey]: merged }, updatedAt: at },
+                            $setOnInsert: {
+                                _id: new ObjectId(),
+                                firstEnteredAt: null,
+                                paused: false,
+                                pausedAt: null,
+                                pausedBy: null,
+                                controlVersion: 0,
+                                networkWait: { ...NO_NETWORK_WAIT },
+                                updatedBy: null,
+                            },
+                        },
+                        upsert: true,
+                    },
+                });
+            }
+        }
+        if (ops.length) {
+            await ctrlColl.bulkWrite(ops);
+            logger.info(
+                'exam_control legacy round feedback latched before settings change domain=%s tid=%s students=%d',
+                domainId,
+                tid.toHexString(),
+                ops.length,
+            );
         }
     }
 }
@@ -1478,13 +1476,8 @@ export async function latchContestFeedbackAfterSettingsChange(
     if (!(afterTdoc.endAt instanceof Date) || Number.isNaN(afterTdoc.endAt.getTime())) return;
     const afterConfig = storedSetConfigOrNull(afterTdoc);
     if (afterConfig && afterConfig.publication !== 'published') return;
-    if (!getOptionalColl<ExamContestFeedbackFactsDoc>('contest.examFeedbackFacts')) return;
 
-    const afterFormalEnd = contestFormalEnd(afterTdoc);
-    const afterBufferEnd = contestBufferEndAt(afterFormalEnd, bufferConfigOf(afterTdoc));
-    const afterDeadlineOpen = at.getTime() >= afterBufferEnd.getTime()
-        ? (await computeContestAfterDeadlineState(domainId, tid, at, afterTdoc)).open
-        : false;
+    const afterDeadlineOpen = await evaluateContestAfterDeadlineOpen(domainId, tid, at, afterTdoc);
     const afterContestPatch = deriveContestLevelFeedbackPatch(afterTdoc, afterDeadlineOpen, at);
     if (hasBlockingFeedbackPatch(afterContestPatch)) {
         await markContestFeedbackOpened(domainId, tid, afterContestPatch, at);
@@ -1652,7 +1645,6 @@ async function resolveFeedbackFactsForRound(input: {
     legacyFinalized?: boolean;
     afterDeadlineOpen: boolean;
     now: Date;
-    answersPublished?: boolean;
 }): Promise<FeedbackOpenedFacts> {
     const contestLatchDoc = await contestFeedbackColl().findOne({ domainId: input.domainId, tid: input.tid });
     const roundKey = input.targetRoundNo !== null ? String(input.targetRoundNo) : null;
@@ -1664,14 +1656,14 @@ async function resolveFeedbackFactsForRound(input: {
     const config = storedSetConfigOrNull(input.tdoc);
     const freePracticeEnabled = isFreePracticeConfigured(input.tdoc);
     if (config) {
+        // answersOpened is reserved solely via contest.examFeedbackFacts.answersOpened (no phantom Tdoc fields).
         return deriveFeedbackOpenedFacts({
             feedback: config.settings.feedback,
             roundClosedAt: input.roundClosedAt,
             now: input.now,
             contestAfterDeadlineOpen: input.afterDeadlineOpen,
             freePracticeEnabled,
-            answersPublished: Boolean(input.answersPublished),
-            answersAfterDeadlineEnabled: Boolean((input.tdoc as { answersAfterDeadline?: boolean }).answersAfterDeadline),
+            answersPublished: false,
             historical,
         });
     }
@@ -1682,7 +1674,7 @@ async function resolveFeedbackFactsForRound(input: {
     return mergeFeedbackOpenedFacts({
         afterDeadlineFeedbackOpened: input.afterDeadlineOpen,
         freePracticeOpened: input.afterDeadlineOpen && freePracticeEnabled,
-        answersOpened: Boolean(input.answersPublished),
+        answersOpened: false,
         objectiveNewFeedbackOpened: legacyObjectiveRevealedOnClose,
         codeNewFeedbackOpened: false,
     }, historical);
@@ -1692,6 +1684,7 @@ function computeAllowedActions(input: {
     paused: boolean;
     latestRoundNo: number | null;
     roundState: 'open' | 'closed' | null;
+    hasActiveSupplement?: boolean;
     baseDeadline: Date | null;
     effectiveDeadline: Date | null;
     roundsForReopen: readonly RoundSummaryForReopen[];
@@ -1702,10 +1695,10 @@ function computeAllowedActions(input: {
     if (input.paused) allowed.push('resume');
     else allowed.push('pause');
 
-    const isOpenActive = input.roundState === 'open'
+    const isDeadlineAdjustable = (input.roundState === 'open' || input.hasActiveSupplement === true)
         && input.effectiveDeadline !== null
         && input.now.getTime() < input.effectiveDeadline.getTime();
-    if (isOpenActive) {
+    if (isDeadlineAdjustable) {
         allowed.push('extend_deadline');
         if (
             input.baseDeadline !== null
@@ -1805,7 +1798,7 @@ export async function readStudentControlSnapshot(
     domainId: string,
     tid: ObjectId,
     uid: number,
-    options: { now?: Date; answersPublished?: boolean } = {},
+    options: { now?: Date } = {},
 ): Promise<StudentControlSnapshot> {
     const now = assertValidNow(options.now ?? new Date());
     const contest = require('./contest') as typeof import('./contest');
@@ -1813,7 +1806,7 @@ export async function readStudentControlSnapshot(
     const tdoc = await contest.get(domainId, tid);
     const configuredConfig = assertContestSupportsExamControl(tdoc);
     const control = await getParticipantControl(domainId, tid, uid);
-    const afterDeadlineState = await computeContestAfterDeadlineState(domainId, tid, now, tdoc);
+    const afterDeadlineOpen = await evaluateContestAfterDeadlineOpen(domainId, tid, now, tdoc);
     const ops = await controlOpsColl().find({ domainId, tid, uid }).sort({ appliedAt: -1 }).limit(20).toArray();
 
     const recentOps = ops.map((op) => ({
@@ -1857,18 +1850,21 @@ export async function readStudentControlSnapshot(
             targetRoundNo: latest?.roundNo ?? null,
             roundClosedAt,
             roundStoredLatch: (latest as { feedbackOpenedFacts?: Partial<FeedbackOpenedFacts> } | null)?.feedbackOpenedFacts,
-            afterDeadlineOpen: afterDeadlineState.open,
+            afterDeadlineOpen,
             now,
-            answersPublished: options.answersPublished,
         });
         const hasSupplement = effectiveState === 'closed'
             && effectiveCloseReason === 'student_hand_in'
             && !latest?.legacy?.scoreLocked
             && Boolean(latest?.supplementPids?.length);
+        const hasActiveSupplement = hasSupplement
+            && view.effectiveDeadline !== null
+            && now.getTime() < view.effectiveDeadline.getTime();
         const allowedActions = computeAllowedActions({
             paused: control.paused,
             latestRoundNo: latest?.roundNo ?? null,
             roundState: effectiveState,
+            hasActiveSupplement,
             baseDeadline: view.baseDeadline,
             effectiveDeadline: view.effectiveDeadline,
             roundsForReopen: summariesForRead,
@@ -1917,9 +1913,8 @@ export async function readStudentControlSnapshot(
         targetRoundNo: legacy.roundNo,
         roundClosedAt: legacy.closedAt,
         legacyFinalized: isExamPaperFinalized(status),
-        afterDeadlineOpen: afterDeadlineState.open,
+        afterDeadlineOpen,
         now,
-        answersPublished: options.answersPublished,
     });
     const allowedActions = computeAllowedActions({
         paused: control.paused,
@@ -2076,7 +2071,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
             }
 
             if (input.expectedSessionId && liveTdoc.vigilEnabled) {
-                const sessionsColl = getOptionalColl<{
+                const sessionsColl = requireColl<{
                     vigilSessionId: string;
                     domainId: string;
                     contestId: ObjectId;
@@ -2085,77 +2080,75 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     active?: boolean;
                     expiresAt?: Date;
                 }>('vigil.client_sessions');
-                if (sessionsColl) {
-                    const isReopenAction = input.action === 'reopen_timeout_round' || input.action === 'undo_hand_in';
-                    const isLiveBound = (doc: { active?: boolean; expiresAt?: Date } | null | undefined): boolean => {
-                        if (!doc) return false;
-                        if (doc.active === false) return false;
-                        if (doc.expiresAt instanceof Date && !Number.isNaN(doc.expiresAt.getTime()) && doc.expiresAt.getTime() <= now.getTime()) {
-                            return false;
-                        }
-                        return true;
-                    };
-                    const bound = await sessionsColl.findOne({ vigilSessionId: input.expectedSessionId });
-                    if (
-                        bound
-                        && (
-                            bound.domainId !== input.domainId
-                            || String(bound.contestId) !== input.tid.toHexString()
-                            || bound.uid !== input.targetUid
-                        )
-                    ) {
+                const isReopenAction = input.action === 'reopen_timeout_round' || input.action === 'undo_hand_in';
+                const isLiveBound = (doc: { active?: boolean; expiresAt?: Date } | null | undefined): boolean => {
+                    if (!doc) return false;
+                    if (doc.active === false) return false;
+                    if (doc.expiresAt instanceof Date && !Number.isNaN(doc.expiresAt.getTime()) && doc.expiresAt.getTime() <= now.getTime()) {
+                        return false;
+                    }
+                    return true;
+                };
+                const bound = await sessionsColl.findOne({ vigilSessionId: input.expectedSessionId });
+                if (
+                    bound
+                    && (
+                        bound.domainId !== input.domainId
+                        || String(bound.contestId) !== input.tid.toHexString()
+                        || bound.uid !== input.targetUid
+                    )
+                ) {
+                    throw new ValidationError(
+                        'expectedSessionId',
+                        null,
+                        localizedErrorText`目标会话已变化，请重新核对考生后再操作。`,
+                    );
+                }
+                if (!isReopenAction) {
+                    if (!bound || !isLiveBound(bound)) {
                         throw new ValidationError(
                             'expectedSessionId',
                             null,
-                            localizedErrorText`目标会话已变化，请重新核对考生后再操作。`,
+                            localizedErrorText`目标会话已失效或已结束，请重新核对考生后再操作。`,
                         );
                     }
-                    if (!isReopenAction) {
-                        if (!bound || !isLiveBound(bound)) {
-                            throw new ValidationError(
-                                'expectedSessionId',
-                                null,
-                                localizedErrorText`目标会话已失效或已结束，请重新核对考生后再操作。`,
-                            );
-                        }
-                    } else {
-                        if (bound && bound.active === false) {
-                            throw new ValidationError(
-                                'expectedSessionId',
-                                null,
-                                localizedErrorText`目标会话已失效或已更换，请重新核对考生后再操作。`,
-                            );
-                        }
-                        const otherActiveForUser = await sessionsColl.find({
-                            domainId: input.domainId,
-                            contestId: input.tid,
-                            uid: input.targetUid,
-                            active: true,
-                            vigilSessionId: { $ne: input.expectedSessionId },
-                        } as never).toArray();
-                        if (otherActiveForUser.some((doc) => isLiveBound(doc))) {
-                            throw new ValidationError(
-                                'expectedSessionId',
-                                null,
-                                localizedErrorText`该考生已建立新的监考会话，请刷新后重新核对再操作。`,
-                            );
-                        }
+                } else {
+                    if (bound && bound.active === false) {
+                        throw new ValidationError(
+                            'expectedSessionId',
+                            null,
+                            localizedErrorText`目标会话已失效或已更换，请重新核对考生后再操作。`,
+                        );
                     }
-                    if (bound?.machineId) {
-                        const occupants = await sessionsColl.find({
-                            domainId: input.domainId,
-                            contestId: input.tid,
-                            machineId: bound.machineId,
-                            active: true,
-                            uid: { $ne: input.targetUid },
-                        } as never).toArray();
-                        if (occupants.some((doc) => isLiveBound(doc))) {
-                            throw new ValidationError(
-                                'expectedSessionId',
-                                null,
-                                localizedErrorText`目标机位已更换考生，请重新核对考生后再操作。`,
-                            );
-                        }
+                    const otherActiveForUser = await sessionsColl.find({
+                        domainId: input.domainId,
+                        contestId: input.tid,
+                        uid: input.targetUid,
+                        active: true,
+                        vigilSessionId: { $ne: input.expectedSessionId },
+                    } as never).toArray();
+                    if (otherActiveForUser.some((doc) => isLiveBound(doc))) {
+                        throw new ValidationError(
+                            'expectedSessionId',
+                            null,
+                            localizedErrorText`该考生已建立新的监考会话，请刷新后重新核对再操作。`,
+                        );
+                    }
+                }
+                if (bound?.machineId) {
+                    const occupants = await sessionsColl.find({
+                        domainId: input.domainId,
+                        contestId: input.tid,
+                        machineId: bound.machineId,
+                        active: true,
+                        uid: { $ne: input.targetUid },
+                    } as never).toArray();
+                    if (occupants.some((doc) => isLiveBound(doc))) {
+                        throw new ValidationError(
+                            'expectedSessionId',
+                            null,
+                            localizedErrorText`目标机位已更换考生，请重新核对考生后再操作。`,
+                        );
                     }
                 }
             }
@@ -2231,6 +2224,38 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     && Boolean(latest.supplementPids?.length);
 
                 const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
+                const isActiveSupplement = Boolean(
+                    afterHasSupplement
+                    && view.effectiveDeadline !== null
+                    && now.getTime() < view.effectiveDeadline.getTime(),
+                );
+                const canAdjustDeadline = Boolean(
+                    latest
+                    && view.effectiveDeadline
+                    && view.baseDeadline
+                    && (
+                        (latest.state === 'open' && now.getTime() < view.effectiveDeadline.getTime())
+                        || isActiveSupplement
+                    ),
+                );
+                const deadlineUpdateFilter: Filter<import('./set-round').RoundDoc> | null = latest
+                    ? (latest.state === 'open'
+                        ? {
+                            _id: latest._id,
+                            domainId: input.domainId,
+                            tid: input.tid,
+                            participantKey: key,
+                            state: 'open' as const,
+                        }
+                        : {
+                            _id: latest._id,
+                            domainId: input.domainId,
+                            tid: input.tid,
+                            participantKey: key,
+                            state: 'closed' as const,
+                            closeReason: 'student_hand_in' as const,
+                        })
+                    : null;
 
                 if (input.action === 'pause') {
                     afterPaused = true;
@@ -2241,7 +2266,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     afterPausedAt = null;
                     afterPausedBy = null;
                     if (input.extendMinutes !== undefined) {
-                        if (!latest || latest.state !== 'open' || !view.effectiveDeadline || !view.baseDeadline) {
+                        if (!canAdjustDeadline || !latest || !view.effectiveDeadline || !view.baseDeadline || !deadlineUpdateFilter) {
                             throw new ExamControlActionError('exam_control_round_not_open');
                         }
                         const ext = computeExtendedDeadline({
@@ -2253,14 +2278,14 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         });
                         if ('code' in ext) throw new ExamControlActionError(ext.code, 'extendMinutes');
                         const updated = await roundsColl.updateOne(
-                            { _id: latest._id, domainId: input.domainId, tid: input.tid, participantKey: key, state: 'open' },
+                            deadlineUpdateFilter,
                             { $set: { baseDeadlineAt: view.baseDeadline, effectiveDeadlineAt: ext.deadline } },
                         );
                         if (updated.matchedCount !== 1) throw new ExamControlActionError('exam_control_stale_version');
                         afterEffectiveDeadline = ext.deadline;
                     }
                 } else if (input.action === 'extend_deadline') {
-                    if (!latest || latest.state !== 'open' || !view.effectiveDeadline || !view.baseDeadline) {
+                    if (!canAdjustDeadline || !latest || !view.effectiveDeadline || !view.baseDeadline || !deadlineUpdateFilter) {
                         if (latest?.state === 'closed' && resolveRoundCloseReason(latest.closeReason) === 'admin_force_hand_in') {
                             throw new ExamControlActionError('exam_control_force_hand_in_irreversible');
                         }
@@ -2278,13 +2303,13 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     });
                     if ('code' in ext) throw new ExamControlActionError(ext.code, 'extendMinutes');
                     const updated = await roundsColl.updateOne(
-                        { _id: latest._id, domainId: input.domainId, tid: input.tid, participantKey: key, state: 'open' },
+                        deadlineUpdateFilter,
                         { $set: { baseDeadlineAt: view.baseDeadline, effectiveDeadlineAt: ext.deadline } },
                     );
                     if (updated.matchedCount !== 1) throw new ExamControlActionError('exam_control_stale_version');
                     afterEffectiveDeadline = ext.deadline;
                 } else if (input.action === 'reduce_deadline') {
-                    if (!latest || !view.effectiveDeadline || !view.baseDeadline) {
+                    if (!latest || !view.effectiveDeadline || !view.baseDeadline || !deadlineUpdateFilter) {
                         throw new ExamControlActionError('exam_control_round_not_open');
                     }
                     if (!input.targetDeadline) {
@@ -2296,10 +2321,11 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         targetDeadline: input.targetDeadline,
                         now,
                         roundState: latest.state,
+                        hasActiveSupplement: isActiveSupplement,
                     });
                     if ('code' in validated) throw new ExamControlActionError(validated.code, 'targetDeadline');
                     const updated = await roundsColl.updateOne(
-                        { _id: latest._id, domainId: input.domainId, tid: input.tid, participantKey: key, state: 'open' },
+                        deadlineUpdateFilter,
                         { $set: { baseDeadlineAt: view.baseDeadline, effectiveDeadlineAt: validated.deadline } },
                     );
                     if (updated.matchedCount !== 1) throw new ExamControlActionError('exam_control_stale_version');
@@ -2308,8 +2334,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     if (!latest || input.expectedRoundNo === null || !view.baseDeadline || !view.effectiveDeadline) {
                         throw new ExamControlActionError('exam_control_no_round_to_reopen');
                     }
-                    const afterDeadlineState = await computeContestAfterDeadlineState(input.domainId, input.tid, now, liveTdoc);
-                    if (afterDeadlineState.open) {
+                    const afterDeadlineOpen = await evaluateContestAfterDeadlineOpen(input.domainId, input.tid, now, liveTdoc);
+                    if (afterDeadlineOpen) {
                         const openPatch = deriveContestLevelFeedbackPatch(liveTdoc, true, now);
                         if (hasBlockingFeedbackPatch(openPatch)) {
                             await markContestFeedbackOpened(input.domainId, input.tid, openPatch, now);
@@ -2323,9 +2349,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         targetRoundNo: latest.roundNo,
                         roundClosedAt: latest.closedAt,
                         roundStoredLatch: (latest as { feedbackOpenedFacts?: Partial<FeedbackOpenedFacts> }).feedbackOpenedFacts,
-                        afterDeadlineOpen: afterDeadlineState.open,
+                        afterDeadlineOpen,
                         now,
-                        answersPublished: input.answersPublished,
                     });
                     const eligibility = canReopenOrUndoRound({
                         action: input.action,
@@ -2368,10 +2393,22 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                                     },
                                 ],
                             },
-                            $unset: { closeReason: '' },
+                            $unset: { closeReason: '', supplementPids: '', skippedAppendBatchIds: '' },
                         },
                     );
                     if (updated.matchedCount !== 1) throw new ExamControlActionError('exam_control_stale_version');
+                    const rawAppendCount = (liveTdoc as { midExamAppendCount?: unknown }).midExamAppendCount;
+                    if (typeof rawAppendCount === 'number' && rawAppendCount > 0) {
+                        const reopenedRounds = await setRound.listRounds(input.domainId, input.tid, key);
+                        await setRound.syncMidExamBatchesForParticipantInside(
+                            input.domainId,
+                            input.tid,
+                            key,
+                            liveTdoc,
+                            reopenedRounds,
+                            now,
+                        );
+                    }
                     if (contest.isClientRequired(liveTdoc) && typeof contest.clearClientFinished === 'function') {
                         await contest.clearClientFinished(input.domainId, input.tid, input.targetUid);
                     }
@@ -2385,7 +2422,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                 }
 
                 // Recompute post-write allowedActions & feedbackFacts
-                const postAfterDeadline = await computeContestAfterDeadlineState(input.domainId, input.tid, now, liveTdoc);
+                const postAfterDeadlineOpen = await evaluateContestAfterDeadlineOpen(input.domainId, input.tid, now, liveTdoc);
                 afterFeedbackFacts = await resolveFeedbackFactsForRound({
                     domainId: input.domainId,
                     tid: input.tid,
@@ -2394,9 +2431,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     targetRoundNo: afterRoundNo,
                     roundClosedAt: afterRoundState === 'closed' ? (latest?.closedAt ?? null) : null,
                     roundStoredLatch: (latest as { feedbackOpenedFacts?: Partial<FeedbackOpenedFacts> } | null)?.feedbackOpenedFacts,
-                    afterDeadlineOpen: postAfterDeadline.open,
+                    afterDeadlineOpen: postAfterDeadlineOpen,
                     now,
-                    answersPublished: input.answersPublished,
                 });
                 afterRoundsForAllowed = view.roundSummaries.map((item) => (
                     afterRoundNo !== null && item.roundNo === afterRoundNo && afterEffectiveDeadline !== null
@@ -2513,8 +2549,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     if (!legacy.summary || input.expectedRoundNo === null || !legacy.effectiveDeadline || !status) {
                         throw new ExamControlActionError('exam_control_no_round_to_reopen');
                     }
-                    const afterDeadlineState = await computeContestAfterDeadlineState(input.domainId, input.tid, now, liveTdoc);
-                    if (afterDeadlineState.open) {
+                    const afterDeadlineOpen = await evaluateContestAfterDeadlineOpen(input.domainId, input.tid, now, liveTdoc);
+                    if (afterDeadlineOpen) {
                         const openPatch = deriveContestLevelFeedbackPatch(liveTdoc, true, now);
                         if (hasBlockingFeedbackPatch(openPatch)) {
                             await markContestFeedbackOpened(input.domainId, input.tid, openPatch, now);
@@ -2528,9 +2564,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                         targetRoundNo: legacy.roundNo,
                         roundClosedAt: legacy.closedAt,
                         legacyFinalized: isExamPaperFinalized(status),
-                        afterDeadlineOpen: afterDeadlineState.open,
+                        afterDeadlineOpen,
                         now,
-                        answersPublished: input.answersPublished,
                     });
                     const eligibility = canReopenOrUndoRound({
                         action: input.action,
@@ -2578,7 +2613,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     afterEffectiveDeadline = nextDeadline;
                 }
 
-                const postAfterDeadline = await computeContestAfterDeadlineState(input.domainId, input.tid, now, liveTdoc);
+                const postAfterDeadlineOpen = await evaluateContestAfterDeadlineOpen(input.domainId, input.tid, now, liveTdoc);
                 afterFeedbackFacts = await resolveFeedbackFactsForRound({
                     domainId: input.domainId,
                     tid: input.tid,
@@ -2587,9 +2622,8 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     targetRoundNo: afterRoundNo,
                     roundClosedAt: afterRoundState === 'closed' ? legacy.closedAt : null,
                     legacyFinalized: afterRoundState === 'closed' && isExamPaperFinalized(status),
-                    afterDeadlineOpen: postAfterDeadline.open,
+                    afterDeadlineOpen: postAfterDeadlineOpen,
                     now,
-                    answersPublished: input.answersPublished,
                 });
                 afterRoundsForAllowed = legacy.summary && afterEffectiveDeadline
                     ? [{
@@ -2654,6 +2688,7 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                 paused: afterPaused,
                 latestRoundNo: afterRoundNo,
                 roundState: afterRoundState,
+                hasActiveSupplement: afterHasSupplement && afterEffectiveDeadline !== null && now.getTime() < afterEffectiveDeadline.getTime(),
                 baseDeadline: afterBaseDeadline,
                 effectiveDeadline: afterEffectiveDeadline,
                 roundsForReopen: afterRoundsForAllowed,
@@ -2736,6 +2771,17 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                     beforeState,
                     afterState,
                 });
+            }
+
+            const deadlineChangedOnCommit =
+                input.action === 'extend_deadline'
+                || input.action === 'reduce_deadline'
+                || input.action === 'reopen_timeout_round'
+                || input.action === 'undo_hand_in'
+                || (input.action === 'resume' && input.extendMinutes !== undefined);
+            if (deadlineChangedOnCommit) {
+                const teachCollaborator = require('./teach-collaborator') as typeof import('./teach-collaborator');
+                teachCollaborator.invalidateVigilLockoutCacheForUsers(input.domainId, [input.targetUid]);
             }
 
             return {
@@ -2827,244 +2873,240 @@ export async function applyExamControlAction(input: ApplyExamControlInput): Prom
                 || (input.action === 'resume' && input.extendMinutes !== undefined)
             );
         if (deadlineChanged && committed.postCommitSync.vigilEnabled) {
-            const eventsColl = getOptionalColl<{
+            const eventsColl = requireColl<{
                 _id: ObjectId;
                 domainId: string;
                 schoolId: ObjectId;
                 contestId?: ObjectId;
                 lifecycle?: string;
             }>('exam.events');
-            const executionsColl = getOptionalColl<ExamNetworkExecutionDoc>('exam.networkExecutions');
-            if (eventsColl && executionsColl) {
-                let targetEndpointId = syncOutcome.machineId;
-                if (!targetEndpointId) {
-                    const sessionsColl = getOptionalColl<{
-                        domainId: string;
-                        contestId: ObjectId;
-                        uid: number;
-                        machineId?: string;
-                        active?: boolean;
-                        expiresAt?: Date;
-                    }>('vigil.client_sessions');
-                    if (sessionsColl) {
-                        const liveSessions = await sessionsColl.find({
-                            domainId: input.domainId,
-                            contestId: input.tid,
-                            uid: input.targetUid,
-                            active: true,
-                        } as never).toArray();
-                        const live = liveSessions.find((s) =>
-                            Boolean(s.machineId)
-                            && (!(s.expiresAt instanceof Date) || s.expiresAt.getTime() > now.getTime()),
-                        );
-                        targetEndpointId = live?.machineId ?? null;
-                    }
-                }
-                const linkedEvents = targetEndpointId
-                    ? await eventsColl.find({
-                        domainId: input.domainId,
-                        contestId: input.tid,
-                        lifecycle: 'scheduled',
-                    } as never).toArray()
-                    : [];
-                const activeExecutions = linkedEvents.length
-                    ? await executionsColl.find({
-                        domainId: input.domainId,
-                        eventId: { $in: linkedEvents.map((ev) => ev._id) },
-                        desiredState: 'active',
-                    } as never).toArray()
-                    : [];
-                const preDispatchCtrl = activeExecutions.length
-                    ? await controlsColl().findOne({
-                        domainId: input.domainId,
-                        tid: input.tid,
-                        uid: input.targetUid,
-                    })
-                    : null;
-                const priorWindow = cloneNetworkWindowRecord(preDispatchCtrl?.networkWindow);
-                let activeExecution: ExamNetworkExecutionDoc | null = null;
-                if (targetEndpointId && activeExecutions.length > 0) {
-                    activeExecution = activeExecutions.find((exec) =>
-                        Boolean(exec.projection?.items.some((item) => item.endpointId === targetEndpointId)),
+            const executionsColl = requireColl<ExamNetworkExecutionDoc>('exam.networkExecutions');
+            let targetEndpointId = syncOutcome.machineId;
+            if (!targetEndpointId) {
+                const sessionsColl = requireColl<{
+                    domainId: string;
+                    contestId: ObjectId;
+                    uid: number;
+                    machineId?: string;
+                    active?: boolean;
+                    expiresAt?: Date;
+                }>('vigil.client_sessions');
+                const liveSessions = await sessionsColl.find({
+                    domainId: input.domainId,
+                    contestId: input.tid,
+                    uid: input.targetUid,
+                    active: true,
+                } as never).toArray();
+                const live = liveSessions.find((s) =>
+                    Boolean(s.machineId)
+                    && (!(s.expiresAt instanceof Date) || s.expiresAt.getTime() > now.getTime()),
+                );
+                targetEndpointId = live?.machineId ?? null;
+            }
+            const linkedEvents = targetEndpointId
+                ? await eventsColl.find({
+                    domainId: input.domainId,
+                    contestId: input.tid,
+                    lifecycle: 'scheduled',
+                } as never).toArray()
+                : [];
+            const activeExecutions = linkedEvents.length
+                ? await executionsColl.find({
+                    domainId: input.domainId,
+                    eventId: { $in: linkedEvents.map((ev) => ev._id) },
+                    desiredState: 'active',
+                } as never).toArray()
+                : [];
+            const preDispatchCtrl = activeExecutions.length
+                ? await controlsColl().findOne({
+                    domainId: input.domainId,
+                    tid: input.tid,
+                    uid: input.targetUid,
+                })
+                : null;
+            const priorWindow = cloneNetworkWindowRecord(preDispatchCtrl?.networkWindow);
+            let activeExecution: ExamNetworkExecutionDoc | null = null;
+            if (targetEndpointId && activeExecutions.length > 0) {
+                activeExecution = activeExecutions.find((exec) =>
+                    Boolean(exec.projection?.items.some((item) => item.endpointId === targetEndpointId)),
+                ) ?? null;
+                if (!activeExecution && priorWindow && priorWindow.endpointId === targetEndpointId) {
+                    activeExecution = activeExecutions.find(
+                        (exec) => exec.activityId === priorWindow.activityId,
                     ) ?? null;
-                    if (!activeExecution && priorWindow && priorWindow.endpointId === targetEndpointId) {
-                        activeExecution = activeExecutions.find(
-                            (exec) => exec.activityId === priorWindow.activityId,
-                        ) ?? null;
-                    }
-                    if (!activeExecution && activeExecutions.length === 1) {
-                        activeExecution = activeExecutions[0];
-                    }
-                    if (!activeExecution && activeExecutions.length > 1) {
-                        const netConfigForTarget = require('./exam-network-config') as typeof import('./exam-network-config');
-                        for (const exec of activeExecutions) {
-                            try {
-                                const targetRev = await netConfigForTarget.loadExamTargetRevisionByFrozenRef({
-                                    domainId: input.domainId,
-                                    eventId: exec.eventId,
-                                    schoolId: exec.schoolId,
-                                    reference: exec.targetRef,
-                                });
-                                if (targetRev.endpointIds.includes(targetEndpointId)) {
-                                    activeExecution = exec;
-                                    break;
-                                }
-                            } catch {
-                                /* continue checking remaining executions */
+                }
+                if (!activeExecution && activeExecutions.length === 1) {
+                    activeExecution = activeExecutions[0];
+                }
+                if (!activeExecution && activeExecutions.length > 1) {
+                    const netConfigForTarget = require('./exam-network-config') as typeof import('./exam-network-config');
+                    for (const exec of activeExecutions) {
+                        try {
+                            const targetRev = await netConfigForTarget.loadExamTargetRevisionByFrozenRef({
+                                domainId: input.domainId,
+                                eventId: exec.eventId,
+                                schoolId: exec.schoolId,
+                                reference: exec.targetRef,
+                            });
+                            if (targetRev.endpointIds.includes(targetEndpointId)) {
+                                activeExecution = exec;
+                                break;
                             }
+                        } catch {
+                            /* continue checking remaining executions */
                         }
-                        if (!activeExecution) {
-                            logger.warn(
-                                'single-machine network window skipped ambiguous multi-event execution domain=%s tid=%s uid=%d endpoint=%s count=%d',
-                                input.domainId,
-                                input.tid.toHexString(),
-                                input.targetUid,
-                                targetEndpointId,
-                                activeExecutions.length,
-                            );
-                        }
+                    }
+                    if (!activeExecution) {
+                        logger.warn(
+                            'single-machine network window skipped ambiguous multi-event execution domain=%s tid=%s uid=%d endpoint=%s count=%d',
+                            input.domainId,
+                            input.tid.toHexString(),
+                            input.targetUid,
+                            targetEndpointId,
+                            activeExecutions.length,
+                        );
                     }
                 }
-                const linkedEvent = activeExecution
-                    ? linkedEvents.find((ev) => ev._id.equals(activeExecution!._id ? activeExecution!.eventId : ev._id)) ?? null
-                    : null;
-                if (linkedEvent && activeExecution && targetEndpointId) {
-                    const effectiveDeadline = committed.postCommitSync.effectiveDeadline!;
-                    const exceedsBaseLock = effectiveDeadline.getTime() > activeExecution.hardEndAt.getTime();
-                    const hasActiveExtendedWindowForExecution = Boolean(
-                        priorWindow
-                        && priorWindow.activityId === activeExecution.activityId
-                        && priorWindow.endpointId === targetEndpointId
-                        && (
-                            priorWindow.desiredHardEndAt.getTime() > activeExecution.hardEndAt.getTime()
-                            || (
-                                priorWindow.confirmedLockUntil !== null
-                                && priorWindow.confirmedLockUntil.getTime() > activeExecution.hardEndAt.getTime()
-                            )
-                        ),
-                    );
-                    if (exceedsBaseLock || hasActiveExtendedWindowForExecution) {
-                        const targetHardEndAt = new Date(
-                            Math.max(activeExecution.hardEndAt.getTime(), effectiveDeadline.getTime()),
-                        );
-                        const baseItem = activeExecution.projection?.items.find(
-                            (item) => item.endpointId === targetEndpointId,
-                        );
-                        const baseConfirmedLockUntil = (
-                            baseItem
-                            && baseItem.status === 'applied'
-                            && baseItem.appliedPolicyRevision === activeExecution.networkPolicyRevision
+            }
+            const linkedEvent = activeExecution
+                ? linkedEvents.find((ev) => ev._id.equals(activeExecution!._id ? activeExecution!.eventId : ev._id)) ?? null
+                : null;
+            if (linkedEvent && activeExecution && targetEndpointId) {
+                const effectiveDeadline = committed.postCommitSync.effectiveDeadline!;
+                const exceedsBaseLock = effectiveDeadline.getTime() > activeExecution.hardEndAt.getTime();
+                const hasActiveExtendedWindowForExecution = Boolean(
+                    priorWindow
+                    && priorWindow.activityId === activeExecution.activityId
+                    && priorWindow.endpointId === targetEndpointId
+                    && (
+                        priorWindow.desiredHardEndAt.getTime() > activeExecution.hardEndAt.getTime()
+                        || (
+                            priorWindow.confirmedLockUntil !== null
+                            && priorWindow.confirmedLockUntil.getTime() > activeExecution.hardEndAt.getTime()
                         )
-                            ? new Date(activeExecution.hardEndAt.getTime())
-                            : null;
-                        const preDispatchProjRev = priorWindow?.projectionRevision ?? 0;
-                        const netConfig = require('./exam-network-config') as typeof import('./exam-network-config');
-                        try {
-                            const frozenPolicy = await netConfig.loadExamPolicyRevisionByFrozenRef({
+                    ),
+                );
+                if (exceedsBaseLock || hasActiveExtendedWindowForExecution) {
+                    const targetHardEndAt = new Date(
+                        Math.max(activeExecution.hardEndAt.getTime(), effectiveDeadline.getTime()),
+                    );
+                    const baseItem = activeExecution.projection?.items.find(
+                        (item) => item.endpointId === targetEndpointId,
+                    );
+                    const baseConfirmedLockUntil = (
+                        baseItem
+                        && baseItem.status === 'applied'
+                        && baseItem.appliedPolicyRevision === activeExecution.networkPolicyRevision
+                    )
+                        ? new Date(activeExecution.hardEndAt.getTime())
+                        : null;
+                    const preDispatchProjRev = priorWindow?.projectionRevision ?? 0;
+                    const netConfig = require('./exam-network-config') as typeof import('./exam-network-config');
+                    try {
+                        const frozenPolicy = await netConfig.loadExamPolicyRevisionByFrozenRef({
+                            domainId: input.domainId,
+                            schoolId: activeExecution.schoolId,
+                            reference: activeExecution.policyRef,
+                        });
+                        const windowProjection = await vigilBridge.dispatchSingleMachineNetworkWindowOnVigil({
+                            requestId: `win:${operationId}`,
+                            idempotencyKey: `win:${activeExecution._id.toHexString()}:${targetEndpointId}:${operationId}`,
+                            domainId: input.domainId,
+                            contestId: input.tid.toHexString(),
+                            eventId: linkedEvent._id.toHexString(),
+                            executionId: activeExecution._id.toHexString(),
+                            activityId: activeExecution.activityId,
+                            networkPolicyRevision: activeExecution.networkPolicyRevision,
+                            endpointId: targetEndpointId,
+                            ojUserId: input.targetUid,
+                            controlVersion: committed.postCommitSync.controlVersion,
+                            operation: 'adjust',
+                            startAt: activeExecution.startAt.toISOString(),
+                            baseHardEndAt: activeExecution.hardEndAt.toISOString(),
+                            targetHardEndAt: targetHardEndAt.toISOString(),
+                            policy: frozenPolicy.policy,
+                            ...(syncOutcome.sessionId ? { expectedSessionId: syncOutcome.sessionId } : {}),
+                        });
+                        const reconciled = await reconcileParticipantNetworkWindowProjection(
+                            {
+                                ...windowProjection,
+                                confirmedLockUntil:
+                                    windowProjection.confirmedLockUntil
+                                    ?? (
+                                        priorWindow?.endpointId === targetEndpointId && priorWindow.confirmedLockUntil
+                                            ? priorWindow.confirmedLockUntil.toISOString()
+                                            : (baseConfirmedLockUntil ? baseConfirmedLockUntil.toISOString() : null)
+                                    ),
+                                affectedUids: Array.from(new Set([...windowProjection.affectedUids, input.targetUid])),
+                            },
+                            { now },
+                        );
+                        networkWindowRecord = reconciled.record;
+                        networkSyncState = networkSyncStateFromWindowStatus(reconciled.record.executionStatus);
+                    } catch (windowError) {
+                        const failure = vigilBridge.classifyVigilBridgeFailure(windowError);
+                        const status: VigilSingleMachineWindowExecutionStatus = failure.deliveryUnknown
+                            ? 'unknown'
+                            : 'failed';
+                        let resolvedFallback: ExamControlNetworkWindowRecord | null = null;
+                        await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+                            const latestDoc = await controlsColl().findOne({
                                 domainId: input.domainId,
-                                schoolId: activeExecution.schoolId,
-                                reference: activeExecution.policyRef,
+                                tid: input.tid,
+                                uid: input.targetUid,
                             });
-                            const windowProjection = await vigilBridge.dispatchSingleMachineNetworkWindowOnVigil({
-                                requestId: `win:${operationId}`,
-                                idempotencyKey: `win:${activeExecution._id.toHexString()}:${targetEndpointId}:${operationId}`,
-                                domainId: input.domainId,
-                                contestId: input.tid.toHexString(),
-                                eventId: linkedEvent._id.toHexString(),
-                                executionId: activeExecution._id.toHexString(),
-                                activityId: activeExecution.activityId,
-                                networkPolicyRevision: activeExecution.networkPolicyRevision,
-                                endpointId: targetEndpointId,
-                                ojUserId: input.targetUid,
-                                controlVersion: committed.postCommitSync.controlVersion,
-                                operation: 'adjust',
-                                startAt: activeExecution.startAt.toISOString(),
-                                baseHardEndAt: activeExecution.hardEndAt.toISOString(),
-                                targetHardEndAt: targetHardEndAt.toISOString(),
-                                policy: frozenPolicy.policy,
-                                ...(syncOutcome.sessionId ? { expectedSessionId: syncOutcome.sessionId } : {}),
-                            });
-                            const reconciled = await reconcileParticipantNetworkWindowProjection(
-                                {
-                                    ...windowProjection,
-                                    confirmedLockUntil:
-                                        windowProjection.confirmedLockUntil
-                                        ?? (
-                                            priorWindow?.endpointId === targetEndpointId && priorWindow.confirmedLockUntil
-                                                ? priorWindow.confirmedLockUntil.toISOString()
-                                                : (baseConfirmedLockUntil ? baseConfirmedLockUntil.toISOString() : null)
-                                        ),
-                                    affectedUids: Array.from(new Set([...windowProjection.affectedUids, input.targetUid])),
-                                },
-                                { now },
-                            );
-                            networkWindowRecord = reconciled.record;
-                            networkSyncState = networkSyncStateFromWindowStatus(reconciled.record.executionStatus);
-                        } catch (windowError) {
-                            const failure = vigilBridge.classifyVigilBridgeFailure(windowError);
-                            const status: VigilSingleMachineWindowExecutionStatus = failure.deliveryUnknown
-                                ? 'unknown'
-                                : 'failed';
-                            let resolvedFallback: ExamControlNetworkWindowRecord | null = null;
-                            await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
-                                const latestDoc = await controlsColl().findOne({
-                                    domainId: input.domainId,
-                                    tid: input.tid,
-                                    uid: input.targetUid,
-                                });
-                                if (!latestDoc) return;
-                                const latestWin = cloneNetworkWindowRecord(latestDoc.networkWindow);
-                                if (latestWin && latestWin.projectionRevision > preDispatchProjRev) {
-                                    resolvedFallback = latestWin;
-                                    return;
-                                }
-                                const fallbackRecord: ExamControlNetworkWindowRecord = {
-                                    activityId: activeExecution!.activityId,
-                                    eventId: linkedEvent._id.toHexString(),
-                                    executionId: activeExecution!._id.toHexString(),
-                                    endpointId: targetEndpointId!,
-                                    networkPolicyRevision: activeExecution!.networkPolicyRevision,
-                                    desiredOperation: 'adjust',
-                                    desiredWindowRevision: (latestWin?.desiredWindowRevision ?? 0) + 1,
-                                    confirmedWindowRevision: latestWin?.confirmedWindowRevision ?? 0,
-                                    baseHardEndAt: new Date(activeExecution!.hardEndAt.getTime()),
-                                    desiredHardEndAt: targetHardEndAt,
-                                    confirmedLockUntil: latestWin?.confirmedLockUntil ?? baseConfirmedLockUntil,
-                                    executionStatus: status,
-                                    clientConfirmed: false,
-                                    lastCommandId: latestWin?.lastCommandId ?? null,
-                                    failureReason: failure.reason,
-                                    retryCount: latestWin?.retryCount ?? 0,
-                                    alertSuppressedCount: latestWin?.alertSuppressedCount ?? 0,
-                                    projectionRevision: latestWin?.projectionRevision ?? 0,
-                                    updatedAt: now,
-                                };
-                                const view = toControlView(latestDoc);
-                                view.networkWindow = fallbackRecord;
-                                const waitState = computeEffectiveNetworkWait(view, effectiveDeadline, now);
-                                await controlsColl().updateOne(
-                                    { _id: latestDoc._id, domainId: input.domainId, tid: input.tid, uid: input.targetUid },
-                                    { $set: { networkWindow: fallbackRecord, networkWait: waitState } },
-                                );
-                                resolvedFallback = fallbackRecord;
-                            });
-                            if (resolvedFallback) {
-                                const persisted: ExamControlNetworkWindowRecord = resolvedFallback;
-                                networkWindowRecord = persisted;
-                                networkSyncState = networkSyncStateFromWindowStatus(persisted.executionStatus);
-                            } else {
-                                networkSyncState = networkSyncStateFromWindowStatus(status);
+                            if (!latestDoc) return;
+                            const latestWin = cloneNetworkWindowRecord(latestDoc.networkWindow);
+                            if (latestWin && latestWin.projectionRevision > preDispatchProjRev) {
+                                resolvedFallback = latestWin;
+                                return;
                             }
-                            logger.warn(
-                                'single-machine network window dispatch failed domain=%s tid=%s uid=%d endpoint=%s status=%s reason=%s',
-                                input.domainId,
-                                input.tid.toHexString(),
-                                input.targetUid,
-                                targetEndpointId,
-                                status,
-                                failure.reason,
+                            const fallbackRecord: ExamControlNetworkWindowRecord = {
+                                activityId: activeExecution!.activityId,
+                                eventId: linkedEvent._id.toHexString(),
+                                executionId: activeExecution!._id.toHexString(),
+                                endpointId: targetEndpointId!,
+                                networkPolicyRevision: activeExecution!.networkPolicyRevision,
+                                desiredOperation: 'adjust',
+                                desiredWindowRevision: (latestWin?.desiredWindowRevision ?? 0) + 1,
+                                confirmedWindowRevision: latestWin?.confirmedWindowRevision ?? 0,
+                                baseHardEndAt: new Date(activeExecution!.hardEndAt.getTime()),
+                                desiredHardEndAt: targetHardEndAt,
+                                confirmedLockUntil: latestWin?.confirmedLockUntil ?? baseConfirmedLockUntil,
+                                executionStatus: status,
+                                clientConfirmed: false,
+                                lastCommandId: latestWin?.lastCommandId ?? null,
+                                failureReason: failure.reason,
+                                retryCount: latestWin?.retryCount ?? 0,
+                                alertSuppressedCount: latestWin?.alertSuppressedCount ?? 0,
+                                projectionRevision: latestWin?.projectionRevision ?? 0,
+                                updatedAt: now,
+                            };
+                            const view = toControlView(latestDoc);
+                            view.networkWindow = fallbackRecord;
+                            const waitState = computeEffectiveNetworkWait(view, effectiveDeadline, now);
+                            await controlsColl().updateOne(
+                                { _id: latestDoc._id, domainId: input.domainId, tid: input.tid, uid: input.targetUid },
+                                { $set: { networkWindow: fallbackRecord, networkWait: waitState } },
                             );
+                            resolvedFallback = fallbackRecord;
+                        });
+                        if (resolvedFallback) {
+                            const persisted: ExamControlNetworkWindowRecord = resolvedFallback;
+                            networkWindowRecord = persisted;
+                            networkSyncState = networkSyncStateFromWindowStatus(persisted.executionStatus);
+                        } else {
+                            networkSyncState = networkSyncStateFromWindowStatus(status);
                         }
+                        logger.warn(
+                            'single-machine network window dispatch failed domain=%s tid=%s uid=%d endpoint=%s status=%s reason=%s',
+                            input.domainId,
+                            input.tid.toHexString(),
+                            input.targetUid,
+                            targetEndpointId,
+                            status,
+                            failure.reason,
+                        );
                     }
                 }
             }
@@ -3104,39 +3146,35 @@ export interface ContestSwitchEndpointEligibilityResult {
 }
 
 async function endpointHasValidRegistration(endpointId: string, now: Date): Promise<boolean> {
-    const registrationsColl = getOptionalColl<{
+    const registrationsColl = requireColl<{
         domainId?: string;
         endpointId?: string;
         registeredAt?: Date;
     }>('endpoint.registrations');
-    if (registrationsColl) {
-        const reg = await registrationsColl.findOne({ endpointId });
-        if (
-            reg
-            && reg.endpointId === endpointId
-            && (!(reg.registeredAt instanceof Date) || reg.registeredAt.getTime() <= now.getTime())
-        ) {
-            return true;
-        }
+    const reg = await registrationsColl.findOne({ endpointId });
+    if (
+        reg
+        && reg.endpointId === endpointId
+        && (!(reg.registeredAt instanceof Date) || reg.registeredAt.getTime() <= now.getTime())
+    ) {
+        return true;
     }
-    const batchesColl = getOptionalColl<{
+    const batchesColl = requireColl<{
         claims?: Array<{ endpointId?: string; finalizedAt?: Date }>;
     }>('endpoint.enrollmentBatches');
-    if (batchesColl) {
-        const batches = await batchesColl.find({ 'claims.endpointId': endpointId } as never).toArray();
-        for (const batch of batches) {
-            const claims = Array.isArray(batch.claims) ? batch.claims : [];
-            if (
-                claims.some(
-                    (claim) =>
-                        claim.endpointId === endpointId
-                        && claim.finalizedAt instanceof Date
-                        && Number.isFinite(claim.finalizedAt.getTime())
-                        && claim.finalizedAt.getTime() <= now.getTime(),
-                )
-            ) {
-                return true;
-            }
+    const batches = await batchesColl.find({ 'claims.endpointId': endpointId } as never).toArray();
+    for (const batch of batches) {
+        const claims = Array.isArray(batch.claims) ? batch.claims : [];
+        if (
+            claims.some(
+                (claim) =>
+                    claim.endpointId === endpointId
+                    && claim.finalizedAt instanceof Date
+                    && Number.isFinite(claim.finalizedAt.getTime())
+                    && claim.finalizedAt.getTime() <= now.getTime(),
+            )
+        ) {
+            return true;
         }
     }
     return false;
@@ -3161,19 +3199,8 @@ export async function verifyContestSwitchEndpointEligibility(input: {
 }): Promise<ContestSwitchEndpointEligibilityResult> {
     const at = assertValidNow(input.now ?? new Date());
     const endpointId = input.endpointId.trim();
-    const eventsColl = getOptionalColl<ContestSwitchEndpointEventRef>('exam.events');
-    const executionsColl = getOptionalColl<ExamNetworkExecutionDoc>('exam.networkExecutions');
-    if (!eventsColl || !executionsColl) {
-        return {
-            eligible: true,
-            networkLockActive: false,
-            isSpare: false,
-            execution: null,
-            event: null,
-            reason: null,
-            message: null,
-        };
-    }
+    const eventsColl = requireColl<ContestSwitchEndpointEventRef>('exam.events');
+    const executionsColl = requireColl<ExamNetworkExecutionDoc>('exam.networkExecutions');
 
     const linkedEvents = await eventsColl.find({
         domainId: input.domainId,
@@ -3251,7 +3278,7 @@ export async function verifyContestSwitchEndpointEligibility(input: {
         }
     }
 
-    const seatBindingsColl = getOptionalColl<{
+    const seatBindingsColl = requireColl<{
         domainId: string;
         schoolId: ObjectId;
         classroomId: ObjectId;
@@ -3261,25 +3288,23 @@ export async function verifyContestSwitchEndpointEligibility(input: {
     }>('exam.endpointSeatBindings');
 
     if (rosterExecution) {
-        if (seatBindingsColl) {
-            const activeBinding = await seatBindingsColl.findOne({ endpointId, status: 'active' });
-            if (
-                activeBinding
-                && (
-                    activeBinding.domainId !== input.domainId
-                    || !activeBinding.schoolId.equals(rosterExecution.schoolId)
-                )
-            ) {
-                return {
-                    eligible: false,
-                    networkLockActive: true,
-                    isSpare: false,
-                    execution: null,
-                    event: null,
-                    reason: 'endpoint_school_mismatch',
-                    message: '该终端当前绑定座位不属于本场考试所属学校，禁止跨校换机。',
-                };
-            }
+        const activeBinding = await seatBindingsColl.findOne({ endpointId, status: 'active' });
+        if (
+            activeBinding
+            && (
+                activeBinding.domainId !== input.domainId
+                || !activeBinding.schoolId.equals(rosterExecution.schoolId)
+            )
+        ) {
+            return {
+                eligible: false,
+                networkLockActive: true,
+                isSpare: false,
+                execution: null,
+                event: null,
+                reason: 'endpoint_school_mismatch',
+                message: '该终端当前绑定座位不属于本场考试所属学校，禁止跨校换机。',
+            };
         }
         return {
             eligible: true,
@@ -3306,17 +3331,6 @@ export async function verifyContestSwitchEndpointEligibility(input: {
         };
     }
 
-    if (!seatBindingsColl) {
-        return {
-            eligible: false,
-            networkLockActive: true,
-            isSpare: true,
-            execution: null,
-            event: null,
-            reason: 'endpoint_seat_binding_required',
-            message: '该备用机尚未绑定有效座位，不能作为本场考试的换机终端。',
-        };
-    }
     const activeBinding = await seatBindingsColl.findOne({ endpointId, status: 'active' });
     if (!activeBinding) {
         return {
@@ -3388,35 +3402,31 @@ async function resolveStudentEffectiveDeadlineForSwitch(
     const formalEnd = contestFormalEnd(tdoc);
     const config = storedSetConfigOrNull(tdoc);
     if (config) {
-        const roundsColl = getOptionalColl<import('./set-round').RoundDoc>('contest.rounds');
-        if (roundsColl) {
-            const rounds = await roundsColl.find({
-                domainId,
-                tid,
-                participantKey: participantKey(uid),
-            }).toArray();
-            const latest = findLatestOpenedRound(rounds);
-            if (latest) {
-                const base = latest.baseDeadlineAt instanceof Date && !Number.isNaN(latest.baseDeadlineAt.getTime())
-                    ? new Date(latest.baseDeadlineAt.getTime())
-                    : roundPersonalEnd(config.settings, formalEnd, latest.startedAt);
-                return effectiveRoundDeadline(base, latest.effectiveDeadlineAt);
-            }
+        const roundsColl = requireColl<import('./set-round').RoundDoc>('contest.rounds');
+        const rounds = await roundsColl.find({
+            domainId,
+            tid,
+            participantKey: participantKey(uid),
+        }).toArray();
+        const latest = findLatestOpenedRound(rounds);
+        if (latest) {
+            const base = latest.baseDeadlineAt instanceof Date && !Number.isNaN(latest.baseDeadlineAt.getTime())
+                ? new Date(latest.baseDeadlineAt.getTime())
+                : roundPersonalEnd(config.settings, formalEnd, latest.startedAt);
+            return effectiveRoundDeadline(base, latest.effectiveDeadlineAt);
         }
         return formalEnd;
     }
     if (tdoc.rule === 'exam') {
-        const statusColl = getOptionalColl<Record<string, unknown>>('document.status');
-        if (statusColl) {
-            const status = await statusColl.findOne({
-                domainId,
-                docType: 30,
-                docId: tid,
-                uid,
-            });
-            if (status) {
-                return examPaperPersonalEnd({ ...tdoc, endAt: formalEnd }, status as never);
-            }
+        const statusColl = requireColl<Record<string, unknown>>('document.status');
+        const status = await statusColl.findOne({
+            domainId,
+            docType: 30,
+            docId: tid,
+            uid,
+        });
+        if (status) {
+            return examPaperPersonalEnd({ ...tdoc, endAt: formalEnd }, status as never);
         }
     }
     return formalEnd;
@@ -3474,45 +3484,43 @@ export async function reconcileStudentMachineSwitchNetworkLock(input: {
     let priorWindow: ExamControlNetworkWindowRecord | null = null;
     let priorControlVersion = 0;
     let priorPendingReleaseEndpoints: string[] = [];
-    const ctrlColl = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
-    if (ctrlColl) {
-        await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
-            const existing = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
-            if (existing) {
-                priorLastMachineId = typeof existing.lastMachineId === 'string' && existing.lastMachineId.trim()
-                    ? existing.lastMachineId.trim()
-                    : null;
-                priorWindow = cloneNetworkWindowRecord(existing.networkWindow);
-                priorControlVersion = existing.controlVersion ?? 0;
-                priorPendingReleaseEndpoints = Array.isArray(existing.pendingReleaseEndpoints)
-                    ? existing.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-                    : [];
-                if (existing.lastMachineId !== newMachineId) {
-                    await ctrlColl.updateOne(
-                        { _id: existing._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
-                        { $set: { lastMachineId: newMachineId, updatedAt: at } },
-                    );
-                }
-            } else {
-                await ctrlColl.insertOne({
-                    _id: new ObjectId(),
-                    domainId: input.domainId,
-                    tid: input.tid,
-                    uid: input.uid,
-                    firstEnteredAt: null,
-                    paused: false,
-                    pausedAt: null,
-                    pausedBy: null,
-                    controlVersion: 0,
-                    lastMachineId: newMachineId,
-                    pendingReleaseEndpoints: [],
-                    networkWait: { ...NO_NETWORK_WAIT },
-                    updatedAt: at,
-                    updatedBy: null,
-                });
+    const ctrlColl = controlsColl();
+    await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+        const existing = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
+        if (existing) {
+            priorLastMachineId = typeof existing.lastMachineId === 'string' && existing.lastMachineId.trim()
+                ? existing.lastMachineId.trim()
+                : null;
+            priorWindow = cloneNetworkWindowRecord(existing.networkWindow);
+            priorControlVersion = existing.controlVersion ?? 0;
+            priorPendingReleaseEndpoints = Array.isArray(existing.pendingReleaseEndpoints)
+                ? existing.pendingReleaseEndpoints.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                : [];
+            if (existing.lastMachineId !== newMachineId) {
+                await ctrlColl.updateOne(
+                    { _id: existing._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
+                    { $set: { lastMachineId: newMachineId, updatedAt: at } },
+                );
             }
-        });
-    }
+        } else {
+            await ctrlColl.insertOne({
+                _id: new ObjectId(),
+                domainId: input.domainId,
+                tid: input.tid,
+                uid: input.uid,
+                firstEnteredAt: null,
+                paused: false,
+                pausedAt: null,
+                pausedBy: null,
+                controlVersion: 0,
+                lastMachineId: newMachineId,
+                pendingReleaseEndpoints: [],
+                networkWait: { ...NO_NETWORK_WAIT },
+                updatedAt: at,
+                updatedBy: null,
+            });
+        }
+    });
 
     if (!elig.networkLockActive || !elig.execution || !elig.event) {
         return {
@@ -3549,25 +3557,23 @@ export async function reconcileStudentMachineSwitchNetworkLock(input: {
     for (const ep of priorPendingReleaseEndpoints) {
         if (ep !== newMachineId) oldSet.add(ep);
     }
-    const windowsColl = getOptionalColl<ExamSingleMachineNetworkWindowDoc>('exam.networkWindows');
-    if (windowsColl) {
-        const studentWindows = await windowsColl.find({
-            domainId: input.domainId,
-            activityId: activeExecution.activityId,
-            affectedUids: input.uid,
-        } as never).toArray();
-        for (const winDoc of studentWindows) {
-            if (
-                winDoc.endpointId
-                && winDoc.endpointId !== newMachineId
-                && (
-                    winDoc.desiredOperation === 'adjust'
-                    || winDoc.executionStatus === 'awaiting_release'
-                    || winDoc.executionStatus === 'applied'
-                )
-            ) {
-                oldSet.add(winDoc.endpointId);
-            }
+    const windowsColl = requireColl<ExamSingleMachineNetworkWindowDoc>('exam.networkWindows');
+    const studentWindows = await windowsColl.find({
+        domainId: input.domainId,
+        activityId: activeExecution.activityId,
+        affectedUids: input.uid,
+    } as never).toArray();
+    for (const winDoc of studentWindows) {
+        if (
+            winDoc.endpointId
+            && winDoc.endpointId !== newMachineId
+            && (
+                winDoc.desiredOperation === 'adjust'
+                || winDoc.executionStatus === 'awaiting_release'
+                || winDoc.executionStatus === 'applied'
+            )
+        ) {
+            oldSet.add(winDoc.endpointId);
         }
     }
     const oldEndpointIds = Array.from(oldSet).sort();
@@ -3815,7 +3821,7 @@ export async function reconcileStudentMachineSwitchNetworkLock(input: {
                 endpointId: newMachineId,
                 networkPolicyRevision: activeExecution.networkPolicyRevision,
                 desiredOperation: 'adjust',
-                desiredWindowRevision: 1,
+                desiredWindowRevision: preDesiredWindowRevision,
                 confirmedWindowRevision: 0,
                 baseHardEndAt: new Date(activeExecution.hardEndAt.getTime()),
                 desiredHardEndAt: targetHardEndAt,
@@ -3830,28 +3836,42 @@ export async function reconcileStudentMachineSwitchNetworkLock(input: {
                 switchPending: true,
                 updatedAt: at,
             };
-            if (ctrlColl) {
-                await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
-                    const latest = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
-                    if (!latest) return;
-                    const view = toControlView(latest);
-                    view.networkWindow = fallbackRecord;
-                    view.pendingReleaseEndpoints = pendingReleaseEndpoints;
-                    const waitState = computeEffectiveNetworkWait(view, effectiveDeadline, at);
-                    await ctrlColl.updateOne(
-                        { _id: latest._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
-                        {
-                            $set: {
-                                networkWindow: fallbackRecord,
-                                networkWait: waitState,
-                                pendingReleaseEndpoints,
-                                updatedAt: at,
-                            },
+            let resolvedFallback: ExamControlNetworkWindowRecord | null = null;
+            await withSetParticipantBoundary(input.domainId, input.tid, key, async () => {
+                const latest = await ctrlColl.findOne({ domainId: input.domainId, tid: input.tid, uid: input.uid });
+                if (!latest) return;
+                const latestWin = cloneNetworkWindowRecord(latest.networkWindow);
+                // CORE-07 monotonic guard: if Vigil webhook already landed a newer projectionRevision
+                // or clientConfirmed for newMachineId (or the student already switched to a newer machine),
+                // NEVER regress it back to projectionRevision=0 / unknown / obscurePaper=true.
+                if (
+                    latestWin
+                    && (
+                        (latestWin.endpointId === newMachineId && (latestWin.projectionRevision > 0 || latestWin.clientConfirmed))
+                        || (latest.lastMachineId && latest.lastMachineId !== newMachineId)
+                    )
+                ) {
+                    resolvedFallback = latestWin;
+                    return;
+                }
+                const view = toControlView(latest);
+                view.networkWindow = fallbackRecord;
+                view.pendingReleaseEndpoints = pendingReleaseEndpoints;
+                const waitState = computeEffectiveNetworkWait(view, effectiveDeadline, at);
+                await ctrlColl.updateOne(
+                    { _id: latest._id, domainId: input.domainId, tid: input.tid, uid: input.uid },
+                    {
+                        $set: {
+                            networkWindow: fallbackRecord,
+                            networkWait: waitState,
+                            pendingReleaseEndpoints,
+                            updatedAt: at,
                         },
-                    );
-                });
-            }
-            finalWindow = fallbackRecord;
+                    },
+                );
+                resolvedFallback = fallbackRecord;
+            });
+            finalWindow = resolvedFallback ?? fallbackRecord;
             logger.warn(
                 'machine switch new-endpoint network lock failed domain=%s tid=%s uid=%d endpoint=%s status=%s reason=%s',
                 input.domainId,
@@ -3899,8 +3919,7 @@ export interface LatchMachineSwitchLockApplyFailedInput {
 export async function latchMachineSwitchLockApplyFailed(
     input: LatchMachineSwitchLockApplyFailedInput,
 ): Promise<void> {
-    const ctrlColl = getOptionalColl<ExamParticipantControlDoc>('contest.examControls');
-    if (!ctrlColl) return;
+    const ctrlColl = controlsColl();
     const at = input.now ?? new Date();
     const key = participantKey(input.uid);
     const endpointId = input.endpointId.trim();

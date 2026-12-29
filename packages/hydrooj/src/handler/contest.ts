@@ -1387,8 +1387,22 @@ export class ContestDetailBaseHandler extends Handler {
                 // early can't open the scoreboard while others are still competing.
                 // Participant scope (scope_miss) is eligibility, not integrity, so it
                 // stays enforced regardless.
-                const contestDone = contest.isDone(this.tdoc);
-                if (!contestDone && contest.isClientRequired(this.tdoc) && contest.isClientFinished(this.tsdoc)) {
+                const gateNow = new Date();
+                const cfg = storedSetConfigOrNull(this.tdoc);
+                const legacyLate = (this.tdoc as { legacyDeadline?: { late?: Parameters<typeof formalSetEnd>[0] } }).legacyDeadline?.late;
+                const formalEnd = this.tdoc.endAt instanceof Date && !Number.isNaN(this.tdoc.endAt.getTime())
+                    ? (cfg ? formalSetEnd(cfg.settings.late, this.tdoc.endAt) : legacyLate ? formalSetEnd(legacyLate, this.tdoc.endAt) : this.tdoc.endAt)
+                    : null;
+                const beforeFormalEnd = formalEnd !== null && gateNow.getTime() < formalEnd.getTime();
+                let activeExtendedPromise: Promise<boolean> | undefined;
+                const inActiveWindow = async () => {
+                    if (beforeFormalEnd) return true;
+                    if (activeExtendedPromise === undefined) {
+                        activeExtendedPromise = hasActiveExtendedRound(this.tdoc, this.user._id, gateNow);
+                    }
+                    return activeExtendedPromise;
+                };
+                if (contest.isClientRequired(this.tdoc) && contest.isClientFinished(this.tsdoc) && await inActiveWindow()) {
                     throw new ContestClientFinishedError();
                 }
                 const vg = (global as any).Hydro?.model?.vigilguard;
@@ -1416,7 +1430,7 @@ export class ContestDetailBaseHandler extends Handler {
                                 );
                             }
                         }
-                        if (result.reason === 'client_only' && !contestDone) {
+                        if (result.reason === 'client_only' && await inActiveWindow()) {
                             if (this.allowsClientOnlyView()) {
                                 this.clientOnlyView = true;
                                 logger.info(

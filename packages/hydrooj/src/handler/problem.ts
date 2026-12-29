@@ -1,5 +1,5 @@
-import { hasTeachPaperScores, computeBaseRoundDeadline, effectiveRoundDeadline, readStoredSetConfig, resolveRoundCloseReason } from '@hydrooj/common';
-import { legacyFormalEndAt, parseOptionalExpectedControlVersion } from '../lib/set-student-state';
+import { hasTeachPaperScores, readStoredSetConfig, resolveRoundCloseReason } from '@hydrooj/common';
+import { parseOptionalExpectedControlVersion } from '../lib/set-student-state';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
 import { listManagedSourceTemplates, listSourceTemplateViews, mutateSourceTemplate } from '../model/problem-source-template';
@@ -192,6 +192,7 @@ import {
     listManagedProblemTrainingPlacements,
     listManagedTrainingOptions,
     materializeKnowledgeMindmapTags,
+    partitionKnowledgeNodeIdsForActor,
     prepareManagedProblemPublication,
     previewProgrammingTagNormalization,
 } from '../model/managed-problem-authoring';
@@ -230,34 +231,6 @@ const logger = new Logger('problem-handler');
 
 function examControlModel() {
     return require('../model/exam-control') as typeof import('../model/exam-control');
-}
-
-function parseControlVersion(body: unknown, queryParams?: unknown): number | undefined {
-    if (typeof parseOptionalExpectedControlVersion === 'function') {
-        return parseOptionalExpectedControlVersion(body, queryParams);
-    }
-    const read = (source: unknown): unknown => (
-        source && typeof source === 'object' && !Array.isArray(source)
-            ? (source as Record<string, unknown>).expectedControlVersion
-            : undefined
-    );
-    const raw = read(body) ?? read(queryParams);
-    if (raw === undefined || raw === null || raw === '') return undefined;
-    const parsed = typeof raw === 'number'
-        ? raw
-        : typeof raw === 'string' && /^\d+$/.test(raw.trim())
-            ? Number(raw.trim())
-            : Number.NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
-    }
-    return parsed;
-}
-
-function formalEndOf(doc: Tdoc): Date {
-    return typeof legacyFormalEndAt === 'function'
-        ? legacyFormalEndAt(doc)
-        : (doc.endAt instanceof Date ? doc.endAt : new Date(0));
 }
 
 function localizedConfigValidation(field: string, detail: LocalizedErrorText) {
@@ -522,10 +495,44 @@ function isDedicatedStructuredEditorKind(kind: ReturnType<typeof effectiveProble
     return isBasicObjectiveKind(kind) || [SUBJECTIVE_KIND, PROGRAM_FILL_KIND, FUNCTION_KIND].includes(kind as any);
 }
 
+async function maskProblemKnowledgeNodesForActor(
+    pdoc: ProblemDoc,
+    actor: Parameters<typeof partitionKnowledgeNodeIdsForActor>[2],
+): Promise<{
+    responsePdoc: ProblemDoc;
+    preservedPrivateNodeIds: string[];
+}> {
+    const storedIds = resolveProblemKnowledgeNodeIds(pdoc, `problem ${pdoc.domainId}/${pdoc.docId}`);
+    if (!storedIds.length || !pdoc.knowledgeMapId) {
+        return { responsePdoc: { ...pdoc }, preservedPrivateNodeIds: [] };
+    }
+    const partitioned = await partitionKnowledgeNodeIdsForActor(pdoc.knowledgeMapId, storedIds, actor);
+    if (!partitioned?.preservedPrivateNodeIds?.length) {
+        return { responsePdoc: { ...pdoc }, preservedPrivateNodeIds: [] };
+    }
+    const preservedSet = new Set(partitioned.preservedPrivateNodeIds);
+    const filterIds = <T extends ObjectId | string>(ids: readonly T[] | undefined): T[] | undefined =>
+        Array.isArray(ids) ? ids.filter((id) => !preservedSet.has(String(id))) : undefined;
+    const responsePdoc: ProblemDoc = {
+        ...pdoc,
+        ...(Array.isArray(pdoc.knowledgeNodeIds) ? { knowledgeNodeIds: filterIds(pdoc.knowledgeNodeIds) } : {}),
+        ...(pdoc.managedAuthoring
+            ? {
+                  managedAuthoring: {
+                      ...pdoc.managedAuthoring,
+                      selectedMindmapNodeIds: filterIds(pdoc.managedAuthoring.selectedMindmapNodeIds) ?? [],
+                  },
+              }
+            : {}),
+    };
+    return { responsePdoc, preservedPrivateNodeIds: partitioned.preservedPrivateNodeIds };
+}
+
 async function programmingTagEditorState(
     pdoc: ProblemDoc,
     maps: Awaited<ReturnType<typeof listKnowledgeMapsForProblemSelection>>,
     mindmapOptions: Awaited<ReturnType<typeof listKnowledgeMindmapOptions>>,
+    hasPreservedPrivateNodes = false,
 ) {
     const knowledgeMapId = pdoc.knowledgeMapId ? String(pdoc.knowledgeMapId) : '';
     const scopedOptions = mindmapOptions.filter((option) => option.mapId === knowledgeMapId);
@@ -541,7 +548,7 @@ async function programmingTagEditorState(
             selectedNodeIds,
         };
     }
-    if (selectedNodeIds.length) {
+    if (selectedNodeIds.length || hasPreservedPrivateNodes) {
         return {
             mode: 'converted' as const,
             knowledgeMapId,
@@ -559,8 +566,33 @@ async function programmingTagEditorState(
     };
 }
 
-function programmingTagPreviewResponse(preview: Awaited<ReturnType<typeof previewProgrammingTagNormalization>>) {
-    return { ...preview, knowledgeMapId: String(preview.knowledgeMapId), selectedNodeIds: preview.selectedNodeIds.map(String) };
+async function programmingTagPreviewResponse(
+    preview: Awaited<ReturnType<typeof previewProgrammingTagNormalization>>,
+    actor: Parameters<typeof partitionKnowledgeNodeIdsForActor>[2],
+) {
+    const rawSelected = preview.selectedNodeIds.map(String);
+    const partitioned = rawSelected.length
+        ? await partitionKnowledgeNodeIdsForActor(preview.knowledgeMapId, rawSelected, actor)
+        : null;
+    const selectedNodeIds = partitioned?.visibleNodeIds ?? rawSelected;
+    let mindmapPathVersion = preview.mindmapPathVersion;
+    if (Array.isArray(mindmapPathVersion) && mindmapPathVersion.length && partitioned?.preservedPrivateNodeIds?.length) {
+        const pathPartition = await partitionKnowledgeNodeIdsForActor(
+            preview.knowledgeMapId,
+            mindmapPathVersion.map((entry) => entry.id),
+            actor,
+        );
+        if (pathPartition?.preservedPrivateNodeIds?.length) {
+            const hiddenSet = new Set(pathPartition.preservedPrivateNodeIds);
+            mindmapPathVersion = mindmapPathVersion.filter((entry) => !hiddenSet.has(entry.id));
+        }
+    }
+    return {
+        ...preview,
+        ...(mindmapPathVersion !== undefined ? { mindmapPathVersion } : {}),
+        knowledgeMapId: String(preview.knowledgeMapId),
+        selectedNodeIds,
+    };
 }
 
 async function managedProblemReviewPreview(pdoc: ProblemDoc, actor?: Parameters<typeof prepareManagedProblemPublication>[2]) {
@@ -3248,7 +3280,9 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             const submitAfterDeadline = tid && this.tdoc
                 ? await examControlModel().resolveContestAfterDeadlineState(this.pdoc.domainId, this.tdoc.docId, submitNow, this.tdoc, { latch: false })
                 : null;
-            const submitStudentHasActiveRound = tid && this.tdoc && contest.isDone(this.tdoc)
+            const submitStudentHasActiveRound = tid && this.tdoc
+                && !contest.isNotStarted(this.tdoc)
+                && (contest.isDone(this.tdoc) || contest.isDone(this.tdoc, this.tsdoc) || !contest.isOngoing(this.tdoc, this.tsdoc))
                 ? await examControlModel().hasActiveExtendedRoundForUser(this.tdoc, this.user._id, submitNow)
                 : false;
             if (tid && this.tdoc && contest.isDone(this.tdoc) && !submitStudentHasActiveRound) {
@@ -3370,11 +3404,13 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
             await virtualContestService.assertActiveForUser(domainId, this.virtualAttempt._id, this.user._id, this.pdoc.docId);
         }
         const postNow = new Date();
-        const expectedControlVersion = parseControlVersion(this.request.body, this.request.query);
+        const expectedControlVersion = parseOptionalExpectedControlVersion(this.request.body, this.request.query);
         const postAfterDeadline = !this.virtualAttempt && tid && this.tdoc
             ? await examControlModel().resolveContestAfterDeadlineState(domainId, this.tdoc.docId, postNow, this.tdoc)
             : null;
-        const postStudentHasActiveRound = !this.virtualAttempt && tid && this.tdoc && contest.isDone(this.tdoc)
+        const postStudentHasActiveRound = !this.virtualAttempt && tid && this.tdoc
+            && !contest.isNotStarted(this.tdoc)
+            && (contest.isDone(this.tdoc) || contest.isDone(this.tdoc, this.tsdoc) || !contest.isOngoing(this.tdoc, this.tsdoc))
             ? await examControlModel().hasActiveExtendedRoundForUser(this.tdoc, this.user._id, postNow)
             : false;
         const submissionScope = this.virtualAttempt
@@ -3518,7 +3554,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                     }
                 }
             }
-            if (
+            const bypassLegacyControlCheck = Boolean(
                 !pretest
                 && !this.virtualAttempt
                 && !submissionScope.postContestPractice
@@ -3526,31 +3562,8 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                 && this.tdoc
                 && !this.tdoc.setConfig
                 && this.tdoc.rule !== 'exam'
-                && contest.getParticipationMode(this.tdoc) !== 'team'
-                && !homeworkManagerBeforePersonalStart(this.user, this.tdoc, this.tsdoc)
-            ) {
-                const formalEnd = formalEndOf(this.tdoc);
-                const durationHours = typeof this.tdoc.duration === 'number' && Number.isFinite(this.tdoc.duration) && this.tdoc.duration > 0
-                    ? this.tdoc.duration
-                    : null;
-                const startedAt = this.tsdoc?.startAt instanceof Date && !Number.isNaN(this.tsdoc.startAt.getTime())
-                    ? this.tsdoc.startAt
-                    : null;
-                const baseDeadline = startedAt && durationHours
-                    ? computeBaseRoundDeadline({ contestEndAt: formalEnd, startedAt, personalLimitMs: Math.round(durationHours * 3_600_000) })
-                    : formalEnd;
-                const overrideDeadline = (this.tsdoc as { effectiveDeadlineAt?: unknown } | null)?.effectiveDeadlineAt;
-                const effectiveDeadline = effectiveRoundDeadline(
-                    baseDeadline,
-                    overrideDeadline instanceof Date && !Number.isNaN(overrideDeadline.getTime()) ? overrideDeadline : null,
-                );
-                await examControlModel().assertParticipantCanWrite(domainId, submissionScope.recordContestId, this.user._id, {
-                    roundState: 'open',
-                    now: postNow,
-                    effectiveDeadline,
-                    ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
-                });
-            }
+                && homeworkManagerBeforePersonalStart(this.user, this.tdoc, this.tsdoc),
+            );
             const recordId = await record.add(
                 domainId,
                 this.pdoc.docId,
@@ -3575,6 +3588,7 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
                           sourceContestId: this.virtualAttempt?.sourceContestId,
                           vigilSessionKey: (global as any).Hydro?.model?.vigilguard?.clientSessionKeyFromSession?.(this.session),
                           ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
+                          ...(bypassLegacyControlCheck ? { bypassLegacyControlCheck: true } : {}),
                       },
             );
             if (submissionScope.postContestPractice) {
@@ -3785,6 +3799,8 @@ export class ProblemManageHandler extends ProblemDetailHandler {
 export class ProblemEditHandler extends ProblemManageHandler {
     async get() {
         const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
+        const { responsePdoc, preservedPrivateNodeIds } = await maskProblemKnowledgeNodesForActor(this.pdoc, this.user);
+        this.response.body.pdoc = responsePdoc;
         this.response.body.problemAuthoringCapabilities = capabilities;
         const canEditVirtualAttribution =
             typeof problem.canEditProblemVirtualAttribution === 'function'
@@ -3848,6 +3864,14 @@ export class ProblemEditHandler extends ProblemManageHandler {
                     ? listCreatablePidNamespaces(this.pdoc.domainId, this.user).then((namespaces) => namespaces.map(pidNamespaceClientOption))
                     : Promise.resolve([]),
             ]);
+            const maskedReviewPreview = managedReviewPreview && preservedPrivateNodeIds.length
+                ? {
+                      ...managedReviewPreview,
+                      selectedMindmapNodeIds: managedReviewPreview.selectedMindmapNodeIds.filter(
+                          (nodeId) => !preservedPrivateNodeIds.includes(nodeId),
+                      ),
+                  }
+                : managedReviewPreview;
             Object.assign(this.response.body, {
                 canAssignManagedTraining,
                 canCorrectManagedPidNamespace,
@@ -3855,7 +3879,12 @@ export class ProblemEditHandler extends ProblemManageHandler {
                     ? {
                           programmingMindmapOptions,
                           knowledgeMaps,
-                          programmingTagState: await programmingTagEditorState(this.pdoc, knowledgeMaps, programmingMindmapOptions),
+                          programmingTagState: await programmingTagEditorState(
+                              responsePdoc,
+                              knowledgeMaps,
+                              programmingMindmapOptions,
+                              preservedPrivateNodeIds.length > 0,
+                          ),
                       }
                     : {}),
                 ...(this.pdoc.authoringMode === 'managed'
@@ -3865,7 +3894,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                           managedTrainingPlacements,
                           ...(pidNamespaces.length ? { pidNamespaces } : {}),
                           ...(capabilities.canEditTags ? { managedMindmapOptions: programmingMindmapOptions } : {}),
-                          ...(managedReviewPreview ? { managedReviewPreview } : {}),
+                          ...(maskedReviewPreview ? { managedReviewPreview: maskedReviewPreview } : {}),
                           ...(pendingContributionFacts
                               ? {
                                     managedPendingContributions: pendingContributionFacts.rowsByDocId[this.pdoc.docId] || [],
@@ -3884,7 +3913,12 @@ export class ProblemEditHandler extends ProblemManageHandler {
             Object.assign(this.response.body, {
                 knowledgeMaps,
                 programmingMindmapOptions: knowledgeMindmapOptions,
-                programmingTagState: await programmingTagEditorState(this.pdoc, knowledgeMaps, knowledgeMindmapOptions),
+                programmingTagState: await programmingTagEditorState(
+                    responsePdoc,
+                    knowledgeMaps,
+                    knowledgeMindmapOptions,
+                    preservedPrivateNodeIds.length > 0,
+                ),
             });
         }
         // Dedicated structured kinds keep their dedicated editor template even
@@ -4264,6 +4298,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                         knowledgeMapId: this.pdoc.knowledgeMapId,
                         field: 'knowledgeNodeIds',
                         actor: this.user,
+                        preserveUnauthorizedPrivateFrom: resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${domainId}/${this.pdoc.docId}`),
                     });
                 } catch (error) {
                     logger.warn(
@@ -4327,6 +4362,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                         requireMap: true,
                         requirePublicMap: true,
                         actor: this.user,
+                        preserveUnauthorizedPrivateFrom: resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${domainId}/${this.pdoc.docId}`),
                     });
                 } catch (error) {
                     logger.warn(
@@ -4673,7 +4709,11 @@ export class ProblemProgrammingTagPreviewHandler extends ProblemManageHandler {
                 preview.addedTags,
                 preview.removedTags,
             );
-            this.response.body = { ok: true, preview: programmingTagPreviewResponse(preview), structureRevision: live.structureRevision };
+            this.response.body = {
+                ok: true,
+                preview: await programmingTagPreviewResponse(preview, this.user),
+                structureRevision: live.structureRevision,
+            };
         } catch (error) {
             logProgrammingTagNormalizationRejected(this.pdoc, this.user._id, 'preview', knowledgeNodeIds, error);
             throw error;
@@ -4714,6 +4754,10 @@ export class ProblemProgrammingTagApplyHandler extends ProblemManageHandler {
                 selectedNodeIds: knowledgeNodeIds,
                 previewFingerprint,
             });
+            const rawAppliedIds = result.preview.selectedNodeIds.map(String);
+            const appliedPartition = rawAppliedIds.length
+                ? await partitionKnowledgeNodeIdsForActor(result.preview.knowledgeMapId, rawAppliedIds, this.user)
+                : null;
             this.response.body = {
                 ok: true,
                 pid: result.pdoc.pid || result.pdoc.docId,
@@ -4723,7 +4767,7 @@ export class ProblemProgrammingTagApplyHandler extends ProblemManageHandler {
                     knowledgeMapId: String(result.preview.knowledgeMapId),
                     knowledgeMapTitle: result.preview.knowledgeMapTitle,
                     sourceTags: result.preview.sourceTags,
-                    selectedNodeIds: result.preview.selectedNodeIds.map(String),
+                    selectedNodeIds: appliedPartition?.visibleNodeIds ?? rawAppliedIds,
                 },
             };
         } catch (error) {

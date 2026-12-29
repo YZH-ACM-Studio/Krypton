@@ -466,6 +466,29 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
             async recordExamParticipantEntry() {
                 return undefined;
             },
+            async getParticipantControl() {
+                return {
+                    firstEnteredAt: null,
+                    paused: false,
+                    pausedAt: null,
+                    pausedBy: null,
+                    controlVersion: 0,
+                    networkWait: { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null },
+                    roundFeedbackFacts: {},
+                };
+            },
+            computeEffectiveNetworkWait(control: any) {
+                return control?.networkWait ?? { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null };
+            },
+            async hasActiveExtendedRoundForUser() {
+                return false;
+            },
+            async latchContestFeedbackBeforeSettingsChange() {
+                return undefined;
+            },
+            async latchContestFeedbackAfterSettingsChange() {
+                return undefined;
+            },
         };
     }
     if (parent?.filename.endsWith('/lib/issued-workspace.ts') && request === './issued-paper') {

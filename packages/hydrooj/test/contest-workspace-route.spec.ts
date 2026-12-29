@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { after, before, beforeEach, describe, it, type TestContext } from 'node:test';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
-import { createDraftConfig, parseLang, SET_EXPERIENCE_DEFAULTS, STATUS, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
+import { contestBufferEndAt, createDraftConfig, parseLang, SET_EXPERIENCE_DEFAULTS, STATUS, type OfficialAnswer, type SetConfig } from '@hydrooj/common';
 import { requirePublishedForStudent, storedSetConfigOrNull } from '../src/lib/set-publication';
 import { participantKey, withSetParticipantBoundary } from '../src/lib/set-participant-boundary';
 import type { RoundDoc } from '../src/model/set-round';
@@ -87,6 +87,7 @@ interface ContestDoc {
     allowSubmitByKind: boolean;
     privateFiles: unknown[];
     entryMode?: string;
+    postExamBufferMinutes?: number;
     participationMode?: string;
     keepScoreboardHidden?: boolean;
     examShowVerdict?: boolean;
@@ -235,6 +236,9 @@ const paperPath = requireFromTest.resolve('../src/handler/paper.ts');
 const visibilityPath = requireFromTest.resolve('../src/lib/container-visibility.ts');
 const setProblemAccessPath = requireFromTest.resolve('../src/lib/set-problem-access.ts');
 const isolatedHelpers = new Set([
+    '../src/lib/contest-correction.ts',
+    '../src/lib/set-permissions.ts',
+    '../src/lib/set-round-score-visible.ts',
     '../src/lib/set-student-state.ts',
     '../src/lib/set-publish-facts.ts',
     '../src/lib/set-participation-access.ts',
@@ -854,6 +858,25 @@ let participantControlOverride: Record<string, unknown> | null = null;
 const examControlStub = {
     async assertParticipantCanOpenRound() { return undefined; },
     async assertParticipantCanWrite() { return undefined; },
+    async hasActiveExtendedRoundForUser() { return false; },
+    async resolveContestAfterDeadlineState(_domainId: string, _tid: ObjectId, now = new Date(), preloadedTdoc?: ContestDoc) {
+        const endAt = preloadedTdoc?.endAt instanceof Date ? preloadedTdoc.endAt : now;
+        const bufferEndAt = contestBufferEndAt(endAt, {
+            entryMode: preloadedTdoc?.entryMode === 'client_required' ? 'client_required' : 'open',
+            postExamBufferMinutes: preloadedTdoc?.postExamBufferMinutes,
+        });
+        return {
+            open: now.getTime() >= bufferEndAt.getTime(),
+            bufferEndAt,
+            blockingCount: 0,
+            latestBlockingDeadline: null,
+        };
+    },
+    async latchContestFeedbackBeforeSettingsChange() { return undefined; },
+    async latchContestFeedbackAfterSettingsChange() { return undefined; },
+    computeEffectiveNetworkWait(control: any) {
+        return control?.networkWait ?? { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null };
+    },
     async getParticipantControl() {
         return {
             firstEnteredAt: null,
@@ -1051,6 +1074,7 @@ const paperRoutes: Record<string, new () => object> = {};
 const paperRoutePaths: Record<string, string> = {};
 let paperReady: Promise<void> = Promise.resolve();
 try {
+    for (const helperPath of isolatedHelpers) delete requireFromTest.cache[helperPath];
     delete requireFromTest.cache[contestPath];
     delete requireFromTest.cache[paperPath];
     contestModule = requireFromTest(contestPath) as ContestModule;

@@ -148,6 +148,9 @@ function parseMidExamAppendBody(raw: unknown): {
         return { pid, ...(points === undefined ? {} : { points }), ...(hintOverride === undefined ? {} : { hintOverride }) };
     });
     const batchId = typeof raw.batchId === 'string' && raw.batchId.trim() ? raw.batchId.trim() : undefined;
+    if (raw.confirmFingerprint !== undefined && raw.confirmFingerprint !== null && typeof raw.confirmFingerprint !== 'string') {
+        throw new ValidationError('confirmFingerprint', null, localizedErrorText`确认指纹格式无效，请重新预览后再试。`);
+    }
     const confirmFingerprint = typeof raw.confirmFingerprint === 'string' && raw.confirmFingerprint.trim()
         ? raw.confirmFingerprint.trim() : undefined;
     return { expectedRevision, items, ...(batchId ? { batchId } : {}), ...(confirmFingerprint ? { confirmFingerprint } : {}) };
@@ -195,6 +198,13 @@ class TeachMidExamAppendHandler extends Handler {
         const parsed = parseMidExamAppendBody(this.request.body);
         if (!parsed.batchId) {
             throw new ValidationError('batchId', null, localizedErrorText`追加批次编号无效，请刷新页面后重试。`);
+        }
+        if (!parsed.confirmFingerprint) {
+            const { midExamAppendBatches } = require('../model/set-round') as typeof import('../model/set-round');
+            const existingBatch = await midExamAppendBatches.findOne({ domainId, tid: id, batchId: parsed.batchId });
+            if (!existingBatch) {
+                throw new ValidationError('confirmFingerprint', null, localizedErrorText`请先预览追加影响并确认后再提交。`);
+            }
         }
         const nextPids = [...(doc.pids ?? []), ...parsed.items.map((item) => item.pid)];
         const { assertProblemBankSelection } = require('../model/problem-access') as typeof import('../model/problem-access');

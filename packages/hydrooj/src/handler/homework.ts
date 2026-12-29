@@ -49,7 +49,6 @@ import {
     loadStudentExamControlProjection,
     parseOptionalExpectedControlVersion,
     setWorkspaceState,
-    type SetWorkspaceWithControl,
     type StudentExamControlProjection,
 } from '../lib/set-student-state';
 import { setWorkspaceResponse } from '../lib/set-workspace-response';
@@ -99,43 +98,6 @@ import {
 import { ContestCodeHandler, ContestFileDownloadHandler, ContestScoreboardHandler } from './contest';
 
 const logger = new Logger('homework');
-
-async function loadControlProjection(
-    input: Parameters<typeof loadStudentExamControlProjection>[0],
-): Promise<StudentExamControlProjection | null> {
-    return typeof loadStudentExamControlProjection === 'function' ? loadStudentExamControlProjection(input) : null;
-}
-
-function withExamControl(
-    workspace: SetWorkspace,
-    examControl: StudentExamControlProjection | null,
-): SetWorkspaceWithControl {
-    return typeof attachExamControlToWorkspace === 'function'
-        ? attachExamControlToWorkspace(workspace, examControl)
-        : (examControl ? { ...workspace, examControl } : workspace);
-}
-
-function parseControlVersion(body: unknown, query?: unknown): number | undefined {
-    if (typeof parseOptionalExpectedControlVersion === 'function') {
-        return parseOptionalExpectedControlVersion(body, query);
-    }
-    const read = (source: unknown): unknown => (
-        source && typeof source === 'object' && !Array.isArray(source)
-            ? (source as Record<string, unknown>).expectedControlVersion
-            : undefined
-    );
-    const raw = read(body) ?? read(query);
-    if (raw === undefined || raw === null || raw === '') return undefined;
-    const parsed = typeof raw === 'number'
-        ? raw
-        : typeof raw === 'string' && /^\d+$/.test(raw.trim())
-            ? Number(raw.trim())
-            : Number.NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        throw new ValidationError('expectedControlVersion', null, localizedErrorText`控制版本号无效。`);
-    }
-    return parsed;
-}
 
 const HOMEWORK_KIND_LABEL: Readonly<Record<ProblemKind, string>> = Object.freeze({
     true_false: '判断题',
@@ -846,7 +808,7 @@ async function attachHomeworkWorkspace(
         : null;
     const examControl = preview || activeCollaborator
         ? null
-        : preloadedExamControl ?? official?.examControl ?? await loadControlProjection({
+        : preloadedExamControl ?? official?.examControl ?? await loadStudentExamControlProjection({
             tdoc: handler.tdoc,
             uid: handler.user._id,
             now,
@@ -932,7 +894,7 @@ async function attachHomeworkWorkspace(
         urls: { ...homeworkWorkspaceUrls(handler, handler.user._id, preview, canAttend, timed),
             practice: await setPracticeLink(handler, handler.tdoc, !preview) },
     });
-    handler.response.body.workspace = withExamControl(builtWorkspace, examControl);
+    handler.response.body.workspace = attachExamControlToWorkspace(builtWorkspace, examControl);
     handler.response.body.workspaceProblems = workspaceProblems;
     handler.response.body.langRange = homeworkLangRange();
     if (configured) {
@@ -1043,7 +1005,7 @@ class HomeworkDetailHandler extends Handler {
         const isActiveCollaborator = !canManage
             && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc);
         const hwExamControl = !canManage && !isActiveCollaborator
-            ? await loadControlProjection({
+            ? await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,
                 now: hwNow,
@@ -1053,6 +1015,7 @@ class HomeworkDetailHandler extends Handler {
             })
             : null;
         if (hwExamControl?.obscurePaper) {
+            this.response.body.tdoc = { ...this.response.body.tdoc, pids: [] };
             Object.assign(this.response.body, { pdict: {}, psdict: {}, rdict: {} });
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {}, hwExamControl);
             return;
@@ -1129,7 +1092,7 @@ class HomeworkDetailHandler extends Handler {
         const tsdoc = await contest.getStatus(authoritativeDomainId, this.tdoc.docId, this.user._id);
         const examControlModel = require('../model/exam-control') as typeof import('../model/exam-control');
         await examControlModel.assertParticipantCanOpenRound(authoritativeDomainId, this.tdoc.docId, this.user._id, {
-            expectedControlVersion: parseControlVersion(this.request.body, this.request.query),
+            expectedControlVersion: parseOptionalExpectedControlVersion(this.request.body, this.request.query),
             resumingExistingOpenRound: tsdoc?.startAt instanceof Date,
         });
         if (!tsdoc?.attend) await contest.attend(authoritativeDomainId, this.tdoc.docId, this.user._id);
@@ -1533,7 +1496,10 @@ class HomeworkEditHandler extends Handler {
                 || tdoc.pids.join(' ') !== pids.join(' ');
             const statusRecalcToken = needsRecalc ? randomstring(24) : null;
             const hints = setConfig ? undefined : await planFormHintOverrides(problem, tdoc, pids, 'homework');
-            await contest.edit(authoritativeDomainId, tid, {
+            const editNow = new Date();
+            const examControlModel = require('../model/exam-control') as typeof import('../model/exam-control');
+            await examControlModel.latchContestFeedbackBeforeSettingsChange(authoritativeDomainId, tid, tdoc, editNow);
+            const savedHomework = await contest.edit(authoritativeDomainId, tid, {
                 title,
                 content,
                 beginAt: beginAt.toDate(),
@@ -1552,6 +1518,9 @@ class HomeworkEditHandler extends Handler {
                 hidden,
                 ...participantScope,
             }, !setConfig && homeworkShowObjectiveVerdict === true ? { unset: { homeworkShowObjectiveVerdict: '' } } : {});
+            if (savedHomework) {
+                await examControlModel.latchContestFeedbackAfterSettingsChange(authoritativeDomainId, tid, savedHomework, editNow);
+            }
             if (statusRecalcToken) {
                 await contest.recalcStatus(authoritativeDomainId, tdoc.docId);
                 if (!setConfig) {

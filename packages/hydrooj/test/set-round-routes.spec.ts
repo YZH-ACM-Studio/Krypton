@@ -81,8 +81,47 @@ Module._load = function load(request: string, parent: NodeModule, main: boolean)
     if (request === '../model/homework-access') return { assertHomeworkAccess: async () => { if (!homeworkAllowed) throw new Error('homework denied'); } };
     if (request === './container-visibility') return { decideContainerVisibility: async () => { if (!visible) throw new Error('hidden'); } };
     if (request === './course-exam-gate') return { assertCourseExamWatchGate: async () => { if (!watched) throw new Error('video incomplete'); } };
+    if (request === '../model/exam-control') {
+        return {
+            resolveContestAfterDeadlineState: async (_d: string, _t: ObjectId, _now: Date, doc: { endAt: Date }) => ({
+                open: false,
+                bufferEndAt: doc.endAt,
+                blockingCount: 1,
+                latestBlockingDeadline: null,
+            }),
+            hasActiveExtendedRoundForUser: async () => false,
+            getParticipantControl: async () => ({
+                firstEnteredAt: null,
+                paused: false,
+                pausedAt: null,
+                pausedBy: null,
+                controlVersion: 0,
+                networkWait: { waiting: false, reason: 'none', obscurePaper: false },
+                vigilSync: null,
+                roundFeedbackFacts: {},
+            }),
+            computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false }),
+        };
+    }
     if (request === '../lib/set-student-state') {
-        return { loadSetStudentState: async () => ({ round, answers: [] }), setAnswerResponse: () => ({ drafts: [] }) };
+        const parseOne = (source: unknown): number | undefined => {
+            if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+            const raw = (source as Record<string, unknown>).expectedControlVersion;
+            if (raw === undefined || raw === null || raw === '') return undefined;
+            const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+            if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error('expectedControlVersion invalid');
+            return parsed;
+        };
+        return {
+            loadSetStudentState: async () => ({ round, answers: [] }),
+            setAnswerResponse: () => ({ drafts: [] }),
+            parseOptionalExpectedControlVersion: (body: unknown, query?: unknown) => {
+                const a = parseOne(body);
+                const b = parseOne(query);
+                if (a !== undefined && b !== undefined && a !== b) throw new Error('expectedControlVersion mismatch');
+                return a ?? b;
+            },
+        };
     }
     if (request === '../lib/vigil-integration-attendance') {
         return { confirmVigilContestAttendance: async () => { calls.push('client-attend'); } };

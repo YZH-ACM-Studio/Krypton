@@ -586,6 +586,27 @@ function laneStub(request: string): unknown {
         };
     }
     if (isMod(request, 'model/set-round')) return formal.model;
+    if (isMod(request, 'model/exam-control')) {
+        return {
+            async resolveContestAfterDeadlineState(
+                _domainId: string,
+                _tid: ObjectId,
+                now = new Date(),
+                preloadedTdoc?: { endAt?: Date },
+            ) {
+                const endAt = preloadedTdoc?.endAt instanceof Date ? preloadedTdoc.endAt : now;
+                return {
+                    open: now.getTime() >= endAt.getTime(),
+                    bufferEndAt: endAt,
+                    blockingCount: 0,
+                    latestBlockingDeadline: null,
+                };
+            },
+            async hasActiveExtendedRoundForUser() {
+                return false;
+            },
+        };
+    }
     if (isMod(request, 'model/contest-team')) {
         return {
             async getTeamByMember(_domain: string, tid: ObjectId, uid: number) {

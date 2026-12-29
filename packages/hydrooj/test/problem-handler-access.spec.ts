@@ -9,7 +9,7 @@ import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
 import { expect } from 'chai';
 import { ObjectId } from 'mongodb';
 import { localizeError, localizeErrorParameter, localizedErrorText, param as realParam, Types as realTypes } from '@hydrooj/framework';
-import { beforeEach, describe, it } from 'node:test';
+import { after as afterAll, before as beforeAll, beforeEach, describe, it } from 'node:test';
 import type { TokenDoc } from '../src/interface';
 import { selectPracticeIssueTargets, type PracticeIssueIdentity } from '../src/lib/practice-issue-targets';
 import { getParticipationMode } from '../src/model/contest-participation';
@@ -620,6 +620,19 @@ const managedAuthoringStub = {
         ambiguousTags: [],
         unknownTags: tags.filter((tag) => !['PAT乙级', '二分'].includes(tag)),
     }),
+    partitionKnowledgeNodeIdsForActor: async (
+        _knowledgeMapId: unknown,
+        nodeIds: Array<string | ObjectId>,
+        actor?: { _id?: number; hasPriv?: (...privs: number[]) => boolean } | null,
+    ) => {
+        const ids = (nodeIds || []).map(String);
+        const canSeePrivate = actor?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM) === true || actor?._id === 7;
+        if (canSeePrivate) return { visibleNodeIds: ids, preservedPrivateNodeIds: [] };
+        return {
+            visibleNodeIds: ids.filter((id) => !id.startsWith('private-')),
+            preservedPrivateNodeIds: ids.filter((id) => id.startsWith('private-')),
+        };
+    },
     materializeKnowledgeMindmapTags: async (
         nodeIds: string[],
         options: {
@@ -628,17 +641,21 @@ const managedAuthoringStub = {
             requireMap?: boolean;
             actor?: { _id?: number; hasPriv?: (...privs: number[]) => boolean } | null;
             filterUnauthorizedPrivate?: boolean;
+            preserveUnauthorizedPrivateFrom?: Array<string | ObjectId>;
         } = {},
     ) => {
         calls.knowledgeMaterializations.push([...nodeIds]);
         if (options.requireMap && options.knowledgeMapId !== knowledgeMapId) throw new GenericError('knowledge map required');
-        if (options.required && !nodeIds.length) throw new GenericError('knowledge node required');
-        if (nodeIds.includes('stale-node')) throw new GenericError('stale knowledge node');
         const canSeePrivate = options.actor?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM) === true || options.actor?._id === 7;
+        const preservedPrivate = !canSeePrivate && Array.isArray(options.preserveUnauthorizedPrivateFrom)
+            ? options.preserveUnauthorizedPrivateFrom.map(String).filter((id) => id.startsWith('private-'))
+            : [];
+        if (options.required && !nodeIds.length && !preservedPrivate.length) throw new GenericError('knowledge node required');
+        if (nodeIds.includes('stale-node')) throw new GenericError('stale knowledge node');
         const visibleIds =
             options.filterUnauthorizedPrivate && !canSeePrivate
                 ? nodeIds.filter((nodeId) => !nodeId.startsWith('private-'))
-                : [...nodeIds];
+                : [...new Set([...nodeIds, ...preservedPrivate])];
         return {
             mapId: knowledgeMapId,
             mapTitle: knowledgeMapTitle,
@@ -1010,6 +1027,35 @@ try {
 } finally {
     Module._load = originalLoad;
 }
+
+const examControlPath = require.resolve('../src/model/exam-control.ts');
+let previousExamControlModule: NodeModule | undefined;
+beforeAll(() => {
+    previousExamControlModule = require.cache[examControlPath];
+    require.cache[examControlPath] = {
+        id: examControlPath,
+        filename: examControlPath,
+        loaded: true,
+        exports: {
+            __esModule: true,
+            async assertParticipantCanWrite() { return undefined; },
+            async hasActiveExtendedRoundForUser() { return false; },
+            async resolveContestAfterDeadlineState(_domainId: string, _tid: unknown, now = new Date(), preloadedTdoc?: { endAt?: Date }) {
+                const endAt = preloadedTdoc?.endAt instanceof Date ? preloadedTdoc.endAt : now;
+                return { open: now.getTime() >= endAt.getTime(), bufferEndAt: endAt, blockingCount: 0, latestBlockingDeadline: null };
+            },
+            async getParticipantControl() { return null; },
+            computeEffectiveNetworkWait() {
+                return { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null };
+            },
+            async recordExamParticipantEntry() { return undefined; },
+        },
+    } as unknown as NodeModule;
+});
+afterAll(() => {
+    if (previousExamControlModule) require.cache[examControlPath] = previousExamControlModule;
+    else delete require.cache[examControlPath];
+});
 
 const {
     ProblemApi,

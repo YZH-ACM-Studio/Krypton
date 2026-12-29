@@ -237,12 +237,32 @@ export async function syncMidExamBatchesForParticipantInside(
     const appliedSet = new Set(latest.appliedBatchIds ?? []);
     const skippedSet = new Set(latest.skippedAppendBatchIds ?? []);
 
+    const config = storedSetConfigOrNull(tdoc);
+    const effectiveDeadline = config && tdoc.endAt instanceof Date
+        ? roundEffectiveEnd(config.settings, tdoc.endAt, latest)
+        : null;
+
     for (const batch of batches) {
         if (appliedSet.has(batch.batchId)) continue;
+        const closeReason = latest.state === 'closed' ? resolveRoundCloseReason(latest.closeReason) : null;
+        const canSupplementClosed = latest.state === 'closed'
+            && !latest.legacy?.scoreLocked
+            && closeReason === 'student_hand_in'
+            && (effectiveDeadline === null || now.getTime() < effectiveDeadline.getTime());
+        const skipClosedNonSupplementable = latest.state === 'closed' && !canSupplementClosed;
+
         if (skippedSet.has(batch.batchId)) {
-            if (latest.legacy?.scoreLocked) skippedLocked++;
-            else if (latest.state === 'closed' && resolveRoundCloseReason(latest.closeReason) === 'admin_force_hand_in') skippedForced++;
-            continue;
+            if (latest.legacy?.scoreLocked) {
+                skippedLocked++;
+                continue;
+            }
+            if (skipClosedNonSupplementable) {
+                if (closeReason === 'admin_force_hand_in') skippedForced++;
+                continue;
+            }
+            // Round was previously skipped while closed (e.g. timeout), then reopened via reopen_timeout_round:
+            // proceed to sync this batch onto the now-active round and drop it from skippedAppendBatchIds.
+            skippedSet.delete(batch.batchId);
         }
         if (latest.legacy?.scoreLocked) {
             skippedLocked++;
@@ -255,8 +275,8 @@ export async function syncMidExamBatchesForParticipantInside(
             latest.skippedAppendBatchIds = nextSkipped;
             continue;
         }
-        if (latest.state === 'closed' && resolveRoundCloseReason(latest.closeReason) === 'admin_force_hand_in') {
-            skippedForced++;
+        if (skipClosedNonSupplementable) {
+            if (closeReason === 'admin_force_hand_in') skippedForced++;
             skippedSet.add(batch.batchId);
             const nextSkipped = [...skippedSet];
             await rounds.updateOne(
@@ -283,17 +303,12 @@ export async function syncMidExamBatchesForParticipantInside(
                 Object.assign(nextIssuedStatements, captured);
             }
         }
-        const config = storedSetConfigOrNull(tdoc);
-        const effectiveDeadline = config && tdoc.endAt instanceof Date
-            ? roundEffectiveEnd(config.settings, tdoc.endAt, latest)
-            : null;
-        const asSupplement = latest.state === 'closed'
-            && resolveRoundCloseReason(latest.closeReason) === 'student_hand_in'
-            && (effectiveDeadline === null || now.getTime() < effectiveDeadline.getTime());
+        const asSupplement = canSupplementClosed;
         const nextSupplementPids = asSupplement
             ? [...new Set([...(latest.supplementPids ?? []), ...addPids])]
             : latest.supplementPids;
         const nextApplied = [...appliedSet, batch.batchId];
+        const nextSkipped = [...skippedSet];
         const nextHistory = [
             ...(latest.appendHistory ?? []),
             {
@@ -314,11 +329,15 @@ export async function syncMidExamBatchesForParticipantInside(
                     ...(nextIssuedStatements ? { issuedStatements: nextIssuedStatements } : {}),
                     ...(asSupplement ? { supplementPids: nextSupplementPids } : {}),
                     appliedBatchIds: nextApplied,
+                    ...(nextSkipped.length ? { skippedAppendBatchIds: nextSkipped } : {}),
                     paperVersion: batch.paperVersion,
                     appendHistory: nextHistory,
                     scoreDirty: true,
                     statusDirty: true,
                 },
+                ...(nextSkipped.length === 0 && latest.skippedAppendBatchIds?.length
+                    ? { $unset: { skippedAppendBatchIds: '' } }
+                    : {}),
             },
         );
         if (updated.matchedCount !== 1) continue;
@@ -328,6 +347,8 @@ export async function syncMidExamBatchesForParticipantInside(
         if (nextIssuedStatements) latest.issuedStatements = nextIssuedStatements;
         if (asSupplement) latest.supplementPids = nextSupplementPids;
         latest.appliedBatchIds = nextApplied;
+        if (nextSkipped.length) latest.skippedAppendBatchIds = nextSkipped;
+        else delete latest.skippedAppendBatchIds;
         latest.paperVersion = batch.paperVersion;
         latest.appendHistory = nextHistory;
         latest.scoreDirty = true;
@@ -393,6 +414,32 @@ export function scoringRoundPapers(domainId: string, tid: ObjectId, ids: ObjectI
 
 export async function listRounds(domainId: string, tid: ObjectId | ObjectId[], key: string): Promise<RoundDoc[]> {
     return rounds.find({ domainId, tid: Array.isArray(tid) ? { $in: tid } : tid, participantKey: key }).sort({ roundNo: 1 }).toArray();
+}
+
+const CONTROL_STATUS_ROUND_PROJECTION = {
+    _id: 1,
+    roundNo: 1,
+    state: 1,
+    startedAt: 1,
+    closedAt: 1,
+    baseDeadlineAt: 1,
+    effectiveDeadlineAt: 1,
+    closeReason: 1,
+    supplementPids: 1,
+    paperVersion: 1,
+    appliedBatchIds: 1,
+    'appendHistory.order': 1,
+    'legacy.scoreLocked': 1,
+    passed: 1,
+    judgePending: 1,
+} as const;
+
+/** Minimal read-only round query for the high-frequency student control-status poll path (CORE-09). */
+export async function listRoundsForControlStatus(domainId: string, tid: ObjectId, key: string): Promise<RoundDoc[]> {
+    return rounds.find(
+        { domainId, tid, participantKey: key },
+        { projection: CONTROL_STATUS_ROUND_PROJECTION },
+    ).sort({ roundNo: 1 }).toArray();
 }
 
 /** Count a formal save or code submission even while its judge result is pending. */
@@ -511,7 +558,7 @@ async function settleInside(domainId: string, tid: ObjectId, key: string, settin
                     statusDirty: true,
                     ...(latchedFeedback ? { feedbackOpenedFacts: latchedFeedback } : {}),
                 },
-                $unset: { openSlot: '' },
+                $unset: { openSlot: '', supplementPids: '' },
             });
         if (result.matchedCount !== 1) deny('set_round_conflict');
         round.state = 'closed';
@@ -520,6 +567,7 @@ async function settleInside(domainId: string, tid: ObjectId, key: string, settin
         if (latchedFeedback) round.feedbackOpenedFacts = latchedFeedback;
         round.statusDirty = true;
         delete round.openSlot;
+        delete round.supplementPids;
         changed = true;
         logger.info('problem set round expired domain=%s tid=%s key=%s round=%d', domainId, tid.toHexString(), key, round.roundNo);
     }
@@ -951,7 +999,7 @@ export async function handInRound(
                     statusDirty: true,
                     ...(latchedFeedback ? { feedbackOpenedFacts: latchedFeedback } : {}),
                 },
-                $unset: { openSlot: '' },
+                $unset: { openSlot: '', supplementPids: '' },
             });
         if (updated.matchedCount !== 1) deny('set_round_conflict');
         logger.info('problem set round closed domain=%s tid=%s round=%s reason=%s',

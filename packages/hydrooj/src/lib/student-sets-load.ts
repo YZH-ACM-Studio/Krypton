@@ -1,6 +1,6 @@
 import { escapeRegExp } from 'lodash';
 import { type Filter, ObjectId } from 'mongodb';
-import { readStoredSetConfig, roundPersonalEnd, selectRound, type SetConfig } from '@hydrooj/common';
+import { formalSetEnd, readStoredSetConfig, roundEffectiveEnd, selectRound, type SetConfig } from '@hydrooj/common';
 import { ValidationError } from '../error';
 import type { Tdoc } from '../interface';
 import {
@@ -165,9 +165,18 @@ function publishedSetClause(): Filter<Tdoc> {
 }
 
 async function endedResult(tdoc: Tdoc, config: SetConfig, rounds: RoundDoc[], permissionsFor: SetPermissionReader, now: Date): Promise<EndedRow['result']> {
-    // The deadline closes an attempt even if the student has not revisited the workspace.
-    const closed = rounds.map((round) => round.state === 'closed' ? round : {
-        ...round, state: 'closed' as const, closedAt: roundPersonalEnd(config.settings, tdoc.endAt, round.startedAt),
+    // The deadline closes an attempt even if the student has not revisited the workspace,
+    // while an active personal extension past endAt remains open until its effective deadline.
+    const formalEnd = formalSetEnd(config.settings.late, tdoc.endAt);
+    const closed = rounds.map((round) => {
+        if (round.state === 'closed') return round;
+        const effectiveDeadline = roundEffectiveEnd(config.settings, formalEnd, round);
+        if (now.getTime() < effectiveDeadline.getTime()) return round;
+        return {
+            ...round,
+            state: 'closed' as const,
+            closedAt: effectiveDeadline,
+        };
     });
     const chosen = selectRound(config.settings, closed);
     if (!chosen) return { kind: 'absent' };

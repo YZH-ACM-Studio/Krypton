@@ -838,3 +838,34 @@ it('persists explicit closeReason on timeout, student hand-in, and admin force h
     await model.handInRound(r3, config.settings, futureBegin, futureEnd, { closeReason: 'admin_force_hand_in', bypassControlChecks: true });
     assert.equal(coll('contest.rounds').docs.find((d) => same(d._id, r3._id))?.closeReason, 'admin_force_hand_in');
 });
+
+it('CORE-03: handInRound closing open round and settleInside timeout settlement both unset stale supplementPids', async () => {
+    const futureBegin = new Date(Date.now() + 60_000);
+    const futureEnd = new Date(futureBegin.getTime() + 3_600_000);
+    contestDoc.beginAt = futureBegin;
+    contestDoc.endAt = futureEnd;
+
+    // 1) Open round with stale supplementPids closed via handInRound
+    const rOpenHandIn = round(1, 'open');
+    rOpenHandIn.startedAt = futureBegin;
+    coll('contest.rounds').docs[0].supplementPids = [99];
+    await model.handInRound(rOpenHandIn, config.settings, new Date(futureBegin.getTime() + 60_000), futureEnd, {
+        closeReason: 'student_hand_in',
+        bypassControlChecks: true,
+    });
+    const afterHandIn = coll('contest.rounds').docs.find((d) => same(d._id, rOpenHandIn._id));
+    assert.equal(afterHandIn?.state, 'closed');
+    assert.equal(afterHandIn?.closeReason, 'student_hand_in');
+    assert.equal(afterHandIn?.supplementPids, undefined);
+
+    // 2) Open round with stale supplementPids closed via settleInside natural timeout
+    const rOpenTimeout = round(2, 'open');
+    rOpenTimeout.startedAt = futureBegin;
+    const rawTimeoutDoc = coll('contest.rounds').docs.find((d) => same(d._id, rOpenTimeout._id))!;
+    rawTimeoutDoc.supplementPids = [99];
+    await model.settleParticipant(domainId, tid, 1, { now: futureEnd });
+    const afterTimeout = coll('contest.rounds').docs.find((d) => same(d._id, rOpenTimeout._id));
+    assert.equal(afterTimeout?.state, 'closed');
+    assert.equal(afterTimeout?.closeReason, 'timeout');
+    assert.equal(afterTimeout?.supplementPids, undefined);
+});

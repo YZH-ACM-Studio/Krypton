@@ -272,7 +272,13 @@ describe('F17 RW contest edit boundary & N+1 batching', () => {
                 return { getParticipationMode: () => 'individual', isTeamBatchFinalizationPending: () => false };
             }
             if (request === '../lib/set-participation-access') return { assertSetParticipation: async () => ({ hasClient: false }) };
-            if (request === '../lib/set-student-state') return { loadSetStudentState: async () => ({}), setAnswerResponse: () => ({}) };
+            if (request === '../lib/set-student-state') {
+                return {
+                    loadSetStudentState: async () => ({}),
+                    setAnswerResponse: () => ({}),
+                    parseOptionalExpectedControlVersion: () => undefined,
+                };
+            }
             if (request === '../lib/vigil-integration-attendance') return { confirmVigilContestAttendance: async () => {} };
             if (request === '../service/server') return { Handler: FakeHandler };
             return originalLoad.call(this, request, parent, main);

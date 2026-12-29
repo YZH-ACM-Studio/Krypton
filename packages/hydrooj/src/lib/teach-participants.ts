@@ -315,7 +315,7 @@ function compareGroups(left: { id: string; name: string }, right: { id: string; 
 }
 
 interface StatusCursorLike {
-    project?: (fields: Record<string, 0 | 1>) => StatusCursorLike;
+    project?: (fields: Record<string, unknown>) => StatusCursorLike;
     limit?: (count: number) => StatusCursorLike;
     toArray: () => Promise<unknown[]>;
 }
@@ -624,7 +624,7 @@ export interface TeachExamRosterDeps {
     ) => Promise<Array<Pick<import('../model/contest-team').ContestTeamDoc, 'teamId' | 'name' | 'captainUid' | 'memberUids' | 'active'>>>;
 }
 
-const EXAM_ROSTER_STATUS_PROJECTION = {
+const EXAM_ROSTER_STATUS_PROJECTION_NO_JOURNAL = {
     uid: 1,
     attend: 1,
     startAt: 1,
@@ -632,7 +632,30 @@ const EXAM_ROSTER_STATUS_PROJECTION = {
     examAttemptsUsed: 1,
     closeReason: 1,
     effectiveDeadlineAt: 1,
+} as const;
+
+const EXAM_ROSTER_STATUS_PROJECTION_PROGRESS = {
+    ...EXAM_ROSTER_STATUS_PROJECTION_NO_JOURNAL,
+    journal: { $slice: 1 },
+} as const;
+
+const EXAM_ROSTER_STATUS_PROJECTION = {
+    ...EXAM_ROSTER_STATUS_PROJECTION_NO_JOURNAL,
     journal: 1,
+} as const;
+
+const EXAM_ROSTER_ROUND_PROJECTION = {
+    _id: 1,
+    participantKey: 1,
+    roundNo: 1,
+    state: 1,
+    startedAt: 1,
+    closedAt: 1,
+    baseDeadlineAt: 1,
+    effectiveDeadlineAt: 1,
+    closeReason: 1,
+    supplementPids: 1,
+    legacy: 1,
 } as const;
 
 const PROBLEM_FILTER_STATUS_PROJECTION = {
@@ -818,12 +841,18 @@ function compareExamRosterItems(left: TeachExamRosterItem, right: TeachExamRoste
 
 async function loadContestRoundsDefault(domainId: string, tid: ObjectId): Promise<import('../model/set-round').RoundDoc[]> {
     const db = (require('../service/db') as { default: import('../service/db').MongoService }).default;
-    return db.collection<import('../model/set-round').RoundDoc>('contest.rounds').find({ domainId, tid }).toArray();
+    let cursor = db.collection<import('../model/set-round').RoundDoc>('contest.rounds').find({ domainId, tid }) as unknown as StatusCursorLike;
+    if (typeof cursor.project === 'function') cursor = cursor.project({ ...EXAM_ROSTER_ROUND_PROJECTION });
+    return cursor.toArray() as Promise<import('../model/set-round').RoundDoc[]>;
 }
 
-async function loadLegacyRosterStatusRows(domainId: string, tid: ObjectId): Promise<Map<number, Record<string, unknown>>> {
+async function loadLegacyRosterStatusRows(domainId: string, tid: ObjectId, isExam: boolean): Promise<Map<number, Record<string, unknown>>> {
     let cursor = document.getMultiStatus(domainId, document.TYPE_CONTEST, { docId: tid, uid: { $gt: 1 } }) as unknown as StatusCursorLike;
-    if (typeof cursor.project === 'function') cursor = cursor.project({ ...EXAM_ROSTER_STATUS_PROJECTION });
+    if (typeof cursor.project === 'function') {
+        cursor = cursor.project(
+            isExam ? { ...EXAM_ROSTER_STATUS_PROJECTION_NO_JOURNAL } : { ...EXAM_ROSTER_STATUS_PROJECTION_PROGRESS },
+        );
+    }
     const rows: unknown = await cursor.toArray();
     if (!Array.isArray(rows)) invalidParticipants();
     const map = new Map<number, Record<string, unknown>>();
@@ -1084,13 +1113,24 @@ export async function loadTeachExamRoster(
     }
 
     const listProblemStatuses = deps.listContestStatusRows ?? loadProblemFilterStatusRowsDefault;
-    const [seatRoster, controls, roundDocs, legacyStatuses, problemStatusRows] = await Promise.all([
+    const reuseProblemStatusForLegacy = !config && Boolean(problemFilter) && !deps.listContestStatusRows;
+    const [seatRoster, controls, roundDocs, loadedLegacyStatuses, problemStatusRows] = await Promise.all([
         resolveSeatRoster(domainId, id),
         listControls(domainId, id),
         config ? listRounds(domainId, id) : Promise.resolve([]),
-        config ? Promise.resolve(new Map<number, Record<string, unknown>>()) : loadLegacyRosterStatusRows(domainId, id),
+        config || reuseProblemStatusForLegacy
+            ? Promise.resolve(new Map<number, Record<string, unknown>>())
+            : loadLegacyRosterStatusRows(domainId, id, tdoc.rule === 'exam'),
         problemFilter ? listProblemStatuses(domainId, id, config !== null) : Promise.resolve([] as Record<string, unknown>[]),
     ]);
+    const legacyStatuses = loadedLegacyStatuses;
+    if (reuseProblemStatusForLegacy) {
+        for (const row of problemStatusRows) {
+            if (!isRecord(row)) continue;
+            if (typeof row.uid !== 'number' || !Number.isSafeInteger(row.uid) || row.uid <= 1) continue;
+            legacyStatuses.set(row.uid, row);
+        }
+    }
 
     let problemDetailUnavailable: TeachExamRosterDetailUnavailable | null = null;
     const matchedAcceptedUids = new Set<number>();
@@ -1225,6 +1265,7 @@ export async function loadTeachExamRoster(
         }
     }
 
+    const { computeEffectiveNetworkWait } = require('../model/exam-control') as typeof import('../model/exam-control');
     const allItems: TeachExamRosterItem[] = allUids.map((uid) => {
         const ctrl = controls.get(uid) ?? defaultRosterControl();
         const seatEntry = seatByUid.get(uid) ?? null;
@@ -1339,6 +1380,7 @@ export async function loadTeachExamRoster(
         }
 
         const stage = deriveRosterStage(entryStage, closeReason);
+        const effectiveWait = computeEffectiveNetworkWait(ctrl, effectiveDeadline, now);
         return {
             uid,
             uname,
@@ -1362,10 +1404,10 @@ export async function loadTeachExamRoster(
             pausedAt: ctrl.pausedAt ? ctrl.pausedAt.toISOString() : null,
             controlVersion: ctrl.controlVersion,
             networkWait: {
-                waiting: ctrl.networkWait.waiting === true,
-                reason: ctrl.networkWait.reason ?? 'none',
-                obscurePaper: ctrl.networkWait.obscurePaper === true,
-                oldEndpointReleasePending: ctrl.networkWait.oldEndpointReleasePending === true,
+                waiting: effectiveWait.waiting === true,
+                reason: effectiveWait.reason ?? 'none',
+                obscurePaper: effectiveWait.obscurePaper === true,
+                oldEndpointReleasePending: effectiveWait.oldEndpointReleasePending === true,
             },
             roundNo,
             roundState,

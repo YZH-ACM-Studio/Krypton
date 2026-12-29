@@ -562,7 +562,42 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     }
     if (parent?.filename === homeworkPath) {
         if (request === '../model/oplog') return { add: async () => undefined };
-        if (request === '../lib/set-student-state') return { loadSetStudentState: async () => null, setWorkspaceState: () => ({}) };
+        if (request === '../model/exam-control') {
+            return {
+                async latchContestFeedbackBeforeSettingsChange() { return undefined; },
+                async latchContestFeedbackAfterSettingsChange() { return undefined; },
+                async recordExamParticipantEntry() { return undefined; },
+                async assertParticipantCanOpenRound() { return undefined; },
+                async assertParticipantCanWrite() { return undefined; },
+                async hasActiveExtendedRoundForUser() { return false; },
+                async resolveContestAfterDeadlineState(_d: string, _t: ObjectId, now = new Date()) {
+                    return { open: false, bufferEndAt: now, blockingCount: 0, latestBlockingDeadline: null };
+                },
+                async getParticipantControl() {
+                    return {
+                        firstEnteredAt: null,
+                        paused: false,
+                        pausedAt: null,
+                        pausedBy: null,
+                        controlVersion: 0,
+                        networkWait: { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null },
+                        roundFeedbackFacts: {},
+                    };
+                },
+                computeEffectiveNetworkWait(control: any) {
+                    return control?.networkWait ?? { waiting: false, reason: 'none', obscurePaper: false, confirmedLockUntil: null };
+                },
+            };
+        }
+        if (request === '../lib/set-student-state') {
+            return {
+                loadSetStudentState: async () => null,
+                setWorkspaceState: () => ({}),
+                loadStudentExamControlProjection: async () => null,
+                attachExamControlToWorkspace: (ws: unknown, ec: unknown) => (ec ? { ...(ws as object), examControl: ec } : ws),
+                parseOptionalExpectedControlVersion: () => undefined,
+            };
+        }
         const stub = homeworkLoadStub(request);
         if (stub) return stub;
     }

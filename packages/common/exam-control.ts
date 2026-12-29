@@ -402,15 +402,17 @@ export interface ReduceDeadlineInput {
     targetDeadline: Date;
     /** 服务端确认生效时刻 now。 */
     now: Date;
-    /** 轮次状态；若传入且不是 open 则拒绝调减。 */
+    /** 轮次状态；若传入且不是 open 则拒绝调减（活跃补答轮次需显式声明 hasActiveSupplement）。 */
     roundState?: 'open' | 'closed';
+    /** 是否处于活跃补答窗口（已主动交卷、有待补答新题且未过截止）。 */
+    hasActiveSupplement?: boolean;
 }
 
 export type ReduceDeadlineValidation =
     | { ok: true; deadline: Date }
     | { ok: false; code: ExamControlErrorCode; message: string };
 
-/** Q22 / §3.2: 调减必须满足本轮仍在进行且 D0 <= target < D 且 target > now。 */
+/** Q22 / §3.2: 调减必须满足本轮仍在进行（或处于活跃补答窗口）且 D0 <= target < D 且 target > now。 */
 export function validateReducedDeadline(input: ReduceDeadlineInput): ReduceDeadlineValidation {
     const base = assertValidDate(input.baseDeadline);
     const current = assertValidDate(input.currentDeadline);
@@ -420,7 +422,10 @@ export function validateReducedDeadline(input: ReduceDeadlineInput): ReduceDeadl
     if (current.getTime() < base.getTime()) {
         throw new TypeError('exam_control_time_invalid');
     }
-    if ((input.roundState !== undefined && input.roundState !== 'open') || now.getTime() >= current.getTime()) {
+    const roundActive = input.roundState === undefined
+        || input.roundState === 'open'
+        || (input.roundState === 'closed' && input.hasActiveSupplement === true);
+    if (!roundActive || now.getTime() >= current.getTime()) {
         return failResult('exam_control_round_not_open');
     }
     if (target.getTime() < base.getTime()) {

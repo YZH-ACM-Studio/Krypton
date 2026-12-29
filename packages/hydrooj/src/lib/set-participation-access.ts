@@ -1,4 +1,4 @@
-import { readStoredSetConfig } from '@hydrooj/common';
+import { formalSetEnd, readStoredSetConfig } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import type { ObjectId } from 'mongodb';
 import { ContestClientFinishedError, ContestNotFoundError, localizedErrorText, PermissionError, ValidationError } from '../error';
@@ -65,7 +65,21 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
         }
         throw new ValidationError('round', null, localizedErrorText`请使用验题预览，管理者不能在预览中创建正式作答。`);
     }
-    if (!writing && !staffOrCollaborator && !allowClientOnlyView && Date.now() >= tdoc.endAt.getTime() && !allowsPostContestView(tdoc)) {
+    const now = new Date();
+    const formalEnd = tdoc.endAt instanceof Date && !Number.isNaN(tdoc.endAt.getTime())
+        ? formalSetEnd(config.settings.late, tdoc.endAt)
+        : null;
+    const beforeFormalEnd = formalEnd !== null && now.getTime() < formalEnd.getTime();
+    let activeExtendedPromise: Promise<boolean> | undefined;
+    const hasActiveExtended = () => {
+        if (activeExtendedPromise === undefined) {
+            const { hasActiveExtendedRoundForUser } = require('../model/exam-control') as typeof import('../model/exam-control');
+            activeExtendedPromise = hasActiveExtendedRoundForUser(tdoc, uid, now);
+        }
+        return activeExtendedPromise;
+    };
+    const inActiveWindow = async () => beforeFormalEnd || await hasActiveExtended();
+    if (!writing && !staffOrCollaborator && !allowClientOnlyView && !allowsPostContestView(tdoc) && !(await inActiveWindow())) {
         throw new ContestNotFoundError(domainId, tdoc.docId);
     }
     await decideContainerVisibility(domainId, tdoc, handler.user);
@@ -73,7 +87,7 @@ export async function assertSetParticipation(handler: Pick<Handler, 'domain' | '
     const status = await contest.getStatus(domainId, tdoc.docId, uid);
     const guard = (global.Hydro.model as unknown as { vigilguard?: ClientGate }).vigilguard;
     const sessionKey = guard?.clientSessionKeyFromSession(handler.session) ?? '';
-    const needsClient = !staffOrCollaborator && contest.isClientRequired(tdoc) && (writing || Date.now() < tdoc.endAt.getTime());
+    const needsClient = !staffOrCollaborator && contest.isClientRequired(tdoc) && (writing || await inActiveWindow());
     const hasClient = !!sessionKey && !!guard
         && await guard.isValidClientSessionForContest(sessionKey, domainId, tdoc.docId, uid);
     const perm = config.purpose === 'homework' ? PERM.PERM_ATTEND_HOMEWORK : PERM.PERM_ATTEND_CONTEST;

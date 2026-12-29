@@ -62,6 +62,7 @@ import {
 import {
     examJournalEntryFromRecord,
     examJournalFloorFilter,
+    examPaperPersonalEnd,
     examStatusAcceptsJournalRid,
     isExamJournalPendingStatus,
     mergeExamJournalEntry,
@@ -154,14 +155,23 @@ export function isOngoing(tdoc: Tdoc, tsdoc?: any) {
         return tdoc.beginAt <= now && now < tdoc.endAt;
     }
     if (tsdoc && homeworkStartRequired(tdoc, tsdoc)) return false;
+    if (tdoc.rule === 'exam' && tsdoc) {
+        const formalDoc = tdoc.legacyDeadline ? { ...tdoc, endAt: formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt) } : tdoc;
+        return tdoc.beginAt <= now && now < examPaperPersonalEnd(formalDoc, tsdoc);
+    }
     if (tsdoc && tdoc.duration && tsdoc.startAt <= new Date(Date.now() - Math.floor(tdoc.duration * Time.hour))) return false;
     return tdoc.beginAt <= now && now < tdoc.endAt;
 }
 
 export function isDone(tdoc: Tdoc, tsdoc?: any) {
+    const now = new Date();
     const config = storedSetConfigOrNull(tdoc);
-    if (config) return tdoc.endAt <= new Date();
-    if (tdoc.endAt <= new Date()) return true;
+    if (config) return tdoc.endAt <= now;
+    if (tdoc.rule === 'exam' && tsdoc) {
+        const formalDoc = tdoc.legacyDeadline ? { ...tdoc, endAt: formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt) } : tdoc;
+        return examPaperPersonalEnd(formalDoc, tsdoc) <= now;
+    }
+    if (tdoc.endAt <= now) return true;
     if (tsdoc && tdoc.duration && tsdoc.startAt <= new Date(Date.now() - Math.floor(tdoc.duration * Time.hour))) return true;
     return false;
 }

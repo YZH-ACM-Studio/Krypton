@@ -167,6 +167,27 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
         const records = [{ pid: 2, status: 1 }];
 
         const mod = loadIsolated<typeof import('../src/lib/set-student-state')>('../src/lib/set-student-state.ts', (request, parent) => {
+            if (request === '../model/exam-control') {
+                return {
+                    getParticipantControl: async () => ({
+                        firstEnteredAt: null,
+                        paused: false,
+                        pausedAt: null,
+                        pausedBy: null,
+                        controlVersion: 0,
+                        networkWait: { waiting: false, reason: 'none', obscurePaper: false },
+                        vigilSync: null,
+                        roundFeedbackFacts: {},
+                    }),
+                    computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false }),
+                    resolveContestAfterDeadlineState: async (_d: string, _tid: ObjectId, _now: Date, doc: Tdoc) => ({
+                        open: false,
+                        bufferEndAt: doc.endAt,
+                        blockingCount: 1,
+                        latestBlockingDeadline: null,
+                    }),
+                };
+            }
             if (!parent?.filename?.endsWith('/set-student-state.ts')) return undefined;
             if (request === '../model/set-round') {
                 return {
@@ -261,39 +282,75 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
             judgeResult: { q1: 'correct' },
         }];
 
-        // 1) Save/reload mode: skips RecordModel scan and ProblemModel.getList completely.
-        const saveState = await mod.loadSetStudentState(tdoc, 7, null, new Date(), { includeJournalAndResult: false });
-        expect(problemMultiCalls.length).to.equal(1);
-        expect(problemMultiCalls[0].projection).to.deep.equal(['docId', 'problemKind', 'config']);
-        expect(problemGetListCalls.length).to.equal(0);
-        expect(recordFindCalls.length).to.equal(0);
-        expect(mod.setAnswerResponse(saveState)).to.deep.equal({
-            roundId: rounds[0]._id.toHexString(),
-            roundNo: 1,
-            closedAt: null,
-            drafts: [{ pid: 1, answers: { q1: 'A' }, submittedAnswers: { q1: 'A' }, version: 3 }],
-        });
+        const examControlResolved = requireFromTest.resolve('../src/model/exam-control.ts');
+        const prevExamControlCache = Module._cache[examControlResolved];
+        const prevExamControlReqCache = requireFromTest.cache[examControlResolved];
+        const examControlStubMod = {
+            id: examControlResolved,
+            filename: examControlResolved,
+            loaded: true,
+            exports: {
+                getParticipantControl: async () => ({
+                    firstEnteredAt: null,
+                    paused: false,
+                    pausedAt: null,
+                    pausedBy: null,
+                    controlVersion: 0,
+                    networkWait: { waiting: false, reason: 'none', obscurePaper: false },
+                    vigilSync: null,
+                    roundFeedbackFacts: {},
+                }),
+                computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false }),
+                resolveContestAfterDeadlineState: async (_d: string, _tid: ObjectId, _now: Date, doc: Tdoc) => ({
+                    open: false,
+                    bufferEndAt: doc.endAt,
+                    blockingCount: 1,
+                    latestBlockingDeadline: null,
+                }),
+            },
+        } as unknown as NodeModule;
+        Module._cache[examControlResolved] = examControlStubMod;
+        requireFromTest.cache[examControlResolved] = examControlStubMod;
+        try {
+            // 1) Save/reload mode: skips RecordModel scan and ProblemModel.getList completely.
+            const saveState = await mod.loadSetStudentState(tdoc, 7, null, new Date(), { includeJournalAndResult: false });
+            expect(problemMultiCalls.length).to.equal(1);
+            expect(problemMultiCalls[0].projection).to.deep.equal(['docId', 'problemKind', 'config']);
+            expect(problemGetListCalls.length).to.equal(0);
+            expect(recordFindCalls.length).to.equal(0);
+            expect(mod.setAnswerResponse(saveState)).to.deep.equal({
+                roundId: rounds[0]._id.toHexString(),
+                roundNo: 1,
+                closedAt: null,
+                drafts: [{ pid: 1, answers: { q1: 'A' }, submittedAnswers: { q1: 'A' }, version: 3 }],
+            });
 
-        // 2) Workspace mode with setPoints & released grades: still skips ProblemModel.getList!
-        tdoc.setConfig.settings.feedback.gradesReleased = true;
-        problemMultiCalls.length = 0;
-        problemGetListCalls.length = 0;
-        recordFindCalls.length = 0;
-        const workspaceWithPoints = await mod.loadSetStudentState(tdoc, 7);
-        expect(problemMultiCalls.length).to.equal(1);
-        expect(problemGetListCalls.length).to.equal(0);
-        expect(recordFindCalls.length).to.equal(1);
-        expect(workspaceWithPoints.officialResult).to.deep.equal({ score: 40, maxPoints: 100, accepted: 0, showScore: true });
+            // 2) Workspace mode with setPoints & released grades: still skips ProblemModel.getList!
+            tdoc.setConfig.settings.feedback.gradesReleased = true;
+            problemMultiCalls.length = 0;
+            problemGetListCalls.length = 0;
+            recordFindCalls.length = 0;
+            const workspaceWithPoints = await mod.loadSetStudentState(tdoc, 7);
+            expect(problemMultiCalls.length).to.equal(1);
+            expect(problemGetListCalls.length).to.equal(0);
+            expect(recordFindCalls.length).to.equal(1);
+            expect(workspaceWithPoints.officialResult).to.deep.equal({ score: 40, maxPoints: 100, accepted: 0, showScore: true });
 
-        // 3) Workspace mode WITHOUT setPoints & without round.maxPoints: lazily calls ProblemModel.getList.
-        delete tdoc.setPoints;
-        problemMultiCalls.length = 0;
-        problemGetListCalls.length = 0;
-        const workspaceWithoutPoints = await mod.loadSetStudentState(tdoc, 7);
-        expect(problemMultiCalls.length).to.equal(1);
-        expect(problemGetListCalls.length).to.equal(1);
-        expect(problemGetListCalls[0].pids).to.deep.equal(pids);
-        expect(workspaceWithoutPoints.officialResult.maxPoints).to.equal(100 + 49 * 20);
+            // 3) Workspace mode WITHOUT setPoints & without round.maxPoints: lazily calls ProblemModel.getList.
+            delete tdoc.setPoints;
+            problemMultiCalls.length = 0;
+            problemGetListCalls.length = 0;
+            const workspaceWithoutPoints = await mod.loadSetStudentState(tdoc, 7);
+            expect(problemMultiCalls.length).to.equal(1);
+            expect(problemGetListCalls.length).to.equal(1);
+            expect(problemGetListCalls[0].pids).to.deep.equal(pids);
+            expect(workspaceWithoutPoints.officialResult.maxPoints).to.equal(100 + 49 * 20);
+        } finally {
+            if (prevExamControlCache) Module._cache[examControlResolved] = prevExamControlCache;
+            else delete Module._cache[examControlResolved];
+            if (prevExamControlReqCache) requireFromTest.cache[examControlResolved] = prevExamControlReqCache;
+            else delete requireFromTest.cache[examControlResolved];
+        }
     });
 
     it('passes includeJournalAndResult: false from SetRoundSaveHandler and SetRoundAnswersHandler', async () => {
@@ -323,6 +380,17 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
         }
 
         const mod = loadIsolated<typeof import('../src/handler/set-answer')>('../src/handler/set-answer.ts', (request, parent) => {
+            if (request === '../model/exam-control') {
+                return {
+                    resolveContestAfterDeadlineState: async () => ({
+                        open: false,
+                        bufferEndAt: tdoc.endAt,
+                        blockingCount: 1,
+                        latestBlockingDeadline: null,
+                    }),
+                    hasActiveExtendedRoundForUser: async () => false,
+                };
+            }
             if (!parent?.filename?.endsWith('/handler/set-answer.ts')) return undefined;
             if (request === '../service/server') return { Handler: FakeHandler };
             if (request === '../model/contest') {
@@ -349,6 +417,7 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
             }
             if (request === '../lib/set-student-state') {
                 return {
+                    parseOptionalExpectedControlVersion: () => undefined,
                     loadSetStudentState: async (_t: unknown, _u: unknown, _team: unknown, _now: unknown, opts: unknown) => {
                         seenOptions.push(opts);
                         return {
@@ -366,18 +435,44 @@ describe('PERF-125: loadSetStudentState lazy rawMax and optional journal/result 
         const routes = new Map<string, new () => FakeHandler & { post?: () => Promise<void>; get?: () => Promise<void> }>();
         await mod.apply({ Route: (name, _path, Cls) => routes.set(name, Cls as never) });
 
-        const SaveCls = routes.get('set_round_save_paper')!;
-        const saveHandler = new SaveCls();
-        saveHandler.request = {
-            params: { tid: tid.toHexString() },
-            body: { roundId: roundId.toHexString(), kind: 'single', operationId: 'op-save-1', items: [{ pid: 1, body: { q1: 'A' }, baseVersion: 1 }] },
-        };
-        await saveHandler.post!();
+        const examControlResolved = requireFromTest.resolve('../src/model/exam-control.ts');
+        const prevExamControlCache = Module._cache[examControlResolved];
+        const prevExamControlReqCache = requireFromTest.cache[examControlResolved];
+        const examControlStubMod = {
+            id: examControlResolved,
+            filename: examControlResolved,
+            loaded: true,
+            exports: {
+                resolveContestAfterDeadlineState: async () => ({
+                    open: false,
+                    bufferEndAt: tdoc.endAt,
+                    blockingCount: 1,
+                    latestBlockingDeadline: null,
+                }),
+                hasActiveExtendedRoundForUser: async () => false,
+            },
+        } as unknown as NodeModule;
+        Module._cache[examControlResolved] = examControlStubMod;
+        requireFromTest.cache[examControlResolved] = examControlStubMod;
+        try {
+            const SaveCls = routes.get('set_round_save_paper')!;
+            const saveHandler = new SaveCls();
+            saveHandler.request = {
+                params: { tid: tid.toHexString() },
+                body: { roundId: roundId.toHexString(), kind: 'single', operationId: 'op-save-1', items: [{ pid: 1, body: { q1: 'A' }, baseVersion: 1 }] },
+            };
+            await saveHandler.post!();
 
-        const AnswersCls = routes.get('set_round_answers_paper')!;
-        const answersHandler = new AnswersCls();
-        answersHandler.request = { params: { tid: tid.toHexString() }, body: {} };
-        await answersHandler.get!();
+            const AnswersCls = routes.get('set_round_answers_paper')!;
+            const answersHandler = new AnswersCls();
+            answersHandler.request = { params: { tid: tid.toHexString() }, body: {} };
+            await answersHandler.get!();
+        } finally {
+            if (prevExamControlCache) Module._cache[examControlResolved] = prevExamControlCache;
+            else delete Module._cache[examControlResolved];
+            if (prevExamControlReqCache) requireFromTest.cache[examControlResolved] = prevExamControlReqCache;
+            else delete requireFromTest.cache[examControlResolved];
+        }
 
         expect(seenOptions).to.have.lengthOf(2);
         expect(seenOptions[0]).to.include({ includeJournalAndResult: false, latchAfterDeadline: false });

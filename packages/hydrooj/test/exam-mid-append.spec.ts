@@ -226,6 +226,7 @@ stub('../src/model/teach-collaborator.ts', {
         return row ? clone(row) : null;
     },
     isActiveCollaborator: async (_d: string, _dt: number, _id: ObjectId, uid: number) => Boolean(collaborators.get(uid)?.active),
+    invalidateVigilLockoutCacheForUsers: () => {},
 });
 stub('../src/model/problem.ts', {
     __esModule: true,
@@ -630,6 +631,9 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
         await openStudentRound(31, atMin(2));
 
         // 1) Simulate crash AFTER contest.edit updated tdoc & batch doc, BEFORE syncing rounds
+        const crashPreview = await paperEditLib.previewMidExamAppend({
+            domainId, tdoc: contestDoc as any, expectedRevision: 1, items: [{ pid: 99, points: 10 }], now: atMin(10),
+        });
         await assert.rejects(
             paperEditLib.applyMidExamAppend({
                 domainId,
@@ -638,6 +642,7 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
                 batchId: 'batch-crash-1',
                 expectedRevision: 1,
                 items: [{ pid: 99, points: 10 }],
+                confirmFingerprint: crashPreview.fingerprint,
                 now: atMin(10),
                 beforeSyncHook: async () => {
                     throw new Error('simulated_mid_sync_crash');
@@ -715,6 +720,9 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
         );
 
         // 3) Concurrent openOrResumeRound vs applyMidExamAppend -> student 32 gets pid 100 EXACTLY ONCE
+        const concurrentPreview = await paperEditLib.previewMidExamAppend({
+            domainId, tdoc: contestDoc as any, expectedRevision: 2, items: [{ pid: 100, points: 5 }], now: atMin(13),
+        });
         const [r32Initial, batch2] = await Promise.all([
             openStudentRound(32, atMin(13)),
             paperEditLib.applyMidExamAppend({
@@ -724,6 +732,7 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
                 batchId: 'batch-concurrent-2',
                 expectedRevision: 2,
                 items: [{ pid: 100, points: 5 }],
+                confirmFingerprint: concurrentPreview.fingerprint,
                 now: atMin(13),
             }),
         ]);
@@ -760,6 +769,9 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
         const drawn41 = [...r41Before.paperPids];
 
         // Append fixed programming problem 99 (10 pts) — kind 'programming' is NOT in draw.quotas!
+        const quotaPreview = await paperEditLib.previewMidExamAppend({
+            domainId, tdoc: contestDoc as any, expectedRevision: 1, items: [{ pid: 99, points: 10 }], now: atMin(10),
+        });
         const res = await paperEditLib.applyMidExamAppend({
             domainId,
             tid,
@@ -767,6 +779,7 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
             batchId: 'batch-quota-1',
             expectedRevision: 1,
             items: [{ pid: 99, points: 10 }],
+            confirmFingerprint: quotaPreview.fingerprint,
             now: atMin(10),
         });
         assert.equal(res.ok, true);
@@ -897,9 +910,12 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
         );
 
         // Append fixed problem 99 (10 pts) -> pool unchanged, r51 gets [2, 1, 99], new student 52 gets [2, drawnFromPool, 99]
+        const poolPreview = await paperEditLib.previewMidExamAppend({
+            domainId, tdoc: contestDoc as any, expectedRevision: 1, items: [{ pid: 99, points: 10 }], now: atMin(10),
+        });
         const resPool = await paperEditLib.applyMidExamAppend({
             domainId, tid, actorUid: 100, batchId: 'batch-pool-1', expectedRevision: 1,
-            items: [{ pid: 99, points: 10 }], now: atMin(10),
+            items: [{ pid: 99, points: 10 }], confirmFingerprint: poolPreview.fingerprint, now: atMin(10),
         });
         assert.equal(resPool.ok, true);
         assert.deepEqual(contestDoc.setConfig.settings.draw.pools, [
@@ -1021,6 +1037,9 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
 
         // --- Window A: crash on batch #1 right after insertOne(batchDoc), before contest.edit ---
         // At this point contestDoc.midExamAppendCount is STILL undefined!
+        const winAPreview = await paperEditLib.previewMidExamAppend({
+            domainId, tdoc: contestDoc as any, expectedRevision: 1, items: [{ pid: 99, points: 10 }], now: atMin(5),
+        });
         await assert.rejects(
             paperEditLib.applyMidExamAppend({
                 domainId,
@@ -1029,6 +1048,7 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
                 batchId: 'batch-win-a',
                 expectedRevision: 1,
                 items: [{ pid: 99, points: 10 }],
+                confirmFingerprint: winAPreview.fingerprint,
                 now: atMin(5),
                 beforeContestEditHook: async () => {
                     throw new Error('simulated_crash_before_contest_edit');
@@ -1082,6 +1102,9 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
         assert.deepEqual((await setRoundModel.listRounds(domainId, tid, 'u:61'))[0].paperPids, [1, 2, 99]);
 
         // --- Window B: crash right after contest.edit succeeds, before contestUpdated=true is written ---
+        const winBPreview = await paperEditLib.previewMidExamAppend({
+            domainId, tdoc: contestDoc as any, expectedRevision: 2, items: [{ pid: 100, points: 5 }], now: atMin(10),
+        });
         await assert.rejects(
             paperEditLib.applyMidExamAppend({
                 domainId,
@@ -1090,6 +1113,7 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
                 batchId: 'batch-win-b',
                 expectedRevision: 2,
                 items: [{ pid: 100, points: 5 }],
+                confirmFingerprint: winBPreview.fingerprint,
                 now: atMin(10),
                 persistVisibility: async (_tdoc, _pids, persist) => persist({ autoHidePendingPids: [100] }),
                 afterContestEditHook: async () => {
@@ -1195,5 +1219,192 @@ describe('ADD.1 mid-exam fixed-problem append (Q32-Q34, A61-A65, X18)', () => {
             Module._load = originalLoad;
             delete require.cache[routePath];
         }
+    });
+
+    it('CORE-06(a)(b) + CORE-10 + CORE-13(#1) + CORE-16: preview/skip for expired closed rounds, bounded concurrency & finalRounds projection, mandatory confirmFingerprint on new batch, and no phantom answersPublished', async () => {
+        await linkActiveExamEvent('scheduled', 'krypton');
+        contestDoc.setConfig.settings.personalLimit = { hours: 0.2, requireFullWindow: false }; // 12 min
+        await coll('document').updateOne({ domainId, docType: 30, docId: tid }, { $set: clone(contestDoc) });
+
+        // Student A (71): handed in at 8m, personal deadline 14m (expired at 20m!)
+        const rA = await openStudentRound(71, atMin(2));
+        await setRoundModel.handInRound(rA, contestDoc.setConfig.settings, atMin(8), T_END, { closeReason: 'student_hand_in' });
+        // Student B (72): timed out at 14m (expired at 20m!)
+        await openStudentRound(72, atMin(2));
+        await setRoundModel.settleParticipantRounds(domainId, tid, 72, null, atMin(15));
+        // Student C (73): started at 15m -> still answering at 20m (deadline 27m)
+        await openStudentRound(73, atMin(15));
+        // Student D (74): started at 15m, handed in at 18m -> active supplementable at 20m (deadline 27m)
+        const rD = await openStudentRound(74, atMin(15));
+        await setRoundModel.handInRound(rD, contestDoc.setConfig.settings, atMin(18), T_END, { closeReason: 'student_hand_in' });
+        // Extra 10 answering students (80..89) to verify CORE-10 bounded concurrency (>1 and <=8)
+        for (let uid = 80; uid < 90; uid++) {
+            await openStudentRound(uid, atMin(15));
+        }
+
+        // CORE-16: phantom tdoc.answersPublished MUST NOT block preview/apply (only examFeedbackFacts.answersOpened does)
+        (contestDoc as Record<string, unknown>).answersPublished = true;
+        const preview = await paperEditLib.previewMidExamAppend({
+            domainId,
+            tdoc: contestDoc as any,
+            expectedRevision: 1,
+            items: [{ pid: 99, points: 10 }],
+            now: atMin(20),
+        });
+        // CORE-06(a): ONLY Student D (74) is closedSupplementable; expired A (71) and timed-out B (72) MUST NOT be counted!
+        assert.equal(preview.answeringCount, 11); // 73 + 80..89
+        assert.equal(preview.closedSupplementableCount, 1); // ONLY 74
+        assert.equal(preview.forcedSkippedCount, 0);
+
+        // CORE-13(#1): Service MUST reject missing / blank confirmFingerprint for a brand-new batchId
+        await assert.rejects(
+            paperEditLib.applyMidExamAppend({
+                domainId,
+                tid,
+                actorUid: 100,
+                batchId: 'batch-no-fp',
+                expectedRevision: 1,
+                items: [{ pid: 99, points: 10 }],
+                now: atMin(20),
+            }),
+            (err: { name?: string }) => err.name === 'ValidationError',
+        );
+        await assert.rejects(
+            paperEditLib.applyMidExamAppend({
+                domainId,
+                tid,
+                actorUid: 100,
+                batchId: 'batch-blank-fp',
+                expectedRevision: 1,
+                items: [{ pid: 99, points: 10 }],
+                confirmFingerprint: '   ',
+                now: atMin(20),
+            }),
+            (err: { name?: string }) => err.name === 'ValidationError',
+        );
+
+        // CORE-13(#1): HTTP TeachMidExamAppendHandler.post MUST reject omitted / empty confirmFingerprint on new batchId
+        const Module = require('node:module');
+        const originalLoad = Module._load;
+        const routePath = require.resolve('../src/handler/teach-workbench.ts');
+        const routes = new Map<string, any>();
+        Module._load = function patchedLoad(request: string, parent: NodeModule | undefined, isMain: boolean) {
+            if (parent?.filename === routePath) {
+                if (request === '../lib/teach-workbench') return { buildTeachComposePayload: async () => ({}), buildTeachWorkbenchPayload: async () => ({}) };
+                if (request === '../model/problem-access') return { assertProblemBankSelection: async () => undefined };
+                if (request === '../lib/container-problem-kinds') return { assertContainerProblemKinds: async () => undefined };
+                if (request === './contest') return { saveContestVisibility: async (_h: unknown, _t: unknown, _p: unknown, persist: (v: Record<string, unknown>) => Promise<ObjectId>) => persist({}) };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[routePath];
+            const routeMod = require(routePath) as { apply: (ctx: any) => Promise<void> };
+            await routeMod.apply({
+                Route: (name: string, _p: string, HandlerClass: unknown) => { routes.set(name, HandlerClass); },
+            });
+            const actor = makeActor(100, { ownerPerm: true });
+            const missingFpReq = new (routes.get('teach_mid_exam_append'))();
+            missingFpReq.domain = { _id: domainId };
+            missingFpReq.user = actor;
+            missingFpReq.request = {
+                body: { batchId: 'http-no-fp', expectedRevision: 1, items: [{ pid: 99, points: 10 }] },
+            };
+            missingFpReq.response = {};
+            await assert.rejects(
+                () => missingFpReq.post(domainId, 'exam', tid.toHexString()),
+                (err: { name?: string }) => err.name === 'ValidationError',
+            );
+        } finally {
+            Module._load = originalLoad;
+            delete require.cache[routePath];
+        }
+
+        // CORE-10: observe bounded concurrency and finalRounds projection during applyMidExamAppend
+        let inFlight = 0;
+        let peakInFlight = 0;
+        const setRoundCacheId = require.resolve('../src/model/set-round.ts');
+        const origSetRoundExports = require.cache[setRoundCacheId]!.exports;
+        const origSync = setRoundModel.settleAndSyncMidExamBatchForParticipant;
+        const roundsColl = coll('contest.rounds');
+        const origFind = roundsColl.find.bind(roundsColl);
+        const findCalls: Array<{ filter: Document; options?: { projection?: Document } }> = [];
+        roundsColl.find = ((filter: Document = {}, options?: { projection?: Document }) => {
+            findCalls.push({ filter, options });
+            return origFind(filter);
+        }) as typeof roundsColl.find;
+        require.cache[setRoundCacheId]!.exports = {
+            ...origSetRoundExports,
+            settleAndSyncMidExamBatchForParticipant: async (...args: Parameters<typeof origSync>) => {
+                inFlight += 1;
+                if (inFlight > peakInFlight) peakInFlight = inFlight;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                try {
+                    return await origSync(...args);
+                } finally {
+                    inFlight -= 1;
+                }
+            },
+        };
+        let applied: Awaited<ReturnType<typeof paperEditLib.applyMidExamAppend>>;
+        try {
+            applied = await paperEditLib.applyMidExamAppend({
+                domainId,
+                tid,
+                actorUid: 100,
+                batchId: 'batch-core-06-10',
+                expectedRevision: 1,
+                items: [{ pid: 99, points: 10 }],
+                confirmFingerprint: preview.fingerprint,
+                now: atMin(20),
+            });
+        } finally {
+            require.cache[setRoundCacheId]!.exports = origSetRoundExports;
+            roundsColl.find = origFind;
+        }
+        assert.equal(applied.ok, true);
+        if (!applied.ok) throw new Error('expected ok');
+        assert.ok(peakInFlight > 1, `expected bounded concurrent sync (>1), got ${peakInFlight}`);
+        assert.ok(peakInFlight <= 8, `expected bounded concurrency <= RECALC_CONCURRENCY (8), got ${peakInFlight}`);
+
+        // Verify finalRounds query used minimal projection
+        const finalFind = findCalls.find((call) => call.options?.projection && 'appliedBatchIds' in call.options.projection);
+        assert.ok(finalFind, 'expected finalRounds find() to pass minimal projection with appliedBatchIds');
+
+        // CORE-06(b): Expired A (71) and timed-out B (72) MUST NOT have pid 99 stuffed into paperPids, and must record skippedAppendBatchIds
+        const rAAfter = (await setRoundModel.listRounds(domainId, tid, 'u:71'))[0];
+        const rBAfter = (await setRoundModel.listRounds(domainId, tid, 'u:72'))[0];
+        const rDAfter = (await setRoundModel.listRounds(domainId, tid, 'u:74'))[0];
+        assert.deepEqual(rAAfter.paperPids, [1, 2]);
+        assert.deepEqual(rAAfter.skippedAppendBatchIds, ['batch-core-06-10']);
+        assert.deepEqual(rBAfter.paperPids, [1, 2]);
+        assert.deepEqual(rBAfter.skippedAppendBatchIds, ['batch-core-06-10']);
+        assert.deepEqual(rDAfter.paperPids, [1, 2, 99]);
+        assert.deepEqual(rDAfter.supplementPids, [99]);
+        assert.equal(applied.batch.affectedRoundCount, 12); // 73 + 74 + 80..89
+        assert.equal(applied.batch.supplementRoundCount, 1); // ONLY 74
+        assert.equal(applied.batch.skippedForcedCount, 0); // expired/timeout must NOT be miscounted as forced!
+
+        // CORE-06(b) reopen sync: when timed-out Student B (72) is later reopened via reopen_timeout_round,
+        // the previously skipped batch MUST sync onto B's reopened round!
+        const reopenB = await examControlModel.applyExamControlAction({
+            domainId,
+            tid,
+            actor: makeActor(100, { ownerPerm: true }),
+            targetUid: 72,
+            operationId: 'op-reopen-b-72',
+            action: 'reopen_timeout_round',
+            expectedControlVersion: 0,
+            expectedRoundNo: 1,
+            extendMinutes: 20,
+            now: atMin(21),
+        });
+        assert.equal(reopenB.ok, true);
+        const rBAfterReopen = (await setRoundModel.listRounds(domainId, tid, 'u:72'))[0];
+        assert.equal(rBAfterReopen.state, 'open');
+        assert.deepEqual(rBAfterReopen.paperPids, [1, 2, 99]);
+        assert.ok(rBAfterReopen.appliedBatchIds?.includes('batch-core-06-10'));
+        assert.equal(rBAfterReopen.skippedAppendBatchIds, undefined);
+        assert.equal(rBAfterReopen.supplementPids, undefined);
     });
 });

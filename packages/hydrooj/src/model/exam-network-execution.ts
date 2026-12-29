@@ -1,9 +1,4 @@
 import { createHash } from 'node:crypto';
-import {
-    NO_NETWORK_WAIT,
-    resolveNetworkWaitState,
-    type NetworkWaitState,
-} from '@hydrooj/common';
 import { LocalizedErrorText } from '@hydrooj/framework';
 import { Collection, ObjectId } from 'mongodb';
 import db from '../service/db';
@@ -733,81 +728,12 @@ type SingleMachineWindowCollection = Pick<
     'createIndex' | 'deleteMany' | 'find' | 'findOne' | 'findOneAndUpdate' | 'insertOne'
 >;
 
-export function deriveParticipantNetworkWaitFromWindow(input: {
-    networkLockActive: boolean;
-    switchPendingConfirmation?: boolean;
-    oldEndpointReleasePending?: boolean;
-    window: {
-        endpointId: string;
-        baseHardEndAt: Date;
-        desiredHardEndAt: Date;
-        confirmedLockUntil: Date | null;
-        executionStatus: VigilSingleMachineWindowExecutionStatus;
-        clientConfirmed: boolean;
-    } | null;
-    effectiveDeadline: Date | null;
-    now: Date;
-}): NetworkWaitState {
-    if (!input.networkLockActive) return { ...NO_NETWORK_WAIT };
-    const lastApplyFailed =
-        input.window?.executionStatus === 'failed' ||
-        input.window?.executionStatus === 'capability_not_supported';
-    if (input.switchPendingConfirmation) {
-        return resolveNetworkWaitState({
-            networkLockActive: true,
-            switchPendingConfirmation: true,
-            confirmedLockUntil: input.window?.confirmedLockUntil ?? null,
-            effectiveDeadline: input.effectiveDeadline,
-            now: input.now,
-            lastApplyFailed,
-            endpointId: input.window?.endpointId ?? null,
-            oldEndpointReleasePending: input.oldEndpointReleasePending,
-        });
-    }
-    if (!input.window || !input.effectiveDeadline) return { ...NO_NETWORK_WAIT };
-    // A13: Once the student's personal effective deadline has passed, the round has ended;
-    // never show network-wait obscuring or allow late receipts to reopen the round.
-    if (input.now.getTime() >= input.effectiveDeadline.getTime()) {
-        return {
-            waiting: false,
-            reason: 'none',
-            obscurePaper: false,
-            confirmedLockUntil: input.window.confirmedLockUntil
-                ? new Date(input.window.confirmedLockUntil.getTime())
-                : null,
-            endpointId: input.window.endpointId,
-            ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    if (input.window.confirmedLockUntil === null) {
-        if (!input.window.clientConfirmed) {
-            return {
-                waiting: true,
-                reason: lastApplyFailed ? 'lock_apply_failed' : 'extend_lock_expired_pending',
-                obscurePaper: true,
-                confirmedLockUntil: null,
-                endpointId: input.window.endpointId,
-                ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
-            };
-        }
-        return {
-            waiting: false,
-            reason: 'none',
-            obscurePaper: false,
-            confirmedLockUntil: null,
-            endpointId: input.window.endpointId,
-            ...(input.oldEndpointReleasePending ? { oldEndpointReleasePending: true } : {}),
-        };
-    }
-    return resolveNetworkWaitState({
-        networkLockActive: true,
-        confirmedLockUntil: input.window.confirmedLockUntil,
-        effectiveDeadline: input.effectiveDeadline,
-        now: input.now,
-        lastApplyFailed,
-        endpointId: input.window.endpointId,
-        oldEndpointReleasePending: input.oldEndpointReleasePending,
-    });
+function isDuplicateKeyError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const code = (error as { code?: unknown }).code;
+    if (code === 11000) return true;
+    const msg = (error as { message?: unknown }).message;
+    return typeof msg === 'string' && /\bE11000\b/.test(msg);
 }
 
 export class ExamSingleMachineNetworkWindowService {
@@ -859,19 +785,11 @@ export class ExamSingleMachineNetworkWindowService {
         const contestId = new ObjectId(projection.contestId);
         const eventId = new ObjectId(projection.eventId);
         const executionId = new ObjectId(projection.executionId);
-        const current = await this.windows.findOne({
+        const identity = {
             domainId: projection.domainId,
             activityId: projection.activityId,
             endpointId: projection.endpointId,
-        });
-        if (current) {
-            if (projection.projectionRevision < current.projectionRevision) {
-                return { window: current, changed: false };
-            }
-            if (projection.projectionRevision === current.projectionRevision) {
-                return { window: current, changed: false };
-            }
-        }
+        };
         const payloadFields = {
             domainId: projection.domainId,
             contestId,
@@ -897,30 +815,36 @@ export class ExamSingleMachineNetworkWindowService {
             affectedUids: [...projection.affectedUids],
             updatedAt: new Date(projection.updatedAt),
         };
-        if (!current) {
-            const doc: ExamSingleMachineNetworkWindowDoc = {
-                _id: this.idFactory(),
-                ...payloadFields,
-            };
-            await this.windows.insertOne(doc);
-            return { window: doc, changed: true };
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+            const current = await this.windows.findOne(identity);
+            if (!current) {
+                const doc: ExamSingleMachineNetworkWindowDoc = {
+                    _id: this.idFactory(),
+                    ...payloadFields,
+                };
+                try {
+                    await this.windows.insertOne(doc);
+                    return { window: doc, changed: true };
+                } catch (error) {
+                    if (isDuplicateKeyError(error)) continue;
+                    throw error;
+                }
+            }
+            if (projection.projectionRevision <= current.projectionRevision) {
+                return { window: current, changed: false };
+            }
+            const updated = await this.windows.findOneAndUpdate(
+                {
+                    ...identity,
+                    projectionRevision: current.projectionRevision,
+                },
+                { $set: payloadFields },
+                { returnDocument: 'after' },
+            );
+            if (updated) return { window: updated, changed: true };
         }
-        const updated = await this.windows.findOneAndUpdate(
-            {
-                domainId: projection.domainId,
-                activityId: projection.activityId,
-                endpointId: projection.endpointId,
-                projectionRevision: current.projectionRevision,
-            },
-            { $set: payloadFields },
-            { returnDocument: 'after' },
-        );
-        if (updated) return { window: updated, changed: true };
-        const latest = await this.windows.findOne({
-            domainId: projection.domainId,
-            activityId: projection.activityId,
-            endpointId: projection.endpointId,
-        });
+        const latest = await this.windows.findOne(identity);
         if (!latest) throw new ExamNetworkExecutionError('execution_not_found');
         if (latest.projectionRevision >= projection.projectionRevision) {
             return { window: latest, changed: false };

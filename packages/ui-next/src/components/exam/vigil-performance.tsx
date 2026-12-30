@@ -265,7 +265,11 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
       ) : null}
       <div className="flex flex-wrap gap-2">
         {preview && denied.length > 0 && denied.length < machines.length && machines.every((m) => m.state !== 'deferred') ? (
-          <Button type="button" variant="secondary" size="sm" disabled={busy}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={busy}
             onClick={() => send({ action: 'previewEligible', operationId })}>
             仅重新预览可用的 {machines.length - denied.length} 台
           </Button>

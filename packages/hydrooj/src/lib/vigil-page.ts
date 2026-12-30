@@ -67,8 +67,10 @@ export function pendingVigilPage(identity: Identity, workspace: unknown, row: un
     return { ...view };
 }
 
-/** Only an authorized exam template may replace the active document.
- * A print or discussion view alone never establishes that a round has opened. */
+/**
+ * Only an authorized exam template may replace the active document.
+ * A print or discussion view alone never establishes that a round has opened.
+ */
 export function pendingVigilSection(identity: Identity, section: unknown, row: unknown, started = Date.now()) {
     if (!isRecord(section) || section.enabled !== true || section.previewMode !== false
         || typeof section.contentTemplate !== 'string' || !section.contentTemplate) return null;

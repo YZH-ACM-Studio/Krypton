@@ -1707,7 +1707,10 @@ function ContestMonitor() {
     >
       {offline && <OfflineBanner err={offline} onRetry={retryStudents} />}
       {loadAlerts.length > 0 && (
-        <Alert tone="warning" title="设备负载提醒" onDismiss={() => setOverload(null)}
+        <Alert
+          tone="warning"
+          title="设备负载提醒"
+          onDismiss={() => setOverload(null)}
           action={controlMeta?.canAdjustClientPerformance && controlMeta.contestDomainId
             ? loadAlerts.map(({ machineId, examSessionId, bindingEpoch }) => (
               <TeacherDevices

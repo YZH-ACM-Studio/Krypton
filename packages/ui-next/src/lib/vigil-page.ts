@@ -15,7 +15,7 @@ export function visibleTarget(raw: unknown, domainId: string, uid: number, tid: 
   const local = path.replace(/^\/d\/[^/]+/, '').replace(/\/$/, '');
   if (!tid) return local === '/exam-mode' && raw.stage === 'selectorVisible';
   const exam = `/exam-mode/${tid}`;
-  const section = local.startsWith(`${exam}/`) && /^([A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(local.slice(exam.length + 1));
+  const section = local.startsWith(`${exam}/`) && /^(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(local.slice(exam.length + 1));
   return (local === `/paper/${tid}` || local === exam || section)
     && (raw.stage === 'waitingVisible' || raw.stage === 'roundOpened');
 }

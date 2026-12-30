@@ -144,9 +144,10 @@ function Review(props: ReviewProps) {
         }),
       }, '批准请求未确认，请核对当前状态');
       if (controller.signal.aborted) return;
+      const requested = new Set<unknown>(selected);
       if (result.operationId !== operation || !Array.isArray(result.items)
         || result.items.length !== selected.length || new Set(result.items).size !== selected.length
-        || !result.items.every((key: unknown) => selected.some((item) => item === key))
+        || !result.items.every((key: unknown) => requested.has(key))
         || typeof result.approvedAt !== 'string' || !Number.isFinite(Date.parse(result.approvedAt))) {
         throw new Error('未收到对应审批的有效回执，请刷新后核对。');
       }

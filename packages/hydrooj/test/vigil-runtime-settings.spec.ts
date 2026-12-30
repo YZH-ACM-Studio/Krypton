@@ -88,8 +88,8 @@ it('binds self-checks, approvals, persistent profiles and rollout commits to the
                 operationId, policyRev: scope.policyRev, revision: path === 'settings/preview' ? 1 : 2,
                 state: path === 'settings/preview' ? 'preview' : data.action === 'cancel' ? 'cancelled' : 'confirmed',
                 previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: scope.expiresAt, batch: 0,
-                machines: current.seats.filter((seat) => Array.isArray(scope.targets)
-                    && scope.targets.some((v) => v.machineId === seat.machineId)).map(({ sitting }) => ({
+                machines: current.seats.filter((candidate) => Array.isArray(scope.targets)
+                    && scope.targets.some((v) => v.machineId === candidate.machineId)).map(({ sitting }) => ({
                     target: sitting, requested: { jpegQuality: 55 }, source: { jpegQuality: 'eventMachine' }, actual: { jpegQuality: 60 },
                     denied: sitting?.machineId === 'm2' ? ['stream:unsupported_capability'] : [], restart: requiresRestart ? ['screen'] : [], lastVerified: {}, state: 'pending', batch: 0,
                 })),

@@ -164,14 +164,14 @@ it('bounds live control poll reads by group, isolates moved seats and always rec
         const schoolId = new ObjectId();
         const tid = new ObjectId();
         const domainId = 'school';
-        const owners = Array.from({ length: 64 }, (_, i) => ({ domainId, tid, uid: i + 1, sid: 'sess' + i, sessionId: 'v' + i }));
+        const owners = Array.from({ length: 64 }, (_, i) => ({ domainId, tid, uid: i + 1, sid: `sess${i}`, sessionId: `v${i}` }));
         await db.collection('exam.events').insertOne({ _id: eventId, schoolId, domainId, type: 'krypton', lifecycle: 'scheduled', contestId: tid, revision: 1 });
         await db.collection('vigil.client_sessions').insertMany(owners.map(({ uid, sid, sessionId }) => ({
-            domainId, uid, sid, contestId: tid, active: true, machineId: 'm' + uid, vigilSessionId: sessionId,
+            domainId, uid, sid, contestId: tid, active: true, machineId: `m${uid}`, vigilSessionId: sessionId,
             bindingEpoch: 1, bindingRevision: 3, expiresAt: new Date(Date.now() + 60000),
         })));
         await db.collection('exam.endpointSeatBindings').insertMany(owners.map(({ uid }) => ({
-            domainId, schoolId, endpointId: 'm' + uid, revision: uid === 2 ? 4 : 3, status: 'active',
+            domainId, schoolId, endpointId: `m${uid}`, revision: uid === 2 ? 4 : 3, status: 'active',
         })));
         const polls: number[] = [];
         let single = 0;
@@ -196,7 +196,7 @@ it('bounds live control poll reads by group, isolates moved seats and always rec
         ))));
         assert.deepEqual(polls, [63]);
         assert.equal(single, 0);
-        assert.ok(commands.length <= 8, 'readiness database round trips: ' + commands.length);
+        assert.ok(commands.length <= 8, `readiness database round trips: ${commands.length}`);
         assert.equal(results[1].status, 'rejected');
         assert.equal(results[2].status, 'rejected');
         for (const i of [0, 4, 63]) assert.deepEqual(results[i], { status: 'fulfilled', value: ['recording'] });

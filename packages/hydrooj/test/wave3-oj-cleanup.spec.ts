@@ -355,7 +355,7 @@ describe('Wave 3 OJ cleanup', () => {
             hydroHost.Hydro = {
                 model: {
                     vigilguard: {
-                        clientSessionKeyFromSession: () => 'sess-key',
+                        clientSessionKeyFromSession: (session: { sessionId: string }) => session.sessionId,
                         async currentClientSession() {
                             clientSessionCalls += 1;
                             return null;
@@ -547,6 +547,17 @@ describe('Wave 3 OJ cleanup', () => {
                 assert.equal(getStatusCalls, 1);
                 assert.equal(clientSessionCalls, 1);
                 assert.equal((detailDirect.response.body as Record<string, unknown>).previewMode, true);
+
+                // A replaced session must not reuse the previous page's access or selector state.
+                const changed = new DetailCls();
+                clientSessionCalls = 0;
+                getStatusCalls = 0;
+                await (changed as unknown as { _prepare: (d: string, p: number, t: ObjectId) => Promise<void> })._prepare('system', 1001, tid);
+                changed.session = { sessionId: 'new-session' };
+                await (changed as unknown as { get: (d: string, t: ObjectId) => Promise<void> }).get('system', tid);
+                assert.equal(clientSessionCalls, 2);
+                assert.equal(getStatusCalls, 2);
+                assert.ok(!JSON.stringify(changed.response.body).includes('new-session'));
 
                 // 2. ExamModePrintHandler: prepare -> get calls ensureExamModeAccess once.
                 const PrintCls = routes.get('exam_mode_print');

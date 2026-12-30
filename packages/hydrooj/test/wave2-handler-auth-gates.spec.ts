@@ -579,6 +579,7 @@ describe('Wave 2 TG-04 & TG-05: real handler auth, sudo, privilege & lockout gat
                     },
                 },
                 '../service/db': { __esModule: true, default: { collection: () => ({}) } },
+                './oplog': { add: async () => { throw new Error('Denied account changes must not write an audit record'); } },
                 '../service/student-directory': { studentDirectory: () => ({ findStudentsByUserIds: async () => ({}) }) },
                 '../lib/avatar': { __esModule: true, default: () => '' },
                 '../lib/auth-token': {
@@ -606,7 +607,7 @@ describe('Wave 2 TG-04 & TG-05: real handler auth, sudo, privilege & lockout gat
                     },
                     handleMailLower: (m: string) => m.trim().toLowerCase(),
                 },
-            });
+            }, { clearPaths: ['../src/model/virtual-account'] });
 
             await mod.apply({
                 Route(name: string, path: string, ctor: any, priv?: number) {

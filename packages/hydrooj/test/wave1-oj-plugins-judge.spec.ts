@@ -54,10 +54,10 @@ describe('PERF-05B / OVER-03: krypton-permits opt-in preload, covering projectio
     it('opts in managed-container preload only for problem/discussion/mindmap/teach/permits routes and skips non-bank routes', () => {
         const { shouldSkipManagedContainerPreload } = require('../../krypton-permits/src/preload.ts') as typeof import('../../krypton-permits/src/preload');
 
-        for (const p of ['/record', '/record/1', '/contest/1', '/d/s/contest/1', '/announce', '/ranking', '/tasks', '/collect/1/sign', '/exam-mode/1', '/']) {
+        for (const p of ['/record', '/record/1', '/contest/1', '/d/s/contest/1', '/announce', '/ranking', '/tasks', '/collect/1/sign', '/exam-mode/1', '/mindmap', '/d/s/mindmap', '/admin/mindmap', '/']) {
             assert.equal(shouldSkipManagedContainerPreload(p), true, `expected skip for ${p}`);
         }
-        for (const p of ['/p', '/p/1001', '/d/s/p/1001', '/problem/random', '/api/problem', '/api/mindmap/problems', '/mindmap', '/discuss/1', '/teach/problems', '/teach-api/bank', '/permits/inbox', undefined, '']) {
+        for (const p of ['/p', '/p/1001', '/d/s/p/1001', '/problem/random', '/api/problem', '/api/mindmap/problems', '/d/s/api/mindmap/teacher/node-problems', '/discuss/1', '/teach/problems', '/teach-api/bank', '/permits/inbox', undefined, '']) {
             assert.equal(shouldSkipManagedContainerPreload(p), false, `expected load for ${String(p)}`);
         }
     });

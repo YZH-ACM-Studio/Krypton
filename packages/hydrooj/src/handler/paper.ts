@@ -1900,6 +1900,27 @@ async function resolveExamModeStudent(handler: Handler, domainId: string) {
     return rec ? { studentId: rec.studentId, realName: rec.realName } : null;
 }
 
+interface ExamModeView {
+    domainId: string;
+    tid: string;
+    uid: number;
+    sessionKey: string;
+    switchSession: unknown;
+    previewMode: boolean;
+    teamContext: ContestTeamExamModeContext | null;
+}
+
+// Request-local data for rendering only. Starts, submissions and switches check access independently.
+function matchesExamView(handler: Handler, domainId: string, tid: string, view?: ExamModeView): view is ExamModeView {
+    return !!view && view.domainId === domainId && view.tid === tid
+        && view.uid === handler.user._id && view.sessionKey === resolveClientSessionKey(handler);
+}
+
+async function examView(handler: Handler, domainId: string, tid: ObjectId, tdoc: Tdoc, prepared?: ExamModeView) {
+    if (matchesExamView(handler, domainId, tid.toHexString(), prepared)) return prepared;
+    return (await ensureExamModeAccess(handler, domainId, tid, tdoc)).view;
+}
+
 async function decorateExamMode(
     handler: Handler,
     tdoc: any,
@@ -1908,6 +1929,7 @@ async function decorateExamMode(
     previewMode = false,
     teamContext: ContestTeamExamModeContext | null = null,
     examControl?: StudentExamControlProjection | null,
+    view?: ExamModeView,
 ) {
     handler.response.template = 'exam_contest.html';
     handler.response.body ||= {};
@@ -1950,14 +1972,16 @@ async function decorateExamMode(
     ctx.student = await resolveExamModeStudent(handler, tdoc.domainId);
     ctx.switchContests = handler.request?.json === true || section === 'print'
         ? []
-        : await loadExamSwitchContests(handler, String(tdoc?.domainId || handler.domain?._id || ''), String(ctx.tid || ''));
+        : await loadExamSwitchContests(handler, String(tdoc?.domainId || handler.domain?._id || ''), String(ctx.tid || ''), view);
     handler.response.body.examMode = ctx;
 }
 
-async function loadExamSwitchContests(handler: Handler, domainId: string, currentTid: string) {
+async function loadExamSwitchContests(handler: Handler, domainId: string, currentTid: string, view?: ExamModeView) {
     if (!domainId) return [];
     const isAdmin = handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST);
-    const { session: activeClientSession } = await loadActiveClientSessionForHandler(handler as any, domainId);
+    const activeClientSession = matchesExamView(handler, domainId, currentTid, view)
+        ? view.switchSession
+        : (await loadActiveClientSessionForHandler(handler, domainId)).session;
     if (isAdmin && !activeClientSession) {
         if (typeof contest.getMulti !== 'function') return [];
         const cursor: any = contest.getMulti(domainId, { vigilEnabled: true } as any);
@@ -2054,7 +2078,11 @@ async function ensureExamModeAccess(
             }
         }
     }
-    return { previewMode, tsdoc, isAdminBypass, teamContext };
+    const view: ExamModeView = {
+        domainId, tid: tid.toHexString(), uid: handler.user._id, sessionKey, previewMode, teamContext,
+        switchSession: rawClientSession?.domainId === domainId && rawClientSession.uid === handler.user._id ? rawClientSession : null,
+    };
+    return { previewMode, tsdoc, isAdminBypass, teamContext, view };
 }
 
 async function redirectEndedProgrammingWorkspaceBeforeClientAccess(handler: Handler, domainId: string, tdoc: any, tid: ObjectId): Promise<boolean> {
@@ -3864,7 +3892,7 @@ class ExamModeAnnouncementsHandler extends ContestProblemListHandler {
 }
 
 class ExamModeProblemDetailHandler extends ProblemDetailHandler {
-    private examModeAccess?: { tid: string; previewMode: boolean; teamContext: ContestTeamExamModeContext | null };
+    private examModeAccess?: ExamModeView;
 
     @route('pid', Types.ProblemId, true)
     @param('tid', Types.ObjectId)
@@ -3878,7 +3906,7 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         if (await redirectEndedProgrammingWorkspaceBeforeClientAccess(this, authoritativeDomainId, this.tdoc, tid)) return;
         const access = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
-        this.examModeAccess = { tid: tid.toHexString(), previewMode: access.previewMode, teamContext: access.teamContext };
+        this.examModeAccess = access.view;
         const { tsdoc, isAdminBypass } = access;
         this.tsdoc = tsdoc;
         // If the student is *early* (auto-approved, walked in but the
@@ -3915,11 +3943,8 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         if (this.response.redirect) return; // _prepare already bounced.
         await super.get(authoritativeDomainId, tid, false);
-        const { previewMode, teamContext } =
-            this.examModeAccess?.tid === tid.toHexString()
-                ? this.examModeAccess
-                : await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
-        await decorateExamMode(this, this.tdoc, 'problems', 'problem_detail.html', previewMode, teamContext);
+        const view = await examView(this, authoritativeDomainId, tid, this.tdoc, this.examModeAccess);
+        await decorateExamMode(this, this.tdoc, 'problems', 'problem_detail.html', view.previewMode, view.teamContext, undefined, view);
     }
 }
 
@@ -3944,14 +3969,14 @@ class ExamModeScoreboardHandler extends ContestScoreboardHandler {
 }
 
 class ExamModePrintHandler extends ContestPrintHandler {
-    private examModeAccess?: { tid: string; previewMode: boolean; teamContext: ContestTeamExamModeContext | null };
+    private examModeAccess?: ExamModeView;
 
     @param('tid', Types.ObjectId)
     async prepare(_args: { domainId?: string }, tid: ObjectId) {
         tid = resolveAuthoritativeRouteTid(this, tid);
         const authoritativeDomainId = this.authoritativeDomainId();
         const access = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
-        this.examModeAccess = { tid: tid.toHexString(), previewMode: access.previewMode, teamContext: access.teamContext };
+        this.examModeAccess = access.view;
         const { tsdoc } = access;
         this.tsdoc = tsdoc;
         if (!this.user.own(this.tdoc) && !this.user.hasPerm(PERM.PERM_EDIT_CONTEST) && !tsdoc?.attend) {
@@ -3978,16 +4003,13 @@ class ExamModePrintHandler extends ContestPrintHandler {
         if (this.response.redirect) return;
         await super.get();
         const tid = this.tdoc.docId;
-        const { previewMode, teamContext } =
-            this.examModeAccess?.tid === tid.toHexString()
-                ? this.examModeAccess
-                : await ensureExamModeAccess(this, this.authoritativeDomainId(), tid, this.tdoc);
-        await decorateExamMode(this, this.tdoc, 'print', 'contest_print.html', previewMode, teamContext);
+        const view = await examView(this, this.authoritativeDomainId(), tid, this.tdoc, this.examModeAccess);
+        await decorateExamMode(this, this.tdoc, 'print', 'contest_print.html', view.previewMode, view.teamContext, undefined, view);
     }
 }
 
 class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
-    private examModeAccess?: { tid: string; previewMode: boolean; teamContext: ContestTeamExamModeContext | null };
+    private examModeAccess?: ExamModeView;
 
     @route('pid', Types.ProblemId, true)
     @param('tid', Types.ObjectId)
@@ -3997,7 +4019,7 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         if (await redirectEndedProgrammingWorkspaceBeforeClientAccess(this, authoritativeDomainId, this.tdoc, tid)) return;
         const access = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
-        this.examModeAccess = { tid: tid.toHexString(), previewMode: access.previewMode, teamContext: access.teamContext };
+        this.examModeAccess = access.view;
         const { tsdoc, isAdminBypass } = access;
         this.tsdoc = tsdoc;
         if (!isAdminBypass && this.tdoc && contest.isNotStarted(this.tdoc)) {
@@ -4025,11 +4047,8 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
         if (this.response.redirect) return;
         await super.get();
         const tid = this.tdoc.docId;
-        const { previewMode, teamContext } =
-            this.examModeAccess?.tid === tid.toHexString()
-                ? this.examModeAccess
-                : await ensureExamModeAccess(this, this.authoritativeDomainId(), tid, this.tdoc);
-        await decorateExamMode(this, this.tdoc, 'problems', 'problem_submit.html', previewMode, teamContext);
+        const view = await examView(this, this.authoritativeDomainId(), tid, this.tdoc, this.examModeAccess);
+        await decorateExamMode(this, this.tdoc, 'problems', 'problem_submit.html', view.previewMode, view.teamContext, undefined, view);
     }
 }
 

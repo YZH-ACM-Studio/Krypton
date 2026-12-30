@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
 import { createDraftConfig, type SetConfig } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
+import { useExamControlStore } from './helpers/exam-control-store';
 import { InMemoryStudentDirectory } from '../src/lib/testing/in-memory-student-directory';
 import { registerStudentDirectory } from '../src/service/student-directory';
 
@@ -466,6 +467,7 @@ beforeEach(() => {
 });
 
 describe('RecordMainConnectionHandler performance guards (PERF-004)', () => {
+    useExamControlStore();
     it('caps message rids to 100 valid ObjectId strings and drops invalid or empty items cleanly', async () => {
         const socket = makeSocket();
         const validIds = Array.from({ length: 120 }, () => new ObjectId().toHexString());

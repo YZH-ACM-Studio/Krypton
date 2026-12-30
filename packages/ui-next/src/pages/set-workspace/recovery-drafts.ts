@@ -1,3 +1,4 @@
+import { fetchHydroResponse } from '@/lib/error-presenter';
 import { isRecord } from '@hydrooj/common';
 import { createContext, useContext } from 'react';
 import { createRequestId } from '@/lib/request-id';
@@ -137,14 +138,14 @@ function api(identity: RecoveryIdentity): RecoveryApi {
     const controller = new AbortController();
     const deadline = window.setTimeout(() => controller.abort(), 10000);
     try {
-      const response = await fetch(url, {
+      const response = await fetchHydroResponse(url, {
         method: body ? 'POST' : 'GET', cache: 'no-store', redirect: 'error', credentials: 'same-origin',
         keepalive, signal: controller.signal, body: body && JSON.stringify(body),
         headers: {
           Accept: 'application/json', 'X-Vigil-Page': `${identity.tag}.${identity.bindingEpoch}`,
           ...(body && { 'Content-Type': 'application/json' }),
         },
-      });
+      }, '暂时无法连接草稿服务。');
       if (!response.ok) throw new Error(`recovery_http_${response.status}`);
       return await response.json();
     } finally {

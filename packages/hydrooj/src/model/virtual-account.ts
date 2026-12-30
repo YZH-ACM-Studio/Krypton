@@ -552,11 +552,8 @@ export async function setVirtualAccountActive(input: {
         throw new ValidationError('expectedRevision', null, localizedErrorText`虚拟账号已被其他操作修改，请刷新后重试`);
     }
     if (currentView.active === active) {
-        throw new ValidationError(
-            'active',
-            null,
-            active ? localizedErrorText`该虚拟账号当前已启用` : localizedErrorText`该虚拟账号当前已停用`,
-        );
+        if (active) throw new ValidationError('active', null, localizedErrorText`该虚拟账号当前已启用`);
+        throw new ValidationError('active', null, localizedErrorText`该虚拟账号当前已停用`);
     }
 
     const now = new Date();

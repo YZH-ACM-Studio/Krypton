@@ -30,9 +30,10 @@ export function replayFrozenScores(
 ): Required<Pick<FrozenPaperStatus, 'score' | 'detail' | 'display'>> & { journal: Result[] } {
     const invalid = (reason: string, pid?: number) => {
         logger.warn('domain=%s tid=%s uid=%d pid=%s stage=unfreeze reason=%s', tdoc.domainId, tdoc.docId, status.uid, pid, reason);
-        return new ValidationError('journal', null, pid
-            ? localizedErrorText`用户 ${status.uid} 的题目 ${pid} 提交日志缺失或冲突，无法核实封榜后的成绩。`
-            : localizedErrorText`用户 ${status.uid} 的提交日志缺失或冲突，无法核实封榜后的成绩。`);
+        if (pid !== undefined) {
+            return new ValidationError('journal', null, localizedErrorText`用户 ${status.uid} 的题目 ${pid} 提交日志缺失或冲突，无法核实封榜后的成绩。`);
+        }
+        return new ValidationError('journal', null, localizedErrorText`用户 ${status.uid} 的提交日志缺失或冲突，无法核实封榜后的成绩。`);
     };
     if (status.journal !== undefined && !Array.isArray(status.journal)) throw invalid('invalid_journal');
     if ((status.detail !== undefined && !isPlainObject(status.detail)) || (status.display !== undefined && !isPlainObject(status.display))) {

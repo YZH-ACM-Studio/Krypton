@@ -41,7 +41,7 @@ describe('p2.45 first-party error presentation contracts', () => {
       ['packages/ui-next/src/components/uploader.tsx', 1],
       ['packages/ui-next/src/pages/admin-tasks/index.tsx', 1],
       ['packages/ui-next/src/pages/contest-manage.tsx', 2],
-      ['packages/ui-next/src/pages/teach/api.ts', 1],
+      ['packages/ui-next/src/lib/vigil-finish.ts', 1],
     ]);
 
     for (const [path, count] of expectedCalls) {
@@ -50,6 +50,11 @@ describe('p2.45 first-party error presentation contracts', () => {
       expect(contents, path).not.to.match(/throw new Error\((?:`[^`]*HTTP|response\.statusText|res\.statusText)/);
     }
 
+    const teaching = source('packages/ui-next/src/pages/teach/api.ts');
+    expect(teaching).to.include('if (!response.ok) throw await readStructuredResponseError(response, fallback)');
+    expect(teaching).to.include('formatHydroErrorResponse(raw, response.status, fallback)');
+    expect(teaching).to.include('extractPublicMindmapNodeRequiredDetail(parsed)');
+    expect(teaching).not.to.match(/throw new Error\((?:`[^`]*HTTP|response\.statusText)/);
     const markdown = source('packages/ui-next/src/components/markdown-renderer.tsx');
     expect(markdown).to.include("Accept: 'application/json'");
     expect(markdown).to.include('replaceInsertedText(placeholder, original.slice(start, end))');

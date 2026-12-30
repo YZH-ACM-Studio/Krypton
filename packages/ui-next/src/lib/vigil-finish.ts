@@ -1,3 +1,4 @@
+import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { isRecord, parseVigilFinishResult, type VigilFinishResult } from '@hydrooj/common';
 import { domainPath } from './domain-path';
 
@@ -110,19 +111,13 @@ export class FinishClient {
     this.controller = controller;
     const timeout = window.setTimeout(() => controller.abort(), 12000);
     try {
-      const res = await fetch(domainPath('/api/exam-mode/finish'), {
+      const res = await fetchHydroResponse(domainPath('/api/exam-mode/finish'), {
         method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: controller.signal,
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionTag, bindingEpoch, ...body }),
-      });
-      const raw: unknown = await res.json();
-      if (!res.ok) {
-        if (isRecord(raw) && isRecord(raw.error) && typeof raw.error.message === 'string') {
-          throw new Error(raw.error.message.slice(0, 180));
-        }
-        throw new Error('无法核对当前作答状态，请刷新页面。');
-      }
-      return raw;
+      }, '无法核对当前作答状态，请刷新页面。');
+      if (!res.ok) throw new Error(await readHydroResponseError(res, '无法核对当前作答状态，请刷新页面。'));
+      return await res.json();
     } finally {
       clearTimeout(timeout);
       if (this.controller === controller) this.controller = undefined;

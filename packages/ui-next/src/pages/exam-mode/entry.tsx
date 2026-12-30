@@ -1,3 +1,4 @@
+import { fetchHydroResponse } from '@/lib/error-presenter';
 import { isRecord } from '@hydrooj/common';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert } from '@/components/ui/alert';
@@ -51,11 +52,11 @@ export function EntryForm({ nonce }: { nonce: string }) {
     setError('');
     setUpcoming([]);
     try {
-      const response = await fetch(domainPath('/api/vigil-entry/action'), {
+      const response = await fetchHydroResponse(domainPath('/api/vigil-entry/action'), {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ nonce, action, ...identity }), signal: controller.signal,
-      });
+      }, '暂时无法确认登录结果，请重新查询之前的申请。');
       const data: unknown = await response.json();
       if (active.current !== controller) return;
       if (!isRecord(data)) throw new Error('invalid_entry_response');

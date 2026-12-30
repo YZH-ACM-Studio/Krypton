@@ -58,6 +58,23 @@ afterEach(() => {
 });
 
 describe('one in-shell finish coordinator', () => {
+  it('only renders verified error envelopes on a refused preview', async () => {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      send.mockReset().mockResolvedValueOnce(Response.json({ error: { message: 'proxy detail' } }, { status: 502 }));
+      render(show());
+      trigger();
+      const dialog = await screen.findByRole('dialog');
+      expect(await within(dialog).findByText(/服务器返回了无法解析的错误响应。错误编号：ui-/)).toBeInTheDocument();
+      expect(dialog).not.toHaveTextContent('proxy detail');
+      expect(report).toHaveBeenCalledWith(expect.stringContaining('Invalid Hydro error response'), expect.objectContaining({ status: 502 }));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(progress()).toMatchObject({ state: 'rejected' });
+    } finally {
+      report.mockRestore();
+    }
+  });
+
   it('combines window, toolbar and page, cancels without writing and closes the subscription', async () => {
     const ui = render(show());
     expect(trigger()).toBe(true);

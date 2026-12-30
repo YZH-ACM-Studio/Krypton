@@ -1,3 +1,4 @@
+import { fetchHydroResponse } from '@/lib/error-presenter';
 import { isRecord } from '@hydrooj/common';
 import { useEffect } from 'react';
 import { domainPath } from '@/lib/domain-path';
@@ -37,10 +38,10 @@ export function useVigilPage(data: unknown, domainId: string, uid: number, tid: 
       const current = request;
       const timeout = window.setTimeout(() => current.abort(), 6000);
       try {
-        const result = await fetch(domainPath('/api/exam-mode/visible'), {
+        const result = await fetchHydroResponse(domainPath('/api/exam-mode/visible'), {
           method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: current.signal,
           body: proof, headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-        });
+        }, '考试页面确认未完成');
         if (!result.ok) throw new Error('page_confirmation_rejected');
         const response: unknown = await result.json();
         if (!isRecord(response) || response.confirmed !== true || response.page !== target.page || response.trace !== target.trace) {

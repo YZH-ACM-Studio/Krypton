@@ -16,15 +16,26 @@
  *   POST /api/contest/unlock {tid}                     → { ok }   (reveal a locked board)
  *   GET  /api/contest/scoreboard?tid       → { title, csv }
  */
+import { isRecord, storedSetConfigOrNull } from '@hydrooj/common';
 import { stringify as toCSV } from 'csv-stringify/sync';
 import { ObjectId } from 'mongodb';
 import { Context, Handler, OplogModel, param, Types } from 'hydrooj';
+import { localizedErrorText, ValidationError } from '../error';
 import type { ScoreboardConfig, Tdoc } from '../interface';
 import { requireAuthToken } from '../lib/auth-token';
 import * as contest from '../model/contest';
 import { PERM, PRIV } from '../model/builtin';
 
 const CHANNEL = 'contest';
+
+function isUnsupportedContestOpsSet(tdoc: Partial<Tdoc>): boolean {
+    if (tdoc.rule === 'contest') return true;
+    try {
+        return storedSetConfigOrNull(tdoc) !== null;
+    } catch {
+        return true;
+    }
+}
 
 class ContestApiHandler extends Handler {
     noCheckPermView = true;
@@ -47,9 +58,10 @@ export class ContestListHandler extends ContestApiHandler {
         this.checkPerm(PERM.PERM_EDIT_CONTEST);
         const domainId = this.authoritativeDomainId();
         const tdocs = await contest.getMulti(domainId).limit(500).toArray();
+        const legacyContests = tdocs.filter((t) => !isUnsupportedContestOpsSet(t));
         this.response.body = {
             domainId,
-            contests: tdocs.map((t) => ({
+            contests: legacyContests.map((t) => ({
                 tid: t.docId.toHexString(),
                 title: t.title || '',
                 rule: t.rule || '',
@@ -75,6 +87,12 @@ export class ContestCloneHandler extends ContestApiHandler {
         this.checkPerm(PERM.PERM_EDIT_CONTEST);
         const domainId = this.authoritativeDomainId();
         const src = await contest.get(domainId, tid); // throws ContestNotFoundError if absent
+        if (isUnsupportedContestOpsSet(src)) {
+            throw new ValidationError('setConfig', null, localizedErrorText`题目集的设置无效。`);
+        }
+        if (src.examPaperQuotas !== undefined && src.examPaperQuotas !== null) {
+            throw new ValidationError('examPaperQuotas', null, localizedErrorText`抽题配额无效`);
+        }
         const begin = new Date(beginAt);
         const end = new Date(endAt);
         if (!(begin < end)) {
@@ -87,6 +105,7 @@ export class ContestCloneHandler extends ContestApiHandler {
             ...(src.participationMode ? { participationMode: contest.getParticipationMode(src) } : {}),
             ...(src.vigilEnabled !== undefined ? { vigilEnabled: src.vigilEnabled } : {}),
             ...(src.entryMode !== undefined ? { entryMode: src.entryMode } : {}),
+            ...(isRecord(src.score) ? { score: { ...src.score } } : {}),
         };
         const newTid = await contest.add(
             domainId,

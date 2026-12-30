@@ -222,7 +222,10 @@ function denyProblemAcl(user: any) {
 async function loadTaggerProblemAcl(user: any, domainId: string): Promise<void> {
     denyProblemAcl(user);
     try {
-        await problem.refreshProblemAcl(user, domainId);
+        await problem.refreshProblemAcl(user, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         problem.assertProblemAclDomain(user, domainId);
     } catch (error) {
         denyProblemAcl(user);
@@ -391,7 +394,10 @@ class TaggerApiHandler extends Handler {
     async problemBankScope() {
         const domainId = taggerDomain();
         const aclUser = this.user as any;
-        await problem.refreshProblemAcl(aclUser, domainId);
+        await problem.refreshProblemAcl(aclUser, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         if (aclUser._problemAclDomainId !== domainId || !problem.canBrowseProblemBank(aclUser)) {
             throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
         }

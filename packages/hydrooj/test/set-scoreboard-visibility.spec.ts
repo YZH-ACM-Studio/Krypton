@@ -1,4 +1,4 @@
-import { createDraftConfig, parseSetConfig, type SetScoreboard } from '@hydrooj/common';
+import { createDraftConfig, parseSetConfig, SET_EXPERIENCE_DEFAULTS, type SetScoreboard } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { expect } from 'chai';
 import { describe, it } from 'node:test';
@@ -174,5 +174,279 @@ describe('setConfig scoreboard visibility', () => {
         expect(withNow(during, () => contest.canShowScoreboard.call(viewer('student') as never, tdoc as never))).to.equal(true);
         expect(withNow(after, () => contest.canShowScoreboard.call(viewer('student') as never, tdoc as never))).to.equal(true);
         expect(withNow(before, () => contest.canShowScoreboard.call(viewer('owner') as never, tdoc as never))).to.equal(true);
+    });
+});
+
+describe('O-T06-02 / T06-B-3: view_grades + view_roster collaborator scoreboard & html/csv export', () => {
+    it('unlocks full pool columns, unmasked scores, totals, displayName, and latch:false for view_grades + view_roster collaborator across getScoreboard and html/csv views', async () => {
+        const Module = require('module');
+        const { ObjectId } = require('mongodb');
+        const { PERM, PRIV, STATUS } = require('../src/model/builtin');
+        const teachCollaborator = require('../src/model/teach-collaborator') as typeof import('../src/model/teach-collaborator');
+
+        const tid = new ObjectId();
+        const domainId = 'system';
+        const collabUid = 88;
+        const studentUid = 7;
+
+        const cfg = createDraftConfig('contest');
+        cfg.publication = 'published';
+        cfg.settings.draw = { enabled: true, quotas: { programming: 1 }, redrawEachRound: false, allowRepeatAcrossRounds: false };
+        cfg.settings.feedback.code = { when: 'after_deadline', reveal: 'none', afterDeadline: 'same' };
+        cfg.settings.feedback.objective = { when: 'after_deadline', reveal: 'none' };
+        cfg.settings.experience = { ...SET_EXPERIENCE_DEFAULTS, hideTotalScore: true, showDisplayName: false };
+
+        const tdoc = {
+            _id: tid,
+            domainId,
+            docId: tid,
+            docType: 30,
+            owner: 10,
+            title: 'Drawn Unreleased Exam',
+            rule: 'contest',
+            pids: [11, 12],
+            beginAt: new Date('2026-11-10T08:00:00.000Z'),
+            endAt: new Date('2026-11-10T10:00:00.000Z'),
+            setConfig: cfg,
+            setPoints: { 11: { rawMax: 100, points: 50 }, 12: { rawMax: 100, points: 50 } },
+        } as any;
+
+        const roundId = new ObjectId();
+        const roundDoc = {
+            _id: roundId,
+            domainId,
+            tid,
+            participantKey: `u:${studentUid}`,
+            roundNo: 1,
+            state: 'closed',
+            startedAt: tdoc.beginAt,
+            closedAt: tdoc.endAt,
+            paperPids: [11],
+            total: 40,
+            passed: false,
+            detail: { 11: { pid: 11, score: 40, status: STATUS.STATUS_ACCEPTED } },
+        };
+
+        const latchArgs: Array<boolean | undefined> = [];
+        const collabColl = {
+            async findOne(filter: Record<string, unknown>) {
+                if (filter.uid === collabUid && filter.active === true) {
+                    return {
+                        _id: new ObjectId(),
+                        domainId,
+                        docType: 30,
+                        docId: tid,
+                        uid: collabUid,
+                        active: true,
+                        preset: 'custom',
+                        capabilities: ['view_set', 'view_grades', 'view_roster'],
+                    };
+                }
+                return null;
+            },
+        };
+        teachCollaborator.setTeachCollaboratorCollectionForTest(collabColl as never);
+
+        const contestModelPath = require.resolve('../src/model/contest.ts');
+        const contestHandlerPath = require.resolve('../src/handler/contest.ts');
+        const examControlPath = require.resolve('../src/model/exam-control.ts');
+        const originalLoad = Module._load;
+        const prevModelCache = require.cache[contestModelPath];
+        const prevHandlerCache = require.cache[contestHandlerPath];
+        const prevExamControlCache = require.cache[examControlPath];
+
+        const examControlStub = {
+            async resolveContestAfterDeadlineState(_d: string, _id: unknown, _now: Date, _doc: unknown, opts?: { latch?: boolean }) {
+                latchArgs.push(opts?.latch);
+                return { open: true, bufferEndAt: tdoc.endAt, blockingCount: 0, latestBlockingDeadline: null };
+            },
+            async hasActiveExtendedRoundForUser() { return false; },
+        };
+        require.cache[examControlPath] = { id: examControlPath, filename: examControlPath, loaded: true, exports: examControlStub } as NodeModule;
+
+        const views: Record<string, { display: (args: Record<string, unknown>) => Promise<void> }> = {};
+
+        const modelStub = {
+            problem: {
+                PROJECTION_CONTEST_DETAIL: ['docId', 'title', 'config'],
+                getMulti(_d: string, query: { docId?: { $in?: number[] } }) {
+                    const ids = query?.docId?.$in ?? [11, 12];
+                    return {
+                        sort() { return this; },
+                        toArray: async () => ids.map((pid) => ({ docId: pid, title: `P${pid}`, problemKind: 'programming', config: { type: 'default', maxScore: 100 } })),
+                    };
+                },
+                async getList(_d: string, pids: number[]) {
+                    return Object.fromEntries(pids.map((pid) => [pid, { docId: pid, title: `P${pid}`, problemKind: 'programming', config: { type: 'default', maxScore: 100 } }]));
+                },
+            },
+            user: {
+                async getListForRender(_d: string, uids: number[], extra: string[] = []) {
+                    return Object.fromEntries(uids.map((uid) => [
+                        uid,
+                        {
+                            _id: uid,
+                            uname: `u${uid}`,
+                            ...(extra.includes('displayName') ? { displayName: `Real Name ${uid}` } : {}),
+                        },
+                    ]));
+                },
+            },
+            document: {
+                TYPE_CONTEST: 30,
+                get: async () => tdoc,
+                getStatus: async () => null,
+                getMultiStatus: () => ({
+                    project() { return this; },
+                    sort() { return this; },
+                    toArray: async () => [{ uid: studentUid, attend: 1, unrank: false }],
+                }),
+            },
+            setRound: {
+                participantKey: (uid: number) => `u:${uid}`,
+                async readSetScoreboardParticipants(_tdoc: unknown, keys: string[], options: { visibility?: (r: unknown, pid: number) => { score: boolean; verdict: boolean } }) {
+                    const out = new Map<string, any>();
+                    for (const key of keys) {
+                        const cellVisible = options.visibility ? options.visibility(roundDoc, 11) : { score: true, verdict: true };
+                        out.set(key, {
+                            setRoundId: roundId,
+                            paperPids: [11],
+                            score: cellVisible.score ? 40 : 0,
+                            accept: cellVisible.verdict ? 1 : 0,
+                            time: 60,
+                            detail: cellVisible.score ? { 11: { score: 40 } } : {},
+                            problemStats: new Map([[11, cellVisible.verdict ? { nAccept: 1, nSubmit: 1 } : 'hidden']]),
+                        });
+                    }
+                    return out;
+                },
+                async scoringRoundPapers() { return [roundDoc]; },
+                createParticipantScoreReader: () => async () => ({ setRoundId: roundId }),
+            },
+        };
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === contestModelPath) {
+                if (request === '../context') return { Context: class {} };
+                if (request === '../lib/avatar') return { __esModule: true, default: () => '' };
+                if (request === '../service/bus') return { __esModule: true, default: { parallel: async () => undefined } };
+                if (request === '../service/db') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            collection: () => new Proxy({}, { get: () => async () => undefined }),
+                            ranked: async (docs: unknown[]) => docs.map((d, idx) => [idx + 1, d]),
+                        },
+                    };
+                }
+                if (request === './builtin') return { PERM, PRIV, STATUS, STATUS_SHORT_TEXTS: {} };
+                if (request === './document') return modelStub.document;
+                if (request === './problem') return { __esModule: true, default: modelStub.problem, ProblemModel: modelStub.problem };
+                if (request === './user') return { __esModule: true, default: modelStub.user, User: class {} };
+                if (request === './set-round') return modelStub.setRound;
+                if (request === './exam-control') return examControlStub;
+                if (request === './contest-team') return {};
+                if (request === './contest-team-status') return {};
+                if (request === './oplog' || request === './message' || request === './record') return { __esModule: true, default: {} };
+            }
+            if (parent?.filename === contestHandlerPath) {
+                if (request === '../context') return { Context: class {}, Service: class {} };
+                if (request === '../service/server') {
+                    return {
+                        Handler: class {},
+                        param: () => () => undefined,
+                        post: () => () => undefined,
+                        Type: class {},
+                        Types: new Proxy({}, { get: () => () => ({}) }),
+                    };
+                }
+                if (request === '../model/builtin') return { PERM, PRIV, STATUS };
+                if (request === '../model/contest') return require(contestModelPath);
+                if (request === '../model/problem') return { __esModule: true, default: modelStub.problem };
+                if (request === '../model/user') return { __esModule: true, default: modelStub.user };
+                if (request === '../model/system') return { __esModule: true, default: { get: () => 'https://oj.test' } };
+                if (request === '../model/contest-team') return { countActiveTeams: async () => 0 };
+                if (request === '../model/exam-control') return examControlStub;
+                if (request === './homework') {
+                    return {
+                        concealHomeworkObjectiveFromStudent: (doc: { rule?: string }, isStaff: boolean) => doc.rule === 'homework' && !isStaff,
+                        loadHomeworkProblemKinds: async (_d: string, pids: number[]) => new Map(pids.map((p) => [p, 'single'])),
+                        maskHomeworkObjectiveScoreboard: (rows: unknown[][]) => rows.map((row, idx) => idx === 0 ? row : row.map((c: any) => c.type === 'record' ? { ...c, value: '' } : c)),
+                    };
+                }
+                if (request.startsWith('../model/')) return new Proxy({}, { get: () => async () => undefined });
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            delete require.cache[contestModelPath];
+            delete require.cache[contestHandlerPath];
+            const loadedContestModel = require(contestModelPath) as typeof import('../src/model/contest');
+            const loadedContestHandler = require(contestHandlerPath) as typeof import('../src/handler/contest');
+
+            await loadedContestHandler.apply({
+                Route: () => undefined,
+                worker: { addHandler: () => undefined },
+                plugin: () => undefined,
+                inject: async (_deps: string[], cb: (arg: { Route: () => void; scoreboard: unknown }) => Promise<void> | void) => {
+                    await cb({
+                        Route: () => undefined,
+                        scoreboard: {
+                            addView(id: string, _name: string, _args: unknown, opts: { display: (args: Record<string, unknown>) => Promise<void> }) {
+                                views[id] = opts;
+                            },
+                        },
+                    });
+                },
+            } as never);
+
+            const collabUser = {
+                _id: collabUid,
+                hasPerm: () => false,
+                hasPriv: () => false,
+                own: () => false,
+            };
+            const handlerContext = {
+                user: collabUser,
+                tdoc,
+                translate: (text: string) => text,
+                url: (name: string) => `/${name}`,
+                limitRate: async () => undefined,
+                response: { body: {} as Record<string, unknown>, type: '' },
+                binary(data: string | Buffer, filename: string) {
+                    this.response.body = { data: String(data), filename };
+                },
+            };
+
+            const [visibleTdoc, rows, udict] = await loadedContestModel.getScoreboard.call(handlerContext as never, domainId, tid, {
+                isExport: false,
+                showDisplayName: true,
+            });
+            expect(visibleTdoc.pids).to.deep.equal([11, 12]);
+            expect(udict[studentUid]?.displayName).to.equal(`Real Name ${studentUid}`);
+            const totalCell = rows[1].find((c) => c.type === 'total_score');
+            expect(totalCell?.value).to.not.equal('-');
+            expect(totalCell?.score).to.equal(40);
+            expect(latchArgs.every((v) => v === false)).to.equal(true);
+
+            // Verify html & csv views resolve teachAccess for displayName and unmasked scores
+            await views.html.display.call(handlerContext as never, { tdoc });
+            expect(String(handlerContext.response.body.data)).to.include(`Real Name ${studentUid}`);
+            expect(String(handlerContext.response.body.data)).to.include('40');
+
+            await views.csv.display.call(handlerContext as never, { tdoc });
+            expect(String(handlerContext.response.body.data)).to.include(`Real Name ${studentUid}`);
+            expect(String(handlerContext.response.body.data)).to.include('40');
+        } finally {
+            Module._load = originalLoad;
+            teachCollaborator.setTeachCollaboratorCollectionForTest(null);
+            if (prevModelCache) require.cache[contestModelPath] = prevModelCache;
+            else delete require.cache[contestModelPath];
+            if (prevHandlerCache) require.cache[contestHandlerPath] = prevHandlerCache;
+            else delete require.cache[contestHandlerPath];
+            if (prevExamControlCache) require.cache[examControlPath] = prevExamControlCache;
+            else delete require.cache[examControlPath];
+        }
     });
 });

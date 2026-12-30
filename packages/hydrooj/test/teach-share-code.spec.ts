@@ -1269,24 +1269,53 @@ describe('teach dual-mode share codes (copy + collaborate)', { concurrency: fals
         expect(schoolShareErr.name).to.equal('ValidationError');
         expect(contests.get(claimed.id)?.schoolShared).to.equal(undefined);
 
-        // Also test exam, contest(acm), and practice copy creation!
+        // Also test exam, contest(acm/contest), and practice copy creation aligned to setCreateKindsAllowed!
+        putProblem(DOMAIN, 106, { owner: OTHER_PROBLEM_OWNER, hidden: false, codeEvaluationStatus: 'draft' });
         const examId = putContest(DOMAIN, { rule: 'exam', title: '期中考试', pids: [101] });
         const acmId = putContest(DOMAIN, { rule: 'acm', title: '校赛ACM', pids: [101] });
-        const practiceId = putPractice(DOMAIN, { title: '链表练习', dag: [{ _id: 1, title: '阶段1', requireNids: [], pids: [101, 104] }] });
+        const contestSetId = putContest(DOMAIN, {
+            rule: 'contest',
+            title: '统一比赛',
+            pids: [101],
+            setConfig: createDraftConfig('contest'),
+        });
+        const practiceId = putPractice(DOMAIN, { title: '链表练习', dag: [{ _id: 1, title: '阶段1', requireNids: [], pids: [101, 106] }] });
 
         const ownerAll = makeActor(OWNER_UID, [PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_EDIT_TRAINING_SELF]);
         const examCode = ((await callHandler('teach_share_codes', 'post', ownerAll, { type: 'exam', id: examId.toHexString() }, { mode: 'copy', maxUses: 1 })).body as { code: string }).code;
         const acmCode = ((await callHandler('teach_share_codes', 'post', ownerAll, { type: 'acm', id: acmId.toHexString() }, { mode: 'copy', maxUses: 1 })).body as { code: string }).code;
+        const contestSetCode = ((await callHandler('teach_share_codes', 'post', ownerAll, { type: 'exam', id: contestSetId.toHexString() }, { mode: 'copy', maxUses: 1 })).body as { code: string }).code;
         const practiceCode = ((await callHandler('teach_share_codes', 'post', ownerAll, { type: 'practice', id: practiceId.toHexString() }, { mode: 'copy', maxUses: 1 })).body as { code: string }).code;
 
         const examClaim = (await callHandler('teach_share_code_claim', 'post', recipient, {}, { code: examCode })).body as { id: string; type: string };
-        const acmClaim = (await callHandler('teach_share_code_claim', 'post', recipient, {}, { code: acmCode })).body as { id: string; type: string };
-        const practiceClaim = (await callHandler('teach_share_code_claim', 'post', recipient, {}, { code: practiceCode })).body as { id: string; type: string; skippedPids: number[] };
-
         expect(contests.get(examClaim.id)?.rule).to.equal('exam');
+
+        // Non-admin teacher (even with PERM_CREATE_CONTEST + PERM_CREATE_TRAINING) CANNOT copy acm/contest/practice codes!
+        for (const restrictedCode of [acmCode, contestSetCode, practiceCode]) {
+            const restrictedPreview = (await callHandler('teach_share_code_preview', 'post', recipient, {}, { code: restrictedCode })).body as { canCreate: boolean };
+            expect(restrictedPreview.canCreate).to.equal(false);
+            const claimErr = await rejectionOf(() => callHandler('teach_share_code_claim', 'post', recipient, {}, { code: restrictedCode }));
+            expect(claimErr.name).to.equal('PermissionError');
+        }
+        for (const codeRow of codesColl.rows.filter((r) => [acmId.toHexString(), contestSetId.toHexString(), practiceId.toHexString()].includes(r.docId.toHexString()))) {
+            expect(codeRow.usedCount).to.equal(0);
+            expect(codeRow.claimedByUids).to.deep.equal([]);
+        }
+
+        // System administrator (PRIV_EDIT_SYSTEM) previews canCreate:true and claims acm, contest, and practice codes.
+        const admin = makeActor(ADMIN_UID, [], [PRIV.PRIV_USER_PROFILE, PRIV.PRIV_EDIT_SYSTEM]);
+        for (const adminCode of [acmCode, contestSetCode, practiceCode]) {
+            const adminPreview = (await callHandler('teach_share_code_preview', 'post', admin, {}, { code: adminCode })).body as { canCreate: boolean };
+            expect(adminPreview.canCreate).to.equal(true);
+        }
+        const acmClaim = (await callHandler('teach_share_code_claim', 'post', admin, {}, { code: acmCode })).body as { id: string; type: string };
+        const contestSetClaim = (await callHandler('teach_share_code_claim', 'post', admin, {}, { code: contestSetCode })).body as { id: string; type: string };
+        const practiceClaim = (await callHandler('teach_share_code_claim', 'post', admin, {}, { code: practiceCode })).body as { id: string; type: string; skippedPids: number[] };
+
         expect(contests.get(acmClaim.id)?.rule).to.equal('contest');
+        expect(contests.get(contestSetClaim.id)?.rule).to.equal('contest');
         expect(practiceClaim.type).to.equal('practice');
-        expect(practiceClaim.skippedPids).to.deep.equal([104]);
+        expect(practiceClaim.skippedPids).to.deep.equal([106]);
         const copiedPractice = trainings.get(practiceClaim.id)!;
         expect(copiedPractice.problemSetAudience).to.deep.equal({ public: false, groupIds: [] });
         expect((copiedPractice.dag as Array<{ pids: number[] }>)[0].pids).to.deep.equal([101]);

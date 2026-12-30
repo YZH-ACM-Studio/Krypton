@@ -1247,6 +1247,120 @@ describe('ROOM.2 loadTeachExamRoster: 3-tier priority, dedup, entry facts, Q24 t
         expect(String(payload.warningMessage)).to.include('多个');
         expect((payload.items as Array<Record<string, unknown>>).map((row) => row.uid)).to.deep.equal([502]);
     });
+
+    it('P1 #107:T05-B-05: edit_content-only collaborator without view_roster or manage_exam_answers cannot load exam-roster', async () => {
+        const tid = new ObjectId();
+        const groupA = new ObjectId();
+        const config: SetConfig = { ...createDraftConfig('exam'), publication: 'published' };
+        addContest({
+            domainId: DOMAIN,
+            docId: tid,
+            owner: OWNER_UID,
+            maintainer: [COLLAB_UID],
+            rule: 'exam',
+            title: '仅编辑协作者隔离考试',
+            beginAt: atMin(0),
+            endAt: atMin(120),
+            participantScopeMode: 'groups',
+            participantGroupIds: [groupA],
+            setConfig: config,
+        });
+        collabGrants.set(collabKey(DOMAIN, tid, COLLAB_UID), {
+            active: true,
+            capabilities: ['view_set', 'edit_content'],
+        });
+        directory = new InMemoryStudentDirectory({
+            groups: [makeGroup(groupA, '保密班')],
+            students: [makeStudent(521, '2026521', '隐私考生', [groupA])],
+        });
+        const editorOnly = makeActor(COLLAB_UID);
+        let rejected: unknown = null;
+        try {
+            await withStudentDirectory(directory, () => participantsModule.loadTeachExamRoster!(
+                DOMAIN,
+                editorOnly,
+                'exam',
+                tid,
+                {},
+                { now: atMin(5), resolvePublishedSeatRoster: async () => ({ status: 'none' }), listRounds: async () => [] },
+            ));
+        } catch (error) {
+            rejected = error;
+        }
+        expect(rejected).to.be.instanceOf(PermissionError);
+    });
+
+    it('P2 #75:T05A-3: gates canManageExamAnswers via shared contestSupportsExamAnswerControl predicate', async () => {
+        const owner = makeActor(OWNER_UID, [PERM.PERM_EDIT_CONTEST_SELF, PERM.PERM_EDIT_HOMEWORK_SELF]);
+        const publishedExamCfg: SetConfig = { ...createDraftConfig('exam'), publication: 'published' };
+        const publishedHomeworkCfg: SetConfig = { ...createDraftConfig('homework'), publication: 'published' };
+        const draftExamCfg: SetConfig = { ...createDraftConfig('exam'), publication: 'draft' };
+
+        const cases: Array<{ label: string; doc: Record<string, unknown>; expected: boolean }> = [
+            {
+                label: 'legacy homework',
+                doc: { rule: 'homework', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none' },
+                expected: false,
+            },
+            {
+                label: 'legacy acm',
+                doc: { rule: 'acm', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none' },
+                expected: false,
+            },
+            {
+                label: 'legacy oi',
+                doc: { rule: 'oi', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none' },
+                expected: false,
+            },
+            {
+                label: 'draft configured exam',
+                doc: { rule: 'exam', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none', setConfig: draftExamCfg },
+                expected: false,
+            },
+            {
+                label: 'team configured exam',
+                doc: { rule: 'exam', participationMode: 'team', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none', setConfig: publishedExamCfg },
+                expected: false,
+            },
+            {
+                label: 'missing endAt legacy exam',
+                doc: { rule: 'exam', beginAt: atMin(0), endAt: null, participantScopeMode: 'none' },
+                expected: false,
+            },
+            {
+                label: 'legacy exam with endAt',
+                doc: { rule: 'exam', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none' },
+                expected: true,
+            },
+            {
+                label: 'published configured homework with endAt',
+                doc: { rule: 'homework', beginAt: atMin(0), endAt: atMin(120), participantScopeMode: 'none', setConfig: publishedHomeworkCfg },
+                expected: true,
+            },
+        ];
+
+        for (const item of cases) {
+            const tid = new ObjectId();
+            addContest({
+                domainId: DOMAIN,
+                docId: tid,
+                owner: OWNER_UID,
+                maintainer: [],
+                title: item.label,
+                ...item.doc,
+            });
+            const type = item.doc.rule === 'homework' ? 'homework' : item.doc.rule === 'acm' ? 'acm' : item.doc.rule === 'oi' ? 'oi' : 'exam';
+            const payload = await withStudentDirectory(new InMemoryStudentDirectory(), () => participantsModule.loadTeachExamRoster!(
+                DOMAIN,
+                owner,
+                type,
+                tid,
+                {},
+                { now: atMin(5), resolvePublishedSeatRoster: async () => ({ status: 'none' }), listRounds: async () => [] },
+            ));
+            expect(payload.canManageExamAnswers, item.label).to.equal(item.expected);
+        }
+    });
 });
 
 describe('ROOM.2 genuine entry-gate rules in paper.ts & homework.ts (Q27 / Q28 / A45-A49)', () => {

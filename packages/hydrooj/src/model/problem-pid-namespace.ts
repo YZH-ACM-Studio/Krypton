@@ -832,6 +832,29 @@ export async function deleteCustomPidNamespace(input: {
     });
 }
 
+async function assertNonVirtualNamespaceTarget(domainId: string, targetUid: number): Promise<void> {
+    const models = (globalThis as { Hydro?: { model?: Record<string, any> } }).Hydro?.model;
+    const virtualModel = models?.virtualAccount;
+    if (typeof virtualModel?.getVirtualAccountByUid === 'function') {
+        const vdoc = await virtualModel.getVirtualAccountByUid(targetUid);
+        if (vdoc && (vdoc.isVirtual === true || Number(vdoc.uid) === targetUid || Number(vdoc._id) === targetUid)) {
+            throw new ValidationError('targetUid', null, localizedErrorText`虚拟账号不能作为题号命名空间成员`);
+        }
+    }
+    const userModel = models?.user;
+    if (typeof userModel?.getById === 'function') {
+        const udoc = await userModel.getById(domainId, targetUid);
+        if (udoc?.isVirtual === true || udoc?._udoc?.isVirtual === true) {
+            throw new ValidationError('targetUid', null, localizedErrorText`虚拟账号不能作为题号命名空间成员`);
+        }
+    } else if (typeof userModel?.coll?.findOne === 'function') {
+        const udoc = await userModel.coll.findOne({ _id: targetUid }, { projection: { isVirtual: 1 } });
+        if (udoc?.isVirtual === true) {
+            throw new ValidationError('targetUid', null, localizedErrorText`虚拟账号不能作为题号命名空间成员`);
+        }
+    }
+}
+
 export async function setPidNamespaceMember(input: {
     domainId: string;
     namespaceId: string;
@@ -856,6 +879,9 @@ export async function setPidNamespaceMember(input: {
         const admin = isProblemBankAdmin(input.user);
         const actorMember = current.members.find((member) => member.uid === input.user._id);
         if (!admin && actorMember?.role !== 'manager') throw new PermissionError(PRIV.PRIV_EDIT_SYSTEM);
+        if (input.role !== null) {
+            await assertNonVirtualNamespaceTarget(input.domainId, input.targetUid);
+        }
         const existing = current.members.find((member) => member.uid === input.targetUid);
         if (!admin) {
             const removesOrdinaryAuthor = input.role === null && existing?.role === 'author' && existing.editAll === false;

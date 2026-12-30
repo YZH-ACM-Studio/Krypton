@@ -1,5 +1,6 @@
 import {
     asExamPaperDate,
+    contestSupportsExamAnswerControl,
     effectiveRoundDeadline,
     examAttemptsUsed,
     examPaperBasePersonalEnd,
@@ -892,7 +893,7 @@ export async function loadTeachExamRoster(
                 '按题查看学生名单需要同时具备本场成绩和花名册查看权限。',
             );
         }
-    } else if (!access.canManageExamAnswers && !access.canViewRoster && !access.canEditContent) {
+    } else if (!access.canManageExamAnswers && !access.canViewRoster) {
         throw localizeError(new PermissionError(), '你没有查看本场考生名单的权限。');
     }
 
@@ -1095,7 +1096,7 @@ export async function loadTeachExamRoster(
             pageSize,
             totalPages,
             groups,
-            canManageExamAnswers: access.canManageExamAnswers,
+            canManageExamAnswers: access.canManageExamAnswers && contestSupportsExamAnswerControl({ ...tdoc, participationMode }),
             canEditContent: access.canEditContent,
             problemSummary: {
                 pid: problemFilter.pid,
@@ -1250,7 +1251,7 @@ export async function loadTeachExamRoster(
 
     const allUids = [...new Set<number>([...expectedUids, ...actualEnteredUids, ...matchedAttemptedUids])];
     const directory = studentDirectory();
-    const fullGroupVisibility = access.canViewRoster || access.canEditContent;
+    const fullGroupVisibility = access.canViewRoster;
     const shouldLoadGroups = fullGroupVisibility ? (allUids.length > 0 || groupIds.length > 0) : groupIds.length > 0;
     const [unames, students, listedGroups] = await Promise.all([
         allUids.length ? loadUnames(domainId, allUids) : Promise.resolve(new Map<number, string>()),
@@ -1531,7 +1532,7 @@ export async function loadTeachExamRoster(
         pageSize,
         totalPages,
         groups,
-        canManageExamAnswers: access.canManageExamAnswers,
+        canManageExamAnswers: access.canManageExamAnswers && contestSupportsExamAnswerControl({ ...tdoc, participationMode }),
         canEditContent: access.canEditContent,
         problemSummary,
         items,

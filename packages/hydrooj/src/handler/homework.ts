@@ -701,7 +701,49 @@ async function rawHomeworkProblemConfig(authoritativeDomainId: string, docId: nu
     return parseProblemConfigObject(configDoc);
 }
 
+async function loadHomeworkProblemDocsWithReferences(
+    domainId: string,
+    pids: readonly number[],
+    projection: string[],
+    includeConfig: boolean,
+): Promise<{ docs: ProblemDoc[]; configs: Map<number, unknown> }> {
+    const uniquePids = Array.from(new Set(pids));
+    if (!uniquePids.length) return { docs: [], configs: new Map() };
+    const queryProj = Array.from(new Set([...projection, ...(includeConfig ? ['config', 'reference'] : ['reference'])]));
+    const loaded = await problem.getMulti(domainId, { docId: { $in: uniquePids } }, queryProj as any).toArray();
+    const byPid = new Map(loaded.map((doc) => [doc.docId, doc]));
+    const docs = pids.map((pid) => byPid.get(pid)).filter((doc): doc is ProblemDoc => Boolean(doc));
+    const configs = new Map<number, unknown>();
+    if (!includeConfig) return { docs, configs };
+
+    const refsByDomain = new Map<string, Set<number>>();
+    for (const doc of docs) {
+        const ref = problemReferenceSource(doc.reference);
+        if (ref) {
+            let set = refsByDomain.get(ref.domainId);
+            if (!set) {
+                set = new Set<number>();
+                refsByDomain.set(ref.domainId, set);
+            }
+            set.add(ref.pid);
+        }
+    }
+    const refDocs = new Map<string, ProblemDoc>();
+    await Promise.all(Array.from(refsByDomain.entries()).map(async ([refDomain, refPids]) => {
+        const refLoaded = await problem.getMulti(refDomain, { docId: { $in: Array.from(refPids) } }, ['docId', 'config', 'reference'] as any).toArray();
+        for (const item of refLoaded) refDocs.set(`${refDomain}:${item.docId}`, item);
+    }));
+    for (const doc of docs) {
+        const ref = problemReferenceSource(doc.reference);
+        const configDoc = ref ? refDocs.get(`${ref.domainId}:${ref.pid}`) : doc;
+        if (!configDoc) throw new TypeError(`homework problem ${doc.docId} source is missing`);
+        configs.set(doc.docId, parseProblemConfigObject(configDoc));
+    }
+    return { docs, configs };
+}
+
 async function readHomeworkProblemMeta(handler: HomeworkWorkspaceHost, authoritativeDomainId: string): Promise<Map<number, HomeworkKindMeta>> {
+    let batchConfigs: Map<number, unknown> | null = null;
     const docs = await readContextViewableProblems(
         authoritativeDomainId,
         handler.user,
@@ -712,6 +754,16 @@ async function readHomeworkProblemMeta(handler: HomeworkWorkspaceHost, authorita
                 throw new TypeError('homework-membership must use the container face');
             },
             readContainer: async (pids) => {
+                if (typeof problem.getMulti === 'function') {
+                    const loaded = await loadHomeworkProblemDocsWithReferences(
+                        authoritativeDomainId,
+                        pids,
+                        ['docId', 'title', 'problemKind'],
+                        true,
+                    );
+                    batchConfigs = loaded.configs;
+                    return loaded.docs;
+                }
                 const dict = await problem.getList(authoritativeDomainId, pids, true, true, ['docId', 'title', 'problemKind']);
                 return problemDocsFromGetList(dict, pids);
             },
@@ -721,7 +773,9 @@ async function readHomeworkProblemMeta(handler: HomeworkWorkspaceHost, authorita
     for (const pdoc of docs) {
         if (!Number.isSafeInteger(pdoc.docId)) throw new TypeError('homework problem docId is invalid');
         const kind = storedProblemKind(pdoc);
-        const config = kind === 'program_fill' ? await rawHomeworkProblemConfig(authoritativeDomainId, pdoc.docId) : undefined;
+        const config = batchConfigs
+            ? (kind === 'program_fill' ? batchConfigs.get(pdoc.docId) : undefined)
+            : (kind === 'program_fill' ? await rawHomeworkProblemConfig(authoritativeDomainId, pdoc.docId) : undefined);
         meta.set(pdoc.docId, {
             title: typeof pdoc.title === 'string' ? pdoc.title : '',
             ...setProblemFact({ ...pdoc, config }),
@@ -734,6 +788,7 @@ async function readHomeworkStatements(
     handler: HomeworkWorkspaceHost,
     authoritativeDomainId: string,
 ): Promise<Record<string, Record<string, unknown>>> {
+    let batchConfigs: Map<number, unknown> | null = null;
     const docs = await readContextViewableProblems(
         authoritativeDomainId,
         handler.user,
@@ -744,6 +799,16 @@ async function readHomeworkStatements(
                 throw new TypeError('homework-membership must use the container face');
             },
             readContainer: async (pids) => {
+                if (typeof problem.getMulti === 'function') {
+                    const loaded = await loadHomeworkProblemDocsWithReferences(
+                        authoritativeDomainId,
+                        pids,
+                        [...(problem.PROJECTION_CONTEST_DETAIL ?? []), 'problemKind', 'difficulty'],
+                        true,
+                    );
+                    batchConfigs = loaded.configs;
+                    return loaded.docs;
+                }
                 const dict = await problem.getList(authoritativeDomainId, pids, true, true, [
                     ...problem.PROJECTION_CONTEST_DETAIL,
                     'problemKind', 'difficulty',
@@ -756,7 +821,7 @@ async function readHomeworkStatements(
     for (const pdoc of docs) {
         if (!Number.isSafeInteger(pdoc.docId)) throw new TypeError('homework problem docId is invalid');
         const statement = pdoc as unknown as Record<string, unknown>;
-        const config = await rawHomeworkProblemConfig(authoritativeDomainId, pdoc.docId);
+        const config = batchConfigs ? batchConfigs.get(pdoc.docId) : await rawHomeworkProblemConfig(authoritativeDomainId, pdoc.docId);
         raw[pdoc.docId] = config === HOMEWORK_RAW_CONFIG_UNAVAILABLE ? statement : { ...statement, config };
     }
     return raw;
@@ -784,9 +849,12 @@ async function attachHomeworkWorkspace(
 ) {
     const now = new Date();
     const tid = homeworkDocId(handler.tdoc);
-    const preview = homeworkCanManage(handler.user, handler.tdoc);
-    const activeCollaborator = !preview
-        && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc);
+    const canManage = homeworkCanManage(handler.user, handler.tdoc);
+    const teachAccess = await resolveTeachCapabilities(authoritativeDomainId, handler.user as TeachActor, 'homework', handler.tdoc);
+    const preview = canManage || teachAccess.canView;
+    const canVerify = canManage || teachAccess.canVerify;
+    const activeCollaborator = teachAccess.isCollaborator
+        || (!preview && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc));
     const setConfig = storedSetConfigOrNull(handler.tdoc);
     const configured = setConfig !== null;
     const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, tid, now, handler.tdoc, {
@@ -861,9 +929,10 @@ async function attachHomeworkWorkspace(
     const status = (tsdoc ?? null) as Record<string, unknown> | null;
     const kindMeta = Object.keys(workspaceProblems).length === 0 ? await readHomeworkProblemMeta(handler, authoritativeDomainId) : null;
     const listed = edition?.pids.length ? { ...handler.tdoc, pids: edition.pids } : handler.tdoc;
+    handler.response.body ||= {};
     const rows = obscuredByControl
         ? []
-        : homeworkProblemInputs(listed, workspaceProblems, handler.response.body.pdict, kindMeta)
+        : homeworkProblemInputs(listed, workspaceProblems, handler.response.body?.pdict, kindMeta)
             .filter((item) => !configured || preview || official?.pids.includes(item.pid));
     const builtWorkspace = buildSetWorkspace({
         kind: 'homework',
@@ -878,6 +947,7 @@ async function attachHomeworkWorkspace(
         ...(configured ? setWorkspaceState(official) : { afterDeadlineOpen: afterDeadline.open, afterDeadlineAt }),
         canAttend,
         invitationRequired: configured && !!handler.tdoc._code && !tsdoc?.attend,
+        canVerify,
         canUnrank: false,
         canShowScoreboard: (await contest.canShowScoreboardForUser.call(handler, handler.tdoc, true)),
         postContestPracticeOpen: getPostContestPracticeState(handler.tdoc, tsdoc, now, {
@@ -925,7 +995,8 @@ class HomeworkDetailHandler extends Handler {
             await assertSetParticipation(this, this.tdoc, false, true);
             return;
         }
-        const homeworkManager = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_HOMEWORK) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const teachAccess = await resolveTeachCapabilities(authoritativeDomainId, this.user as TeachActor, 'homework', this.tdoc);
+        const homeworkManager = teachAccess.canView || this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_HOMEWORK) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
         contest.requirePublishedForStudent(this.tdoc, homeworkManager);
         if (await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user) === 'bypass') return;
         await assertHomeworkAccess(authoritativeDomainId, this.tdoc, this.user);
@@ -979,19 +1050,21 @@ class HomeworkDetailHandler extends Handler {
         const hwAfterDeadline = contest.isDone(this.tdoc)
             ? await resolveContestAfterDeadline(authoritativeDomainId, tid, hwNow, this.tdoc, { latch: false })
             : null;
+        const hwTeachAccess = await resolveTeachCapabilities(authoritativeDomainId, this.user as TeachActor, 'homework', this.tdoc);
         if (
             (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !(hwAfterDeadline?.open ?? false))) &&
             !this.user.own(this.tdoc) &&
-            !this.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD)
+            !this.user.hasPerm(PERM.PERM_VIEW_HOMEWORK_HIDDEN_SCOREBOARD) &&
+            !hwTeachAccess.canView
         ) {
             if (homeworkStart.required) Object.assign(this.response.body, { pdict: {}, psdict: {}, rdict: {} });
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;
         }
-        const hwStudentHasActiveRound = contest.isDone(this.tdoc) && !canEditHomework(this.user, this.tdoc)
+        const hwStudentHasActiveRound = contest.isDone(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwTeachAccess.canView
             ? await hasActiveExtendedRound(this.tdoc, this.user._id, hwNow)
             : false;
-        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwStudentHasActiveRound) {
+        if (contest.isDone(this.tdoc) && !allowsPostContestView(this.tdoc) && !canEditHomework(this.user, this.tdoc) && !hwTeachAccess.canView && !hwStudentHasActiveRound) {
             if (homeworkStart.required) Object.assign(this.response.body, { pdict: {}, psdict: {}, rdict: {} });
             await attachHomeworkWorkspace(this, authoritativeDomainId, tsdoc, {});
             return;
@@ -1002,9 +1075,9 @@ class HomeworkDetailHandler extends Handler {
             return;
         }
         const canManage = homeworkCanManage(this.user, this.tdoc);
-        const isActiveCollaborator = !canManage
-            && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc);
-        const hwExamControl = !canManage && !isActiveCollaborator
+        const isActiveCollaborator = hwTeachAccess.isCollaborator
+            || (!canManage && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc));
+        const hwExamControl = !canManage && !isActiveCollaborator && !hwTeachAccess.canView
             ? await loadStudentExamControlProjection({
                 tdoc: this.tdoc,
                 uid: this.user._id,

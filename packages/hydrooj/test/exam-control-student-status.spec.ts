@@ -1191,4 +1191,56 @@ describe('TIME.3 backend student control-status, obscurePaper and submit gating'
         expect(finishedErr).to.be.instanceOf(Error);
         expect((finishedErr as Error).name).to.equal('ContestClientFinishedError');
     });
+
+    it('P2 #70:T05-C-04: teach-collaborator handler/create/http preload skips polling, API, JSON, and non-GET requests', async () => {
+        const teachCollab = require('../src/model/teach-collaborator') as typeof import('../src/model/teach-collaborator');
+        let findOneCalls = 0;
+        teachCollab.setTeachCollaboratorCollectionForTest({
+            createIndex: async () => 'idx',
+            findOne: async () => {
+                findOneCalls += 1;
+                return { _id: new ObjectId() };
+            },
+        } as never);
+
+        let createHttpHook: ((h: Record<string, unknown>) => Promise<void>) | null = null;
+        const fakeCtx = {
+            db: { ensureIndexes: async () => undefined },
+            on(event: string, fn: (h: Record<string, unknown>) => Promise<void>) {
+                if (event === 'handler/create/http') createHttpHook = fn;
+            },
+        };
+        try {
+            await teachCollab.apply(fakeCtx as never);
+            expect(typeof createHttpHook).to.equal('function');
+
+            const skippedRequests: Array<Record<string, unknown>> = [
+                { method: 'get', json: false, path: `/contest/${TID.toHexString()}/round/control-status` },
+                { method: 'get', json: false, path: `/d/school/homework/${TID.toHexString()}/round/control-status` },
+                { method: 'get', json: false, path: '/teach-api/bank' },
+                { method: 'get', json: false, path: '/api/scores/export' },
+                { method: 'get', json: false, path: '/p/P101/self-check/status' },
+                { method: 'get', json: false, path: '/self-check/status' },
+                { method: 'post', json: false, path: `/teach/exam/${TID.toHexString()}/set-settings` },
+                { method: 'get', json: true, path: '/teach' },
+            ];
+            for (const req of skippedRequests) {
+                const actor: Record<string, unknown> = { _id: UID };
+                await createHttpHook!({ user: actor, domain: { _id: DOMAIN }, request: req });
+                expect(actor._hasTeachCollaboration, `skipped ${String(req.method)} ${String(req.path)} json=${String(req.json)}`).to.equal(false);
+            }
+            expect(findOneCalls).to.equal(0);
+
+            const htmlActor: Record<string, unknown> = { _id: UID };
+            await createHttpHook!({
+                user: htmlActor,
+                domain: { _id: DOMAIN },
+                request: { method: 'get', json: false, path: '/teach' },
+            });
+            expect(findOneCalls).to.equal(1);
+            expect(htmlActor._hasTeachCollaboration).to.equal(true);
+        } finally {
+            teachCollab.setTeachCollaboratorCollectionForTest(null);
+        }
+    });
 });

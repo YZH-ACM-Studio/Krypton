@@ -642,3 +642,102 @@ if (typeof resolveFn === 'function' && typeof parseFn === 'function') {
         });
     });
 }
+
+describe('P1 #85:T06-B-2 assertCourseExamWatchGate active collaborator bypass', () => {
+    it('allows active teach.collaborators on a bound contest even when the course is hidden and watch progress is 0', async () => {
+        const Module = require('module');
+        const originalLoad = Module._load;
+        const gatePath = resolve(hydroojRoot, 'src/lib/course-exam-gate.ts');
+        const prevGateCache = require.cache[gatePath];
+        let activeCollaborator = false;
+        const boundCourse = {
+            docId: new MongoObjectId('64a000000000000000000901'),
+            courseExam: { contestId: stubContestId, gate: 'all' },
+            hidden: true,
+            dag: sampleDag(),
+        };
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === gatePath) {
+                if (request === '../error') {
+                    return {
+                        ContestNotFoundError: TestContestNotFoundError,
+                        ValidationError: TestValidationError,
+                        localizedErrorText: localizedStub,
+                    };
+                }
+                if (request === '../model/contest') {
+                    return {
+                        getStatus: async () => null,
+                    };
+                }
+                if (request === './course-exam') {
+                    return {
+                        findCoursesBoundToExam: async () => [boundCourse],
+                        readStoredCourseExam: (val: unknown) => val,
+                        supportsCourseExam: () => true,
+                    };
+                }
+                if (request === './course-access') {
+                    return {
+                        canManageCourse: () => false,
+                        courseAccessibleTo: async () => false,
+                        courseUserGroupIds: async () => [],
+                        isCourseHidden: () => true,
+                    };
+                }
+                if (request === '../model/course-video-progress') {
+                    return {
+                        loadUserCourseProgress: async () => [],
+                    };
+                }
+                if (request === './teach-permissions' || request === './teach-access') {
+                    return {
+                        isActiveTeachCollaboratorForContestDoc: async () => activeCollaborator,
+                    };
+                }
+                if (request === '../model/builtin') {
+                    return {
+                        PERM: { PERM_EDIT_COURSE: 1n, PERM_EDIT_HOMEWORK: 2n, PERM_EDIT_CONTEST: 4n },
+                        PRIV: { PRIV_EDIT_SYSTEM: 1 },
+                    };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[gatePath];
+            const mod = require(gatePath) as { assertCourseExamWatchGate: (p: unknown) => Promise<void> };
+            const user = {
+                _id: 88,
+                own: () => false,
+                hasPerm: () => false,
+                hasPriv: () => false,
+            };
+            const contestDoc = {
+                _id: stubContestId,
+                docId: stubContestId,
+                rule: 'exam',
+                owner: 1,
+                maintainer: [],
+            };
+
+            // Non-collaborator student is rejected on hidden bound course
+            activeCollaborator = false;
+            let nonCollabErr: unknown = null;
+            try {
+                await mod.assertCourseExamWatchGate({ domainId: 'system', user, contest: contestDoc });
+            } catch (err) {
+                nonCollabErr = err;
+            }
+            expect(nonCollabErr).to.be.instanceOf(TestValidationError);
+
+            // Active teach.collaborators member bypasses watch/visibility gate without error
+            activeCollaborator = true;
+            await mod.assertCourseExamWatchGate({ domainId: 'system', user, contest: contestDoc });
+        } finally {
+            Module._load = originalLoad;
+            if (prevGateCache) require.cache[gatePath] = prevGateCache;
+            else delete require.cache[gatePath];
+        }
+    });
+});

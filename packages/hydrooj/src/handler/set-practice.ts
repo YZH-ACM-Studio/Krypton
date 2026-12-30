@@ -37,11 +37,48 @@ function practiceFilter(tdoc: Tdoc, uid: number, paper: PracticePaper) {
     return { domainId: tdoc.domainId, uid, pid: { $in: paper.pids }, 'setPractice.tid': tdoc.docId, 'setPractice.paperKey': paper.key };
 }
 
+async function loadPracticeProblems(domainId: string, pids: readonly number[]) {
+    if (typeof problem.getMulti !== 'function') {
+        return Promise.all(pids.map(async (pid) => (await practiceProblem(domainId, pid)).doc));
+    }
+    const uniquePids = Array.from(new Set(pids));
+    if (!uniquePids.length) return [];
+    const proj = [...(problem.PROJECTION_CONTEST_DETAIL ?? []), 'problemKind', 'config', 'reference'];
+    const docs = await problem.getMulti(domainId, { docId: { $in: uniquePids } }, proj as any).toArray();
+    const byPid = new Map(docs.map((doc) => [doc.docId, doc]));
+    const refsByDomain = new Map<string, Set<number>>();
+    for (const pid of uniquePids) {
+        const doc = byPid.get(pid);
+        if (!doc) throw localizeError(new NotFoundError(pid), 'Problem {0} not found.', pid);
+        const ref = doc.reference;
+        if (ref?.domainId && Number.isSafeInteger(ref.pid)) {
+            let set = refsByDomain.get(ref.domainId);
+            if (!set) {
+                set = new Set<number>();
+                refsByDomain.set(ref.domainId, set);
+            }
+            set.add(ref.pid);
+        }
+    }
+    const refDocs = new Map<string, any>();
+    await Promise.all(Array.from(refsByDomain.entries()).map(async ([refDomain, refPids]) => {
+        const loaded = await problem.getMulti(refDomain, { docId: { $in: Array.from(refPids) } }, ['domainId', 'docId', 'config', 'additional_file'] as any).toArray();
+        for (const item of loaded) refDocs.set(`${refDomain}:${item.docId}`, item);
+    }));
+    return pids.map((pid) => {
+        const doc = byPid.get(pid)!;
+        const ref = doc.reference;
+        const source = ref ? refDocs.get(`${ref.domainId}:${ref.pid}`) : doc;
+        if (!source) throw localizeError(new NotFoundError(pid), 'Problem {0} not found.', pid);
+        return { ...doc, config: parsePracticeConfigObject(source), additional_file: source.additional_file };
+    });
+}
+
 async function practiceWorkspace(handler: Handler, tdoc: Tdoc, paper: PracticePaper) {
     const tid = tdoc.docId;
     const uid = handler.user._id;
     const [docs, totals] = await Promise.all([
-        Promise.all(paper.pids.map(async (pid) => (await practiceProblem(tdoc.domainId, pid)).doc)),
+        loadPracticeProblems(tdoc.domainId, paper.pids),
         record.coll.aggregate<JournalFacts & { _id: number }>([
             { $match: practiceFilter(tdoc, uid, paper) }, { $sort: { _id: -1 } },
             { $group: { _id: '$pid', submits: { $sum: 1 }, lastStatus: { $first: { $cond: ['$judgeAt', '$status', null] } },
@@ -199,7 +236,7 @@ export class SetPracticeRecordsHandler extends Handler {
                 ? { kind: bindingKind, judged: binding.judged }
                 : { kind: 'programming', judged: language !== '_' };
             return cfg
-                ? getSetResultVisibility(cfg.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: tdoc.endAt }).details
+                ? getSetResultVisibility(cfg.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: tdoc.endAt, afterDeadlineOpen: true }).details
                 : examShowsVerdict(tdoc) && (fact.judged || homeworkShowsObjectiveVerdict(tdoc));
         };
         this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeAt, time, memory, setPractice }) => ({

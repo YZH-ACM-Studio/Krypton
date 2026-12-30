@@ -384,25 +384,23 @@ describe('teach container access', () => {
         const homework = teachActor(1, [PERM.PERM_CREATE_HOMEWORK]);
         const admin = teachActor(1, [], [PRIV.PRIV_EDIT_SYSTEM]);
         const nobody = teachActor(1);
-        expect(access.canCreateTeachType(training, 'practice')).to.equal(true);
-        expect(access.canCreateTeachType(admin, 'practice')).to.equal(true);
-        expect(access.canCreateTeachType(contest, 'practice')).to.equal(false);
-        expect(access.canCreateTeachType(homework, 'practice')).to.equal(false);
-        expect(access.canCreateTeachType(nobody, 'practice')).to.equal(false);
-        expect(access.canCreateTeachType(contest, 'oi')).to.equal(true);
-        expect(access.canCreateTeachType(admin, 'oi')).to.equal(true);
-        expect(access.canCreateTeachType(training, 'oi')).to.equal(false);
-        expect(access.canCreateTeachType(homework, 'oi')).to.equal(false);
+        for (const type of ['practice', 'acm', 'oi'] as const) {
+            expect(access.canCreateTeachType(admin, type)).to.equal(true);
+            expect(access.canCreateTeachType(training, type)).to.equal(false);
+            expect(access.canCreateTeachType(contest, type)).to.equal(false);
+            expect(access.canCreateTeachType(homework, type)).to.equal(false);
+            expect(access.canCreateTeachType(nobody, type)).to.equal(false);
+        }
         expect(access.canCreateTeachType(homework, 'homework')).to.equal(true);
         expect(access.canCreateTeachType(admin, 'homework')).to.equal(true);
         expect(access.canCreateTeachType(contest, 'homework')).to.equal(false);
         expect(access.canCreateTeachType(training, 'homework')).to.equal(false);
-        for (const type of ['exam', 'acm'] as const) {
-            expect(access.canCreateTeachType(contest, type)).to.equal(true);
-            expect(access.canCreateTeachType(homework, type)).to.equal(false);
-            expect(access.canCreateTeachType(training, type)).to.equal(false);
-            expect(access.canCreateTeachType(admin, type)).to.equal(true);
-        }
+        expect(access.canCreateTeachType(nobody, 'homework')).to.equal(false);
+        expect(access.canCreateTeachType(contest, 'exam')).to.equal(true);
+        expect(access.canCreateTeachType(admin, 'exam')).to.equal(true);
+        expect(access.canCreateTeachType(homework, 'exam')).to.equal(false);
+        expect(access.canCreateTeachType(training, 'exam')).to.equal(false);
+        expect(access.canCreateTeachType(nobody, 'exam')).to.equal(false);
     });
 
     it('reports owner, then maintainer, otherwise admin', () => {

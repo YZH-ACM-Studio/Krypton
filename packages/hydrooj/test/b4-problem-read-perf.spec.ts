@@ -1242,6 +1242,15 @@ describe('PERF-294: ProblemMainHandler.get quick/pjax bypasses and 200-capped co
                         },
                     };
                 }
+                if (request === '../model/virtual-account') {
+                    return {
+                        getVirtualAccountsByUids: async () => new Map(),
+                        listVirtualAccounts: async () => [],
+                        parseVirtualAccountUid: () => null,
+                        toVirtualAccountSummary: (v: any) => v,
+                        isVirtualAccountDoc: () => false,
+                    };
+                }
                 if (request === '../lib/container-visibility') {
                     return {
                         contestViewerClass: () => 'admin',
@@ -1373,6 +1382,352 @@ describe('PERF-294: ProblemMainHandler.get quick/pjax bypasses and 200-capped co
                 fullNewest.response.body.contestOptions.filter((o: any) => o.id === newestContest.docId.toHexString()).length,
                 1,
             );
+        } finally {
+            harness.restore();
+        }
+    });
+});
+
+describe('T03-C-05 & T03-C-06: lightweight download/self-check-status _prepare and batched postGetLinks', () => {
+    function loadDetailPerfHarness() {
+        const counts = {
+            solutionCount: 0,
+            discussionCount: 0,
+            problemGetStatus: 0,
+            userGetById: 0,
+            userGetList: 0,
+            permitsListForProblem: 0,
+            materializeMindmap: 0,
+            getVirtualAccountByUid: 0,
+            compileProgrammingStatement: 0,
+            getAntiAiMarkerClientView: 0,
+            resolveInheritedPracticeEnforcement: 0,
+            storageSignLink: 0,
+            storageSignLinks: [] as Array<{ targets: Array<{ path: string; filename?: string }>; noExpire: boolean; endpoint?: string }>,
+        };
+
+        const samplePdoc: any = {
+            domainId: 'system',
+            docId: 77,
+            pid: 'P77',
+            owner: 42,
+            title: 'Perf Problem',
+            statementFormat: 'structured-v1',
+            programmingStatement: {
+                schemaVersion: 1,
+                locale: 'zh-CN',
+                background: { state: 'absent', content: '' },
+                description: { state: 'present', content: 'body' },
+                input: { state: 'absent', content: '' },
+                output: { state: 'absent', content: '' },
+                examples: { state: 'absent', items: [] },
+                hints: { state: 'absent', content: '' },
+            },
+            content: 'desc',
+            config: { type: 'default' },
+            data: Array.from({ length: 12 }, (_, idx) => ({ name: `${idx + 1}.in`, size: 10 })),
+            additional_file: [{ name: 'diagram.png', size: 6 }],
+            knowledgeNodeIds: ['node-1'],
+            tag: [],
+            hidden: false,
+        };
+
+        const prevPermits = (global as any).Hydro.model.permits;
+        (global as any).Hydro.model.permits = {
+            async listForProblem() {
+                counts.permitsListForProblem += 1;
+                return [];
+            },
+            async listCompletedDataContributorUids() {
+                return [];
+            },
+            async listPendingContributionsForProblems() {
+                return [];
+            },
+        };
+
+        class BaseHandler {}
+        const noopDec = () => (_t: unknown, _k: string, d: PropertyDescriptor) => d;
+        const problemHandlerPath = require.resolve('../src/handler/problem.ts');
+        const prevLoad = Module._load;
+        Module._load = function patchedLoad(request: string, parent: NodeModule, isMain: boolean) {
+            if (request === '../service/bus' || request === './bus') {
+                return { __esModule: true, default: { parallel: async () => undefined, on() {}, emit() {}, broadcast() {} }, parallelAllSettled: async (x: any) => x };
+            }
+            if (request === '../service/db' || request === './db') {
+                return { __esModule: true, default: { collection: () => ({ createIndex() {}, find: () => makeChainCursor([]) }) } };
+            }
+            if (parent?.filename === problemHandlerPath) {
+                if (request === './problem-reference') {
+                    return { __esModule: true, getVisibleReferencedProblems: async () => ({}), normalizeProblemDocIds: (v: any) => v };
+                }
+                if (request === '../service/server') {
+                    return {
+                        Handler: BaseHandler,
+                        param: realParam,
+                        post: noopDec,
+                        query: noopDec,
+                        route: noopDec,
+                        Query: (_s: unknown, r: unknown) => r,
+                        Types: realTypes,
+                        requireSudo: (_t: unknown, _k: string, d: PropertyDescriptor) => d,
+                    };
+                }
+                if (request === './contest') {
+                    return { ContestDetailBaseHandler: BaseHandler, canBrowseAssignRestrictedContests: () => false };
+                }
+                if (request === '../model/solution') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            async count() {
+                                counts.solutionCount += 1;
+                                return 3;
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/discussion') {
+                    return {
+                        __esModule: true,
+                        async count() {
+                            counts.discussionCount += 1;
+                            return 4;
+                        },
+                    };
+                }
+                if (request === '../model/problem') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            PROJECTION_PUBLIC: ['domainId', 'docId', 'pid', 'content', 'config', 'data', 'additional_file'],
+                            PROJECTION_MANAGED_EDITOR: ['domainId', 'docId', 'pid', 'content', 'config', 'data', 'additional_file'],
+                            assertProblemAclDomain() {},
+                            canSubmitProblem: () => true,
+                            canEditProblemContent: () => false,
+                            canEditProblemData: () => false,
+                            canEditProblemTags: () => false,
+                            canEditProblemMetadata: () => false,
+                            canManageProblemCollaborators: () => false,
+                            canManageProblemContributions: () => false,
+                            canArchiveProblem: () => false,
+                            canViewProblemData: () => true,
+                            canViewProblemSelfCheck: () => true,
+                            async getViewableAuthorized() {
+                                return { ...samplePdoc };
+                            },
+                            async getCapabilityAuthorized() {
+                                return { ...samplePdoc };
+                            },
+                            async getViewDataAuthorized() {
+                                return { ...samplePdoc };
+                            },
+                            async getSelfCheckAuthorized() {
+                                return { ...samplePdoc };
+                            },
+                            async getStatus() {
+                                counts.problemGetStatus += 1;
+                                return null;
+                            },
+                            async getAntiAiMarkerClientView() {
+                                counts.getAntiAiMarkerClientView += 1;
+                                return { schemaVersion: 1, markers: [] };
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            async getById(_d: string, uid: number) {
+                                counts.userGetById += 1;
+                                return { _id: uid, uname: `u${uid}` };
+                            },
+                            async getList(_d: string, uids: number[]) {
+                                counts.userGetList += 1;
+                                return Object.fromEntries(uids.map((uid) => [uid, { _id: uid, uname: `u${uid}` }]));
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/managed-problem-authoring') {
+                    return {
+                        async materializeKnowledgeMindmapTags() {
+                            counts.materializeMindmap += 1;
+                            return { mapIds: [], mapTitle: '', nodeIds: [], nodePaths: [], tags: [] };
+                        },
+                    };
+                }
+                if (request === '../model/virtual-account') {
+                    return {
+                        async getVirtualAccountByUid() {
+                            counts.getVirtualAccountByUid += 1;
+                            return null;
+                        },
+                        toVirtualAccountSummary: (v: any) => v,
+                        isVirtualAccountDoc: () => false,
+                    };
+                }
+                if (request === '../lib/programming-statement') {
+                    return {
+                        compileProgrammingStatement() {
+                            counts.compileProgrammingStatement += 1;
+                            return 'desc';
+                        },
+                        programmingStatementClientView: () => ({ schemaVersion: 1 }),
+                        emptyProgrammingStatement: () => ({}),
+                        previewLegacyProgrammingStatement: () => ({}),
+                        programmingStatementFormError: () => null,
+                        programmingStatementLimits: () => ({}),
+                        ProgrammingStatementValidationError: class extends Error {},
+                    };
+                }
+                if (request === '../model/practice-integrity-access') {
+                    return {
+                        async resolveInheritedPracticeEnforcement() {
+                            counts.resolveInheritedPracticeEnforcement += 1;
+                            return { prohibitExternalCodeInjection: false, removeIndependentSubmitForm: false };
+                        },
+                    };
+                }
+                if (request === '../lib/problem-self-check') {
+                    return {
+                        buildProblemSelfCheckStatusView: async () => ({ ok: true, summary: { status: 'not_run' } }),
+                    };
+                }
+                if (request === '../model/storage') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            async getMeta() {
+                                return { size: 10 };
+                            },
+                            async signDownloadLink() {
+                                counts.storageSignLink += 1;
+                                return '/signed-single';
+                            },
+                            async signDownloadLinks(targets: Array<{ path: string; filename?: string }>, noExpire = false, endpoint?: string) {
+                                counts.storageSignLinks.push({ targets, noExpire, endpoint });
+                                return targets.map((t) => `/signed-batch/${t.filename}`);
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/oplog') {
+                    return { __esModule: true, log: async () => undefined };
+                }
+                if (request === '../model/contest') {
+                    return { __esModule: true, isDone: () => true };
+                }
+                if (request === '../model/setting') {
+                    return {
+                        __esModule: true,
+                        langs: { cpp: { disabled: false, remote: false, hidden: false } },
+                        SETTINGS_BY_KEY: { codeLang: { range: { cpp: 'C++' } } },
+                    };
+                }
+                if (request === '../model/builtin' || request === '../error') {
+                    return prevLoad.call(this, request, parent, isMain);
+                }
+                if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../service/')) {
+                    return new Proxy({}, { get: (_t, k) => (k === '__esModule' || k === 'then' ? undefined : () => ({})) });
+                }
+            }
+            return prevLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[problemHandlerPath];
+            const mod = require(problemHandlerPath) as typeof import('../src/handler/problem');
+            function makeInst(Cls: any) {
+                const h = new Cls();
+                Object.assign(h, {
+                    domain: { _id: 'system', langs: '' },
+                    user: { _id: 99, hasPriv: () => true, hasPerm: () => true, own: () => false },
+                    request: { json: false, method: 'get', query: {}, body: {} },
+                    response: { body: {} },
+                    UiContext: {},
+                    args: {},
+                    ctx: { setting: { get: () => 20 }, parallel: async () => undefined },
+                    translate: (s: string) => s,
+                    url: (n: string) => `/${n}`,
+                    checkPerm() {},
+                    checkPriv() {},
+                });
+                return h;
+            }
+            return {
+                mod,
+                samplePdoc,
+                counts,
+                makeInst,
+                resetCounts() {
+                    for (const key of Object.keys(counts) as Array<keyof typeof counts>) {
+                        if (Array.isArray(counts[key])) (counts[key] as unknown[]).length = 0;
+                        else (counts[key] as number) = 0;
+                    }
+                },
+                restore() {
+                    (global as any).Hydro.model.permits = prevPermits;
+                },
+            };
+        } finally {
+            Module._load = prevLoad;
+        }
+    }
+
+    it('skips detail-only hydration on ProblemFileDownloadHandler and ProblemSelfCheckStatusHandler', async () => {
+        const harness = loadDetailPerfHarness();
+        try {
+            harness.resetCounts();
+            const dlHandler = harness.makeInst(harness.mod.ProblemFileDownloadHandler);
+            await dlHandler._prepare('system', 77);
+            await dlHandler.get({}, 'testdata', '1.in', false, undefined as any);
+            assert.equal(dlHandler.response.redirect, '/signed-single');
+            assert.equal(harness.counts.solutionCount, 0);
+            assert.equal(harness.counts.discussionCount, 0);
+            assert.equal(harness.counts.problemGetStatus, 0);
+            assert.equal(harness.counts.userGetById, 0);
+            assert.equal(harness.counts.permitsListForProblem, 0);
+            assert.equal(harness.counts.materializeMindmap, 0);
+            assert.equal(harness.counts.getVirtualAccountByUid, 0);
+            assert.equal(harness.counts.compileProgrammingStatement, 0);
+            assert.equal(harness.counts.getAntiAiMarkerClientView, 0);
+            assert.equal(harness.counts.resolveInheritedPracticeEnforcement, 0);
+
+            harness.resetCounts();
+            const statusHandler = harness.makeInst(harness.mod.ProblemSelfCheckStatusHandler);
+            await statusHandler._prepare('system', 77);
+            await statusHandler.prepare();
+            await statusHandler.get();
+            assert.deepEqual(statusHandler.response.body, { ok: true, summary: { status: 'not_run' } });
+            assert.equal(harness.counts.solutionCount, 0);
+            assert.equal(harness.counts.discussionCount, 0);
+            assert.equal(harness.counts.problemGetStatus, 0);
+            assert.equal(harness.counts.userGetById, 0);
+            assert.equal(harness.counts.permitsListForProblem, 0);
+            assert.equal(harness.counts.materializeMindmap, 0);
+            assert.equal(harness.counts.getVirtualAccountByUid, 0);
+            assert.equal(harness.counts.compileProgrammingStatement, 0);
+            assert.equal(harness.counts.getAntiAiMarkerClientView, 0);
+            assert.equal(harness.counts.resolveInheritedPracticeEnforcement, 0);
+        } finally {
+            harness.restore();
+        }
+    });
+
+    it('uses batched storage.signDownloadLinks once in ProblemFilesHandler.postGetLinks with zero singular signDownloadLink calls', async () => {
+        const harness = loadDetailPerfHarness();
+        try {
+            harness.resetCounts();
+            const filesHandler = harness.makeInst(harness.mod.ProblemFilesHandler);
+            filesHandler.pdoc = { ...harness.samplePdoc };
+            const names = harness.samplePdoc.data.map((d: any) => d.name);
+            await filesHandler.postGetLinks('system', new Set(names), 'testdata');
+            assert.equal(harness.counts.storageSignLink, 0, 'singular signDownloadLink must not be called in bulk link signing');
+            assert.equal(harness.counts.storageSignLinks.length, 1);
+            assert.equal(harness.counts.storageSignLinks[0].targets.length, 12);
+            assert.deepEqual(Object.keys(filesHandler.response.body.links), names);
         } finally {
             harness.restore();
         }

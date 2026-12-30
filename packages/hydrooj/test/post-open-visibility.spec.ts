@@ -1375,4 +1375,377 @@ describe('POST.2 unified after-deadline open condition (Q4-Q6, Q13-Q20, A04-A07,
         assert.match(paperHandlerSrc, /hasActiveExtendedRound\(/);
         assert.match(homeworkHandlerSrc, /hasActiveExtendedRound\(/);
     });
+
+    it('T05A-2: closed late policy normalizes formalSetEnd consistently across visibility, score, student-state, projection, status-filter, workspace, and practice records', async () => {
+        const {
+            createDraftConfig: draftCfg,
+            SET_DEFAULT_PERMISSIONS: defaultPerms,
+        } = require('@hydrooj/common') as typeof import('@hydrooj/common');
+        const {
+            getSetResultVisibility: readSetVisibility,
+        } = require('../src/lib/set-result-visibility.ts') as typeof import('../src/lib/set-result-visibility');
+        const {
+            canShowFormalSetScore: readCanShowFormalSetScore,
+        } = require('../src/lib/set-round-score-visible.ts') as typeof import('../src/lib/set-round-score-visible');
+        const {
+            loadSetStudentState: readSetStudentState,
+            setWorkspaceState: readWorkspaceState,
+        } = require('../src/lib/set-student-state.ts') as typeof import('../src/lib/set-student-state');
+        const { buildSetWorkspace: buildWorkspaceView } = require('../src/lib/set-workspace.ts') as typeof import('../src/lib/set-workspace');
+        const contestApi = require('../src/model/contest.ts') as typeof import('../src/model/contest');
+        const examControlApi = require('../src/model/exam-control.ts') as typeof import('../src/model/exam-control');
+
+        for (const c of collections.values()) c.docs = [];
+        problems.clear();
+        problems.set(1, { docId: 1, problemKind: 'single', config: { type: 'objective', maxScore: 50, answers: { q1: ['A', 50] } } });
+        problems.set(2, { docId: 2, problemKind: 'programming', config: { type: 'default', maxScore: 100 } });
+
+        const beginAt = new Date('2027-03-01T09:00:00.000Z');
+        const onTimeAt = new Date('2027-03-01T10:00:00.000Z');
+        const closedLateAt = new Date('2027-03-01T10:10:00.000Z');
+        const scheduledEndAt = new Date('2027-03-01T12:00:00.000Z');
+        const now = new Date('2027-03-01T10:25:00.000Z');
+
+        const cfg = draftCfg('exam');
+        cfg.publication = 'published';
+        cfg.settings.scoreboard = 'after_end';
+        cfg.settings.feedback.objective = { when: 'after_deadline', reveal: 'full' };
+        cfg.settings.feedback.code = { when: 'after_deadline', reveal: 'full', afterDeadline: 'full' };
+        cfg.settings.late = {
+            enabled: false,
+            history: [{
+                until: closedLateAt,
+                endAt: scheduledEndAt,
+                revision: 2,
+                terms: { enabled: true, onTimeAt, rules: { 0: 0.8 } },
+            }],
+        };
+        cfg.settings.authorization = {
+            defaults: { ...defaultPerms, afterEnd: true },
+            groups: [{ groupId: groupId.toHexString(), problems: 'answer', records: 'self', scoreboard: true, afterEnd: true }],
+        };
+
+        const closedLateDoc: Tdoc = {
+            _id: new ObjectId(),
+            domainId,
+            docId: tid,
+            docType: 30,
+            owner: 1,
+            title: 'Closed Late Exam',
+            content: '',
+            rule: 'exam',
+            entryMode: 'client_required',
+            clientLoginBlockAfterMinutes: 10,
+            postExamBufferMinutes: 0,
+            pids: [1, 2],
+            beginAt,
+            endAt: scheduledEndAt,
+            setConfig: cfg,
+            setPoints: {
+                1: { rawMax: 50, points: 50 },
+                2: { rawMax: 100, points: 50 },
+            },
+        } as unknown as Tdoc;
+        storedContest = closedLateDoc;
+
+        const roundId = new ObjectId();
+        const beforeOnTimeAt = new Date('2027-03-01T09:30:00.000Z');
+        const rdoc = {
+            _id: new ObjectId(),
+            domainId,
+            tid,
+            uid: 11,
+            pid: 2,
+            status: STATUS.STATUS_ACCEPTED,
+            score: 100,
+            judgeAt: beforeOnTimeAt,
+            setAcceptedAt: beforeOnTimeAt,
+            setRoundId: roundId,
+            time: 12,
+            memory: 1024,
+            testCases: [{ id: 1, status: STATUS.STATUS_ACCEPTED, score: 100 }],
+            judgeTexts: ['ok'],
+            compilerTexts: [],
+        } as unknown as RecordDoc;
+        await coll('contest.rounds').insertOne({
+            _id: roundId,
+            domainId,
+            tid,
+            participantKey: 'u:11',
+            roundNo: 1,
+            state: 'closed',
+            startedAt: beginAt,
+            closedAt: closedLateAt,
+            closeReason: 'timeout',
+            paperPids: [1, 2],
+            total: 100,
+            passed: true,
+            detail: {
+                1: { pid: 1, score: 50, status: STATUS.STATUS_ACCEPTED },
+                2: { pid: 2, score: 50, status: STATUS.STATUS_ACCEPTED },
+            },
+        });
+        await coll('contest.answers').insertOne({
+            domainId,
+            roundId,
+            pid: 1,
+            version: 1,
+            acceptedAt: onTimeAt,
+            rawScore: 50,
+            status: STATUS.STATUS_ACCEPTED,
+            body: { q1: 'A' },
+            judgeResult: { q1: 'correct' },
+        });
+        await coll('record').insertOne(rdoc);
+        await coll('document.status').insertOne({ domainId, docType: 30, docId: tid, uid: 11, attend: 1, startAt: beginAt });
+
+        const directory = new InMemoryStudentDirectory({
+            students: [studentRecord({ domainId, boundUserId: 11, studentId: 'S11', realName: 'Student 11', groupIds: [groupId] })],
+        });
+
+        await withStudentDirectory(directory, async () => {
+            const afterState = await examControlApi.resolveContestAfterDeadlineState(domainId, tid, now, closedLateDoc);
+            assert.equal(afterState.open, true);
+
+            // 1) getSetResultVisibility normalizes clock.endAt via formalSetEnd
+            assert.deepEqual(
+                readSetVisibility(cfg.settings, { kind: 'single', judged: false }, {
+                    now,
+                    endAt: scheduledEndAt,
+                    roundClosedAt: closedLateAt,
+                    afterDeadlineOpen: true,
+                }),
+                { score: true, verdict: true, details: true },
+            );
+            assert.deepEqual(
+                readSetVisibility(cfg.settings, { kind: 'programming', judged: true }, {
+                    now,
+                    endAt: scheduledEndAt,
+                    roundClosedAt: closedLateAt,
+                    afterDeadlineOpen: true,
+                }),
+                { score: true, verdict: true, details: true },
+            );
+
+            // 2) canShowFormalSetScore respects formalEnd under afterEnd=true and revokes under afterEnd=false once formalEnd passes
+            const roundDoc = await coll('contest.rounds').findOne({ _id: roundId });
+            assert.equal(
+                await readCanShowFormalSetScore(
+                    closedLateDoc,
+                    cfg,
+                    roundDoc as never,
+                    async () => cfg.settings.authorization!.groups[0],
+                    now,
+                    { afterDeadlineOpen: true },
+                ),
+                true,
+            );
+            assert.equal(
+                await readCanShowFormalSetScore(
+                    closedLateDoc,
+                    cfg,
+                    roundDoc as never,
+                    async () => ({ ...cfg.settings.authorization!.groups[0], afterEnd: false }),
+                    now,
+                    { afterDeadlineOpen: true },
+                ),
+                false,
+            );
+
+            // 3) loadSetStudentState + buildSetWorkspace keep visibility open at 10:25 (< 12:00)
+            const studentState = await readSetStudentState(closedLateDoc, 11, null, now, { afterDeadline: afterState });
+            assert.equal(studentState.officialResult?.showScore, true);
+            assert.equal(studentState.journal.get(2)?.lastStatus, STATUS.STATUS_ACCEPTED);
+            assert.equal(studentState.journal.get(2)?.lastScore, 50);
+
+            const closedAccessWs = buildWorkspaceView({
+                kind: 'paper',
+                tdoc: closedLateDoc,
+                tsdoc: { attend: 1, startAt: beginAt },
+                now,
+                mode: 'browser',
+                problems: [
+                    { pid: 1, title: 'Choice', kind: 'single', score: 50 },
+                    { pid: 2, title: 'Code', kind: 'programming', score: 50, judged: true },
+                ],
+                paperFacts: null,
+                ...readWorkspaceState(studentState),
+                permissions: { ...cfg.settings.authorization!.groups[0], afterEnd: false },
+                canAttend: false,
+                canUnrank: false,
+                canShowScoreboard: true,
+                postContestPracticeOpen: false,
+                postContestViewClosed: false,
+                virtualAvailable: false,
+                canClarify: false,
+                team: null,
+                announcements: [],
+                clarifications: [],
+                student: { name: 'Student 11', studentId: 'S11' },
+                urls: {
+                    back: null, manage: null, overview: '/paper/1', problem: null, submit: null, pretest: null,
+                    submitCode: null, recordDetail: '/record/:rid', records: '/record', ranking: null, clarify: null,
+                    print: null, start: null, attend: null, draftList: null, draftUpsert: null, submitKind: null,
+                    lockKind: null, finalize: null, virtual: null, practice: null, teamProblem: null,
+                },
+            });
+            assert.notEqual(closedAccessWs.locked, null);
+
+            const ws = buildWorkspaceView({
+                kind: 'paper',
+                tdoc: closedLateDoc,
+                tsdoc: { attend: 1, startAt: beginAt },
+                now,
+                mode: 'browser',
+                problems: [
+                    { pid: 1, title: 'Choice', kind: 'single', score: 50 },
+                    { pid: 2, title: 'Code', kind: 'programming', score: 50, judged: true },
+                ],
+                paperFacts: null,
+                ...readWorkspaceState(studentState),
+                canAttend: false,
+                canUnrank: false,
+                canShowScoreboard: true,
+                postContestPracticeOpen: false,
+                postContestViewClosed: false,
+                virtualAvailable: false,
+                canClarify: false,
+                team: null,
+                announcements: [],
+                clarifications: [],
+                student: { name: 'Student 11', studentId: 'S11' },
+                urls: {
+                    back: null, manage: null, overview: '/paper/1', problem: null, submit: null, pretest: null,
+                    submitCode: null, recordDetail: '/record/:rid', records: '/record', ranking: null, clarify: null,
+                    print: null, start: null, attend: null, draftList: null, draftUpsert: null, submitKind: null,
+                    lockKind: null, finalize: null, virtual: null, practice: null, teamProblem: null,
+                },
+            });
+            assert.equal(ws.phase, 'ended');
+            assert.equal(ws.objectiveVerdictVisible, true);
+            assert.equal(ws.groups[0].items[0].feedback?.score, true);
+            assert.equal(ws.groups[1].items[0].feedback?.details, true);
+
+            // 4) applyProjectionBatch + canFilterRecordStatus (with real Date >= formalSetEnd)
+            const [projectedRecord] = await contestApi.applyProjectionBatch(
+                closedLateDoc,
+                [rdoc],
+                { _id: 11, own: () => false, hasPerm: () => false, hasPriv: () => false } as never,
+                { now, afterDeadlineOpen: afterState.open },
+            );
+            assert.equal(projectedRecord.status, STATUS.STATUS_ACCEPTED);
+            assert.equal(projectedRecord.score, 100);
+
+            const RealDate = Date;
+            class MockNowDate extends RealDate {
+                constructor(...args: unknown[]) {
+                    super(args.length === 0 ? now.getTime() : (args[0] as number));
+                }
+
+                static override now() { return now.getTime(); }
+
+                static [Symbol.hasInstance](instance: unknown) {
+                    return instance instanceof RealDate;
+                }
+            }
+            global.Date = MockNowDate as unknown as DateConstructor;
+            try {
+                assert.equal(await contestApi.canFilterRecordStatus(closedLateDoc, false, 2), true);
+            } finally {
+                global.Date = RealDate;
+            }
+        });
+
+        // 5) SetPracticeRecordsHandler.get passes afterDeadlineOpen: true and honors formalSetEnd
+        const setPracticePath = require.resolve('../src/handler/set-practice.ts');
+        const Mod = require('module') as { _load: Function };
+        const originalLoad = Mod._load;
+        const practiceRecordRow = {
+            _id: new ObjectId(),
+            pid: 2,
+            uid: 11,
+            status: STATUS.STATUS_ACCEPTED,
+            lang: 'cc',
+            score: 100,
+            judgeAt: new Date('2027-03-01T10:24:00.000Z'),
+            time: 42,
+            memory: 4096,
+            setPractice: { kind: 'programming', judged: true },
+        };
+        const practiceCfg = draftCfg('homework');
+        practiceCfg.publication = 'published';
+        practiceCfg.settings.feedback.code = { when: 'after_deadline', reveal: 'verdict', afterDeadline: 'full' };
+        practiceCfg.settings.late = {
+            enabled: false,
+            history: [{
+                until: new Date(Date.now() - 10 * 60_000),
+                endAt: new Date(Date.now() + 60 * 60_000),
+                revision: 2,
+                terms: { enabled: true, onTimeAt: new Date(Date.now() - 20 * 60_000), rules: { 0: 0.8 } },
+            }],
+        };
+        const practiceTdoc = {
+            domainId,
+            docId: tid,
+            title: 'Practice',
+            rule: 'homework',
+            beginAt: new Date(Date.now() - 120 * 60_000),
+            endAt: practiceCfg.settings.late.history![0].endAt,
+            pids: [2],
+            setConfig: practiceCfg,
+        };
+        Mod._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === setPracticePath) {
+                if (request === '../service/server') {
+                    return {
+                        Handler: class {
+                            domain = { _id: domainId };
+                            user = { _id: 11, uname: 's11' };
+                            response: { body?: any; headers: Record<string, string>; addHeader(k: string, v: string): void } = {
+                                headers: {},
+                                addHeader(k: string, v: string) { this.headers[k] = v; },
+                            };
+                        },
+                        query: () => () => undefined,
+                        route: () => () => undefined,
+                        Types: new Proxy({}, { get: () => 'Any' }),
+                    };
+                }
+                if (request === '../model/contest') return { get: async () => practiceTdoc };
+                if (request === '../lib/set-practice') {
+                    return {
+                        requirePracticePaper: async () => ({ key: 'open', pids: [2], points: undefined }),
+                    };
+                }
+                if (request === '../model/record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            coll: {
+                                find() {
+                                    const c = { sort: () => c, skip: () => c, limit: () => c, toArray: async () => [practiceRecordRow] };
+                                    return c;
+                                },
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/system') return { __esModule: true, default: { get: () => 20 } };
+                if (request === '../model/setting') return { langs: { cc: { display: 'C++' } } };
+                if (request === './paper') return { projectAndAbsolutizeStudentPdict: async () => ({}) };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        let SetPracticeRecordsHandlerCtor: new () => { get: (...args: unknown[]) => Promise<void>; response: { body: { rdocs: Array<Record<string, unknown>> } } };
+        try {
+            delete require.cache[setPracticePath];
+            ({ SetPracticeRecordsHandler: SetPracticeRecordsHandlerCtor } = require(setPracticePath));
+        } finally {
+            Mod._load = originalLoad;
+        }
+        const practiceHandler = new SetPracticeRecordsHandlerCtor();
+        await practiceHandler.get({}, tid, 'open', 2);
+        assert.equal(practiceHandler.response.body.rdocs[0].time, 42);
+        assert.equal(practiceHandler.response.body.rdocs[0].memory, 4096);
+    });
 });

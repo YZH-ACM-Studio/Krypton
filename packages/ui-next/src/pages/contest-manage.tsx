@@ -443,8 +443,10 @@ interface ContestUserPageData {
   tdoc?: ContestDoc;
   tsdocs?: ContestUserStatusDoc[];
   udict?: Record<string, GenericUserDoc>;
+  canStar?: boolean;
   unrankRoster?: {
     applicable?: boolean;
+    canStar?: boolean;
     enabled?: boolean;
     saved?: boolean;
     uids?: number[];
@@ -1616,7 +1618,18 @@ export function ContestUserPage() {
   const rosterUids = new Set(roster?.uids || []);
   const candidateUids = new Set((roster?.candidates || []).map((candidate) => candidate.uid));
   const retainedUids = [...rosterUids].filter((uid) => !candidateUids.has(uid));
-  const showManualStar = canStar && !rosterSaved;
+  const storedConfig = storedSetConfigOrNull(tdoc);
+  const configuredCanStar = !isTeamMode
+    && storedConfig?.purpose === 'contest'
+    && (storedConfig.settings.codePolicy === 'acm' || storedConfig.settings.codePolicy === 'highest');
+  const effectiveCanStar = typeof data.canStar === 'boolean'
+    ? data.canStar
+    : typeof roster?.canStar === 'boolean'
+      ? roster.canStar
+      : storedConfig
+        ? configuredCanStar
+        : canStar;
+  const showManualStar = effectiveCanStar && !rosterSaved;
   const [userTab, setUserTab] = useState<'list' | 'add'>('list');
   const [selectedUsers, setSelectedUsers] = useState<UserOption[]>([]);
   const searchUsers = useCallback(

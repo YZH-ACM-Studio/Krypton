@@ -644,7 +644,7 @@ export async function loadSetStudentState(
             if (!fact) throw new TypeError('set_round_problem_missing');
             return getSetResultVisibility(config.settings, fact, {
                 now,
-                endAt: tdoc.endAt,
+                endAt: formalEnd,
                 roundClosedAt: source.closedAt,
                 afterDeadlineOpen: afterDeadline.open,
             });
@@ -685,7 +685,7 @@ export async function loadSetStudentState(
         const studentHasActiveRound = round ? isRoundActiveAt(config.settings, formalEnd, round, now) : false;
         const inaccessible = obscured
             || permissions?.problems === 'hidden'
-            || (permissions?.afterEnd === false && now >= tdoc.endAt && !studentHasActiveRound);
+            || (permissions?.afterEnd === false && now >= formalEnd && !studentHasActiveRound);
         const showScore = includeJournalAndResult
             && !inaccessible
             && !config.settings.experience?.hideTotalScore

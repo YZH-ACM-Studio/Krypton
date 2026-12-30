@@ -195,7 +195,14 @@ require.cache[servicePath] = {
     exports: { createAclService: () => aclService },
 } as NodeModule;
 Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
-    if (request === 'hydrooj') return { ObjectId: FakeObjectId };
+    if (request === 'hydrooj') {
+        return {
+            ObjectId: FakeObjectId,
+            ValidationError: class ValidationError extends Error {
+                name = 'ValidationError';
+            },
+        };
+    }
     return originalLoad.call(this, request, parent, isMain);
 };
 let model: typeof import('../src/model');
@@ -460,5 +467,79 @@ describe('legacy canonical model compatibility', () => {
         expect((model as any).publicPermitsModel).not.to.have.property('repairLegacyMaintainerWithoutCanonical');
         expect((model as any).publicPermitsModel).to.have.property('prepareProblemWriteClaim');
         expect((model as any).publicPermitsModel).to.have.property('bootstrapManagedDraftAuthorForAdmin');
+    });
+
+    it('allows non-managed maintainer and collaborator operations with active maintain claims while rejecting collaborators claims on maintainers', async () => {
+        // Non-managed maintainer grant/revoke/revokeByPair/revokePairs accept capability: 'maintain'
+        claims.set(1, { requestId: 'legacy-maintain-1', actor: 8, capability: 'maintain', state: 'active' });
+        await model.grant('system', 1, 9, 'maintainer', 8, {
+            requestId: 'legacy-grant-maintainer',
+            writeClaimRequestId: 'legacy-maintain-1',
+        });
+        expect(calls.grantDirect).to.have.lengthOf(1);
+
+        claims.set(2, { requestId: 'legacy-maintain-2', actor: 8, capability: 'maintain', state: 'active' });
+        expect(
+            await model.revoke('system', ids.directMaintainer as any, {
+                requestId: 'legacy-revoke-maintainer',
+                actor: 8,
+                writeClaimRequestId: 'legacy-maintain-2',
+            }),
+        ).to.equal(true);
+        expect(
+            await model.revokeByPair('system', 2, 9, {
+                requestId: 'legacy-revoke-pair-maintainer',
+                actor: 8,
+                writeClaimRequestId: 'legacy-maintain-2',
+            }),
+        ).to.equal(true);
+        await model.revokePairs('system', [{ pid: 2, uid: 9 }], {
+            requestId: 'legacy-revoke-pairs-maintainer',
+            actor: 8,
+            writeClaimRequestId: 'legacy-maintain-2',
+        });
+        expect(calls.revokePairs).to.have.lengthOf(3);
+
+        // Non-managed maintainer still rejects weak capability: 'collaborators'
+        claims.set(2, { requestId: 'legacy-collab-2', actor: 8, capability: 'collaborators', state: 'active' });
+        const weakErr = await model
+            .grant('system', 2, 9, 'verifier', 8, {
+                requestId: 'weak-overwrite-maintainer',
+                writeClaimRequestId: 'legacy-collab-2',
+            })
+            .catch((error) => error);
+        expect(weakErr).to.be.instanceOf(Error);
+
+        // Non-managed non-maintainer verifier accepts both 'collaborators' and 'maintain'
+        claims.set(1, { requestId: 'legacy-collab-1', actor: 8, capability: 'collaborators', state: 'active' });
+        await model.grant('system', 1, 9, 'verifier', 8, {
+            requestId: 'legacy-grant-verifier',
+            writeClaimRequestId: 'legacy-collab-1',
+        });
+        expect(calls.grantDirect).to.have.lengthOf(2);
+    });
+
+    it('rejects virtual account targets in bootstrapManagedDraftAuthorForAdmin before granting author permit', async () => {
+        const previousHydro = (global as any).Hydro;
+        (global as any).Hydro = {
+            model: {
+                virtualAccount: {
+                    getVirtualAccountByUid: async (uid: number) => (uid === 500 ? { uid: 500, active: true } : null),
+                },
+            },
+        };
+        try {
+            claims.set(8, { requestId: 'publish', actor: 9, capability: 'publish', state: 'active' });
+            const error = await model
+                .bootstrapManagedDraftAuthorForAdmin('system', 8, 500, 9, {
+                    requestId: 'admin-create-virtual',
+                    writeClaimRequestId: 'publish',
+                })
+                .catch((err) => err);
+            expect(error?.name).to.equal('ValidationError');
+            expect(calls.grantDirect).to.have.lengthOf(0);
+        } finally {
+            (global as any).Hydro = previousHydro;
+        }
     });
 });

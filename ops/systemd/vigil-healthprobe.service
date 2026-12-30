@@ -5,6 +5,7 @@ After=krypton-vigil.service
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/krypton-vigil
+EnvironmentFile=-/opt/krypton-vigil/.env
 ExecStart=/opt/krypton-vigil/.venv/bin/python -m app.scripts.health_probe
 User=root
 Group=root

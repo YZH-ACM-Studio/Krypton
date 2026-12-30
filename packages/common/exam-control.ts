@@ -1,4 +1,4 @@
-import type { SetFeedback } from './set-config';
+import { storedSetConfigOrNull, type SetFeedback, type SetPublication } from './set-config';
 
 export const EXAM_CONTROL_MINUTE_MS = 60_000;
 export const DEFAULT_CLIENT_POST_EXAM_BUFFER_MINUTES = 30;
@@ -1099,4 +1099,43 @@ export interface ExamControlOperationResult {
     denyCode?: ExamControlErrorCode;
     denyMessage?: string;
     networkSyncState?: 'not_required' | 'pending' | 'applied' | 'failed' | 'unknown';
+}
+
+export interface ContestExamAnswerControlSupportInput {
+    type?: string | null;
+    rule?: string | null;
+    participationMode?: string | null;
+    endAt?: Date | string | null;
+    setPublication?: SetPublication | null;
+    setConfig?: unknown;
+}
+
+function hasValidExamControlEndAt(endAt: Date | string | null | undefined): boolean {
+    if (endAt instanceof Date) return !Number.isNaN(endAt.getTime());
+    if (typeof endAt === 'string') return endAt.trim() !== '' && Number.isFinite(Date.parse(endAt));
+    return false;
+}
+
+/** Shared support predicate for single-student exam answer control across OJ API, Vigil, and UI. */
+export function contestSupportsExamAnswerControl(
+    input: ContestExamAnswerControlSupportInput | null | undefined,
+): boolean {
+    if (!input || typeof input !== 'object') return false;
+    if (input.type === 'practice' || input.rule === 'practice') return false;
+    if (input.participationMode === 'team') return false;
+    if (!hasValidExamControlEndAt(input.endAt)) return false;
+
+    let setPublication: SetPublication | null = null;
+    if (input.setPublication !== undefined) {
+        setPublication = input.setPublication;
+    } else if (input.setConfig !== undefined) {
+        try {
+            setPublication = storedSetConfigOrNull(input)?.publication ?? null;
+        } catch {
+            return false;
+        }
+    }
+
+    if (setPublication !== null) return setPublication === 'published';
+    return input.rule === 'exam';
 }

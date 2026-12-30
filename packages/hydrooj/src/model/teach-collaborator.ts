@@ -642,7 +642,11 @@ const SKIP_PRELOAD_EXACT_PATHS = new Set([
     '/user/tfa',
     '/user/webauthn',
 ]);
-const SKIP_PRELOAD_PREFIXES = ['/api/vigil/', '/paper/', '/api/scores/'];
+const SKIP_PRELOAD_PREFIXES = ['/api/vigil/', '/paper/', '/api/scores/', '/teach-api/', '/api/', '/self-check/status'];
+const SKIP_PRELOAD_PATTERNS = [
+    /^\/(?:contest|homework)\/[^/]+\/round\//,
+    /^\/p\/[^/]+\/self-check\/status(?:\/|$)/,
+];
 
 function shouldSkipPreload(rawPath: string | undefined): boolean {
     if (!rawPath) return false;
@@ -650,7 +654,8 @@ function shouldSkipPreload(rawPath: string | undefined): boolean {
     const match = /^\/d\/[^/]+(\/.*)?$/.exec(stripped);
     const path = match ? match[1] || '/' : stripped;
     if (SKIP_PRELOAD_EXACT_PATHS.has(path)) return true;
-    return SKIP_PRELOAD_PREFIXES.some((prefix) => path.startsWith(prefix));
+    if (SKIP_PRELOAD_PREFIXES.some((prefix) => path.startsWith(prefix))) return true;
+    return SKIP_PRELOAD_PATTERNS.some((pattern) => pattern.test(path));
 }
 
 const teachCollaboratorModel = {
@@ -722,6 +727,8 @@ export async function apply(ctx: Context): Promise<void> {
         const actor = h.user as (typeof h.user & { _hasTeachCollaboration?: boolean }) | undefined;
         if (!actor) return;
         actor._hasTeachCollaboration = false;
+        const method = typeof h.request?.method === 'string' ? h.request.method.toLowerCase() : '';
+        if (method !== 'get' || h.request?.json === true) return;
         if (shouldSkipPreload(h.request?.path)) return;
         const uid = normalizePositiveUid(actor._id);
         const domainId = h.domain?._id;

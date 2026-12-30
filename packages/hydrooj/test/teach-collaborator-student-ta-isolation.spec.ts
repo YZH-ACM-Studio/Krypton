@@ -162,6 +162,9 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === contestPath) {
                 if (request === '../context') return { Context: class {}, Service: class {} };
+            if (request === '../service/bus' || request === '../service/db' || request === './bus' || request === './db') {
+                return { __esModule: true, default: { parallel: async () => undefined, on: () => undefined, collection: () => ({}), ranked: async (d: unknown[]) => d.map((x, i) => [i + 1, x]) } };
+            }
                 if (request === '../service/server') {
                     return {
                         Handler: class {},
@@ -1448,12 +1451,21 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
             if (parent?.filename === rapidPassPath) {
                 if (request === '../service/server') {
-                    return { Handler: class { domain = { _id: domainId }; user = proctor; response = {}; request = {}; }, param: () => () => undefined, Types: { String: 'S', ObjectId: 'O' } };
+                    return {
+                        Handler: class { domain = { _id: domainId }; user = proctor; response = {}; request = {}; },
+                        param: () => () => undefined,
+                        Types: { String: 'S', ObjectId: 'O' },
+                    };
                 }
                 if (request === '../context') return { Context: class {} };
                 if (request === '../logger') return { logger: { info() {}, warn() {}, error() {} } };
                 if (request === '../service/db') return { __esModule: true, default: {} };
-                if (request === '../model/document') return { TYPE_CONTEST: 30 };
+                if (request === '../model/document') {
+                    return {
+                        TYPE_CONTEST: 30,
+                        getMulti: () => ({ project() { return this; }, sort() { return this; }, toArray: async () => [] }),
+                    };
+                }
                 if (request === '../lib/teach-rapid-pass') return {};
                 if (request === '../lib/contest-edit-boundary') return { withContestEditBoundary: (_d: string, _id: ObjectId, fn: () => unknown) => fn() };
             }
@@ -1493,5 +1505,353 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         const afterRevoke = await resolveTeachCapabilities(domainId, proctor, 'exam', examA);
         expect(afterRevoke.canManageExamAnswers).to.equal(false);
         expect(afterRevoke.role).to.equal('none');
+    });
+
+    it('O-T06-01 / T06-B-1: grants active collaborators preview mode (latch:false, full pool pids, team bypass) and gates verify URLs on canVerify across paper/homework/contest', async () => {
+        (globalThis as unknown as { Hydro?: Record<string, unknown> }).Hydro ||= { model: {}, module: {}, ui: {}, error: {}, locales: {}, script: {} };
+        const hydroRef = (globalThis as unknown as { Hydro: Record<string, unknown> }).Hydro;
+        hydroRef.model ||= {};
+        hydroRef.module ||= {};
+        hydroRef.ui ||= {};
+        hydroRef.error ||= {};
+        hydroRef.locales ||= {};
+        const { InMemoryStudentDirectory } = require('../src/lib/testing/in-memory-student-directory') as typeof import('../src/lib/testing/in-memory-student-directory');
+        const { withStudentDirectory } = require('../src/service/student-directory') as typeof import('../src/service/student-directory');
+        const paperPath = require.resolve('../src/handler/paper.ts');
+        const homeworkPath = require.resolve('../src/handler/homework.ts');
+        const contestPath = require.resolve('../src/handler/contest.ts');
+        const examControlPath = require.resolve('../src/model/exam-control.ts');
+        const setParticipationPath = require.resolve('../src/lib/set-participation-access.ts');
+
+        const verifierUid = 211;
+        const viewerUid = 212;
+        const verifier = makeStudentTa(verifierUid);
+        const viewer = makeStudentTa(viewerUid);
+
+        const paperTid = new ObjectId();
+        const homeworkTid = new ObjectId();
+        const contestTid = new ObjectId();
+
+        const makeCfg = (purpose: 'exam' | 'homework' | 'contest') => {
+            const cfg = createDraftConfig(purpose);
+            cfg.publication = 'published';
+            cfg.settings.draw = { enabled: true, quotas: { single: 1 }, redrawEachRound: false, allowRepeatAcrossRounds: false };
+            return cfg;
+        };
+
+        const docsById = new Map<string, Record<string, unknown>>([
+            [paperTid.toHexString(), {
+                _id: paperTid, docId: paperTid, domainId, docType: 30, owner: ownerUid,
+                title: 'Team Exam Pool', content: '', rule: 'exam', participationMode: 'team',
+                pids: [101, 102], beginAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 3_600_000),
+                setConfig: makeCfg('exam'),
+                setPoints: { 101: { rawMax: 100, points: 50 }, 102: { rawMax: 100, points: 50 } },
+            }],
+            [homeworkTid.toHexString(), {
+                _id: homeworkTid, docId: homeworkTid, domainId, docType: 30, owner: ownerUid,
+                title: 'Homework Pool', content: '', rule: 'homework',
+                pids: [101, 102], beginAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 3_600_000),
+                setConfig: makeCfg('homework'),
+                setPoints: { 101: { rawMax: 100, points: 50 }, 102: { rawMax: 100, points: 50 } },
+            }],
+            [contestTid.toHexString(), {
+                _id: contestTid, docId: contestTid, domainId, docType: 30, owner: ownerUid,
+                title: 'Team Contest Pool', content: '', rule: 'contest', participationMode: 'team',
+                pids: [101, 102], beginAt: new Date(Date.now() - 60_000), endAt: new Date(Date.now() + 3_600_000),
+                setConfig: makeCfg('contest'),
+                setPoints: { 101: { rawMax: 100, points: 50 }, 102: { rawMax: 100, points: 50 } },
+            }],
+        ]);
+
+        for (const docId of [paperTid, homeworkTid, contestTid]) {
+            coll.rows.push(
+                makeCollabRow({ domainId, docType: 30, docId, uid: verifierUid, capabilities: [...TEACH_COLLABORATOR_PRESETS.verifier] }),
+                makeCollabRow({ domainId, docType: 30, docId, uid: viewerUid, capabilities: [...TEACH_COLLABORATOR_PRESETS.viewer] }),
+            );
+        }
+
+        const latchCalls: Array<{ tid: string; latch: boolean }> = [];
+        const teamMembershipCalls: number[] = [];
+
+        const pdictDocs: Record<number, Record<string, unknown>> = {
+            101: { docId: 101, pid: 'P101', title: 'Q1', content: 'C1', problemKind: 'single', config: { type: 'objective', maxScore: 100, answers: { q1: ['A', 100, { kind: 'single', choices: ['1', '2'] }] } } },
+            102: { docId: 102, pid: 'P102', title: 'Q2', content: 'C2', problemKind: 'single', config: { type: 'objective', maxScore: 100, answers: { q1: ['B', 100, { kind: 'single', choices: ['3', '4'] }] } } },
+        };
+
+        const hydroGlobal = global as unknown as { Hydro?: Record<string, any> };
+        hydroGlobal.Hydro ||= {};
+        hydroGlobal.Hydro.model ||= {};
+        hydroGlobal.Hydro.module ||= {};
+        hydroGlobal.Hydro.module.hash ||= {};
+        hydroGlobal.Hydro.ui ||= {};
+        hydroGlobal.Hydro.error ||= {};
+        hydroGlobal.Hydro.locales ||= {};
+
+        class FakeHandler {
+            domain = { _id: domainId };
+            user: any;
+            session = {};
+            request = { method: 'get', json: false, ip: '127.0.0.1', body: {}, query: {} };
+            response: { body?: any; template?: string; redirect?: string } = { body: {} };
+            url(name: string, params?: Record<string, unknown>) {
+                if (name === 'problem_file_download') return `/p/${String(params?.pid)}/file/${String(params?.filename)}`;
+                return `/${name}`;
+            }
+
+            translate(s: string) { return s; }
+            checkPerm() {}
+            checkPriv() {}
+            paginate() { return [[], 0, 0]; }
+        }
+
+        const examControlStub = {
+            resolveContestAfterDeadlineState: async (_d: string, id: ObjectId, _now: Date, _doc: unknown, opts?: { latch?: boolean }) => {
+                latchCalls.push({ tid: id.toHexString(), latch: opts?.latch ?? true });
+                return { open: false, bufferEndAt: new Date(Date.now() + 3_600_000), blockingCount: 0, latestBlockingDeadline: null };
+            },
+            hasActiveExtendedRoundForUser: async () => false,
+            getParticipantControl: async () => null,
+            computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false }),
+            recordExamParticipantEntry: async () => undefined,
+        };
+
+        const problemStub = {
+            __esModule: true,
+            PROJECTION_PUBLIC: ['docId', 'pid', 'title', 'content', 'config', 'additional_file', 'reference', 'problemKind'],
+            PROJECTION_CONTEST_DETAIL: ['docId', 'pid', 'title', 'content', 'config', 'additional_file', 'reference'],
+            PROJECTION_CONTEST_LIST: ['docId', 'pid', 'title', 'config'],
+            assertProblemAclDomain() {},
+            async get(_d: string, pid: number) { return pdictDocs[pid] ? { ...pdictDocs[pid] } : null; },
+            getMulti(_d: string, query: { docId?: { $in?: number[] } }) {
+                const req = query?.docId?.$in ?? [];
+                return {
+                    sort() { return this; },
+                    toArray: async () => req.map((id) => pdictDocs[id]).filter(Boolean).map((d) => ({ ...d })),
+                };
+            },
+            async getList(_d: string, reqPids: number[]) {
+                return Object.fromEntries(reqPids.map((id) => [id, { ...pdictDocs[id] }]));
+            },
+            async getListViewableAuthorized(_d: string, reqPids: number[]) {
+                return Object.fromEntries(reqPids.map((id) => [id, { ...pdictDocs[id] }]));
+            },
+        };
+        (problemStub as Record<string, unknown>).default = problemStub;
+
+        const contestStub = {
+            RULES: { exam: { hidden: false }, homework: { hidden: false }, contest: { hidden: false } },
+            get: async (_d: string, id: ObjectId) => ({ ...docsById.get(id.toHexString())! }),
+            getStatus: async () => null,
+            getMultiClarification: async () => [],
+            isDone: () => false,
+            isNotStarted: () => false,
+            isOngoing: () => true,
+            isClientRequired: () => false,
+            isClientFinished: () => false,
+            getParticipationMode: (doc: { participationMode?: string }) => doc.participationMode || 'individual',
+            canShowScoreboardForUser: async () => false,
+            canShowSelfRecordForUser: async () => false,
+            requirePublishedForStudent() {},
+            usesAcmScoring: () => false,
+        };
+
+        const originalLoad = Module._load;
+        const savedExamControl = require.cache[examControlPath];
+        require.cache[examControlPath] = { id: examControlPath, filename: examControlPath, loaded: true, exports: examControlStub } as NodeModule;
+
+        const intercept = (request: string, parent: NodeModule | undefined): unknown => {
+            if (!parent?.filename) return undefined;
+            if (request === '../context') return { Context: class {}, Service: class {} };
+            if (request === '../service/bus' || request === '../service/db' || request === './bus' || request === './db') {
+                return { __esModule: true, default: { parallel: async () => undefined, on: () => undefined, collection: () => ({}), ranked: async (d: unknown[]) => d.map((x, i) => [i + 1, x]) } };
+            }
+            if (request === '../service/server') {
+                return {
+                    Handler: FakeHandler,
+                    ConnectionHandler: class {},
+                    param: () => () => undefined,
+                    query: () => () => undefined,
+                    route: () => () => undefined,
+                    post: () => () => undefined,
+                    subscribe: () => () => undefined,
+                    Type: class {},
+                    Types: new Proxy({}, { get: () => () => ({}) }),
+                };
+            }
+            if (request === '../model/builtin') return { PERM, PRIV, STATUS: { STATUS_ACCEPTED: 1, STATUS_CANCELED: 9, STATUS_IGNORED: 30 } };
+            if (request === '../model/contest') return contestStub;
+            if (parent?.filename === paperPath && request === './problem') return { ProblemDetailHandler: class {}, ProblemSubmitHandler: class {} };
+            if (parent?.filename === paperPath && request === './discussion') return { DiscussionDetailHandler: class {} };
+            if (parent?.filename === paperPath && request === './record') return { RecordDetailHandler: class {}, RecordListHandler: class {} };
+            if (request === '../model/problem' || request === './problem') return problemStub;
+            if (request === '../model/exam-control') return examControlStub;
+            if (request === '../model/user') return { __esModule: true, default: { getList: async () => ({}), getListForRender: async () => ({}), listGroup: async () => [] } };
+            if (request === '../model/discussion') return { getMulti: () => ({ project() { return this; }, toArray: async () => [] }) };
+            if (request === '../model/record') {
+                return {
+                    __esModule: true,
+                    default: {
+                        coll: {
+                            aggregate: () => ({ toArray: async () => [] }),
+                            find: () => ({ project() { return this; }, sort() { return this; }, toArray: async () => [] }),
+                        },
+                        getList: async () => ({}),
+                    },
+                };
+            }
+            if (request === '../model/document') {
+                return {
+                    TYPE_CONTEST: 30,
+                    getMulti: () => ({ project() { return this; }, sort() { return this; }, toArray: async () => [] }),
+                };
+            }
+            if (request === '../model/setting') return { SETTINGS_BY_KEY: { codeLang: { range: { cc: 'C++' } } }, langs: { cc: { display: 'C++' } } };
+            if (request === '../model/system') return { __esModule: true, default: { get: () => 20 } };
+            if (request === '../model/contest-team') {
+                return {
+                    countActiveTeams: async () => 0,
+                    getTeamByMember: async (_d: string, _tid: ObjectId, uid: number) => {
+                        teamMembershipCalls.push(uid);
+                        return null;
+                    },
+                };
+            }
+            if (request === '../model/contest-team-gate') return { withContestTeamBoundary: async (_d: string, _t: ObjectId, fn: () => unknown) => fn(), withContestTeamReadBoundary: async (_d: string, _t: ObjectId, fn: () => unknown) => fn() };
+            if (request === '../model/homework-access') return { assertHomeworkAccess: async () => undefined };
+            if (request === '../model/training') return { getMulti: () => ({ toArray: async () => [] }), get: async () => null };
+            if (request === '../lib/container-visibility') return { decideContainerVisibility: async () => 'allow' };
+            if (request === '../lib/course-exam-gate') return { assertCourseExamWatchGate: async () => undefined };
+            if (request === '../lib/course-access') return { canManageCourse: () => false };
+            if (request === '../lib/set-student-state') {
+                return {
+                    loadSetStudentState: async () => {
+                        throw new Error('Preview mode must not call loadSetStudentState');
+                    },
+                    loadStudentExamControlProjection: async () => null,
+                    attachExamControlToWorkspace: (ws: unknown) => ws,
+                    setWorkspaceState: () => ({}),
+                    parseOptionalExpectedControlVersion: () => undefined,
+                };
+            }
+            if (request === '../lib/issued-workspace') return { workspaceEdition: async (_t: unknown, _u: unknown, _s: unknown, _r: unknown, visible: number[]) => ({ pids: visible, views: undefined }) };
+            if (request === '../lib/set-practice') return { setPracticeLink: async () => null };
+            if (request === '../lib/problem-access') {
+                return {
+                    readContextViewableProblems: async (_d: string, _u: unknown, ids: number[], _ctx: unknown, adapters: { readContainer: (ids: number[]) => Promise<unknown[]> }) => adapters.readContainer(ids),
+                    problemViewReadFace: () => 'container',
+                };
+            }
+            return undefined;
+        };
+
+        let contestMod: typeof import('../src/handler/contest');
+        let paperMod: typeof import('../src/handler/paper');
+        let homeworkMod: typeof import('../src/handler/homework');
+        const paperRoutes: Record<string, new () => any> = {};
+        const hwRoutes: Record<string, new () => any> = {};
+
+        Module._load = function patched(request: string, parent: NodeModule, isMain: boolean) {
+            if (request === './contest' && (parent?.filename === paperPath || parent?.filename === homeworkPath)) return contestMod;
+            if (request === './paper' && parent?.filename === homeworkPath) return paperMod;
+            if (request === 'hydrooj' && parent?.filename === paperPath) {
+                return {
+                    Context: class {},
+                    Handler: FakeHandler,
+                    ProblemModel: problemStub,
+                    UserModel: { getList: async () => ({}), getListForRender: async () => ({}) },
+                    OplogModel: { log: async () => undefined },
+                    PaperDraftModel: { getDraftsForUser: async () => [] },
+                    PERM,
+                    PRIV,
+                    ValidationError: require('../src/error').ValidationError,
+                    NotFoundError: require('../src/error').NotFoundError,
+                    localizedErrorText: (strings: TemplateStringsArray) => strings.join(''),
+                    parseProblemConfigObject: require('../src/lib/problem-config').parseProblemConfigObject,
+                    parseStructuredRegionSubmission: require('../src/lib/problem-config').parseStructuredRegionSubmission,
+                    problemFingerprint: () => 'fp',
+                    questionKindMap: () => new Map(),
+                    validateCompiledStructuredConfig: () => undefined,
+                    validateStructuredCodeJudgeConfig: () => undefined,
+                    getProblemConfigErrorText: () => undefined,
+                    localizeErrorParameter: (e: unknown) => e,
+                    param: () => () => undefined,
+                    route: () => () => undefined,
+                    Types: new Proxy({}, { get: () => () => ({}) }),
+                };
+            }
+            const rep = intercept(request, parent);
+            if (rep !== undefined) return rep;
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            delete require.cache[setParticipationPath];
+            delete require.cache[contestPath];
+            delete require.cache[paperPath];
+            delete require.cache[homeworkPath];
+            contestMod = require(contestPath);
+            paperMod = require(paperPath);
+            homeworkMod = require(homeworkPath);
+
+            await paperMod.apply({ Route: (n: string, _p: string, c: new () => any) => { paperRoutes[n] = c; }, Connection: () => undefined, inject: async () => undefined } as never);
+            await homeworkMod.apply({ Route: (n: string, _p: string, c: new () => any) => { hwRoutes[n] = c; }, inject: async () => undefined } as never);
+
+            const runPaper = async (actor: ReturnType<typeof makeStudentTa>) => {
+                const PaperLayoutCtor = paperRoutes.paper_layout;
+                const h = new PaperLayoutCtor();
+                h.user = actor;
+                await h._prepare(domainId, paperTid);
+                await h.get(domainId, paperTid);
+                return h.response.body;
+            };
+            const runHomework = async (actor: ReturnType<typeof makeStudentTa>) => {
+                const HomeworkDetailCtor = hwRoutes.homework_detail;
+                const h = new HomeworkDetailCtor();
+                h.user = actor;
+                await h.prepare(domainId, homeworkTid);
+                await h.get(domainId, homeworkTid);
+                return h.response.body;
+            };
+            const runContest = async (actor: ReturnType<typeof makeStudentTa>) => {
+                const h = new (contestMod.ContestDetailHandler as unknown as new () => any)();
+                h.user = actor;
+                await h.__prepare(domainId, contestTid);
+                await h.prepare(domainId, contestTid);
+                await h.get(domainId, contestTid);
+                return h.response.body;
+            };
+
+            await withStudentDirectory(new InMemoryStudentDirectory({}), async () => {
+                for (const [label, actor, expectVerify] of [
+                    ['verifier', verifier, true],
+                    ['viewer', viewer, false],
+                ] as const) {
+                    for (const [kind, body] of [
+                        ['paper', await runPaper(actor)],
+                        ['homework', await runHomework(actor)],
+                        ['contest', await runContest(actor)],
+                    ] as const) {
+                        const ws = body.workspace;
+                        expect(ws.mode, `${label} ${kind} mode`).to.equal('preview');
+                        expect(ws.groups.flatMap((g: { items: Array<{ pid: number }> }) => g.items.map((i) => i.pid)), `${label} ${kind} full pool`).to.deep.equal([101, 102]);
+                        if (expectVerify) {
+                            expect(ws.urls.verifyObjective, `${label} ${kind} verifyObjective`).to.be.a('string').and.include('/verify/objective');
+                            expect(ws.urls.verifySubmit, `${label} ${kind} verifySubmit`).to.be.a('string').and.include('/verify/submit');
+                        } else {
+                            expect(ws.urls.verifyObjective, `${label} ${kind} verifyObjective`).to.equal(null);
+                            expect(ws.urls.verifySubmit, `${label} ${kind} verifySubmit`).to.equal(null);
+                        }
+                    }
+                }
+            });
+        } finally {
+            Module._load = originalLoad;
+            if (savedExamControl) require.cache[examControlPath] = savedExamControl;
+            else delete require.cache[examControlPath];
+        }
+
+        expect(teamMembershipCalls).to.deep.equal([]);
+        expect(latchCalls.length).to.be.greaterThan(0);
+        expect(latchCalls.every((c) => c.latch === false)).to.equal(true);
     });
 });

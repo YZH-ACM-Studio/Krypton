@@ -10,7 +10,7 @@ import {
     type ProblemCapability,
     type ProblemCollabPreset,
 } from '@hydrooj/common';
-import { ObjectId, type ObjectId as ObjectIdType } from 'hydrooj';
+import { ObjectId, ValidationError, type ObjectId as ObjectIdType } from 'hydrooj';
 import {
     assignContribution,
     assignContributionWithResult,
@@ -32,6 +32,47 @@ import type { ContestPermitRole, PermitDoc, PermitRole } from './types';
 const aclService = createAclService(mongoAclRepository);
 
 type BoundWriteCapability = 'collaborators' | 'publish' | 'maintain' | 'hard-delete';
+
+function requiredPermitClaimCapabilities(managed: boolean, maintainerInvolved: boolean): BoundWriteCapability[] {
+    if (managed) return maintainerInvolved ? ['publish'] : ['collaborators'];
+    return maintainerInvolved ? ['maintain'] : ['collaborators', 'maintain'];
+}
+
+function isVirtualAccountRecord(doc: unknown): boolean {
+    if (!doc || typeof doc !== 'object') return false;
+    const candidate = doc as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return candidate.isVirtual === true || candidate._udoc?.isVirtual === true;
+}
+
+async function assertNonVirtualAuthorTarget(domainId: string, uid: number): Promise<void> {
+    const hydro = (globalThis as {
+        Hydro?: {
+            model?: {
+                virtualAccount?: { getVirtualAccountByUid?: (id: number) => Promise<unknown> };
+                user?: {
+                    getById?: (d: string, id: number) => Promise<unknown>;
+                    coll?: { findOne?: (f: Record<string, unknown>, o?: Record<string, unknown>) => Promise<unknown> };
+                };
+            };
+        };
+    }).Hydro;
+    let isVirtual = false;
+    const getVirtual = hydro?.model?.virtualAccount?.getVirtualAccountByUid;
+    if (typeof getVirtual === 'function') {
+        isVirtual = Boolean(await getVirtual(uid));
+    } else if (typeof hydro?.model?.user?.getById === 'function') {
+        isVirtual = isVirtualAccountRecord(await hydro.model.user.getById(domainId, uid));
+    } else if (typeof hydro?.model?.user?.coll?.findOne === 'function') {
+        isVirtual = isVirtualAccountRecord(await hydro.model.user.coll.findOne({ _id: uid }, { projection: { isVirtual: 1 } }));
+    }
+    if (!isVirtual) return;
+    if (typeof ValidationError === 'function') {
+        throw new ValidationError('authorUid');
+    }
+    const error = new Error('virtual account cannot be assigned as managed draft author');
+    error.name = 'ValidationError';
+    throw error;
+}
 
 interface ManagedDraftIdentity {
     documentId: ObjectIdType;
@@ -91,12 +132,12 @@ export async function grant(
     } = {},
 ): Promise<PermitDoc> {
     const managed = await mongoAclRepository.isManagedProblem(domainId, pid);
-    const maintainerInvolved = managed && (role === 'maintainer' || (await pairHasMaintainerRole(domainId, pid, uid)));
+    const maintainerInvolved = role === 'maintainer' || (await pairHasMaintainerRole(domainId, pid, uid));
     await assertBoundWriteClaimCapability(
         domainId,
         pid,
         opts.writeClaimRequestId,
-        maintainerInvolved ? ['publish'] : ['collaborators'],
+        requiredPermitClaimCapabilities(managed, maintainerInvolved),
         grantedBy,
         managed,
     );
@@ -156,12 +197,12 @@ export async function revoke(
         })
     ).filter((source) => source.active === true);
     const managed = await mongoAclRepository.isManagedProblem(domainId, canonical.pid);
-    const maintainerInvolved = managed && (canonical.role === 'maintainer' || sources.some((source) => source.role === 'maintainer'));
+    const maintainerInvolved = canonical.role === 'maintainer' || sources.some((source) => source.role === 'maintainer');
     await assertBoundWriteClaimCapability(
         domainId,
         canonical.pid,
         opts.writeClaimRequestId,
-        maintainerInvolved ? ['publish'] : ['collaborators'],
+        requiredPermitClaimCapabilities(managed, maintainerInvolved),
         opts.actor,
         managed,
     );
@@ -211,12 +252,12 @@ export async function revokeByPair(
     if (!sources.length && !canonical) return false;
     const managed = await mongoAclRepository.isManagedProblem(domainId, pid);
     const maintainerInvolved =
-        managed && (canonical?.role === 'maintainer' || sources.some((source) => source.active && source.role === 'maintainer'));
+        canonical?.role === 'maintainer' || sources.some((source) => source.active && source.role === 'maintainer');
     await assertBoundWriteClaimCapability(
         domainId,
         pid,
         opts.writeClaimRequestId,
-        maintainerInvolved ? ['publish'] : ['collaborators'],
+        requiredPermitClaimCapabilities(managed, maintainerInvolved),
         opts.actor,
         managed,
     );
@@ -233,19 +274,15 @@ export async function revokePairs(
     const managedPairs: typeof uniquePairs = [];
     for (const pair of uniquePairs) {
         const managed = await mongoAclRepository.isManagedProblem(domainId, pair.pid);
-        if (!managed) {
-            await assertBoundWriteClaimCapability(domainId, pair.pid, opts.writeClaimRequestId, ['collaborators'], opts.actor, false);
-            continue;
-        }
-        managedPairs.push(pair);
+        if (managed) managedPairs.push(pair);
         const maintainerInvolved = await pairHasMaintainerRole(domainId, pair.pid, pair.uid);
         await assertBoundWriteClaimCapability(
             domainId,
             pair.pid,
             opts.writeClaimRequestId,
-            maintainerInvolved ? ['publish'] : ['collaborators'],
+            requiredPermitClaimCapabilities(managed, maintainerInvolved),
             opts.actor,
-            true,
+            managed,
         );
     }
     if (managedPairs.length > 1) throw new Error('managed problem ACL mutations accept exactly one user per request');
@@ -292,6 +329,7 @@ export async function bootstrapManagedDraftAuthorForAdmin(
     actor: number,
     opts: { requestId?: string; note?: string; writeClaimRequestId?: string } = {},
 ): Promise<PermitDoc> {
+    await assertNonVirtualAuthorTarget(domainId, authorUid);
     await assertBoundWriteClaimCapability(domainId, pid, opts.writeClaimRequestId, ['publish'], actor, true);
     const [state, sources, canonical] = await Promise.all([
         mongoAclRepository.getManagedDraftBootstrapState(domainId, pid),

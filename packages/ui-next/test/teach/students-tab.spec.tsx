@@ -1096,58 +1096,10 @@ describe('students tab', () => {
     expect(screen.queryByText('阿尔法队')).toBeNull();
   });
 
-  it('allows edit_content-only collaborator to read plain exam roster while withholding problem filter', async () => {
+  it('denies edit_content-only collaborator access to plain exam roster without view_roster or manage_exam_answers (T05-B-05)', async () => {
     const requestedUrls: string[] = [];
     installFetch(({ url }) => {
       requestedUrls.push(`${url.pathname}${url.search}`);
-      if (url.pathname === `/teach/exam/${EXAM_ID}/exam-roster`) {
-        return jsonResponse({
-          participationMode: 'individual',
-          rosterSource: 'groups',
-          seatPlanMeta: null,
-          warning: null,
-          warningMessage: null,
-          serverNow: '2026-10-16T06:10:00.000Z',
-          contestEndAt: '2026-10-16T08:00:00.000Z',
-          totalCount: 1,
-          enteredCount: 1,
-          pausedCount: 0,
-          filteredCount: 1,
-          page: 1,
-          pageSize: 50,
-          totalPages: 1,
-          groups: [],
-          canManageExamAnswers: false,
-          canEditContent: true,
-          problemSummary: null,
-          teamItems: [],
-          items: [
-            {
-              uid: 401,
-              uname: 'stu_401',
-              studentId: '2026401',
-              realName: '编辑协作者可见考生',
-              groupIds: [],
-              inExpectedRoster: true,
-              seat: null,
-              entered: true,
-              firstEnteredAt: '2026-10-16T06:01:00.000Z',
-              entryStage: 'answering',
-              stage: 'answering',
-              paused: false,
-              pausedAt: null,
-              controlVersion: 0,
-              networkWait: { waiting: false, reason: 'none', obscurePaper: false, oldEndpointReleasePending: false },
-              roundNo: 1,
-              roundState: 'open',
-              closeReason: null,
-              startedAt: '2026-10-16T06:01:00.000Z',
-              baseDeadlineAt: '2026-10-16T08:00:00.000Z',
-              effectiveDeadlineAt: '2026-10-16T08:00:00.000Z',
-            },
-          ],
-        });
-      }
       return hydroError('未知请求', 404);
     });
 
@@ -1194,13 +1146,10 @@ describe('students tab', () => {
       </WorkbenchDirtyProvider>,
     );
 
-    expect(await screen.findByText('编辑协作者可见考生')).toBeVisible();
-    expect(screen.queryByText(/当前账号没有查看考生名单的权限/)).toBeNull();
+    expect(await screen.findByText(/当前账号没有查看考生名单的权限/)).toBeVisible();
     expect(screen.queryByText(/当前按题目筛选/)).toBeNull();
-    expect(requestedUrls).toHaveLength(1);
-    expect(requestedUrls[0]).toContain(`/teach/exam/${EXAM_ID}/exam-roster?`);
-    expect(requestedUrls[0]).not.toContain('pid=');
-    expect(requestedUrls[0]).not.toContain('problemStatus=');
+    expect(requestedUrls.filter((path) => path.includes('/exam-roster'))).toHaveLength(0);
+    expect(requestedUrls).toHaveLength(0);
   });
 
   it('opens shared StudentAnswerControlPanel sheet when clicking 管理作答 on a roster row and refreshes roster on write (ROOM.3)', async () => {

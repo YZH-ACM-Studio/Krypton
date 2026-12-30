@@ -127,7 +127,6 @@ export interface PreparedManagedProblemDraft {
     programmingStatement?: ProgrammingStatement;
     difficulty: number;
     sourceMeta: ManagedSourceMeta;
-    knowledgeMapId?: ObjectId;
     selectedMindmapNodeIds: ObjectId[];
     pendingTrainingPlacement?: ManagedTrainingPlacement;
     tags: string[];
@@ -137,7 +136,6 @@ export interface PreparedManagedProblemDraft {
 
 export interface PreparedManagedProblemPublication {
     sourceMeta: ManagedSourceMeta;
-    knowledgeMapId?: ObjectId;
     selectedMindmapNodeIds: ObjectId[];
     pendingTrainingPlacement?: ManagedTrainingPlacement;
     tags: string[];
@@ -795,6 +793,7 @@ export async function canonicalizeManagedDraftMindmapPatch(
         ...$set.managedAuthoring,
         selectedMindmapNodeIds: materialized.nodeIds,
     };
+    $set.knowledgeNodeIds = materialized.nodeIds;
     return materialized.nodeIds.map(String);
 }
 
@@ -954,7 +953,6 @@ export async function prepareManagedProblemDraft(domainId: string, input: Manage
         ...(programmingStatement ? { programmingStatement } : {}),
         difficulty,
         sourceMeta,
-        ...(mindmap.mapId ? { knowledgeMapId: mindmap.mapId } : {}),
         selectedMindmapNodeIds: mindmap.nodeIds,
         ...(pendingTrainingPlacement ? { pendingTrainingPlacement } : {}),
         tags: [...new Set([...sourceTags, ...mindmap.tags])],
@@ -1015,7 +1013,6 @@ export async function prepareManagedProblemPublication(
     }
     return {
         sourceMeta,
-        ...(mindmap.mapId ? { knowledgeMapId: mindmap.mapId } : {}),
         selectedMindmapNodeIds: mindmap.nodeIds,
         ...(pendingTrainingPlacement ? { pendingTrainingPlacement } : {}),
         tags: [...new Set([...deriveManagedSourceTags(sourceMeta, templates), ...mindmap.tags])],

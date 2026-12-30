@@ -815,6 +815,7 @@ describe('W3 ProblemModel.saveStructuredProblem: compiled cases tampering guard 
 
     let storedDoc: any = null;
     const savedPatches: any[] = [];
+    const storageMap = new Map<string, Buffer>();
 
     const docColl = {
         async findOne(filter: any) {
@@ -943,10 +944,43 @@ describe('W3 ProblemModel.saveStructuredProblem: compiled cases tampering guard 
                 request === './managed-problem-patch' ||
                 request === './builtin' ||
                 request === '../lib/problem-config' ||
+                request === '../lib/problem-testdata-files' ||
                 request === '../lib/testdataConfig' ||
                 request === '../error'
             ) {
                 return origLoad3.call(this, request, parent, isMain);
+            }
+            if (request === './storage') {
+                return {
+                    __esModule: true,
+                    default: {
+                        async put(target: string, value: unknown) {
+                            const buf = Buffer.isBuffer(value) ? value : Buffer.from(String(value));
+                            storageMap.set(target, buf);
+                        },
+                        async getMeta(target: string) {
+                            const buf = storageMap.get(target);
+                            if (!buf) return null;
+                            return { size: buf.length, lastModified: new Date('2026-07-19T00:00:00.000Z'), etag: target };
+                        },
+                        async rename(source: string, target: string) {
+                            const buf = storageMap.get(source);
+                            if (buf) {
+                                storageMap.delete(source);
+                                storageMap.set(target, buf);
+                            }
+                        },
+                        async del(targets: string | string[]) {
+                            for (const t of Array.isArray(targets) ? targets : [targets]) storageMap.delete(t);
+                        },
+                    },
+                };
+            }
+            if (request === '../lib/problem-testdata-upload') {
+                return {
+                    readProblemTestdataConfig: async () => ({ content: Buffer.from('') }),
+                    normalizeProblemTestdataUpload: async (_name: string, val: unknown) => val,
+                };
             }
             if (request === './oplog') return { add: async () => undefined };
             if (request === './domain') return { get: async () => ({ namespaces: {} }) };
@@ -1043,6 +1077,7 @@ describe('W3 ProblemModel.saveStructuredProblem: compiled cases tampering guard 
 
     beforeEach(() => {
         savedPatches.length = 0;
+        storageMap.clear();
         storedDoc = makeCompiledFunctionDoc();
         (global as any).Hydro.model.pidNamespaces = {
             async loadAclForUser() {
@@ -1222,5 +1257,43 @@ describe('W3 ProblemModel.saveStructuredProblem: compiled cases tampering guard 
             { input: '1.in', output: '1.out' },
             { input: '2.in', output: '2.out' },
         ]);
+    });
+
+    it('allows active content write claim for additional_file add/rename/del while still rejecting testdata with content capability', async () => {
+        storedDoc.problemKind = 'programming';
+        delete storedDoc.config;
+        delete storedDoc.codeEvaluationStatus;
+        storedDoc.authoringMode = 'managed';
+        storedDoc.managedAuthoring = { workingTitle: 'W', selectedMindmapNodeIds: [], metadataStatus: 'draft' };
+        storedDoc.additional_file = [];
+
+        const uploadClaim = {
+            domainId: 'system',
+            pid: 300,
+            actor: 42,
+            operation: 'files-upload',
+            capability: 'content',
+            state: 'active',
+            requestId: 'content-add-file',
+        };
+        storedDoc.aclWriteClaim = { ...uploadClaim };
+        await RealProblemModel.addAdditionalFileWithClaim(uploadClaim, 'sample.txt', Buffer.from('hello'), 42);
+        expect(storedDoc.additional_file.map((f: any) => f.name)).to.deep.equal(['sample.txt']);
+
+        const renameClaim = { ...uploadClaim, operation: 'files-rename', requestId: 'content-rename-file' };
+        storedDoc.aclWriteClaim = { ...renameClaim };
+        await RealProblemModel.renameAdditionalFileWithClaim(renameClaim, 'sample.txt', 'renamed.txt', 42);
+        expect(storedDoc.additional_file.map((f: any) => f.name)).to.deep.equal(['renamed.txt']);
+
+        const delClaim = { ...uploadClaim, operation: 'files-delete', requestId: 'content-del-file' };
+        storedDoc.aclWriteClaim = { ...delClaim };
+        await RealProblemModel.delAdditionalFileWithClaim(delClaim, 'renamed.txt', 42);
+        expect(storedDoc.additional_file).to.deep.equal([]);
+
+        storedDoc.aclWriteClaim = { ...uploadClaim };
+        const testdataErr = await captureError(() =>
+            RealProblemModel.addTestdataWithClaim(uploadClaim, '3.in', Buffer.from('1'), 42),
+        );
+        expect(testdataErr).to.be.instanceOf(Error);
     });
 });

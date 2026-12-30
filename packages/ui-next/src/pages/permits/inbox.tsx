@@ -125,6 +125,8 @@ interface ProblemMini {
 interface ContestMini {
   _id: string;
   title: string;
+  containerType?: 'contest' | 'practice';
+  url?: string;
 }
 
 interface InboxPageData {
@@ -303,9 +305,16 @@ function parseContestDict(raw: unknown): Record<string, ContestMini | undefined>
   for (const [key, value] of Object.entries(raw)) {
     if (!isRecord(value)) throw new Error('比赛字典条目格式不正确');
     const id = value._id === undefined || value._id === null ? key : asIdString(value._id, '比赛编号');
+    const rawContainerType = value.containerType;
+    if (rawContainerType !== undefined && rawContainerType !== null && rawContainerType !== 'contest' && rawContainerType !== 'practice') {
+      throw new Error('容器类型字段格式不正确');
+    }
+    const url = asOptionalString(value.url, '容器链接');
     dict[key] = {
       _id: id,
       title: asOptionalString(value.title, '比赛标题'),
+      ...(rawContainerType === 'contest' || rawContainerType === 'practice' ? { containerType: rawContainerType } : {}),
+      ...(url.length > 0 ? { url } : {}),
     };
   }
   return dict;
@@ -1044,7 +1053,22 @@ export function MyVerifyInboxPage() {
             const leaveCopy = contestLeaveCopy(contestRoles);
             const granter = primaryRow ? data.udict[primaryRow.grantedBy] : undefined;
             const actorLabel = primaryRow ? formatActorLabel(granter, primaryRow.grantedBy, '邀请') : null;
-            const leavingThisContest = leavingKey === `contest:${tid}`;
+            const matchingTeachCollab = teachCollaborations.find((row) => {
+              if (row.docId !== tid) return false;
+              if (contest?.containerType === 'practice') return row.docType === 40;
+              if (contest?.containerType === 'contest') return row.docType === 30;
+              return row.docType === 40;
+            });
+            const isPractice = contest?.containerType === 'practice' || (!contest?.containerType && matchingTeachCollab?.docType === 40);
+            const containerHref = contest?.url
+              ? domainPath(contest.url)
+              : isPractice
+                ? domainPath(`/teach/practice/${tid}`)
+                : `/contest/${tid}`;
+            const canLeaveViaPractice = isPractice && matchingTeachCollab?.canSelfRevoke === true;
+            const leavingThisContest = isPractice && matchingTeachCollab
+              ? leavingKey === `teach:${matchingTeachCollab._id}`
+              : leavingKey === `contest:${tid}`;
             const busyLeaving = leavingKey.length > 0;
             const countText =
               rows.length < contestTotal
@@ -1060,8 +1084,12 @@ export function MyVerifyInboxPage() {
                 flush
                 title={
                   <span className="flex min-w-0 flex-wrap items-center gap-2">
-                    <Trophy className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
-                    <a href={`/contest/${tid}`} className="min-w-0 break-words text-brand-fg hover:underline">
+                    {isPractice ? (
+                      <FolderKanban className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                    ) : (
+                      <Trophy className="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                    )}
+                    <a href={containerHref} className="min-w-0 break-words text-brand-fg hover:underline">
                       {contestTitle}
                     </a>
                     {headerRole ? (
@@ -1087,23 +1115,38 @@ export function MyVerifyInboxPage() {
                 actions={
                   <>
                     <Button asChild size="sm" variant="secondary">
-                      <a href={`/contest/${tid}`}>
+                      <a href={containerHref}>
                         <ExternalLink />
-                        进入比赛
+                        {isPractice ? '进入练习' : '进入比赛'}
                       </a>
                     </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger-soft"
-                      loading={leavingThisContest}
-                      disabled={busyLeaving}
-                      onClick={() => {
-                        void revokeViaContest(tid, contestTitle, contestTotal, contestRoles);
-                      }}
-                    >
-                      {leaveCopy.buttonLabel}
-                    </Button>
+                    {!isPractice ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger-soft"
+                        loading={leavingThisContest}
+                        disabled={busyLeaving}
+                        onClick={() => {
+                          void revokeViaContest(tid, contestTitle, contestTotal, contestRoles);
+                        }}
+                      >
+                        {leaveCopy.buttonLabel}
+                      </Button>
+                    ) : canLeaveViaPractice && matchingTeachCollab ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger-soft"
+                        loading={leavingThisContest}
+                        disabled={busyLeaving}
+                        onClick={() => {
+                          void revokeTeachCollaboration(matchingTeachCollab);
+                        }}
+                      >
+                        {leaveCopy.buttonLabel}
+                      </Button>
+                    ) : null}
                   </>
                 }
               >

@@ -589,4 +589,172 @@ describe('SetDraftCreateHandler copy sanitization, ready gate, and setPoints cle
         // Source remains untouched.
         assert.equal(immediateConfig.settings.feedback.gradesReleased, true);
     });
+
+    it('P1 #75:T05A-1 / #107:T05-B-06: aligns canCreateTeachType, canCreateMap, canReadTeachCopy, and teach-list shared visibility with setCreateKindsAllowed', async () => {
+        const teachPerms = requireFromTest('../src/lib/teach-permissions.ts') as typeof import('../src/lib/teach-permissions');
+        const teachCopy = requireFromTest('../src/lib/teach-copy.ts') as typeof import('../src/lib/teach-copy');
+
+        const teacherWithAllPerms = {
+            _id: COPIER_A,
+            hasPerm: (...wanted: bigint[]) => wanted.some((perm) => [
+                PERM.PERM_CREATE_HOMEWORK,
+                PERM.PERM_CREATE_CONTEST,
+                PERM.PERM_CREATE_TRAINING,
+            ].includes(perm)),
+            hasPriv: (...wanted: number[]) => wanted.includes(PRIV.PRIV_USER_PROFILE),
+            own: () => false,
+        };
+        const adminActor = {
+            _id: 2,
+            hasPerm: () => false,
+            hasPriv: (...wanted: number[]) => wanted.includes(PRIV.PRIV_USER_PROFILE) || wanted.includes(PRIV.PRIV_EDIT_SYSTEM),
+            own: () => false,
+        };
+
+        assert.equal(teachPerms.canCreateTeachType(teacherWithAllPerms, 'homework'), true);
+        assert.equal(teachPerms.canCreateTeachType(teacherWithAllPerms, 'exam'), true);
+        assert.equal(teachPerms.canCreateTeachType(teacherWithAllPerms, 'practice'), false);
+        assert.equal(teachPerms.canCreateTeachType(teacherWithAllPerms, 'acm'), false);
+        assert.equal(teachPerms.canCreateTeachType(teacherWithAllPerms, 'oi'), false);
+        assert.deepEqual(teachCopy.canCreateMap(teacherWithAllPerms), {
+            practice: false,
+            homework: true,
+            exam: true,
+            acm: false,
+            oi: false,
+        });
+
+        for (const t of ['practice', 'homework', 'exam', 'acm', 'oi'] as const) {
+            assert.equal(teachPerms.canCreateTeachType(adminActor, t), true);
+        }
+
+        const sharedStamp = { sharedBy: OWNER, sharedAt: new Date('2026-10-01T00:00:00.000Z'), schoolIds: [SCHOOL_A] };
+        const sharedAcm = { domainId: DOMAIN, docType: 30, _id: new ObjectId(), docId: new ObjectId(), owner: OWNER, rule: 'acm', title: '共享ACM', schoolShared: sharedStamp } as never;
+        const sharedOi = { domainId: DOMAIN, docType: 30, _id: new ObjectId(), docId: new ObjectId(), owner: OWNER, rule: 'oi', title: '共享OI', schoolShared: sharedStamp } as never;
+        const sharedPractice = { domainId: DOMAIN, docType: 40, _id: new ObjectId(), docId: new ObjectId(), owner: OWNER, kind: 'problem_set', title: '共享练习', schoolShared: sharedStamp } as never;
+        const sharedContestSet = { domainId: DOMAIN, docType: 30, _id: new ObjectId(), docId: new ObjectId(), owner: OWNER, rule: 'contest', setConfig: createDraftConfig('contest'), title: '共享统一赛', schoolShared: sharedStamp } as never;
+        const sharedHomework = { domainId: DOMAIN, docType: 30, _id: new ObjectId(), docId: new ObjectId(), owner: OWNER, rule: 'homework', title: '共享作业', schoolShared: sharedStamp } as never;
+
+        assert.equal(teachCopy.canReadTeachCopy(teacherWithAllPerms, 'acm', sharedAcm, [SCHOOL_A]), false);
+        assert.equal(teachCopy.canReadTeachCopy(teacherWithAllPerms, 'oi', sharedOi, [SCHOOL_A]), false);
+        assert.equal(teachCopy.canReadTeachCopy(teacherWithAllPerms, 'practice', sharedPractice, [SCHOOL_A]), false);
+        assert.equal(teachCopy.canReadTeachCopy(teacherWithAllPerms, 'exam', sharedContestSet, [SCHOOL_A]), false);
+        assert.equal(teachCopy.canReadTeachCopy(teacherWithAllPerms, 'homework', sharedHomework, [SCHOOL_A]), true);
+        assert.equal(teachCopy.canReadTeachCopy(adminActor, 'acm', sharedAcm, [SCHOOL_A]), true);
+        assert.equal(teachCopy.canReadTeachCopy(adminActor, 'exam', sharedContestSet, [SCHOOL_A]), true);
+
+        // Verify teach-list.ts shared filter hides legacy acm/oi & practice & configured contest for !privEditSystem
+        const Module = requireFromTest('node:module') as { _load: (req: string, parent: NodeModule | null | undefined, main: boolean) => unknown };
+        const prevLoad = Module._load;
+        const listPath = requireFromTest.resolve('../src/handler/teach-list.ts');
+        const prevListCache = requireFromTest.cache[listPath];
+        const sharedExam = { domainId: DOMAIN, docType: 30, _id: new ObjectId(), docId: new ObjectId(), owner: OWNER, rule: 'exam', title: '共享考试', schoolShared: sharedStamp };
+        const candidateContests: Array<Record<string, unknown>> = [sharedHomework, sharedExam, sharedAcm, sharedOi, sharedContestSet];
+        const readField = (doc: Record<string, unknown>, path: string): unknown => {
+            let cur: unknown = doc;
+            for (const part of path.split('.')) {
+                cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[part] : undefined;
+            }
+            return cur;
+        };
+        const matchesFilter = (doc: Record<string, unknown>, filter: Record<string, unknown>): boolean => {
+            for (const [k, v] of Object.entries(filter)) {
+                if (k === '$or' && Array.isArray(v)) {
+                    if (!v.some((sub) => matchesFilter(doc, sub as Record<string, unknown>))) return false;
+                    continue;
+                }
+                if (k === '$and' && Array.isArray(v)) {
+                    if (!v.every((sub) => matchesFilter(doc, sub as Record<string, unknown>))) return false;
+                    continue;
+                }
+                const actual = readField(doc, k);
+                if (v && typeof v === 'object' && !(v instanceof ObjectId) && !(v instanceof Date)) {
+                    const ops = v as Record<string, unknown>;
+                    if ('$in' in ops && Array.isArray(ops.$in)) {
+                        const arr = Array.isArray(actual) ? actual : [actual];
+                        if (!arr.some((item) => ops.$in && (ops.$in as unknown[]).some((cand) => (cand instanceof ObjectId && item instanceof ObjectId ? cand.equals(item) : cand === item)))) return false;
+                    }
+                    if ('$ne' in ops && actual === ops.$ne) return false;
+                    if ('$exists' in ops && (actual !== undefined) !== Boolean(ops.$exists)) return false;
+                    continue;
+                }
+                if (v instanceof ObjectId && actual instanceof ObjectId) {
+                    if (!v.equals(actual)) return false;
+                } else if (actual !== v) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const recordedContestFilters: Array<Record<string, unknown>> = [];
+        let practiceCountCalled = 0;
+        let ListHandlerCtor: any;
+        Module._load = function load(req, parent, main) {
+            if (parent?.filename === listPath) {
+                if (req === '../model/contest') {
+                    return {
+                        count: async (_d: string, filter: Record<string, unknown>) => {
+                            recordedContestFilters.push(filter);
+                            return candidateContests.filter((doc) => matchesFilter(doc, filter)).length;
+                        },
+                        getMulti: (_d: string, filter: Record<string, unknown>) => {
+                            const rows = candidateContests.filter((doc) => matchesFilter(doc, filter));
+                            return { sort: () => ({ limit: () => ({ toArray: async () => rows }) }) };
+                        },
+                    };
+                }
+                if (req === '../model/training') {
+                    return {
+                        count: async () => { practiceCountCalled += 1; return 0; },
+                        getMulti: () => ({ sort: () => ({ limit: () => ({ toArray: async () => [] }) }) }),
+                    };
+                }
+                if (req === '../model/teach-collaborator') {
+                    return {
+                        TEACH_COLLAB_DOC_TYPE_CONTEST: 30,
+                        TEACH_COLLAB_DOC_TYPE_TRAINING: 40,
+                        listActiveDocIdsForUser: async () => [],
+                        listActiveForUserAndContainers: async () => new Map(),
+                    };
+                }
+                if (req === '../lib/practice-list') return { loadPracticeCardsForDocuments: async () => [] };
+                if (req === '../model/user') return { __esModule: true, default: { getList: async () => ({}) } };
+                if (req === '../lib/teach-list') {
+                    return {
+                        TEACH_LIST_PAGE_SIZE: 20,
+                        teachListRow: () => ({}),
+                        teachSharedRow: (doc: Record<string, unknown>) => ({ id: String(doc.docId), title: doc.title }),
+                    };
+                }
+                if (req === '../lib/student-sets') return { serializeContestRow: () => ({}) };
+                if (req === '../service/server') return { Handler: DraftTestHandler };
+            }
+            return prevLoad.call(this, req, parent, main);
+        };
+        try {
+            delete requireFromTest.cache[listPath];
+            const listMod = requireFromTest(listPath) as { apply: (c: { Route: (n: string, p: string, h: unknown) => void }) => Promise<void> };
+            await listMod.apply({ Route: (_n, _p, h) => { ListHandlerCtor = h; } });
+            const h = new ListHandlerCtor();
+            h.user = teacherWithAllPerms;
+            h.domain = { _id: DOMAIN };
+            h.response = {};
+            await h.get({ scope: 'shared', type: 'all', status: 'all' });
+            assert.equal(practiceCountCalled, 0);
+            assert.equal(recordedContestFilters.length > 0, true);
+            assert.deepEqual(
+                (h.response.body.sharedRows as Array<{ title: string }>).map((r) => r.title).sort(),
+                ['共享作业', '共享考试'].sort(),
+            );
+            assert.equal(h.response.body.typeCounts.contest, 0);
+            assert.equal(h.response.body.typeCounts.practice, 0);
+            assert.equal(h.response.body.canCreate.practice, false);
+            assert.equal(h.response.body.canCreate.acm, false);
+            assert.equal(h.response.body.canCreate.oi, false);
+        } finally {
+            Module._load = prevLoad;
+            if (prevListCache) requireFromTest.cache[listPath] = prevListCache;
+            else delete requireFromTest.cache[listPath];
+        }
+    });
 });

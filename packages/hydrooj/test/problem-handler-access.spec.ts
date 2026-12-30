@@ -1,4 +1,4 @@
-import { createDraftConfig, INITIAL_SOURCE_TEMPLATES, isRecord, paperLinkAt } from '@hydrooj/common';
+import { createDraftConfig, INITIAL_SOURCE_TEMPLATES, isRecord, paperLinkAt, templateSourceHash } from '@hydrooj/common';
 import { isProblemConfigFilename } from '@hydrooj/common/cases';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -101,7 +101,10 @@ const calls = {
     contestUpdates: [] as any[],
     storageGet: [] as any[],
     storageGetMeta: [] as any[],
+    storagePut: [] as any[],
     storageSign: [] as any[],
+    storageSignLinks: [] as any[],
+    pidNamespaceMembers: [] as any[],
     practiceContextAssertions: [] as any[],
     practiceContextAccess: [] as any[],
     practiceContextIssues: [] as any[],
@@ -110,6 +113,7 @@ const calls = {
     virtualOwnerSets: [] as any[],
 };
 let virtualAccountCatalog: Array<{ uid: number; uname: string; active: boolean; bio?: string }> = [];
+const virtualUserIds = new Set<number>();
 const schoolBankMap = new Map<number, { sharedBy: number; sharedAt: Date }>();
 let getMultiResults: any[][] = [];
 let recordGetMultiResults: any[][] = [];
@@ -208,7 +212,7 @@ const problemStub = {
         return user.canEditContent ?? maintainResult;
     },
     canEditProblemData: (user: any) => user.canEditData ?? user.canEditContent ?? maintainResult,
-    canEditProblemTags: (user: any) => user.canEditTags ?? user.canEditContent ?? maintainResult,
+    canEditProblemTags: (user: any, _pdoc?: any) => user.canEditTags ?? user.canEditContent ?? maintainResult,
     canOpenProblemWorkspace(user: any) {
         return (
             (user.canEditContent ?? maintainResult) ||
@@ -217,7 +221,7 @@ const problemStub = {
             (user.canManageContributions ?? maintainResult)
         );
     },
-    canEditProblemMetadata: (user: any) => user.canEditMetadata ?? maintainResult,
+    canEditProblemMetadata: (user: any, _pdoc?: any) => user.canEditMetadata ?? maintainResult,
     async setVirtualOwner(domainId: string, docId: number, input: any) {
         calls.virtualOwnerSets.push({ domainId, docId, ...input });
         const raw = typeof input.targetUid === 'string' ? Number(input.targetUid.trim()) : Number(input.targetUid);
@@ -421,8 +425,8 @@ const problemStub = {
         calls.random.push({ domainId, query });
         return 123;
     },
-    async refreshProblemAcl(user: any, domainId: string) {
-        calls.refresh.push({ user, domainId });
+    async refreshProblemAcl(user: any, domainId: string, options?: unknown) {
+        calls.refresh.push({ user, domainId, options });
     },
     async saveStructuredProblem(input: any) {
         calls.structuredSaves.push(input);
@@ -514,7 +518,7 @@ const domainStub = {
     },
 };
 const recordStub = {
-    STAT_QUERY: {},
+    STAT_QUERY: { time: [{}, {}] },
     RECORD_GENERATE: 'generate',
     RECORD_VERIFY: 'verify',
     RECORD_PRETEST: 'pretest',
@@ -523,6 +527,10 @@ const recordStub = {
         return 'rid';
     },
     getMulti(...args: any[]) {
+        calls.recordGetMulti.push(args);
+        return cursor(recordGetMultiResults.shift() || []);
+    },
+    getMultiStat(...args: any[]) {
         calls.recordGetMulti.push(args);
         return cursor(recordGetMultiResults.shift() || []);
     },
@@ -537,7 +545,11 @@ const recordStub = {
     },
 };
 const settingStub = { langs: { cpp: { disabled: false } }, SETTINGS_BY_KEY: { codeLang: { range: { cpp: 'C++' } } } };
-const solutionStub = { count: async () => 0 };
+const solutionStub = {
+    count: async () => 0,
+    getMulti: () => cursor([]),
+    getListStatus: async () => ({}),
+};
 const storageStub = {
     async get(...args: any[]) {
         calls.storageGet.push(args);
@@ -547,12 +559,21 @@ const storageStub = {
         calls.storageGetMeta.push(args);
         return { size: 6 };
     },
-    async put() {
+    async put(...args: any[]) {
+        calls.storagePut.push(args);
         return undefined;
     },
     async signDownloadLink(...args: any[]) {
         calls.storageSign.push(args);
         return '/signed-secret';
+    },
+    async signDownloadLinks(
+        targets: Array<{ path: string; filename?: string }>,
+        noExpire = false,
+        useAlternativeEndpointFor?: 'user' | 'judge',
+    ) {
+        calls.storageSignLinks.push({ targets, noExpire, useAlternativeEndpointFor });
+        return targets.map(() => '/signed-secret');
     },
     encodeRFC5987ValueChars(value: string) {
         return encodeURIComponent(value)
@@ -569,7 +590,7 @@ const oplogStub = {
 };
 const userStub = {
     async getById(_domainId: string, uid: number) {
-        return { _id: uid };
+        return { _id: uid, ...(virtualUserIds.has(uid) ? { isVirtual: true } : {}) };
     },
     async getList(_domainId: string, ownerIds: number[]) {
         return Object.fromEntries(
@@ -578,6 +599,9 @@ const userStub = {
                 missingUserIds.has(ownerId) ? { _id: 0, uname: 'Unknown User' } : { _id: ownerId, uname: `user-${ownerId}` },
             ]),
         );
+    },
+    async getListForRender(_domainId: string, uids: number[]) {
+        return Object.fromEntries(uids.map((uid) => [uid, { _id: uid, uname: `user-${uid}` }]));
     },
     async setById() {
         return undefined;
@@ -761,7 +785,10 @@ const pidNamespaceStub = {
     managedPidNamespaceIds: (user: any) => user.managedNamespaceIds || [],
     createCustomPidNamespace: async () => ({}),
     updatePidNamespaceConfig: async () => ({}),
-    setPidNamespaceMember: async () => ({}),
+    setPidNamespaceMember: async (...args: any[]) => {
+        calls.pidNamespaceMembers.push(args);
+        return {};
+    },
     deleteCustomPidNamespace: async () => undefined,
 };
 class TestPracticeIntegrityContextError extends Error {
@@ -1112,9 +1139,12 @@ const {
     ProblemMainHandler,
     ProblemManageHandler,
     ProblemMineHandler,
+    ProblemPidNamespaceHandler,
     ProblemRandomHandler,
     ProblemReviewHandler,
+    ProblemSolutionHandler,
     ProblemSourceTemplateHandler,
+    ProblemStatisticsHandler,
     ProblemSubmitHandler,
     ProblemVirtualOwnerHandler,
     apply: applyProblemHandlers,
@@ -1177,6 +1207,7 @@ beforeEach(() => {
     sourceTemplateFixture = INITIAL_SOURCE_TEMPLATES.filter((template) => ['self', 'pat_basic'].includes(template.id));
     sourceTemplateWrites.length = 0;
     virtualAccountCatalog = [];
+    virtualUserIds.clear();
     schoolBankMap.clear();
     for (const values of Object.values(calls)) values.length = 0;
     getMultiResults = [];
@@ -6120,8 +6151,11 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
 
         await handler.postGetLinks('forged', new Set(names), 'testdata');
 
-        expect(calls.storageSign).to.have.length(names.length);
-        expect(calls.storageSign.map((args) => args[0])).to.deep.equal(names.map((name) => `problem/system/2860/testdata/${name}`));
+        expect(calls.storageSign).to.deep.equal([]);
+        expect(calls.storageSignLinks).to.have.length(1);
+        expect(calls.storageSignLinks[0].targets).to.deep.equal(
+            names.map((name) => ({ path: `problem/system/2860/testdata/${name}`, filename: name })),
+        );
         expect(Object.keys(handler.response.body.links)).to.deep.equal(names);
         expect(calls.oplog).to.have.length(1);
     });
@@ -6142,6 +6176,7 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
 
         expect(error).to.be.instanceOf(GenericError);
         expect(calls.storageSign).to.deep.equal([]);
+        expect(calls.storageSignLinks).to.deep.equal([]);
         expect(calls.oplog).to.deep.equal([]);
     });
 
@@ -6161,6 +6196,7 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
 
         expect(error).to.be.instanceOf(GenericError);
         expect(calls.storageSign).to.deep.equal([]);
+        expect(calls.storageSignLinks).to.deep.equal([]);
         expect(calls.oplog).to.deep.equal([]);
     });
 
@@ -6187,6 +6223,7 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
         expect(error).to.be.instanceOf(GenericError);
         expect(handler.pdoc).to.equal(stable);
         expect(calls.storageSign).to.deep.equal([]);
+        expect(calls.storageSignLinks).to.deep.equal([]);
         expect(calls.oplog).to.deep.equal([]);
     });
 
@@ -6206,6 +6243,7 @@ describe('P2.11 canonical ProblemDoc maintenance gate', () => {
 
         expect(error).to.be.instanceOf(TestPermissionError);
         expect(calls.storageSign).to.deep.equal([]);
+        expect(calls.storageSignLinks).to.deep.equal([]);
     });
 
     it('keeps issued reference images tied to the original source, storage version and personal round on single-question reads', async (t) => {
@@ -6899,13 +6937,47 @@ describe('Mindmap v3 real virtual-account ownership filtering, display, and tran
                 canBrowse: true,
                 scope: {},
                 hasPriv: () => false,
-                hasPerm: () => false,
+                hasPerm: (perm: bigint) => perm === PERM.PERM_CREATE_PROBLEM,
             });
             await mine.get('system', 1);
             expect(mine.response.body.canToggleSchoolBankDocIds).to.deep.equal([106, 101]);
             expect(mine.response.body.publishedPublicNodeDocIds).to.deep.equal([105, 104, 103, 102, 101]);
             expect(batchCalls).to.equal(1);
             expect(singleCalls).to.equal(0);
+
+            // Legacy problem owner lacking PERM_CREATE_PROBLEM and PRIV_EDIT_SYSTEM cannot toggle school bank on Mine or Edit
+            getMultiResults = [teacherPdocs, teacherPdocs];
+            const noCreateMine = makeHandler(ProblemMineHandler, {
+                _id: 42,
+                canBrowse: true,
+                scope: {},
+                hasPriv: () => false,
+                hasPerm: () => false,
+            });
+            await noCreateMine.get('system', 1);
+            expect(noCreateMine.response.body.canToggleSchoolBankDocIds).to.deep.equal([]);
+
+            const noCreateEdit = makeHandler(ProblemEditHandler, {
+                _id: 42,
+                canEditContent: true,
+                hasPriv: () => false,
+                hasPerm: () => false,
+            });
+            noCreateEdit.pdoc = {
+                domainId: 'system',
+                docId: 101,
+                owner: 42,
+                hidden: true,
+                title: 'P101',
+                content: 'statement',
+                config: '',
+                additional_file: [],
+                data: [],
+                tag: [],
+                knowledgeNodeIds: [nodeId],
+            };
+            await noCreateEdit.get();
+            expect(noCreateEdit.response.body.canToggleSchoolBank).to.equal(false);
 
             // Site admin can toggle own, colleague, and confirmed managed problems, still excluding archived & drafts
             getMultiResults = [teacherPdocs, teacherPdocs];
@@ -6921,6 +6993,604 @@ describe('Mindmap v3 real virtual-account ownership filtering, display, and tran
             expect(adminMine.response.body.canToggleSchoolBankDocIds).to.deep.equal([106, 103, 102, 101]);
         } finally {
             (global as any).Hydro.model.mindmap = prevMindmap;
+        }
+    });
+});
+
+describe('W1-07 Problem API, handler sanitization, rewrite, structured edit, managed ACL, and virtual guards', () => {
+    it('CB-01: ProblemApi.problem and ProblemApi.problems sanitize config, strip private fields, filter unauthorized knowledge nodes, and bound ids length', async () => {
+        const ctx = {
+            args: { domainId: 'system' },
+            domain: { _id: 'system' },
+            user: { _id: 99, _problemAclDomainId: 'system', canBrowse: true, scope: {}, hasPriv: () => false },
+        } as any;
+
+        const objectiveDoc = {
+            domainId: 'system',
+            docId: 11,
+            pid: 'P11',
+            title: 'Objective',
+            problemKind: 'single',
+            config: {
+                type: 'objective',
+                answers: { q1: ['B', 100, { kind: 'single', choices: ['A', 'B'] }] },
+            },
+            antiAiMarkers: { schemaVersion: 1, markers: [{ id: 'm1' }] },
+            referenceSolution: { lang: 'cpp', code: 'secret' },
+            authorSelfCheck: { status: 'passed' },
+            managedAuthoring: { workingTitle: 'internal' },
+        };
+        const fnSource = 'int secret_impl() { return 42; }\n';
+        const fnDoc = {
+            domainId: 'system',
+            docId: 12,
+            pid: 'P12',
+            title: 'Function',
+            problemKind: 'function',
+            config: {
+                type: 'function',
+                langs: ['cpp'],
+                template: {
+                    lang: 'cpp',
+                    source: fnSource,
+                    sourceHash: templateSourceHash(fnSource),
+                    publicRanges: [],
+                    regions: [{ id: 'r_abcdefghijkl', startLine: 0, endLine: 1 }],
+                },
+                cases: [{ input: '1.in', output: '1.out', hint: 'private case hint' }],
+            },
+        };
+        const progDoc = {
+            domainId: 'system',
+            docId: 13,
+            pid: 'P13',
+            title: 'Structured Programming',
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: {
+                schemaVersion: 1,
+                locale: 'zh-CN',
+                background: { state: 'absent', content: '' },
+                description: { state: 'present', content: 'Solve A+B' },
+                input: { state: 'present', content: 'Two ints' },
+                output: { state: 'present', content: 'Sum' },
+                examples: { state: 'absent', items: [] },
+                hints: { state: 'absent', content: '' },
+            },
+            content: '## 题目描述\nSolve A+B',
+            config: 'type: default\ntime: 1000ms\nmemory: 256m\nsubtasks:\n  - cases:\n      - input: 1.in\n        output: 1.out\n        hint: hidden-hint\n',
+            data: [{ name: '1.in', size: 3 }, { name: '1.out', size: 2 }],
+            knowledgeMapId,
+            knowledgeNodeIds: ['node-1', 'private-1'],
+            antiAiMarkers: { schemaVersion: 1, markers: [{ id: 'm2' }] },
+            referenceSolution: { lang: 'cpp', code: 'secret' },
+            authorSelfCheck: { status: 'passed' },
+            managedAuthoring: { workingTitle: 'internal' },
+        };
+
+        getMultiResults = [[structuredClone(objectiveDoc)], [structuredClone(fnDoc)], [structuredClone(progDoc)]];
+        const objRes = await ProblemApi.problem(ctx, { domainId: 'system', id: 11 });
+        expect(objRes.config.type).to.equal('objective');
+        expect(objRes.config).not.to.have.property('answers');
+        expect(objRes.config.questions?.[0]?.choices).to.deep.equal(['A', 'B']);
+        expect(objRes).not.to.have.keys('antiAiMarkers', 'referenceSolution', 'authorSelfCheck', 'managedAuthoring');
+
+        const fnRes = await ProblemApi.problem(ctx, { domainId: 'system', id: 12 });
+        expect(fnRes.config.type).to.equal('function');
+        expect(fnRes.config).not.to.have.property('cases');
+        expect(fnRes.config.template).not.to.have.property('source');
+        expect(fnRes.config.template).not.to.have.property('sourceHash');
+        expect(fnRes.config.template).not.to.have.property('regions');
+
+        const progRes = await ProblemApi.problem(ctx, { domainId: 'system', id: 13 });
+        expect(progRes).not.to.have.keys('programmingStatement', 'antiAiMarkers', 'referenceSolution', 'authorSelfCheck', 'managedAuthoring');
+        expect(progRes.programmingStatementView?.description?.content).to.equal('Solve A+B');
+        expect(progRes.config).not.to.have.property('subtasks');
+        expect(progRes.config).not.to.have.property('cases');
+        expect(JSON.stringify(progRes)).not.to.include('hidden-hint');
+        expect(progRes.knowledgeNodeIds).to.deep.equal(['node-1']);
+        expect(progRes.programmingStatementView?.limits).to.deep.equal({
+            complete: true,
+            time: 1000,
+            memory: 256,
+        });
+
+        const progSubtaskDoc = {
+            ...structuredClone(progDoc),
+            docId: 14,
+            pid: 'P14',
+            config: 'subtasks:\n  - time: 2s\n    memory: 512m\n    cases:\n      - input: 1.in\n        output: 1.out\n',
+        };
+        getMultiResults = [[progSubtaskDoc]];
+        const progSubtaskRes = await ProblemApi.problem(ctx, { domainId: 'system', id: 14 });
+        expect(progSubtaskRes.programmingStatementView?.limits).to.deep.equal({
+            complete: true,
+            time: 2000,
+            memory: 512,
+        });
+
+        getMultiResults = [[structuredClone(objectiveDoc), structuredClone(fnDoc), structuredClone(progDoc)]];
+        const batchRes = await ProblemApi.problems(ctx, { domainId: 'system', ids: [11, 12, 13] });
+        expect(batchRes).to.have.lengthOf(3);
+        expect(batchRes[0].config).not.to.have.property('answers');
+        expect(batchRes[1].config.template).not.to.have.property('source');
+        expect(batchRes[2]).not.to.have.property('programmingStatement');
+        expect(batchRes[2].knowledgeNodeIds).to.deep.equal(['node-1']);
+
+        const tooMany = Array.from({ length: 101 }, (_, idx) => idx + 1);
+        const boundedErr = await captureFailure(() => ProblemApi.problems(ctx, { domainId: 'system', ids: tooMany }));
+        expect(boundedErr).to.be.instanceOf(Error);
+    });
+
+    it('T03-4-03 / CB-04: ProblemHackHandler.get, ProblemSolutionHandler.get, and ProblemStatisticsHandler.get emit sanitized pdoc', async () => {
+        const structuredStatement = {
+            schemaVersion: 1,
+            locale: 'zh-CN',
+            background: { state: 'absent', content: '' },
+            description: { state: 'present', content: 'Safe statement' },
+            input: { state: 'absent', content: '' },
+            output: { state: 'absent', content: '' },
+            examples: { state: 'absent', items: [] },
+            hints: { state: 'absent', content: '' },
+        };
+        const { compileProgrammingStatement } = require('../src/lib/programming-statement') as typeof import('../src/lib/programming-statement');
+        const compiled = compileProgrammingStatement(structuredStatement);
+        const baseDoc = () => ({
+            domainId: 'system',
+            docId: 7,
+            pid: 'P7',
+            owner: 42,
+            hidden: false,
+            title: 'Structured',
+            problemKind: 'programming',
+            statementFormat: 'structured-v1',
+            programmingStatement: structuredStatement,
+            content: compiled,
+            config: { type: 'default', hackable: true },
+            additional_file: [],
+            tag: [],
+            knowledgeMapId,
+            knowledgeNodeIds: ['node-1', 'private-1'],
+            antiAiMarkers: { schemaVersion: 1, markers: [{ id: 'm1' }] },
+            referenceSolution: { lang: 'cpp', code: 'secret' },
+            authorSelfCheck: { status: 'passed' },
+            managedAuthoring: { workingTitle: 'secret-working' },
+            reactions: { invalid_key: 1 } as Record<string, number>,
+        });
+
+        // 1. Contest ProblemHackHandler strips owner, programmingStatement, knowledgeNodeIds, private fields, reactions
+        const contestTid = new ObjectId();
+        const hackHandler = makeHandler(ProblemHackHandler, {
+            _id: 99,
+            hasPerm: (perm: bigint) => perm === PERM.PERM_SUBMIT_PROBLEM,
+        });
+        hackHandler.tdoc = {
+            docId: contestTid,
+            domainId: 'system',
+            owner: 42,
+            rule: 'codeforces',
+            pids: [7],
+            beginAt: new Date(Date.now() - 60_000),
+            endAt: new Date(Date.now() + 60_000),
+        };
+        hackHandler.tsdoc = { attend: 1 };
+        hackHandler.rdoc = { _id: new ObjectId(), pid: 7, uid: 88, contest: contestTid, status: 1 };
+        getResults = [baseDoc()];
+        await hackHandler._prepare('system', 7, contestTid);
+        await hackHandler.get();
+        expect(hackHandler.response.body.pdoc).not.to.have.keys(
+            'programmingStatement',
+            'antiAiMarkers',
+            'referenceSolution',
+            'authorSelfCheck',
+            'managedAuthoring',
+            'knowledgeNodeIds',
+            'owner',
+            'reactions',
+        );
+        expect(hackHandler.response.body.pdoc.programmingStatementView?.description?.content).to.equal('Safe statement');
+
+        // 2. ProblemSolutionHandler omits programmingStatement & private-1 node
+        const solDoc = baseDoc();
+        solDoc.reactions = {};
+        const solHandler = makeHandler(ProblemSolutionHandler, {
+            _id: 99,
+            hasPerm: () => true,
+        });
+        getResults = [solDoc];
+        await solHandler._prepare('system', 7);
+        await solHandler.get('system', 1);
+        expect(solHandler.response.body.pdoc).not.to.have.keys(
+            'programmingStatement',
+            'antiAiMarkers',
+            'referenceSolution',
+            'authorSelfCheck',
+            'managedAuthoring',
+        );
+        expect(solHandler.response.body.pdoc.programmingStatementView?.description?.content).to.equal('Safe statement');
+        expect(solHandler.response.body.pdoc.knowledgeNodeIds).to.deep.equal(['node-1']);
+
+        // 3. ProblemStatisticsHandler omits programmingStatement & private-1 node
+        const statDoc = baseDoc();
+        statDoc.reactions = {};
+        const statHandler = makeHandler(ProblemStatisticsHandler, {
+            _id: 99,
+            hasPerm: () => true,
+        });
+        getResults = [statDoc];
+        await statHandler._prepare('system', 7);
+        await statHandler.get('system', 'time', 1, undefined, 1);
+        expect(statHandler.response.body.pdoc).not.to.have.keys(
+            'programmingStatement',
+            'antiAiMarkers',
+            'referenceSolution',
+            'authorSelfCheck',
+            'managedAuthoring',
+        );
+        expect(statHandler.response.body.pdoc.programmingStatementView?.description?.content).to.equal('Safe statement');
+        expect(statHandler.response.body.pdoc.knowledgeNodeIds).to.deep.equal(['node-1']);
+    });
+
+    it('T03B-08: ProblemHackHandler.post rejects empty input and 0-byte uploaded file before limitRate/storage/record.add', async () => {
+        for (const req of [{ files: {} }, { files: { file: { size: 0, filepath: '/tmp/empty' } } }]) {
+            let rateLimitCalls = 0;
+            const hack = makeHandler(ProblemHackHandler, {});
+            hack.pdoc = { domainId: 'system', docId: 7 };
+            hack.rdoc = { _id: 'target', lang: 'cpp', code: 'code' };
+            hack.request = req;
+            hack.limitRate = async () => {
+                rateLimitCalls += 1;
+            };
+            const err = await captureFailure(() => hack.post('system', '', false, undefined));
+            expect(err).to.be.instanceOf(GenericError);
+            expect(err.message).to.equal('input');
+            expect(rateLimitCalls).to.equal(0);
+            expect(calls.storagePut).to.deep.equal([]);
+            expect(calls.recordAdd).to.deep.equal([]);
+        }
+    });
+
+    it('CB-08: rewriteStandaloneFiles skips content antiAiMarker remap when JSON response does not rewrite pdoc.content', async () => {
+        const content = '![fig](file://a.png)\nHello';
+        const markerOffset = content.indexOf('Hello');
+        const problemDoc = {
+            domainId: 'system',
+            docId: 7,
+            owner: 42,
+            hidden: false,
+            title: 'P7',
+            tag: [],
+            content,
+            additional_file: [{ name: 'a.png' }],
+            config: { type: 'default' },
+        };
+
+        // JSON response without pjax: pdoc.content keeps file://a.png so content marker offset must NOT shift
+        const jsonHandler = makeHandler(ProblemDetailHandler, {});
+        jsonHandler.request = { json: true, method: 'get', query: {} };
+        getResults = [structuredClone(problemDoc)];
+        await jsonHandler._prepare('system', 7);
+        jsonHandler.response.body.antiAiMarkerView = {
+            schemaVersion: 1,
+            markers: [{ id: 'm1', path: 'content', offset: markerOffset, injectionText: 'x' }],
+        };
+        await jsonHandler.get('system', undefined, false);
+        expect(jsonHandler.response.body.pdoc.content).to.equal(content);
+        expect(jsonHandler.response.body.antiAiMarkerView.markers[0].offset).to.equal(markerOffset);
+
+        // Non-JSON (or pjax=true) response: pdoc.content IS rewritten so content marker offset MUST shift
+        const htmlHandler = makeHandler(ProblemDetailHandler, {});
+        htmlHandler.request = { json: false, method: 'get', query: {} };
+        getResults = [structuredClone(problemDoc)];
+        await htmlHandler._prepare('system', 7);
+        htmlHandler.response.body.antiAiMarkerView = {
+            schemaVersion: 1,
+            markers: [{ id: 'm1', path: 'content', offset: markerOffset, injectionText: 'x' }],
+        };
+        await htmlHandler.get('system', undefined, false);
+        expect(htmlHandler.response.body.pdoc.content).to.include('./7/file/a.png');
+        expect(htmlHandler.response.body.antiAiMarkerView.markers[0].offset).to.equal(
+            htmlHandler.response.body.pdoc.content.indexOf('Hello'),
+        );
+
+        // Empty additional_file: skip all marker remaps
+        const noFilesHandler = makeHandler(ProblemDetailHandler, {});
+        noFilesHandler.request = { json: false, method: 'get', query: {} };
+        getResults = [{ ...structuredClone(problemDoc), additional_file: [] }];
+        await noFilesHandler._prepare('system', 7);
+        noFilesHandler.response.body.antiAiMarkerView = {
+            schemaVersion: 1,
+            markers: [{ id: 'm1', path: 'content', offset: markerOffset, injectionText: 'x' }],
+        };
+        await noFilesHandler.get('system', undefined, false);
+        expect(noFilesHandler.response.body.antiAiMarkerView.markers[0].offset).to.equal(markerOffset);
+    });
+
+    it('T02-C-05: ProblemEditHandler.get loads knowledgeMaps and mindmapOptions only once for dedicated structured problems', async () => {
+        const origListMaps = managedAuthoringStub.listKnowledgeMapsForProblemSelection;
+        const origListOptions = managedAuthoringStub.listKnowledgeMindmapOptions;
+        let mapCalls = 0;
+        let optionCalls = 0;
+        managedAuthoringStub.listKnowledgeMapsForProblemSelection = async () => {
+            mapCalls += 1;
+            return origListMaps();
+        };
+        managedAuthoringStub.listKnowledgeMindmapOptions = async () => {
+            optionCalls += 1;
+            return origListOptions();
+        };
+        try {
+            const handler = makeHandler(ProblemEditHandler, { canEditContent: true, canEditTags: true });
+            handler.pdoc = {
+                domainId: 'system',
+                docId: 7,
+                pid: 'P7',
+                owner: 42,
+                problemKind: 'blank',
+                knowledgeMapId,
+                knowledgeNodeIds: ['node-1'],
+                data: [],
+                additional_file: [],
+                tag: [],
+                content: '',
+            };
+            handler.canEditLoadedProblem = true;
+            maintainableResults = [
+                {
+                    config: {
+                        type: 'objective',
+                        main: { answer: 'Case' },
+                        answers: { main: ['Case', 100, { kind: 'blank' }] },
+                    },
+                },
+            ];
+            await handler.get();
+            expect(mapCalls).to.equal(1);
+            expect(optionCalls).to.equal(1);
+        } finally {
+            managedAuthoringStub.listKnowledgeMapsForProblemSelection = origListMaps;
+            managedAuthoringStub.listKnowledgeMindmapOptions = origListOptions;
+        }
+    });
+
+    it('T02-A-03: snapshots tag/metadata capabilities before deleting managedAuthoring so tag_contributor & statement_editor authorize cleanly', async () => {
+        const origCanEditContent = problemStub.canEditProblemContent;
+        const origCanEditTags = problemStub.canEditProblemTags;
+        const origCanEditMetadata = problemStub.canEditProblemMetadata;
+        // Mirror real problem-access.ts behavior where managed problems require pdoc.managedAuthoring
+        problemStub.canEditProblemContent = (user: any, pdoc: any) =>
+            Boolean(user.canEditContent && (pdoc.authoringMode !== 'managed' || pdoc.managedAuthoring));
+        problemStub.canEditProblemTags = (user: any, pdoc: any) =>
+            Boolean(user.canEditTags && (pdoc.authoringMode !== 'managed' || pdoc.managedAuthoring));
+        problemStub.canEditProblemMetadata = (user: any, pdoc: any) =>
+            Boolean(user.canEditMetadata && (pdoc.authoringMode !== 'managed' || pdoc.managedAuthoring));
+
+        try {
+            const managedDoc = () => ({
+                domainId: 'system',
+                docId: 7,
+                pid: 'P7',
+                owner: 1,
+                hidden: true,
+                title: 'Managed Problem',
+                content: 'statement',
+                config: '',
+                data: [],
+                additional_file: [],
+                tag: [],
+                authoringMode: 'managed',
+                managedAuthoring: { workingTitle: 'Managed', metadataStatus: 'confirmed', selectedMindmapNodeIds: ['node-1'] },
+            });
+
+            // 1. tag_contributor: ProblemDetailHandler._prepare exposes canEditProblem while stripping managedAuthoring,
+            //    and ProblemManageHandler.prepare still resolves capability 'tag' after _prepare deletes managedAuthoring
+            const tagDetail = makeHandler(ProblemDetailHandler, {
+                _id: 77,
+                canEditTags: true,
+                canEditMetadata: true,
+            });
+            getResults = [managedDoc()];
+            await tagDetail._prepare('system', 7);
+            expect(tagDetail.pdoc).not.to.have.property('managedAuthoring');
+            expect(tagDetail.response.body.canEditProblem).to.equal(true);
+
+            const tagManage = makeHandler(ProblemManageHandler, {
+                _id: 77,
+                canEditTags: true,
+                canEditMetadata: true,
+            });
+            getResults = [managedDoc()];
+            await tagManage._prepare('system', 7);
+            expect(tagManage.pdoc).not.to.have.property('managedAuthoring');
+            maintainableResults = [managedDoc()];
+            await tagManage.prepare();
+            expect(calls.getCapabilityAuthorized.at(-1)?.[3]).to.equal('tag');
+
+            // 2. statement_editor: _prepare -> ProblemFilesHandler.get & post(additional_file)
+            const stmtFilesGet = makeHandler(ProblemFilesHandler, {
+                _id: 78,
+                canEditContent: true,
+            });
+            getResults = [managedDoc()];
+            await stmtFilesGet._prepare('system', 7);
+            expect(stmtFilesGet.pdoc).not.to.have.property('managedAuthoring');
+            maintainableResults = [managedDoc()];
+            await stmtFilesGet.get({}, ['additional_file'], false);
+            expect(stmtFilesGet.response.body.problemAuthoringCapabilities.canEditContent).to.equal(true);
+
+            const stmtFilesPost = makeHandler(ProblemFilesHandler, {
+                _id: 78,
+                canEditContent: true,
+            });
+            getResults = [managedDoc()];
+            await stmtFilesPost._prepare('system', 7);
+            stmtFilesPost.args = { operation: 'upload_file' };
+            stmtFilesPost.request = { body: { operation: 'upload_file', type: 'additional_file', filename: 'fig.png' } };
+            maintainableResults = [managedDoc()];
+            await stmtFilesPost.post();
+            expect(stmtFilesPost.canEditLoadedProblem).to.equal(true);
+        } finally {
+            problemStub.canEditProblemContent = origCanEditContent;
+            problemStub.canEditProblemTags = origCanEditTags;
+            problemStub.canEditProblemMetadata = origCanEditMetadata;
+        }
+    });
+
+    it('T02-C-03: passes includeManagedContainers:false & preserveLoadedManagedContainers:true in bank/review/namespace/random/mine handlers', async () => {
+        getMultiResults = [[], [], [], []];
+        await makeHandler(ProblemMainHandler, { canBrowse: true, scope: {} }).get('system', 1, '', 20, false, false);
+        await makeHandler(ProblemReviewHandler, { canBrowse: true, admin: true, scope: {} }).get('system', 1, '', 20, 'all');
+        const ns = makeHandler(ProblemPidNamespaceHandler, { admin: true });
+        await ns.postSetMember('system', 'builtin:self', 0, 77, 'author', false);
+        await makeHandler(ProblemRandomHandler, { canBrowse: true, scope: {} }).get('system', '');
+        await makeHandler(ProblemMineHandler, { canBrowse: true, scope: {} }).get('system', 1);
+
+        expect(calls.refresh).to.have.lengthOf(5);
+        for (const call of calls.refresh) {
+            expect(call.options).to.deep.equal({
+                includeManagedContainers: false,
+                preserveLoadedManagedContainers: true,
+            });
+        }
+    });
+
+    it('T02-A-04: rejects virtual accounts in ProblemPidNamespaceHandler.postSetMember and ProblemCreateProgrammingHandler.post', async () => {
+        const virtualUid = 9001;
+        virtualUserIds.add(virtualUid);
+
+        const nsHandler = makeHandler(ProblemPidNamespaceHandler, { admin: true });
+        const nsErr = await captureFailure(() => nsHandler.postSetMember('system', 'builtin:self', 0, virtualUid, 'author', false));
+        expect(nsErr).to.be.instanceOf(GenericError);
+        expect(nsErr.message).to.equal('targetUid');
+        expect(calls.pidNamespaceMembers).to.deep.equal([]);
+
+        const createHandler = makeHandler(ProblemCreateProgrammingHandler, { admin: true });
+        createHandler.request.body = {
+            title: 'Managed',
+            managed: 'true',
+            template: 'self',
+            pidNamespaceId: 'builtin:self',
+            year: '2026',
+            difficulty: '2',
+            knowledgeMapId,
+            mindmapNodeIds: 'node-1',
+            authorUid: String(virtualUid),
+        };
+        const createErr = await captureFailure(() =>
+            createHandler.post(
+                'system',
+                'Managed',
+                undefined,
+                '',
+                false,
+                2,
+                [],
+                true,
+                'self',
+                'builtin:self',
+                2026,
+                '',
+                '',
+                0,
+                knowledgeMapId,
+                ['node-1'],
+                '',
+                '',
+                virtualUid,
+            ),
+        );
+        expect(createErr).to.be.instanceOf(GenericError);
+        expect(createErr.message).to.equal('authorUid');
+        expect(calls.add).to.deep.equal([]);
+    });
+
+    it('F-OP2: applies issuedProblemOrder on post-contest practice GET submit navigation and skips GET bootstrap on POST submit', async (t) => {
+        const tid = new ObjectId();
+        const startAt = new Date(Date.now() - 90_000);
+        const beginAt = new Date(Date.now() - 120_000);
+        const endAt = new Date(Date.now() - 60_000);
+        const origIsDone = emptyModel.isDone;
+        const origContestOngoing = contestOngoing;
+        let collStatusLookups = 0;
+
+        emptyModel.isDone = () => true;
+        contestOngoing = false;
+        t.mock.method(Module, '_load', (request: string, parent: NodeModule, isMain: boolean) => {
+            if (request === '../model/document') {
+                return {
+                    TYPE_CONTEST: 30,
+                    collStatus: {
+                        async findOne() {
+                            collStatusLookups += 1;
+                            return { issuedPaperPids: [8, 7], issuedStatements: { 7: '{}', 8: '{}' } };
+                        },
+                    },
+                };
+            }
+            return originalLoad.call(Module, request, parent, isMain);
+        });
+
+        try {
+            const makePracticeDoc = () => ({
+                domainId: 'system',
+                docId: 7,
+                pid: 'P7',
+                owner: 99,
+                title: 'Practice Problem',
+                content: 'statement body',
+                config: { type: 'default' },
+                data: [],
+                additional_file: [],
+            });
+            const makeContestDoc = () => ({
+                domainId: 'system',
+                docId: tid,
+                owner: 99,
+                pids: [7, 8],
+                rule: 'oi',
+                beginAt,
+                endAt,
+                postExamBufferMinutes: 0,
+            });
+            const studentUser = {
+                _id: 42,
+                hasPerm: (perm: bigint) => perm === PERM.PERM_SUBMIT_PROBLEM,
+            };
+
+            // 1. ProblemDetailHandler GET remaps navigation pids to issued order
+            const detail = makeHandler(ProblemDetailHandler, studentUser);
+            detail.tdoc = makeContestDoc();
+            detail.tsdoc = { attend: 1, startAt };
+            detail.request = { method: 'get', json: false, query: { tid: String(tid) } };
+            getResults = [makePracticeDoc()];
+            await detail._prepare('system', 7, tid);
+            expect(detail.response.body.postContestPracticeActive).to.equal(true);
+            expect(detail.response.body.tdoc.pids).to.deep.equal([8, 7]);
+            expect(collStatusLookups).to.equal(1);
+
+            // 2. ProblemSubmitHandler GET also remaps navigation pids to issued order
+            const submitGet = makeHandler(ProblemSubmitHandler, studentUser);
+            submitGet.tdoc = makeContestDoc();
+            submitGet.tsdoc = { attend: 1, startAt };
+            submitGet.request = { method: 'get', json: false, query: { tid: String(tid) } };
+            getResults = [makePracticeDoc()];
+            await submitGet._prepare('system', 7, tid);
+            expect(submitGet.response.body.tdoc.pids).to.deep.equal([8, 7]);
+            expect(collStatusLookups).to.equal(2);
+
+            // 3. ProblemSubmitHandler POST skips GET workspace bootstrap/navigation side effects
+            const submitPost = makeHandler(ProblemSubmitHandler, studentUser);
+            submitPost.tdoc = makeContestDoc();
+            submitPost.tsdoc = { attend: 1, startAt };
+            submitPost.request = { method: 'post', json: false, query: { tid: String(tid) } };
+            getResults = [makePracticeDoc()];
+            await submitPost._prepare('system', 7, tid);
+            expect(submitPost.response.body).to.deep.equal({});
+            expect(submitPost.UiContext.extraTitleContent).to.equal(undefined);
+            expect(collStatusLookups).to.equal(2);
+        } finally {
+            emptyModel.isDone = origIsDone;
+            contestOngoing = origContestOngoing;
         }
     });
 });

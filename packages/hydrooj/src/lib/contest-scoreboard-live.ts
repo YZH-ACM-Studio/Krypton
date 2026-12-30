@@ -1,7 +1,7 @@
 import { storedSetConfigOrNull } from '@hydrooj/common';
 import type { ScoreboardNode, ScoreboardRow, Tdoc } from '../interface';
 
-const REVEAL_RULES = new Set(['acm', 'oi', 'ioi', 'exam']);
+const REVEAL_RULES = new Set(['acm', 'oi', 'ioi', 'exam', 'contest']);
 
 interface JournalEntry {
     rid: { getTimestamp(): Date; toHexString(): string };

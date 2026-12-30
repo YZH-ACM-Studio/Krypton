@@ -138,7 +138,7 @@ interface TeamScoreboardCellMeta {
 
 interface ContestsPageData {
   attended?: boolean | number;
-  availableViews?: Array<[string, string]>;
+  availableViews?: Record<string, string> | Array<[string, string]>;
   canExportScoreboardImage?: boolean;
   canExportScoreboardPrivateIdentity?: boolean;
   canManageContest?: boolean;
@@ -1290,7 +1290,7 @@ export function ContestScoreboardPage() {
     data.canManageContest ? (isHomework ? 'homework' : tdoc.rule === 'exam' ? 'exam' : tdoc.rule === 'acm' ? 'acm' : 'oi') : undefined,
   );
   const viewingLockedRealtime = !!data.canViewLockedRealtime && data.scoreboardSnapshotMode === 'realtime';
-  const lockFreezesBoard = ['acm', 'oi', 'ioi'].includes(String(tdoc.rule || '').toLowerCase()) && tdoc.participationMode !== 'team';
+  const lockFreezesBoard = ['acm', 'oi', 'ioi', 'contest'].includes(String(tdoc.rule || '').toLowerCase()) && tdoc.participationMode !== 'team';
   function snapshotHref(realtime: boolean) {
     if (typeof window === 'undefined') return realtime ? `${scoreboardUrl}?realtime=true` : scoreboardUrl;
     const url = new URL(window.location.href);
@@ -1298,7 +1298,13 @@ export function ContestScoreboardPage() {
     else url.searchParams.delete('realtime');
     return `${url.pathname}${url.search}${url.hash}`;
   }
-  const availableViews = Array.isArray(data.availableViews) ? data.availableViews : [];
+  const availableViews: Array<[string, string]> = Array.isArray(data.availableViews)
+    ? data.availableViews.filter((entry): entry is [string, string] => Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string')
+    : data.availableViews && typeof data.availableViews === 'object'
+      ? Object.entries(data.availableViews).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+      : [];
+  const availableViewIds = new Set(availableViews.map(([id]) => id));
+  const exportViews = (['html', 'csv', 'ghost'] as const).filter((view) => availableViewIds.has(view));
   const extraViews = availableViews.filter(([id]) => !['html', 'csv', 'default', 'ghost'].includes(id));
 
   // 学号 / 姓名 / userbind 用户组只在服务端把 studentDict 与 scoreboardGroups 发给这场管理者时出现。
@@ -1839,7 +1845,7 @@ export function ContestScoreboardPage() {
                   导出 PNG
                 </Button>
               ) : null}
-              {['html', 'csv', 'ghost'].map((view) => (
+              {exportViews.map((view) => (
                 <Button key={view} asChild variant="secondary" size="sm">
                   <a href={`${scoreboardUrl}/${view}`} target="_blank" rel="noreferrer">
                     <Download className="size-4" />

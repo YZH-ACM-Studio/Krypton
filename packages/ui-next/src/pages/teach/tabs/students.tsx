@@ -1,4 +1,5 @@
 import {
+  contestSupportsExamAnswerControl,
   SET_CONFIG_TEXT,
   SET_EXPERIENCE_DEFAULTS,
   SET_SCOREBOARDS,
@@ -1320,11 +1321,13 @@ export function StudentsTab(props: TeachTabProps) {
     }
   }, [canEdit, initialSection, problemFilter]);
 
-  const supportsExamAnswerControl = (
-    payload.container.type !== 'practice'
-    && payload.container.setPublication !== 'draft'
-    && payload.container.participationMode !== 'team'
-  );
+  const supportsExamAnswerControl = contestSupportsExamAnswerControl({
+    type: payload.container.type,
+    rule: payload.container.rule,
+    participationMode: payload.container.participationMode,
+    endAt: payload.container.endAt,
+    setPublication: payload.container.setPublication ?? null,
+  });
   const handleManageStudent = onManageStudent
     ?? (caps.canManageExamAnswers && supportsExamAnswerControl
       ? (student: TeachExamRosterItem) => { setActiveControlStudent(student); }
@@ -1352,7 +1355,9 @@ export function StudentsTab(props: TeachTabProps) {
               surface="workbench"
               contestId={payload.container.id}
               contestType={payload.container.type}
+              contestRule={payload.container.rule}
               contestTitle={payload.container.title}
+              contestEndAt={payload.container.endAt}
               participationMode={payload.container.participationMode}
               setPublication={payload.container.setPublication ?? null}
               actorUid={actorUid}

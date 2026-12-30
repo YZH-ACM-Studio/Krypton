@@ -199,6 +199,8 @@ const hydroojStub = {
     },
     DocumentModel: {
         TYPE_PROBLEM: 10,
+        TYPE_CONTEST: 30,
+        TYPE_TRAINING: 40,
         getMulti(domainId: string, docType: number, query: any = {}, projection?: any) {
             calls.documentGetMulti.push([domainId, docType, query, projection]);
             const requestedIds: number[] | null = Array.isArray(query?.docId?.$in) ? query.docId.$in : null;
@@ -1279,8 +1281,13 @@ describe('permit handler authoritative domain boundary', () => {
 
     it('keeps an invitation to a removed contest and surfaces other contest lookup failures', async (t) => {
         inboxPermits = [{ pid: 42, grantedBy: 8, viaContest: contestId }];
-        const lookup = t.mock.method(hydroojStub.ContestModel, 'get', async () => {
-            throw Object.assign(new Error('contest removed'), { name: 'ContestNotFoundError' });
+        const lookup = t.mock.method(hydroojStub.DocumentModel, 'getMulti', () => {
+            const chain: any = {
+                project: () => chain,
+                limit: () => chain,
+                toArray: async () => [],
+            };
+            return chain;
         });
         const handler = makeHandler('my_verify_inbox');
         await handler.get({ domainId: 'system' });
@@ -1288,7 +1295,16 @@ describe('permit handler authoritative domain boundary', () => {
         expect(handler.response.body.tdict).to.deep.equal({});
 
         const failure = new Error('contest lookup failed');
-        lookup.mock.mockImplementation(async () => { throw failure; });
+        lookup.mock.mockImplementation(() => {
+            const chain: any = {
+                project: () => chain,
+                limit: () => chain,
+                toArray: async () => {
+                    throw failure;
+                },
+            };
+            return chain;
+        });
         expect(await capture(() => makeHandler('my_verify_inbox').get({ domainId: 'system' }))).to.equal(failure);
     });
 
@@ -1369,6 +1385,126 @@ describe('permit handler authoritative domain boundary', () => {
         } finally {
             userListOverride = null;
             userGetResults = [];
+        }
+    });
+
+    it('resolves practice viaContest permits in MyVerifyInboxHandler without ContestNotFoundError and clears teach.collaborators.syncProblemVerify on ContestVerifierRemoveHandler', async (t) => {
+        const prevHydro = (global as any).Hydro;
+        const practiceId = new ObjectId();
+        const syncedContestId = new ObjectId();
+        const collabDoc = {
+            _id: new ObjectId(),
+            domainId: 'system',
+            docType: 30 as const,
+            docId: syncedContestId,
+            uid: 8,
+            preset: 'ta',
+            capabilities: ['view_set', 'verify_set'],
+            syncProblemVerify: true,
+            source: 'direct',
+            revision: 3,
+            grantedBy: 1,
+            grantedAt: new Date(),
+            updatedAt: new Date(),
+        };
+        const syncedEdits: any[] = [];
+        const syncedVerifiersCalls: any[] = [];
+        const revokedContestUsers: any[] = [];
+        t.mock.method(permitsModel, 'revokeContestUser', async (...args: any[]) => {
+            revokedContestUsers.push(args);
+            return 1;
+        });
+        t.mock.method(permitsModel, 'syncContestCurrentPids', async (...args: any[]) => {
+            syncedVerifiersCalls.push(args);
+            return { added: 0, removed: 0 };
+        });
+        t.mock.method(hydroojStub.ContestModel, 'get', async (_domainId: string, tid: any) => {
+            if (tid.toHexString() === syncedContestId.toHexString()) {
+                return { _id: syncedContestId, domainId: 'system', owner: 1, pids: [42], title: 'Synced Contest', verifiers: [8] };
+            }
+            throw Object.assign(new Error('contest not found'), { name: 'ContestNotFoundError' });
+        });
+        const contestEditMock = t.mock.method(hydroojStub.ContestModel, 'edit', async (_domainId: string, tid: any, patch: any) => {
+            const updated = { _id: tid, domainId: 'system', owner: 1, pids: [42], title: 'Synced Contest', verifiers: patch.verifiers || [] };
+            syncedEdits.push(updated);
+            // Simulate real contest/edit hook running immediately on ContestModel.edit
+            const hook = hooks.get('contest/edit')!;
+            await hook(updated, 'system', tid, null, { _id: tid, domainId: 'system', owner: 1, pids: [42], verifiers: [8] });
+            return updated;
+        });
+
+        // Provide TYPE_CONTEST / TYPE_TRAINING on DocumentModel if queried
+        (hydroojStub.DocumentModel as any).TYPE_CONTEST = 30;
+        (hydroojStub.DocumentModel as any).TYPE_TRAINING = 40;
+        t.mock.method(hydroojStub.DocumentModel, 'getMulti', (domainId: string, docType: number, query: any) => {
+            const requested = (query?.docId?.$in || []).map((id: any) => id?.toHexString?.() || String(id));
+            const rows =
+                docType === 40 && requested.includes(practiceId.toHexString())
+                    ? [{ _id: new ObjectId(), docId: practiceId, domainId, title: 'Practice Set A', kind: 'problem_set' }]
+                    : [];
+            const chain: any = {
+                project: () => chain,
+                limit: () => chain,
+                toArray: async () => rows,
+            };
+            return chain;
+        });
+
+        (global as any).Hydro = {
+            model: {
+                teachCollaborator: {
+                    async listActiveForUser() {
+                        return [];
+                    },
+                    async getForUser(_d: string, docType: 30 | 40, docId: any, uid: number) {
+                        if (docType === 30 && docId.toHexString() === syncedContestId.toHexString() && uid === 8 && collabDoc.syncProblemVerify) {
+                            return { ...collabDoc };
+                        }
+                        if (docType === 30 && docId.toHexString() === syncedContestId.toHexString() && uid === 8) {
+                            return { ...collabDoc };
+                        }
+                        return null;
+                    },
+                    async upsertCollaborator(input: any) {
+                        collabDoc.syncProblemVerify = input.syncProblemVerify;
+                        collabDoc.revision += 1;
+                        return { doc: { ...collabDoc }, previous: null };
+                    },
+                    async listActiveSyncVerifyUids(_d: string, docType: 30 | 40, docId: any) {
+                        if (docType === 30 && docId.toHexString() === syncedContestId.toHexString()) {
+                            return {
+                                activeUids: collabDoc.syncProblemVerify ? [collabDoc.uid] : [],
+                                managedUids: [collabDoc.uid],
+                            };
+                        }
+                        return { activeUids: [], managedUids: [] };
+                    },
+                },
+            },
+        };
+        try {
+            // 1) MyVerifyInboxHandler resolves practice viaContest cleanly in tdict
+            inboxPermits = [{ pid: 42, grantedBy: 1, viaContest: practiceId }];
+            const inboxHandler = makeHandler('my_verify_inbox');
+            await inboxHandler.get({ domainId: 'system' });
+            expect(inboxHandler.response.body.tdict[practiceId.toHexString()]).to.deep.include({
+                title: 'Practice Set A',
+                containerType: 'practice',
+            });
+            expect(inboxHandler.response.body.tdict[practiceId.toHexString()].url).to.include(practiceId.toHexString());
+
+            // 2) ContestVerifierRemoveHandler clears syncProblemVerify so contest/edit hook does not re-grant uid=8
+            const removeHandler = makeHandler('contest_verifier_remove');
+            await removeHandler.post({ domainId: 'system' }, syncedContestId, 8, 'remove-synced');
+            expect(collabDoc.syncProblemVerify).to.equal(false);
+            expect(revokedContestUsers).to.have.lengthOf(1);
+            expect(contestEditMock.mock.callCount()).to.equal(1);
+            // If syncContestCurrentPids fired, effectiveVerifiers must NOT contain uid 8
+            for (const callArgs of syncedVerifiersCalls) {
+                expect(callArgs[3]).to.not.include(8);
+            }
+        } finally {
+            (global as any).Hydro = prevHydro;
         }
     });
 });

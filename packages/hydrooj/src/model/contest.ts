@@ -2368,10 +2368,11 @@ export async function canShowScoreboardForUser(this: { user: TeachActor }, tdoc:
     const now = new Date();
     if (stored) {
         const { scoreboard } = stored.settings;
+        const formalEnd = formalSetEnd(stored.settings.late, tdoc.endAt);
         let open = false;
         if (scoreboard === 'live') open = now >= tdoc.beginAt;
-        else if (scoreboard === 'after_end') open = now >= tdoc.endAt && (await resolveAfterDeadlineOpen(tdoc, now)).open;
-        else if (scoreboard === 'during_only') open = now >= tdoc.beginAt && now < tdoc.endAt;
+        else if (scoreboard === 'after_end') open = now >= formalEnd && (await resolveAfterDeadlineOpen(tdoc, now)).open;
+        else if (scoreboard === 'during_only') open = now >= tdoc.beginAt && now < formalEnd;
         if (!stored.publication || stored.publication !== 'published' || !open) return false;
         return canUseSetCapability(tdoc, this.user, 'scoreboard');
     }
@@ -2389,13 +2390,14 @@ export function canShowScoreboard(this: ScoreboardViewer, tdoc: Tdoc, allowPermO
     if (stored) {
         const now = new Date();
         const { scoreboard } = stored.settings;
+        const formalEnd = formalSetEnd(stored.settings.late, tdoc.endAt);
         const open =
             scoreboard === 'live'
                 ? now >= tdoc.beginAt
                 : scoreboard === 'after_end'
-                  ? now >= tdoc.endAt
+                  ? now >= formalEnd
                   : scoreboard === 'during_only'
-                    ? now >= tdoc.beginAt && now < tdoc.endAt
+                    ? now >= tdoc.beginAt && now < formalEnd
                     : false;
         if (stored.publication === 'published' && open) return true;
     } else if (!RULES[tdoc.rule]) {
@@ -2589,18 +2591,29 @@ async function setScoreboardReadOptions(tdoc: Tdoc, settings: SetSettings, confi
         const closedAt = round.closedAt ?? (deadline <= now ? deadline : null);
         return getSetResultVisibility(settings, fact, {
             now,
-            endAt: tdoc.endAt,
+            endAt: formalEnd,
             roundClosedAt: closedAt,
             ...(afterDeadline ? { afterDeadlineOpen: afterDeadline.open } : {}),
         });
     } };
 }
 
-async function getTeamScoreboard(this: Handler, tdoc: Tdoc, config: ScoreboardConfig, pdict: ProblemDict, columnPids = tdoc.pids): Promise<[ScoreboardRow[], BaseUserDict]> {
+async function getTeamScoreboard(
+    this: Handler,
+    tdoc: Tdoc,
+    config: ScoreboardConfig,
+    pdict: ProblemDict,
+    columnPids = tdoc.pids,
+): Promise<[ScoreboardRow[], BaseUserDict]> {
     const setConfig = storedSetConfigOrNull(tdoc);
     if (setConfig) {
+        const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
+        const teachAccess = (this as { teachAccess?: import('../lib/teach-permissions').ResolvedTeachAccess }).teachAccess
+            ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
+        const canViewGrades = isSetManager(tdoc, this.user) || teachAccess.canViewGrades;
+        const canViewHidden = canViewGrades || canViewHiddenScoreboard.call(this, tdoc);
         const { participantKey, readSetScoreboardParticipants } = require('./set-round') as typeof import('./set-round');
-        const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, canViewHiddenScoreboard.call(this, tdoc));
+        const options = await setScoreboardReadOptions(tdoc, setConfig.settings, config, canViewHidden);
         const [teams, statuses] = await Promise.all([
             withContestTeamReadBoundary(tdoc.domainId, tdoc.docId, () => collTeam.find({ domainId: tdoc.domainId, contestId: tdoc.docId }).toArray()),
             contestTeamStatus.getMulti(tdoc.domainId, tdoc.docId).toArray(),
@@ -2629,7 +2642,7 @@ async function getTeamScoreboard(this: Handler, tdoc: Tdoc, config: ScoreboardCo
                 },
             };
         });
-        const rows = setScoreboardWithCounts(columnPids, scores, pdict, setConfig.settings.codePolicy, isSetManager(tdoc, this.user));
+        const rows = setScoreboardWithCounts(columnPids, scores, pdict, setConfig.settings.codePolicy, canViewGrades);
         return [rows, udict];
     }
     const entries = await getTeamScoreboardEntries(tdoc);
@@ -2707,7 +2720,13 @@ async function individualScoreboard(
             const score = scoresByKey.get(participantKeys[index]);
             if (!score) throw new Error(`set_scoreboard_participant_missing:${participantKeys[index]}`);
             practiceRounds?.set(tsdoc.uid, score.setRoundId);
-            return { ...score, uid: tsdoc.uid, uname: udict[tsdoc.uid]?.uname || `UID ${tsdoc.uid}`, unrank: tsdoc.unrank === true };
+            const udoc = udict[tsdoc.uid];
+            const baseName = udoc?.uname || `UID ${tsdoc.uid}`;
+            const displayName = udoc?.displayName?.trim();
+            const participantName = config.isExport && config.showDisplayName && displayName && displayName !== udoc?.uname
+                ? `${displayName} (${baseName})`
+                : baseName;
+            return { ...score, uid: tsdoc.uid, uname: participantName, unrank: tsdoc.unrank === true };
         });
         const rows = setScoreboardWithCounts(columnPids, scores, pdict, setConfig.settings.codePolicy, showRowCounts);
         return [rows, udict];
@@ -2785,17 +2804,23 @@ export async function getScoreboard(
     const manager = setConfig
         ? isSetManager(tdoc, this.user)
         : this.user.own(tdoc) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || this.user.hasPerm(tdoc.rule === 'homework' ? PERM.PERM_EDIT_HOMEWORK : PERM.PERM_EDIT_CONTEST);
+    const { resolveTeachCapabilitiesForContestDoc } = require('../lib/teach-permissions') as typeof import('../lib/teach-permissions');
+    const teachAccess = (this as { teachAccess?: import('../lib/teach-permissions').ResolvedTeachAccess }).teachAccess
+        ?? (await resolveTeachCapabilitiesForContestDoc(domainId, this.user, tdoc));
+    const canViewGrades = manager || teachAccess.canViewGrades;
+    const canViewHidden = canViewGrades || canViewHiddenScoreboard.call(this, tdoc);
+    const canViewRoster = manager || teachAccess.canViewRoster || (typeof this.user.hasPerm === 'function' && this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO));
     const now = new Date();
     const needsAfterDeadline = (practicePurpose(tdoc) && getParticipationMode(tdoc) !== 'team')
         || (!setConfig && getPostContestPracticeState(tdoc, null, now).supported);
-    const afterDeadline = needsAfterDeadline ? await resolveAfterDeadlineOpen(tdoc, now, !manager) : null;
+    const afterDeadline = needsAfterDeadline ? await resolveAfterDeadlineOpen(tdoc, now, !canViewGrades) : null;
     const practiceBoard = practicePurpose(tdoc) && getParticipationMode(tdoc) !== 'team'
         && Boolean(afterDeadline?.open) && (!isLocked(tdoc) || config.revealLocked);
     if (afterDeadline) config = { ...config, afterDeadlineOpen: afterDeadline.open } as ScoreboardConfig;
-    const practiceAccess = practiceBoard && !manager ? require('../lib/set-practice') as typeof import('../lib/set-practice') : null;
+    const practiceAccess = practiceBoard && !canViewGrades ? require('../lib/set-practice') as typeof import('../lib/set-practice') : null;
     const practicePaper = practiceAccess ? await practiceAccess.practicePaperFor(this, tdoc, now, undefined, { afterDeadline: afterDeadline ?? undefined }) : null;
     let visiblePracticePids = practicePaper?.pids;
-    if (setConfig?.settings.draw.enabled && practicePaper && !manager && !canViewHiddenScoreboard.call(this, tdoc)) {
+    if (setConfig?.settings.draw.enabled && practicePaper && !canViewHidden) {
         const { createParticipantScoreReader, scoringRoundPapers } = require('./set-round') as typeof import('./set-round');
         const maskedOptions = await setScoreboardReadOptions(tdoc, setConfig.settings, config, false);
         const maskedRoundId = (await createParticipantScoreReader(tdoc, maskedOptions)(this.user._id)).setRoundId;
@@ -2806,17 +2831,17 @@ export async function getScoreboard(
         }
     }
     const legacyDraw = !setConfig && tdoc.rule === 'exam' && readExamPaperQuotas(tdoc.examPaperQuotas) !== null;
-    const legacyStatus = legacyDraw && !manager ? await getStatus(domainId, tid, this.user._id) : null;
-    const visibleTdoc = await projectCurrentSetTdoc(tdoc, this.user._id, manager, legacyStatus, visiblePracticePids);
+    const legacyStatus = legacyDraw && !canViewGrades ? await getStatus(domainId, tid, this.user._id) : null;
+    const visibleTdoc = await projectCurrentSetTdoc(tdoc, this.user._id, canViewGrades, legacyStatus, visiblePracticePids);
     const pdict = await problem.getList(domainId, visibleTdoc.pids, true, true, [...problem.PROJECTION_CONTEST_DETAIL, 'problemKind']);
-    if (setConfig && !manager) config = { ...config, showDisplayName: false };
-    if (practiceBoard && (!legacyDraw || manager || practicePaper)) config = { ...config, setPracticeColumns: true };
+    if (setConfig && !canViewRoster) config = { ...config, showDisplayName: false };
+    if (practiceBoard && (!legacyDraw || canViewGrades || practicePaper)) config = { ...config, setPracticeColumns: true };
     const practiceRounds = practiceBoard ? new Map<number, ObjectId | null>() : undefined;
     const scoreStartedAt = Date.now();
     const readBoard = () =>
         getParticipationMode(tdoc) === 'team'
             ? getTeamScoreboard.call(this, tdoc, config, pdict, visibleTdoc.pids)
-            : individualScoreboard(this.translate.bind(this), domainId, tid, tdoc, pdict, config, this.user._id, canViewHiddenScoreboard.call(this, tdoc), visibleTdoc.pids, manager, practiceRounds);
+            : individualScoreboard(this.translate.bind(this), domainId, tid, tdoc, pdict, config, this.user._id, canViewHidden, visibleTdoc.pids, canViewGrades, practiceRounds);
     const [rows, udict] = setConfig ? await readBoard() : await withLegacyGradeRead(tdoc, readBoard);
     const scoreMs = Date.now() - scoreStartedAt;
     await bus.parallel('contest/scoreboard', visibleTdoc, rows, udict, pdict);
@@ -2827,10 +2852,10 @@ export async function getScoreboard(
         const { attachPracticeScores } = require('../lib/set-practice-board') as typeof import('../lib/set-practice-board');
         await attachPracticeScores(tdoc, rows, udict, pdict, practiceRounds, { afterDeadline: afterDeadline ?? undefined });
     }
-    if (setConfig && !manager) {
+    if (setConfig && !canViewRoster) {
         for (const entry of Object.values(udict)) entry.displayName = entry.uname;
     }
-    if (setConfig && !manager && setConfig.settings.experience?.showDisplayName) {
+    if (setConfig && !canViewRoster && setConfig.settings.experience?.showDisplayName) {
         const names = await getScoreboardStudentNames(tdoc, Object.keys(udict).map(Number));
         for (const [uid, name] of Object.entries(names)) {
             if (udict[uid]) udict[uid] = { ...udict[uid], displayName: name };
@@ -2846,7 +2871,7 @@ export async function getScoreboard(
         logger.warn('Slow scoreboard domain=%s tid=%s rows=%d problems=%d scoreMs=%d elapsedMs=%d',
             domainId, tid, rows.length - 1, visibleTdoc.pids.length, scoreMs, elapsed);
     }
-    return [visibleTdoc, setConfig && !manager && setConfig.settings.experience?.hideTotalScore ? hideSetScoreboardTotals(rows) : rows, udict, pdict];
+    return [visibleTdoc, setConfig && !canViewGrades && setConfig.settings.experience?.hideTotalScore ? hideSetScoreboardTotals(rows) : rows, udict, pdict];
 }
 
 export function addClarification(domainId: string, tid: ObjectId, owner: number, content: string, ip: string, subject = 0) {
@@ -3026,7 +3051,7 @@ export async function applyProjectionBatch<T extends RecordDoc = RecordDoc>(
             const closedAt = round?.closedAt ?? (deadline && deadline <= now ? deadline : null);
             visible = getSetResultVisibility(config.settings, fact, {
                 now,
-                endAt: tdoc.endAt,
+                endAt: formalEnd,
                 roundClosedAt: closedAt,
                 ...(afterDeadlineOpen !== undefined ? { afterDeadlineOpen } : {}),
             });
@@ -3094,13 +3119,14 @@ export async function canFilterRecordStatus(tdoc: Tdoc, privileged: boolean, pid
         if (error instanceof ProblemNotFoundError) throw new ValidationError('pid');
         throw error;
     }
-    const afterDeadlineOpen = now >= tdoc.endAt ? (await resolveAfterDeadlineOpen(tdoc, now)).open : false;
+    const formalEnd = formalSetEnd(config.settings.late, tdoc.endAt);
+    const afterDeadlineOpen = now >= formalEnd ? (await resolveAfterDeadlineOpen(tdoc, now)).open : false;
     for (const problemId of uniquePids) {
         const pdoc = pdict[problemId];
         if (!pdoc) throw new ValidationError('pid');
         const visibility = getSetResultVisibility(config.settings,
             setProblemFact({ ...pdoc, config: parseProblemConfigObject(pdoc) }),
-            { now, endAt: tdoc.endAt, roundClosedAt: afterDeadlineOpen ? tdoc.endAt : null, afterDeadlineOpen });
+            { now, endAt: formalEnd, roundClosedAt: afterDeadlineOpen ? formalEnd : null, afterDeadlineOpen });
         if (!visibility.verdict) return false;
     }
     return true;

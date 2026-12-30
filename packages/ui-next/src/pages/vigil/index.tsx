@@ -675,6 +675,10 @@ export function AdminVigilOverviewPage() {
   return view === 'all' ? <AllContestsPage key={viewer} /> : <VigilLiveOverviewPage key={viewer} />;
 }
 
+function isPendingApprovalStatus(status: string): boolean {
+  return status === 'pending' || status === 'approving';
+}
+
 function VigilLiveOverviewPage() {
   const bs = useBootstrap();
   const pageData = isRecord(bs.page.data) ? bs.page.data : null;
@@ -688,7 +692,7 @@ function VigilLiveOverviewPage() {
   const eventsQ = useVigilData<VigilEvent[]>((signal) => fetchEvents({ limit: '200' }, { signal }));
 
   const offline = clientsQ.offlineErr || sessionsQ.offlineErr || approvalsQ.offlineErr || eventsQ.offlineErr;
-  const pendingApprovals = approvalsQ.data?.filter((a) => a.status === 'pending') || [];
+  const pendingApprovals = approvalsQ.data?.filter((a) => isPendingApprovalStatus(a.status)) || [];
   const activeSessions = sessionsQ.data?.filter((s) => s.status === 'active') || [];
   const unselectedActiveSessions = useMemo(
     () => (sessionsQ.data || []).filter((s) => s.status === 'active' && isUnselectedShellSession(s)),
@@ -853,7 +857,7 @@ function VigilLiveOverviewPage() {
 }
 
 function ExamGroupLink({ group, active, name }: { group: ExamGroup; active?: boolean; name: string }) {
-  const pending = group.approvals.filter((a) => a.status === 'pending').length;
+  const pending = group.approvals.filter((a) => isPendingApprovalStatus(a.status)).length;
   const recentEvents = group.events.length;
   const hasName = name !== group.examId;
   const waitingForClient = !!group.localContest && group.sessions.length === 0;
@@ -1668,7 +1672,7 @@ function ContestMonitor() {
     () => (examId ? (approvalsQ.data || []).filter((a) => normalizeContestId(a.oj_contest_id) === examId) : []),
     [approvalsQ.data, examId],
   );
-  const pendingCount = examApprovals.filter((a) => a.status === 'pending').length;
+  const pendingCount = examApprovals.filter((a) => isPendingApprovalStatus(a.status)).length;
   const sessionsQ = useVigilData(
     (signal) => fetchExamSessions(examId, { signal }),
     [examId],
@@ -2380,12 +2384,22 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
   const [rejectReason, setRejectReason] = useState('');
   const [rejectReasonError, setRejectReasonError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [pendingNotice, setPendingNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
   const approve = async (a: VigilApproval) => {
     setBusy(true);
     try {
-      await approveRequest(a.id, a.is_unknown, reviewer);
+      const result = await approveRequest(a.id, a.is_unknown, reviewer);
+      if (isRecord(result) && result.status === 'pending_switch') {
+        const message = typeof result.message === 'string' && result.message.trim()
+          ? result.message
+          : '正在等待客户端确认考试策略，请稍候。';
+        setPendingNotice(message);
+        toast.info(message);
+      } else {
+        setPendingNotice('');
+      }
       setApproveTarget(null);
       onChanged();
     } catch (e) {
@@ -2429,6 +2443,13 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
 
   return (
     <>
+      {pendingNotice ? (
+        <div className="p-4 pb-0">
+          <Alert tone="info" onDismiss={() => setPendingNotice('')}>
+            {pendingNotice}
+          </Alert>
+        </div>
+      ) : null}
       <Table>
         <TableHeader>
           <TableRow>
@@ -2478,7 +2499,11 @@ function ApprovalsTable({ approvals, onChanged }: { approvals: VigilApproval[]; 
                   ) : null}
                 </TableCell>
                 <TableCell>
-                  <Badge tone={a.status === 'pending' ? 'brand' : 'neutral'} variant={a.status === 'pending' ? 'soft' : 'outline'} size="sm">{a.status}</Badge>
+                  {(a.status as string) === 'approving' ? (
+                    <Badge tone="info" variant="soft" size="sm">确认中</Badge>
+                  ) : (
+                    <Badge tone={a.status === 'pending' ? 'brand' : 'neutral'} variant={a.status === 'pending' ? 'soft' : 'outline'} size="sm">{a.status}</Badge>
+                  )}
                 </TableCell>
                 <TableCell className="text-xs text-fg-subtle">
                   <VigilDateTime value={a.created_at} mode="both" />

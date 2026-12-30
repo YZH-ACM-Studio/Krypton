@@ -1975,4 +1975,149 @@ describe('Wave 1: PRIV_MANAGE_PUBLIC_MINDMAP + non-login virtual accounts', () =
         expect(apiGrpErr?.name).to.equal('ForbiddenError');
         expect(updateGroupCalls).to.equal(0);
     });
+
+    it('rejects virtual account targets in setPidNamespaceMember, CourseEditHandler.postAssign, assignCourseOwnership, and ProblemModel draft/import paths', async () => {
+        const vaMod = requireFromTest('../src/model/virtual-account') as typeof import('../src/model/virtual-account');
+        const created = await vaMod.createVirtualAccount({
+            domainId: 'system',
+            actor: makeActor(2, { admin: true }),
+            uname: '禁止协作虚拟号',
+        });
+        (global as any).Hydro.model.virtualAccount = vaMod.virtualAccountModel;
+        const admin = makeActor(2, { admin: true, perm: PERM.PERM_ALL });
+
+        // 1) setPidNamespaceMember rejects virtual targetUid
+        const nsDocs: any[] = [
+            {
+                _id: new ObjectId(),
+                domainId: 'system',
+                namespaceId: 'ns-test',
+                kind: 'custom',
+                name: '测试空间',
+                enabled: true,
+                revision: 1,
+                members: [],
+                prefix: 'TST',
+                start: 1,
+                createdBy: 2,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            },
+        ];
+        stubModule(requireFromTest.resolve('../src/service/db'), {
+            __esModule: true,
+            default: {
+                collection: (name: string) => {
+                    if (name === 'user') return fakeUserColl;
+                    if (name === 'problem.pid_namespaces') {
+                        return {
+                            findOne: async (f: any) => nsDocs.find((d) => matchesFilter(d, f)) || null,
+                            findOneAndUpdate: async () => {
+                                throw new Error('must not mutate namespace');
+                            },
+                        };
+                    }
+                    return { find: () => makeCursor([]), findOne: async () => null, countDocuments: async () => 0 };
+                },
+            },
+        });
+        const nsPath = requireFromTest.resolve('../src/model/problem-pid-namespace');
+        delete requireFromTest.cache[nsPath];
+        const nsMod = requireFromTest(nsPath) as typeof import('../src/model/problem-pid-namespace');
+        let nsErr: Error | null = null;
+        try {
+            await nsMod.setPidNamespaceMember({
+                domainId: 'system',
+                namespaceId: 'ns-test',
+                expectedRevision: 1,
+                targetUid: created.uid,
+                role: 'author',
+                editAll: false,
+                user: admin as any,
+                requestId: 'ns-virtual',
+            });
+        } catch (err) {
+            nsErr = err as Error;
+        }
+        expect(nsErr?.name).to.equal('ValidationError');
+
+        // 2) assignCourseOwnership & CourseEditHandler.postAssign reject virtual owner or maintainer
+        const courseDoc = { _id: new ObjectId(), docId: new ObjectId(), domainId: 'system', docType: 40, kind: 'course', owner: 10, maintainer: [] as number[] };
+        let courseUpdateCalls = 0;
+        stubModule(requireFromTest.resolve('../src/model/document'), {
+            __esModule: true,
+            TYPE_TRAINING: 40,
+            TYPE_CONTEST: 30,
+            TYPE_PROBLEM: 10,
+            coll: {
+                findOneAndUpdate: async () => {
+                    courseUpdateCalls += 1;
+                    return courseDoc;
+                },
+            },
+            get: async () => courseDoc,
+            getMulti: () => makeCursor([]),
+        });
+        stubModule(requireFromTest.resolve('../src/model/teach-collaborator'), { __esModule: true });
+        const trainingPath = requireFromTest.resolve('../src/model/training');
+        delete requireFromTest.cache[trainingPath];
+        const trainingMod = requireFromTest(trainingPath) as typeof import('../src/model/training');
+        for (const badAssign of [
+            { expectedOwner: 10, owner: created.uid, maintainer: [] },
+            { expectedOwner: 10, owner: 10, maintainer: [created.uid] },
+        ]) {
+            let assignErr: Error | null = null;
+            try {
+                await trainingMod.assignCourseOwnership('system', courseDoc.docId, badAssign);
+            } catch (err) {
+                assignErr = err as Error;
+            }
+            expect(assignErr?.name).to.equal('ValidationError');
+        }
+        expect(courseUpdateCalls).to.equal(0);
+
+        stubModule(requireFromTest.resolve('../src/model/user'), { __esModule: true, default: fakeUserModelBridge });
+        stubModule(requireFromTest.resolve('../src/model/problem'), {
+            __esModule: true,
+            default: { assertProblemAclDomain: () => undefined },
+        });
+        stubModule(requireFromTest.resolve('../src/model/problem-access'), {
+            __esModule: true,
+            assertProblemBankSelection: async () => undefined,
+        });
+        stubModule(requireFromTest.resolve('../src/model/contest'), { __esModule: true });
+        stubModule(requireFromTest.resolve('../src/model/storage'), { __esModule: true, default: {} });
+        stubModule(requireFromTest.resolve('../src/model/system'), { __esModule: true, default: { get: () => '' } });
+        stubModule(requireFromTest.resolve('../src/model/contextual-completion'), { __esModule: true, contextualCompletionService: {} });
+        stubModule(requireFromTest.resolve('../src/model/course-portrait'), { __esModule: true, deleteCoursePortrait: async () => {}, isCoursePortraitPublished: async () => false });
+        stubModule(requireFromTest.resolve('../src/model/course-video-progress'), { __esModule: true, deleteCourseVideoProgress: async () => {}, loadUserCourseProgress: async () => ({}) });
+        stubModule(requireFromTest.resolve('../src/model/practice-integrity'), { __esModule: true, practiceIntegrityService: {} });
+        stubModule(requireFromTest.resolve('../src/lib/course-access'), { __esModule: true, assertCourseAccessible: async () => {}, canManageCourse: () => true, courseAssignsUserGroups: () => false, courseUserGroupIds: () => [], isCourseHidden: () => false });
+        stubModule(requireFromTest.resolve('../src/lib/teach-access'), { __esModule: true, canCreateTeachType: () => true, canManageTeachContainer: () => true });
+        const courseHandlerPath = requireFromTest.resolve('../src/handler/course');
+        delete requireFromTest.cache[courseHandlerPath];
+        const courseRoutes: Record<string, any> = {};
+        await (requireFromTest(courseHandlerPath) as typeof import('../src/handler/course')).apply({
+            Route: (name: string, _path: string, cls: any) => {
+                courseRoutes[name] = cls;
+            },
+        } as any);
+        const CourseEditCtor = courseRoutes.course_edit;
+        for (const [nextOwner, nextMaintainers] of [
+            [created.uid, []],
+            [10, [created.uid]],
+        ] as Array<[number, number[]]>) {
+            const ch = new CourseEditCtor();
+            ch.domain = { _id: 'system' };
+            ch.user = admin;
+            let chErr: Error | null = null;
+            try {
+                await ch.postAssign('system', courseDoc.docId, 10, nextOwner, nextMaintainers);
+            } catch (err) {
+                chErr = err as Error;
+            }
+            expect(chErr?.name).to.equal('ValidationError');
+        }
+        expect(courseUpdateCalls).to.equal(0);
+    });
 });

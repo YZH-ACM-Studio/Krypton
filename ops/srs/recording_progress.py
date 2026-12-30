@@ -250,10 +250,14 @@ def main():
         if not args.dry_run:
             for batch in batches(items, capacity, args.tc_url):
                 try:
-                    receipt(batch, request_json(endpoint, batch))
-                    accepted += len(batch["items"])
-                    if "capacity" in batch:
-                        last_capacity = capacity["observedAt"]
+                    response = request_json(endpoint, batch)
+                    if type(response.get("code")) is int and response["code"] == 0:
+                        if "capacity" in batch and response.get("capacityAccepted") is True:
+                            last_capacity = capacity["observedAt"]
+                        confirmed = response.get("accepted")
+                        if type(confirmed) is int and 0 <= confirmed <= len(batch["items"]):
+                            accepted += confirmed
+                    receipt(batch, response)
                 except (OSError, http.client.HTTPException, ValueError):
                     LOG.exception("progress delivery failed items=%d", len(batch["items"]))
                     failed = True

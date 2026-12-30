@@ -43,6 +43,7 @@ export interface CourseExamGateUser {
 }
 
 export interface CourseExamGateContest {
+    _id?: ObjectId;
     docId: any;
     rule?: string;
     owner: number;
@@ -106,6 +107,7 @@ export async function assertCourseExamWatchGate(params: {
 }): Promise<void> {
     const { PERM, PRIV } = require('../model/builtin');
     const { canManageCourse, courseAccessibleTo, courseUserGroupIds, isCourseHidden } = require('./course-access');
+    const { isActiveTeachCollaboratorForContestDoc } = require('./teach-permissions');
     const { loadUserCourseProgress } = require('../model/course-video-progress');
     const courses = await findCoursesBoundToExam(params.domainId, params.contest.docId);
     if (courses.length === 0) return;
@@ -124,6 +126,7 @@ export async function assertCourseExamWatchGate(params: {
         || params.user.own(params.contest)
         || params.user.hasPerm(editPermission)
         || params.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+        || await isActiveTeachCollaboratorForContestDoc(params.domainId, params.user._id, params.contest)
     ) return;
     if (isCourseHidden(course)) {
         throw new ValidationError('tid', null, localizedErrorText`该课程已隐藏`);

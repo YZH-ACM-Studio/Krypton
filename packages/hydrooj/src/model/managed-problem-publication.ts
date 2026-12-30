@@ -111,7 +111,6 @@ function publicationUpdate(input: ManagedProblemPublicationCommit) {
             title: input.title,
             difficulty: input.difficulty,
             tag: input.tags,
-            ...(input.knowledgeMapId ? { knowledgeMapId: input.knowledgeMapId } : {}),
             knowledgeNodeIds: input.knowledgeNodeIds,
             sourceMeta: input.sourceMeta,
             managedAuthoring: stampedManagedAuthoring(input),
@@ -119,7 +118,7 @@ function publicationUpdate(input: ManagedProblemPublicationCommit) {
         },
         $unset: {
             pidNamespaceReview: '',
-            ...(!input.knowledgeMapId ? { knowledgeMapId: '' } : {}),
+            knowledgeMapId: '',
         },
     };
 }
@@ -263,7 +262,7 @@ async function confirmPublished(input: ManagedProblemPublicationCommit): Promise
         title: input.title,
         difficulty: input.difficulty,
         tag: input.tags,
-        ...(input.knowledgeMapId ? { knowledgeMapId: input.knowledgeMapId } : {}),
+        knowledgeMapId: { $exists: false },
         knowledgeNodeIds: input.knowledgeNodeIds,
         sourceMeta: input.sourceMeta,
         managedAuthoring: expectedManagedAuthoring,
@@ -283,9 +282,11 @@ async function confirmPublished(input: ManagedProblemPublicationCommit): Promise
     if (Object.hasOwn(doc, 'pidNamespaceReview') && (doc as unknown as { pidNamespaceReview?: unknown }).pidNamespaceReview !== undefined) {
         return null;
     }
+    if (Object.hasOwn(doc, 'knowledgeMapId') && (doc as unknown as { knowledgeMapId?: unknown }).knowledgeMapId !== undefined) {
+        return null;
+    }
     if (doc.hidden !== (input.finalHidden === true) || doc.title !== input.title || doc.difficulty !== input.difficulty) return null;
     if (!isDeepStrictEqual(doc.tag, input.tags)) return null;
-    if (input.knowledgeMapId && String(doc.knowledgeMapId) !== String(input.knowledgeMapId)) return null;
     if (!Array.isArray(doc.knowledgeNodeIds) || !isDeepStrictEqual(doc.knowledgeNodeIds.map(String), input.knowledgeNodeIds.map(String))) return null;
     if (!isDeepStrictEqual(doc.sourceMeta, input.sourceMeta)) return null;
     if (!isDeepStrictEqual(doc.managedAuthoring, expectedManagedAuthoring)) return null;

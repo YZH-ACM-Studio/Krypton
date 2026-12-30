@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, it } from 'node:test';
 import { Readable } from 'node:stream';
 import { rejects } from 'node:assert/strict';
@@ -342,5 +343,102 @@ describe('managed config testdata consistency', () => {
         expect(stored.get(yamlPath)?.toString()).to.equal(yaml);
         expect(current.data[0].name).to.equal('config.yml');
         expect(current.config).to.equal(yaml);
+    });
+
+    it('rejects path traversal and separator filenames in addTestdata, addTestdataWithClaim, and addAdditionalFile', async () => {
+        delete current.authoringMode;
+        delete current.problemKind;
+        for (const bad of ['../secret.txt', 'dir/file.in', 'dir\\file.in', 'bad\0name.in']) {
+            await rejects(ProblemModel.addTestdata('system', 3050, bad, Buffer.from('x'), 2), StubError);
+            await rejects(ProblemModel.addAdditionalFile('system', 3050, bad, Buffer.from('x'), 2), StubError);
+        }
+        current.authoringMode = 'managed';
+        current.problemKind = 'programming';
+        current.aclWriteClaim = { ...claim };
+        for (const bad of ['../secret.txt', 'dir/file.in', 'dir\\file.in', 'bad\0name.in']) {
+            await rejects(ProblemModel.addTestdataWithClaim(claim, bad, Buffer.from('x'), 2), StubError);
+        }
+        expect(stored.size).to.equal(0);
+    });
+
+    it('passes confirmationOperation: files-upload from saveStructuredCodeCases to withAuthorizedDataWriteClaim', async (t) => {
+        const receivedOps: any[] = [];
+        current = {
+            domainId: 'system',
+            docType: 10,
+            docId: 3050,
+            pid: 'P5035',
+            problemKind: 'function',
+            codeEvaluationStatus: 'ready',
+            structureRevision: 1,
+            hidden: true,
+            config: {
+                type: 'function',
+                score: 100,
+                langs: ['cc'],
+                template: { lang: 'cc', source: 'int f() {}', publicRanges: [], regions: [{ id: 'r1', startLine: 0, endLine: 1 }] },
+                cases: [{ input: '1.in', output: '1.out' }],
+            },
+            data: [
+                { _id: '1.in', name: '1.in', size: 1 },
+                { _id: '1.out', name: '1.out', size: 1 },
+            ],
+            aclWriteClaim: { ...claim, operation: 'structured-cases-save' },
+        };
+        const now = Date.now();
+        const facts = [
+            {
+                domainId: 'other-domain',
+                id: 'c-active',
+                title: 'Active Contest',
+                rule: 'oi',
+                beginAt: new Date(now - 60_000),
+                endAt: new Date(now + 60_000),
+            },
+        ];
+        const fingerprint = createHash('sha256')
+            .update(
+                JSON.stringify({
+                    domainId: 'system',
+                    pid: 3050,
+                    containers: facts.map((item) => ({
+                        domainId: item.domainId,
+                        id: item.id,
+                        title: item.title,
+                        rule: item.rule,
+                        beginAt: item.beginAt.toISOString(),
+                        endAt: item.endAt.toISOString(),
+                    })),
+                }),
+            )
+            .digest('hex');
+        const confirmation = {
+            domainId: 'system',
+            pid: 3050,
+            actor: 2,
+            operation: 'files-upload' as const,
+            containerFingerprint: fingerprint,
+            issuedAt: now,
+            requestId: 'confirm-1',
+        };
+        t.mock.method(ProblemModel, 'withAuthorizedDataWriteClaim', async (_d: any, _p: any, _u: any, op: any, _work: any, opts: any) => {
+            receivedOps.push({ op, confirmationOperation: opts?.confirmationOperation, activeContainerConfirmation: opts?.activeContainerConfirmation });
+            if ((opts?.confirmationOperation || op) !== confirmation.operation) {
+                throw new StubError('ProblemDataActiveContainerError');
+            }
+            return current as any;
+        });
+        await ProblemModel.saveStructuredCodeCases({
+            domainId: 'system',
+            pid: 3050,
+            actor: 2,
+            user: { _id: 2, hasPriv: () => true } as any,
+            problemKind: 'function',
+            expectedStructureRevision: 1,
+            cases: [{ input: '1.in', output: '1.out', score: 100 }],
+            activeContainerConfirmation: confirmation,
+        });
+        expect(receivedOps).to.have.lengthOf(1);
+        expect(receivedOps[0].confirmationOperation).to.equal('files-upload');
     });
 });

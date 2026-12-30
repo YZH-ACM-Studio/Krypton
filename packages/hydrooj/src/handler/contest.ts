@@ -217,7 +217,13 @@ function storedRuleAllows(tdoc: Tdoc, feature?: 'download' | 'scoreboard'): bool
 
 function unrankRosterRule(tdoc: Tdoc): string {
     const config = storedSetConfigOrNull(tdoc);
-    return config ? contest.usesAcmScoring(tdoc) ? 'acm' : 'ioi' : tdoc.rule;
+    if (!config) return tdoc.rule;
+    if (config.purpose !== 'contest') return config.purpose;
+    return config.settings.codePolicy === 'acm'
+        ? 'acm'
+        : config.settings.codePolicy === 'highest'
+          ? 'ioi'
+          : config.purpose;
 }
 
 function assertContestAuthorizationGroupsInScope(
@@ -484,6 +490,11 @@ export function contestCanUnrank(tdoc: Tdoc, tsdoc: { attend?: number } | null |
     return readUnrankRoster(tdoc).kind !== 'locked';
 }
 
+export function contestCanStar(tdoc: Tdoc): boolean {
+    return contest.getParticipationMode(tdoc) !== 'team'
+        && ['acm', 'oi', 'ioi', 'strictioi'].includes(unrankRosterRule(tdoc).toLowerCase());
+}
+
 function contestCanAttend(
     actor: { hasPerm(perm: bigint): boolean },
     tdoc: Tdoc,
@@ -511,12 +522,53 @@ async function loadContestStatements(
 ): Promise<{ problems: ReturnType<typeof workspaceProblemInput>[]; workspaceProblems: Record<string, Record<string, unknown>> }> {
     const { pids, views } = edition;
     const raw: Record<number, any> = {};
-    await Promise.all(pids.map(async (pid) => {
-        const pdoc = await problem.get(authoritativeDomainId, pid, undefined, true);
-        if (!pdoc) return;
-        pdoc.config = parseProblemConfigObject(pdoc);
-        raw[pid] = pdoc;
-    }));
+    const uniquePids = Array.from(new Set(pids));
+    if (uniquePids.length && typeof problem.getMulti === 'function') {
+        const proj = problem.PROJECTION_PUBLIC ?? problem.PROJECTION_CONTEST_DETAIL;
+        const docs = await problem.getMulti(authoritativeDomainId, { docId: { $in: uniquePids } }, proj).toArray();
+        const refsByDomain = new Map<string, Set<number>>();
+        for (const pdoc of docs) {
+            raw[pdoc.docId] = pdoc;
+            const ref = pdoc.reference;
+            if (ref && typeof ref === 'object' && typeof ref.domainId === 'string' && ref.domainId && Number.isSafeInteger(ref.pid) && ref.pid > 0) {
+                let set = refsByDomain.get(ref.domainId);
+                if (!set) {
+                    set = new Set<number>();
+                    refsByDomain.set(ref.domainId, set);
+                }
+                set.add(ref.pid);
+            }
+        }
+        if (refsByDomain.size) {
+            const refDocs = new Map<string, any>();
+            await Promise.all(Array.from(refsByDomain.entries()).map(async ([refDomain, refPids]) => {
+                const loaded = await problem.getMulti(refDomain, { docId: { $in: Array.from(refPids) } }, proj).toArray();
+                for (const item of loaded) refDocs.set(`${refDomain}:${item.docId}`, item);
+            }));
+            for (const pid of uniquePids) {
+                const pdoc = raw[pid];
+                const ref = pdoc?.reference;
+                const source = ref ? refDocs.get(`${ref.domainId}:${ref.pid}`) : null;
+                if (source) {
+                    raw[pid] = {
+                        ...pdoc,
+                        config: source.config,
+                        additional_file: source.additional_file ?? pdoc.additional_file,
+                    };
+                }
+            }
+        }
+        for (const pid of uniquePids) {
+            if (raw[pid]) raw[pid].config = parseProblemConfigObject(raw[pid]);
+        }
+    } else {
+        await Promise.all(uniquePids.map(async (pid) => {
+            const pdoc = await problem.get(authoritativeDomainId, pid, undefined, true);
+            if (!pdoc) return;
+            pdoc.config = parseProblemConfigObject(pdoc);
+            raw[pid] = pdoc;
+        }));
+    }
     const workspaceProblems = await registeredProjectStudentPdict()(handler, raw, fileTid, false, edition);
     const problems = pids.filter((pid) => raw[pid]).map((pid) => workspaceProblemInput(pid, raw[pid], views));
     return { problems, workspaceProblems };
@@ -568,9 +620,12 @@ async function contestWorkspaceFields(
     const now = new Date();
     const teachType = teachTypeOfContestRule(handler.tdoc.rule);
     const canManage = canManageWorkspaceContainer(handler.user, handler.tdoc);
-    // School-scope viewers may read the problem table without attending. Preview
-    // unlocks the workspace and keeps canSubmit false; tsdoc stays unchanged.
-    const mode: SetWorkspace['mode'] = (canManage || facts.schoolPreview) ? 'preview' : 'browser';
+    const teachAccess = handler.teachAccess
+        ?? (await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, handler.user, handler.tdoc));
+    const canCollaborateView = Boolean(teachAccess?.canView);
+    const canVerify = canManage || Boolean(teachAccess?.canVerify);
+    // School-scope viewers and active collaborators may preview the workspace without attending.
+    const mode: SetWorkspace['mode'] = (canManage || canCollaborateView || facts.schoolPreview) ? 'preview' : 'browser';
     const canManageContest = !!(handler.user.own(handler.tdoc) || handler.user.hasPerm(PERM.PERM_EDIT_CONTEST));
     const config = storedSetConfigOrNull(handler.tdoc);
     const configured = config !== null;
@@ -588,11 +643,12 @@ async function contestWorkspaceFields(
     const isStaffViewer = mode === 'preview'
         || canManage
         || canManageContest
+        || canCollaborateView
         || handler.staffSchoolContestView
         || handler.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
         || handler.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
-    const activeCollaborator = !isStaffViewer
-        && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc);
+    const activeCollaborator = canCollaborateView
+        || (!isStaffViewer && await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, handler.user._id, handler.tdoc));
     const examControl = isStaffViewer || activeCollaborator || handler.clientOnlyView
         ? null
         : official?.examControl ?? await loadControlProjection({
@@ -640,9 +696,9 @@ async function contestWorkspaceFields(
         ? []
         : configured && mode !== 'preview'
             ? (configuredEndedFallback
-                ? studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest)
+                ? studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest || canCollaborateView)
                 : official?.pids ?? [])
-            : studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest);
+            : studentContestProblemPids(handler.tdoc, handler.tsdoc, canManageContest || canCollaborateView);
     const postContestPracticeOpen = facts.postContestPracticeOpen && (!configured || (
         config.purpose === 'contest'
         && mode === 'browser'
@@ -690,6 +746,7 @@ async function contestWorkspaceFields(
         paperFacts: null,
         ...(configured ? setWorkspaceState(official) : {}),
         canAttend,
+        canVerify,
         invitationRequired: configured && !!handler.tdoc._code && !handler.tsdoc?.attend,
         canUnrank: !clientOnly && contestCanUnrank(handler.tdoc, handler.tsdoc, mode),
         canShowScoreboard: showScoreboard,
@@ -1544,13 +1601,16 @@ export class ContestDetailBaseHandler extends Handler {
     }
 
     protected async studentVisibleProblemPids() {
-        const currentPaper = await currentSetProblemPids(this.tdoc, this.user._id, this.canManageLoadedContest());
+        const canPreview = this.canManageLoadedContest() || Boolean(this.teachAccess?.canView);
+        const currentPaper = await currentSetProblemPids(this.tdoc, this.user._id, canPreview);
         if (currentPaper !== null) return currentPaper;
-        return studentContestProblemPids(this.tdoc, this.tsdoc, this.canManageLoadedContest());
+        return studentContestProblemPids(this.tdoc, this.tsdoc, canPreview);
     }
 
     protected async projectLoadedContestForStudent() {
-        const projected = await projectCurrentSetTdoc(this.tdoc, this.user._id, this.canManageLoadedContest(), this.tsdoc);
+        const projected = this.teachAccess?.canView
+            ? await projectCurrentSetTdoc(this.tdoc, this.user._id, true, this.tsdoc)
+            : await projectCurrentSetTdoc(this.tdoc, this.user._id, this.canManageLoadedContest(), this.tsdoc);
         const copy = { ...projected } as typeof projected & { unrankRosterUids?: number[] };
         delete copy.unrankRosterUids;
         return copy;
@@ -1658,9 +1718,10 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         const authoritativeDomainId = this.authoritativeDomainId();
         this.response.template = 'contest_detail.html';
         const canManageContest = this.canManageLoadedContest();
+        const canPreview = canManageContest || Boolean(this.teachAccess?.canView);
         const now = new Date();
         const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, this.tdoc.docId, now, this.tdoc, {
-            latch: !canManageContest,
+            latch: !canPreview,
         });
         const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
         const postContestPractice = getPostContestPracticeState(this.tdoc, this.tsdoc, now, {
@@ -1676,10 +1737,10 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         // against below at line ~185, and that `ContestProblemListHandler`
         // already guards at line ~305).
         const contestEnded = contest.isDone(this.tdoc);
-        const studentHasActiveRound = contestEnded && !canManageContest
+        const studentHasActiveRound = contestEnded && !canPreview
             ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
             : false;
-        const postContestViewClosed = contestEnded && !allowsPostContestView(this.tdoc) && !canManageContest && !studentHasActiveRound;
+        const postContestViewClosed = contestEnded && !allowsPostContestView(this.tdoc) && !canPreview && !studentHasActiveRound;
         const afterEndReadable = contestEnded && (
             afterDeadline.open
             || !(this.tdoc.endAt instanceof Date)
@@ -1688,20 +1749,21 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
         const canPeekProblems = !this.clientOnlyView && !postContestViewClosed && (
             ((this.tsdoc?.attend || this.staffSchoolContestView) && !contest.isNotStarted(this.tdoc)) ||
             afterEndReadable ||
-            canManageContest
+            canPreview
         );
         const visiblePids = await this.studentVisibleProblemPids();
         const endedPublicFallback = storedSetConfigOrNull(this.tdoc)?.purpose === 'contest'
             && afterDeadline.open
             && !postContestViewClosed
             && !this.clientOnlyView
-            && !canManageContest
+            && !canPreview
             && visiblePids.length === 0
             && await canUseSetCapability(this.tdoc, this.user, 'view');
         const tablePids = endedPublicFallback
-            ? studentContestProblemPids(this.tdoc, this.tsdoc, canManageContest)
+            ? studentContestProblemPids(this.tdoc, this.tsdoc, canPreview)
             : visiblePids;
         const studentTdoc = await this.projectLoadedContestForStudent();
+        const skipTeamLookup = canManageWorkspaceContainer(this.user, this.tdoc) || Boolean(this.teachAccess?.canView);
         const [udict, pdict, teamContext, teamCount] = await Promise.all([
             user.getList(authoritativeDomainId, [this.tdoc.owner]),
             canPeekProblems
@@ -1713,14 +1775,14 @@ export class ContestDetailHandler extends ContestDetailBaseHandler {
                       // include them so the detail page can show real pass/submit
                       // counts in its problem table.
                       [...problem.PROJECTION_CONTEST_LIST, 'nSubmit', 'nAccept', 'difficulty', 'tag'],
-                      contestProblemTableUsesContainerFace(this.tdoc, this.tsdoc, canManageContest, now, {
+                      contestProblemTableUsesContainerFace(this.tdoc, this.tsdoc, canPreview, now, {
                           afterDeadlineOpen: afterDeadline.open,
                           afterDeadlineAt,
                           studentHasActiveRound,
                       }),
                   )
                 : Promise.resolve({}),
-            currentTeamContext(authoritativeDomainId, this.tdoc, this.user._id),
+            skipTeamLookup ? Promise.resolve({ team: null, status: null }) : currentTeamContext(authoritativeDomainId, this.tdoc, this.user._id),
             contest.getParticipationMode(this.tdoc) === 'team'
                 ? contestTeam.countActiveTeams(authoritativeDomainId, this.tdoc.docId)
                 : Promise.resolve(null),
@@ -1943,55 +2005,76 @@ interface ContestLiveStat {
     totalSubmits: number;
 }
 const liveStatsCache = new Map<string, { at: number; data: Record<string, ContestLiveStat> }>();
+const liveStatsPending = new Map<string, Promise<Record<string, ContestLiveStat>>>();
 
-async function getContestLiveStats(domainId: string, tid: ObjectId, pids: number[], teamMode = false) {
-    const key = `${domainId}/${tid.toHexString()}/${teamMode ? 'team' : 'individual'}`;
+async function getContestLiveStats(
+    domainId: string,
+    tid: ObjectId,
+    pids: number[],
+    teamMode = false,
+    lockCutoff: Date | null = null,
+) {
+    const lockState = lockCutoff ? `frozen:${Math.floor(lockCutoff.getTime() / 1000)}` : 'live';
+    const key = `${domainId}/${tid.toHexString()}/${teamMode ? 'team' : 'individual'}/${lockState}`;
     const hit = liveStatsCache.get(key);
     if (hit && Date.now() - hit.at < 30 * 1000) return hit.data;
-    const rows = await record.coll
-        .aggregate(
-            [
-                {
-                    $match: {
-                        domainId,
-                        contest: tid,
-                        pid: { $in: pids },
-                        ...(teamMode ? { contestTeamId: { $type: 'objectId' } } : {}),
+    const inflight = liveStatsPending.get(key);
+    if (inflight) return inflight;
+    const excludedStatuses = [STATUS.STATUS_CANCELED, STATUS.STATUS_IGNORED].filter(
+        (statusCode): statusCode is number => typeof statusCode === 'number',
+    );
+    const loadPromise = (async () => {
+        const rows = await record.coll
+            .aggregate(
+                [
+                    {
+                        $match: {
+                            domainId,
+                            contest: tid,
+                            pid: { $in: pids },
+                            ...(excludedStatuses.length ? { status: { $nin: excludedStatuses } } : {}),
+                            ...(lockCutoff ? { _id: { $lt: ObjectId.createFromTime(Math.floor(lockCutoff.getTime() / 1000)) } } : {}),
+                            ...(teamMode ? { contestTeamId: { $type: 'objectId' } } : {}),
+                        },
                     },
-                },
-                {
-                    $group: {
-                        _id: { pid: '$pid', participant: teamMode ? '$contestTeamId' : '$uid' },
-                        subs: { $sum: 1 },
-                        acSubs: { $sum: { $cond: [{ $eq: ['$status', STATUS.STATUS_ACCEPTED] }, 1, 0] } },
+                    {
+                        $group: {
+                            _id: { pid: '$pid', participant: teamMode ? '$contestTeamId' : '$uid' },
+                            subs: { $sum: 1 },
+                            acSubs: { $sum: { $cond: [{ $eq: ['$status', STATUS.STATUS_ACCEPTED] }, 1, 0] } },
+                        },
                     },
-                },
-                {
-                    $group: {
-                        _id: '$_id.pid',
-                        triedUsers: { $sum: 1 },
-                        acUsers: { $sum: { $cond: [{ $gt: ['$acSubs', 0] }, 1, 0] } },
-                        totalSubmits: { $sum: '$subs' },
-                        acSubmits: { $sum: '$acSubs' },
+                    {
+                        $group: {
+                            _id: '$_id.pid',
+                            triedUsers: { $sum: 1 },
+                            acUsers: { $sum: { $cond: [{ $gt: ['$acSubs', 0] }, 1, 0] } },
+                            totalSubmits: { $sum: '$subs' },
+                            acSubmits: { $sum: '$acSubs' },
+                        },
                     },
-                },
-            ],
-            { maxTimeMS: 5000 },
-        )
-        .toArray();
-    const data: Record<string, ContestLiveStat> = {};
-    for (const r of rows as any[]) {
-        data[String(r._id)] = {
-            acUsers: r.acUsers,
-            triedUsers: r.triedUsers,
-            acSubmits: r.acSubmits,
-            totalSubmits: r.totalSubmits,
-        };
-    }
-    // 简单容量上限：缓存按需重建，别让长期在线进程无界增长。
-    if (liveStatsCache.size > 200) liveStatsCache.clear();
-    liveStatsCache.set(key, { at: Date.now(), data });
-    return data;
+                ],
+                { maxTimeMS: 5000 },
+            )
+            .toArray();
+        const data: Record<string, ContestLiveStat> = {};
+        for (const r of rows as any[]) {
+            data[String(r._id)] = {
+                acUsers: r.acUsers,
+                triedUsers: r.triedUsers,
+                acSubmits: r.acSubmits,
+                totalSubmits: r.totalSubmits,
+            };
+        }
+        // 简单容量上限：缓存按需重建，别让长期在线进程无界增长。
+        if (liveStatsCache.size > 200) liveStatsCache.clear();
+        liveStatsCache.set(key, { at: Date.now(), data });
+        return data;
+    })().finally(() => {
+        liveStatsPending.delete(key);
+    });
+    liveStatsPending.set(key, loadPromise);
+    return loadPromise;
 }
 
 export class ContestProblemListHandler extends ContestDetailBaseHandler {
@@ -2075,7 +2158,21 @@ export class ContestProblemListHandler extends ContestDetailBaseHandler {
         // 已保证可见性门槛（与题目可见同 gate）。
         if (this.liveStatsEnabled && contest.usesAcmScoring(this.tdoc)) {
             const teamMode = contest.getParticipationMode(this.tdoc) === 'team';
-            this.response.body.liveStats = await getContestLiveStats(authoritativeDomainId, tid, this.tdoc.pids, teamMode);
+            const boardAccess = this.teachAccess
+                ?? (await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user, this.tdoc));
+            this.teachAccess = boardAccess;
+            const canSeeHiddenStats =
+                canManageContest
+                || Boolean(boardAccess?.canViewGrades)
+                || this.user.own(this.tdoc, true)
+                || this.user.hasPerm(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD);
+            const isLockedContest = typeof contest.isLocked === 'function'
+                ? contest.isLocked(this.tdoc)
+                : Boolean(this.tdoc.lockAt && !this.tdoc.unlocked);
+            const lockCutoff = isLockedContest && !canSeeHiddenStats && this.tdoc.lockAt instanceof Date
+                ? this.tdoc.lockAt
+                : null;
+            this.response.body.liveStats = await getContestLiveStats(authoritativeDomainId, tid, this.tdoc.pids, teamMode, lockCutoff);
             this.response.body.liveStatsParticipantUnit = teamMode ? 'team' : 'user';
         }
         this.response.template = 'contest_problemlist.html';
@@ -3878,13 +3975,16 @@ export class ContestUserHandler extends ContestManagementBaseHandler {
             [this.tdoc.owner, ...tsdocs.map((i) => i.uid), ...rosterUids, ...candidates.map((candidate) => candidate.uid)],
             this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
         );
+        const canStar = contestCanStar(this.tdoc);
         this.response.body = {
             tdoc: this.tdoc,
             tsdocs,
             udict,
+            canStar,
             unrankRoster: {
                 applicable: contest.getParticipationMode(this.tdoc) !== 'team'
-                    && ['acm', 'ioi'].includes(String(this.tdoc.rule || '').toLowerCase()),
+                    && ['acm', 'ioi'].includes(unrankRosterRule(this.tdoc).toLowerCase()),
+                canStar,
                 enabled: roster.kind !== 'off',
                 saved: roster.kind === 'locked',
                 uids: rosterUids,
@@ -4351,6 +4451,7 @@ export async function apply(ctx: Context) {
             {
                 async display({ realtime, tdoc }) {
                     const boardAccess = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
+                    this.teachAccess ??= boardAccess;
                     const canViewHiddenScoreboard =
                         boardAccess.canViewGrades ||
                         this.user.own(tdoc, true) ||
@@ -4482,6 +4583,34 @@ export async function apply(ctx: Context) {
             'Ghost',
             { tdoc: 'tdoc' },
             {
+                checker() {
+                    const doc = this.tdoc;
+                    if (!doc) return true;
+                    if (doc.rule === 'exam' && readExamPaperQuotas(doc.examPaperQuotas) !== null) return false;
+                    const boardAccess = this.teachAccess;
+                    const canViewGrades = Boolean(boardAccess?.canViewGrades);
+                    let canManage = false;
+                    try {
+                        canManage = canManageWorkspaceContainer(this.user, doc);
+                    } catch {
+                        canManage = Boolean(this.user?.own?.(doc, true) || this.user?.hasPriv?.(PRIV.PRIV_EDIT_SYSTEM));
+                    }
+                    const locked = typeof contest.isLocked === 'function'
+                        ? contest.isLocked(doc)
+                        : Boolean(doc.lockAt && !doc.unlocked);
+                    if (
+                        locked
+                        && !canViewGrades
+                        && !this.user?.own?.(doc, true)
+                        && !this.user?.hasPerm?.(PERM.PERM_VIEW_CONTEST_HIDDEN_SCOREBOARD)
+                    ) {
+                        return false;
+                    }
+                    if (storedSetConfigOrNull(doc) && !canViewGrades && !canManage) {
+                        return false;
+                    }
+                    return true;
+                },
                 async display({ tdoc }) {
                     const ghostAccess = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
                     if (storedSetConfigOrNull(tdoc) && !ghostAccess.canViewGrades && !canManageWorkspaceContainer(this.user, tdoc)) {
@@ -4606,12 +4735,17 @@ export async function apply(ctx: Context) {
             {
                 async display({ tdoc }) {
                     await this.limitRate('scoreboard_download', 60, 3);
+                    const boardAccess = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
+                    this.teachAccess = boardAccess;
                     const [, loadedRows] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, {
                         isExport: true,
                         ...(this.tdoc.lockAt && !this.tdoc.unlocked ? { lockAt: this.tdoc.lockAt } : {}),
-                        showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
+                        showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO) || boardAccess.canViewRoster,
                     });
-                    const rows = concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
+                    const rows = concealHomeworkObjectiveFromStudent(
+                        tdoc,
+                        boardAccess.canViewGrades || canManageTeachContainer(this.user, 'homework', tdoc),
+                    )
                         ? maskHomeworkObjectiveScoreboard(loadedRows, await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids))
                         : loadedRows;
                     const html = renderScoreboardDownloadHtml({
@@ -4633,12 +4767,17 @@ export async function apply(ctx: Context) {
             {
                 async display({ tdoc }) {
                     await this.limitRate('scoreboard_download', 60, 3);
+                    const boardAccess = this.teachAccess ?? (await resolveTeachCapabilitiesForContestDoc(tdoc.domainId, this.user, tdoc));
+                    this.teachAccess = boardAccess;
                     const [, loadedRows] = await contest.getScoreboard.call(this, tdoc.domainId, tdoc._id, {
                         isExport: true,
                         ...(this.tdoc.lockAt && !this.tdoc.unlocked ? { lockAt: this.tdoc.lockAt } : {}),
-                        showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
+                        showDisplayName: this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO) || boardAccess.canViewRoster,
                     });
-                    const rows = concealHomeworkObjectiveFromStudent(tdoc, canManageTeachContainer(this.user, 'homework', tdoc))
+                    const rows = concealHomeworkObjectiveFromStudent(
+                        tdoc,
+                        boardAccess.canViewGrades || canManageTeachContainer(this.user, 'homework', tdoc),
+                    )
                         ? maskHomeworkObjectiveScoreboard(loadedRows, await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids))
                         : loadedRows;
                     this.binary(

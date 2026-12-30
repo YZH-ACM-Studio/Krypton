@@ -1,4 +1,5 @@
 import { open as openFile, type FileHandle } from 'node:fs/promises';
+import path from 'node:path';
 import decodeHTML from 'decode-html';
 import type { ObjectId } from 'mongodb';
 import xml2js from 'xml2js';
@@ -201,13 +202,18 @@ export class FpsProblemImportHandler extends Handler {
             }
             if (p.img?.length) {
                 for (const img of p.img) {
-                    const filename = randomstring(8) + img.src[0].split('/').pop().split('.').pop();
-                    tasks.push(ProblemModel.addAdditionalFile(domainId, pid, filename, Buffer.from(img.base64[0], 'base64')));
-                    content = content.replace(img.src[0], `file://${filename}`);
+                    const src = String(img.src?.[0] ?? '');
+                    const rawBase = path.basename(src.split(/[?#]/)[0]);
+                    const rawExt = path.extname(rawBase).slice(1).replace(/[^a-zA-Z0-9]/g, '');
+                    const filename = `${randomstring(8)}${rawExt ? `.${rawExt}` : ''}`;
+                    tasks.push(ProblemModel.addAdditionalFile(domainId, pid, filename, Buffer.from(img.base64?.[0] || '', 'base64')));
+                    if (src) content = content.replace(src, `file://${filename}`);
                 }
+                await Promise.all(tasks);
                 await ProblemModel.edit(domainId, pid, { content });
+            } else {
+                await Promise.all(tasks);
             }
-            await Promise.all(tasks);
             if (p.solution) {
                 let s = '';
                 for (const sol of p.solution) {

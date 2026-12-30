@@ -86,7 +86,10 @@ export class ProblemSchoolBankHandler extends Handler {
     async post() {
         if (this.request.json !== true) throw new ValidationError('body', null, localizedErrorText`请使用 JSON 提交。`);
         const domainId = String(this.domain?._id);
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         problem.assertProblemAclDomain(this.user, domainId);
         if (
             !problem.canBrowseProblemBank(this.user) ||
@@ -140,7 +143,10 @@ export class ProblemSchoolBankPublicNodesHandler extends Handler {
             throw new PrivilegeError(PRIV.PRIV_USER_PROFILE);
         }
         const domainId = String(this.domain?._id);
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         problem.assertProblemAclDomain(this.user, domainId);
         const isTeacherOrAdmin =
             this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM) ||

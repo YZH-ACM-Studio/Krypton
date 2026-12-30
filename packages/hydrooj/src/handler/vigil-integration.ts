@@ -13,6 +13,7 @@
  */
 import {
     buildContestMediaSyncPayload,
+    contestSupportsExamAnswerControl as sharedContestSupportsExamAnswerControl,
     effectiveRoundDeadline,
     examAttemptsUsed,
     examPaperBasePersonalEnd,
@@ -181,12 +182,10 @@ function contestSupportsExamAnswerControl(tdoc: any): boolean {
     const participationMode = typeof contestModel.getParticipationMode === 'function'
         ? contestModel.getParticipationMode(tdoc)
         : (tdoc.participationMode || 'individual');
-    if (participationMode === 'team') return false;
-    if (tdoc.rule === 'practice') return false;
-    if (!(tdoc.endAt instanceof Date) || Number.isNaN(tdoc.endAt.getTime())) return false;
-    const config = storedSetConfigOrNull(tdoc);
-    if (config) return config.publication === 'published';
-    return tdoc.rule === 'exam';
+    return sharedContestSupportsExamAnswerControl({
+        ...tdoc,
+        participationMode,
+    });
 }
 
 type RoundProjectionRow = LockoutRoundRecord & {

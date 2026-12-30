@@ -14,6 +14,8 @@ class TestPermissionError extends Error {
 function createPermitsHandlerHarness() {
     const calls = {
         documentGetMulti: [] as Array<{ domainId: string; docType: number; query: any; projection: any; limit?: number }>,
+        contestGet: [] as any[],
+        trainingGet: [] as any[],
         problemGet: [] as any[],
         writeClaim: [] as any[],
         grant: [] as any[],
@@ -26,6 +28,9 @@ function createPermitsHandlerHarness() {
 
     let documents: any[] = [];
     let contests = new Map<string, any>();
+    let trainings = new Map<string, any>();
+    let inboxPermits: any[] = [];
+    let inboxContributions: any[] = [];
     let grantImpl: ((...args: any[]) => Promise<any>) | null = null;
     let assignImpl: ((input: any) => Promise<any>) | null = null;
     let messageImpl: ((...args: any[]) => Promise<void>) | null = null;
@@ -59,6 +64,12 @@ function createPermitsHandlerHarness() {
             if (grantImpl) return grantImpl(...args);
             return { active: true };
         },
+        async listForUser() {
+            return inboxPermits;
+        },
+        async listContributionsForUser() {
+            return inboxContributions;
+        },
         async grantBulkViaContest(...args: any[]) {
             calls.grantBulkViaContest.push(args);
             return 0;
@@ -78,6 +89,7 @@ function createPermitsHandlerHarness() {
         ...framework,
         ContestModel: {
             async get(_domainId: string, tid: any) {
+                calls.contestGet.push(tid);
                 return contests.get(tid.toHexString()) || null;
             },
             async edit(_domainId: string, tid: any, patch: any) {
@@ -90,8 +102,19 @@ function createPermitsHandlerHarness() {
         ContestNotFoundError: class ContestNotFoundError extends Error {
             name = 'ContestNotFoundError';
         },
+        TrainingModel: {
+            async get(_domainId: string, tid: any) {
+                calls.trainingGet.push(tid);
+                return trainings.get(tid.toHexString()) || null;
+            },
+        },
+        TrainingNotFoundError: class TrainingNotFoundError extends Error {
+            name = 'TrainingNotFoundError';
+        },
         DocumentModel: {
             TYPE_PROBLEM: 10,
+            TYPE_CONTEST: 30,
+            TYPE_TRAINING: 40,
             getMulti(domainId: string, docType: number, query: any = {}, projection?: any) {
                 const record: { domainId: string; docType: number; query: any; projection: any; limit?: number } = {
                     domainId,
@@ -100,13 +123,28 @@ function createPermitsHandlerHarness() {
                     projection,
                 };
                 calls.documentGetMulti.push(record);
-                let rows = documents.filter((doc) => {
+                const sourceDocs =
+                    docType === 30 ? [...contests.values()] : docType === 40 ? [...trainings.values()] : documents;
+                let rows = sourceDocs.filter((doc) => {
                     if (doc.domainId !== domainId) return false;
                     if (doc.docType !== undefined && doc.docType !== docType) return false;
-                    if (Array.isArray(query?.docId?.$in) && !query.docId.$in.includes(doc.docId)) return false;
+                    if (Array.isArray(query?.docId?.$in)) {
+                        const targetHexes = new Set(query.docId.$in.map((id: any) => id?.toHexString?.() || String(id)));
+                        const docHex = doc.docId?.toHexString?.() || String(doc.docId);
+                        if (!targetHexes.has(docHex)) return false;
+                    }
                     if (query?.authoringMode !== undefined && doc.authoringMode !== query.authoringMode) return false;
                     return true;
                 });
+                const projectRow = (row: any) => {
+                    const fields = record.projection;
+                    if (!Array.isArray(fields)) return { ...row };
+                    const out: Record<string, any> = {};
+                    for (const field of fields) {
+                        if (field in row) out[field] = row[field];
+                    }
+                    return out;
+                };
                 const chain = {
                     limit(count: number) {
                         record.limit = count;
@@ -118,7 +156,7 @@ function createPermitsHandlerHarness() {
                         return chain;
                     },
                     async toArray() {
-                        return rows.map((row) => ({ ...row }));
+                        return rows.map(projectRow);
                     },
                 };
                 return chain;
@@ -142,6 +180,9 @@ function createPermitsHandlerHarness() {
             async get(domainId: string, pid: number, projection?: any, rawConfig?: boolean) {
                 calls.problemGet.push([domainId, pid, projection, rawConfig]);
                 return documents.find((doc) => doc.domainId === domainId && doc.docId === pid) || null;
+            },
+            async getListViewableAuthorized() {
+                return {};
             },
             async refreshProblemAcl() {
                 return undefined;
@@ -264,6 +305,9 @@ function createPermitsHandlerHarness() {
             for (const list of Object.values(calls)) list.length = 0;
             documents = [];
             contests = new Map();
+            trainings = new Map();
+            inboxPermits = [];
+            inboxContributions = [];
             grantImpl = null;
             assignImpl = null;
             messageImpl = null;
@@ -274,6 +318,13 @@ function createPermitsHandlerHarness() {
         },
         setContest(tdoc: any) {
             contests.set(tdoc._id.toHexString(), tdoc);
+        },
+        setTraining(tdoc: any) {
+            trainings.set(tdoc._id.toHexString(), tdoc);
+        },
+        setInboxRows(permits: any[], contributions: any[] = []) {
+            inboxPermits = permits;
+            inboxContributions = contributions;
         },
         setGrantImpl(fn: ((...args: any[]) => Promise<any>) | null) {
             grantImpl = fn;
@@ -711,5 +762,103 @@ describe('B8 Permits concurrency & performance (ARCH-083, PERF-176, PERF-177)', 
         expect(singleCalls).to.equal(0);
         expect(findCalls).to.have.lengthOf(1);
         expect(findOneCalls).to.have.lengthOf(0);
+    });
+
+    it('batches MyVerifyInboxHandler contest & training lookups into <=2 projected DocumentModel.getMulti queries with 0 ContestModel.get/TrainingModel.get calls', async () => {
+        const prevHydro = (global as any).Hydro;
+        const contestIds = Array.from({ length: 20 }, () => new ObjectId());
+        const extraCollabContestIds = Array.from({ length: 5 }, () => new ObjectId());
+        const practiceIds = Array.from({ length: 5 }, () => new ObjectId());
+        const now = new Date();
+        for (const [i, id] of [...contestIds, ...extraCollabContestIds].entries()) {
+            harness.setContest({
+                _id: id,
+                docId: id,
+                domainId: 'system',
+                docType: 30,
+                title: `Contest ${i}`,
+                rule: i % 2 === 0 ? 'oi' : 'homework',
+                beginAt: now,
+                endAt: new Date(now.getTime() + 3600_000),
+                content: 'heavy contest content',
+            });
+        }
+        for (const [i, id] of practiceIds.entries()) {
+            harness.setTraining({
+                _id: id,
+                docId: id,
+                domainId: 'system',
+                docType: 40,
+                title: `Practice ${i}`,
+                kind: 'problem_set',
+                dag: [{ _id: 1, pids: [1, 2] }],
+                content: 'heavy training content',
+            });
+        }
+        const permits = [
+            ...contestIds.map((id, i) => ({ _id: new ObjectId(), pid: 100 + i, uid: 1, role: 'verifier', grantedBy: 2, grantedAt: now, viaContest: id })),
+            { _id: new ObjectId(), pid: 200, uid: 1, role: 'verifier', grantedBy: 2, grantedAt: now, viaContest: practiceIds[0] },
+        ];
+        harness.setInboxRows(permits, []);
+        (global as any).Hydro = {
+            model: {
+                teachCollaborator: {
+                    async listActiveForUser() {
+                        return [
+                            ...extraCollabContestIds.map((id) => ({
+                                _id: new ObjectId(),
+                                domainId: 'system',
+                                docType: 30 as const,
+                                docId: id,
+                                uid: 1,
+                                preset: 'verifier',
+                                capabilities: ['view_set', 'verify_set'],
+                                syncProblemVerify: true,
+                                source: 'direct',
+                                revision: 1,
+                                grantedBy: 2,
+                                grantedAt: now,
+                                updatedAt: now,
+                            })),
+                            ...practiceIds.map((id) => ({
+                                _id: new ObjectId(),
+                                domainId: 'system',
+                                docType: 40 as const,
+                                docId: id,
+                                uid: 1,
+                                preset: 'verifier',
+                                capabilities: ['view_set', 'verify_set'],
+                                syncProblemVerify: true,
+                                source: 'direct',
+                                revision: 1,
+                                grantedBy: 2,
+                                grantedAt: now,
+                                updatedAt: now,
+                            })),
+                        ];
+                    },
+                },
+            },
+        };
+        try {
+            const handler = harness.makeHandler('my_verify_inbox');
+            await handler.get({ domainId: 'system' });
+
+            expect(harness.calls.contestGet).to.have.lengthOf(0);
+            expect(harness.calls.trainingGet).to.have.lengthOf(0);
+            expect(harness.calls.documentGetMulti.length).to.be.at.most(2);
+            expect(harness.calls.documentGetMulti.length).to.equal(2);
+            for (const call of harness.calls.documentGetMulti) {
+                expect(call.projection).to.be.an('array');
+                expect(call.projection).to.not.include('content');
+                expect(call.projection).to.not.include('dag');
+                expect(call.projection).to.not.include('config');
+            }
+            expect(handler.response.body.teachCollaborations).to.have.lengthOf(10);
+            expect(handler.response.body.tdict[contestIds[0].toHexString()]?.title).to.equal('Contest 0');
+            expect(handler.response.body.tdict[practiceIds[0].toHexString()]?.title).to.equal('Practice 0');
+        } finally {
+            (global as any).Hydro = prevHydro;
+        }
     });
 });

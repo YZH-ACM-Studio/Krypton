@@ -336,6 +336,12 @@ function schoolScopeMatches(
     return sharedSchoolIds.some((schoolId) => actorSchoolScope.some((candidate) => candidate.equals(schoolId)));
 }
 
+function canCreateCopyTarget(actor: TeachActor, type: TeachType, doc: TeachDoc): boolean {
+    if (!canCreateTeachType(actor, type)) return false;
+    if (type === 'practice') return true;
+    return storedSetConfigOrNull(doc as Tdoc)?.purpose !== 'contest' || actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
+}
+
 export function canReadTeachCopy(
     actor: TeachActor,
     type: TeachType,
@@ -344,7 +350,7 @@ export function canReadTeachCopy(
 ): boolean {
     if (canManageTeachContainer(actor, type, doc)) return true;
     const shared = sharedRecordForCopy(doc);
-    if (!shared || !canCreateTeachType(actor, type)) return false;
+    if (!shared || !canCreateCopyTarget(actor, type, doc)) return false;
     if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
     if (!shared.schoolIds) return true;
     return schoolScopeMatches(shared.schoolIds, actorSchoolScope);
@@ -358,9 +364,9 @@ export async function canReadTeachCopyInDomain(
 ): Promise<boolean> {
     if (canManageTeachContainer(actor, type, doc)) return true;
     const access = await resolveTeachCapabilities(domainId, actor, type, doc);
-    if (access.canView && canCreateTeachType(actor, type)) return true;
+    if (access.canView && canCreateCopyTarget(actor, type, doc)) return true;
     const shared = sharedRecordForCopy(doc);
-    if (!shared || !canCreateTeachType(actor, type)) return false;
+    if (!shared || !canCreateCopyTarget(actor, type, doc)) return false;
     if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
     if (!shared.schoolIds) return true;
     const actorSchoolScope = await resolveStaffSchoolScope(domainId, staffActorOf(actor));

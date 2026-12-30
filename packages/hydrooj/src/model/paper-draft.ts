@@ -213,6 +213,9 @@ export async function setJudgeResults(
 
 export async function apply(ctx: Context): Promise<void> {
     await ensureIndexes();
+    ctx.on('contest/del', async (domainId: string, tid: ObjectId) => {
+        await coll.deleteMany({ domainId, tid });
+    });
     ctx.on('domain/delete', async (domainId: string) => {
         await settleDomainCleanupOperations(domainId, [() => coll.deleteMany({ domainId })]);
     });

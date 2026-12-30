@@ -1,3 +1,4 @@
+import { contestSupportsExamAnswerControl } from '@hydrooj/common';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, RefreshCw, Search, Users, X } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
@@ -490,7 +491,7 @@ export function StudentsRosterView({
   const container = payload.container;
   const containerKey = `${container.type}:${container.id}`;
   const caps = effectiveTeachCapabilities(payload.capabilities);
-  const canReadRoster = caps.canViewRoster || caps.canManageExamAnswers || caps.canEditContent;
+  const canReadRoster = caps.canViewRoster || caps.canManageExamAnswers;
   const canUseProblemFilter = caps.canViewGrades && caps.canViewRoster;
   const effectiveProblemFilter = canUseProblemFilter ? problemFilter : null;
   const activePid = effectiveProblemFilter?.pid ?? null;
@@ -608,11 +609,13 @@ export function StudentsRosterView({
   const initialLoading = loading && (data === null || (isTeamMode && data.problemSummary === null));
   const refreshing = loading && !initialLoading;
   const unitNoun = isTeamMode ? '队' : '人';
-  const supportsExamAnswerControl = (
-    container.type !== 'practice'
-    && container.setPublication !== 'draft'
-    && (data?.participationMode ?? container.participationMode) !== 'team'
-  );
+  const supportsExamAnswerControl = contestSupportsExamAnswerControl({
+    type: container.type,
+    rule: container.rule,
+    participationMode: data?.participationMode ?? container.participationMode,
+    endAt: data?.contestEndAt ?? container.endAt,
+    setPublication: container.setPublication ?? null,
+  });
   const showManageAction = Boolean(
     supportsExamAnswerControl
     && onManageStudent

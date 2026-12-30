@@ -1,7 +1,12 @@
+import { createDraftConfig } from '@hydrooj/common';
 import { render, screen, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
+import { ContestUserPage } from '../src/pages/contest-manage';
 import { ContestScoreboardPage } from '../src/pages/contests';
+import type { TeachWorkbenchPayload } from '../src/pages/teach/model';
+import { WorkbenchDirtyProvider } from '../src/pages/teach/settings-kit';
+import { ManagementTab } from '../src/pages/teach/tabs/management';
 
 function renderBoard(overrides: Record<string, unknown> = {}) {
   const bootstrap = {
@@ -106,5 +111,160 @@ describe('frozen IOI scoreboard presentation', () => {
     expect(screen.getByRole('link', { name: '实时榜' }).getAttribute('aria-current')).to.equal('page');
     expect(screen.getByRole('link', { name: '学生榜' }).getAttribute('href')).not.to.include('realtime=true');
     expect(screen.queryByText('个人实时成绩')).to.equal(null);
+  });
+
+  it('treats rule contest as freeze-banner-enabled like acm/oi/ioi', () => {
+    renderBoard({ tdoc: { docId: 'freeze-fixture', title: 'Contest Set', rule: 'contest', lockAt: '2026-10-11T12:50:00Z', unlocked: false }, rows: [] });
+    expect(screen.getByText('排行榜已封榜，封榜后的提交可能会暂时显示为待定。')).not.to.equal(null);
+  });
+
+  it('normalizes plain-object and tuple-array availableViews and renders only present export views', () => {
+    const { unmount } = renderBoard({
+      examMode: { enabled: false },
+      availableViews: { default: 'Default', html: 'HTML', csv: 'CSV', xcpcio: 'XCPCIO' },
+      rows: [],
+    });
+    expect(screen.getByRole('link', { name: 'HTML' })).toHaveAttribute('href', '/contest/freeze-fixture/scoreboard/html');
+    expect(screen.getByRole('link', { name: 'CSV' })).toHaveAttribute('href', '/contest/freeze-fixture/scoreboard/csv');
+    expect(screen.getByRole('link', { name: 'XCPCIO' })).toHaveAttribute('href', '/contest/freeze-fixture/scoreboard/xcpcio');
+    expect(screen.queryByRole('link', { name: 'GHOST' })).to.equal(null);
+    unmount();
+
+    renderBoard({
+      examMode: { enabled: false },
+      availableViews: [['default', 'Default'], ['html', 'HTML'], ['ghost', 'Ghost']],
+      rows: [],
+    });
+    expect(screen.getByRole('link', { name: 'HTML' })).toHaveAttribute('href', '/contest/freeze-fixture/scoreboard/html');
+    expect(screen.getByRole('link', { name: 'GHOST' })).toHaveAttribute('href', '/contest/freeze-fixture/scoreboard/ghost');
+    expect(screen.queryByRole('link', { name: 'CSV' })).to.equal(null);
+  });
+
+  it('uses configured contest-purpose and server canStar flags instead of raw tdoc.rule in ContestUserPage and ManagementTab', async () => {
+    const contestSetCfg = { ...createDraftConfig('contest'), publication: 'published' as const };
+    const examSetCfg = { ...createDraftConfig('exam'), publication: 'published' as const };
+    const makeUserBootstrap = (tdoc: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+      appName: 'Krypton',
+      siteName: 'Krypton',
+      locale: 'zh-CN',
+      theme: 'light',
+      generatedAt: '2026-10-11T13:00:00Z',
+      user: { id: 7, name: 'admin', signedIn: true },
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: { contestDetail: '/contest/__TID__' },
+      udict: {},
+      page: {
+        templateName: 'contest_user.html',
+        data: {
+          tdoc,
+          tsdocs: [{ uid: 11, attend: 1, unrank: false }],
+          udict: { 11: { _id: 11, uname: 'student11' } },
+          unrankRoster: { applicable: false, enabled: false, saved: false, uids: [], candidates: [] },
+          ...extra,
+        },
+      },
+    } as KryptonBootstrap);
+
+    // Configured contest with rule:'contest' & canStar:true shows manual star action
+    const { unmount } = render(
+      <BootstrapProvider bootstrap={makeUserBootstrap({ docId: 'c1', title: 'Contest Set', rule: 'contest', setConfig: contestSetCfg }, { canStar: true })}>
+        <ContestUserPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('button', { name: '打星' })).toBeTruthy();
+    unmount();
+
+    // Configured exam with rule:'contest' & setConfig.purpose:'exam' hides manual star action
+    const { unmount: unmountExam } = render(
+      <BootstrapProvider bootstrap={makeUserBootstrap({ docId: 'e1', title: 'Exam Set', rule: 'contest', setConfig: examSetCfg }, { canStar: false })}>
+        <ContestUserPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('button', { name: '打星' })).to.equal(null);
+    unmountExam();
+
+    // ManagementTab shows 指定打星名单 for configured contest (rule:'contest', setPurpose:'contest', setCodePolicy:'highest') and hides it for exam
+    const tid = '6af1820a8ac644e01c324e88';
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      tdoc: { docId: tid, title: 'Set' },
+      tsdocs: [],
+      udict: {},
+      unrankRoster: { applicable: true, enabled: false, saved: false, uids: [], candidates: [] },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    try {
+      const makePayload = (setPurpose: 'contest' | 'exam', setCodePolicy: 'highest' | 'last'): TeachWorkbenchPayload => ({
+        container: {
+          id: tid,
+          type: 'exam',
+          rule: 'contest',
+          title: 'Set',
+          status: 'running',
+          beginAt: null,
+          endAt: null,
+          durationMinutes: null,
+          penaltySince: null,
+          lockAt: null,
+          audience: { mode: 'all', groupNames: [], schoolNames: [], boundStudentCount: null },
+          owner: { uid: 7, name: 'admin' },
+          maintainers: [],
+          createdAt: '2026-10-11T00:00:00Z',
+          schoolShared: null,
+          copiedFrom: null,
+          examPassScore: null,
+          examAttemptLimit: null,
+          participationMode: 'individual',
+          vigilEnabled: false,
+          entryMode: 'open',
+          setPurpose,
+          setCodePolicy,
+          links: {
+            studentView: `/contest/${tid}`,
+            scoreboard: null,
+            manage: null,
+            users: `/contest/${tid}/user`,
+            clarification: null,
+            grading: null,
+            teams: null,
+            balloon: null,
+            print: null,
+            code: null,
+            files: `/contest/${tid}/management`,
+            redemption: null,
+          },
+        },
+        paper: { problems: [], stages: null, examPaperQuotas: null },
+        stats: null,
+        capabilities: {
+          canDelete: true,
+          canShare: true,
+          canGrade: true,
+          canManageTeamBatches: true,
+          isSystemAdmin: true,
+          canPin: true,
+          canOperateRuntime: true,
+        },
+      });
+      const mgmtBootstrap = makeUserBootstrap({ docId: tid, title: 'Set' });
+      const { unmount: unmountMgmtContest } = render(
+        <BootstrapProvider bootstrap={mgmtBootstrap}>
+          <WorkbenchDirtyProvider>
+            <ManagementTab payload={makePayload('contest', 'highest')} />
+          </WorkbenchDirtyProvider>
+        </BootstrapProvider>,
+      );
+      expect(screen.getByRole('tab', { name: '指定打星名单' })).toBeTruthy();
+      unmountMgmtContest();
+
+      render(
+        <BootstrapProvider bootstrap={mgmtBootstrap}>
+          <WorkbenchDirtyProvider>
+            <ManagementTab payload={makePayload('exam', 'highest')} />
+          </WorkbenchDirtyProvider>
+        </BootstrapProvider>,
+      );
+      expect(screen.queryByRole('tab', { name: '指定打星名单' })).to.equal(null);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

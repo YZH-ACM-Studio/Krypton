@@ -27,7 +27,7 @@ const MANAGED_CONTENT_FIELDS = new Set([
     'html',
 ]);
 const MANAGED_DATA_FIELDS = new Set(['config', 'data', 'additional_file']);
-const MANAGED_DRAFT_METADATA_FIELDS = new Set(['title', 'difficulty', 'managedAuthoring', 'pidNamespaceReview']);
+const MANAGED_DRAFT_METADATA_FIELDS = new Set(['title', 'difficulty', 'managedAuthoring', 'pidNamespaceReview', 'knowledgeNodeIds']);
 /** Editor fields that may accompany a direct formal-title correction. */
 const MANAGED_FORMAL_TITLE_PATCH_FIELDS = new Set(['title', 'difficulty', 'hidden', 'lockHidden']);
 const MANAGED_ARCHIVE_FIELDS = new Set(['archivedAt', 'archivedBy', 'archiveReason']);
@@ -85,7 +85,17 @@ export function managedProblemPatchCapability(
             !Object.hasOwn($unset, 'title') &&
             typeof proposedAuthoring?.workingTitle === 'string' &&
             $set.title === `待审核 · ${proposedAuthoring.workingTitle.trim()}`);
-    const managedDraftPatch = managedDraftAuthoringPatch && titleCoupled;
+    const hasKnowledgeNodeIds = Object.hasOwn($set, 'knowledgeNodeIds');
+    const knowledgeNodeIdsCoupled =
+        !Object.hasOwn($unset, 'knowledgeNodeIds') &&
+        (!hasKnowledgeNodeIds ||
+            (hasManagedAuthoring &&
+                current.managedAuthoring?.metadataStatus === 'draft' &&
+                proposedAuthoring?.metadataStatus === 'draft' &&
+                Array.isArray($set.knowledgeNodeIds) &&
+                Array.isArray(proposedAuthoring?.selectedMindmapNodeIds) &&
+                isEqual($set.knowledgeNodeIds.map(String), proposedAuthoring.selectedMindmapNodeIds.map(String))));
+    const managedDraftPatch = managedDraftAuthoringPatch && titleCoupled && knowledgeNodeIdsCoupled;
     // A reviewed problem's formal title is corrected in place only by an
     // ordinary editor save under the administrator-only formal-title capability.
     const formalTitleCorrection =
@@ -101,6 +111,7 @@ export function managedProblemPatchCapability(
     if (!managedDraftPatch) {
         if (requestedFields.includes('title') && !formalTitleCorrection) immutableFields.push('title');
         if (requestedFields.includes('managedAuthoring')) immutableFields.push('managedAuthoring');
+        if (requestedFields.includes('knowledgeNodeIds')) immutableFields.push('knowledgeNodeIds');
     }
     if (formalTitleCorrection) {
         return { capability: 'formal-title', requestedFields, changedFields, immutableFields, publishes };

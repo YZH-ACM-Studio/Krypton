@@ -3527,6 +3527,22 @@ describe('P2.11 problem selection assertion', () => {
         expect(String(outOfScope)).not.to.include('99');
     });
 
+    it('runs scoped document.count BEFORE querying ready-gate candidates so out-of-scope drafts do not leak pids', async () => {
+        selectionNotReady = {
+            domainId: 'system',
+            docId: 99,
+            pid: 'F99',
+            problemKind: 'function',
+            structureRevision: 1,
+        };
+        countResult = 0;
+        const error = await captureFailure(() => assertProblemBankSelection('system', [99], makeUser('creator')));
+        expect(error?.name).to.equal('PermissionError');
+        expect(String(error)).not.to.include('F99');
+        expect(selectionReadCalls).to.deep.equal([]);
+        expect(countCalls).to.have.length(1);
+    });
+
     it('rejects any newly added pid before Mongo when the user cannot browse', async () => {
         const error = await captureFailure(() => assertProblemBankSelection('system', [20], makeUser('student'), [10]));
         expect(error?.name).to.equal('PermissionError');

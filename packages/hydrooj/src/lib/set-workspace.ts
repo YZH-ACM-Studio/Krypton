@@ -5,6 +5,7 @@ import {
     examShowsVerdict,
     feedbackOpen,
     feedbackSideForProblem,
+    formalSetEnd,
     groupByPta,
     homeworkKindRevealsVerdict,
     isExamPaperFinalized,
@@ -227,6 +228,7 @@ export interface SetWorkspaceInput {
     afterDeadlineOpen?: boolean;
     afterDeadlineAt?: Date | null;
     canRetakeRound?: boolean;
+    canVerify?: boolean;
     invitationRequired?: boolean;
     officialResult?: { maxPoints?: number | null; score: number | null; accepted: number | null; showScore: boolean };
     canAttend: boolean;
@@ -364,7 +366,8 @@ function readDuration(duration: unknown): DurationFacts {
 function scheduleOf(tdoc: Tdoc): Schedule {
     const config = storedSetConfigOrNull(tdoc);
     const beginAt = requireDate(tdoc.beginAt, 'beginAt');
-    const endAt = requireDate(tdoc.endAt, 'endAt');
+    const rawEndAt = requireDate(tdoc.endAt, 'endAt');
+    const endAt = config ? formalSetEnd(config.settings.late, rawEndAt) : rawEndAt;
     const duration = readDuration(config ? config.settings.personalLimit.hours : tdoc.duration);
     return { config, beginAt, endAt, duration };
 }
@@ -724,8 +727,9 @@ function verifyWorkspaceUrls(
     mode: SetWorkspace['mode'],
     rule: unknown,
     tid: string,
+    canVerify = true,
 ): { verifyObjective: string | null; verifySubmit: string | null } {
-    if (mode !== 'preview') return { verifyObjective: null, verifySubmit: null };
+    if (mode !== 'preview' || !canVerify) return { verifyObjective: null, verifySubmit: null };
     const teachType = teachTypeOfContestRule(rule);
     return {
         verifyObjective: `/teach/${teachType}/${tid}/verify/objective`,
@@ -759,11 +763,11 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
     if (typeof input.tdoc.content !== 'string') throw new TypeError('content must be a string');
     const phase = phaseOf(input, clock, mode === 'client' && !!input.urls.start);
     const activeExtended = hasActiveExtendedRound(input, clock);
-    const accessEnded = input.permissions?.afterEnd === false && input.now >= input.tdoc.endAt && !activeExtended;
+    const accessEnded = input.permissions?.afterEnd === false && input.now >= clock.endAt && !activeExtended;
     const locked = workspaceLock(input, phase, clock, input.postContestViewClosed || accessEnded);
     const objectiveFeedback = config?.settings.feedback.objective;
     const objectiveOpen = config && objectiveFeedback
-        ? feedbackOpen(objectiveFeedback.when, config.settings.feedback.gradesReleased, input.now, input.officialRound?.closedAt ?? null, input.tdoc.endAt, input.afterDeadlineOpen)
+        ? feedbackOpen(objectiveFeedback.when, config.settings.feedback.gradesReleased, input.now, input.officialRound?.closedAt ?? null, clock.endAt, input.afterDeadlineOpen)
         : true;
     const verdictVisible = !!input.practice || !!config || flavor !== 'paper' || mode === 'preview' || examShowsVerdict(input.tdoc);
     const concealObjective = !input.practice && (config
@@ -899,7 +903,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             canStart: input.permissions?.problems !== 'hidden' && (phase === 'ready' || locked?.reason === 'retry_retake')
                 && !!input.urls.start && mode !== 'preview' && input.invitationRequired !== true
                 && (input.team?.role !== 'member' || (mode === 'client' && !config))
-                && (!config?.settings.personalLimit.requireFullWindow || input.now.getTime() + (config.settings.personalLimit.hours ?? 0) * EXAM_PAPER_HOUR_MS <= input.tdoc.endAt.getTime()),
+                && (!config?.settings.personalLimit.requireFullWindow || input.now.getTime() + (config.settings.personalLimit.hours ?? 0) * EXAM_PAPER_HOUR_MS <= clock.endAt.getTime()),
             canFinalize: (!input.permissions || input.permissions.problems === 'answer')
                 && (config
                     ? !!input.urls.finalize && ((!input.officialRound?.closedAt && config.settings.earlyHandIn) || input.officialRound?.hasPendingSupplement === true)
@@ -920,7 +924,7 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
             ...(config && !input.practice ? { discussion: !accessEnded && config.settings.experience?.discussion !== false && input.permissions?.problems !== 'hidden'
                 ? mode === 'client' ? `/exam-mode/${input.tdoc.docId.toHexString()}/discussion` : `/discuss/contest/${input.tdoc.docId.toHexString()}` : null } : {}),
             ...(config?.settings.experience?.allowSelfTest === false ? { pretest: null } : {}),
-            ...verifyWorkspaceUrls(mode, input.tdoc.rule, input.tdoc.docId.toHexString()),
+            ...verifyWorkspaceUrls(mode, input.tdoc.rule, input.tdoc.docId.toHexString(), input.canVerify ?? true),
         },
     };
 }

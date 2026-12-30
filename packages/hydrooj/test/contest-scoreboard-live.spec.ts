@@ -328,6 +328,24 @@ describe('locked scoreboard view selection', () => {
         });
         expect(scoreboardLockView({ realtime: true, locked: true, rule: 'homework', allowed: true }).lockAtActive).to.equal(true);
     });
+
+    it('treats configured contest rule as lockable for realtime scoreboard reveal', () => {
+        expect(scoreboardLockView({ realtime: true, locked: true, rule: 'contest', allowed: true })).to.deep.equal({
+            revealLocked: true,
+            lockAtActive: false,
+            canToggle: true,
+        });
+        expect(scoreboardLockView({ realtime: false, locked: true, rule: 'contest', allowed: true })).to.deep.equal({
+            revealLocked: false,
+            lockAtActive: true,
+            canToggle: true,
+        });
+        expect(scoreboardLockView({ realtime: true, locked: true, rule: 'contest', allowed: true, team: true })).to.deep.equal({
+            revealLocked: false,
+            lockAtActive: true,
+            canToggle: false,
+        });
+    });
 });
 
 describe('admin live scoreboard versus the student board', () => {

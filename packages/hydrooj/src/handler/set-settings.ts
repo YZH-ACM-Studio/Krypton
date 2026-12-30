@@ -623,7 +623,13 @@ class SetSettingsHandler extends Handler {
         const basic = Object.hasOwn(body, 'basic') ? parseSetBasicInfo(body.basic) : null;
         const basicPatch: Partial<Tdoc> = {};
         if (basic) {
-            const { beginAt, endAt, ...metadata } = basic;
+            const existingMaintainer = Array.isArray(loaded.tdoc.maintainer) ? loaded.tdoc.maintainer : [];
+            const maintainerChanged = basic.maintainer.length !== existingMaintainer.length
+                || basic.maintainer.some((uid, index) => uid !== existingMaintainer[index]);
+            if (maintainerChanged) {
+                throw new ValidationError('maintainer', null, localizedErrorText`题目集的维护者无效。`);
+            }
+            const { beginAt, endAt, maintainer: _omitMaintainer, ...metadata } = basic;
             Object.assign(basicPatch, metadata);
             if (beginAt !== null && endAt !== null) {
                 basicPatch.beginAt = new Date(beginAt);
@@ -761,7 +767,14 @@ class SetSettingsHandler extends Handler {
         const participationChanged = parsedAudience?.participationMode !== undefined
             && parsedAudience.participationMode !== getParticipationMode(loaded.tdoc);
         if (readUnrankRoster(loaded.tdoc).kind !== 'off') {
-            const effectiveRosterRule = result.setConfig.settings.codePolicy === 'acm' ? 'acm' : 'ioi';
+            let effectiveRosterRule: string = result.setConfig.purpose;
+            if (result.setConfig.purpose === 'contest') {
+                effectiveRosterRule = result.setConfig.settings.codePolicy === 'acm'
+                    ? 'acm'
+                    : result.setConfig.settings.codePolicy === 'highest'
+                        ? 'ioi'
+                        : result.setConfig.purpose;
+            }
             try {
                 assertUnrankRosterCanEnable(effectiveRosterRule, effectiveParticipationMode);
             } catch (error) {

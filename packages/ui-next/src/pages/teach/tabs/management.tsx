@@ -20,13 +20,22 @@ import { useWorkbenchDirty } from '../settings-kit';
 
 interface ToolItem { value: ContestTool; label: string; icon: typeof Users; endpoint: string }
 
+function supportsUnrankRosterTool(container: TeachWorkbenchPayload['container']): boolean {
+  if (container.participationMode === 'team') return false;
+  if (container.setPurpose !== undefined && container.setPurpose !== null) {
+    return container.setPurpose === 'contest'
+      && (container.setCodePolicy === 'acm' || container.setCodePolicy === 'highest');
+  }
+  return ['acm', 'ioi'].includes(container.rule);
+}
+
 function toolsFor(payload: TeachWorkbenchPayload): ToolItem[] {
   const links = payload.container.links;
   const caps = effectiveTeachCapabilities(payload.capabilities);
   const items: Array<ToolItem | null> = [
     links.users && caps.canOperateRuntime ? { value: 'users', label: '参赛选手', icon: Users, endpoint: domainPath(links.users) } : null,
     links.clarification && caps.canOperateRuntime ? { value: 'clarification', label: '答疑与公告', icon: MessageSquare, endpoint: domainPath(links.clarification) } : null,
-    links.users && caps.canOperateRuntime && payload.container.participationMode !== 'team' && ['acm', 'ioi'].includes(payload.container.rule)
+    links.users && caps.canOperateRuntime && supportsUnrankRosterTool(payload.container)
       ? { value: 'unrank', label: '指定打星名单', icon: Star, endpoint: domainPath(links.users) } : null,
     caps.canOperateRuntime || caps.canEditContent ? { value: 'files', label: '附件文件', icon: Folder, endpoint: domainPath(links.files) } : null,
     links.code && caps.canViewCode ? { value: 'code', label: '导出代码', icon: Code, endpoint: domainPath(links.code) } : null,

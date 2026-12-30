@@ -220,9 +220,13 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
   const { state, revision, operationId, machines } = action;
   const preview = state === 'preview';
   const paused = state === 'paused';
-  const streams = machines.reduce((sum, m) => sum + m.restart.length, 0);
+  const pendingRestarts = (paused ? machines.filter((m) => m.state === 'pending') : machines)
+    .reduce((sum, m) => sum + m.restart.length, 0);
   const denied = machines.filter((m) => m.denied.length);
   const failed = machines.filter((m) => m.state === 'failed' || m.state === 'unknown');
+  const blockedByState = paused && machines.some((m) => !['verified', 'recovered', 'pending', 'staged'].includes(m.state));
+  const noPending = paused && !machines.some((m) => m.state === 'pending');
+  const resumeBlocked = blockedByState || noPending;
   const names = new Map(view.seats.map((s) => [s.machineId, s.label]));
   const rows = machines.filter((m) => `${names.get(m.machineId)} ${m.machineId}`.toLowerCase().includes(filter.trim().toLowerCase()));
   const shown = rows.find((r) => r.machineId === selected)
@@ -239,9 +243,9 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
       {action.deferred ? <p className="text-xs">{action.deferred} 台将在配置保存后于下次入场时应用并核对设备能力。</p> : null}
       {preview && action.previewUntil ? <p className="text-xs text-fg-subtle">预览有效至 {new Date(action.previewUntil).toLocaleTimeString()}</p> : null}
       {denied.length || failed.length ? <Alert tone="warning">{denied.length} 台参数被拒，{failed.length} 台执行失败或待核。</Alert> : null}
-      {streams && (preview || paused) ? (
+      {pendingRestarts > 0 && (preview || paused) ? (
         <Alert tone="warning">
-          将重启 {streams} 路视频。画面可能短暂中断，学生可以继续作答。先小批试用，核实推流和录像后分批继续。失败时仅对该路尝试一次恢复已验证参数。
+          将重启 {pendingRestarts} 路视频。画面可能短暂中断，学生可以继续作答。先小批试用，核实推流和录像后分批继续。失败时仅对该路尝试一次恢复已验证参数。
         </Alert>
       ) : null}
       {machines.length > 1 ? (
@@ -260,7 +264,7 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
         </div>
       ) : null}
       {shown ? <MachineDetail item={shown} /> : <p className="text-sm">没有匹配的机器。</p>}
-      {streams && (preview || paused) ? (
+      {pendingRestarts > 0 && (preview || paused) ? (
         <Checkbox label="确认允许重启所列视频流" checked={checked} disabled={busy} onCheckedChange={setChecked} />
       ) : null}
       <div className="flex flex-wrap gap-2">
@@ -279,7 +283,7 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
             type="button"
             variant="primary"
             size="sm"
-            disabled={busy || !!denied.length || (!!streams && !checked)}
+            disabled={busy || !!denied.length || (!!pendingRestarts && !checked) || resumeBlocked}
             onClick={() => control(preview ? 'confirm' : 'resume')}>{preview ? '确认应用' : '继续分批'}</Button>
         ) : null}
         {preview || paused ? (
@@ -291,6 +295,13 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
           <Button variant="secondary" type="button" size="sm" disabled={busy} onClick={() => control('pause')}>暂停后续批次</Button>
         ) : null}
       </div>
+      {resumeBlocked ? (
+        <p className="text-xs text-fg-subtle">
+          {blockedByState
+            ? '存在失败、待核或仍在核实中的机器，不可继续分批；请先等待核实完成或结束后续批次。'
+            : '没有待下发的后续机器，无需继续分批；可直接结束后续批次。'}
+        </p>
+      ) : null}
     </div>
   );
 }

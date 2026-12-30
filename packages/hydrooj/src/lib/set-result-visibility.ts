@@ -1,6 +1,7 @@
 import {
     feedbackOpen,
     feedbackSideForProblem,
+    formalSetEnd,
     resolveRoundCloseReason,
     roundEffectiveEnd,
     type RoundCloseReason,
@@ -46,11 +47,12 @@ export function getSetResultVisibility(
 ): SetResultVisibility {
     const code = feedbackSideForProblem(settings, fact) === 'code';
     const feedback = code ? settings.feedback.code : settings.feedback.objective;
-    const deadlineOpen = clock.afterDeadlineOpen ?? (clock.now.getTime() >= clock.endAt.getTime());
-    if (code && settings.feedback.code.afterDeadline === 'full' && deadlineOpen && clock.now.getTime() >= clock.endAt.getTime()) {
+    const endAt = formalSetEnd(settings.late, clock.endAt);
+    const deadlineOpen = clock.afterDeadlineOpen ?? (clock.now.getTime() >= endAt.getTime());
+    if (code && settings.feedback.code.afterDeadline === 'full' && deadlineOpen && clock.now.getTime() >= endAt.getTime()) {
         return { score: true, verdict: true, details: !settings.experience?.hideTestCases };
     }
-    const open = feedbackOpen(feedback.when, settings.feedback.gradesReleased, clock.now, clock.roundClosedAt, clock.endAt, clock.afterDeadlineOpen);
+    const open = feedbackOpen(feedback.when, settings.feedback.gradesReleased, clock.now, clock.roundClosedAt, endAt, clock.afterDeadlineOpen);
     if (!open || feedback.reveal === 'none') return { score: false, verdict: false, details: false };
     return {
         score: feedback.reveal === 'full' || feedback.reveal === 'score',

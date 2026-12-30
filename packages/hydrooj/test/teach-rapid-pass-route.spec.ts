@@ -42,6 +42,40 @@ it('restricts both rapid pass operations to scoped view_roster / edit_content ac
             updatedBy: 7,
             updatedAt: new Date(),
         },
+        {
+            _id: new ObjectId(),
+            domainId: 'school',
+            docType: 30,
+            docId: tid,
+            uid: 13,
+            active: true,
+            preset: 'custom',
+            capabilities: ['view_set', 'edit_content'],
+            syncProblemVerify: false,
+            source: 'direct',
+            revision: 1,
+            grantedBy: 7,
+            grantedAt: new Date(),
+            updatedBy: 7,
+            updatedAt: new Date(),
+        },
+        {
+            _id: new ObjectId(),
+            domainId: 'school',
+            docType: 30,
+            docId: tid,
+            uid: 14,
+            active: true,
+            preset: 'custom',
+            capabilities: ['view_set', 'edit_content', 'view_roster'],
+            syncProblemVerify: false,
+            source: 'direct',
+            revision: 1,
+            grantedBy: 7,
+            grantedAt: new Date(),
+            updatedBy: 7,
+            updatedAt: new Date(),
+        },
     ];
     teachCollaborator.setTeachCollaboratorCollectionForTest({
         async findOne(filter: Record<string, unknown>) {
@@ -120,19 +154,34 @@ it('restricts both rapid pass operations to scoped view_roster / edit_content ac
         await rejects(viewerTa.post({}, 'exam', tid), { name: 'PermissionError' });
         equal(writes, 0);
 
+        // #107:T05-B-04: edit_content-only collaborator without view_roster MUST be rejected on both GET and POST (0 writes, no signals)
+        const editOnly = handler(13, []);
+        await rejects(editOnly.get({}, 'exam', tid), { name: 'PermissionError' });
+        await rejects(editOnly.post({}, 'exam', tid), { name: 'PermissionError' });
+        equal(editOnly.response.body, undefined);
+        equal(reads, 1);
+        equal(writes, 0);
+
+        // Collaborator with BOTH edit_content and view_roster can GET and POST
+        const editWithRoster = handler(14, []);
+        await editWithRoster.get({}, 'exam', tid);
+        await editWithRoster.post({}, 'exam', tid);
+        equal(reads, 3);
+        equal(writes, 1);
+
         // Owner with PERM_EDIT_CONTEST_SELF alone (no global PERM_USERBIND_MANAGE_STUDENTS) can GET and POST
         const teacher = handler(7, [PERM.PERM_EDIT_CONTEST_SELF]);
         await teacher.get({}, 'exam', tid);
         await teacher.post({}, 'exam', tid);
-        equal(writes, 1);
-        equal(reads, 3);
+        equal(writes, 2);
+        equal(reads, 5);
         equal(rules.every((domain) => domain === 'school'), true);
         doc.rule = 'contest';
         doc.setConfig = createDraftConfig('contest');
         await rejects(teacher.get({}, 'exam', tid), { name: 'NotFoundError' });
         await rejects(teacher.post({}, 'practice', tid), { name: 'NotFoundError' });
-        equal(writes, 1);
-        equal(reads, 3);
+        equal(writes, 2);
+        equal(reads, 5);
     } finally {
         teachCollaborator.setTeachCollaboratorCollectionForTest(null);
     }

@@ -18,7 +18,11 @@ import * as OplogModel from './oplog';
 import { isProblemBankAdmin, type ProblemAclUser } from './problem-access';
 import { courseNodePids } from '../lib/course-chapter';
 import { canonicalProblemSetAudience } from '../lib/problem-set-audience';
+import db from '../service/db';
 import * as teachCollaborator from './teach-collaborator';
+
+const isVirtualUserDoc = (udoc: unknown): boolean =>
+    Boolean(udoc && typeof udoc === 'object' && ((udoc as { isVirtual?: unknown }).isVirtual === true || (udoc as { _udoc?: { isVirtual?: unknown } })._udoc?.isVirtual === true));
 
 const logger = new Logger('training');
 
@@ -293,6 +297,61 @@ function canonicalCourseMaintainerUids(values: unknown, owner: number): number[]
     return maintainer;
 }
 
+async function assertNonVirtualCourseAssignTargets(domainId: string, owner: number, maintainer: number[]): Promise<void> {
+    const requested = [owner, ...maintainer];
+    const models = (globalThis as { Hydro?: { model?: Record<string, any> } }).Hydro?.model;
+    const virtualModel = models?.virtualAccount;
+    if (typeof virtualModel?.getVirtualAccountsByUids === 'function') {
+        const virtualMap = await virtualModel.getVirtualAccountsByUids(requested);
+        if (virtualMap instanceof Map) {
+            const badUid = requested.find((uid) => virtualMap.has(uid));
+            if (badUid !== undefined) {
+                throw new ValidationError(
+                    badUid === owner ? 'owner' : 'maintainer',
+                    null,
+                    localizedErrorText`不能将虚拟账号设为课程负责人或协作教师`,
+                );
+            }
+        }
+    } else if (typeof virtualModel?.getVirtualAccountByUid === 'function') {
+        for (const uid of requested) {
+            const vdoc = await virtualModel.getVirtualAccountByUid(uid);
+            if (vdoc && (vdoc.isVirtual === true || Number(vdoc.uid) === uid || Number(vdoc._id) === uid)) {
+                throw new ValidationError(
+                    uid === owner ? 'owner' : 'maintainer',
+                    null,
+                    localizedErrorText`不能将虚拟账号设为课程负责人或协作教师`,
+                );
+            }
+        }
+    }
+    const userModel = models?.user;
+    if (typeof userModel?.getList === 'function') {
+        const udict = await userModel.getList(domainId, requested);
+        const badUid = requested.find((uid) => isVirtualUserDoc(udict?.[uid]));
+        if (badUid !== undefined) {
+            throw new ValidationError(
+                badUid === owner ? 'owner' : 'maintainer',
+                null,
+                localizedErrorText`不能将虚拟账号设为课程负责人或协作教师`,
+            );
+        }
+    } else {
+        const userColl = typeof userModel?.coll?.findOne === 'function' ? userModel.coll : db?.collection?.('user');
+        if (typeof userColl?.findOne === 'function') {
+            const bad = await userColl.findOne({ _id: { $in: requested }, isVirtual: true }, { projection: { _id: 1 } });
+            if (bad && Number.isSafeInteger(Number(bad._id))) {
+                const badUid = Number(bad._id);
+                throw new ValidationError(
+                    badUid === owner ? 'owner' : 'maintainer',
+                    null,
+                    localizedErrorText`不能将虚拟账号设为课程负责人或协作教师`,
+                );
+            }
+        }
+    }
+}
+
 export async function assignCourseOwnership(
     domainId: string,
     tid: ObjectId,
@@ -301,6 +360,7 @@ export async function assignCourseOwnership(
     const expectedOwner = canonicalCourseAssignUid(input.expectedOwner, 'expectedOwner');
     const owner = canonicalCourseAssignUid(input.owner, 'owner');
     const maintainer = canonicalCourseMaintainerUids(input.maintainer, owner);
+    await assertNonVirtualCourseAssignTargets(domainId, owner, maintainer);
     const updated = await document.coll.findOneAndUpdate(
         {
             domainId,

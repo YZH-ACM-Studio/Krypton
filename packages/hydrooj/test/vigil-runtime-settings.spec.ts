@@ -250,6 +250,135 @@ it('blocks disabling required recordings, permits archives and rebinds policy af
     }
 });
 
+it('isolates per-machine and per-room overrides from unrelated seats while platform changes still invalidate all seats', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const seat = (i: number, roomId = `r${i}`) => ({
+            machineId: `m${i}`, seatId: `seat${i}`, bindingRev: 1, roomId, label: `教室 ${i}`,
+            sitting: { domainId, eventId, tid, uid: i, machineId: `m${i}`, bindingRev: 1, bindingEpoch: 1, sessionId: `s${i}` },
+        });
+        const current: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: true, live: true,
+            legacyMs: 60000, seats: [seat(1, 'roomA'), seat(2, 'roomB')], policy: { revision: 2, required: [] },
+            rights: { prepare: true, adjust: true, infrastructure: false, system: true },
+        };
+        const calls: { path: RuntimeCall; data: Record<string, unknown> }[] = [];
+        const repo = new RuntimeRepository(client.db('runtime_isolated'), async () => structuredClone(current), async (path, data) => {
+            calls.push({ path, data });
+            const { operationId } = data;
+            const scope = calls.find((entry) => entry.data.operationId === operationId && entry.path === 'settings/preview')!.data;
+            return {
+                operationId, policyRev: scope.policyRev, revision: path === 'settings/preview' ? 1 : 2,
+                state: path === 'settings/preview' ? 'preview' : 'confirmed',
+                previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: scope.expiresAt, batch: 0,
+                machines: current.seats.filter((candidate) => Array.isArray(scope.targets)
+                    && scope.targets.some((v) => v.machineId === candidate.machineId)).map(({ sitting }) => ({
+                    target: sitting, requested: { jpegQuality: 55 }, source: { jpegQuality: 'eventMachine' }, actual: { jpegQuality: 60 },
+                    denied: [], restart: [], lastVerified: {}, state: 'pending', batch: 0,
+                })),
+            };
+        });
+        await repo.indexes();
+        const act = async (body: Record<string, unknown>) => repo.run(domainId, eventId, 4, {
+            reason: '分机房隔离测试', version: (await repo.read(domainId, eventId, 4)).version, ...body,
+        });
+        const apply = async (layer: VigilLayer, save = true) => {
+            const p = await act({ action: 'preview', layer });
+            const req = calls.at(-1)!.data;
+            await act({ action: 'confirm', operationId: p.operationId, revision: 1, confirmRestart: false });
+            const matchingSittings = current.seats
+                .filter((s) => layer.scope === 'event' || (layer.scope === 'eventRoom' && s.roomId === layer.key) || (layer.scope === 'eventMachine' && s.machineId === layer.key))
+                .map((s) => s.sitting!);
+            const proof = {
+                policyRev: req.policyRev, operationId: p.operationId, tid, eventId, domainId, actorUid: 4, targets: matchingSittings,
+            };
+            if (save && layer.scope !== 'platform') assert.equal((await repo.promote(proof)).saved, true);
+            return proof;
+        };
+
+        // (a) eventMachine(m2) does not invalidate promoted eventMachine(m1)
+        const op1Proof = await apply({ scope: 'eventMachine', key: 'm1', values: { jpegQuality: 55 } });
+        assert.deepEqual((await repo.authorize('settings', op1Proof)).allowed, ['m1']);
+        await apply({ scope: 'eventMachine', key: 'm2', values: { jpegQuality: 50 } });
+        assert.deepEqual((await repo.authorize('settings', op1Proof)).allowed, ['m1']);
+
+        // (b) eventRoom(roomB) promote does not invalidate rolling eventRoom(roomA) authorize or promote
+        const opAProof = await apply({ scope: 'eventRoom', key: 'roomA', values: { screenshotSec: 30 } }, false);
+        await apply({ scope: 'eventRoom', key: 'roomB', values: { screenshotSec: 45 } });
+        assert.deepEqual((await repo.authorize('settings', opAProof)).allowed, ['m1']);
+        assert.equal((await repo.promote(opAProof)).saved, true);
+
+        // (c) eventMachine(m1) invalidates m1 in event rollout opE, while m2 remains authorized
+        const opEProof = await apply({ scope: 'event', values: { jpegQuality: 60 } });
+        await apply({ scope: 'eventMachine', key: 'm1', values: { jpegQuality: 45 } });
+        assert.deepEqual((await repo.authorize('settings', { ...opEProof, targets: [seat(2, 'roomB').sitting] })).allowed, ['m2']);
+        assert.deepEqual((await repo.authorize('settings', { ...opEProof, targets: [seat(1, 'roomA').sitting] })).allowed, []);
+        assert.deepEqual((await repo.authorize('settings', opEProof)).allowed, ['m2']);
+
+        // (d) platform bounds change still invalidates all seats
+        await apply({ scope: 'platform', values: {}, bounds: { jpegQuality: { min: 60, max: 90 } } });
+        assert.deepEqual((await repo.authorize('settings', op1Proof)).allowed, []);
+        assert.deepEqual((await repo.authorize('settings', { ...opEProof, targets: [seat(2, 'roomB').sitting] })).allowed, []);
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
+it('allows resume with confirmRestart: false on a rolling restart rollout while still requiring it on confirm', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const seat = (i: number) => ({
+            machineId: `m${i}`, seatId: `seat${i}`, bindingRev: 1, roomId: 'r1', label: `教室 ${i}`,
+            sitting: { domainId, eventId, tid, uid: i, machineId: `m${i}`, bindingRev: 1, bindingEpoch: 1, sessionId: `s${i}` },
+        });
+        const current: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: true, live: true,
+            legacyMs: 60000, seats: [seat(1), seat(2)], policy: { revision: 2, required: [] },
+            rights: { prepare: true, adjust: true, infrastructure: false, system: false },
+        };
+        const calls: { path: RuntimeCall; data: Record<string, unknown> }[] = [];
+        const repo = new RuntimeRepository(client.db('runtime_resume_restart'), async () => structuredClone(current), async (path, data) => {
+            calls.push({ path, data });
+            const { operationId } = data;
+            const scope = calls.find((entry) => entry.data.operationId === operationId && entry.path === 'settings/preview')!.data;
+            const revision = path === 'settings/preview' ? 1 : Number(data.revision) + 1;
+            const state = path === 'settings/preview' ? 'preview' : data.action === 'resume' ? 'running' : 'confirmed';
+            return {
+                operationId, policyRev: scope.policyRev, revision, state,
+                previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: scope.expiresAt, batch: 0,
+                machines: current.seats.map(({ sitting }, index) => ({
+                    target: sitting, requested: { 'screen.fps': 10 }, source: { 'screen.fps': 'event' }, actual: { 'screen.fps': 15 },
+                    denied: [], restart: index === 0 ? ['screen'] : [], lastVerified: {}, state: index === 0 ? 'verified' : 'pending', batch: 0,
+                })),
+            };
+        });
+        await repo.indexes();
+        const act = async (body: Record<string, unknown>) => repo.run(domainId, eventId, 4, {
+            reason: '分批继续', version: (await repo.read(domainId, eventId, 4)).version, ...body,
+        });
+        const preview = await act({ action: 'preview', layer: { scope: 'event', values: { 'screen.fps': 10 } } });
+        await assert.rejects(act({ action: 'confirm', operationId: preview.operationId, revision: 1, confirmRestart: false }));
+        await act({ action: 'confirm', operationId: preview.operationId, revision: 1, confirmRestart: true });
+        const resumed = await act({ action: 'resume', operationId: preview.operationId, revision: 2, confirmRestart: false });
+        assert.equal(resumed.state, 'running');
+        assert.equal(calls.at(-1)?.path, 'settings/control');
+        assert.equal(calls.at(-1)?.data.action, 'resume');
+        assert.equal(calls.at(-1)?.data.confirmRestart, false);
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
 it('versions only the self-check whose input changed', () => {
     const steps = preflightSteps();
     const same = preflightSources(steps);

@@ -1,5 +1,6 @@
 import {
   computeExtendedDeadline,
+  contestSupportsExamAnswerControl,
   validateReducedDeadline,
   type ExamControlAction,
   type TeachType,
@@ -83,8 +84,10 @@ export interface StudentAnswerControlPanelProps {
   surface: 'workbench' | 'vigil';
   contestId: string;
   contestType: TeachType | null;
+  contestRule?: string | null;
   contestTitle?: string | null;
   contestDomainId?: string | null;
+  contestEndAt?: Date | string | null;
   participationMode?: 'individual' | 'team' | null;
   setPublication?: 'draft' | 'published' | null;
   actorUid?: number | null;
@@ -200,10 +203,12 @@ export function StudentAnswerControlPanel({
   surface,
   contestId,
   contestType,
+  contestRule,
   contestTitle,
   contestDomainId,
+  contestEndAt,
   participationMode = null,
-  setPublication = null,
+  setPublication,
   actorUid = null,
   student,
   canManageExamAnswers,
@@ -260,11 +265,24 @@ export function StudentAnswerControlPanel({
 
   const requestSeqRef = useRef(0);
   const commandSeqRef = useRef(0);
-  const supported = (
-    contestType !== null
-    && contestType !== 'practice'
-    && participationMode !== 'team'
-    && setPublication !== 'draft'
+  const hasExplicitSetPublication = setPublication !== undefined;
+  const resolvedRule = contestRule !== undefined ? contestRule : contestType;
+  const supported = contestType !== null && (
+    surface === 'vigil' && !hasExplicitSetPublication && contestRule === undefined && contestEndAt === undefined
+      ? contestSupportsExamAnswerControl({
+          type: contestType,
+          rule: 'exam',
+          participationMode,
+          endAt: new Date(0),
+          setPublication: null,
+        })
+      : contestSupportsExamAnswerControl({
+          type: contestType,
+          rule: resolvedRule,
+          participationMode,
+          endAt: contestEndAt === undefined ? new Date(0) : contestEndAt,
+          setPublication: setPublication ?? null,
+        })
   );
   const effectiveSessionBlocked = sessionChanged || sessionMismatchBlocked;
   const actionsDisabled = submitting || !canManageExamAnswers || permissionRevoked || effectiveSessionBlocked || !supported;

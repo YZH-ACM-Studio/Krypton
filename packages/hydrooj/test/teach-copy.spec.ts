@@ -1367,7 +1367,22 @@ describe('teach copy', () => {
             dag: [{ _id: 1, title: '阶段', requireNids: [], pids: [] }],
         });
         const targetId = putTraining({ owner: COPIER, title: '新练习', dag: [{ _id: 1, title: '空阶段', requireNids: [], pids: [] }] });
-        const response = await callRoute('teach_provenance', practiceOwner, {
+        const deniedNonAdmin = await rejectionOf(() => callRoute('teach_provenance', practiceOwner, {
+            method: 'post',
+            type: 'practice',
+            id: targetId.toHexString(),
+            body: { sourceType: 'practice', sourceId: sourceId.toHexString() },
+        }));
+        expect(errorName(deniedNonAdmin)).to.equal('NotFoundError');
+        expect(writes.length).to.equal(0);
+
+        const practiceAdmin = teacher(
+            COPIER,
+            [PERM.PERM_CREATE_TRAINING, PERM.PERM_EDIT_TRAINING_SELF, PERM.PERM_CREATE_PROBLEM, PERM.PERM_VIEW_PROBLEM_BANK],
+            [PRIV.PRIV_USER_PROFILE, PRIV.PRIV_EDIT_SYSTEM],
+            true,
+        );
+        const response = await callRoute('teach_provenance', practiceAdmin, {
             method: 'post',
             type: 'practice',
             id: targetId.toHexString(),
@@ -1456,12 +1471,21 @@ describe('teach copy', () => {
         }));
         expect(errorName(badChapterText)).to.equal('ValidationError');
 
-        const practicePage = expectNewPage(await callRoute('teach_new', practiceOnly, {
+        const deniedPracticePage = expectNewPage(await callRoute('teach_new', practiceOnly, {
             method: 'get',
             query: { type: 'practice' },
         }));
-        expect(practicePage.initialType).to.equal('practice');
-        expect(practicePage.fromCourse).to.equal(null);
+        expect(deniedPracticePage.initialType).to.equal(null);
+        expect(deniedPracticePage.fromCourse).to.equal(null);
+        expectCreate(deniedPracticePage.canCreate, { practice: false, homework: false, exam: false, acm: false, oi: false });
+
+        const adminPracticePage = expectNewPage(await callRoute('teach_new', systemEditor, {
+            method: 'get',
+            query: { type: 'practice' },
+        }));
+        expect(adminPracticePage.initialType).to.equal('practice');
+        expect(adminPracticePage.fromCourse).to.equal(null);
+        expectCreate(adminPracticePage.canCreate, { practice: true, homework: true, exam: true, acm: true, oi: true });
         const omitted = expectNewPage(await callRoute('teach_new', homeworkCreator, {
             method: 'get',
             query: { fromCourse: COURSE_ID, chapter: '2' },
@@ -1507,7 +1531,7 @@ describe('teach copy', () => {
         expect(writes.length).to.equal(0);
     });
 
-    it('returns course practice fields for the selected chapter', async () => {
+    it('returns course practice fields for the selected chapter and denies non-admin practice creation', async () => {
         const courseId = putCourse({
             owner: PRACTICE_ONLY,
             title: '线性代数',
@@ -1517,7 +1541,15 @@ describe('teach copy', () => {
                 { _id: 3, title: '矩阵', requireNids: [], pids: [], problemSetId: new ObjectId() },
             ],
         });
-        const chapterTwo = expectNewPage(await callRoute('teach_new', practiceOnly, {
+        const deniedNonAdmin = expectNewPage(await callRoute('teach_new', practiceOnly, {
+            method: 'get',
+            query: { type: 'practice', fromCourse: courseId.toHexString(), chapter: '2' },
+        }));
+        expect(deniedNonAdmin.initialType).to.equal(null);
+        expect(deniedNonAdmin.fromCourse).to.equal(null);
+        expectCreate(deniedNonAdmin.canCreate, { practice: false, homework: false, exam: false, acm: false, oi: false });
+
+        const chapterTwo = expectNewPage(await callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: courseId.toHexString(), chapter: '2' },
         }));
@@ -1530,7 +1562,7 @@ describe('teach copy', () => {
             chapterTitle: '行列式',
             chapterHasProblemSet: false,
         });
-        const chapterThree = expectNewPage(await callRoute('teach_new', practiceOnly, {
+        const chapterThree = expectNewPage(await callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: courseId.toHexString(), chapter: '3' },
         }));
@@ -1545,18 +1577,25 @@ describe('teach copy', () => {
         expectAuthoritative();
     });
 
-    it('returns a practice link for each way of managing the course', async () => {
+    it('returns a course link for each way of managing the course and restricts practice to PRIV_EDIT_SYSTEM', async () => {
         const owned = putCourse({
             owner: OWNER,
             title: '公共课',
-            maintainer: [PRACTICE_ONLY],
+            maintainer: [COPIER, PRACTICE_ONLY],
             dag: [{ _id: 2, title: '维护章节', requireNids: [], pids: [] }],
         });
-        const maintained = expectNewPage(await callRoute('teach_new', practiceOnly, {
+        const practiceMaintainerDenied = expectNewPage(await callRoute('teach_new', practiceOnly, {
             method: 'get',
             query: { type: 'practice', fromCourse: owned.toHexString(), chapter: '2' },
         }));
-        expect(maintained.fromCourse).to.deep.equal({
+        expect(practiceMaintainerDenied.initialType).to.equal(null);
+        expect(practiceMaintainerDenied.fromCourse).to.equal(null);
+
+        const maintainedHomework = expectNewPage(await callRoute('teach_new', homeworkCreator, {
+            method: 'get',
+            query: { type: 'homework', fromCourse: owned.toHexString(), chapter: '2' },
+        }));
+        expect(maintainedHomework.fromCourse).to.deep.equal({
             courseId: owned.toHexString(),
             chapterId: 2,
             courseTitle: '公共课',
@@ -1569,9 +1608,21 @@ describe('teach copy', () => {
             title: '教研课',
             dag: [{ _id: 2, title: '权限章节', requireNids: [], pids: [] }],
         });
-        const byPerm = expectNewPage(await callRoute('teach_new', courseEditor, {
+        const practicePermDenied = expectNewPage(await callRoute('teach_new', courseEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: edited.toHexString(), chapter: '2' },
+        }));
+        expect(practicePermDenied.initialType).to.equal(null);
+        expect(practicePermDenied.fromCourse).to.equal(null);
+
+        const homeworkCourseEditor = teacher(
+            COURSE_EDITOR,
+            [PERM.PERM_CREATE_HOMEWORK, PERM.PERM_EDIT_COURSE],
+            [PRIV.PRIV_USER_PROFILE],
+        );
+        const byPerm = expectNewPage(await callRoute('teach_new', homeworkCourseEditor, {
+            method: 'get',
+            query: { type: 'homework', fromCourse: edited.toHexString(), chapter: '2' },
         }));
         expect(byPerm.fromCourse).to.deep.equal({
             courseId: edited.toHexString(),
@@ -1606,11 +1657,14 @@ describe('teach copy', () => {
             title: '别人的课',
             dag: [{ _id: 2, title: '第二章', requireNids: [], pids: [] }],
         });
-        const practiceDenied = await rejectionOf(() => callRoute('teach_new', practiceOnly, {
+        const practiceDenied = expectNewPage(await callRoute('teach_new', practiceOnly, {
             method: 'get',
             query: { type: 'practice', fromCourse: courseId.toHexString(), chapter: '2' },
         }));
-        expect(errorName(practiceDenied)).to.equal('ValidationError');
+        expect(practiceDenied.initialType).to.equal(null);
+        expect(practiceDenied.fromCourse).to.equal(null);
+        expectCreate(practiceDenied.canCreate, { practice: false, homework: false, exam: false, acm: false, oi: false });
+
         const homeworkDenied = await rejectionOf(() => callRoute('teach_new', homeworkCreator, {
             method: 'get',
             query: { type: 'homework', fromCourse: courseId.toHexString(), chapter: '2' },
@@ -1620,7 +1674,7 @@ describe('teach copy', () => {
     });
 
     it('rejects a course link when the course or chapter cannot be used', async () => {
-        const practiceMissing = await rejectionOf(() => callRoute('teach_new', practiceOnly, {
+        const practiceMissing = await rejectionOf(() => callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: COURSE_ID, chapter: '2' },
         }));
@@ -1632,12 +1686,12 @@ describe('teach copy', () => {
         expect(errorName(homeworkMissing)).to.equal('ValidationError');
 
         const practiceSet = putTraining({
-            owner: PRACTICE_ONLY,
+            owner: SYSTEM_EDITOR,
             kind: 'problem_set',
             title: '练习题集',
             dag: [{ _id: 2, title: '阶段', requireNids: [], pids: [] }],
         });
-        const practiceKind = await rejectionOf(() => callRoute('teach_new', practiceOnly, {
+        const practiceKind = await rejectionOf(() => callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: practiceSet.toHexString(), chapter: '2' },
         }));
@@ -1655,10 +1709,10 @@ describe('teach copy', () => {
         expect(errorName(homeworkKind)).to.equal('ValidationError');
 
         const practiceCourse = putCourse({
-            owner: PRACTICE_ONLY,
+            owner: SYSTEM_EDITOR,
             dag: [{ _id: 1, title: '只有第一章', requireNids: [], pids: [] }],
         });
-        const practiceChapter = await rejectionOf(() => callRoute('teach_new', practiceOnly, {
+        const practiceChapter = await rejectionOf(() => callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: practiceCourse.toHexString(), chapter: '2' },
         }));
@@ -1673,12 +1727,12 @@ describe('teach copy', () => {
         }));
         expect(errorName(homeworkChapter)).to.equal('ValidationError');
 
-        const badPracticeId = await rejectionOf(() => callRoute('teach_new', practiceOnly, {
+        const badPracticeId = await rejectionOf(() => callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: 'not-a-course', chapter: '2' },
         }));
         expect(errorName(badPracticeId)).to.equal('ValidationError');
-        const badPracticeChapter = await rejectionOf(() => callRoute('teach_new', practiceOnly, {
+        const badPracticeChapter = await rejectionOf(() => callRoute('teach_new', systemEditor, {
             method: 'get',
             query: { type: 'practice', fromCourse: COURSE_ID, chapter: 'abc' },
         }));

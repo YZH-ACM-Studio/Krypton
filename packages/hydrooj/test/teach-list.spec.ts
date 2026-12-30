@@ -1255,23 +1255,33 @@ describe('teach list', () => {
         const ownRows = sharedOf(own);
         expect(ownRows.map((row) => row.id)).to.deep.equal([
             homeworkShared.docId.toHexString(),
-            acmShared.docId.toHexString(),
-            practiceShared.docId.toHexString(),
         ]);
         expect(ownRows.some((row) => row.id === practiceA.docId.toHexString())).to.equal(false);
         expect(ownRows.some((row) => row.id === practiceHidden.docId.toHexString())).to.equal(false);
+        expect(ownRows.some((row) => row.id === acmShared.docId.toHexString())).to.equal(false);
+        expect(ownRows.some((row) => row.id === practiceShared.docId.toHexString())).to.equal(false);
         const sharedHomework = rowById(ownRows, homeworkShared);
         expect(sharedHomework.ownerUid).to.equal(8);
         expect(sharedHomework.ownerName).to.equal('周老师');
         expect(sharedHomework.sharedAt).to.equal(new Date('2026-10-01T00:00:00.000Z').toISOString());
         expect(sharedHomework.rule).to.equal('homework');
-        expectDescending(ownRows);
+        expect(own.canCreate).to.deep.equal({ practice: false, homework: true, exam: true, acm: false, oi: false });
 
-        const trainingOnly = payloadOf(await callList(user4, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }));
-        const trainingRows = sharedOf(trainingOnly);
-        expect(typesOf(trainingRows).every((type) => type === 'practice')).to.equal(true);
-        expect(trainingRows.map((row) => row.id)).to.deep.equal([practiceA.docId.toHexString(), practiceShared.docId.toHexString()]);
-        expect(trainingOnly.canCreate).to.deep.equal({ practice: false, homework: false, exam: false, acm: false, oi: false });
+        await expectNamedError(() => callList(user4, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }), PermissionError);
+
+        const trainingEditor = payloadOf(await callList(user6, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }));
+        expect(sharedOf(trainingEditor)).to.deep.equal([]);
+        expect(trainingEditor.canCreate).to.deep.equal({ practice: false, homework: false, exam: false, acm: false, oi: false });
+
+        const adminShared = payloadOf(await callList(user2, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }));
+        const adminSharedRows = sharedOf(adminShared);
+        expect(adminSharedRows.map((row) => row.id)).to.deep.equal([
+            practiceA.docId.toHexString(),
+            homeworkShared.docId.toHexString(),
+            acmShared.docId.toHexString(),
+            practiceShared.docId.toHexString(),
+        ]);
+        expect(adminShared.canCreate).to.deep.equal({ practice: true, homework: true, exam: true, acm: true, oi: true });
     });
 
     it('rejects scope=all for a teacher who can only create contests', async () => {
@@ -1415,12 +1425,17 @@ describe('teach list', () => {
     });
 
     it('does not list shared contests or practices owned by the caller', async () => {
-        const owner = teacher(8, creators, [LOGIN]);
-        const body = payloadOf(await callList(owner, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }));
+        const nonAdminOwner = teacher(8, creators, [LOGIN]);
+        const nonAdminBody = payloadOf(await callList(nonAdminOwner, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }));
+        expectCounts(nonAdminBody, { practice: 0, homework: 0, exam: 0, contest: 0 });
+        expect(sharedOf(nonAdminBody)).to.deep.equal([]);
+
+        const adminOwner = teacher(8, [], [LOGIN, PRIV.PRIV_EDIT_SYSTEM]);
+        const body = payloadOf(await callList(adminOwner, { scope: 'shared', type: 'all', status: 'all', q: '', page: '1' }));
         expectCounts(body, { practice: 1, homework: 0, exam: 0, contest: 0 });
         const rows = sharedOf(body);
         expect(rows.map((row) => row.id)).to.deep.equal([practiceA.docId.toHexString()]);
-        expect(rows.every((row) => row.ownerUid !== owner._id)).to.equal(true);
+        expect(rows.every((row) => row.ownerUid !== adminOwner._id)).to.equal(true);
     });
 
     it('filters contests into upcoming, running, and ended windows', async () => {

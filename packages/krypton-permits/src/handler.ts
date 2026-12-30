@@ -50,8 +50,6 @@ import {
     PRIV,
     PrivilegeError,
     ProblemModel,
-    TrainingModel,
-    TrainingNotFoundError,
     Types,
     UserFacingError,
     UserModel,
@@ -374,7 +372,10 @@ async function hideAssignRestrictedContest(domainId: string, tdoc: any, actor: a
 }
 
 async function loadPermitProblem(domainId: string, pid: number, user: any) {
-    await ProblemModel.refreshProblemAcl(user, domainId);
+    await ProblemModel.refreshProblemAcl(user, domainId, {
+        includeManagedContainers: false,
+        preserveLoadedManagedContainers: true,
+    });
     const pdoc = await ProblemModel.get(domainId, pid);
     if (!pdoc) throw problemNotFound();
     return pdoc;
@@ -1016,7 +1017,10 @@ class ProblemContributionBulkHandler extends Handler {
         if (isVirtualAccount(target)) {
             throw new ValidationError('uid', null, localizedErrorText`不能给虚拟账号分配协作或验题任务`);
         }
-        await ProblemModel.refreshProblemAcl(this.user, domainId);
+        await ProblemModel.refreshProblemAcl(this.user, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         ProblemModel.assertProblemAclDomain(this.user, domainId);
 
         const fetchedPreflight = await DocumentModel.getMulti(
@@ -1557,6 +1561,25 @@ class ContestVerifierRemoveHandler extends Handler {
                 throw new PermissionError(localizedErrorText`无权移除该验题人`);
             }
             const verifiers = (tdoc.verifiers || []).filter((u) => u !== uid);
+            const teachCollab = globalThis.Hydro?.model?.teachCollaborator;
+            if (typeof teachCollab?.getForUser === 'function' && typeof teachCollab?.upsertCollaborator === 'function') {
+                const existingCollab = await teachCollab.getForUser(domainId, 30, tid, uid);
+                if (existingCollab?.syncProblemVerify === true) {
+                    await teachCollab.upsertCollaborator({
+                        domainId,
+                        docType: 30,
+                        docId: tid,
+                        uid,
+                        capabilities: existingCollab.capabilities,
+                        preset: existingCollab.preset,
+                        syncProblemVerify: false,
+                        source: existingCollab.source,
+                        note: existingCollab.note,
+                        actorUid: this.user._id,
+                        expectedRevision: existingCollab.revision,
+                    });
+                }
+            }
             await permitsModel.revokeContestUser(domainId, tid, uid, {
                 requestId: mutationId,
                 actor: this.user._id,
@@ -1616,18 +1639,91 @@ class MyVerifyInboxHandler extends Handler {
             ProblemModel.getListViewableAuthorized(domainId, pids, this.user, ProblemModel.PROJECTION_LIST, false, true),
             UserModel.getList(domainId, granterUids),
         ]);
-        // Group contest-tagged permits separately
-        const contestIds = Array.from(new Set(rows.map((r) => r.viaContest?.toHexString()).filter(Boolean) as string[]));
-        const tdict: Record<string, any> = {};
-        for (const tidHex of contestIds) {
-            try {
-                const t = await ContestModel.get(domainId, new ObjectId(tidHex));
-                if (t) tdict[tidHex] = { _id: t._id, title: t.title };
-            } catch (error) {
-                if (!(error instanceof ContestNotFoundError) && (!(error instanceof Error) || error.name !== 'ContestNotFoundError')) throw error;
-                logger.error('Permit inbox contest lookup failed domain=%s tid=%s error=%o', domainId, tidHex, error);
+        // Batch contest & training metadata lookups for both viaContest permits and teachCollaborations
+        const viaContestByHex = new Map<string, ObjectId>();
+        for (const row of rows) {
+            const raw = row.viaContest as ObjectId | string | null | undefined;
+            if (!raw) continue;
+            const hex = typeof (raw as any).toHexString === 'function' ? (raw as ObjectId).toHexString() : String(raw);
+            if (!hex || viaContestByHex.has(hex)) continue;
+            viaContestByHex.set(hex, raw instanceof ObjectId ? raw : new ObjectId(hex));
+        }
+        const knownContestCollabHexes = new Set<string>();
+        const knownTrainingCollabHexes = new Set<string>();
+        const contestLookupByHex = new Map<string, ObjectId>();
+        const trainingLookupByHex = new Map<string, ObjectId>();
+        for (const row of teachCollabRows) {
+            const hex = row.docId.toHexString();
+            if (row.docType === 40) {
+                knownTrainingCollabHexes.add(hex);
+                trainingLookupByHex.set(hex, row.docId);
+            } else {
+                knownContestCollabHexes.add(hex);
+                contestLookupByHex.set(hex, row.docId);
             }
         }
+        for (const [hex, id] of viaContestByHex) {
+            if (!knownTrainingCollabHexes.has(hex)) contestLookupByHex.set(hex, id);
+            if (!knownContestCollabHexes.has(hex)) trainingLookupByHex.set(hex, id);
+        }
+
+        const [contestDocs, trainingDocs] = await Promise.all([
+            contestLookupByHex.size
+                ? DocumentModel.getMulti(
+                      domainId,
+                      DocumentModel.TYPE_CONTEST,
+                      { docId: { $in: [...contestLookupByHex.values()] } },
+                      ['docId', 'title', 'rule', 'beginAt', 'endAt'] as any,
+                  ).toArray()
+                : Promise.resolve([] as any[]),
+            trainingLookupByHex.size
+                ? DocumentModel.getMulti(
+                      domainId,
+                      DocumentModel.TYPE_TRAINING,
+                      { docId: { $in: [...trainingLookupByHex.values()] } },
+                      ['docId', 'title', 'kind'] as any,
+                  ).toArray()
+                : Promise.resolve([] as any[]),
+        ]);
+
+        const contestByHex = new Map<string, any>();
+        for (const doc of contestDocs) {
+            const hex = doc?.docId?.toHexString?.() || (doc?.docId ? String(doc.docId) : '');
+            if (hex) contestByHex.set(hex, doc);
+        }
+        const trainingByHex = new Map<string, any>();
+        for (const doc of trainingDocs) {
+            const hex = doc?.docId?.toHexString?.() || (doc?.docId ? String(doc.docId) : '');
+            if (!hex) continue;
+            const kind = doc.kind;
+            if (kind !== undefined && kind !== null && kind !== 'training' && kind !== 'problem_set' && kind !== 'course') continue;
+            trainingByHex.set(hex, doc);
+        }
+
+        const tdict: Record<string, any> = {};
+        for (const tidHex of viaContestByHex.keys()) {
+            const contestDoc = contestByHex.get(tidHex);
+            if (contestDoc) {
+                tdict[tidHex] = {
+                    _id: contestDoc.docId,
+                    title: contestDoc.title,
+                    containerType: 'contest',
+                    url: `/contest/${tidHex}`,
+                };
+                continue;
+            }
+            const trainingDoc = trainingByHex.get(tidHex);
+            if (trainingDoc) {
+                const isCourse = trainingDoc.kind === 'course';
+                tdict[tidHex] = {
+                    _id: trainingDoc.docId,
+                    title: trainingDoc.title,
+                    containerType: 'practice',
+                    url: isCourse ? `/course/${tidHex}` : `/teach/practice/${tidHex}`,
+                };
+            }
+        }
+
         const now = new Date();
         const teachCollaborations: Array<{
             _id: string;
@@ -1650,71 +1746,57 @@ class MyVerifyInboxHandler extends Handler {
         for (const row of teachCollabRows) {
             const docIdHex = row.docId.toHexString();
             if (row.docType === 40) {
-                try {
-                    const tr = await TrainingModel.get(domainId, row.docId);
-                    if (!tr) continue;
-                    teachCollaborations.push({
-                        _id: row._id.toHexString(),
-                        docType: 40,
-                        docId: docIdHex,
-                        teachType: 'practice',
-                        title: tr.title || '未命名练习',
-                        status: teachStatusOf({ type: 'practice' }, now),
-                        preset: row.preset,
-                        capabilities: [...row.capabilities],
-                        syncProblemVerify: row.syncProblemVerify === true,
-                        source: row.source,
-                        note: row.note || '',
-                        revision: row.revision,
-                        grantedBy: row.grantedBy,
-                        grantedAt: row.grantedAt instanceof Date ? row.grantedAt.toISOString() : String(row.grantedAt),
-                        workbenchUrl: `/teach/practice/${docIdHex}`,
-                        canSelfRevoke: true,
-                    });
-                } catch (error) {
-                    if (!(error instanceof TrainingNotFoundError) && (!(error instanceof Error) || error.name !== 'TrainingNotFoundError')) {
-                        throw error;
-                    }
-                    logger.error('Permit inbox practice lookup failed domain=%s tid=%s error=%o', domainId, docIdHex, error);
-                }
+                const tr = trainingByHex.get(docIdHex);
+                if (!tr) continue;
+                teachCollaborations.push({
+                    _id: row._id.toHexString(),
+                    docType: 40,
+                    docId: docIdHex,
+                    teachType: 'practice',
+                    title: tr.title || '未命名练习',
+                    status: teachStatusOf({ type: 'practice' }, now),
+                    preset: row.preset,
+                    capabilities: [...row.capabilities],
+                    syncProblemVerify: row.syncProblemVerify === true,
+                    source: row.source,
+                    note: row.note || '',
+                    revision: row.revision,
+                    grantedBy: row.grantedBy,
+                    grantedAt: row.grantedAt instanceof Date ? row.grantedAt.toISOString() : String(row.grantedAt),
+                    workbenchUrl: `/teach/practice/${docIdHex}`,
+                    canSelfRevoke: true,
+                });
             } else {
+                const c = contestByHex.get(docIdHex);
+                if (!c) continue;
+                let teachType: TeachType = 'oi';
                 try {
-                    const c = await ContestModel.get(domainId, row.docId);
-                    if (!c) continue;
-                    let teachType: TeachType = 'oi';
-                    try {
-                        teachType = teachTypeOfContestRule(c.rule);
-                    } catch {
-                        teachType = c.rule === 'homework' ? 'homework' : 'oi';
-                    }
-                    const status =
-                        c.beginAt instanceof Date && c.endAt instanceof Date
-                            ? teachStatusOf({ type: teachType, beginAt: c.beginAt, endAt: c.endAt }, now)
-                            : 'upcoming';
-                    teachCollaborations.push({
-                        _id: row._id.toHexString(),
-                        docType: 30,
-                        docId: docIdHex,
-                        teachType,
-                        title: c.title || '未命名题目集',
-                        status,
-                        preset: row.preset,
-                        capabilities: [...row.capabilities],
-                        syncProblemVerify: row.syncProblemVerify === true,
-                        source: row.source,
-                        note: row.note || '',
-                        revision: row.revision,
-                        grantedBy: row.grantedBy,
-                        grantedAt: row.grantedAt instanceof Date ? row.grantedAt.toISOString() : String(row.grantedAt),
-                        workbenchUrl: `/teach/${teachType}/${docIdHex}`,
-                        canSelfRevoke: true,
-                    });
-                } catch (error) {
-                    if (!(error instanceof ContestNotFoundError) && (!(error instanceof Error) || error.name !== 'ContestNotFoundError')) {
-                        throw error;
-                    }
-                    logger.error('Permit inbox contest lookup failed domain=%s tid=%s error=%o', domainId, docIdHex, error);
+                    teachType = teachTypeOfContestRule(c.rule);
+                } catch {
+                    teachType = c.rule === 'homework' ? 'homework' : 'oi';
                 }
+                const status =
+                    c.beginAt instanceof Date && c.endAt instanceof Date
+                        ? teachStatusOf({ type: teachType, beginAt: c.beginAt, endAt: c.endAt }, now)
+                        : 'upcoming';
+                teachCollaborations.push({
+                    _id: row._id.toHexString(),
+                    docType: 30,
+                    docId: docIdHex,
+                    teachType,
+                    title: c.title || '未命名题目集',
+                    status,
+                    preset: row.preset,
+                    capabilities: [...row.capabilities],
+                    syncProblemVerify: row.syncProblemVerify === true,
+                    source: row.source,
+                    note: row.note || '',
+                    revision: row.revision,
+                    grantedBy: row.grantedBy,
+                    grantedAt: row.grantedAt instanceof Date ? row.grantedAt.toISOString() : String(row.grantedAt),
+                    workbenchUrl: `/teach/${teachType}/${docIdHex}`,
+                    canSelfRevoke: true,
+                });
             }
         }
         this.response.template = 'my_verify_inbox.html';

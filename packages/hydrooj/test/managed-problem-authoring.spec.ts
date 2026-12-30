@@ -481,6 +481,29 @@ describe('P2.14 managed generic patch guard', () => {
         expect(metadataGuard.capability).to.equal('metadata');
         expect(metadataGuard.immutableFields).to.deep.equal([]);
 
+        const coupledGuard = managedProblemPatchCapability(
+            draft,
+            {
+                title: '待审核 · 新标题',
+                managedAuthoring: { ...suggested, workingTitle: '新标题' },
+                knowledgeNodeIds: [...suggested.selectedMindmapNodeIds],
+            },
+            {},
+        );
+        expect(coupledGuard.capability).to.equal('metadata');
+        expect(coupledGuard.immutableFields).to.deep.equal([]);
+
+        const mismatchedGuard = managedProblemPatchCapability(
+            draft,
+            {
+                title: '待审核 · 新标题',
+                managedAuthoring: { ...suggested, workingTitle: '新标题' },
+                knowledgeNodeIds: [new ObjectId('64b000000000000000000099')],
+            },
+            {},
+        );
+        expect(mismatchedGuard.immutableFields).to.include('knowledgeNodeIds');
+
         const confirmed = {
             ...draft,
             managedAuthoring: { ...draft.managedAuthoring, metadataStatus: 'confirmed' },
@@ -674,6 +697,7 @@ describe('P2.14 managed problem mindmap tags', () => {
 
         expect(await authoring.canonicalizeManagedDraftMindmapPatch(current as any, patch)).to.deep.equal([leaf.toHexString()]);
         expect(patch.managedAuthoring.selectedMindmapNodeIds[0]).to.be.instanceOf(ObjectId);
+        expect(patch.knowledgeNodeIds.map(String)).to.deep.equal([leaf.toHexString()]);
 
         mindmapDocs = mindmapDocs.filter((node) => !node._id.equals(leaf));
         await expectReject(authoring.canonicalizeManagedDraftMindmapPatch(current as any, patch), TestMetadataConflictError);
@@ -1171,6 +1195,7 @@ describe('P2.14 managed problem training placement', () => {
         });
         expect(prepared.workingTitle).to.equal('线段树练习');
         expect(prepared.tags).to.deep.equal(['PAT乙级', '2026春', '数据结构', '线段树']);
+        expect(Object.hasOwn(prepared, 'knowledgeMapId')).to.equal(false);
     });
 
     it('rejects new use of a disabled template while allowing an existing draft to publish', async () => {
@@ -1312,6 +1337,7 @@ describe('P2.14 managed problem training placement', () => {
         const prepared = await authoring.prepareManagedProblemPublication('system', pdoc);
         expect(prepared.tags).to.deep.equal(['PAT乙级', '2026春', '数据结构', '线段树']);
         expect(prepared.pendingTrainingPlacement).to.deep.equal({ trainingId, chapterId: 1 });
+        expect(Object.hasOwn(prepared, 'knowledgeMapId')).to.equal(false);
 
         trainingDocs[0].dag[0].pids.push(101);
         await expectReject(authoring.prepareManagedProblemPublication('system', pdoc), TestMetadataConflictError);
@@ -1319,5 +1345,60 @@ describe('P2.14 managed problem training placement', () => {
         trainingDocs[0].dag[0].pids = [];
         trainingDocs[0].dag.push({ _id: 2, title: '历史章节', requireNids: [], pids: ['101'] });
         await expectReject(authoring.prepareManagedProblemPublication('system', pdoc), TestMetadataConflictError);
+    });
+
+    it('keeps top-level knowledgeNodeIds mirrored with selectedMindmapNodeIds across canonicalizeStructuredKnowledgePatch and resolveProblemKnowledgeNodeIds', async () => {
+        const { canonicalizeStructuredKnowledgePatch } = require('../src/model/structured-problem-metadata') as typeof import('../src/model/structured-problem-metadata');
+        const { resolveProblemKnowledgeNodeIds } = require('../src/lib/problem-tag-canonical') as typeof import('../src/lib/problem-tag-canonical');
+
+        const topic = new ObjectId('64b000000000000000000012');
+        const leafA = new ObjectId('64b000000000000000000013');
+        const leafB = new ObjectId('64b000000000000000000014');
+        mindmapDocs = [
+            { _id: defaultRootId, mapId: primaryMapId, parentId: null, topic: '算法知识图谱', tags: [], order: 0, createdAt: stamp, updatedAt: stamp },
+            { _id: topic, mapId: primaryMapId, parentId: defaultRootId, topic: '数据结构', tags: ['数据结构'], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: leafA, mapId: primaryMapId, parentId: topic, topic: '线段树', tags: ['线段树'], order: 1, createdAt: stamp, updatedAt: stamp },
+            { _id: leafB, mapId: primaryMapId, parentId: topic, topic: '树状数组', tags: ['树状数组'], order: 2, createdAt: stamp, updatedAt: stamp },
+        ];
+        const current = {
+            problemKind: 'programming' as const,
+            authoringMode: 'managed' as const,
+            hidden: true,
+            tag: ['PAT乙级', '数据结构', '线段树'],
+            knowledgeNodeIds: [leafA],
+            managedAuthoring: {
+                workingTitle: '旧标题',
+                selectedMindmapNodeIds: [leafA],
+                metadataStatus: 'draft' as const,
+            },
+        };
+        const $set: any = {
+            title: '待审核 · 新标题',
+            managedAuthoring: {
+                workingTitle: '新标题',
+                selectedMindmapNodeIds: [leafB.toHexString()],
+                metadataStatus: 'draft' as const,
+            },
+        };
+        await authoring.canonicalizeManagedDraftMindmapPatch(current as any, $set);
+        const guard = managedProblemPatchCapability(current as any, $set, {});
+        expect(guard.capability).to.equal('metadata');
+        expect(guard.immutableFields).to.deep.equal([]);
+
+        await canonicalizeStructuredKnowledgePatch(current as any, $set, {}, { domainId: 'system', pid: 101, actor: 2, operation: 'metadata-edit' }, 'request');
+        const updated = { ...current, ...$set };
+        expect(resolveProblemKnowledgeNodeIds(updated)).to.deep.equal([leafB.toHexString()]);
+
+        // Uncoupled knowledgeNodeIds without matching managedAuthoring is still rejected
+        await expectReject(
+            canonicalizeStructuredKnowledgePatch(
+                current as any,
+                { knowledgeNodeIds: [leafB] },
+                {},
+                { domainId: 'system', pid: 101, actor: 2, operation: 'metadata-edit' },
+                'request',
+            ),
+            TestValidationError,
+        );
     });
 });

@@ -64,6 +64,38 @@ const ProblemSchema = Schema.object({
     ),
 });
 
+async function resolveSafeTestcasePath(baseDir: string, rawName: unknown, field: string): Promise<string> {
+    if (
+        typeof rawName !== 'string' ||
+        !rawName ||
+        rawName === '.' ||
+        rawName === '..' ||
+        rawName.includes('/') ||
+        rawName.includes('\\') ||
+        rawName.includes('\0') ||
+        path.isAbsolute(rawName) ||
+        /^[A-Za-z]:/.test(rawName) ||
+        path.basename(rawName) !== rawName
+    ) {
+        throw new ValidationError(field);
+    }
+    const resolvedBase = path.resolve(baseDir);
+    const resolvedTarget = path.resolve(resolvedBase, rawName);
+    if (!resolvedTarget.startsWith(`${resolvedBase}${path.sep}`)) {
+        throw new ValidationError(field);
+    }
+    try {
+        const [baseStat, targetStat] = await Promise.all([fs.promises.lstat(resolvedBase), fs.promises.lstat(resolvedTarget)]);
+        if (baseStat.isSymbolicLink() || !baseStat.isDirectory() || targetStat.isSymbolicLink() || !targetStat.isFile()) {
+            throw new ValidationError(field);
+        }
+    } catch (error) {
+        if (error instanceof ValidationError) throw error;
+        throw new ValidationError(field);
+    }
+    return resolvedTarget;
+}
+
 class ImportQduojHandler extends Handler {
     async fromFile(domainId: string, zipfile: string, knowledgeMapId?: string) {
         const knowledge = await ProblemModel.resolveProgrammingKnowledgeMap(knowledgeMapId);
@@ -99,6 +131,26 @@ class ImportQduojHandler extends Handler {
                     return true;
                 };
                 if (!(await isValidPid(pdoc.display_id))) pdoc.display_id = null;
+                const testcaseBaseDir = path.join(tmp, folder, 'testcase');
+                const resolvedCases: Array<{
+                    input_name: string;
+                    output_name: string;
+                    score: number;
+                    inputPath: string;
+                    outputPath: string | null;
+                }> = [];
+                for (const tc of pdoc.test_case_score) {
+                    const inputPath = await resolveSafeTestcasePath(testcaseBaseDir, tc.input_name, 'input_name');
+                    const outputPath =
+                        tc.output_name === '-' ? null : await resolveSafeTestcasePath(testcaseBaseDir, tc.output_name, 'output_name');
+                    resolvedCases.push({
+                        input_name: tc.input_name,
+                        output_name: tc.output_name,
+                        score: tc.score,
+                        inputPath,
+                        outputPath,
+                    });
+                }
                 const pid = await ProblemModel.addTrustedProgrammingProblem(
                     domainId,
                     pdoc.display_id || '',
@@ -117,10 +169,10 @@ class ImportQduojHandler extends Handler {
                     subtasks: [],
                 };
                 const tasks = [];
-                for (const tc of pdoc.test_case_score) {
-                    tasks.push(ProblemModel.addTestdata(domainId, pid, tc.input_name, path.join(tmp, folder, 'testcase', tc.input_name)));
-                    if (tc.output_name !== '-') {
-                        tasks.push(ProblemModel.addTestdata(domainId, pid, tc.output_name, path.join(tmp, folder, 'testcase', tc.output_name)));
+                for (const tc of resolvedCases) {
+                    tasks.push(ProblemModel.addTestdata(domainId, pid, tc.input_name, tc.inputPath));
+                    if (tc.outputPath !== null) {
+                        tasks.push(ProblemModel.addTestdata(domainId, pid, tc.output_name, tc.outputPath));
                     }
                     config.subtasks.push({
                         score: tc.score,

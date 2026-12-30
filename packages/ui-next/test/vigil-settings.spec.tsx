@@ -187,3 +187,51 @@ it('requests effective values for the selected sitting and rejects a different m
   await screen.findByText(/无法确认当前机位/);
   expect(screen.queryByText('本机当前配置')).toBeNull();
 });
+
+it('disables resume with inline reason when paused rollout has failed/verifying machines or no pending machines', async () => {
+  const pausedWithFailure = {
+    operationId: 'video',
+    state: 'paused',
+    revision: 3,
+    seats: [],
+    layer: { scope: 'event', values: { jpegQuality: 60 } },
+    machines: [
+      { ...pilot.machines[0], machineId: 'pc1', state: 'failed', restart: [] },
+      { ...pilot.machines[0], machineId: 'pc2', state: 'pending', restart: [] },
+    ],
+  } satisfies VigilOperation;
+  setup({ ...view, settingsId: 'video' });
+  vi.mocked(postJson).mockResolvedValueOnce(pausedWithFailure);
+  const first = render(<VigilSettings eventId="exam" />);
+  const resumeBtn = await screen.findByRole('button', { name: '继续分批' });
+  expect(resumeBtn).toBeDisabled();
+  expect(screen.getByText(/存在失败、待核或仍在核实中的机器，不可继续分批/)).toBeInTheDocument();
+  first.unmount();
+
+  const pausedAllStaged = {
+    ...pausedWithFailure,
+    machines: [
+      { ...pilot.machines[0], machineId: 'pc1', state: 'staged', restart: [] },
+      { ...pilot.machines[0], machineId: 'pc2', state: 'verified', restart: [] },
+    ],
+  } satisfies VigilOperation;
+  setup({ ...view, settingsId: 'video' });
+  vi.mocked(postJson).mockResolvedValueOnce(pausedAllStaged);
+  const second = render(<VigilSettings eventId="exam" />);
+  const resumeBtn2 = await screen.findByRole('button', { name: '继续分批' });
+  expect(resumeBtn2).toBeDisabled();
+  expect(screen.getByText(/没有待下发|无需继续分批/)).toBeInTheDocument();
+  second.unmount();
+
+  const pausedResumable = {
+    ...pausedWithFailure,
+    machines: [
+      { ...pilot.machines[0], machineId: 'pc1', state: 'staged', restart: [] },
+      { ...pilot.machines[0], machineId: 'pc2', state: 'pending', restart: [] },
+    ],
+  } satisfies VigilOperation;
+  setup({ ...view, settingsId: 'video' });
+  vi.mocked(postJson).mockResolvedValueOnce(pausedResumable);
+  render(<VigilSettings eventId="exam" />);
+  expect(await screen.findByRole('button', { name: '继续分批' })).toBeEnabled();
+});

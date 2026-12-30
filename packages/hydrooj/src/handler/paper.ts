@@ -57,6 +57,7 @@ import { setPracticeLink, storedSetConfigOrNull } from '../lib/set-publication';
 import { captureLegacyPaper, openLegacyPaperOnEntry, startLegacyClock } from '../lib/legacy-paper-start';
 import { workspaceEdition, type WorkspaceEdition } from '../lib/issued-workspace';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
+import { resolveTeachCapabilitiesForContestDoc, type ResolvedTeachAccess } from '../lib/teach-permissions';
 import { assertSetParticipation, resolveActiveClientSessionState } from '../lib/set-participation-access';
 import {
     attachExamControlToWorkspace,
@@ -247,23 +248,72 @@ function assertPidInExamPaper(tdoc: any, tsdoc: any, pid: number) {
     }
 }
 
+async function loadPaperProblemsBatch(
+    domainId: string,
+    pids: readonly number[],
+): Promise<Map<number, any>> {
+    const uniquePids = Array.from(new Set(pids));
+    const map = new Map<number, any>();
+    if (!uniquePids.length) return map;
+    if (typeof ProblemModel.getMulti !== 'function') {
+        await Promise.all(uniquePids.map(async (pid) => {
+            const pdoc = await ProblemModel.get(domainId, pid, undefined, true);
+            if (pdoc) map.set(pid, pdoc);
+        }));
+        return map;
+    }
+    const proj = ProblemModel.PROJECTION_PUBLIC ?? ProblemModel.PROJECTION_CONTEST_DETAIL;
+    const loaded = await ProblemModel.getMulti(domainId, { docId: { $in: uniquePids } }, proj).toArray();
+    const refsByDomain = new Map<string, Set<number>>();
+    for (const pdoc of loaded) {
+        map.set(pdoc.docId, pdoc);
+        const ref = pdoc.reference;
+        if (ref && typeof ref === 'object' && typeof ref.domainId === 'string' && ref.domainId && Number.isSafeInteger(ref.pid) && ref.pid > 0) {
+            let set = refsByDomain.get(ref.domainId);
+            if (!set) {
+                set = new Set<number>();
+                refsByDomain.set(ref.domainId, set);
+            }
+            set.add(ref.pid);
+        }
+    }
+    if (refsByDomain.size) {
+        const refDocs = new Map<string, any>();
+        await Promise.all(Array.from(refsByDomain.entries()).map(async ([refDomain, refPids]) => {
+            const rows = await ProblemModel.getMulti(refDomain, { docId: { $in: Array.from(refPids) } }, proj).toArray();
+            for (const item of rows) refDocs.set(`${refDomain}:${item.docId}`, item);
+        }));
+        for (const [pid, pdoc] of map.entries()) {
+            const ref = pdoc.reference;
+            const source = ref ? refDocs.get(`${ref.domainId}:${ref.pid}`) : null;
+            if (source) {
+                map.set(pid, {
+                    ...pdoc,
+                    config: source.config,
+                    additional_file: source.additional_file ?? pdoc.additional_file,
+                });
+            }
+        }
+    }
+    return map;
+}
+
 async function loadExamPaperPoolKinds(domainId: string, tid: ObjectId, poolPids: number[]): Promise<Map<number, ProblemKind>> {
     const kinds = new Map<number, ProblemKind>();
-    await Promise.all(
-        poolPids.map(async (pid) => {
-            const pdoc = await ProblemModel.get(domainId, pid, undefined, true);
-            if (!pdoc) {
-                logger.error('Exam paper pool problem missing domain=%s tid=%s pid=%d', domainId, String(tid), pid);
-                throw new ValidationError('examPaperQuotas', null, localizedErrorText`题型数量不足，不能开始考试`);
-            }
-            try {
-                kinds.set(pid, effectiveProblemKind(pdoc));
-            } catch (error) {
-                logger.error('Exam paper pool kind missing domain=%s tid=%s pid=%d error=%o', domainId, String(tid), pid, error);
-                throw error;
-            }
-        }),
-    );
+    const loaded = await loadPaperProblemsBatch(domainId, poolPids);
+    for (const pid of poolPids) {
+        const pdoc = loaded.get(pid);
+        if (!pdoc) {
+            logger.error('Exam paper pool problem missing domain=%s tid=%s pid=%d', domainId, String(tid), pid);
+            throw new ValidationError('examPaperQuotas', null, localizedErrorText`题型数量不足，不能开始考试`);
+        }
+        try {
+            kinds.set(pid, effectiveProblemKind(pdoc));
+        } catch (error) {
+            logger.error('Exam paper pool kind missing domain=%s tid=%s pid=%d error=%o', domainId, String(tid), pid, error);
+            throw error;
+        }
+    }
     return kinds;
 }
 
@@ -627,6 +677,7 @@ class PaperBaseHandler extends Handler {
     tid: ObjectId;
     tsdoc: any;
     examPaperAdminPreview = false;
+    teachAccess?: ResolvedTeachAccess;
     /** Browser GET of a client-required paper: locked workspace, no auto-attend, no problems. */
     clientOnlyView = false;
     officialTeam: contestTeam.ContestTeamDoc | null = null;
@@ -644,13 +695,15 @@ class PaperBaseHandler extends Handler {
         this.tdoc = await contest.get(authoritativeDomainId, tid);
         if (!this.tdoc) throw new NotFoundError(localizedErrorText`Contest`);
         if (storedSetConfigOrNull(this.tdoc)) {
+            const teachAccess = await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user as any, this.tdoc);
+            this.teachAccess = teachAccess;
             const writing = this.request.method !== 'get';
             if (writing && !(this instanceof PaperSubmitCodeHandler)) {
                 throw new ValidationError('round', null, localizedErrorText`请通过题目集作答页保存或结束本轮。`);
             }
             const access = await assertSetParticipation(this, this.tdoc, writing, this.allowsClientOnlyView());
             this.clientOnlyView = access.clientOnlyView;
-            this.examPaperAdminPreview = canManageWorkspaceContainer(this.user, this.tdoc);
+            this.examPaperAdminPreview = canManageWorkspaceContainer(this.user, this.tdoc) || teachAccess.canView;
             this.tsdoc = access.status;
             if (contest.getParticipationMode(this.tdoc) === 'team' && !this.examPaperAdminPreview) {
                 this.officialTeam = await contestTeam.getTeamByMember(authoritativeDomainId, tid, this.user._id);
@@ -661,11 +714,14 @@ class PaperBaseHandler extends Handler {
         if (this.tdoc.rule !== 'exam') {
             throw new ContestNotFoundError(authoritativeDomainId, tid);
         }
-        const activeCollaborator = await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc);
+        const teachAccess = await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user as any, this.tdoc);
+        this.teachAccess = teachAccess;
+        const activeCollaborator = teachAccess.isCollaborator
+            || await isActiveTeachCollaboratorForContestDoc(authoritativeDomainId, this.user._id, this.tdoc);
         if (activeCollaborator && this.request.method !== 'get') {
             throw new ValidationError('round', null, localizedErrorText`你是本场考试的协作者，不能以正式学生身份作答本场，请使用验题通道试跑。`);
         }
-        const isAdminBypass = activeCollaborator || isExamPaperAdminPreview(this.user, this.tdoc);
+        const isAdminBypass = teachAccess.canView || activeCollaborator || isExamPaperAdminPreview(this.user, this.tdoc);
         contest.requirePublishedForStudent(this.tdoc, isAdminBypass);
         this.tsdoc = await contest.getStatus(authoritativeDomainId, tid, this.user._id);
         await decideContainerVisibility(authoritativeDomainId, this.tdoc, this.user);
@@ -765,18 +821,17 @@ class PaperBaseHandler extends Handler {
         const pdict: Record<number, any> = {};
         const configured = storedSetConfigOrNull(this.tdoc) !== null;
         const failOnMissingPaper = configured || (isExamPaperDrawEnabled(this.tdoc) && isExamPaperStarted(this.tsdoc));
-        await Promise.all(
-            paperPids.map(async (pid) => {
-                const pdoc = await ProblemModel.get(authoritativeDomainId, pid, undefined, true);
-                if (!pdoc) {
-                    if (failOnMissingPaper) {
-                        throw new ValidationError('examPaperPids', null, localizedErrorText`个人试卷缺失或损坏，不能进入`);
-                    }
-                    return;
+        const loaded = await loadPaperProblemsBatch(authoritativeDomainId, paperPids);
+        for (const pid of paperPids) {
+            const pdoc = loaded.get(pid);
+            if (!pdoc) {
+                if (failOnMissingPaper) {
+                    throw new ValidationError('examPaperPids', null, localizedErrorText`个人试卷缺失或损坏，不能进入`);
                 }
-                pdict[pid] = { ...pdoc, config: parsedProblemConfig(pdoc) };
-            }),
-        );
+                continue;
+            }
+            pdict[pid] = { ...pdoc, config: parsedProblemConfig(pdoc) };
+        }
         return pdict;
     }
 
@@ -2379,6 +2434,7 @@ class PaperLayoutHandler extends PaperBaseHandler {
                 lockedKinds: draftFacts.lockedKinds,
             },
             canAttend: false,
+            canVerify: canManage || Boolean(this.teachAccess?.canVerify),
             canUnrank: false,
             canShowScoreboard: showRanking,
             afterDeadlineOpen: afterDeadline.open,
@@ -2420,17 +2476,20 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const config = storedSetConfigOrNull(this.tdoc);
         if (!config) throw new ValidationError('setConfig');
         const now = new Date();
+        const configuredFormalEnd = this.tdoc.endAt instanceof Date && !Number.isNaN(this.tdoc.endAt.getTime())
+            ? formalSetEnd(config.settings.late, this.tdoc.endAt)
+            : null;
         const mode: SetWorkspace['mode'] = this.examPaperAdminPreview ? 'preview'
             : await boundPaperClientSession(this) ? 'client' : 'browser';
         const afterDeadline = await resolveContestAfterDeadline(domainId, this.tid, now, this.tdoc, {
             latch: mode !== 'preview',
         });
         const afterDeadlineAt = afterDeadline.latestBlockingDeadline ?? afterDeadline.bufferEndAt;
-        const studentHasActiveRound = mode !== 'preview' && !this.clientOnlyView && now >= this.tdoc.endAt
+        const studentHasActiveRound = mode !== 'preview' && !this.clientOnlyView && configuredFormalEnd !== null && now >= configuredFormalEnd
             ? await hasActiveExtendedRound(this.tdoc, this.user._id, now)
             : false;
         const postContestViewClosed = mode !== 'preview'
-            && (this.clientOnlyView || (now >= this.tdoc.endAt && !allowsPostContestView(this.tdoc) && !studentHasActiveRound));
+            && (this.clientOnlyView || (configuredFormalEnd !== null && now >= configuredFormalEnd && !allowsPostContestView(this.tdoc) && !studentHasActiveRound));
         const invitationRequired = mode !== 'preview' && !!this.tdoc._code && !this.tsdoc?.attend;
         const isTeamMember = Boolean(this.officialTeam && this.officialTeam.captainUid !== this.user._id);
         const statusPrefix = mode === 'client' ? 'paper' : config.purpose === 'homework' ? 'homework' : config.purpose === 'contest' ? 'contest' : 'paper';
@@ -2462,9 +2521,6 @@ class PaperLayoutHandler extends PaperBaseHandler {
         const canManage = canManageWorkspaceContainer(this.user, this.tdoc);
         const isActiveCollaborator = !this.examPaperAdminPreview
             && await isActiveTeachCollaboratorForContestDoc(domainId, this.user._id, this.tdoc);
-        const configuredFormalEnd = this.tdoc.endAt instanceof Date && !Number.isNaN(this.tdoc.endAt.getTime())
-            ? formalSetEnd(config.settings.late, this.tdoc.endAt)
-            : null;
         if (shouldRecordGenuineExamEntry({
             uid: this.user._id,
             isStaffOrCollaborator: this.examPaperAdminPreview || isActiveCollaborator,
@@ -2492,8 +2548,9 @@ class PaperLayoutHandler extends PaperBaseHandler {
             }).eligible;
         const workspace = buildSetWorkspace({
             kind, tdoc: this.tdoc, tsdoc: this.tsdoc, now, mode, problems,
+            drafts: new Map(), journal: new Map(),
             ...setWorkspaceState(official), paperFacts: null,
-            canAttend: invitationRequired, invitationRequired, canUnrank: false, canShowScoreboard: showRanking,
+            canAttend: invitationRequired, invitationRequired, canVerify: canManage || Boolean(this.teachAccess?.canVerify), canUnrank: false, canShowScoreboard: showRanking,
             postContestPracticeOpen: practiceEligible,
             postContestViewClosed,
             virtualAvailable: false, canClarify,
@@ -2973,18 +3030,17 @@ async function finalizeLegacyExam(
     const pdict: Record<number, any> = {};
     const paperPids = examPaperPidsOrThrow(tdoc, existing);
     const drawEnabled = isExamPaperDrawEnabled(tdoc);
-    await Promise.all(
-        paperPids.map(async (pid) => {
-            const pdoc = await ProblemModel.get(tdoc.domainId, pid, undefined, true);
-            if (!pdoc) {
-                if (drawEnabled) {
-                    throw new ValidationError('examPaperPids', null, localizedErrorText`个人试卷缺失或损坏，不能进入`);
-                }
-                return;
+    const loaded = await loadPaperProblemsBatch(tdoc.domainId, paperPids);
+    for (const pid of paperPids) {
+        const pdoc = loaded.get(pid);
+        if (!pdoc) {
+            if (drawEnabled) {
+                throw new ValidationError('examPaperPids', null, localizedErrorText`个人试卷缺失或损坏，不能进入`);
             }
-            pdict[pid] = pdoc;
-        }),
-    );
+            continue;
+        }
+        pdict[pid] = pdoc;
+    }
     const rids: ObjectId[] = [];
     const manualRids = new Set<string>();
     for (const draft of drafts) {
@@ -3433,12 +3489,13 @@ async function renderBoundHomeworkExamMode(handler: Handler, domainId: string, t
             && !await isActiveTeachCollaboratorForContestDoc(domainId, handler.user._id, tdoc)) {
             await openLegacyPaperOnEntry(domainId, tdoc, tsdoc, handler.user._id, contest);
         }
-        await Promise.all(pids.map(async (pid) => {
-            const pdoc = await ProblemModel.get(domainId, pid, undefined, true);
-            if (!pdoc) return;
+        const loaded = await loadPaperProblemsBatch(domainId, pids);
+        for (const pid of pids) {
+            const pdoc = loaded.get(pid);
+            if (!pdoc) continue;
             pdoc.config = parsedProblemConfig(pdoc);
             pdict[pid] = pdoc;
-        }));
+        }
     }
     const edition = await workspaceEdition(tdoc, handler.user._id, manager ? null : tsdoc, null, open ? pids : []);
     const projected = open ? await projectAndAbsolutizeStudentPdict(handler, pdict, tdoc.docId, false, edition) : {};
@@ -3645,14 +3702,14 @@ class ExamModeEntryHandler extends Handler {
         // Resolve problem dict so the workspace can render the problem list inline.
         const pdict: Record<number, any> = {};
         if (!hideProblemsBeforeStart) {
-            await Promise.all(
-                ((tdoc.pids as number[]) || []).map(async (pid) => {
-                    const pdoc = await ProblemModel.get(authoritativeDomainId, pid, undefined, true);
-                    if (!pdoc) return;
-                    pdoc.config = parsedProblemConfig(pdoc);
-                    pdict[pid] = pdoc;
-                }),
-            );
+            const pids = (tdoc.pids as number[]) || [];
+            const loaded = await loadPaperProblemsBatch(authoritativeDomainId, pids);
+            for (const pid of pids) {
+                const pdoc = loaded.get(pid);
+                if (!pdoc) continue;
+                pdoc.config = parsedProblemConfig(pdoc);
+                pdict[pid] = pdoc;
+            }
         }
 
         const edition = await workspaceEdition(tdoc, this.user._id, previewMode ? null : tsdoc, null, hideProblemsBeforeStart ? [] : tdoc.pids);
@@ -3660,6 +3717,9 @@ class ExamModeEntryHandler extends Handler {
         const mode: SetWorkspace['mode'] = previewMode ? 'preview' : 'client';
         const teachType = teachTypeOfContestRule(tdoc.rule);
         const canManage = canManageWorkspaceContainer(this.user, tdoc);
+        const teachAccess = !canManage && (isAdminBypass || previewMode)
+            ? await resolveTeachCapabilitiesForContestDoc(authoritativeDomainId, this.user as any, tdoc)
+            : null;
         const showRanking = (await contest.canShowScoreboardForUser.call(this, tdoc, true));
         const canClarify = tsdoc?.attend === 1 && contest.isOngoing(tdoc);
         const afterDeadline = await resolveContestAfterDeadline(authoritativeDomainId, tid, now, tdoc, {
@@ -3740,6 +3800,7 @@ class ExamModeEntryHandler extends Handler {
             journal: workspaceJournal(tdoc, teamContext?.teamId ? (teamStatus ?? { journal: [] }) : tsdoc),
             paperFacts: null,
             canAttend: false,
+            canVerify: canManage || Boolean(teachAccess?.canVerify),
             canUnrank: false,
             canShowScoreboard: showRanking,
             postContestPracticeOpen: practiceOpen,

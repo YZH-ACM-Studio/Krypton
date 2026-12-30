@@ -67,7 +67,7 @@ if (!global.app) {
     void new FakeDb(global.app);
 }
 
-const { ProblemModel, Zip } = require('hydrooj') as typeof import('hydrooj');
+const { fs: hydroojFs, ProblemModel, Zip } = require('hydrooj') as typeof import('hydrooj');
 const { apply: applyImportHoj } = require('../../import-hoj/index') as typeof import('../../import-hoj/index');
 const { apply: applyImportQduoj } = require('../../import-qduoj/index') as typeof import('../../import-qduoj/index');
 
@@ -646,6 +646,228 @@ describe('wave5 set-migrate streaming parity and tamper detection', () => {
             await assert.rejects(() => runSetMigrateCommand('plan', racingReport, options, racingDeps), /set_migrate_source_changed_during_plan/);
         } finally {
             await fs.rm(dir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('wave5 import-hoj & import-qduoj testcase path traversal and symlink guard', () => {
+    async function buildArchiveFromFiles(entries: Array<{ name: string; content?: Buffer | string; directory?: boolean }>): Promise<Buffer> {
+        const writer = new Zip.Uint8ArrayWriter();
+        const zw = new Zip.ZipWriter(writer, { useWebWorkers: false });
+        for (const entry of entries) {
+            if (entry.directory) {
+                await zw.add(entry.name, undefined, { directory: true });
+            } else if (typeof entry.content === 'string') {
+                await zw.add(entry.name, new Zip.TextReader(entry.content));
+            } else {
+                await zw.add(entry.name, new Zip.Uint8ArrayReader(new Uint8Array(entry.content || Buffer.alloc(0))));
+            }
+        }
+        await zw.close();
+        const raw = await writer.getData();
+        return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+
+    it('rejects HOJ traversal/absolute/separator testcase paths before ProblemModel.addTestdata or file reads', async () => {
+        const HandlerCtor = await captureImportHandler(applyImportHoj);
+        const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave5-hoj-traversal-'));
+        const origResolve = ProblemModel.resolveProgrammingKnowledgeMap;
+        const origAddProblem = ProblemModel.addTrustedProgrammingProblem;
+        const origAddTestdata = ProblemModel.addTestdata;
+        const origGet = ProblemModel.get;
+        const addTestdataCalls: Array<{ name: string; file: unknown }> = [];
+        let addProblemCalls = 0;
+        ProblemModel.resolveProgrammingKnowledgeMap = resolveImportKnowledgeMap;
+        ProblemModel.get = (async () => null) as typeof ProblemModel.get;
+        ProblemModel.addTrustedProgrammingProblem = (async () => {
+            addProblemCalls += 1;
+            return 9001;
+        }) as typeof ProblemModel.addTrustedProgrammingProblem;
+        ProblemModel.addTestdata = (async (_d: string, _p: number, name: string, f: unknown) => {
+            addTestdataCalls.push({ name, file: f });
+        }) as typeof ProblemModel.addTestdata;
+
+        try {
+            const makeHojJson = (samples: Array<{ input: string; output: string; score?: number }>) => ({
+                problem: {
+                    problemId: 'HOJ1',
+                    title: 'Traversal',
+                    description: 'desc',
+                    input: 'in',
+                    output: 'out',
+                    hint: '',
+                    source: '',
+                    timeLimit: 1000,
+                    memoryLimit: 256,
+                },
+                tags: [],
+                samples,
+            });
+
+            // Control case: valid HOJ archive reaches addTestdata
+            const validZipPath = path.join(workDir, 'valid-hoj.zip');
+            await fs.writeFile(
+                validZipPath,
+                await buildArchiveFromFiles([
+                    { name: 'prob.json', content: JSON.stringify(makeHojJson([{ input: '1.in', output: '1.out', score: 100 }])) },
+                    { name: 'prob/', directory: true },
+                    { name: 'prob/1.in', content: '1\n' },
+                    { name: 'prob/1.out', content: '2\n' },
+                ]),
+            );
+            const okHandler = Object.create(HandlerCtor.prototype) as ImportHandlerInstance & { user: { _id: number } };
+            okHandler.user = { _id: 1 };
+            await okHandler.fromFile('system', validZipPath);
+            assert.equal(addProblemCalls, 1);
+            assert.equal(addTestdataCalls.some((c) => c.name === '1.in'), true);
+            addProblemCalls = 0;
+            addTestdataCalls.length = 0;
+
+            for (const badInput of ['../../../../etc/passwd', '/etc/passwd', 'sub/1.in', 'bad\\1.in', '..', '.', '', '1.in\0.txt']) {
+                const zipPath = path.join(workDir, `bad-${addTestdataCalls.length}-${Math.random().toString(36).slice(2)}.zip`);
+                const zipBuf = await buildArchiveFromFiles([
+                    { name: 'prob.json', content: JSON.stringify(makeHojJson([{ input: badInput, output: '1.out', score: 100 }])) },
+                    { name: 'prob/', directory: true },
+                    { name: 'prob/1.out', content: '2\n' },
+                ]);
+                await fs.writeFile(zipPath, zipBuf);
+                const handler = Object.create(HandlerCtor.prototype) as ImportHandlerInstance & { user: { _id: number } };
+                handler.user = { _id: 1 };
+                await assert.rejects(
+                    () => handler.fromFile('system', zipPath),
+                    (err: unknown) =>
+                        err instanceof Error &&
+                        err.name === 'ValidationError' &&
+                        (err as { params?: unknown[] }).params?.[1] !== 'No problemset imported',
+                    `expected path ValidationError for HOJ input ${JSON.stringify(badInput)}`,
+                );
+                assert.equal(addProblemCalls, 0);
+                assert.equal(addTestdataCalls.length, 0);
+            }
+        } finally {
+            ProblemModel.resolveProgrammingKnowledgeMap = origResolve;
+            ProblemModel.get = origGet;
+            ProblemModel.addTrustedProgrammingProblem = origAddProblem;
+            ProblemModel.addTestdata = origAddTestdata;
+            await fs.rm(workDir, { recursive: true, force: true });
+        }
+    });
+
+    it('rejects QDUOJ traversal/symlink testcase paths before ProblemModel.addTestdata while allowing valid output_name "-"', async () => {
+        const HandlerCtor = await captureImportHandler(applyImportQduoj);
+        const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave5-qduoj-traversal-'));
+        const origResolve = ProblemModel.resolveProgrammingKnowledgeMap;
+        const origAddProblem = ProblemModel.addTrustedProgrammingProblem;
+        const origAddTestdata = ProblemModel.addTestdata;
+        const origGet = ProblemModel.get;
+        const origEdit = ProblemModel.edit;
+        const fsPromises = hydroojFs.promises;
+        const origLstat = fsPromises.lstat;
+        const addTestdataCalls: Array<{ name: string; file: unknown }> = [];
+        let addProblemCalls = 0;
+        ProblemModel.resolveProgrammingKnowledgeMap = resolveImportKnowledgeMap;
+        ProblemModel.get = (async () => null) as typeof ProblemModel.get;
+        ProblemModel.addTrustedProgrammingProblem = (async () => {
+            addProblemCalls += 1;
+            return 9002;
+        }) as typeof ProblemModel.addTrustedProgrammingProblem;
+        ProblemModel.addTestdata = (async (_d: string, _p: number, name: string, f: unknown) => {
+            addTestdataCalls.push({ name, file: f });
+        }) as typeof ProblemModel.addTestdata;
+        ProblemModel.edit = (async () => ({}) as any) as typeof ProblemModel.edit;
+
+        try {
+            const makeQduojJson = (cases: Array<{ input_name: string; output_name: string; score: number }>) => ({
+                tags: [],
+                title: 'QDUOJ Traversal',
+                description: { format: 'html', value: '<p>desc</p>' },
+                input_description: { format: 'html', value: '<p>in</p>' },
+                output_description: { format: 'html', value: '<p>out</p>' },
+                samples: [{ input: '1', output: '1' }],
+                hint: { format: 'html', value: '' },
+                source: '',
+                display_id: 'Q1',
+                time_limit: 1000,
+                memory_limit: 256,
+                test_case_score: cases,
+            });
+
+            // Traversal input_name (pkg/ wrapper is stripped by extractZip({ strip: true }) leaving p1/problem.json)
+            const badZip = path.join(workDir, 'bad-qduoj.zip');
+            await fs.writeFile(
+                badZip,
+                await buildArchiveFromFiles([
+                    { name: 'pkg/', directory: true },
+                    { name: 'pkg/p1/', directory: true },
+                    { name: 'pkg/p1/problem.json', content: JSON.stringify(makeQduojJson([{ input_name: '../../../../etc/passwd', output_name: '-', score: 100 }])) },
+                    { name: 'pkg/p1/testcase/', directory: true },
+                    { name: 'pkg/p1/testcase/1.in', content: '1\n' },
+                ]),
+            );
+            const handler = Object.create(HandlerCtor.prototype) as ImportHandlerInstance & { user: { _id: number } };
+            handler.user = { _id: 1 };
+            await assert.rejects(
+                () => handler.fromFile('system', badZip),
+                (err: unknown) =>
+                    err instanceof Error &&
+                    err.name === 'ValidationError' &&
+                    (err as { params?: unknown[] }).params?.[1] !== 'No problemset imported',
+            );
+            assert.equal(addProblemCalls, 0);
+            assert.equal(addTestdataCalls.length, 0);
+
+            // Symlink testcase file must be rejected by lstat check
+            const symlinkZip = path.join(workDir, 'symlink-qduoj.zip');
+            await fs.writeFile(
+                symlinkZip,
+                await buildArchiveFromFiles([
+                    { name: 'pkg/', directory: true },
+                    { name: 'pkg/p1/', directory: true },
+                    { name: 'pkg/p1/problem.json', content: JSON.stringify(makeQduojJson([{ input_name: 'link.in', output_name: '-', score: 100 }])) },
+                    { name: 'pkg/p1/testcase/', directory: true },
+                    { name: 'pkg/p1/testcase/link.in', content: '1\n' },
+                ]),
+            );
+            fsPromises.lstat = (async (target: Parameters<typeof origLstat>[0]) => {
+                if (String(target).endsWith(`${path.sep}link.in`)) {
+                    return { isSymbolicLink: () => true, isFile: () => false } as unknown as Awaited<ReturnType<typeof origLstat>>;
+                }
+                return origLstat.call(fsPromises, target);
+            }) as typeof origLstat;
+            await assert.rejects(
+                () => handler.fromFile('system', symlinkZip),
+                (err: unknown) =>
+                    err instanceof Error &&
+                    err.name === 'ValidationError' &&
+                    (err as { params?: unknown[] }).params?.[1] !== 'No problemset imported',
+            );
+            assert.equal(addProblemCalls, 0);
+            assert.equal(addTestdataCalls.length, 0);
+            fsPromises.lstat = origLstat;
+
+            // Valid regular input_name with output_name: '-' succeeds
+            const goodZip = path.join(workDir, 'good-qduoj.zip');
+            await fs.writeFile(
+                goodZip,
+                await buildArchiveFromFiles([
+                    { name: 'pkg/', directory: true },
+                    { name: 'pkg/p1/', directory: true },
+                    { name: 'pkg/p1/problem.json', content: JSON.stringify(makeQduojJson([{ input_name: '1.in', output_name: '-', score: 100 }])) },
+                    { name: 'pkg/p1/testcase/', directory: true },
+                    { name: 'pkg/p1/testcase/1.in', content: '1\n' },
+                ]),
+            );
+            await handler.fromFile('system', goodZip);
+            assert.equal(addProblemCalls, 1);
+            assert.equal(addTestdataCalls.some((c) => c.name === '1.in'), true);
+        } finally {
+            fsPromises.lstat = origLstat;
+            ProblemModel.resolveProgrammingKnowledgeMap = origResolve;
+            ProblemModel.get = origGet;
+            ProblemModel.addTrustedProgrammingProblem = origAddProblem;
+            ProblemModel.addTestdata = origAddTestdata;
+            ProblemModel.edit = origEdit;
+            await fs.rm(workDir, { recursive: true, force: true });
         }
     });
 });

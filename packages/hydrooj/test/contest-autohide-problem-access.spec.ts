@@ -2069,3 +2069,319 @@ describe('contest hidden problem table reads', () => {
         expect(detailHandler.response.body.pids).to.deep.equal([]);
     });
 });
+
+describe('P1 T06-C-02 & T06-D-03: liveStats freeze/status filter & ghost scoreboard view gate', () => {
+    function loadIsolatedContestHandler(options: {
+        tdoc: Record<string, unknown>;
+        aggregateRows?: (match: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>;
+        isLocked?: (tdoc: Record<string, unknown>) => boolean;
+    }) {
+        (global as any).Hydro ||= {};
+        (global as any).Hydro.model ||= {};
+        (global as any).Hydro.module ||= {};
+        (global as any).Hydro.module.hash ||= {};
+        (global as any).Hydro.ui ||= {};
+        (global as any).Hydro.error ||= {};
+        (global as any).Hydro.locales ||= {};
+        const modPath = require.resolve('../src/handler/contest.ts');
+        const prevCache = require.cache[modPath];
+        const prevLoad = Module._load;
+        const registeredViews: Record<string, {
+            id: string;
+            name: string;
+            checker?: () => boolean;
+            display: (args: Record<string, unknown>) => Promise<void>;
+            supportedRules: string[];
+        }> = {};
+        const aggregateMatches: Array<Record<string, unknown>> = [];
+
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (request === '../service/bus' || request === '../service/db') {
+                return { __esModule: true, default: { parallel: async () => undefined, on: () => undefined, collection: () => ({}), ranked: async (d: unknown[]) => d.map((x, i) => [i + 1, x]) } };
+            }
+            if (parent?.filename === modPath) {
+                if (request === '../context') {
+                    return {
+                        Context: class {},
+                        Service: class {
+                            ctx: unknown;
+                            constructor(ctx: unknown) { this.ctx = ctx; }
+                        },
+                    };
+                }
+                if (request === '../service/server') {
+                    return {
+                        Handler: class {},
+                        param: () => () => undefined,
+                        post: () => () => undefined,
+                        Type: class {},
+                        Types: new Proxy({}, { get: () => () => ({}) }),
+                    };
+                }
+                if (request === '../model/builtin') {
+                    return { PERM: RealPerm, PRIV: RealPriv, STATUS: { STATUS_ACCEPTED: 1, STATUS_CANCELED: 9, STATUS_IGNORED: 30 } };
+                }
+                if (request === '../model/contest') {
+                    return {
+                        RULES: { acm: { hidden: false, TEXT: 'ACM', features: ['scoreboard'] }, exam: { hidden: false, TEXT: 'Exam' } },
+                        usesAcmScoring: () => true,
+                        get: async () => ({ ...options.tdoc }),
+                        getStatus: async () => ({ attend: 1 }),
+                        getMultiClarification: async () => [],
+                        isDone: () => false,
+                        isNotStarted: () => false,
+                        isOngoing: () => true,
+                        isLocked: (doc: Record<string, unknown>) => options.isLocked ? options.isLocked(doc) : Boolean(doc.lockAt && !doc.unlocked),
+                        isClientRequired: () => false,
+                        isClientFinished: () => false,
+                        getParticipationMode: (doc: Record<string, unknown>) => doc.participationMode || 'individual',
+                        canShowSelfRecordForUser: async () => false,
+                        canShowScoreboardForUser: async () => true,
+                        getScoreboard: async () => [options.tdoc, [[{ type: 'rank', value: '#' }, { type: 'user', value: 'U' }]], {}, {}],
+                    };
+                }
+                if (request === '../model/problem') {
+                    return {
+                        PROJECTION_CONTEST_LIST: ['docId', 'title'],
+                        async getList(_d: string, pids: number[]) {
+                            return Object.fromEntries(pids.map((pid) => [pid, { docId: pid, title: `P${pid}` }]));
+                        },
+                        async getListViewableAuthorized(_d: string, pids: number[]) {
+                            return Object.fromEntries(pids.map((pid) => [pid, { docId: pid, title: `P${pid}` }]));
+                        },
+                    };
+                }
+                if (request === '../model/user') {
+                    return { __esModule: true, default: { getList: async () => ({}), listGroup: async () => [] } };
+                }
+                if (request === '../model/record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            coll: {
+                                aggregate(pipeline: Array<Record<string, unknown>>) {
+                                    const matchStage = pipeline.find((s) => '$match' in s) as { $match: Record<string, unknown> } | undefined;
+                                    const match = matchStage?.$match ?? {};
+                                    aggregateMatches.push(match);
+                                    return {
+                                        toArray: async () => (options.aggregateRows ? options.aggregateRows(match) : []),
+                                    };
+                                },
+                            },
+                            getMulti() {
+                                return {
+                                    project() { return this; },
+                                    sort() { return this; },
+                                    toArray: async () => [],
+                                };
+                            },
+                            getList: async () => ({}),
+                        },
+                    };
+                }
+                if (request === '../model/contest-team') return { countActiveTeams: async () => 0 };
+                if (request === '../model/exam-control') {
+                    return {
+                        resolveContestAfterDeadlineState: async () => ({ open: false, bufferEndAt: new Date(), blockingCount: 0, latestBlockingDeadline: null }),
+                        hasActiveExtendedRoundForUser: async () => false,
+                        getParticipantControl: async () => null,
+                        computeEffectiveNetworkWait: () => ({ waiting: false, reason: 'none', obscurePaper: false }),
+                    };
+                }
+                if (request === '../lib/teach-permissions') {
+                    return {
+                        resolveTeachCapabilitiesForContestDoc: async (_d: string, actor: { _id: number; own: (doc: unknown) => boolean; hasPriv: (p: number) => boolean }) => {
+                            const isOwner = actor.own(options.tdoc) || actor.hasPriv(RealPriv.PRIV_EDIT_SYSTEM);
+                            return {
+                                role: isOwner ? 'owner' : 'none',
+                                canView: isOwner,
+                                canViewGrades: isOwner,
+                                canViewRoster: isOwner,
+                                canOperateRuntime: isOwner,
+                                canEditContent: isOwner,
+                            };
+                        },
+                        isActiveTeachCollaboratorForContestDoc: async () => false,
+                        canManageTeachContainer: (actor: { own: (doc: unknown) => boolean; hasPriv: (p: number) => boolean }, _type: string, doc: unknown) =>
+                            actor.own(doc) || actor.hasPriv(RealPriv.PRIV_EDIT_SYSTEM),
+                    };
+                }
+                if (request === '../lib/container-visibility') {
+                    return { decideContainerVisibility: async () => 'allow' };
+                }
+                if (request === '../lib/course-exam-gate') {
+                    return { assertCourseExamWatchGate: async () => undefined };
+                }
+                if (request.startsWith('../model/')) return genericModel;
+            }
+            return prevLoad.call(this, request, parent, isMain);
+        };
+
+        let mod: typeof import('../src/handler/contest');
+        let scoreboardService: { getAvailableViews: (rule: string, handler?: unknown) => Record<string, string> } | undefined;
+        try {
+            delete require.cache[modPath];
+            mod = require(modPath);
+            const fakeScoreboard = {
+                addView(id: string, name: string, _args: unknown, opts: { checker?: () => boolean; display: (args: Record<string, unknown>) => Promise<void>; supportedRules: string[] }) {
+                    registeredViews[id] = { id, name, ...opts };
+                },
+                getAvailableViews(rule: string, handler?: { tdoc?: Record<string, unknown> }) {
+                    return Object.fromEntries(
+                        Object.values(registeredViews)
+                            .filter((v) => (v.supportedRules.includes(rule) || v.supportedRules.includes('*')) && (!v.checker || !handler || v.checker.call(handler)))
+                            .map((v) => [v.id, v.name]),
+                    );
+                },
+            };
+            scoreboardService = fakeScoreboard;
+            void mod.apply({
+                Route: () => undefined,
+                worker: { addHandler: () => undefined },
+                plugin: () => undefined,
+                inject: async (_deps: string[], cb: (arg: { Route: () => void; scoreboard: typeof fakeScoreboard }) => Promise<void> | void) => {
+                    await cb({ Route: () => undefined, scoreboard: fakeScoreboard });
+                },
+            } as never);
+        } finally {
+            Module._load = prevLoad;
+            if (prevCache) require.cache[modPath] = prevCache;
+            else delete require.cache[modPath];
+        }
+        return { mod, aggregateMatches, registeredViews, scoreboardService: scoreboardService! };
+    }
+
+    it('T06-C-02: getContestLiveStats excludes STATUS_CANCELED/IGNORED, freezes at lockAt for students, uses separate cache key, and coalesces concurrent misses', async () => {
+        const tid = new ObjectId();
+        const lockAt = new Date('2026-10-11T12:00:00.000Z');
+        const beforeLockRid = ObjectId.createFromTime(Math.floor((lockAt.getTime() - 60_000) / 1000));
+        const afterLockRid = ObjectId.createFromTime(Math.floor((lockAt.getTime() + 60_000) / 1000));
+        const records = [
+            { _id: beforeLockRid, pid: 11, uid: 201, status: 9 },
+            { _id: beforeLockRid, pid: 11, uid: 202, status: 30 },
+            { _id: afterLockRid, pid: 11, uid: 203, status: 1 },
+        ];
+        const tdoc = {
+            domainId: 'system',
+            docId: tid,
+            owner: 42,
+            rule: 'acm',
+            pids: [11],
+            beginAt: new Date('2026-10-11T10:00:00.000Z'),
+            lockAt,
+            endAt: new Date('2026-10-11T15:00:00.000Z'),
+        };
+        let resolveFirstAgg!: () => void;
+        const firstAggGate = new Promise<void>((resolve) => { resolveFirstAgg = resolve; });
+        let aggCalls = 0;
+
+        const { mod, aggregateMatches } = loadIsolatedContestHandler({
+            tdoc,
+            aggregateRows: async (match) => {
+                aggCalls += 1;
+                if (aggCalls === 1) await firstAggGate;
+                const excluded = new Set<number>((match.status as { $nin?: number[] } | undefined)?.$nin ?? []);
+                const ltId = (match._id as { $lt?: ObjectId } | undefined)?.$lt;
+                const filtered = records.filter((r) => {
+                    if (excluded.has(r.status)) return false;
+                    if (ltId && r._id.toHexString() >= ltId.toHexString()) return false;
+                    return true;
+                });
+                const acUsers = new Set(filtered.filter((r) => r.status === 1).map((r) => r.uid)).size;
+                const triedUsers = new Set(filtered.map((r) => r.uid)).size;
+                return triedUsers ? [{ _id: 11, triedUsers, acUsers, totalSubmits: filtered.length, acSubmits: acUsers }] : [];
+            },
+        });
+
+        const makeListHandler = (uid: number, isOwner: boolean) => {
+            const h = new (mod.ContestProblemListHandler as unknown as new () => any)();
+            h.domain = { _id: 'system' };
+            h.user = {
+                _id: uid,
+                hasPerm: () => false,
+                hasPriv: () => false,
+                own: () => isOwner,
+            };
+            h.tdoc = tdoc;
+            h.tsdoc = { attend: 1, startAt: lockAt };
+            h.teachAccess = { canView: isOwner, canViewGrades: isOwner, canOperateRuntime: isOwner, canEditContent: isOwner, role: isOwner ? 'owner' : 'none' };
+            h.request = { json: false, ip: '127.0.0.1' };
+            h.response = { body: {} };
+            h.url = () => '/contest';
+            return h;
+        };
+
+        // Concurrent student requests must coalesce into 1 aggregate query & exclude canceled/ignored + post-lockAt AC
+        const s1 = makeListHandler(101, false);
+        const s2 = makeListHandler(102, false);
+        const p1 = s1.get('system', tid);
+        const p2 = s2.get('system', tid);
+        await new Promise((r) => setTimeout(r, 10));
+        resolveFirstAgg();
+        await Promise.all([p1, p2]);
+
+        expect(aggCalls).to.equal(1);
+        expect(aggregateMatches[0].status).to.deep.equal({ $nin: [9, 30] });
+        expect((aggregateMatches[0]._id as { $lt?: ObjectId })?.$lt?.toHexString()).to.equal(
+            ObjectId.createFromTime(Math.floor(lockAt.getTime() / 1000)).toHexString(),
+        );
+        expect(s1.response.body.liveStats).to.deep.equal({});
+        expect(s2.response.body.liveStats).to.deep.equal({});
+
+        // Manager gets a separate cache key (no _id cutoff) and sees the post-lockAt AC
+        const mgr = makeListHandler(42, true);
+        await mgr.get('system', tid);
+        expect(aggCalls).to.equal(2);
+        expect(aggregateMatches[1]).not.to.have.property('_id');
+        expect(mgr.response.body.liveStats['11']).to.deep.equal({
+            acUsers: 1,
+            triedUsers: 1,
+            acSubmits: 1,
+            totalSubmits: 1,
+        });
+    });
+
+    it('T06-D-03: filters ghost out of availableViews for draw-on exams, locked contests, and non-privileged setConfig viewers', async () => {
+        const tid = new ObjectId();
+        const cfg = createDraftConfig('contest');
+        cfg.publication = 'published';
+        const makeMockHandler = (tdoc: Record<string, unknown>, isManager: boolean) => ({
+            tdoc,
+            user: {
+                _id: isManager ? 42 : 101,
+                hasPerm: () => false,
+                hasPriv: () => false,
+                own: () => isManager,
+            },
+            teachAccess: {
+                role: isManager ? 'owner' : 'none',
+                canView: isManager,
+                canViewGrades: isManager,
+                canViewRoster: isManager,
+            },
+        });
+
+        const drawExam = {
+            domainId: 'system', docId: tid, owner: 42, rule: 'exam', examPaperQuotas: { programming: 1 }, pids: [11],
+        };
+        const { scoreboardService } = loadIsolatedContestHandler({ tdoc: drawExam });
+        expect(scoreboardService.getAvailableViews('exam', makeMockHandler(drawExam, true))).not.to.have.property('ghost');
+
+        const configuredContest = {
+            domainId: 'system', docId: tid, owner: 42, rule: 'contest', setConfig: cfg, pids: [11],
+        };
+        expect(scoreboardService.getAvailableViews('contest', makeMockHandler(configuredContest, false))).not.to.have.property('ghost');
+        expect(scoreboardService.getAvailableViews('contest', makeMockHandler(configuredContest, true))).to.have.property('ghost');
+
+        const lockedAcm = {
+            domainId: 'system', docId: tid, owner: 42, rule: 'acm', lockAt: new Date(Date.now() - 60_000), pids: [11],
+        };
+        expect(scoreboardService.getAvailableViews('acm', makeMockHandler(lockedAcm, false))).not.to.have.property('ghost');
+        expect(scoreboardService.getAvailableViews('acm', makeMockHandler(lockedAcm, true))).to.have.property('ghost');
+
+        const openAcm = {
+            domainId: 'system', docId: tid, owner: 42, rule: 'acm', pids: [11],
+        };
+        expect(scoreboardService.getAvailableViews('acm', makeMockHandler(openAcm, false))).to.have.property('ghost');
+    });
+});

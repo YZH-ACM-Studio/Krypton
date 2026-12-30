@@ -550,6 +550,145 @@ describe('Wave 2 TG-04 & TG-05: real handler auth, sudo, privilege & lockout gat
                 'unlockScoreboard',
             ]);
         });
+
+        it('P1 #54:T06-D-07 / #85:T06-B-6: filters configured/contest-rule sets from list, rejects cloning them or legacy quota exams, and copies legacy exam score', async () => {
+            const { RealAuthHandler } = await loadRealServerRuntime();
+            const noopDec = () => (_t: any, _k: any, d: any) => d;
+            const { createDraftConfig } = require('@hydrooj/common') as typeof import('@hydrooj/common');
+            const addedExtra: Array<Record<string, unknown>> = [];
+            const legacyAcmTid = new ObjectId();
+            const legacyExamTid = new ObjectId();
+            const legacyQuotaExamTid = new ObjectId();
+            const configuredContestTid = new ObjectId();
+            const configuredExamTid = new ObjectId();
+
+            const contestRows: Record<string, any> = {
+                [legacyAcmTid.toHexString()]: {
+                    docId: legacyAcmTid,
+                    domainId: 'schoolA',
+                    title: 'Legacy ACM',
+                    content: 'acm',
+                    rule: 'acm',
+                    pids: [1],
+                    beginAt: new Date(1_700_000_000_000),
+                    endAt: new Date(1_700_007_200_000),
+                    attend: 1,
+                },
+                [legacyExamTid.toHexString()]: {
+                    docId: legacyExamTid,
+                    domainId: 'schoolA',
+                    title: 'Legacy Fixed Exam',
+                    content: 'exam',
+                    rule: 'exam',
+                    pids: [1, 2],
+                    score: { 1: 40, 2: 60 },
+                    beginAt: new Date(1_700_000_000_000),
+                    endAt: new Date(1_700_007_200_000),
+                    attend: 2,
+                },
+                [legacyQuotaExamTid.toHexString()]: {
+                    docId: legacyQuotaExamTid,
+                    domainId: 'schoolA',
+                    title: 'Legacy Quota Exam',
+                    content: 'quota',
+                    rule: 'exam',
+                    pids: [1, 2],
+                    examPaperQuotas: { single: 1 },
+                    beginAt: new Date(1_700_000_000_000),
+                    endAt: new Date(1_700_007_200_000),
+                    attend: 3,
+                },
+                [configuredContestTid.toHexString()]: {
+                    docId: configuredContestTid,
+                    domainId: 'schoolA',
+                    title: 'Configured Contest',
+                    content: 'cfg',
+                    rule: 'contest',
+                    setConfig: createDraftConfig('contest'),
+                    pids: [1],
+                    beginAt: new Date(1_700_000_000_000),
+                    endAt: new Date(1_700_007_200_000),
+                    attend: 4,
+                },
+                [configuredExamTid.toHexString()]: {
+                    docId: configuredExamTid,
+                    domainId: 'schoolA',
+                    title: 'Configured Exam',
+                    content: 'cfg-exam',
+                    rule: 'exam',
+                    setConfig: createDraftConfig('exam'),
+                    pids: [1],
+                    beginAt: new Date(1_700_000_000_000),
+                    endAt: new Date(1_700_007_200_000),
+                    attend: 5,
+                },
+            };
+
+            const mod = loadIsolated<typeof import('../src/handler/contestops')>('../src/handler/contestops.ts', {
+                hydrooj: {
+                    Handler: RealAuthHandler,
+                    OplogModel: { log: async () => undefined },
+                    param: noopDec,
+                    Types: {
+                        ObjectId: [(v: any) => v, () => true],
+                        Title: [String, () => true],
+                        Int: [Number, () => true],
+                    },
+                },
+                '../lib/auth-token': {
+                    requireAuthToken: async () => ({ doc: { domainId: 'schoolA' } }),
+                },
+                '../model/contest': {
+                    getMulti: () => ({ limit: () => ({ toArray: async () => Object.values(contestRows) }) }),
+                    get: async (_d: string, tid: ObjectId) => contestRows[tid.toHexString()],
+                    getParticipationMode: () => 'individual',
+                    add: async (_d: string, _title: string, _c: string, _o: number, _rule: string, _b: Date, _e: Date, _p: number[], _r: boolean, extra: any) => {
+                        addedExtra.push(extra);
+                        return new ObjectId();
+                    },
+                    edit: async () => undefined,
+                    recalcStatus: async () => undefined,
+                    unlockScoreboard: async () => undefined,
+                    getScoreboard: async () => [null, []],
+                },
+            });
+
+            const editor = await makeRealUser({
+                uid: 35,
+                uname: 'editor35',
+                domainId: 'schoolA',
+                priv: PRIV.PRIV_USER_PROFILE,
+                perm: PERM.PERM_EDIT_CONTEST,
+            });
+            const ListCtor = mod.ContestListHandler as any;
+            const CloneCtor = mod.ContestCloneHandler as any;
+
+            const listH = new ListCtor({ user: editor, domainId: 'schoolA' });
+            await listH.get();
+            const listedTids = (listH.response.body.contests as Array<{ tid: string }>).map((c) => c.tid);
+            expect(listedTids).to.include(legacyAcmTid.toHexString());
+            expect(listedTids).to.include(legacyExamTid.toHexString());
+            expect(listedTids).not.to.include(configuredContestTid.toHexString());
+            expect(listedTids).not.to.include(configuredExamTid.toHexString());
+
+            // Rejects configured contest/exam and legacy quota exam with ValidationError (not rule crash) and 0 add calls
+            for (const badTid of [configuredContestTid, configuredExamTid, legacyQuotaExamTid]) {
+                await expectReject(
+                    new CloneCtor({ user: editor, domainId: 'schoolA' }).post({}, badTid, 'Clone', 1_700_000_000_000, 1_700_003_600_000),
+                    (err) => {
+                        expect(err?.name).to.equal('ValidationError');
+                        expect((err as { params?: unknown[] }).params?.[0]).not.to.equal('rule');
+                    },
+                );
+            }
+            expect(addedExtra).to.have.length(0);
+
+            // Legacy fixed exam clone preserves score
+            const okClone = new CloneCtor({ user: editor, domainId: 'schoolA' });
+            await okClone.post({}, legacyExamTid, 'Cloned Fixed Exam', 1_700_000_000_000, 1_700_003_600_000);
+            expect(addedExtra).to.have.length(1);
+            expect(addedExtra[0].score).to.deep.equal({ 1: 40, 2: 60 });
+        });
     });
 
     describe('3. admin-account.ts real PrivilegeError, impersonation guard & re-auth gates', () => {

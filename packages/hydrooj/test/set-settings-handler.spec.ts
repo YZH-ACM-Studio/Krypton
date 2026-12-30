@@ -298,22 +298,116 @@ describe('set settings persistence', () => {
         });
     });
 
-    it('saves basic metadata and independent settings in one versioned write', async () => {
+    it('saves basic metadata and independent settings in one versioned write without mutating maintainer', async () => {
         const get = handler();
         await get.get('system', 'exam', String(id));
         expect(get.response.body.basic).to.deep.equal({
             title: 'Draft', content: '', beginAt: current.beginAt.toISOString(), endAt: current.endAt.toISOString(),
             maintainer: [], hidden: false,
         });
-        const basic = { ...get.response.body.basic as object, title: 'New title', content: 'Instructions', maintainer: [8], hidden: true };
+        const basic = { ...get.response.body.basic as object, title: 'New title', content: 'Instructions', hidden: true };
         const settings = { ...current.setConfig.settings, codePolicy: 'last' };
         const post = handler({ basic, settings, expectedRevision: current.setConfig.revision });
         await post.post('system', 'exam', String(id));
         expect(writes).to.have.length(1);
         expect(current).to.include({ title: 'New title', content: 'Instructions', hidden: true });
-        expect(current.maintainer).to.deep.equal([8]);
+        expect(current.maintainer).to.equal(undefined);
         expect(current.setConfig.settings.codePolicy).to.equal('last');
         expect(post.response.body.basic).to.deep.equal(basic);
+    });
+
+    it('P0 #107:T05-B-01: rejects any attempt to modify basic.maintainer and never writes maintainer from set-settings', async () => {
+        current.maintainer = [5];
+        const unchangedBasic = {
+            title: 'Allowed Edit',
+            content: 'Updated instructions',
+            beginAt: current.beginAt.toISOString(),
+            endAt: current.endAt.toISOString(),
+            maintainer: [5],
+            hidden: false,
+        };
+        const collabHandler = Object.assign(new HandlerClass(), {
+            domain: { _id: 'system' },
+            user: { _id: 12, hasPriv: () => false },
+            args: {},
+            request: {
+                body: {
+                    basic: { ...unchangedBasic, maintainer: [12, 99] },
+                    settings: current.setConfig.settings,
+                    expectedRevision: current.setConfig.revision,
+                },
+            },
+            response: {},
+            checkPriv() {},
+        });
+        await rejects(collabHandler.post('system', 'exam', String(id)));
+        await rejects(handler({
+            basic: { ...unchangedBasic, maintainer: [5, 8] },
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'exam', String(id)));
+        await rejects(handler({
+            basic: { ...unchangedBasic, maintainer: [] },
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'exam', String(id)));
+        expect(writes).to.have.length(0);
+        expect(current.maintainer).to.deep.equal([5]);
+
+        // Unchanged maintainer passes validation and does not include maintainer in basicPatch.
+        const post = handler({
+            basic: unchangedBasic,
+            settings: current.setConfig.settings,
+            expectedRevision: current.setConfig.revision,
+        });
+        await post.post('system', 'exam', String(id));
+        expect(writes).to.have.length(1);
+        expect(writes[0]).not.to.have.property('maintainer');
+        expect(current.maintainer).to.deep.equal([5]);
+        expect(post.response.body.basic).to.deep.equal(unchangedBasic);
+    });
+
+    it('T06-D-01 parity: rejects active unrank roster when setConfig purpose is exam or homework', async () => {
+        current.rule = 'exam';
+        current.setConfig = createDraftConfig('exam');
+        current.unrankRosterEnabled = true;
+        await rejects(handler({
+            settings: { ...current.setConfig.settings, codePolicy: 'highest' },
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'exam', String(id)), ValidationError);
+        await rejects(handler({
+            settings: { ...current.setConfig.settings, codePolicy: 'acm' },
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'exam', String(id)), ValidationError);
+        expect(writes).to.have.length(0);
+
+        current.rule = 'contest';
+        current.setConfig = createDraftConfig('contest');
+        await handler({
+            settings: { ...current.setConfig.settings, codePolicy: 'highest' },
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'exam', String(id));
+        expect(writes).to.have.length(1);
+
+        // Switching an active unrankRoster contest from highest/acm to unsupported codePolicy must reject.
+        for (const unsupportedPolicy of ['last', 'subtask_best', 'retry_decay'] as const) {
+            await rejects(handler({
+                settings: { ...current.setConfig.settings, codePolicy: unsupportedPolicy },
+                expectedRevision: current.setConfig.revision,
+            }).post('system', 'exam', String(id)), (error: unknown) => {
+                expect(error).to.be.instanceOf(ValidationError);
+                expect((error as { params?: unknown[] }).params?.[0]).to.equal('rule');
+                return true;
+            });
+        }
+        expect(writes).to.have.length(1);
+
+        // Switching to acm remains allowed when unrankRosterEnabled is true (rounds === 0).
+        await handler({
+            settings: { ...current.setConfig.settings, codePolicy: 'acm' },
+            expectedRevision: current.setConfig.revision,
+        }).post('system', 'exam', String(id));
+        expect(writes).to.have.length(2);
     });
 
     it('rejects invalid basic fields, unknown fields, settings and stale revisions without partial saves', async () => {

@@ -29,7 +29,7 @@ it('review route is namespace-manager scoped and registered before dynamic probl
   assert.notEqual(queueStart, -1);
   assert.notEqual(queueEnd, -1);
   assert.match(queue, /if \(!canReviewPidNamespaceProblems\(this\.user, domainId\)\) throw new PermissionError\(PERM\.PERM_EDIT_PROBLEM\)/);
-  assert.match(queue, /problem\.refreshProblemAcl\(this\.user, domainId\)/);
+  assert.match(queue, /problem\.refreshProblemAcl\(this\.user, domainId, \{ includeManagedContainers: false, preserveLoadedManagedContainers: true \}\)/);
   assert.match(queue, /problem\.assertProblemAclDomain\(this\.user, domainId\)/);
   assert.match(queue, /problem\.buildProblemBankScope\(this\.user\)/);
   assert.match(queue, /authoringMode: 'managed'/);
@@ -126,4 +126,11 @@ it('namespace workspace keeps scoped roles orthogonal and uses custom dialogs fo
   assert.match(namespaceModel, /if \(!admin && actorMember\?\.role !== 'manager'\)/);
   assert.match(namespaceModel, /const writesOrdinaryAuthor/);
   assert.match(namespaceModel, /命名空间已分配过题号，只能停用，不能删除/);
+});
+
+it('problem hack page prevents empty submission before reaching server', () => {
+  const hackPage = read('packages/ui-next/src/pages/problem-hack.tsx');
+  assert.match(hackPage, /onSubmit/);
+  assert.match(hackPage, /preventDefault/);
+  assert.match(hackPage, /size > 0/);
 });

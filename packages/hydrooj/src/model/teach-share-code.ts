@@ -1306,7 +1306,7 @@ export async function previewShareCode(
             expiresAt: codeDoc.expiresAt ? codeDoc.expiresAt.toISOString() : null,
             remainingUses,
             alreadyClaimed,
-            canCreate: canCreateTeachType(actor, type),
+            canCreate: canCreateTeachType(actor, type) && (setPurpose !== 'contest' || canCreateTeachType(actor, 'acm')),
             problemCount: plan.pids.length,
             problems: plan.problems,
             willGrantHiddenPids: plan.willGrantHiddenPids,
@@ -1380,7 +1380,12 @@ export async function claimShareCode(
                 throw localizeError(new PermissionError(), '你没有创建此类型题目集的权限，无法复制。');
             }
             copiedTitle = defaultCopiedTitle(options.title, typeof doc.title === 'string' ? doc.title : '');
-            if (targetType !== 'practice') copied = planSharedDraft(doc as Tdoc);
+            if (targetType !== 'practice') {
+                copied = planSharedDraft(doc as Tdoc);
+                if (copied.setConfig.purpose === 'contest' && !canCreateTeachType(actor, 'acm')) {
+                    throw localizeError(new PermissionError(), '你没有创建此类型题目集的权限，无法复制。');
+                }
+            }
         } else {
             if (doc.owner === actor._id) {
                 throw new ValidationError('code', null, localizedErrorText`你是该题目集的所有者，无需通过协作分享码加入。`);

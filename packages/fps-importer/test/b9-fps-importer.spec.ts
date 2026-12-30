@@ -378,4 +378,82 @@ describe('PERF-166: FPS importer magic check, cumulative decompression budget, a
         await assert.rejects(h2.post({ domainId: 'system' }), (err: any) => err instanceof framework.ValidationError);
         assert.equal(readFileCalls, 0);
     });
+
+    it('sanitizes image extensions with leading dot and awaits all file tasks before structure-guarded ProblemModel.edit({ content })', async () => {
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<fps version="1.2">
+  <item>
+    <title>WithImages</title>
+    <time_limit unit="s">1</time_limit>
+    <memory_limit unit="mb">128</memory_limit>
+    <description>[md]![a](https://example.com/path/pic.png?w=10) ![b](https://example.com/noext)[/md]</description>
+    <input>in</input>
+    <output>out</output>
+    <sample_input>1</sample_input>
+    <sample_output>1</sample_output>
+    <test_input>1</test_input>
+    <test_output>1</test_output>
+    <img><src>https://example.com/path/pic.png?w=10</src><base64>aGVsbG8=</base64></img>
+    <img><src>https://example.com/noext</src><base64>d29ybGQ=</base64></img>
+  </item>
+</fps>`;
+        const xmlPath = join(tempDir, 'with-img.xml');
+        await writeFile(xmlPath, xml, 'utf-8');
+
+        let structureRevision = 1;
+        let pendingFileTasks = 0;
+        const addedImages: string[] = [];
+        const events: string[] = [];
+        const origAddTestdata = hydroojStub.ProblemModel.addTestdata;
+        const origAddAdditional = hydroojStub.ProblemModel.addAdditionalFile;
+        const origEdit = hydroojStub.ProblemModel.edit;
+
+        hydroojStub.ProblemModel.addTestdata = async (_d: string, _p: number, filename: string, buf: Buffer) => {
+            pendingFileTasks += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            structureRevision += 1;
+            pendingFileTasks -= 1;
+            events.push(`testdata:${filename}`);
+            addedTestdata.push({ pid: _p, filename, content: buf.toString('utf8') });
+        };
+        hydroojStub.ProblemModel.addAdditionalFile = async (_d: string, _p: number, filename: string) => {
+            pendingFileTasks += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            structureRevision += 1;
+            pendingFileTasks -= 1;
+            events.push(`img:${filename}`);
+            addedImages.push(filename);
+        };
+        hydroojStub.ProblemModel.edit = async (_d: string, _p: number, patch: Record<string, unknown>) => {
+            if (Object.hasOwn(patch, 'content')) {
+                const expected = structureRevision;
+                await Promise.resolve();
+                if (pendingFileTasks > 0 || structureRevision !== expected) {
+                    throw new Error(`ProblemStructureConflictError: concurrent edit during pending tasks=${pendingFileTasks}`);
+                }
+                events.push(`edit:content:${String(patch.content)}`);
+            }
+            return undefined;
+        };
+
+        try {
+            const handler = createHandler();
+            handler.request.files.file = { filepath: xmlPath, size: Buffer.byteLength(xml) };
+            await handler.post({ domainId: 'system' });
+
+            assert.equal(addedImages.length, 2);
+            assert.match(addedImages[0], /^[a-zA-Z0-9]{8}\.png$/);
+            assert.match(addedImages[1], /^[a-zA-Z0-9]{8}$/);
+            const editIdx = events.findIndex((e) => e.startsWith('edit:content:'));
+            assert.ok(editIdx > 0, 'ProblemModel.edit({ content }) must be called');
+            assert.ok(events.slice(0, editIdx).includes(`img:${addedImages[0]}`), 'image uploads must settle before edit({ content })');
+            assert.ok(events.slice(0, editIdx).includes('testdata:config.yaml'), 'testdata uploads must settle before edit({ content })');
+            assert.ok(events[editIdx].includes(`file://${addedImages[0]}`));
+            assert.ok(events[editIdx].includes(`file://${addedImages[1]}`));
+        } finally {
+            hydroojStub.ProblemModel.addTestdata = origAddTestdata;
+            hydroojStub.ProblemModel.addAdditionalFile = origAddAdditional;
+            hydroojStub.ProblemModel.edit = origEdit;
+        }
+    });
 });

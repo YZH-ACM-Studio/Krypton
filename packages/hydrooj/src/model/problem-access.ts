@@ -2478,7 +2478,13 @@ export async function assertProblemBankSelection(
     if (!selected.every((pid) => Number.isSafeInteger(pid) && pid > 0)) throw selectionDenied();
     const grandfathered = new Set(grandfatheredPids);
     const added = selected.filter((pid) => !grandfathered.has(pid));
-    if (added.length && !canBrowseProblemBank(user)) throw selectionDenied();
+    if (added.length) {
+        if (!canBrowseProblemBank(user)) throw selectionDenied();
+        const count = await document.count(domainId, document.TYPE_PROBLEM, {
+            $and: [buildProblemContainerSelectionScope(user), { docId: { $in: added }, archivedAt: { $exists: false } }],
+        });
+        if (count !== added.length) throw selectionDenied();
+    }
     if (selected.length) {
         const candidates = await document.coll
             .find(
@@ -2529,10 +2535,4 @@ export async function assertProblemBankSelection(
             }
         }
     }
-    if (!added.length) return;
-
-    const count = await document.count(domainId, document.TYPE_PROBLEM, {
-        $and: [buildProblemContainerSelectionScope(user), { docId: { $in: added }, archivedAt: { $exists: false } }],
-    });
-    if (count !== added.length) throw selectionDenied();
 }

@@ -1,8 +1,10 @@
 import {
+    assertSetCreateAllowed,
     isTeachCollaboratorCapability,
     parseTeachType,
     PERM,
     PRIV,
+    type SetCreateKind,
     TEACH_COLLABORATOR_CAPABILITIES,
     teachTypeOfContestRule,
     type TeachCollaboratorCapability,
@@ -277,14 +279,28 @@ export function canManageTeachContainer(actor: TeachActor, type: TeachType, doc:
     return isFullOwnerOrAdminForTeachContainer(actor, type, doc);
 }
 
+function targetCreateKindForTeachType(type: TeachType): SetCreateKind {
+    if (type === 'acm' || type === 'oi') return 'contest';
+    return type;
+}
+
 export function canCreateTeachType(actor: TeachActor, type: TeachType): boolean {
     const parsed = parseTeachType(type);
-    if (actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM)) return true;
-    if (parsed === 'practice') return actor.hasPerm(PERM.PERM_CREATE_TRAINING);
-    if (parsed === 'homework') return actor.hasPerm(PERM.PERM_CREATE_HOMEWORK);
-    if (parsed === 'exam' || parsed === 'acm' || parsed === 'oi') return actor.hasPerm(PERM.PERM_CREATE_CONTEST);
-    const unreachable: never = parsed;
-    throw new TypeError(`teach_type_invalid:${String(unreachable)}`);
+    try {
+        assertSetCreateAllowed(
+            {
+                privEditSystem: actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM),
+                createHomework: actor.hasPerm(PERM.PERM_CREATE_HOMEWORK),
+                createExam: actor.hasPerm(PERM.PERM_CREATE_CONTEST),
+                createPractice: actor.hasPerm(PERM.PERM_CREATE_TRAINING),
+            },
+            targetCreateKindForTeachType(parsed),
+        );
+        return true;
+    } catch (error) {
+        if (error instanceof TypeError && error.message === 'set_create_kind_forbidden') return false;
+        throw error;
+    }
 }
 
 export function teachRoleOf(

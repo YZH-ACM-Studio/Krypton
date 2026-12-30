@@ -23,6 +23,38 @@ import {
 const tmpdir = path.join(os.tmpdir(), 'hydro', 'import-hoj');
 fs.ensureDirSync(tmpdir);
 
+async function resolveSafeTestcasePath(baseDir: string, rawName: unknown, field: string): Promise<string> {
+    if (
+        typeof rawName !== 'string' ||
+        !rawName ||
+        rawName === '.' ||
+        rawName === '..' ||
+        rawName.includes('/') ||
+        rawName.includes('\\') ||
+        rawName.includes('\0') ||
+        path.isAbsolute(rawName) ||
+        /^[A-Za-z]:/.test(rawName) ||
+        path.basename(rawName) !== rawName
+    ) {
+        throw new ValidationError(field);
+    }
+    const resolvedBase = path.resolve(baseDir);
+    const resolvedTarget = path.resolve(resolvedBase, rawName);
+    if (!resolvedTarget.startsWith(`${resolvedBase}${path.sep}`)) {
+        throw new ValidationError(field);
+    }
+    try {
+        const [baseStat, targetStat] = await Promise.all([fs.promises.lstat(resolvedBase), fs.promises.lstat(resolvedTarget)]);
+        if (baseStat.isSymbolicLink() || !baseStat.isDirectory() || targetStat.isSymbolicLink() || !targetStat.isFile()) {
+            throw new ValidationError(field);
+        }
+    } catch (error) {
+        if (error instanceof ValidationError) throw error;
+        throw new ValidationError(field);
+    }
+    return resolvedTarget;
+}
+
 class ImportHojHandler extends Handler {
     async fromFile(domainId: string, zipfile: string, knowledgeMapId?: string) {
         const knowledge = await ProblemModel.resolveProgrammingKnowledgeMap(knowledgeMapId);
@@ -63,6 +95,13 @@ class ImportHojHandler extends Handler {
                     return true;
                 };
                 if (!(await isValidPid(pdoc.problemId))) pdoc.display_id = null;
+                const testcaseBaseDir = path.join(tmp, folder);
+                const resolvedSamples: Array<{ input: string; output: string; inputPath: string; outputPath: string; score?: number }> = [];
+                for (const tc of doc.samples) {
+                    const inputPath = await resolveSafeTestcasePath(testcaseBaseDir, tc?.input, 'input');
+                    const outputPath = await resolveSafeTestcasePath(testcaseBaseDir, tc?.output, 'output');
+                    resolvedSamples.push({ input: tc.input, output: tc.output, inputPath, outputPath, score: tc.score });
+                }
                 const pid = await ProblemModel.addTrustedProgrammingProblem(
                     domainId,
                     pdoc.display_id || '',
@@ -81,9 +120,9 @@ class ImportHojHandler extends Handler {
                     config.filename = pdoc.ioReadFileName.split('.')[0].trim();
                 }
                 const tasks = [];
-                for (const tc of doc.samples) {
-                    tasks.push(ProblemModel.addTestdata(domainId, pid, tc.input, path.join(tmp, folder, tc.input)));
-                    tasks.push(ProblemModel.addTestdata(domainId, pid, tc.output, path.join(tmp, folder, tc.output)));
+                for (const tc of resolvedSamples) {
+                    tasks.push(ProblemModel.addTestdata(domainId, pid, tc.input, tc.inputPath));
+                    tasks.push(ProblemModel.addTestdata(domainId, pid, tc.output, tc.outputPath));
                     config.subtasks.push({
                         ...(tc.score ? { score: tc.score } : {}),
                         cases: [

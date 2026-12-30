@@ -528,4 +528,13 @@ describe('P2.14 managed problem publication persistence', () => {
         expect(calls.problemUpdates).to.have.lengthOf(0);
         expect(calls.updates).to.have.lengthOf(0);
     });
+
+    it('unconditionally unsets legacy knowledgeMapId on publication and never writes it into $set', async () => {
+        problemDoc.knowledgeMapId = new ObjectId('64a000000000000000000001');
+        const result = await publication.commitManagedProblemPublication(input());
+        expect(Object.hasOwn(result, 'knowledgeMapId')).to.equal(false);
+        expect(Object.hasOwn(problemDoc, 'knowledgeMapId')).to.equal(false);
+        expect(Object.hasOwn(calls.problemUpdates[0].update.$set, 'knowledgeMapId')).to.equal(false);
+        expect(calls.problemUpdates[0].update.$unset).to.have.property('knowledgeMapId', '');
+    });
 });

@@ -201,3 +201,50 @@ class Progress(unittest.TestCase):
                 if proc.poll() is None:
                     proc.terminate()
                 proc.wait(8)
+
+    def test_main_advances_last_capacity_when_capacity_accepted_despite_partial_item_rejection(self):
+        cap_path = self.root / "capacity.json"
+        observed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cap_path.write_text(json.dumps({
+            "observedAt": observed_at,
+            "connectionLimit": 1600,
+            "occupied": 12,
+        }))
+        tick1_items = [
+            {"app": APP, "stream": KEY, "serviceId": "v1", "clientId": "pub1", "bytes": 100, "observedAt": observed_at},
+            {"app": APP, "stream": KEY[:-1] + "8", "serviceId": "v1", "clientId": "pub2", "bytes": 200, "observedAt": observed_at},
+        ]
+        tick2_items = [
+            {"app": APP, "stream": KEY, "serviceId": "v1", "clientId": "pub1", "bytes": 150, "observedAt": observed_at},
+        ]
+        posted = []
+
+        def fake_request(_url, body=None):
+            posted.append(body)
+            if len(posted) == 1:
+                return {"code": 0, "accepted": 1, "capacityAccepted": True}
+            return {"code": 0, "accepted": 1, "capacityAccepted": False}
+
+        with (
+            patch.object(sys, "argv", [
+                "recording_progress.py",
+                "--recordings", str(self.recordings),
+                "--capacity", str(cap_path),
+                "--samples", "2",
+                "--interval", "1",
+            ]),
+            patch.object(rp.Tracker, "collect", side_effect=[tick1_items, tick2_items]),
+            patch.object(rp, "request_json", side_effect=fake_request),
+            patch.object(rp.time, "sleep"),
+            self.assertLogs(rp.LOG, level="ERROR") as logs,
+        ):
+            exit_code = rp.main()
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(len(posted), 2)
+        self.assertIn("capacity", posted[0])
+        self.assertNotIn("capacity", posted[1])
+        self.assertEqual(
+            [msg for msg in logs.output if "progress delivery failed" in msg],
+            [logs.output[0]],
+        )

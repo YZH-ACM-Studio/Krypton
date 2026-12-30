@@ -35,6 +35,7 @@ import {
 } from '../lib/set-score-projection';
 import * as contest from './contest';
 import { isTeamBatchFinalizationPending } from './contest-participation';
+import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 import ProblemModel from './problem';
 import record from './record';
 import db from '../service/db';
@@ -1726,6 +1727,24 @@ export async function apply(ctx: Context) {
     await ctx.db.ensureIndexes(midExamAppendBatches,
         { key: { domainId: 1, tid: 1, batchId: 1 }, unique: true, name: 'midExamAppendBatchId' },
         { key: { domainId: 1, tid: 1, order: 1 }, unique: true, name: 'midExamAppendOrder' });
+    ctx.on('contest/del', async (domainId, tid) => {
+        const roundDocs = await rounds.find({ domainId, tid }, { projection: { _id: 1 } }).toArray();
+        const roundIds = roundDocs.map((doc) => doc._id).filter((id): id is ObjectId => id != null);
+        if (roundIds.length > 0) {
+            await answers.deleteMany({ domainId, roundId: { $in: roundIds } });
+        }
+        await Promise.all([
+            rounds.deleteMany({ domainId, tid }),
+            operations.deleteMany({ domainId, tid }),
+            midExamAppendBatches.deleteMany({ domainId, tid }),
+        ]);
+    });
+    ctx.on('domain/delete', (domainId: string) => settleDomainCleanupOperations(domainId, [
+        () => answers.deleteMany({ domainId }),
+        () => rounds.deleteMany({ domainId }),
+        () => operations.deleteMany({ domainId }),
+        () => midExamAppendBatches.deleteMany({ domainId }),
+    ]));
 }
 
 global.Hydro = global.Hydro || { model: {} } as typeof global.Hydro;

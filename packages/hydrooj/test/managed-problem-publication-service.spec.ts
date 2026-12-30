@@ -326,14 +326,14 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
     if (request === './managed-problem-authoring') {
         return new Proxy(
             {
-                prepareManagedProblemDraft: async (input: any) => ({
-                    workingTitle: input.workingTitle,
-                    content: input.content,
-                    difficulty: input.difficulty,
+                prepareManagedProblemDraft: async (_domainId: string, input: any) => ({
+                    workingTitle: input?.workingTitle,
+                    content: input?.content,
+                    difficulty: input?.difficulty,
                     sourceMeta: { template: 'self', year: 2026 },
-                    knowledgeMapId: '507f1f77bcf86cd799439010',
-                    selectedMindmapNodeIds: input.mindmapNodeIds,
+                    selectedMindmapNodeIds: input?.mindmapNodeIds,
                     tags: ['自命题'],
+                    ...(input?.authorUid !== undefined ? { authorUid: input.authorUid } : {}),
                 }),
                 materializeKnowledgeMindmapTags: async (input: unknown, options: any) => ({
                     mapId: options.knowledgeMapId || '507f1f77bcf86cd799439010',
@@ -383,6 +383,11 @@ Module._load = function load(request: string, parent: NodeModule, isMain: boolea
         return {
             deriveManagedSourceTags: () => ['自命题'],
             legacyImportSourceMeta,
+        };
+    }
+    if (request === './virtual-account') {
+        return {
+            isVirtualAccountDoc: (doc: any) => Boolean(doc && (doc.isVirtual === true || doc._udoc?.isVirtual === true)),
         };
     }
     if (request.startsWith('.')) return genericRelativeStub;
@@ -541,8 +546,55 @@ describe('managed programming creation boundary', () => {
 
         expect(result.pid).to.equal('P3107');
         expect(documentAddCalls).to.have.lengthOf(1);
+        expect(Object.hasOwn(documentAddCalls[0][7], 'knowledgeMapId')).to.equal(false);
         expect(bootstrapAuthorCalls).to.have.lengthOf(1);
         expect(bootstrapAuthorCalls[0].slice(0, 3)).to.deep.equal(['system', result.docId, 2]);
+    });
+
+    it('rejects virtual account authorUid in createManagedProgrammingDraft and virtual imported owner in ProblemModel.import', async () => {
+        importedAuthorResult = { _id: 500, uname: 'virtual-500', isVirtual: true };
+        let draftErr: unknown;
+        try {
+            await ProblemModel.createManagedProgrammingDraft(
+                'system',
+                {
+                    workingTitle: '虚拟出题人',
+                    content: '# 题面',
+                    difficulty: 3,
+                    sourceMeta: { template: 'self', year: 2026 },
+                    mindmapNodeIds: ['node-1'],
+                    authorUid: 500,
+                },
+                2,
+                { _id: 2, hasPerm: () => false, hasPriv: () => true },
+            );
+        } catch (error) {
+            draftErr = error;
+        }
+        expect(draftErr).to.be.instanceOf(TestValidationError);
+        expect(documentAddCalls).to.have.lengthOf(0);
+
+        const directory = await mkdtemp(join(tmpdir(), 'krypton-import-virtual-owner-'));
+        try {
+            await writeFile(join(directory, 'problem.yaml'), ['owner: 500', 'title: Virtual owner', 'content: "# Statement"', ''].join('\n'));
+            let importErr: unknown;
+            try {
+                await ProblemModel.import('system', directory, {
+                    keepOriginalAuthor: true,
+                    actorUser: { _id: 2, hasPerm: () => false, hasPriv: () => true },
+                });
+            } catch (error) {
+                importErr = error;
+            }
+            expect(importErr).to.be.instanceOf(Error);
+            if (!(importErr instanceof Error)) throw new Error('expected import error');
+            expect(importErr.message).to.equal('Failed to import problem .');
+            expect(importErr.cause).to.be.instanceOf(TestValidationError);
+            expect(documentAddCalls).to.have.lengthOf(0);
+        } finally {
+            importedAuthorResult = null;
+            await rm(directory, { recursive: true, force: true });
+        }
     });
 
     it('merges limits and included files into exactly one validated Hydro config before creating a draft', async (t) => {
@@ -977,7 +1029,7 @@ describe('managed programming publication service seam', () => {
 
         expect(settled).to.equal(false);
         expect(publicationCommits[0].expectedStructureRevision).to.equal(9);
-        expect(publicationCommits[0].knowledgeMapId).to.equal(draft.knowledgeMapId);
+        expect(Object.hasOwn(publicationCommits[0], 'knowledgeMapId')).to.equal(false);
         expect(cleanupCalls).to.have.lengthOf(1);
         releaseObserver();
 
@@ -1284,5 +1336,57 @@ describe('managed programming publication service seam', () => {
         }
         expect(failure).to.be.instanceOf(TestMetadataConflictError);
         expect(publicationCommits).to.deep.equal([]);
+    });
+
+    it('mirrors knowledgeNodeIds equal to selectedMindmapNodeIds on updateManagedProgrammingReview', async () => {
+        const nodeB = new ObjectId('64b000000000000000000022').toHexString();
+        const patchedSets: any[] = [];
+        const origEditWithClaim = ProblemModel.editWithClaim;
+        ProblemModel.editWithClaim = async (_claim: any, $set: any) => {
+            patchedSets.push($set);
+            return { ...currentDraft, ...$set };
+        };
+        try {
+            currentDraft = {
+                ...draft,
+                aclWriteClaim: {
+                    requestId: 'review-update-req',
+                    actor: 2,
+                    operation: 'managed-review-update',
+                    capability: 'metadata',
+                    state: 'active',
+                },
+            };
+            const origWithClaim = ProblemModel.withAuthorizedWriteClaim;
+            ProblemModel.withAuthorizedWriteClaim = async (_d: any, _p: any, _u: any, op: string, work: any) =>
+                work({
+                    domainId: 'system',
+                    pid: 7,
+                    actor: 2,
+                    operation: op,
+                    capability: 'metadata',
+                    state: 'active',
+                    requestId: 'review-update-req',
+                });
+            try {
+                await ProblemModel.updateManagedProgrammingReview({
+                    domainId: 'system',
+                    docId: 7,
+                    workingTitle: '审核后标题',
+                    difficulty: 5,
+                    selectedMindmapNodeIds: [nodeB],
+                    expectedStructureRevision: 9,
+                    actor: 2,
+                    user: { _id: 2 },
+                });
+            } finally {
+                ProblemModel.withAuthorizedWriteClaim = origWithClaim;
+            }
+            expect(patchedSets).to.have.lengthOf(1);
+            expect(patchedSets[0].managedAuthoring.selectedMindmapNodeIds.map(String)).to.deep.equal([nodeB]);
+            expect(patchedSets[0].knowledgeNodeIds.map(String)).to.deep.equal([nodeB]);
+        } finally {
+            ProblemModel.editWithClaim = origEditWithClaim;
+        }
     });
 });

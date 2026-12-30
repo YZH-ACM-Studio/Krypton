@@ -1,4 +1,3 @@
-import { hasTeachPaperScores, readStoredSetConfig, resolveRoundCloseReason } from '@hydrooj/common';
 import { parseOptionalExpectedControlVersion } from '../lib/set-student-state';
 import { isActiveTeachCollaboratorForContestDoc } from '../lib/teach-access';
 import { assertSetCapability } from '../lib/set-permissions';
@@ -25,12 +24,16 @@ import {
     BASIC_OBJECTIVE_KIND,
     type BasicObjectiveKind,
     effectiveProblemKind,
+    hasTeachPaperScores,
     isBasicObjectiveKind,
     parseProblemKindSlug,
     PROBLEM_KIND_SLUGS,
     PROBLEM_KIND_TO_SLUG,
     PROBLEM_KINDS,
+    type ProblemConfigFile,
     problemKindToSlug,
+    readStoredSetConfig,
+    resolveRoundCloseReason,
 } from '@hydrooj/common';
 import parser from '@hydrooj/utils/lib/search';
 import type { WorkspaceEdition } from '../lib/issued-workspace';
@@ -116,6 +119,7 @@ import { hasIndividualPaper, openLegacyPaperOnEntry } from '../lib/legacy-paper-
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { isActiveSupplementRound, settleParticipantRounds } from '../model/set-round';
 import { getProblemConfigErrorText, isProblemConfigFilename, parseProblemConfigObject, parseStructuredRegionSubmission } from '../lib/problem-config';
+import { parseConfig } from '../lib/testdataConfig';
 import { assertDistinctFileTargets, assertProblemFileRename, testdataConfigName } from '../lib/problem-testdata-files';
 import { problemSetIdFromSubmission } from '../lib/problem-set-submit-enroll';
 import { currentSetProblemPids, projectCurrentSetTdoc } from '../lib/set-problem-access';
@@ -1214,7 +1218,7 @@ export class ProblemMainHandler extends Handler {
         virtualOwnerUid = '',
     ) {
         const domainId = String(this.domain?._id);
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, { includeManagedContainers: false, preserveLoadedManagedContainers: true });
         problem.assertProblemAclDomain(this.user, domainId);
         if (!problem.canBrowseProblemBank(this.user)) {
             if (quick || this.request.json) throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
@@ -1797,7 +1801,7 @@ export class ProblemReviewHandler extends Handler {
     @param('status', Types.Range(['all', 'draft', 'confirmed']), true)
     async get(_domainId: string, page = 1, q = '', limit: number, status: 'all' | 'draft' | 'confirmed' = 'all') {
         const domainId = String(this.domain?._id);
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, { includeManagedContainers: false, preserveLoadedManagedContainers: true });
         problem.assertProblemAclDomain(this.user, domainId);
         if (!canReviewPidNamespaceProblems(this.user, domainId)) throw new PermissionError(PERM.PERM_EDIT_PROBLEM);
 
@@ -1985,10 +1989,10 @@ export class ProblemPidNamespaceHandler extends Handler {
         editAll: boolean,
     ) {
         const domainId = String(this.domain?._id);
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, { includeManagedContainers: false, preserveLoadedManagedContainers: true });
         problem.assertProblemAclDomain(this.user, domainId);
         const target = await user.getById(domainId, targetUid);
-        if (!target || target._id !== targetUid) throw new ValidationError('targetUid');
+        if (!target || target._id !== targetUid || isVirtualAccountDoc(target)) throw new ValidationError('targetUid');
         const namespace = await setPidNamespaceMember({
             domainId,
             namespaceId,
@@ -2105,7 +2109,7 @@ export class ProblemRandomHandler extends Handler {
             this.response.redirect = this.url('training_main');
             return;
         }
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, { includeManagedContainers: false, preserveLoadedManagedContainers: true });
         problem.assertProblemAclDomain(this.user, domainId);
         if (!problem.canBrowseProblemBank(this.user)) {
             this.response.redirect = this.url('training_main');
@@ -2177,10 +2181,174 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
     udoc: User;
     psdoc: ProblemStatusDoc;
     protected canEditLoadedProblem = false;
+    protected canEditLoadedProblemTags = false;
+    protected canEditLoadedProblemMetadata = false;
     protected canSubmitLoadedProblem = false;
     protected studentPaper?: Tdoc;
     protected virtualAttempt?: import('../model/virtual-contest').VirtualContestAttemptDoc;
     protected knowledgeNodeIdsForDetail: string[] = [];
+
+    protected get shouldHydrateProblemDetail(): boolean {
+        return (this.request?.method || 'get').toLowerCase() !== 'post';
+    }
+
+    protected get shouldLoadProblemStatus(): boolean {
+        return this.shouldHydrateProblemDetail;
+    }
+
+    protected get shouldLoadProblemOwner(): boolean {
+        return this.shouldHydrateProblemDetail;
+    }
+
+    protected get shouldLoadPracticePolicy(): boolean {
+        return this.shouldHydrateProblemDetail;
+    }
+
+    protected canManageLoadedContest(): boolean {
+        return (
+            !!this.tdoc &&
+            (this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST) || this.user.hasPriv(PRIV.PRIV_EDIT_SYSTEM))
+        );
+    }
+
+    protected computeCanEditLoadedProblem(): boolean {
+        return (
+            this.canEditLoadedProblem ||
+            problem.canEditProblemData(this.user, this.pdoc) ||
+            this.canEditLoadedProblemTags ||
+            problem.canEditProblemTags(this.user, this.pdoc) ||
+            this.canEditLoadedProblemMetadata ||
+            problem.canEditProblemMetadata(this.user, this.pdoc) ||
+            problem.canManageProblemCollaborators(this.user, this.pdoc) ||
+            problem.canManageProblemContributions(this.user, this.pdoc)
+        );
+    }
+
+    protected async loadVisibleKnowledgeDetail(nodeIds: string[]) {
+        if (!nodeIds.length) return null;
+        return materializeKnowledgeMindmapTags(nodeIds, {
+            required: false,
+            actor: this.user,
+            filterUnauthorized: true,
+        })
+            .then((knowledge) => {
+                if (!knowledge.nodePaths.length) return { view: null, visibleNodeIds: [] as ObjectId[] | string[] };
+                const distinctMaps = new Map<string, { id: string; title: string }>();
+                for (const pathItem of knowledge.nodePaths) {
+                    if (!distinctMaps.has(pathItem.mapId)) {
+                        distinctMaps.set(pathItem.mapId, { id: pathItem.mapId, title: pathItem.mapTitle });
+                    }
+                }
+                const maps = [...distinctMaps.values()];
+                return {
+                    view: {
+                        id: maps[0]?.id || '',
+                        title: maps[0]?.title || '',
+                        maps,
+                        nodes: knowledge.nodePaths,
+                    },
+                    visibleNodeIds: knowledge.nodeIds,
+                };
+            })
+            .catch((error) => {
+                if (!isStaleKnowledgeMapError(error)) throw error;
+                logger.warn(
+                    'Stale knowledge map omitted from problem detail domain=%s pid=%d actor=%d stage=detail result=omitted error=%o',
+                    this.pdoc.domainId,
+                    this.pdoc.docId,
+                    this.user._id,
+                    error,
+                );
+                return null;
+            });
+    }
+
+    protected async buildClientSafeResponsePdoc(options?: {
+        knowledgeDetail?: { view: unknown; visibleNodeIds: Array<ObjectId | string> } | null;
+        canManageContest?: boolean;
+    }): Promise<ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> }> {
+        const tid = this.tdoc?.docId;
+        const canManageContest = options?.canManageContest ?? this.canManageLoadedContest();
+        const responsePdoc: ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> } = { ...this.pdoc };
+        delete responsePdoc.antiAiMarkers;
+        delete responsePdoc.referenceSolution;
+        delete responsePdoc.authorSelfCheck;
+        delete responsePdoc.managedAuthoring;
+        if (responsePdoc.statementFormat === 'structured-v1') {
+            try {
+                const view = programmingStatementClientView(responsePdoc.programmingStatement, responsePdoc.config);
+                if (compileProgrammingStatement(responsePdoc.programmingStatement) !== responsePdoc.content) {
+                    throw new ValidationError('content', null, localizedErrorText`结构化题面投影不一致`);
+                }
+                responsePdoc.programmingStatementView = view;
+                delete responsePdoc.programmingStatement;
+            } catch (error) {
+                logger.error(
+                    'Programming statement render rejected domain=%s pid=%s docId=%d actor=%d statementFormat=%s revision=%s stage=detail-serialize result=denied error=%o',
+                    this.pdoc.domainId,
+                    this.pdoc.pid || '-',
+                    this.pdoc.docId,
+                    this.user._id,
+                    this.pdoc.statementFormat,
+                    this.pdoc.structureRevision ?? '-',
+                    error,
+                );
+                if (error instanceof ProgrammingStatementValidationError) {
+                    throw localizeErrorParameter(
+                        new ValidationError(error.field, null, error.message),
+                        2,
+                        error.localizedMessage.template,
+                        ...error.localizedMessage.params,
+                    );
+                }
+                throw error;
+            }
+        } else {
+            delete responsePdoc.programmingStatement;
+        }
+        const ordinaryProgramming = !tid && !this.virtualAttempt && effectiveProblemKind(this.pdoc) === 'programming';
+        if (ordinaryProgramming) {
+            try {
+                responsePdoc.reactions = parseStoredProblemReactions(this.pdoc.reactions);
+            } catch (error) {
+                logger.error(
+                    'Problem reaction serialize rejected domain=%s pid=%d actor=%d stage=detail-serialize result=denied error=%o',
+                    this.pdoc.domainId,
+                    this.pdoc.docId,
+                    this.user._id,
+                    error,
+                );
+                throw new ValidationError('reactions', null, localizedErrorText`题目反应数据无效`);
+            }
+        } else {
+            delete responsePdoc.reactions;
+        }
+        if (tid) {
+            delete responsePdoc.knowledgeMapId;
+            delete responsePdoc.knowledgeNodeIds;
+            if (!canManageContest) {
+                delete (responsePdoc as Partial<ProblemDoc>).owner;
+            }
+        } else {
+            const nodeIds = this.knowledgeNodeIdsForDetail.length
+                ? this.knowledgeNodeIdsForDetail
+                : resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${this.pdoc.domainId}/${this.pdoc.docId}`);
+            if (nodeIds.length) {
+                const knowledgeDetail =
+                    options && Object.hasOwn(options, 'knowledgeDetail')
+                        ? options.knowledgeDetail
+                        : await this.loadVisibleKnowledgeDetail(nodeIds);
+                if (knowledgeDetail && knowledgeDetail.visibleNodeIds.length) {
+                    responsePdoc.knowledgeNodeIds = knowledgeDetail.visibleNodeIds as any;
+                } else {
+                    delete responsePdoc.knowledgeMapId;
+                    delete responsePdoc.knowledgeNodeIds;
+                }
+            }
+        }
+        return responsePdoc;
+    }
+
     protected practicePageContext?: {
         controlled: boolean;
         bypassed: boolean;
@@ -2440,6 +2608,8 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             : null;
         if (!tid) {
             this.canEditLoadedProblem = problem.canEditProblemContent(this.user, this.pdoc);
+            this.canEditLoadedProblemTags = problem.canEditProblemTags(this.user, this.pdoc);
+            this.canEditLoadedProblemMetadata = problem.canEditProblemMetadata(this.user, this.pdoc);
             this.knowledgeNodeIdsForDetail = resolveProblemKnowledgeNodeIds(this.pdoc, `problem ${domainId}/${this.pdoc.docId}`);
             // `managedAuthoring` is read only to evaluate the author draft
             // capability. Keep the internal workflow state out of hooks and
@@ -2540,147 +2710,96 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
             this.pdoc.config.langs = ['objective', 'submit_answer'].includes(this.pdoc.config.type) ? ['_'] : intersection(baseLangs, ...t);
         }
         await this.ctx.parallel('problem/get', this.pdoc, this);
-        if (this.virtualAttempt && (practiceContainerKind || practiceContainerId || practiceScopeKind || practiceScopeId)) {
-            throw new ValidationError('virtual', null, localizedErrorText`比赛或 VP 提交不能使用真实性训练上下文`);
-        }
-        this.practicePageContext = this.virtualAttempt
-            ? undefined
-            : await this.resolvePracticePageContext(practiceContainerKind, practiceContainerId, practiceScopeKind, practiceScopeId, practicePreview);
-        this.practiceEnforcement = undefined;
-        if (
-            !this.practicePageContext?.controlled &&
-            !this.practicePageContext?.bypassed &&
-            canApplyInheritedPracticeEnforcement({ virtualAttempt: this.virtualAttempt, tdoc: this.tdoc })
-        ) {
-            this.practiceEnforcement = await resolveInheritedPracticeEnforcement({
-                domainId: this.pdoc.domainId,
-                user: this.user,
-                pid: this.pdoc.docId,
-            });
-            if (inheritedPracticeEnforcementIsActive(this.practiceEnforcement)) {
-                logger.info(
-                    'Inherited practice enforcement applied domain=%s uid=%d pid=%d paste=%s ideOnly=%s stage=problem-entry result=success',
-                    this.pdoc.domainId,
-                    this.user._id,
-                    this.pdoc.docId,
-                    this.practiceEnforcement.prohibitExternalCodeInjection,
-                    this.practiceEnforcement.removeIndependentSubmitForm,
-                );
+        if (this.shouldLoadPracticePolicy) {
+            if (this.virtualAttempt && (practiceContainerKind || practiceContainerId || practiceScopeKind || practiceScopeId)) {
+                throw new ValidationError('virtual', null, localizedErrorText`比赛或 VP 提交不能使用真实性训练上下文`);
+            }
+            this.practicePageContext = this.virtualAttempt
+                ? undefined
+                : await this.resolvePracticePageContext(practiceContainerKind, practiceContainerId, practiceScopeKind, practiceScopeId, practicePreview);
+            this.practiceEnforcement = undefined;
+            if (
+                !this.practicePageContext?.controlled &&
+                !this.practicePageContext?.bypassed &&
+                canApplyInheritedPracticeEnforcement({ virtualAttempt: this.virtualAttempt, tdoc: this.tdoc })
+            ) {
+                this.practiceEnforcement = await resolveInheritedPracticeEnforcement({
+                    domainId: this.pdoc.domainId,
+                    user: this.user,
+                    pid: this.pdoc.docId,
+                });
+                if (inheritedPracticeEnforcementIsActive(this.practiceEnforcement)) {
+                    logger.info(
+                        'Inherited practice enforcement applied domain=%s uid=%d pid=%d paste=%s ideOnly=%s stage=problem-entry result=success',
+                        this.pdoc.domainId,
+                        this.user._id,
+                        this.pdoc.docId,
+                        this.practiceEnforcement.prohibitExternalCodeInjection,
+                        this.practiceEnforcement.removeIndependentSubmitForm,
+                    );
+                }
             }
         }
         [this.psdoc, this.udoc] = await Promise.all([
-            problem.getStatus(this.pdoc.domainId, this.pdoc.docId, this.user._id),
-            tid ? Promise.resolve(null) : user.getById(this.pdoc.domainId, this.pdoc.owner),
+            this.shouldLoadProblemStatus ? problem.getStatus(this.pdoc.domainId, this.pdoc.docId, this.user._id) : Promise.resolve(null),
+            !tid && this.shouldLoadProblemOwner ? user.getById(this.pdoc.domainId, this.pdoc.owner) : Promise.resolve(null),
         ]);
+        const postContestPracticeActive = !this.virtualAttempt && postContestProblemMode === 'correction';
+        const buildNavigation = async () => {
+            let navigation = this.tdoc ? await projectCurrentSetTdoc(this.tdoc, this.user._id, canManageContest, this.tsdoc) : this.tdoc;
+            // Practice keeps today's statement and files, but the letters still refer to the issued paper.
+            if (
+                studentEntry &&
+                postContestPracticeActive &&
+                (this.request?.method || 'get').toLowerCase() === 'get' &&
+                hasIndividualPaper(this.tdoc)
+            ) {
+                const { legacyWorkspacePaper, issuedProblemOrder } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
+                const paper = await legacyWorkspacePaper(this.tdoc, this.user._id, this.tsdoc);
+                if (paper) navigation = { ...navigation, pids: issuedProblemOrder(paper, navigation.pids) };
+            }
+            return navigation;
+        };
+        if (!this.shouldHydrateProblemDetail) {
+            if (this instanceof ProblemSubmitHandler && (this.request?.method || 'get').toLowerCase() !== 'post') {
+                const responsePdoc = await this.buildClientSafeResponsePdoc({ canManageContest });
+                const navigation = await buildNavigation();
+                this.response.body = {
+                    pdoc: responsePdoc,
+                    title: this.pdoc.title,
+                    tdoc: navigation,
+                    canSubmitProblem: this.canSubmitLoadedProblem,
+                    ...(examAttempt ? { examAttempt } : {}),
+                    ...(this.practicePageContext ? { practiceIntegrity: this.practicePageContext } : {}),
+                    ...(inheritedPracticeEnforcementIsActive(this.practiceEnforcement) ? { practiceEnforcement: this.practiceEnforcement } : {}),
+                    ...(this.virtualAttempt ? { virtualContestActive: true } : {}),
+                };
+                if (this.virtualAttempt) this.response.addHeader('Cache-Control', 'no-store');
+                if (this.tdoc && this.tsdoc) {
+                    const fields = ['attend', 'startAt'];
+                    if (this.tdoc.duration) fields.push('endAt');
+                    if (!this.tdoc.setConfig && (await contest.canShowSelfRecordForUser.call(this, this.tdoc, true))) fields.push('detail');
+                    this.response.body.tsdoc = pick(this.tsdoc, fields);
+                }
+                this.UiContext.extraTitleContent = this.pdoc.title;
+            } else if (this instanceof ProblemFilesHandler && this.response.body) {
+                this.response.body.canEditProblem = this.computeCanEditLoadedProblem();
+            }
+            return;
+        }
         const [scnt, dcnt, authorUdocs, dataContributorUdocs, knowledgeDetail, virtualOwner] = await Promise.all([
             solution.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             discussion.count(this.pdoc.domainId, { parentId: this.pdoc.docId }),
             tid ? Promise.resolve([]) : problemAuthorUsers(this.pdoc, this.udoc),
             tid ? Promise.resolve([]) : problemDataContributorUsers(this.pdoc),
-            !tid && this.knowledgeNodeIdsForDetail.length
-                ? materializeKnowledgeMindmapTags(this.knowledgeNodeIdsForDetail, {
-                      required: false,
-                      actor: this.user,
-                      filterUnauthorized: true,
-                  })
-                      .then((knowledge) => {
-                          if (!knowledge.nodePaths.length) return { view: null, visibleNodeIds: [] };
-                          const distinctMaps = new Map<string, { id: string; title: string }>();
-                          for (const pathItem of knowledge.nodePaths) {
-                              if (!distinctMaps.has(pathItem.mapId)) {
-                                  distinctMaps.set(pathItem.mapId, { id: pathItem.mapId, title: pathItem.mapTitle });
-                              }
-                          }
-                          const maps = [...distinctMaps.values()];
-                          return {
-                              view: {
-                                  id: maps[0]?.id || '',
-                                  title: maps[0]?.title || '',
-                                  maps,
-                                  nodes: knowledge.nodePaths,
-                              },
-                              visibleNodeIds: knowledge.nodeIds,
-                          };
-                      })
-                      .catch((error) => {
-                          if (!isStaleKnowledgeMapError(error)) throw error;
-                          logger.warn(
-                              'Stale knowledge map omitted from problem detail domain=%s pid=%d actor=%d stage=detail result=omitted error=%o',
-                              this.pdoc.domainId,
-                              this.pdoc.docId,
-                              this.user._id,
-                              error,
-                          );
-                          return null;
-                      })
-                : Promise.resolve(null),
+            !tid && this.knowledgeNodeIdsForDetail.length ? this.loadVisibleKnowledgeDetail(this.knowledgeNodeIdsForDetail) : Promise.resolve(null),
             !tid
                 ? getVirtualAccountByUid(this.pdoc.owner).then((view) => (view ? toVirtualAccountSummary(view) : null))
                 : Promise.resolve(null),
         ]);
         const knowledgeMapView = knowledgeDetail?.view ?? null;
-        const responsePdoc: ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> } = { ...this.pdoc };
-        delete responsePdoc.antiAiMarkers;
-        delete responsePdoc.referenceSolution;
-        delete responsePdoc.authorSelfCheck;
-        if (responsePdoc.statementFormat === 'structured-v1') {
-            try {
-                const view = programmingStatementClientView(responsePdoc.programmingStatement, responsePdoc.config);
-                if (compileProgrammingStatement(responsePdoc.programmingStatement) !== responsePdoc.content) {
-                    throw new ValidationError('content', null, localizedErrorText`结构化题面投影不一致`);
-                }
-                responsePdoc.programmingStatementView = view;
-                delete responsePdoc.programmingStatement;
-            } catch (error) {
-                logger.error(
-                    'Programming statement render rejected domain=%s pid=%s docId=%d actor=%d statementFormat=%s revision=%s stage=detail-serialize result=denied error=%o',
-                    this.pdoc.domainId,
-                    this.pdoc.pid || '-',
-                    this.pdoc.docId,
-                    this.user._id,
-                    this.pdoc.statementFormat,
-                    this.pdoc.structureRevision ?? '-',
-                    error,
-                );
-                if (error instanceof ProgrammingStatementValidationError) {
-                    throw localizeErrorParameter(
-                        new ValidationError(error.field, null, error.message),
-                        2,
-                        error.localizedMessage.template,
-                        ...error.localizedMessage.params,
-                    );
-                }
-                throw error;
-            }
-        } else {
-            delete responsePdoc.programmingStatement;
-        }
+        const responsePdoc = await this.buildClientSafeResponsePdoc({ knowledgeDetail, canManageContest });
         const ordinaryProgramming = !tid && !this.virtualAttempt && effectiveProblemKind(this.pdoc) === 'programming';
-        if (ordinaryProgramming) {
-            try {
-                responsePdoc.reactions = parseStoredProblemReactions(this.pdoc.reactions);
-            } catch (error) {
-                logger.error(
-                    'Problem reaction serialize rejected domain=%s pid=%d actor=%d stage=detail-serialize result=denied error=%o',
-                    this.pdoc.domainId,
-                    this.pdoc.docId,
-                    this.user._id,
-                    error,
-                );
-                throw new ValidationError('reactions', null, localizedErrorText`题目反应数据无效`);
-            }
-        } else {
-            delete responsePdoc.reactions;
-        }
-        if (knowledgeDetail && this.knowledgeNodeIdsForDetail.length) {
-            if (knowledgeDetail.visibleNodeIds.length) {
-                responsePdoc.knowledgeNodeIds = knowledgeDetail.visibleNodeIds;
-            } else {
-                delete responsePdoc.knowledgeMapId;
-                delete responsePdoc.knowledgeNodeIds;
-            }
-        }
-        const postContestPracticeActive = !this.virtualAttempt && postContestProblemMode === 'correction';
         let contestSelfStatus: { rid: string; status: number } | null | undefined;
         if (
             tid &&
@@ -2742,24 +2861,9 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
                 throw new ValidationError('antiAiMarkers', null, localizedErrorText`防 AI 标记数据无效，请联系题目维护者`);
             }
         }
-        let navigation = this.tdoc ? await projectCurrentSetTdoc(this.tdoc, this.user._id, canManageContest, this.tsdoc) : this.tdoc;
-        // Practice keeps today's statement and files, but the letters still refer to the issued paper.
-        if (studentEntry && postContestPracticeActive && this.request.method === 'get' && hasIndividualPaper(this.tdoc)) {
-            const { legacyWorkspacePaper, issuedProblemOrder } = require('../lib/issued-workspace') as typeof import('../lib/issued-workspace');
-            const paper = await legacyWorkspacePaper(this.tdoc, this.user._id, this.tsdoc);
-            if (paper) navigation = { ...navigation, pids: issuedProblemOrder(paper, navigation.pids) };
-        }
+        const navigation = await buildNavigation();
         const ownerUdoc = tid && this.tdoc.owner !== this.pdoc.owner ? await user.getById(this.pdoc.domainId, this.tdoc.owner) : null;
-        const canEditProblem =
-            this.canEditLoadedProblem ||
-            problem.canEditProblemData(this.user, this.pdoc) ||
-            problem.canEditProblemTags(this.user, this.pdoc) ||
-            problem.canEditProblemMetadata(this.user, this.pdoc) ||
-            problem.canManageProblemCollaborators(this.user, this.pdoc) ||
-            problem.canManageProblemContributions(this.user, this.pdoc);
-        if (tid && !canManageContest) {
-            delete (responsePdoc as Partial<ProblemDoc>).owner;
-        }
+        const canEditProblem = this.computeCanEditLoadedProblem();
         this.response.body = {
             pdoc: responsePdoc,
             udoc: tid ? null : this.udoc,
@@ -2926,16 +3030,20 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
         };
         const { pdoc } = this.response.body;
         const rewrite = (text: string) => rewriteFileUrls(text).content;
+        const contentRewritten = files.size > 0 && (!this.request.json || Boolean(pjax));
+        const descriptorsRewritten = files.size > 0;
         if (files.size) {
             if (!this.request.json || pjax) pdoc.content = mapStatementLanguages(pdoc.content, rewrite);
             rewriteStatementDescriptors(pdoc, rewrite);
         }
         const antiAiMarkerView = this.response.body.antiAiMarkerView;
-        if (antiAiMarkerView) {
+        if (antiAiMarkerView && descriptorsRewritten) {
             try {
                 const sources = statementSourcesForAntiAiMarkers(this.pdoc);
                 const replacementsByPath = new Map<string, AntiAiMarkerSourceReplacement[]>();
                 for (const marker of antiAiMarkerView.markers) {
+                    const isContentMarker = marker.path === 'content' || marker.path.startsWith('content.');
+                    if (isContentMarker ? !contentRewritten : !descriptorsRewritten) continue;
                     let replacements = replacementsByPath.get(marker.path);
                     if (!replacements) {
                         const source = sources.get(marker.path);
@@ -3145,6 +3253,14 @@ export class ProblemDetailHandler extends ContestDetailBaseHandler {
 }
 
 export class ProblemSubmitHandler extends ProblemDetailHandler {
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
+    protected get shouldLoadPracticePolicy(): boolean {
+        return true;
+    }
+
     private async assertContestSubmissionContext(tid?: ObjectId) {
         if (!tid && this.tdoc) throw new ValidationError('tid');
         if (!tid) return;
@@ -3690,6 +3806,18 @@ export class ProblemSubmitHandler extends ProblemDetailHandler {
 export class ProblemHackHandler extends ProblemDetailHandler {
     rdoc: RecordDoc;
 
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
+    protected get shouldLoadProblemStatus(): boolean {
+        return true;
+    }
+
+    protected get shouldLoadProblemOwner(): boolean {
+        return true;
+    }
+
     @param('rid', Types.ObjectId)
     @param('tid', Types.ObjectId, true)
     async prepare(_domainId: string, rid: ObjectId, tid?: ObjectId) {
@@ -3717,9 +3845,10 @@ export class ProblemHackHandler extends ProblemDetailHandler {
     }
 
     async get() {
+        const pdoc = await this.buildClientSafeResponsePdoc();
         this.response.template = 'problem_hack.html';
         this.response.body = {
-            pdoc: this.pdoc,
+            pdoc,
             udoc: this.udoc,
             rid: this.rdoc._id,
             title: this.pdoc.title,
@@ -3732,16 +3861,20 @@ export class ProblemHackHandler extends ProblemDetailHandler {
     @param('tid', Types.ObjectId, true)
     async post(_domainId: string, input = '', autoOrganizeInput = false, tid?: ObjectId) {
         const domainId = this.pdoc.domainId;
+        const file = this.request.files?.file;
+        const hasFile = Boolean(file && file.size > 0);
+        if (!hasFile && !input) throw new ValidationError('input');
+        if (hasFile && file.size > 2 * 1024 * 1024) throw new ValidationError('input');
         await this.limitRate('add_record', 60, system.get('limit.submission_user'), '{{user}}');
         await this.limitRate('add_record', 60, system.get('limit.submission'));
         const id = `${this.user._id}/${nanoid()}`;
-        if (this.request.files?.file?.size > 0) {
-            const file = this.request.files.file;
-            if (!file || file.size > 2 * 1024 * 1024) throw new ValidationError('input');
+        if (hasFile) {
             await storage.put(`submission/${id}`, file.filepath, this.user._id);
         } else if (input) {
             if (autoOrganizeInput) input = input.replace(/\s+\n/g, '\n').replace(/\s+ /g, ' ');
             await storage.put(`submission/${id}`, Buffer.from(input), this.user._id);
+        } else {
+            throw new ValidationError('input');
         }
         const rid = await record.add(domainId, this.pdoc.docId, this.user._id, this.rdoc.lang, this.rdoc.code, true, {
             contest: tid,
@@ -3756,14 +3889,20 @@ export class ProblemHackHandler extends ProblemDetailHandler {
 }
 
 export class ProblemManageHandler extends ProblemDetailHandler {
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
     async prepare() {
+        const canEditTags = this.canEditLoadedProblemTags || problem.canEditProblemTags(this.user, this.pdoc);
+        const canEditMetadata = this.canEditLoadedProblemMetadata || problem.canEditProblemMetadata(this.user, this.pdoc);
         const capability = this.canEditLoadedProblem
             ? 'content'
             : problem.canEditProblemData(this.user, this.pdoc)
               ? 'data'
-              : problem.canEditProblemTags(this.user, this.pdoc)
+              : canEditTags
                 ? 'tag'
-                : problem.canEditProblemMetadata(this.user, this.pdoc)
+                : canEditMetadata
                   ? 'metadata'
                   : problem.canManageProblemCollaborators(this.user, this.pdoc)
                     ? 'collaborators'
@@ -3775,7 +3914,7 @@ export class ProblemManageHandler extends ProblemDetailHandler {
             this.user,
             this.pdoc,
             capability,
-            problemWorkspaceProjection(capability, problem.canEditProblemTags(this.user, this.pdoc)),
+            problemWorkspaceProjection(capability, canEditTags),
         );
         this.canEditLoadedProblem = problem.canEditProblemContent(this.user, this.pdoc);
         // `_prepare` may have loaded the statement through a contest `tid`.
@@ -3790,6 +3929,10 @@ export class ProblemManageHandler extends ProblemDetailHandler {
 }
 
 export class ProblemEditHandler extends ProblemManageHandler {
+    protected get shouldLoadProblemOwner(): boolean {
+        return true;
+    }
+
     async get() {
         const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
         const { responsePdoc, preservedPrivateNodeIds } = await maskProblemKnowledgeNodesForActor(this.pdoc, this.user);
@@ -3909,7 +4052,7 @@ export class ProblemEditHandler extends ProblemManageHandler {
                       }
                     : {}),
             });
-        } else if (capabilities.canEditTags) {
+        } else if (capabilities.canEditTags && !isDedicatedStructuredEditorKind(problemKind)) {
             const [knowledgeMaps, knowledgeMindmapOptions] = await Promise.all([
                 listKnowledgeMapsForProblemSelection(),
                 listKnowledgeMindmapOptions({ actor: this.user }),
@@ -5094,12 +5237,16 @@ class LazyZipEntryStream extends PassThrough {
 export class ProblemFilesHandler extends ProblemDetailHandler {
     notUsage = true;
 
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
     @param('d', Types.CommaSeperatedArray, true)
     @param('sidebar', Types.Boolean)
     async get({}, d = ['testdata', 'additional_file'], sidebar = false) {
         if (this.tdoc) throw new ContestNotEndedError();
         const canViewData = canViewDataForProblem(this.user, this.pdoc);
-        const canEditContent = problem.canEditProblemContent(this.user, this.pdoc);
+        const canEditContent = this.canEditLoadedProblem || problem.canEditProblemContent(this.user, this.pdoc);
         if (!canViewData && canEditContent) {
             this.pdoc = await requireStableCapabilityProblem(this.user, this.pdoc, 'content', problem.PROJECTION_MANAGED_EDITOR);
         } else {
@@ -5144,8 +5291,9 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
             String(body.writeOperation || '') !== 'generate-testdata-request';
         const allowsContentFallback = isAdditionalFileOp || isPrepareAttachmentOp;
         const canEditData = problem.canEditProblemData(this.user, this.pdoc);
+        const canEditContent = this.canEditLoadedProblem || problem.canEditProblemContent(this.user, this.pdoc);
         const requiredCapability: 'data' | 'content' =
-            allowsContentFallback && !canEditData && problem.canEditProblemContent(this.user, this.pdoc) ? 'content' : 'data';
+            allowsContentFallback && !canEditData && canEditContent ? 'content' : 'data';
         // File-write policy must inspect the canonical lifecycle config. The
         // normal editor projection parses config into a client-safe view, and
         // incomplete code-evaluation drafts intentionally cannot be rendered
@@ -5187,9 +5335,17 @@ export class ProblemFilesHandler extends ProblemDetailHandler {
             target: names.map((file) => `problem/${this.pdoc.domainId}/${this.pdoc.docId}/${type}/${file}`),
             size,
         });
-        for (const file of names) {
-            links[file] = await storage.signDownloadLink(`problem/${this.pdoc.domainId}/${this.pdoc.docId}/${type}/${file}`, file, false, 'user');
-        }
+        const signedLinks = await storage.signDownloadLinks(
+            names.map((file) => ({
+                path: `problem/${this.pdoc.domainId}/${this.pdoc.docId}/${type}/${file}`,
+                filename: file,
+            })),
+            false,
+            'user',
+        );
+        names.forEach((file, index) => {
+            links[file] = signedLinks[index];
+        });
         this.response.body.links = links;
     }
 
@@ -5486,6 +5642,10 @@ const SELF_CHECK_ALLOWED_OPERATIONS = new Set(['save_reference_solution', 'load_
 export class ProblemSelfCheckHandler extends ProblemDetailHandler {
     protected selfCheckPdoc: ProblemDoc;
 
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
     async prepare() {
         if (this.tdoc) throw new ContestNotEndedError();
         this.selfCheckPdoc = await requireStableSelfCheckProblem(this.user, this.pdoc);
@@ -5580,6 +5740,10 @@ export class ProblemSelfCheckHandler extends ProblemDetailHandler {
 export class ProblemSelfCheckStatusHandler extends ProblemDetailHandler {
     protected selfCheckPdoc: ProblemDoc;
 
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
     async prepare() {
         if (this.tdoc) throw new ContestNotEndedError();
         this.selfCheckPdoc = await requireStableSelfCheckProblem(this.user, this.pdoc);
@@ -5597,6 +5761,10 @@ export class ProblemSelfCheckStatusHandler extends ProblemDetailHandler {
 }
 
 export class ProblemFileDownloadHandler extends ProblemDetailHandler {
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
     @query('type', Types.Range(['additional_file', 'testdata']), true)
     @param('filename', Types.Filename)
     @param('noDisposition', Types.Boolean)
@@ -5674,6 +5842,14 @@ function requireProblemSolutionView(handler: { user: any; checkPerm(perm: bigint
 }
 
 export class ProblemSolutionHandler extends ProblemDetailHandler {
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
+    protected get shouldLoadProblemStatus(): boolean {
+        return true;
+    }
+
     private assertSolutionPostAllowed(tid?: ObjectId) {
         const bodyTid =
             this.request?.body && typeof this.request.body === 'object' && !Array.isArray(this.request.body)
@@ -5721,6 +5897,7 @@ export class ProblemSolutionHandler extends ProblemDetailHandler {
         for (const [id, row] of Object.entries(status)) {
             pssdict[String(id)] = { vote: row.vote === 1 || row.vote === -1 ? row.vote : 0 };
         }
+        const safePdoc = await this.buildClientSafeResponsePdoc();
         this.response.body = {
             psdocs: psdocs.map((psdoc) => ({
                 ...psdoc,
@@ -5736,7 +5913,7 @@ export class ProblemSolutionHandler extends ProblemDetailHandler {
             pscount,
             udict,
             pssdict,
-            pdoc: this.pdoc,
+            pdoc: safePdoc,
             sid,
             canCreateSolution: this.user.hasPerm(PERM.PERM_CREATE_PROBLEM_SOLUTION),
             canVoteSolution: this.user.hasPerm(PERM.PERM_VOTE_PROBLEM_SOLUTION),
@@ -5842,6 +6019,14 @@ export class ProblemSolutionHandler extends ProblemDetailHandler {
 }
 
 export class ProblemSolutionRawHandler extends ProblemDetailHandler {
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
+    protected get shouldLoadProblemStatus(): boolean {
+        return true;
+    }
+
     @param('psid', Types.ObjectId)
     @route('psrid', Types.ObjectId, true)
     @param('tid', Types.ObjectId, true)
@@ -5864,6 +6049,10 @@ export class ProblemSolutionRawHandler extends ProblemDetailHandler {
 }
 
 export class ProblemStatisticsHandler extends ProblemDetailHandler {
+    protected get shouldHydrateProblemDetail(): boolean {
+        return false;
+    }
+
     @param('sort', Types.Range(Object.keys(record.STAT_QUERY)), true)
     @param('direction', Types.Range([-1, 1]), true)
     @param('lang', Types.String, true)
@@ -5883,13 +6072,14 @@ export class ProblemStatisticsHandler extends ProblemDetailHandler {
             page,
             'record',
         );
-        const [udict, udoc] = await Promise.all([
+        const [udict, udoc, safePdoc] = await Promise.all([
             user.getListForRender(
                 domainId,
                 rsdocs.map((i) => i.uid),
                 this.user.hasPerm(PERM.PERM_VIEW_USER_PRIVATE_INFO),
             ),
             user.getById(domainId, this.pdoc.owner),
+            this.buildClientSafeResponsePdoc(),
         ]);
         this.response.template = 'problem_statistics.html';
         this.response.body = {
@@ -5901,7 +6091,7 @@ export class ProblemStatisticsHandler extends ProblemDetailHandler {
             direction,
             lang,
             langs: setting.langs,
-            pdoc: this.pdoc,
+            pdoc: safePdoc,
             udict,
             types: Object.keys(record.STAT_QUERY),
             udoc,
@@ -5913,6 +6103,7 @@ function isProblemToggleableForSchoolBank(
     actor: ProblemAclUser,
     pdoc: Pick<ProblemDoc, 'owner' | 'authoringMode' | 'archivedAt' | 'codeEvaluationStatus' | 'managedAuthoring'>,
 ): boolean {
+    if (!actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) && !actor.hasPerm(PERM.PERM_CREATE_PROBLEM)) return false;
     if (pdoc.archivedAt != null) return false;
     if (pdoc.codeEvaluationStatus === 'draft') return false;
     if (pdoc.authoringMode === 'managed' && pdoc.managedAuthoring?.metadataStatus !== 'confirmed') return false;
@@ -5956,7 +6147,7 @@ export class ProblemMineHandler extends Handler {
             this.response.redirect = this.url('training_main');
             return;
         }
-        await problem.refreshProblemAcl(this.user, domainId);
+        await problem.refreshProblemAcl(this.user, domainId, { includeManagedContainers: false, preserveLoadedManagedContainers: true });
         problem.assertProblemAclDomain(this.user, domainId);
         if (!problem.canBrowseProblemBank(this.user)) {
             this.response.redirect = this.url('training_main');
@@ -6187,7 +6378,7 @@ export class ProblemCreateProgrammingHandler extends Handler {
         const resolvedDifficulty = difficulty || 1;
         if (isBankAdmin && resolvedAuthorUid !== this.user._id) {
             const author = await user.getById(domainId, authorUid);
-            if (!author || author._id !== authorUid) throw new ValidationError('authorUid');
+            if (!author || author._id !== authorUid || isVirtualAccountDoc(author)) throw new ValidationError('authorUid');
         }
         const sourceMeta = {
             template,
@@ -6224,6 +6415,56 @@ export class ProblemCreateProgrammingHandler extends Handler {
     }
 }
 
+const MAX_PROBLEM_API_IDS = 100;
+
+async function sanitizeProblemApiDoc(
+    pdoc: ProblemDoc,
+    actor: ProblemAclUser,
+): Promise<ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> }> {
+    const out: ProblemDoc & { programmingStatementView?: ReturnType<typeof programmingStatementClientView> } = { ...pdoc };
+    delete out.antiAiMarkers;
+    delete out.referenceSolution;
+    delete out.authorSelfCheck;
+    delete out.managedAuthoring;
+    if (out.config !== undefined) {
+        try {
+            const configInput = typeof out.config === 'string' ? out.config : structuredClone(out.config);
+            out.config = await parseConfig(configInput as string | ProblemConfigFile, Array.isArray(out.data) ? out.data.map((item) => item.name) : []);
+        } catch (error) {
+            out.config = `Cannot parse: ${(error as Error).message}` as any;
+        }
+    }
+    if (out.statementFormat === 'structured-v1' && out.programmingStatement !== undefined) {
+        try {
+            out.programmingStatementView = programmingStatementClientView(out.programmingStatement, out.config);
+        } catch {
+            delete out.programmingStatementView;
+        }
+    }
+    delete out.programmingStatement;
+    const nodeIds = resolveProblemKnowledgeNodeIds(out, `problem ${out.domainId}/${out.docId}`);
+    if (nodeIds.length) {
+        try {
+            const materialized = await materializeKnowledgeMindmapTags(nodeIds, {
+                required: false,
+                actor,
+                filterUnauthorized: true,
+            });
+            if (materialized.nodeIds.length) {
+                out.knowledgeNodeIds = materialized.nodeIds as any;
+            } else {
+                delete out.knowledgeMapId;
+                delete out.knowledgeNodeIds;
+            }
+        } catch (error) {
+            if (!isStaleKnowledgeMapError(error)) throw error;
+            delete out.knowledgeMapId;
+            delete out.knowledgeNodeIds;
+        }
+    }
+    return out;
+}
+
 export const ProblemApi = {
     problem: Query(
         Schema.object({
@@ -6250,12 +6491,12 @@ export const ProblemApi = {
                 )
                 .limit(1)
                 .toArray();
-            return pdoc || null;
+            return pdoc ? await sanitizeProblemApiDoc(pdoc, ctx.user) : null;
         },
     ),
     problems: Query(
         Schema.object({
-            ids: Schema.array(Schema.number().step(1)).required(),
+            ids: Schema.array(Schema.number().step(1)).max(MAX_PROBLEM_API_IDS).required(),
             domainId: Schema.string().required(),
         }),
         async (ctx, args) => {
@@ -6268,7 +6509,11 @@ export const ProblemApi = {
             if (!problem.canBrowseProblemBank(ctx.user)) {
                 throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
             }
+            if (args.ids.length > MAX_PROBLEM_API_IDS) {
+                throw new ValidationError('ids');
+            }
             const ids = Array.from(new Set(args.ids));
+            if (!ids.length) return [];
             const pdocs = await problem
                 .getMulti(
                     domainId,
@@ -6278,7 +6523,8 @@ export const ProblemApi = {
                     problem.PROJECTION_PUBLIC,
                 )
                 .toArray();
-            const pdict = Object.fromEntries(pdocs.map((pdoc) => [pdoc.docId, pdoc]));
+            const sanitized = await Promise.all(pdocs.map((pdoc) => sanitizeProblemApiDoc(pdoc, ctx.user)));
+            const pdict = Object.fromEntries(sanitized.map((pdoc) => [pdoc.docId, pdoc]));
             return args.ids.map((id) => pdict[id]).filter((pdoc) => pdoc);
         },
     ),

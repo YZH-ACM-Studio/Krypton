@@ -70,6 +70,7 @@ interface Operation {
         definition: string;
         previous: number;
         environment: string;
+        seatEnvironments?: Record<string, string>;
         selection: string;
         restart: boolean;
         denied: boolean;
@@ -203,9 +204,24 @@ function profileIds(s: RuntimeSnapshot) {
     return Array.from(ids);
 }
 
-function environment(s: RuntimeSnapshot, profiles: Profile[], omit?: string) {
-    return digest([s.eventRev, s.tid, s.schoolId, s.live, s.record, s.legacyMs, s.endsAt,
-        profiles.filter((p) => p._id !== omit).map((p) => [p._id, p.revision])]);
+function profileLayers(profiles: Profile[]) {
+    return profiles.map((profile) => ({
+        profile,
+        layer: validateVigilLayer(JSON.parse(profile.definition)),
+    }));
+}
+
+function environment(
+    s: RuntimeSnapshot, profiles: Profile[], omit?: string, seats?: RuntimeSeat[],
+    parsed = seats ? profileLayers(profiles) : [],
+) {
+    const matching = seats
+        ? parsed.filter(({ profile, layer }) => profile._id !== omit
+            && (layer.scope === 'platform' || layer.scope === 'event'
+                || seats.some((seat) => vigilScopeMatches(layer, seat))))
+            .map(({ profile }) => [profile._id, profile.revision])
+        : profiles.filter((p) => p._id !== omit).map((p) => [p._id, p.revision]);
+    return digest([s.eventRev, s.tid, s.schoolId, s.live, s.record, s.legacyMs, s.endsAt, matching]);
 }
 
 function targetVersion(seats: RuntimeSeat[], sessions: boolean) {
@@ -414,9 +430,15 @@ export class RuntimeRepository {
         result.layer = layer;
         if (eligible) result.limited = true;
         result.deferred = eligible ? 0 : seats.length - op.seats.length;
+        const targetSeats = op.remote ? op.seats : seats;
+        const parsed = profileLayers(s.profiles);
+        const seatEnvironments = Object.fromEntries(
+            targetSeats.map((seat) => [seat.machineId, environment(s, s.profiles, key, [seat], parsed)]),
+        );
         op.edit = {
             key, previous, definition: JSON.stringify(layer), selection: targetVersion(seats, !permanent(layer.scope)),
-            environment: environment(s, s.profiles, key),
+            environment: environment(s, s.profiles, key, targetSeats, parsed),
+            seatEnvironments,
             restart: result.machines.some((m) => m.restart.length > 0), denied: result.machines.some((m) => m.denied.length > 0),
             previewUntil: Date.parse(result.previewUntil),
             ...(eligible && { limited: true }),
@@ -428,14 +450,31 @@ export class RuntimeRepository {
         return result;
     }
 
-    private current(s: Loaded, op: Operation, layer: VigilLayer, before: boolean) {
+    private opValid(s: Loaded, op: Operation, layer: VigilLayer, before: boolean) {
         const e = op.edit;
         if (!e || s.tid !== op.tid || op.expiresAt.getTime() <= Date.now() || s.eventRev !== op.eventRev
-            || e.environment !== environment(s, s.profiles, e.key) || e.key !== keyOf(s, layer.scope, layer.key)) return false;
+            || e.key !== keyOf(s, layer.scope, layer.key)) return false;
         const row = s.profiles.find((p) => p._id === e.key);
         if (!before) return row?.operationId === op._id || (op.phase === 'rolling' && (row?.revision ?? 0) === e.previous);
         const seats = s.seats.filter((seat) => vigilScopeMatches(layer, seat));
         return (row?.revision ?? 0) === e.previous && targetVersion(seats, !permanent(layer.scope)) === e.selection;
+    }
+
+    private seatEnvValid(s: Loaded, op: Operation, seat: RuntimeSeat, parsed: ReturnType<typeof profileLayers>) {
+        const e = op.edit!;
+        if (!e.seatEnvironments) return e.environment === environment(s, s.profiles, e.key);
+        const expected = e.seatEnvironments[seat.machineId];
+        return expected !== undefined && expected === environment(s, s.profiles, e.key, [seat], parsed);
+    }
+
+    private current(s: Loaded, op: Operation, layer: VigilLayer, before: boolean) {
+        if (!this.opValid(s, op, layer, before)) return false;
+        const e = op.edit!;
+        if (!e.seatEnvironments) return e.environment === environment(s, s.profiles, e.key);
+        const seats = op.remote ? op.seats : s.seats.filter((seat) => vigilScopeMatches(layer, seat));
+        const parsed = profileLayers(s.profiles);
+        if (!seats.length) return e.environment === environment(s, s.profiles, e.key, [], parsed);
+        return seats.every((seat) => this.seatEnvValid(s, op, seat, parsed));
     }
 
     /** Only an authenticated, fully verified rollout can replace a live event profile. */
@@ -542,7 +581,7 @@ export class RuntimeRepository {
             const before = action === 'confirm';
             if (before ? (revision !== 1 || !['preview', 'confirming'].includes(op.phase) || edit.previewUntil <= Date.now()) : !['active', 'rolling'].includes(op.phase)) changed();
             if (!this.current(s, op, layer, before)) changed();
-            if (edit.denied || (edit.restart && !confirmRestart)) invalid();
+            if (edit.denied || (before && edit.restart && !confirmRestart)) invalid();
             if (before && op.phase === 'preview') await this.phase(op, 'confirming');
         }
         let result: VigilOperation;
@@ -619,6 +658,7 @@ export class RuntimeRepository {
             throw error;
         }
         if (s.tid !== op.tid || (!stopping && op.eventRev !== s.eventRev)) return response;
+        let parsedProfiles: ReturnType<typeof profileLayers> | null = null;
         if (type === 'preflight') {
             const original = JSON.parse(op.requestJson);
             if (!s.rights.prepare || op.actorUid !== actor || s.policy.revision !== policyRev
@@ -638,7 +678,11 @@ export class RuntimeRepository {
                     if (command === 'apply' && op.phase === 'confirming') {
                         if (!this.current(s, op, layer, true) && !this.current(s, op, layer, false)) return response;
                         await this.phase(op, 'rolling');
-                    } else if (!['active', 'rolling'].includes(op.phase) || !this.current(s, op, layer, false)) return response;
+                    } else if (!['active', 'rolling'].includes(op.phase) || !this.opValid(s, op, layer, false)) {
+                        return response;
+                    } else {
+                        parsedProfiles = profileLayers(s.profiles);
+                    }
                 }
             }
         }
@@ -653,7 +697,9 @@ export class RuntimeRepository {
             if (type === 'preflight') {
                 if (now && isDeepStrictEqual(item, taskTarget(saved)) && isDeepStrictEqual(item, taskTarget(now))) response.allowed.push(mid);
             } else if (isDeepStrictEqual(item, saved.sitting) && (stopping || (now && now.roomId === saved.roomId
-                && isDeepStrictEqual(item, now.sitting)))) response.allowed.push(mid);
+                && isDeepStrictEqual(item, now.sitting) && (!parsedProfiles || this.seatEnvValid(s, op, saved, parsedProfiles))))) {
+                response.allowed.push(mid);
+            }
         }
         return response;
     }

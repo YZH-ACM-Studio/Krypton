@@ -7,6 +7,7 @@ import {
     canReopenOrUndoRound,
     computeExtendedDeadline,
     contestBufferEndAt,
+    contestSupportsExamAnswerControl,
     deriveFeedbackOpenedFacts,
     effectiveRoundDeadline,
     emptyFeedbackOpenedFacts,
@@ -50,6 +51,7 @@ import {
 } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { cloneDateSafe, computeEffectiveNetworkWait } from '../lib/exam-network-wait';
+import { settleDomainCleanupOperations } from './domain-lifecycle-boundary';
 import { requireReady } from './exam-readiness';
 import type { Context } from '../context';
 import {
@@ -414,7 +416,8 @@ function contestFormalEnd(tdoc: Tdoc): Date {
 
 function assertContestSupportsExamControl(tdoc: Tdoc): ReturnType<typeof storedSetConfigOrNull> {
     const participation = require('./contest-participation') as typeof import('./contest-participation');
-    if (participation.getParticipationMode(tdoc) === 'team') {
+    const participationMode = participation.getParticipationMode(tdoc);
+    if (participationMode === 'team') {
         throw new ValidationError('contest', null, localizedErrorText`团队赛不支持单人作答控制操作。`);
     }
     if ((tdoc as { rule?: unknown }).rule === 'practice') {
@@ -429,6 +432,13 @@ function assertContestSupportsExamControl(tdoc: Tdoc): ReturnType<typeof storedS
         throw new ValidationError('contest', null, localizedErrorText`当前题目集不支持单人作答控制。`);
     }
     contestFormalEnd(tdoc);
+    if (!contestSupportsExamAnswerControl({
+        ...tdoc,
+        participationMode,
+        setPublication: config?.publication ?? null,
+    })) {
+        throw new ValidationError('contest', null, localizedErrorText`当前题目集不支持单人作答控制。`);
+    }
     return config;
 }
 
@@ -3953,4 +3963,16 @@ export async function apply(ctx: Context) {
         contestFeedbackColl(),
         { key: { domainId: 1, tid: 1 }, unique: true, name: 'examFeedbackFactsContest' },
     );
+    ctx.on('contest/del', async (domainId, tid) => {
+        await Promise.all([
+            controlsColl().deleteMany({ domainId, tid }),
+            controlOpsColl().deleteMany({ domainId, tid }),
+            contestFeedbackColl().deleteMany({ domainId, tid }),
+        ]);
+    });
+    ctx.on('domain/delete', (domainId: string) => settleDomainCleanupOperations(domainId, [
+        () => controlsColl().deleteMany({ domainId }),
+        () => controlOpsColl().deleteMany({ domainId }),
+        () => contestFeedbackColl().deleteMany({ domainId }),
+    ]));
 }

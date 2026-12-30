@@ -104,6 +104,9 @@ import {
 
 const logger = new Logger('course');
 
+const isVirtualUserDoc = (udoc: unknown): boolean =>
+    Boolean(udoc && typeof udoc === 'object' && ((udoc as { isVirtual?: unknown }).isVirtual === true || (udoc as { _udoc?: { isVirtual?: unknown } })._udoc?.isVirtual === true));
+
 function canAssignCourse(actor: { hasPerm: (...perm: bigint[]) => boolean; hasPriv: (priv: number) => boolean }) {
     return actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM) || actor.hasPerm(PERM.PERM_EDIT_COURSE);
 }
@@ -2417,6 +2420,20 @@ class CourseEditHandler extends Handler {
                     uid,
                 );
                 throw new ValidationError('owner', null, localizedErrorText`课程分配对象不存在`);
+            }
+            if (isVirtualUserDoc(udict[uid])) {
+                logger.warn(
+                    'Course assign rejected virtual account domain=%s tid=%s actor=%d uid=%s stage=assign result=virtual-account',
+                    authoritativeDomainId,
+                    tid,
+                    this.user._id,
+                    uid,
+                );
+                throw new ValidationError(
+                    uid === owner ? 'owner' : 'maintainer',
+                    null,
+                    localizedErrorText`不能将虚拟账号设为课程负责人或协作教师`,
+                );
             }
         }
         const updated = await training.assignCourseOwnership(authoritativeDomainId, tid, { expectedOwner, owner, maintainer });

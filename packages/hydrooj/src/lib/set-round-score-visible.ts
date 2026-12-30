@@ -27,7 +27,7 @@ export async function canShowFormalSetScore(
     const permissions = await permissionsFor(config);
     const formalEnd = formalSetEnd(config.settings.late, tdoc.endAt);
     const studentHasActiveRound = isRoundActiveAt(config.settings, formalEnd, round, now);
-    if (permissions && (permissions.problems === 'hidden' || (!permissions.afterEnd && now >= tdoc.endAt && !studentHasActiveRound))) return false;
+    if (permissions && (permissions.problems === 'hidden' || (!permissions.afterEnd && now >= formalEnd && !studentHasActiveRound))) return false;
     const activePids = round.paperPids.filter((pid) => !(!round.legacy?.scoreLocked && tdoc.setPoints?.[pid]?.excluded));
     if (!activePids.length) return true;
     let afterDeadlineOpen = options.afterDeadlineOpen;
@@ -41,7 +41,7 @@ export async function canShowFormalSetScore(
     }
     const clock = {
         now,
-        endAt: tdoc.endAt,
+        endAt: formalEnd,
         roundClosedAt: round.closedAt,
         ...(afterDeadlineOpen !== undefined ? { afterDeadlineOpen } : {}),
     };

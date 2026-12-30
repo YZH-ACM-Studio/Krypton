@@ -121,13 +121,12 @@ function canOpenTeachList(actor: TeachActor, hasTeachCollaboration = false): boo
 }
 
 function canCreateMap(actor: TeachActor): Record<TeachType, boolean> {
-    const admin = actor.hasPriv(PRIV.PRIV_EDIT_SYSTEM);
     return {
-        practice: admin,
+        practice: canCreateTeachType(actor, 'practice'),
         homework: canCreateTeachType(actor, 'homework'),
         exam: canCreateTeachType(actor, 'exam'),
-        acm: admin,
-        oi: admin,
+        acm: canCreateTeachType(actor, 'acm'),
+        oi: canCreateTeachType(actor, 'oi'),
     };
 }
 
@@ -232,7 +231,12 @@ function contestFilter(
             purposeClause(type),
             { $or: choices },
             ...(scope === 'shared' && sharedSchoolScope !== null ? [sharedSchoolClause(sharedSchoolScope)] : []),
-            ...(!allowContestPurpose ? [{ $or: [{ setConfig: { $exists: false } }, { 'setConfig.purpose': { $in: ['homework', 'exam'] } }] }] : []),
+            ...(!allowContestPurpose ? [{
+                $or: [
+                    { setConfig: { $exists: false }, rule: { $in: ['homework', 'exam'] } },
+                    { 'setConfig.purpose': { $in: ['homework', 'exam'] } },
+                ],
+            }] : []),
         ],
     } as Filter<Tdoc>;
 }

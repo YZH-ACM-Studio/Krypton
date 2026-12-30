@@ -160,6 +160,24 @@ export async function canonicalizeStructuredKnowledgePatch(
         return false;
     }
 
+    if (
+        managedProgramming &&
+        current.managedAuthoring?.metadataStatus === 'draft' &&
+        !requiresPublishedPublicNode &&
+        setsKnowledge &&
+        !unsetsKnowledge &&
+        !setsTag &&
+        !unsetsTag &&
+        Object.hasOwn($set, 'managedAuthoring') &&
+        $set.managedAuthoring?.metadataStatus === 'draft' &&
+        Array.isArray($set.knowledgeNodeIds) &&
+        Array.isArray($set.managedAuthoring.selectedMindmapNodeIds) &&
+        $set.knowledgeNodeIds.length === $set.managedAuthoring.selectedMindmapNodeIds.length &&
+        $set.knowledgeNodeIds.every((id, index) => String(id) === String($set.managedAuthoring!.selectedMindmapNodeIds[index]))
+    ) {
+        return false;
+    }
+
     if (!setsTag || !setsKnowledge || unsetsTag || unsetsKnowledge) {
         deny(
             context,

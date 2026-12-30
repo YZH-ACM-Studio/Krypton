@@ -1245,4 +1245,350 @@ describe('Wave 5 Task 4: ProblemModel.refreshProblemAcl options forwarding & tea
             (global as unknown as { Hydro?: unknown }).Hydro = previousHydro;
         }
     });
+
+    it('passes { includeManagedContainers: false, preserveLoadedManagedContainers: true } in problem claim helpers, tagger, school-bank, and permits handlers with 0 container scans', async () => {
+        const originalLoad = Module._load;
+        const previousHydro = (global as unknown as { Hydro?: unknown }).Hydro;
+        let containerScans = 0;
+        const refreshOptionsLog: Array<{ caller: string; options: unknown }> = [];
+
+        const documentStub = {
+            __esModule: true,
+            TYPE_PROBLEM: 10,
+            TYPE_CONTEST: 30,
+            TYPE_TRAINING: 40,
+            async get() {
+                return {
+                    domainId: 'system',
+                    docType: 10,
+                    docId: 42,
+                    owner: 10,
+                    maintainer: [],
+                    hidden: true,
+                    aclMutationRevision: 0,
+                    aclMutationLocks: [],
+                };
+            },
+            getMulti() {
+                const chain: any = {
+                    sort: () => chain,
+                    skip: () => chain,
+                    limit: () => chain,
+                    project: () => chain,
+                    toArray: async () => [],
+                };
+                return chain;
+            },
+            coll: {
+                find(filter: Record<string, unknown>) {
+                    if (filter?.docType === 30 || filter?.docType === 40) containerScans += 1;
+                    const chain: any = {
+                        project: () => chain,
+                        limit: () => chain,
+                        toArray: async () => [],
+                    };
+                    return chain;
+                },
+                async findOne() {
+                    return {
+                        domainId: 'system',
+                        docType: 10,
+                        docId: 42,
+                        owner: 10,
+                        maintainer: [],
+                        hidden: true,
+                        aclMutationRevision: 0,
+                        aclMutationLocks: [],
+                    };
+                },
+                async findOneAndUpdate(_filter: any, update: any) {
+                    const claim = update?.$set?.aclWriteClaim;
+                    return {
+                        domainId: 'system',
+                        docType: 10,
+                        docId: 42,
+                        owner: 10,
+                        maintainer: [],
+                        hidden: true,
+                        aclMutationRevision: 0,
+                        aclMutationLocks: [],
+                        aclWriteClaim: claim,
+                    };
+                },
+                async updateOne() {
+                    return { matchedCount: 1, modifiedCount: 1 };
+                },
+            },
+        };
+        (global as unknown as { Hydro: Record<string, unknown> }).Hydro = {
+            ui: {},
+            model: {
+                permits: {
+                    async prepareProblemWriteClaim() {
+                        return undefined;
+                    },
+                    async loadAclForUser() {
+                        return {
+                            permitPids: new Set<number>(),
+                            authoredPids: new Set<number>(),
+                            maintainedPids: new Set<number>(),
+                            dataContributionPids: new Set<number>(),
+                            tagContributionPids: new Set<number>(),
+                            fencedPids: new Set<number>(),
+                            ownsLegacyProblems: false,
+                        };
+                    },
+                },
+                pidNamespaces: {
+                    async loadAclForUser() {
+                        return {
+                            authorNamespaceIds: new Set<string>(),
+                            managerNamespaceIds: new Set<string>(),
+                            editAllNamespaceIds: new Set<string>(),
+                        };
+                    },
+                },
+            },
+        };
+
+        const accessPath = require.resolve('../src/model/problem-access.ts');
+        const problemPath = require.resolve('../src/model/problem.ts');
+        const taggerPath = require.resolve('../src/handler/tagger.ts');
+        const schoolBankHandlerPath = require.resolve('../src/handler/problem-school-bank.ts');
+        const permitsHandlerPath = require.resolve('../../krypton-permits/src/handler.ts');
+        const saved = new Map<string, NodeModule | undefined>();
+        for (const p of [accessPath, problemPath, taggerPath, schoolBankHandlerPath, permitsHandlerPath]) {
+            saved.set(p, require.cache[p]);
+            delete require.cache[p];
+        }
+
+        let realAccess!: typeof import('../src/model/problem-access');
+        const genericStub = new Proxy({}, { get: (_t, k) => (k === '__esModule' ? false : () => undefined) });
+
+        try {
+            Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+                if (request === '../service/db' || request === './db') {
+                    return { __esModule: true, default: { collection: () => documentStub.coll } };
+                }
+                if (request === '../service/bus' || request === './bus') {
+                    return { __esModule: true, default: { on: () => undefined, emit: () => undefined, parallel: async () => [] }, parallelAllSettled: async () => [] };
+                }
+                if (request === './document' || request === '../model/document') return documentStub;
+                if (parent?.filename === accessPath) {
+                    if (request === './managed-problem-authoring') return genericStub;
+                    if (request === './problem-pid-namespace') {
+                        return {
+                            loadPidNamespaceAclForUser: async () => ({
+                                authorNamespaceIds: new Set(),
+                                managerNamespaceIds: new Set(),
+                                editAllNamespaceIds: new Set(),
+                            }),
+                            pidNamespaceCapabilityForProblem: () => null,
+                            withPidNamespaceBoundary: async (_d: string, _n: string, w: () => Promise<unknown>) => w(),
+                        };
+                    }
+                    if (request === './oplog') return { add: async () => undefined };
+                }
+                if (parent?.filename === problemPath) {
+                    if (request === './problem-access' || request === './builtin' || request === '../error') {
+                        return originalLoad.call(this, request, parent, isMain);
+                    }
+                    if (request === './problem-pid-namespace') {
+                        return {
+                            withLivePidNamespaceGrant: async (_c: any, w: any) => w(),
+                            ensurePidNamespaceIndexes: async () => undefined,
+                            reservePidForNamespace: async () => ({ namespaceId: 'builtin:self', pid: 'P1', sourceMeta: {} }),
+                            withPidNamespaceBoundary: async (_d: string, _n: string, w: any) => w(),
+                        };
+                    }
+                    if (request.startsWith('.')) return genericStub;
+                }
+                if (parent?.filename === taggerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            Handler: class {
+                                user: any = { _id: 10, uname: 't', hasPerm: () => true, hasPriv: () => false };
+                                response: any = {};
+                            },
+                            OplogModel: { log: async () => undefined },
+                            param: () => () => undefined,
+                            PERM,
+                            PermissionError: hydroErrors.PermissionError,
+                            Types: { Any: () => ({}), String: () => ({}), UnsignedInt: () => ({}), PositiveInt: () => ({}) },
+                        };
+                    }
+                    if (request === '../lib/auth-token') {
+                        return {
+                            requireAuthToken: async (h: any) => {
+                                h.user = { _id: 10, uname: 't', hasPerm: () => true, hasPriv: () => false };
+                                return { doc: { domainId: 'system', uid: 10 } };
+                            },
+                        };
+                    }
+                    if (request === '../logger') return { Logger: class { info() {} warn() {} error() {} } };
+                    if (request === '../model/managed-problem-authoring') return genericStub;
+                    if (request === '../model/system') return { get: () => 'system' };
+                    if (request === '../model/problem') {
+                        return {
+                            __esModule: true,
+                            default: {
+                                refreshProblemAcl: async (u: any, d: string, opts?: unknown) => {
+                                    refreshOptionsLog.push({ caller: 'tagger', options: opts });
+                                    return realAccess.refreshProblemAcl(u, d, opts as any);
+                                },
+                                assertProblemAclDomain: realAccess.assertProblemAclDomain,
+                                canBrowseProblemBank: realAccess.canBrowseProblemBank,
+                                buildProblemBankScope: realAccess.buildProblemBankScope,
+                                getMulti: () => documentStub.getMulti(),
+                            },
+                        };
+                    }
+                }
+                if (parent?.filename === schoolBankHandlerPath) {
+                    if (request === '../service/server') {
+                        return {
+                            Handler: class {
+                                domain = { _id: 'system' };
+                                user: any = { _id: 10, hasPerm: () => true, hasPriv: () => true };
+                                request: any = { json: true, body: { docIds: [42], shared: true } };
+                                response: any = {};
+                            },
+                        };
+                    }
+                    if (request === '../model/problem-school-bank') {
+                        return {
+                            setProblemSchoolBank: async () => ({ changed: [], unchanged: [] }),
+                            listPublishedPublicMindmapNodeOptionsForSchoolBank: async () => [],
+                            PublicMindmapNodeRequiredError: class extends Error {},
+                            toPublicMindmapNodeRequiredEnvelope: () => ({}),
+                        };
+                    }
+                    if (request === '../model/problem') {
+                        return {
+                            __esModule: true,
+                            default: {
+                                refreshProblemAcl: async (u: any, d: string, opts?: unknown) => {
+                                    refreshOptionsLog.push({ caller: 'school-bank', options: opts });
+                                    return realAccess.refreshProblemAcl(u, d, opts as any);
+                                },
+                                assertProblemAclDomain: realAccess.assertProblemAclDomain,
+                                canBrowseProblemBank: realAccess.canBrowseProblemBank,
+                            },
+                        };
+                    }
+                }
+                if (parent?.filename === permitsHandlerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            ...framework,
+                            ContestModel: {},
+                            ContestNotFoundError: class extends Error {},
+                            DocumentModel: documentStub,
+                            Handler: class {
+                                domain = { _id: 'system' };
+                                user: any = { _id: 10, hasPerm: () => true, hasPriv: () => false };
+                                request: any = { body: {} };
+                                response: any = {};
+                            },
+                            NotFoundError: Error,
+                            ObjectId,
+                            OplogModel: { log: async () => undefined },
+                            param: () => () => undefined,
+                            PERM,
+                            PermissionError: hydroErrors.PermissionError,
+                            PRIV,
+                            PrivilegeError: Error,
+                            ProblemModel: {
+                                refreshProblemAcl: async (u: any, d: string, opts?: unknown) => {
+                                    refreshOptionsLog.push({ caller: 'permits', options: opts });
+                                    return realAccess.refreshProblemAcl(u, d, opts as any);
+                                },
+                                assertProblemAclDomain: realAccess.assertProblemAclDomain,
+                                get: async () => ({ domainId: 'system', docId: 42, owner: 10, maintainer: [] }),
+                                canMaintainProblem: () => true,
+                                canManageProblemMaintainers: () => true,
+                                canManageProblemCollaborators: () => true,
+                            },
+                            TrainingModel: {},
+                            TrainingNotFoundError: class extends Error {},
+                            Types: framework.Types,
+                            UserFacingError: Error,
+                            UserModel: { getList: async () => ({}) },
+                            ValidationError: hydroErrors.ValidationError,
+                        };
+                    }
+                    if (request === './db') return { permitsColl: {}, permitSourcesColl: {} };
+                    if (request === './model') {
+                        return { permitsModel: { listForProblem: async () => [] } };
+                    }
+                    if (request === 'hydrooj/src/handler/contest') return { hideAssignRestrictedContest: async () => undefined };
+                    if (request === 'hydrooj/src/model/message') return { __esModule: true, default: { FLAG_UNREAD: 1, send: async () => undefined } };
+                }
+                return originalLoad.call(this, request, parent, isMain);
+            };
+
+            realAccess = require(accessPath) as typeof import('../src/model/problem-access');
+            const RealProblemModel = (require(problemPath) as { default: typeof import('../src/model/problem').default }).default;
+            const origRefresh = RealProblemModel.refreshProblemAcl;
+            RealProblemModel.refreshProblemAcl = async (u: any, d: string, opts?: unknown) => {
+                refreshOptionsLog.push({ caller: 'problem-model', options: opts });
+                return origRefresh.call(RealProblemModel, u, d, opts as any);
+            };
+
+            const actor = {
+                _id: 10,
+                hasPerm: () => true,
+                hasPriv: () => false,
+                _problemAclLoaded: true,
+                _problemAclDomainId: 'system',
+                _managedContainerPidsLoaded: true,
+                _managedContainerPids: new Set([99]),
+            };
+
+            // 1) beginAuthorizedWriteClaim & withAuthorizedAdditionalFileWriteClaim
+            await RealProblemModel.beginAuthorizedWriteClaim('system', 42, actor as any, 'content-edit', { capability: 'content' });
+            await RealProblemModel.withAuthorizedAdditionalFileWriteClaim('system', 42, actor as any, 'files-upload', async () => 'ok');
+
+            // 2) tagger prepare() + get()
+            const taggerRoutes = new Map<string, new () => any>();
+            await (require(taggerPath) as { apply: (c: any) => Promise<void> }).apply({
+                Route: (name: string, _p: string, cls: any) => taggerRoutes.set(name, cls),
+            });
+            const taggerHandler = new (taggerRoutes.get('tagger_problems')!)();
+            await taggerHandler.prepare();
+            await taggerHandler.get();
+
+            // 3) problem-school-bank post() & public-nodes get()
+            const schoolBankRoutes = new Map<string, new () => any>();
+            await (require(schoolBankHandlerPath) as { apply: (c: any) => Promise<void> }).apply({
+                Route: (name: string, _p: string, cls: any) => schoolBankRoutes.set(name, cls),
+            });
+            await new (schoolBankRoutes.get('problem_school_bank')!)().post();
+            await new (schoolBankRoutes.get('problem_school_bank_public_nodes')!)().get();
+
+            // 4) krypton-permits loadPermitProblem via problem_permit_grant GET
+            const permitRoutes = new Map<string, new () => any>();
+            (require(permitsHandlerPath) as { applyHandlers: (c: any) => void }).applyHandlers({
+                Route: (name: string, _p: string, cls: any) => permitRoutes.set(name, cls),
+            });
+            await new (permitRoutes.get('problem_permit_grant')!)().get({ domainId: 'system' }, 42);
+
+            assert.equal(containerScans, 0, 'none of these paths may scan managed containers');
+            assert.equal(refreshOptionsLog.length, 8);
+            for (const entry of refreshOptionsLog) {
+                assert.deepEqual(
+                    entry.options,
+                    { includeManagedContainers: false, preserveLoadedManagedContainers: true },
+                    `${entry.caller} must skip managed container scans`,
+                );
+            }
+        } finally {
+            Module._load = originalLoad;
+            for (const [p, cached] of saved) {
+                if (cached) require.cache[p] = cached;
+                else delete require.cache[p];
+            }
+            (global as unknown as { Hydro?: unknown }).Hydro = previousHydro;
+        }
+    });
 });

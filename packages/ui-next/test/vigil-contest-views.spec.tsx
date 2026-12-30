@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { toast } from '@/components/ui/toast';
 import { VigilHttpError, VigilOfflineError } from '@/lib/vigil-api';
 import { AdminVigilExamDetailPage, AdminVigilOverviewPage } from '@/pages/vigil';
 import type { VigilEventMessage } from '@/hooks/use-vigil-socket';
@@ -735,5 +736,46 @@ describe('contest views in Vigil', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '批准换机并踢下旧机' }));
     expect(api.approveRequest).toHaveBeenCalledExactlyOnceWith('req-transfer-off', false, 2);
+  });
+
+  it('keeps approving rows visible with localized badge, pending count, and waiting notice on pending_switch', async () => {
+    const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => 'toast-id');
+    try {
+      const baseRow = {
+        id: 'req-wait',
+        oj_contest_id: 'current',
+        machine_id: 'machine-wait-01',
+        status: 'pending' as const,
+        real_name_input: '等待考生',
+        student_id_input: '20260099',
+        created_at: '2026-05-01T00:00:00Z',
+        is_unknown: false,
+        matched_oj_user_id: 21,
+      };
+      api.fetchApprovals
+        .mockResolvedValueOnce([baseRow])
+        .mockResolvedValueOnce([baseRow])
+        .mockResolvedValue([{ ...baseRow, status: 'approving' as unknown as 'pending' }]);
+      api.approveRequest.mockResolvedValueOnce({
+        status: 'pending_switch',
+        message: '正在等待客户端确认考试策略，请稍候。',
+      });
+
+      const show = await openDetail();
+      await show('审批表');
+      await userEvent.click(await screen.findByRole('button', { name: '批准' }));
+
+      await screen.findByText('正在等待客户端确认考试策略，请稍候。');
+      expect(infoSpy).toHaveBeenCalledWith('正在等待客户端确认考试策略，请稍候。');
+      expect(await screen.findByText('确认中')).toBeInTheDocument();
+      expect(screen.getByText('等待考生')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '批准' })).toBeNull();
+      expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull();
+
+      const pendingStat = screen.getByText('待审批').parentElement;
+      expect(pendingStat).toHaveTextContent('1');
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 });

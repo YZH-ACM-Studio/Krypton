@@ -198,6 +198,7 @@ import {
     isProblemInSchoolBankDoc,
 } from '../lib/teach-fields';
 import type { VirtualAccountSummary } from './virtual-account';
+import { isVirtualAccountDoc } from './virtual-account';
 
 export interface ProblemDoc extends Document {}
 export type Field = keyof ProblemDoc;
@@ -220,6 +221,29 @@ export interface ManagedProgrammingPublicationResult {
 
 const logger = new Logger('problem');
 const managedProgrammingCreateAuthority = Symbol('managed-programming-create');
+
+function isVirtualUserRecord(udoc: unknown): boolean {
+    if (isVirtualAccountDoc(udoc)) return true;
+    if (!udoc || typeof udoc !== 'object') return false;
+    const candidate = udoc as { isVirtual?: unknown; _udoc?: { isVirtual?: unknown } };
+    return candidate.isVirtual === true || candidate._udoc?.isVirtual === true;
+}
+
+function assertSafeProblemStorageFilename(name: string): string {
+    const trimmed = name.trim();
+    if (
+        !trimmed ||
+        trimmed === '.' ||
+        trimmed === '..' ||
+        trimmed.includes('/') ||
+        trimmed.includes('\\') ||
+        trimmed.includes('..') ||
+        trimmed.includes('\0')
+    ) {
+        throw new ValidationError('name');
+    }
+    return trimmed;
+}
 
 const problemReactionGates = new Map<string, Promise<unknown>>();
 async function withProblemReactionGate<T>(domainId: string, pid: number, uid: number, work: () => Promise<T>): Promise<T> {
@@ -1372,7 +1396,6 @@ export class ProblemModel {
                 required: false,
                 field: 'knowledgeNodeIds',
             });
-            if (knowledge.mapId) args.knowledgeMapId = knowledge.mapId;
             if (meta.knowledgeNodeIds !== undefined) args.knowledgeNodeIds = knowledge.nodeIds;
         }
         if (problemKind !== 'programming') {
@@ -1463,7 +1486,6 @@ export class ProblemModel {
                         sourceMeta: args.sourceMeta,
                         pidNamespaceId: args.pidNamespaceId,
                         managedAuthoring: args.managedAuthoring,
-                        knowledgeMapId: args.knowledgeMapId,
                         knowledgeNodeIds: args.knowledgeNodeIds,
                         codeEvaluationStatus: args.codeEvaluationStatus,
                         batchImport: args.batchImport,
@@ -1529,6 +1551,24 @@ export class ProblemModel {
                 );
                 throw error;
             }
+            if (isVirtualUserRecord(actorUser)) {
+                throw new ValidationError('actor', null, localizedErrorText`虚拟账号不能创建托管题目草稿`);
+            }
+            const authorUid = prepared.authorUid || creator;
+            if (authorUid !== creator) {
+                const virtualModel = (global.Hydro?.model as any)?.virtualAccount;
+                const vdoc =
+                    typeof virtualModel?.getVirtualAccountByUid === 'function'
+                        ? await virtualModel.getVirtualAccountByUid(authorUid)
+                        : null;
+                if (vdoc && (vdoc.isVirtual === true || Number(vdoc.uid) === authorUid || Number(vdoc._id) === authorUid)) {
+                    throw new ValidationError('authorUid', null, localizedErrorText`不能将虚拟账号设为题目作者`);
+                }
+                const targetAuthorDoc = await UserModel.getById(domainId, authorUid);
+                if (isVirtualUserRecord(targetAuthorDoc)) {
+                    throw new ValidationError('authorUid', null, localizedErrorText`不能将虚拟账号设为题目作者`);
+                }
+            }
             const allocationRequestId = `pid-namespace-allocate:${domainId}:${creator}:${new ObjectId().toHexString()}`;
             const allocation = await reservePidForNamespace({
                 domainId,
@@ -1539,7 +1579,6 @@ export class ProblemModel {
                 requestId: allocationRequestId,
             });
             const publicPid = allocation.pid;
-            const authorUid = prepared.authorUid || creator;
             let docId: number | null = null;
             let documentId: ObjectId | null = null;
             let authorAssignmentClaim: ProblemWriteClaim | null = null;
@@ -1566,7 +1605,6 @@ export class ProblemModel {
                         },
                         statementFormat: prepared.statementFormat,
                         ...(prepared.programmingStatement ? { programmingStatement: prepared.programmingStatement } : {}),
-                        knowledgeMapId: prepared.knowledgeMapId,
                         knowledgeNodeIds: prepared.selectedMindmapNodeIds,
                         ...(prepared.batchImport ? { batchImport: prepared.batchImport } : {}),
                     },
@@ -2070,6 +2108,7 @@ export class ProblemModel {
                     title: `待审核 · ${workingTitle}`,
                     difficulty: input.difficulty,
                     managedAuthoring,
+                    knowledgeNodeIds: selectedMindmapNodeIds as any,
                     ...(returnNote
                         ? {
                               pidNamespaceReview: {
@@ -2638,7 +2677,6 @@ export class ProblemModel {
                                 title: nextTitle,
                                 difficulty: input.difficulty,
                                 tags: prepared.tags,
-                                knowledgeMapId: prepared.knowledgeMapId,
                                 knowledgeNodeIds: prepared.selectedMindmapNodeIds,
                                 sourceMeta: prepared.sourceMeta,
                                 managedAuthoring,
@@ -3746,6 +3784,7 @@ export class ProblemModel {
             },
             {
                 activeContainerConfirmation: input.activeContainerConfirmation,
+                confirmationOperation: 'files-upload',
                 bumpStructureRevision: false,
             },
         );
@@ -4499,7 +4538,10 @@ export class ProblemModel {
             );
             throw problemWritePreflightFailure(error);
         }
-        await ProblemModel.refreshProblemAcl(user, domainId);
+        await ProblemModel.refreshProblemAcl(user, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         const authorizedPdoc = await document.get(domainId, document.TYPE_PROBLEM, _id, [
             'domainId',
             'docType',
@@ -4898,7 +4940,10 @@ export class ProblemModel {
             bumpStructureRevision?: boolean;
         } = {},
     ): Promise<T> {
-        await ProblemModel.refreshProblemAcl(user, domainId);
+        await ProblemModel.refreshProblemAcl(user, domainId, {
+            includeManagedContainers: false,
+            preserveLoadedManagedContainers: true,
+        });
         const preliminary = await document.coll.findOne(
             { domainId, docType: document.TYPE_PROBLEM, docId: pid },
             { projection: { domainId: 1, docId: 1, owner: 1, maintainer: 1, authoringMode: 1, hidden: 1, managedAuthoring: 1, pidNamespaceId: 1 } },
@@ -5131,6 +5176,7 @@ export class ProblemModel {
         const confirmedAntiAiMarkers = Object.hasOwn($set, 'antiAiMarkers') ? cloneDeep($set.antiAiMarkers) : undefined;
         let managedGuard: ReturnType<typeof managedProblemPatchCapability> | null = null;
         let confirmedManagedMindmapNodeIds: string[] | null = null;
+        let mirroredManagedKnowledgeNodeIds = false;
         if (current.authoringMode === 'managed') {
             managedGuard = managedProblemPatchCapability(current, $set, $unset);
             if (managedGuard.immutableFields.length || !problemWriteCapabilityAllows(claim.capability, managedGuard.capability)) {
@@ -5142,6 +5188,7 @@ export class ProblemModel {
                 throw new ValidationError('hidden', null, localizedErrorText`托管草稿必须从统一题库审核入口发布`);
             }
             confirmedManagedMindmapNodeIds = await canonicalizeManagedDraftMindmapPatch(current, $set, options.user);
+            mirroredManagedKnowledgeNodeIds = Object.hasOwn($set, 'knowledgeNodeIds');
             managedGuard = managedProblemPatchCapability(current, $set, $unset);
             if (managedGuard.immutableFields.length || !problemWriteCapabilityAllows(claim.capability, managedGuard.capability)) {
                 await auditManagedClaimPatchDenied(claim, managedGuard, 'request');
@@ -5230,7 +5277,11 @@ export class ProblemModel {
             if (
                 confirmedManagedMindmapNodeIds &&
                 (!Array.isArray($set.managedAuthoring?.selectedMindmapNodeIds) ||
-                    !isEqual($set.managedAuthoring.selectedMindmapNodeIds.map(String), confirmedManagedMindmapNodeIds))
+                    !isEqual($set.managedAuthoring.selectedMindmapNodeIds.map(String), confirmedManagedMindmapNodeIds) ||
+                    (mirroredManagedKnowledgeNodeIds &&
+                        (!Array.isArray($set.knowledgeNodeIds) ||
+                            Object.hasOwn($unset, 'knowledgeNodeIds') ||
+                            !isEqual($set.knowledgeNodeIds.map(String), confirmedManagedMindmapNodeIds))))
             ) {
                 logger.warn(
                     'Managed mindmap suggestion rejected domain=%s pid=%d actor=%d operation=%s stage=after-hook result=changed-by-hook',
@@ -5820,7 +5871,6 @@ export class ProblemModel {
             {
                 difficulty: original.difficulty,
                 structuredConfig: rebuildConfig ? copy.editor : cloneConfig,
-                knowledgeMapId: cloneKnowledge?.mapId,
                 knowledgeNodeIds: cloneKnowledge?.nodeIds,
                 ...(cloneIsCodeEvaluation ? { codeEvaluationStatus: 'draft' as const } : {}),
             },
@@ -6050,8 +6100,7 @@ export class ProblemModel {
     }
 
     static async addTestdata(domainId: string, pid: number, name: string, f: Readable | Buffer | string, operator = 1) {
-        name = name.trim();
-        if (!name) throw new ValidationError('name');
+        name = assertSafeProblemStorageFilename(name);
         const current = await ProblemModel.assertDirectStructureWritable(domainId, pid, true, [name]);
         name = testdataUploadName(current.data || [], name);
         if (current.problemKind !== undefined) {
@@ -6128,8 +6177,8 @@ export class ProblemModel {
     }
 
     static async addAdditionalFile(domainId: string, pid: number, name: string, f: Readable | Buffer | string, operator = 1, skipUpload = false) {
+        name = assertSafeProblemStorageFilename(name);
         const current = await ProblemModel.assertDirectStructureWritable(domainId, pid);
-        name = name.trim();
         const [[, fileinfo]] = await Promise.all([
             document.getSub(domainId, document.TYPE_PROBLEM, pid, 'additional_file', name),
             skipUpload ? '' : storage.put(`problem/${domainId}/${pid}/additional_file/${name}`, f, operator),
@@ -6201,7 +6250,10 @@ export class ProblemModel {
             },
         );
         if (!doc) throw new Error(`problem write claim ownership lost before file operation: ${claim.requestId}`);
-        if (!problemWriteCapabilityAllows(claim.capability, 'data')) {
+        if (
+            !problemWriteCapabilityAllows(claim.capability, 'data') &&
+            (key !== 'additional_file' || !problemWriteCapabilityAllows(claim.capability, 'content'))
+        ) {
             throw new ValidationError('fields', null, localizedErrorText`写入凭据 ${claim.capability} 不允许修改托管题文件`);
         }
         if (key === 'data' && doc.problemKind !== undefined) {
@@ -6279,8 +6331,7 @@ export class ProblemModel {
         try {
             if (inputStream?.errored) throw inputStream.errored;
             ProblemModel.assertClaimedTestdataWriteClaim(claim, 'upload');
-            name = name.trim();
-            if (!name) throw new ValidationError('name');
+            name = assertSafeProblemStorageFilename(name);
             const claimed = await ProblemModel.getClaimedProblemFiles(claim, 'data', [name]);
             const state = claimed.doc;
             name = testdataUploadName(state.data, name);
@@ -6403,8 +6454,7 @@ export class ProblemModel {
     }
 
     static async addAdditionalFileWithClaim(claim: ProblemWriteClaim, name: string, f: Readable | Buffer | string, operator = 1) {
-        name = name.trim();
-        if (!name) throw new ValidationError('name');
+        name = assertSafeProblemStorageFilename(name);
         const requiredCapability: ProblemWriteCapability = claim.capability === 'content' ? 'content' : 'data';
         const current = (await ProblemModel.getClaimedProblemFiles(claim, 'additional_file')).doc.additional_file;
         await storage.put(`problem/${claim.domainId}/${claim.pid}/additional_file/${name}`, f, operator);
@@ -6735,6 +6785,7 @@ export class ProblemModel {
         let tmpdir = '';
         const { actorUser, keepOriginalAuthor = false, progress } = options;
         if (!ProblemModel.canImportProblems(actorUser)) throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
+        if (isVirtualUserRecord(actorUser)) throw new ValidationError('owner');
         if (keepOriginalAuthor && !ProblemModel.canAssignManagedAuthor(actorUser)) {
             throw new PermissionError(PERM.PERM_CREATE_PROBLEM);
         }
@@ -6933,7 +6984,19 @@ export class ProblemModel {
                     if (!Number.isSafeInteger(importedAuthorUid) || importedAuthorUid < 1) throw new ValidationError('owner');
                     if (keepOriginalAuthor && importedAuthorUid !== operator) {
                         const importedAuthor = await UserModel.getById(domainId, importedAuthorUid);
-                        if (!importedAuthor || importedAuthor._id !== importedAuthorUid) throw new ValidationError('owner');
+                        const virtualModel = (global.Hydro?.model as any)?.virtualAccount;
+                        const vdoc =
+                            typeof virtualModel?.getVirtualAccountByUid === 'function'
+                                ? await virtualModel.getVirtualAccountByUid(importedAuthorUid)
+                                : null;
+                        if (
+                            !importedAuthor ||
+                            importedAuthor._id !== importedAuthorUid ||
+                            isVirtualUserRecord(importedAuthor) ||
+                            (vdoc && (vdoc.isVirtual === true || Number(vdoc.uid) === importedAuthorUid || Number(vdoc._id) === importedAuthorUid))
+                        ) {
+                            throw new ValidationError('owner');
+                        }
                     }
                     const importSource = await getManagedSourceTemplate(domainId, 'self', true);
                     const created = await ProblemModel.createManagedProgrammingDraft(

@@ -19,8 +19,7 @@ export async function apply(ctx: Context) {
     require('../utils');
     require('../error');
     require('../service/bus').apply(ctx);
-    const url = await MongoService.getUrl();
-    if (!url) {
+    if (!process.env.CI && !MongoService.getUrl()) {
         logger.info('Starting setup');
         await require('./setup').load(ctx);
     }

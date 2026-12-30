@@ -1,5 +1,6 @@
 import assert from 'assert';
 import { writeFileSync } from 'fs';
+import { ObjectId } from 'mongodb';
 import autocannon from 'autocannon';
 import { after, before, describe, it } from 'node:test';
 import * as supertest from 'supertest';
@@ -12,6 +13,7 @@ const Root = {
 
 describe('App', () => {
     let agent;
+    const originalSend = process.send;
     before(
         async () => {
             const init = Date.now();
@@ -30,11 +32,13 @@ describe('App', () => {
         { timeout: 30000 },
     );
 
-    const routes = ['/', '/contest', '/homework', '/user/1', '/problem-sets', '/course'];
-    for (const route of routes) {
-        // eslint-disable-next-line ts/no-loop-func
+    const routes = ['/', '/user/1', '/problem-sets', '/course'];
+    ['/contest', '/homework'].forEach((legacy) => {
+        it(`GET ${legacy} redirects to problem sets`, () => agent.get(legacy).expect(302).expect('Location', '/problem-sets'));
+    });
+    routes.forEach((route) => {
         it(`GET ${route}`, () => agent.get(route).expect(200));
-    }
+    });
     it('GET /p redirects users without problem-bank access', () => agent.get('/p').expect(302));
 
     it('API user', async () => {
@@ -60,7 +64,24 @@ describe('App', () => {
         Root.creditionals = cookie;
     });
 
+    it('denies API access to a registered user until student identity is bound', async () => {
+        await agent.get('/api/user?args={"id":2}&projection=uname').set('Accept', 'application/json').expect(403);
+    });
+
     it('API registered user', async () => {
+        const now = new Date();
+        await require('hydrooj').db.collection('userbind.students').insertOne({
+            domainId: 'system',
+            schoolId: new ObjectId(),
+            studentId: '240000002',
+            realName: 'Test User',
+            boundUserId: 2,
+            boundAt: now,
+            groupIds: [],
+            enrollmentYear: 2024,
+            createdAt: now,
+            updatedAt: now,
+        });
         await agent.get('/api/user?args={"id":2}&projection=uname').expect({ uname: 'root' });
     });
 
@@ -87,24 +108,13 @@ describe('App', () => {
             }));
             writeFileSync('./benchmark.json', JSON.stringify(metrics, null, 2));
         }
-        const hydro = require('hydrooj');
-        const framework = require('@hydrooj/framework');
-        if (framework.wsServer) {
-            await new Promise<void>((resolve) => {
-                framework.wsServer.close(() => resolve());
-            });
-        }
-        if (hydro.httpServer?.listening) {
-            await new Promise<void>((resolve) => {
-                hydro.httpServer.close(() => resolve());
-                hydro.httpServer.closeAllConnections?.();
-            });
-        }
+        if (originalSend) process.send = originalSend;
+        else delete process.send;
+        const root = global.app.root;
         try {
-            await hydro.db?.client?.close?.();
-        } catch {}
-        try {
-            await (global as any).app?.stop?.();
-        } catch {}
+            await root.parallel('app/exit');
+        } finally {
+            await root.fiber.dispose();
+        }
     });
 });

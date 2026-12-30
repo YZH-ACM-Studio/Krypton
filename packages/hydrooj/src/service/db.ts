@@ -41,12 +41,7 @@ export class MongoService extends Service {
         super(ctx, 'db');
     }
 
-    static async getUrl() {
-        if (process.env.CI) {
-            const { MongoMemoryServer } = require('mongodb-memory-server');
-            const mongod = await MongoMemoryServer.create();
-            return mongod.getUri();
-        }
+    static getUrl() {
         const opts = load();
         if (!opts) return null;
         let mongourl = `${opts.protocol || 'mongodb'}://`;
@@ -57,10 +52,19 @@ export class MongoService extends Service {
     }
 
     async *[Service.init]() {
-        const mongourl = await MongoService.getUrl();
+        const testServer = process.env.CI
+            ? await (require('mongodb-memory-server') as typeof import('mongodb-memory-server')).MongoMemoryServer.create()
+            : null;
+        yield async () => {
+            try {
+                await this.client?.close();
+            } finally {
+                await testServer?.stop();
+            }
+        };
+        const mongourl = testServer ? testServer.getUri() : MongoService.getUrl();
         const url = mongoUri.parse(mongourl);
         this.client = await MongoClient.connect(mongourl);
-        yield () => this.client.close();
         this.db = this.client.db(url.database || 'hydro');
         await bus.parallel('database/connect', this.db);
         yield this.ctx.interval(() => this.fixExpireAfter(), Time.hour);

@@ -57,6 +57,16 @@ jobs:
           bun run test:common
           bun run test:judge:unit
           bun run test
+      - name: Resolve the pinned MongoDB binary for isolated migration and export tests
+        if: matrix.suite == 'exam'
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, accessSync, constants } from 'node:fs';
+          import { MongoBinary } from 'mongodb-memory-server';
+          const binary = await MongoBinary.getPath({ version: process.env.MONGOMS_VERSION });
+          accessSync(binary, constants.X_OK);
+          appendFileSync(process.env.GITHUB_ENV, `SET_MIGRATE_MONGO_BINARY=${binary}\n`);
+          NODE
       - name: Exercise exam, contest and Vigil flows
         if: matrix.suite == 'exam'
         run: |
@@ -69,7 +79,9 @@ jobs:
           done
           node -r @hydrooj/register --test --test-concurrency=2 \
             packages/common/tests/{vigil-runtime,teach-collaboration,exam-control}.spec.ts \
-            packages/krypton-vigilguard/test/*.spec.ts "${tests[@]}"
+            packages/krypton-vigilguard/test/*.spec.ts \
+            packages/hydrooj/test/{judge-connection,virtual-account,teach-student-export-legacy,contest-scoreboard-export}.spec.ts \
+            packages/krypton-userbind/test/{roster-admin,student-filter}.spec.ts "${tests[@]}"
       - name: Run UINext tests with coverage
         if: matrix.suite == 'ui'
         working-directory: packages/ui-next

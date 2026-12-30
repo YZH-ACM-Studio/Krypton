@@ -7,13 +7,18 @@ import { assertTeachAccess } from '../lib/teach-access';
 import { teachDomainId, teachRouteId, teachRouteType } from '../lib/teach-route';
 import * as contest from '../model/contest';
 import { decideReadiness, parseApproval } from '../model/exam-readiness';
-import { type ReadinessMode, ReadinessRepository } from '../model/exam-readiness-store';
+import { type ReadinessMode, type ReadinessReads, ReadinessRepository } from '../model/exam-readiness-store';
 import db from '../service/db';
 import { Handler } from '../service/server';
-import { readinessOnVigil } from '../service/vigil-bridge';
+import { readinessOnVigil, readinessPollOnVigil } from '../service/vigil-bridge';
 
-export const readiness = new ReadinessRepository(db, readinessOnVigil, async (domainId, tid, uid) => {
-    const doc = await contest.get(domainId, tid);
+function contestForCheck(domain: string, tid: ObjectId, reads: ReadinessReads = {}) {
+    reads.contest ??= contest.get(domain, tid);
+    return reads.contest;
+}
+
+export const readiness = new ReadinessRepository(db, readinessOnVigil, async (domainId, tid, uid, reads) => {
+    const doc = await contestForCheck(domainId, tid, reads);
     if (!doc || storedSetConfigOrNull(doc)) return null;
     const status = await contest.getStatus(domainId, tid, uid);
     if (doc.rule !== 'exam') return { roundId: legacyExamRoundId(status), roundNo: 1 };
@@ -22,11 +27,11 @@ export const readiness = new ReadinessRepository(db, readinessOnVigil, async (do
         roundId: isExamPaperFinalized(status) ? null : legacyExamRoundId(status),
         roundNo: examAttemptsUsed(status) + 1,
     };
-}, async (domainId, tid) => {
-    const doc = await contest.get(domainId, tid);
+}, async (domainId, tid, reads) => {
+    const doc = await contestForCheck(domainId, tid, reads);
     if (!doc) throw new ValidationError('target_changed', null, localizedErrorText`考试已变更，请刷新后重试。`);
     return { settings: readStoredSetConfig(doc).settings, endAt: doc.endAt };
-});
+}, readinessPollOnVigil);
 
 /** The bound HTTP session is authenticated before entering this scope. */
 export async function withStudentReadiness(

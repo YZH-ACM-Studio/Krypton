@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { PRIV } from '@/lib/perms';
+import { TeacherDevices } from '@/components/exam/vigil-teacher-devices';
 import { AdminPage } from '@/components/admin/admin-page';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -1288,7 +1289,10 @@ function ContestMonitor() {
   // newEventVersion bumps every time a WS event_added matches the open drawer
   // — the drawer keys its event-list reload off this.
   const [newEventVersion, setNewEventVersion] = useState(0);
-  const [overload, setOverload] = useState<{ examId: string; machines: string[] } | null>(null);
+  const [overload, setOverload] = useState<{
+    examId: string;
+    machines: { machineId: string; examSessionId: string; bindingEpoch: number }[];
+  } | null>(null);
 
   const refreshChangedStudent = useCallback(() => {
     setSelection(null);
@@ -1619,11 +1623,12 @@ function ContestMonitor() {
     } else if (msg.type === 'event_added') {
       if (msg.eventType === 'performance.overloaded' && msg.examSessionId && msg.bindingEpoch) {
         const card = students.find((item) => item.machineId === msg.machineId);
-        if (!card || matchesBinding(card, msg)) {
+        if (!card || (card.status !== 'ended' && matchesBinding(card, msg))) {
+          const target = { machineId: msg.machineId, examSessionId: msg.examSessionId, bindingEpoch: msg.bindingEpoch };
           setOverload((previous) => ({
             examId,
-            machines: [msg.machineId, ...(previous?.examId === examId
-              ? previous.machines.filter((id) => id !== msg.machineId).slice(0, 4) : [])],
+            machines: [target, ...(previous?.examId === examId
+              ? previous.machines.filter((item) => item.machineId !== msg.machineId).slice(0, 4) : [])],
           }));
         }
       }
@@ -1680,6 +1685,10 @@ function ContestMonitor() {
     refreshStudents();
   };
   const retryStudents = () => refreshStudents();
+  const loadAlerts = overload?.examId === examId ? overload.machines.filter((target) => {
+    const card = students.find((item) => item.machineId === target.machineId);
+    return !card || (card.status !== 'ended' && matchesBinding(card, target));
+  }) : [];
 
   return (
     <AdminPage
@@ -1697,9 +1706,20 @@ function ContestMonitor() {
       }
     >
       {offline && <OfflineBanner err={offline} onRetry={retryStudents} />}
-      {overload && overload.examId === examId && (
-        <Alert tone="warning" title="设备负载提醒" onDismiss={() => setOverload(null)}>
-          {overload.machines.join('、')} 开启自动保护后仍持续过载。请查看异常记录，按需在本机配置中确认调低视频档位。
+      {loadAlerts.length > 0 && (
+        <Alert tone="warning" title="设备负载提醒" onDismiss={() => setOverload(null)}
+          action={controlMeta?.canAdjustClientPerformance && controlMeta.contestDomainId
+            ? loadAlerts.map(({ machineId, examSessionId, bindingEpoch }) => (
+              <TeacherDevices
+                key={JSON.stringify([examId, machineId, examSessionId, bindingEpoch])}
+                actionLabel={`查看 ${machineId} 并预览降档`}
+                domainId={controlMeta.contestDomainId ?? undefined}
+                tid={examId}
+                machineId={machineId}
+                expectedSessionId={examSessionId}
+                bindingEpoch={bindingEpoch} />
+            )) : null}>
+          {loadAlerts.map((item) => item.machineId).join('、')} 开启自动保护后仍持续过载。请核对该机的实效，按需选择低配机档位并确认调整。
         </Alert>
       )}
 

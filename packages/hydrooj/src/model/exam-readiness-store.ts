@@ -3,7 +3,7 @@ import { type Collection, type Document, MongoServerError, ObjectId } from 'mong
 import { Logger } from '@hydrooj/utils';
 import { NO_NETWORK_WAIT, parseVigilSitting, type SetSettings, type VigilCheck, type VigilSitting } from '@hydrooj/common';
 import { localizedErrorText, ValidationError } from '../error';
-import type { VigilClientSessionDoc } from '../interface';
+import type { Tdoc, VigilClientSessionDoc } from '../interface';
 import { participantKey, withSetParticipantBoundary } from '../lib/set-participant-boundary';
 import { withContestEditReadBoundary } from '../lib/contest-edit-boundary';
 import { computeEffectiveNetworkWait } from '../lib/exam-network-wait';
@@ -23,7 +23,7 @@ interface Database {
     collection<T extends Document = Document>(name: string): Collection<T>;
 }
 
-export type ReadinessMode = 'workspace' | 'open' | 'resource' | 'finish';
+export type ReadinessMode = 'workspace' | 'status' | 'open' | 'resource' | 'finish';
 
 interface Owner {
     domainId: string;
@@ -59,7 +59,8 @@ interface AdmissionRow extends Admission {
 
 type RoundRow = Pick<RoundDoc, '_id' | 'domainId' | 'tid' | 'participantKey' | 'roundNo' | 'state' | 'closeReason'
     | 'supplementPids' | 'effectiveDeadlineAt' | 'startedAt' | 'legacy'>;
-type Schedule = (domainId: string, tid: ObjectId) => Promise<{ settings: SetSettings; endAt: Date }>;
+export interface ReadinessReads { contest?: Promise<Tdoc> }
+type Schedule = (domainId: string, tid: ObjectId, reads?: ReadinessReads) => Promise<{ settings: SetSettings; endAt: Date }>;
 
 export type ApprovalCommand = Omit<GateApproval, 'approvedAt'>;
 export interface Prepared extends ReadinessContext {
@@ -76,10 +77,10 @@ function changed(): never {
     throw new ValidationError('target_changed', null, localizedErrorText`考生、座位或规则已经变化，请刷新后重试。`);
 }
 
-async function intentOf(row: RoundRow, schedule: Schedule, now: Date): Promise<GateIntent> {
+async function intentOf(row: RoundRow, schedule: Schedule, now: Date, reads?: ReadinessReads): Promise<GateIntent> {
     let continuing = row.state === 'open';
     if (row.state === 'closed' && row.supplementPids?.length) {
-        const { settings, endAt } = await schedule(row.domainId, row.tid);
+        const { settings, endAt } = await schedule(row.domainId, row.tid, reads);
         continuing = isActiveSupplementRound(row, settings, endAt, now);
     }
     return continuing ? { roundId: row._id.toHexString(), roundNo: row.roundNo } : { roundId: null, roundNo: row.roundNo + 1 };
@@ -94,7 +95,41 @@ function stalePolicy(): never {
 }
 
 type FrameSource = (target: VigilSitting, revision: number) => Promise<unknown>;
-type LegacySource = (domainId: string, tid: ObjectId, uid: number) => Promise<(GateIntent & { issued?: boolean }) | null>;
+type LegacySource = (domainId: string, tid: ObjectId, uid: number, reads?: ReadinessReads) => Promise<(GateIntent & { issued?: boolean }) | null>;
+
+interface PollRequest {
+    owner: Owner;
+    inspect: (row: VigilClientSessionDoc) => void;
+    resolve: (value: Prepared | null) => void;
+    reject: (reason: unknown) => void;
+}
+
+interface PollSnapshot extends ReadinessReads {
+    sessions: VigilClientSessionDoc[];
+    policies: PolicyRow[];
+    seats: EndpointSeatBindingDoc[];
+    events: ExamEventDoc[];
+    controls: (ParticipantControlView & { uid: number })[];
+    rounds: RoundRow[];
+}
+
+type PollFacts = (requests: { target: VigilSitting; policyRev: number }[]) => Promise<unknown[]>;
+
+interface GateLocal {
+    version: string;
+    key: string;
+    target: VigilSitting;
+    participant: string;
+    policy: GatePolicy;
+    controlVersion: number;
+    intent: GateIntent;
+    hardStop?: ReadinessContext['current']['hardStop'];
+}
+
+function approvalQuery({ key, policy, intent, target }: GateLocal) {
+    return { key, policyRev: policy.revision, 'intent.roundNo': intent.roundNo,
+        'target.machineId': target.machineId, 'target.bindingRev': target.bindingRev };
+}
 
 /** Run alongside contest edits and policy writes inside the same contest boundary. */
 export async function assertVigilMediaChange(
@@ -117,7 +152,12 @@ export async function assertVigilMediaChange(
 }
 
 export class ReadinessRepository {
-    constructor(private db: Database, private facts: FrameSource, private legacy: LegacySource, private schedule: Schedule) {}
+    private polls = new Map<string, { requests: PollRequest[]; timer: ReturnType<typeof setTimeout> }>();
+
+    constructor(
+        private db: Database, private facts: FrameSource, private legacy: LegacySource, private schedule: Schedule,
+        private pollFacts?: PollFacts,
+    ) {}
 
     private get policies() { return this.db.collection<PolicyRow>('exam.readiness.policies'); }
     private get approvals() { return this.db.collection<ApprovalRow>('exam.readiness.approvals'); }
@@ -183,22 +223,24 @@ export class ReadinessRepository {
         return values;
     }
 
-    private async local(owner: Owner, inspect?: (row: VigilClientSessionDoc) => void) {
+    private async local(owner: Owner, inspect?: (row: VigilClientSessionDoc) => void, batch?: PollSnapshot): Promise<GateLocal | null> {
         const { domainId, tid, uid, sessionId } = owner;
-        const row = await this.sessions.findOne({
+        const row = batch ? batch.sessions.find((s) => s.uid === uid && s.vigilSessionId === sessionId
+            && s.sid === owner.sid && s.expiresAt > new Date()) : await this.sessions.findOne({
             domainId, uid, contestId: tid, vigilSessionId: sessionId, active: true, expiresAt: { $gt: new Date() },
             ...(owner.sid && { sid: owner.sid }),
         });
         if (!row) changed();
         inspect?.(row);
-        const candidates = await this.policies.find({ domainId, tid }).limit(201).toArray();
+        const candidates = batch ? batch.policies : await this.policies.find({ domainId, tid }).limit(201).toArray();
         if (!candidates.length) return null;
         if (candidates.length > 200) throw new Error('exam_gate_policy_limit');
-        const seat = await this.db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').findOne({
-            domainId, status: 'active', endpointId: row.machineId,
-        }, { projection: { schoolId: 1, revision: 1 } });
+        const seat = batch ? batch.seats.find((s) => s.endpointId === row.machineId)
+            : await this.db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').findOne({
+                domainId, status: 'active', endpointId: row.machineId,
+            }, { projection: { schoolId: 1, revision: 1 } });
         if (!seat || seat.revision !== row.bindingRevision) changed();
-        const events = await this.events.find({
+        const events = batch ? batch.events.filter((e) => e.schoolId.equals(seat.schoolId)) : await this.events.find({
             domainId, type: 'krypton', contestId: tid, lifecycle: 'scheduled', schoolId: seat.schoolId,
             _id: { $in: candidates.map((policy) => policy.eventId) },
         }, { projection: { revision: 1 } }).limit(2).toArray();
@@ -212,7 +254,8 @@ export class ReadinessRepository {
             bindingRev: seat.revision, bindingEpoch: row.bindingEpoch, eventId: event._id.toHexString(),
         });
         const participant = participantKey(uid, row.participationMode === 'team' ? row.teamId : null);
-        const [control, round] = await Promise.all([
+        const [control, round] = batch ? [batch.controls.find((c) => c.uid === uid),
+            batch.rounds.find((r) => r.participantKey === participant)] as const : await Promise.all([
             this.db.collection<ParticipantControlView>('contest.examControls').findOne({ domainId, tid, uid }, {
                 projection: { controlVersion: 1, paused: 1, networkWait: 1, networkWindow: 1 },
             }),
@@ -225,8 +268,8 @@ export class ReadinessRepository {
         const controlVersion = control?.controlVersion ?? 0;
         if (!Number.isSafeInteger(controlVersion) || controlVersion < 0) changed();
         const now = new Date();
-        const { roundId, roundNo } = round ? await intentOf(round, this.schedule, now)
-            : await this.legacy(domainId, tid, uid) ?? { roundId: null, roundNo: 1 };
+        const { roundId, roundNo } = round ? await intentOf(round, this.schedule, now, batch)
+            : await this.legacy(domainId, tid, uid, batch) ?? { roundId: null, roundNo: 1 };
         const intent = { roundId, roundNo };
         const network = computeEffectiveNetworkWait({
             networkWait: control?.networkWait ?? NO_NETWORK_WAIT, networkWindow: control?.networkWindow ?? null, pendingReleaseEndpoints: [],
@@ -250,18 +293,128 @@ export class ReadinessRepository {
         return readReadinessFrame(response, target, revision);
     }
 
+    /** Share reads only for concurrent status requests. Never cache a decision between polls. */
+    private poll(owner: Owner, inspect: PollRequest['inspect']): Promise<Prepared | null> {
+        const key = JSON.stringify([owner.domainId, owner.tid]);
+        return new Promise((resolve, reject) => {
+            let group = this.polls.get(key);
+            const flush = () => {
+                if (!group || this.polls.get(key) !== group) return;
+                clearTimeout(group.timer);
+                this.polls.delete(key);
+                const { requests } = group;
+                this.resolvePolls(requests).catch((error) => {
+                    logger.error('readiness poll failed tid=%s count=%d error=%s',
+                        owner.tid, requests.length, error instanceof Error ? error.name : 'unknown');
+                    for (const request of requests) request.reject(error);
+                });
+            };
+            if (!group) {
+                group = { requests: [], timer: setTimeout(flush, 40) };
+                this.polls.set(key, group);
+            }
+            group.requests.push({ owner, inspect, resolve, reject });
+            if (group.requests.length === 64) flush();
+        });
+    }
+
+    private async pollSnapshot(requests: PollRequest[]): Promise<PollSnapshot> {
+        const { domainId, tid } = requests[0].owner;
+        const [sessions, policies] = await Promise.all([
+            this.sessions.find({
+                domainId, contestId: tid, active: true, expiresAt: { $gt: new Date() },
+                sid: { $in: requests.map(({ owner }) => owner.sid!) },
+            }, { projection: { uid: 1, sid: 1, machineId: 1, vigilSessionId: 1, expiresAt: 1, participationMode: 1,
+                bindingEpoch: 1, bindingRevision: 1, teamId: 1, teamRevision: 1 } }).toArray(),
+            this.policies.find({ domainId, tid }).limit(201).toArray(),
+        ]);
+        if (!policies.length || !sessions.length || policies.length > 200) {
+            return { sessions, policies, seats: [], events: [], controls: [], rounds: [] };
+        }
+        const participants = sessions.map((s) => participantKey(s.uid, s.participationMode === 'team' ? s.teamId : null));
+        const [seats, events, controls, rounds] = await Promise.all([
+            this.db.collection<EndpointSeatBindingDoc>('exam.endpointSeatBindings').find({
+                domainId, status: 'active', endpointId: { $in: sessions.map((s) => s.machineId) },
+            }, { projection: { schoolId: 1, revision: 1, endpointId: 1 } }).toArray(),
+            this.events.find({
+                domainId, type: 'krypton', contestId: tid, lifecycle: 'scheduled',
+                _id: { $in: policies.map((p) => p.eventId) },
+            }, { projection: { schoolId: 1, revision: 1 } }).toArray(),
+            this.db.collection<ParticipantControlView & { uid: number }>('contest.examControls').find({
+                domainId, tid, uid: { $in: sessions.map((s) => s.uid) },
+            }, { projection: { uid: 1, controlVersion: 1, paused: 1, networkWait: 1, networkWindow: 1 } }).toArray(),
+            this.db.collection<RoundRow>('contest.rounds').aggregate<RoundRow>([
+                { $match: { domainId, tid, participantKey: { $in: participants } } },
+                { $sort: { participantKey: 1, roundNo: -1 } },
+                { $project: { domainId: 1, tid: 1, participantKey: 1, roundNo: 1, state: 1, closeReason: 1,
+                    supplementPids: 1, effectiveDeadlineAt: 1, startedAt: 1, 'legacy.scoreLocked': 1 } },
+                { $group: { _id: '$participantKey', latest: { $first: '$$ROOT' } } },
+                { $replaceRoot: { newRoot: '$latest' } },
+            ]).toArray(),
+        ]);
+        return { sessions, policies, seats, events, controls, rounds };
+    }
+
+    private async resolvePolls(requests: PollRequest[]) {
+        const snapshot = await this.pollSnapshot(requests);
+        const rows = await Promise.allSettled(requests.map((r) => this.local(r.owner, r.inspect, snapshot)));
+        const live: { request: PollRequest; local: GateLocal }[] = [];
+        for (const [index, row] of rows.entries()) {
+            const request = requests[index];
+            if (row.status === 'rejected') request.reject(row.reason);
+            else if (!row.value) request.resolve(null);
+            else live.push({ request, local: row.value });
+        }
+        if (!live.length) return;
+        if (!this.pollFacts) throw new Error('readiness_poll_source_missing');
+        const [frames, admitted, grants] = await Promise.all([
+            this.pollFacts(live.map(({ local }) => ({ target: local.target, policyRev: local.policy.revision })))
+                .catch((error) => {
+                    logger.warn('readiness facts missing count=%d error=%s', live.length, error instanceof Error ? error.name : 'unknown');
+                    return null;
+                }),
+            this.admissions.find({ _id: { $in: live.map(({ local }) => local.key) } }).toArray(),
+            this.approvals.aggregate<{ rows: ApprovalRow[] }>([
+                { $match: { $or: live.map(({ local }) => approvalQuery(local)) } },
+                { $sort: { approvedAt: -1, _id: -1 } },
+                { $group: { _id: { key: '$key', policyRev: '$policyRev', roundNo: '$intent.roundNo',
+                    machineId: '$target.machineId', bindingRev: '$target.bindingRev' }, rows: { $push: '$$ROOT' } } },
+                { $project: { rows: { $slice: ['$rows', 32] } } },
+            ]).toArray(),
+        ]);
+        if (frames && frames.length !== live.length) throw new Error('invalid_readiness_count');
+        for (const [i, { request, local }] of live.entries()) {
+            try {
+                if (frames?.[i] === null) changed();
+                const { target, policy, key, intent } = local;
+                const frame = frames ? readReadinessFrame(frames[i], target, policy.revision) : null;
+                const approval = grants.find(({ rows: [a] }) => a.key === key && a.policyRev === policy.revision
+                    && a.intent.roundNo === intent.roundNo && a.target.machineId === target.machineId && a.target.bindingRev === target.bindingRev);
+                request.resolve(this.prepared(request.owner, local, frame, admitted.find((a) => a._id === key) ?? null, approval?.rows ?? []));
+            } catch (error) {
+                request.reject(error);
+            }
+        }
+    }
+
     /** Fetch remote facts before entering contest/team/participant boundaries. */
     async prepare(owner: Owner, inspect?: (row: VigilClientSessionDoc) => void): Promise<Prepared | null> {
         const local = await this.local(owner, inspect);
         if (!local) return null;
-        const { version, key, target, participant, policy, controlVersion, intent } = local;
+        const { key, target, policy } = local;
         const [frame, admission, approvals] = await Promise.all([
             this.fetch(target, policy.revision),
             this.admissions.findOne({ _id: key }),
-            this.approvals.find({ key, policyRev: policy.revision, 'intent.roundNo': intent.roundNo,
-                'target.machineId': target.machineId, 'target.bindingRev': target.bindingRev })
+            this.approvals.find(approvalQuery(local))
                 .sort({ approvedAt: -1, _id: -1 }).limit(32).toArray(),
         ]);
+        return this.prepared(owner, local, frame, admission, approvals);
+    }
+
+    private prepared(
+        owner: Owner, local: GateLocal, frame: ReadinessFrame | null, admission: AdmissionRow | null, approvals: ApprovalRow[],
+    ): Prepared {
+        const { version, key, target, participant, policy, controlVersion, intent } = local;
         let previous = admission?.updatedAt;
         const current: ReadinessContext['current'] = { target, policy, controlVersion, intent, hardStop: local.hardStop, frame, admission, approvals, now: Date.now() };
         const revalidate = async () => {
@@ -313,8 +466,8 @@ export class ReadinessRepository {
             identity = current;
             participant = key;
         };
-        const scope = await this.prepare(owner, inspect);
-        if (mode === 'workspace' && scope) await this.admitResume(scope);
+        const scope = mode === 'status' ? await this.poll(owner, inspect) : await this.prepare(owner, inspect);
+        if ((mode === 'workspace' || mode === 'status') && scope) await this.admitResume(scope);
         const recheck = async (domain: string, id: string, user: number) => {
             if (domain !== domainId || id !== tid.toHexString() || user !== uid || await this.local(owner, inspect)) changed();
         };

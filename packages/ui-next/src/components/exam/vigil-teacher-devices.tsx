@@ -16,12 +16,12 @@ interface Scope {
   domainId?: string;
 }
 
-export function TeacherDevices(props: Scope) {
+export function TeacherDevices({ actionLabel, ...props }: Scope & { actionLabel?: string }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="space-y-3">
       <Button type="button" size="sm" variant="secondary" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {props.machineId ? '本机配置与复测' : '调整本场客户端性能'}
+        {actionLabel ?? (props.machineId ? '本机配置与复测' : '调整本场客户端性能')}
       </Button>
       {open ? <Panel title="关联机房考试"><Activities {...props} /></Panel> : null}
     </div>

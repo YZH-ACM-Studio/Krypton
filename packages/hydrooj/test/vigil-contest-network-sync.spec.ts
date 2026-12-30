@@ -187,6 +187,17 @@ test('D2: push sync (contest-sync) and lazy sync (VigilLookupStudentHandler) pro
         assert.equal(pushedPayloads[0].lockdownMode, true);
         assert.equal(eligible[0].lockdownMode, true);
         const bridge = require(bridgePath) as typeof import('../src/service/vigil-bridge');
+        const scope = { domainId: 'schoolA', tid: String(contestId), uid: 23, machineId: 'pc1',
+            eventId: 'exam1', sessionId: 's1', bindingRev: 1, bindingEpoch: 3 };
+        const items = [{ target: scope, policyRev: 2 }];
+        global.fetch = async (url, options) => {
+            assert.equal(String(url), 'https://vigil.example.edu/api/integrations/oj/readiness-batch');
+            assert.deepEqual(JSON.parse(String(options?.body)), { items });
+            return Response.json({ frames: [null] });
+        };
+        assert.deepEqual(await bridge.readinessPollOnVigil(items), [null]);
+        global.fetch = async () => Response.json({ frames: [] });
+        await assert.rejects(bridge.readinessPollOnVigil(items), /invalid_readiness_count/);
         const attempts: string[] = [];
         global.fetch = async (url) => {
             attempts.push(String(url));

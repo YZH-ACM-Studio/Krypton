@@ -1478,6 +1478,15 @@ export function readinessOnVigil(target: import('@hydrooj/common').VigilSitting,
     });
 }
 
+export async function readinessPollOnVigil(items: { target: import('@hydrooj/common').VigilSitting; policyRev: number }[]) {
+    const result = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/readiness-batch`, {
+        method: 'POST', body: { items }, retries: 1, timeout: 2000,
+    });
+    const { frames } = bridgeRecord(result, 'Vigil readiness poll response missing.');
+    if (!Array.isArray(frames) || frames.length !== items.length) throw new TypeError('invalid_readiness_count');
+    return frames;
+}
+
 export async function mirrorVigilFinish(message: import('../model/exam-finish-intent').MirrorRequest) {
     const { parseMirror } = require('../model/exam-finish-intent') as typeof import('../model/exam-finish-intent');
     const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-sessions/finish-intents`, {

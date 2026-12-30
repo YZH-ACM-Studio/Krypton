@@ -6,6 +6,16 @@ import { VigilHttpError, VigilOfflineError } from '@/lib/vigil-api';
 import { AdminVigilExamDetailPage, AdminVigilOverviewPage } from '@/pages/vigil';
 import type { VigilEventMessage } from '@/hooks/use-vigil-socket';
 
+const controls = vi.hoisted(() => vi.fn());
+const devices = vi.hoisted(() => ({ apiObject: vi.fn(), postJson: vi.fn() }));
+vi.mock('@/lib/exam-control-api', async (load) => ({
+  ...await load<typeof import('@/lib/exam-control-api')>(),
+  fetchVigilExamStudentControls: controls,
+}));
+vi.mock('@/lib/exam-infra-api', async (load) => ({
+  ...await load<typeof import('@/lib/exam-infra-api')>(),
+  ...devices,
+}));
 const notice = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/vigil-proctor-api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/vigil-proctor-api')>(),
@@ -317,6 +327,36 @@ describe('contest views in Vigil', () => {
     expect(screen.queryByText(/仍持续过载/)).toBeNull();
     act(() => socket.emit(msg));
     await screen.findByText(/pc-42.*仍持续过载/);
+    expect(screen.queryByRole('button', { name: /预览降档/ })).toBeNull();
+  });
+
+  it('offers a permission-bound preview for the reported sitting and never lowers video automatically', async () => {
+    controls.mockResolvedValue({ contestDomainId: 'school', contestType: 'exam', canAdjustClientPerformance: true, byUid: {} });
+    devices.apiObject.mockResolvedValueOnce({ events: [{ id: 'event1', title: '机房一' }] }).mockResolvedValueOnce({
+      legacyMs: 5000, live: true, record: true, version: 'rev1',
+      rights: { adjust: true, prepare: false, infrastructure: false, system: false },
+      policy: { revision: 1, required: [] }, layers: [], seats: [{ machineId: 'm2', roomId: 'a', label: '机房一 · 02', occupied: true }],
+    });
+    devices.postJson.mockRejectedValueOnce(new Error('考生已换机'));
+    api.listContestStudents.mockResolvedValue({
+      page: 1, total: 1, counters: { total: 1, online: 1, anomaly: 0 },
+      items: [{ uid: 23, machineId: 'm1', examSessionId: 's1', name: '张三', status: 'online', eventCount: 0 }],
+      audienceCounts: { all: 1, online: 1, anomaly: 0 },
+    });
+    render(<AdminVigilExamDetailPage />);
+    await screen.findByText('张三');
+    act(() => socket.emit({
+      type: 'event_added', contestId: 'current', machineId: 'm2', eventId: 'over-2', examSessionId: 's2',
+      bindingEpoch: 3, severity: 'warning', eventType: 'performance.overloaded', summary: '过载', ts: '2026-10-01T11:00Z',
+    }));
+    const open = await screen.findByRole('button', { name: '查看 m2 并预览降档' });
+    expect(devices.postJson).not.toHaveBeenCalled();
+    await userEvent.click(open);
+    expect(await screen.findByText(/考生已换机/)).toBeInTheDocument();
+    expect(devices.postJson.mock.calls.map((call) => call[1])).toEqual([
+      { action: 'effective', machineId: 'm2', expectedSessionId: 's2', bindingEpoch: 3 },
+    ]);
+    expect(screen.queryByRole('button', { name: '确认应用' })).toBeNull();
   });
 
   it('reloads authoritative anomaly counts once per burst including the trailing event', async () => {

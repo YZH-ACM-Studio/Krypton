@@ -139,8 +139,13 @@ export function targetOf(scope: RecoveryTarget): RecoveryTarget {
     return { roundId, paperRev, mode, sessionId, bindingEpoch, controlVersion };
 }
 
-export async function checkRecoveryTarget(scope: RecoveryScope, requested: RecoveryTarget) {
+export function assertRecoveryTarget(scope: RecoveryScope, requested: RecoveryTarget) {
     if (JSON.stringify(targetOf(scope)) !== JSON.stringify(targetOf(requested))) invalid('target_changed');
-    await scope.recheck();
     if (!(scope.deadline instanceof Date) || !(scope.deadline.getTime() > Date.now())) invalid('round');
+}
+
+export async function checkRecoveryTarget(scope: RecoveryScope, requested: RecoveryTarget) {
+    assertRecoveryTarget(scope, requested);
+    await scope.recheck();
+    assertRecoveryTarget(scope, requested);
 }

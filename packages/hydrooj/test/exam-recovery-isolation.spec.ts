@@ -43,6 +43,33 @@ function fixture() {
 }
 
 describe('private recovery copies', () => {
+    it('bounds complete target lookups for a full workspace flush while retaining post-read validation', async () => {
+        const f = fixture();
+        let checks = 0;
+        f.scope.recheck = async () => { checks++; };
+        const inputs = Array.from({ length: 32 }, (_, i) => {
+            f.scope.problems.set(i + 1, f.surface);
+            return { ...f.item, pid: i + 1, operationId: `draft_save_${i}` };
+        });
+        assert.equal((await f.save(inputs)).filter((r) => r.status === 'saved').length, 32);
+        assert.ok(checks >= 2 && checks <= 3, `${checks} complete checks for a single flush`);
+    });
+
+    it('checks the deadline and target before every per-problem CAS even when the batch has already been validated', async () => {
+        for (const mutate of ['deadline', 'sessionId'] as const) {
+            const f = fixture();
+            const save = f.store.save;
+            f.store.save = async (row, expected) => {
+                const result = await save(row, expected);
+                if (mutate === 'deadline') f.scope.deadline = new Date(0);
+                else f.scope.sessionId = 'vigil2';
+                return result;
+            };
+            await assert.rejects(f.save([f.item, { ...f.item, pid: 2, operationId: 'draft_put_2' }]));
+            assert.equal(f.writes(), 1);
+        }
+    });
+
     it('replays once, rejects conflicting bodies, and keeps a tombstone after explicit discard', async () => {
         const f = fixture();
         const a = await f.save();

@@ -3,7 +3,7 @@ import { it } from 'node:test';
 import { MongoClient, ObjectId } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { createDraftConfig, type VigilSitting } from '@hydrooj/common';
-import { decideReadiness } from '../src/model/exam-readiness';
+import { decideReadiness, readinessForStudent } from '../src/model/exam-readiness';
 import { ReadinessRepository } from '../src/model/exam-readiness-store';
 
 it('rechecks authority, seat, control and policy before an immutable exception and binds it to the issued paper', async () => {
@@ -17,7 +17,7 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         const domainId = 'lab';
         const owner = { domainId, tid, uid: 7, sessionId: 'ses7' };
         const identity = { domainId, uid: 7, contestId: tid, active: true, machineId: 'pc7', vigilSessionId: 'ses7',
-            bindingEpoch: 4, bindingRevision: 3, expiresAt: new Date(Date.now() + 100000) };
+            sid: 'seat-7', bindingEpoch: 4, bindingRevision: 3, expiresAt: new Date(Date.now() + 100000) };
         await db.collection('exam.events').insertOne({ _id: eventId, schoolId, domainId, type: 'krypton', lifecycle: 'scheduled', contestId: tid, revision: 1 });
         await db.collection('vigil.client_sessions').insertOne({ ...identity });
         await db.collection('exam.endpointSeatBindings').insertOne({ domainId, schoolId, endpointId: 'pc7', revision: 3, status: 'active' });
@@ -28,7 +28,8 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         const { settings } = createDraftConfig('exam');
         settings.personalLimit.hours = 1;
         const schedule = async () => ({ settings, endAt: new Date(Date.now() + 2 * 3600_000) });
-        const service = new ReadinessRepository(db, facts, async () => null, schedule);
+        const service = new ReadinessRepository(db, facts, async () => null, schedule,
+            (rows) => Promise.all(rows.map((entry) => facts(entry.target, entry.policyRev))));
         await service.indexes();
         const candidateId = new ObjectId();
         const copy = { ...identity, uid: 8, machineId: 'pc8', vigilSessionId: 'ses8', sid: 'private' };
@@ -88,6 +89,12 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         const resumed = await service.prepare(owner);
         assert.ok(resumed);
         assert.equal(decideReadiness(resumed.current).action, 'reconnect');
+        const decision = await service.withStudent({ ...owner, sid: 'seat-7' }, 'status', async () => (
+            readinessForStudent(domainId, String(tid), 7, admitted.intent, 0)
+        ));
+        assert.equal(decision?.action, 'reconnect');
+        assert.deepEqual(decision?.excepted, ['cameraFrame', 'recording']);
+        assert.equal(decision?.mayResume, true);
         const rounds = db.collection('contest.rounds');
         await rounds.updateOne({ _id: roundId }, { $set: {
             state: 'closed', closeReason: 'student_hand_in', startedAt: new Date(Date.now() - 3700_000), supplementPids: [11],
@@ -142,6 +149,62 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         assert.equal(await resumed.revalidate(), false);
         await db.collection('exam.endpointSeatBindings').updateOne({ endpointId: 'pc7' }, { $set: { revision: 4 } });
         await assert.rejects(service.prepare(owner));
+    } finally {
+        await client.close();
+        await server.stop();
+    }
+});
+
+it('bounds live control poll reads by group, isolates moved seats and always rechecks direct opens', async () => {
+    const server = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(server.getUri(), { monitorCommands: true });
+    try {
+        const db = client.db('poll_readiness');
+        const eventId = new ObjectId();
+        const schoolId = new ObjectId();
+        const tid = new ObjectId();
+        const domainId = 'school';
+        const owners = Array.from({ length: 64 }, (_, i) => ({ domainId, tid, uid: i + 1, sid: 'sess' + i, sessionId: 'v' + i }));
+        await db.collection('exam.events').insertOne({ _id: eventId, schoolId, domainId, type: 'krypton', lifecycle: 'scheduled', contestId: tid, revision: 1 });
+        await db.collection('vigil.client_sessions').insertMany(owners.map(({ uid, sid, sessionId }) => ({
+            domainId, uid, sid, contestId: tid, active: true, machineId: 'm' + uid, vigilSessionId: sessionId,
+            bindingEpoch: 1, bindingRevision: 3, expiresAt: new Date(Date.now() + 60000),
+        })));
+        await db.collection('exam.endpointSeatBindings').insertMany(owners.map(({ uid }) => ({
+            domainId, schoolId, endpointId: 'm' + uid, revision: uid === 2 ? 4 : 3, status: 'active',
+        })));
+        const polls: number[] = [];
+        let single = 0;
+        const frame = (target: VigilSitting, policyRev: number) => ({
+            schema: 1, target, bootId: 'b1', processId: 'p1', policyRev, sequence: 1, observedAt: new Date().toISOString(),
+            validUntil: new Date(Date.now() + 6000).toISOString(), items: [],
+        });
+        const service = new ReadinessRepository(db, async (target, rev) => {
+            single++;
+            return frame(target, rev);
+        }, async () => null, async () => { throw new Error('unexpected schedule'); }, async (requests) => {
+            polls.push(requests.length);
+            return requests.map(({ target, policyRev }) => target.uid === 3 ? null : frame(target, policyRev));
+        });
+        await service.policy({ domainId, tid, eventId, schoolId, actorUid: 90, expectedRevision: 0, required: ['recording'] });
+        const commands: string[] = [];
+        client.on('commandStarted', ({ commandName }) => {
+            if (['find', 'aggregate'].includes(commandName)) commands.push(commandName);
+        });
+        const results = await Promise.allSettled(owners.map((owner) => service.withStudent(owner, 'status', async () => (
+            readinessForStudent(domainId, tid.toHexString(), owner.uid, { roundId: null, roundNo: 1 }, 0)?.blocking
+        ))));
+        assert.deepEqual(polls, [63]);
+        assert.equal(single, 0);
+        assert.ok(commands.length <= 8, 'readiness database round trips: ' + commands.length);
+        assert.equal(results[1].status, 'rejected');
+        assert.equal(results[2].status, 'rejected');
+        for (const i of [0, 4, 63]) assert.deepEqual(results[i], { status: 'fulfilled', value: ['recording'] });
+        await assert.rejects(service.withStudent(owners[0], 'open', async () => {}));
+        assert.equal(single, 1);
+        await db.collection('vigil.client_sessions').updateOne({ uid: 1 }, { $set: { active: false } });
+        await assert.rejects(service.withStudent(owners[0], 'status', async () => {}));
+        assert.deepEqual(polls, [63]);
     } finally {
         await client.close();
         await server.stop();

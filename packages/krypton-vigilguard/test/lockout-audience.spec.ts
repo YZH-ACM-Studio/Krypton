@@ -736,7 +736,8 @@ describe('Vigil exam readiness routing', () => {
         for (const [path, method, expected] of [
             [`/d/system/exam-mode/${tid}`, 'GET', 'workspace'],
             [`/paper/${tid}`, 'GET', 'workspace'],
-            [`/paper/${tid}/round/control-status`, 'GET', 'workspace'],
+            [`/paper/${tid}/round/control-status`, 'GET', 'status'],
+            [`/d/system/exam-mode/${tid}/round/control-status`, 'GET', 'status'],
             [`/paper/${tid}/round/start`, 'POST', 'open'],
             [`/paper/${tid}/round/answers`, 'GET', 'resource'],
             [`/paper/${tid}/draft/1`, 'PATCH', 'resource'],

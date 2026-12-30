@@ -2,7 +2,7 @@ import { MongoServerError } from 'mongodb';
 import type { Context } from '../context';
 import { ValidationError } from '../error';
 import {
-    checkRecoveryTarget, revisionOf, targetOf, validateRecoveryBody,
+    assertRecoveryTarget, checkRecoveryTarget, revisionOf, targetOf, validateRecoveryBody,
     type RecoveryProblem, type RecoveryRequest, type RecoveryScope, type RecoveryTarget,
 } from '../lib/exam-recovery-contract';
 
@@ -132,6 +132,10 @@ export async function writeRecovery(scope: RecoveryScope, request: RecoveryReque
     const ids = request.items.map(({ pid }) => pid);
     for (const item of request.items) validateRecoveryBody(problemFor(scope, item.pid), item, scope.maxCode);
     const before = await store.load(owner(scope), ids, false);
+    // The caller holds the contest, participant and device identity boundaries for the whole batch.
+    // Refresh after the read and during slow writes. Each problem still checks its own deadline and CAS.
+    await checkRecoveryTarget(scope, request);
+    let verifiedAt = performance.now();
     const byPid = new Map(before.map((row) => [row.pid, row]));
     const results: ReturnType<typeof state>[] = [];
     for (const item of request.items) {
@@ -160,7 +164,11 @@ export async function writeRecovery(scope: RecoveryScope, request: RecoveryReque
                 ...item.kind === 'program' ? { language: item.language } : {},
             },
         };
-        await checkRecoveryTarget(scope, request);
+        if (performance.now() - verifiedAt >= 1000) {
+            await checkRecoveryTarget(scope, request);
+            verifiedAt = performance.now();
+        }
+        assertRecoveryTarget(scope, request);
         if (await store.save(row, expectedRev)) {
             results.push(state(pid, row, row.kind === 'discarded' ? 'discarded' : 'saved'));
         } else {

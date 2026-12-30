@@ -739,10 +739,8 @@ function readinessMode(ctx: KoaContext, authority: BoundClientAuthority) {
     if (isExamModeApiPath(path) || isExamModeSelectorPath(path) || isVigilSessionEntryPath(path, domainId)) return null;
     if (path === `/exam-mode/${contestId}` && method === 'POST') return null;
     if (method === 'POST' && /\/(?:round\/)?start$/.test(path) && isBoundClientWorkspacePath(path, contestId)) return 'open';
-    if (method === 'GET' && ['paper', 'exam-mode'].some((prefix) => {
-        const root = `/${prefix}/${contestId}`;
-        return path === root || path === `${root}/round/control-status`;
-    })) return 'workspace';
+    if (method === 'GET' && ['paper', 'exam-mode'].some((prefix) => path === `/${prefix}/${contestId}/round/control-status`)) return 'status';
+    if (method === 'GET' && ['paper', 'exam-mode'].some((prefix) => path === `/${prefix}/${contestId}`)) return 'workspace';
     return 'resource';
 }
 

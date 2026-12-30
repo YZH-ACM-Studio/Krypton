@@ -307,7 +307,22 @@ async function blockNormalBrowserLoginIfNeeded(this: Handler, domainId: string, 
     } else {
         this.session.vigilLockoutNotice = null;
     }
-    this.response.redirect = `/client-required-notice?tid=${encodeURIComponent(decision.contestId)}`;
+    let noticeUrl = '';
+    if (typeof this.url === 'function') {
+        try {
+            const candidate = this.url('client_required_notice', { domainId, query: { tid: decision.contestId } });
+            if (typeof candidate === 'string' && candidate && candidate !== '#' && candidate !== '/client_required_notice') {
+                noticeUrl = candidate;
+            }
+        } catch {
+            // Lightweight handler stubs may omit plugin routes such as client_required_notice.
+        }
+    }
+    if (!noticeUrl) {
+        const pathPrefix = domainId && domainId !== 'system' ? `/d/${encodeURIComponent(domainId)}` : '';
+        noticeUrl = `${pathPrefix}/client-required-notice?tid=${encodeURIComponent(decision.contestId)}`;
+    }
+    this.response.redirect = noticeUrl;
     await oplog.log(this, 'vigilguard.login_blocked', {
         uid: udoc._id,
         contestId: decision.contestId,
@@ -1087,19 +1102,25 @@ class UserSolutionListHandler extends Handler {
 }
 
 export class UserDeleteHandler extends Handler {
+    private getDeleteScheduleId() {
+        return this.user.del ?? this.user._udoc?.del;
+    }
+
     private async hasActiveDeleteSchedule(): Promise<boolean> {
-        if (!this.user.del) return false;
-        const schedule = await ScheduleModel.get(this.user.del);
+        const delId = this.getDeleteScheduleId();
+        if (!delId) return false;
+        const schedule = await ScheduleModel.get(delId);
         if (schedule) return true;
         await user.setById(this.user._id, undefined, { del: '' });
         delete this.user.del;
+        if (this.user._udoc) delete this.user._udoc.del;
         return false;
     }
 
     async get() {
         if (await this.hasActiveDeleteSchedule()) {
             this.response.template = 'user_delete_pending.html';
-            this.response.body = { pending: true, scheduleId: this.user.del };
+            this.response.body = { pending: true, scheduleId: this.getDeleteScheduleId() };
             return;
         }
         this.response.template = 'user_delete.html';

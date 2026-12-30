@@ -228,7 +228,7 @@ describe('admin account management contracts', () => {
         expect(handler).to.include("ctx.Route('admin_account_detail', '/admin/accounts/:uid', AdminAccountDetailHandler, PRIV.PRIV_EDIT_SYSTEM)");
         expect(handler).to.include("ctx.Route('admin_accounts_return', '/admin/accounts/return', AdminAccountsReturnHandler)");
         expect(handler).to.include("this.response.template = 'admin_account_detail.html'");
-        expect(handler).to.include('this.response.redirect = legacyAccountDetailPath(args, uid)');
+        expect(handler).to.include('this.response.redirect = legacyAccountDetailPath(args, uid, this)');
         expect(handler).to.include("export const inject = ['oauth']");
         expect(handler).to.include('this.checkPriv(PRIV.PRIV_EDIT_SYSTEM)');
         expect(handler).to.include('auditAccountOperation');
@@ -377,8 +377,10 @@ describe('admin account handler mutations & redirects (#33:T01-D-05, #48:T01-C-0
                             url(name: string, kwargs: Record<string, any> = {}) {
                                 const prefix = this.domain?._id && this.domain._id !== 'system' ? `/d/${this.domain._id}` : '';
                                 const q = kwargs.query ? `?${new URLSearchParams(Object.entries(kwargs.query).map(([k, v]): [string, string] => [k, String(v)])).toString()}` : '';
+                                if (name === 'homepage') return prefix ? `${prefix}/` : '/';
                                 if (name === 'manage_dashboard') return `${prefix}/manage/dashboard`;
                                 if (name === 'admin_accounts') return `${prefix}/admin/accounts${q}`;
+                                if (name === 'admin_account_detail') return `${prefix}/admin/accounts/${kwargs.uid}${q}`;
                                 return `${prefix}/${name}${q}`;
                             }
                         },
@@ -539,6 +541,24 @@ describe('admin account handler mutations & redirects (#33:T01-D-05, #48:T01-C-0
         switchAcc.domain = { _id: 'schoolA' };
         await switchAcc.get({}, 10);
         expect(switchAcc.response.redirect).to.equal('/d/schoolA/admin/accounts?uid=10&action=impersonate');
+
+        accountsHandler.domain = { _id: 'schoolA' };
+        accountsHandler.response = {};
+        await accountsHandler.get({ uid: 10, action: 'impersonate' });
+        expect(accountsHandler.response.redirect).to.equal('/d/schoolA/admin/accounts/10?action=impersonate&returnTo=%2Fadmin%2Faccounts');
+
+        const ReturnHandler = adminRoutes.admin_accounts_return;
+        const returnSchoolA = new ReturnHandler();
+        returnSchoolA.domain = { _id: 'schoolA' };
+        returnSchoolA.session = { sudoUid: 2 };
+        await returnSchoolA.post();
+        expect(returnSchoolA.response.redirect).to.equal('/d/schoolA/');
+
+        const returnSystem = new ReturnHandler();
+        returnSystem.domain = { _id: 'system' };
+        returnSystem.session = { sudoUid: 2 };
+        await returnSystem.post();
+        expect(returnSystem.response.redirect).to.equal('/');
 
         await expect(
             Promise.resolve().then(() => {

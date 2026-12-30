@@ -52,6 +52,7 @@ let answerDocs: any[] = [];
 let statusDocs: any[] = [];
 const problemDocs = new Map<number, any>();
 let recordFindCount = 0;
+let recordFindOneCount = 0;
 let recordAggregateCount = 0;
 let individualSourceReads = 0;
 const sourceBatchSizes: number[] = [];
@@ -241,6 +242,7 @@ const dbStub = {
                     return makeCursor(recordDocs.filter((d) => matchesSimpleFilter(d, filter)));
                 },
                 async findOne(filter: Record<string, any>) {
+                    recordFindOneCount++;
                     return recordDocs.find((d) => matchesSimpleFilter(d, filter)) ?? null;
                 },
                 aggregate(pipeline: Array<Record<string, any>>) {
@@ -932,6 +934,7 @@ beforeEach(() => {
     statusDocs = [];
     problemDocs.clear();
     recordFindCount = 0;
+    recordFindOneCount = 0;
     recordAggregateCount = 0;
     sourceBatchSizes.length = 0;
     individualSourceReads = 0;
@@ -1559,9 +1562,10 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             const firstCluster = initialSave.response.body.result.clusters[0];
             expect(firstCluster).to.not.equal(undefined);
 
-            // Display-only toggle + custom archetype override -> fast path (0 record finds, computedAt unchanged)
+            // Display-only toggle + custom archetype override -> fast path (0 record finds/aggregates, computedAt unchanged)
             // while returning complete model-derived candidateSources including unselected & zero-submission sources
             recordFindCount = 0;
+            recordFindOneCount = 0;
             recordAggregateCount = 0;
             const displaySave = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
                 expectedRevision: 1,
@@ -1578,7 +1582,8 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             });
             await displaySave.post(DOMAIN_ID, courseId);
             expect(recordFindCount).to.equal(0);
-            expect(recordAggregateCount).to.equal(1);
+            expect(recordAggregateCount).to.equal(0);
+            expect(recordFindOneCount).to.be.greaterThan(0);
             expect(displaySave.response.body.config.revision).to.equal(2);
             expect(displaySave.response.body.config.published).to.equal(true);
             expect(displaySave.response.body.config.showSpeedBurstAward).to.equal(false);
@@ -1598,6 +1603,7 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
 
             // Clearing override restores default name/tagline while staying on fast path
             recordFindCount = 0;
+            recordFindOneCount = 0;
             recordAggregateCount = 0;
             const clearOverride = instantiateHandler(CoursePortraitConfigHandler, teacherA, {
                 expectedRevision: 2,
@@ -1612,7 +1618,8 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             });
             await clearOverride.post(DOMAIN_ID, courseId);
             expect(recordFindCount).to.equal(0);
-            expect(recordAggregateCount).to.equal(1);
+            expect(recordAggregateCount).to.equal(0);
+            expect(recordFindOneCount).to.be.greaterThan(0);
             expect(clearOverride.response.body.result.computedAt).to.equal(initialComputedAt);
             expect(clearOverride.response.body.result.clusters[0].name).to.equal(firstCluster.name);
         });
@@ -1841,6 +1848,10 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             expect(Object.hasOwn(body.cdict, hiddenContestId.toHexString())).to.equal(false);
             expect(body.cdict[homeworkSetId.toHexString()]?.setConfig?.purpose).to.equal('homework');
             expect(body.cdict[examSetId.toHexString()]?.setConfig?.purpose).to.equal('exam');
+            expect(body.chapters[0]?.tids).to.deep.equal([
+                homeworkSetId.toHexString(),
+                examSetId.toHexString(),
+            ]);
             expect(body.tdoc).to.not.have.property('dag');
             expect(body.tdoc).to.not.have.property('files');
             expect(body.tdoc).to.not.have.property('maintainer');
@@ -1849,6 +1860,10 @@ describe('course portrait HTTP/CSV handlers, permissions & privacy isolation', {
             const guest = makeActor(0, [], []);
             const guestDetail = instantiateHandler(CourseDetailHandler, guest);
             await guestDetail.get(DOMAIN_ID, courseId, 'overview');
+            expect(guestDetail.response.body.chapters[0]?.tids).to.deep.equal([
+                homeworkSetId.toHexString(),
+                examSetId.toHexString(),
+            ]);
             expect(guestDetail.response.body.chapters[0]?.files).to.deep.equal([]);
             expect(guestDetail.response.body.tdoc).to.not.have.property('dag');
             expect(guestDetail.response.body.tdoc).to.not.have.property('files');

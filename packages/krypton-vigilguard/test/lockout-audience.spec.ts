@@ -1589,7 +1589,14 @@ describe('P2.9 file-collect lockout isolation', () => {
         }
     });
 
-    it('carries personal blockEnd D+B across UserLoginHandler blockNormalBrowserLoginIfNeeded session.uid=0 redirect (T10-D-02)', async () => {
+    async function runLoginLockoutNoticeFlow(options: {
+        domainId: string;
+        uid: number;
+        uname: string;
+        title: string;
+        requestHost?: string;
+        domainHost?: string;
+    }) {
         const base = Date.UTC(2026, 11, 28, 10, 0, 0);
         const cid = new ObjectId();
         const personalDeadline = new Date(base + 40 * 60_000); // D = T + 40m -> D + B = T + 50m
@@ -1597,9 +1604,9 @@ describe('P2.9 file-collect lockout isolation', () => {
         contests.push({
             _id: cid,
             docId: cid,
-            domainId: 'system',
+            domainId: options.domainId,
             owner: 1,
-            title: '登录跳转延时考试',
+            title: options.title,
             entryMode: 'client_required',
             vigilEnabled: true,
             rule: 'exam',
@@ -1610,10 +1617,10 @@ describe('P2.9 file-collect lockout isolation', () => {
             blockStart: base - 90 * 60_000,
             blockEnd: base + 10 * 60_000,
         });
-        attended.add(`${cid.toHexString()}:33`);
+        attended.add(`${cid.toHexString()}:${options.uid}`);
         const origGetStatus = contestModel.getStatus;
         contestModel.getStatus = async (_domainId: string, tid: ObjectId, uid: number) => {
-            if (uid === 33 && tid.equals(cid)) {
+            if (uid === options.uid && tid.equals(cid)) {
                 return { attend: 1, startAt: new Date(base - 55 * 60_000), effectiveDeadlineAt: personalDeadline } as any;
             }
             return origGetStatus(_domainId, tid, uid);
@@ -1628,30 +1635,46 @@ describe('P2.9 file-collect lockout isolation', () => {
         const prevHydro = Object.getOwnPropertyDescriptor(globalThis, 'Hydro');
         try {
             const studentUser = {
-                _id: 33,
-                uname: 'stu33',
+                _id: options.uid,
+                uname: options.uname,
                 tfa: false,
                 authn: false,
                 hasPriv: (p: number) => p === 1,
                 hasPerm: () => false,
                 checkPassword: async () => undefined,
             };
+            const errors = require(hydroErrorPath);
+            const NoticeContestNotFoundError = class extends Error {};
             class LoginHandlerStub {
-                args: Record<string, unknown> = { domainId: 'system' };
-                domain = { _id: 'system', registerRedirect: '/welcome' };
+                args: Record<string, unknown> = { domainId: options.domainId };
+                domain: Record<string, unknown> = { _id: options.domainId, registerRedirect: '/welcome', ...(options.domainHost ? { host: options.domainHost } : {}) };
                 user = { _id: 0, hasPriv: () => false, hasPerm: () => false };
                 session: Record<string, unknown> = {};
                 context = { HydroContext: { user: { _id: 0 } } };
                 ctx = {};
-                request = { referer: '/login', ip: '127.0.0.1', headers: { origin: 'https://oj.test' } };
+                request = { referer: '/login', ip: '127.0.0.1', host: options.requestHost || 'oj.test', headers: { origin: 'https://oj.test' } };
                 response = { body: {} as Record<string, unknown>, template: '', redirect: undefined as string | undefined };
-                url = (name: string) => (name === 'homepage' ? '/' : `/${name}`);
+                url = (name: string, kwargs: Record<string, any> = {}) => {
+                    const target = String(kwargs.domainId || this.args.domainId || 'system');
+                    const host = this.domain?.host;
+                    const matchesCustomHost = Boolean(
+                        this.request.host &&
+                        (Array.isArray(host) ? host.includes(this.request.host) : Boolean(host) && this.request.host === host),
+                    );
+                    const rootDomainId = matchesCustomHost ? String(this.args.domainId || 'system') : 'system';
+                    const prefix = target && target !== rootDomainId ? `/d/${encodeURIComponent(target)}` : '';
+                    const qObj = kwargs.query as Record<string, unknown> | undefined;
+                    const q = qObj ? `?${new URLSearchParams(Object.entries(qObj).map(([k, v]): [string, string] => [k, String(v)])).toString()}` : '';
+                    if (name === 'homepage') return prefix ? `${prefix}/` : '/';
+                    if (name === 'client_required_notice') return `${prefix}/client-required-notice${q}`;
+                    return `${prefix}/${name}${q}`;
+                };
+
                 async limitRate() { return Promise.resolve(); }
                 checkPriv() { return undefined; }
             }
             const userRoutes = new Map<string, any>();
             const noticeRoutes = new Map<string, any>();
-            const errors = require(hydroErrorPath);
             Module._load = function inject(request: string, parent: NodeModule, isMain: boolean) {
                 if (parent?.filename === userHandlerPath) {
                     if (request === '../service/server') {
@@ -1676,7 +1699,7 @@ describe('P2.9 file-collect lockout isolation', () => {
                 if (parent?.filename === noticeHandlerPath) {
                     if (request === 'hydrooj') {
                         return {
-                            ContestNotFoundError: class extends Error {},
+                            ContestNotFoundError: NoticeContestNotFoundError,
                             Handler: class {},
                             ObjectId,
                             OplogModel: { log: async () => undefined },
@@ -1688,7 +1711,11 @@ describe('P2.9 file-collect lockout isolation', () => {
                     if (request === 'hydrooj/src/model/contest') {
                         return {
                             ...contestModel,
-                            get: async (_domainId: string, tid: ObjectId) => contests.find((c) => c.docId.equals(tid)) ?? null,
+                            get: async (domainId: string, tid: ObjectId) => {
+                                const doc = contests.find((c) => c.domainId === domainId && c.docId.equals(tid));
+                                if (!doc) throw new NoticeContestNotFoundError();
+                                return doc;
+                            },
                             requirePublishedForStudent: () => undefined,
                         };
                     }
@@ -1702,7 +1729,7 @@ describe('P2.9 file-collect lockout isolation', () => {
                 configurable: true,
                 value: { model: { vigilguard: { getBrowserLockoutDecision: lockout.getBrowserLockoutDecision } }, module: {}, ui: {} },
             });
-            lockout.invalidateLockoutCache('system', 33);
+            lockout.invalidateLockoutCache(options.domainId, options.uid);
 
             delete require.cache[userHandlerPath];
             const userMod = require(userHandlerPath) as { apply: (ctx: unknown) => Promise<void> };
@@ -1720,9 +1747,11 @@ describe('P2.9 file-collect lockout isolation', () => {
 
             const LoginCtor = userRoutes.get('user_login');
             const loginHandler = new LoginCtor();
-            await loginHandler.post('system', 'stu33', 'correct-password');
-            expect(loginHandler.session.uid).to.equal(0);
-            expect(loginHandler.response.redirect).to.equal(`/client-required-notice?tid=${cid.toHexString()}`);
+            await loginHandler.post(options.domainId, options.uname, 'correct-password');
+
+            const redirectPath = String(loginHandler.response.redirect || '').split('?')[0];
+            const routedMatch = /^\/d\/([^/]+)\/client-required-notice$/.exec(redirectPath);
+            const resolvedDomainId = routedMatch ? decodeURIComponent(routedMatch[1]) : options.domainHost && options.requestHost === options.domainHost ? options.domainId : 'system';
 
             const NoticeCtor = noticeRoutes.get('client_required_notice');
             const noticeHandler = new NoticeCtor();
@@ -1730,8 +1759,8 @@ describe('P2.9 file-collect lockout isolation', () => {
             noticeHandler.session = loginHandler.session;
             noticeHandler.request = { query: { tid: cid.toHexString() } };
             noticeHandler.response = { body: {} };
-            await noticeHandler.get('system', cid);
-            expect(new Date(noticeHandler.response.body.blockEnd).getTime()).to.equal(base + 50 * 60_000);
+            await noticeHandler.get(resolvedDomainId, cid);
+            return { base, cid, loginHandler, noticeHandler };
         } finally {
             Module._load = restoreLoad;
             contestModel.getStatus = origGetStatus;
@@ -1742,6 +1771,45 @@ describe('P2.9 file-collect lockout isolation', () => {
             if (savedNoticeMod) require.cache[noticeHandlerPath] = savedNoticeMod;
             else delete require.cache[noticeHandlerPath];
         }
+    }
+
+    it('carries personal blockEnd D+B across UserLoginHandler blockNormalBrowserLoginIfNeeded session.uid=0 redirect (T10-D-02)', async () => {
+        const { base, cid, loginHandler, noticeHandler } = await runLoginLockoutNoticeFlow({
+            domainId: 'system',
+            uid: 33,
+            uname: 'stu33',
+            title: '登录跳转延时考试',
+        });
+        expect(loginHandler.session.uid).to.equal(0);
+        expect(loginHandler.response.redirect).to.equal(`/client-required-notice?tid=${cid.toHexString()}`);
+        expect(new Date(noticeHandler.response.body.blockEnd).getTime()).to.equal(base + 50 * 60_000);
+    });
+
+    it('preserves /d/:domainId across UserLoginHandler browser lockout redirect and consumes personal notice while keeping root path on custom hosts (P49-06)', async () => {
+        const pathRes = await runLoginLockoutNoticeFlow({
+            domainId: 'schoolA',
+            uid: 34,
+            uname: 'stu34',
+            title: '分域延时考试',
+        });
+        expect(pathRes.loginHandler.session.uid).to.equal(0);
+        expect(pathRes.loginHandler.response.redirect).to.equal(`/d/schoolA/client-required-notice?tid=${pathRes.cid.toHexString()}`);
+        expect(pathRes.noticeHandler.response.body.title).to.equal('分域延时考试');
+        expect(new Date(pathRes.noticeHandler.response.body.blockEnd).getTime()).to.equal(pathRes.base + 50 * 60_000);
+        expect(pathRes.loginHandler.session.vigilLockoutNotice).to.equal(null);
+
+        const hostRes = await runLoginLockoutNoticeFlow({
+            domainId: 'schoolB',
+            uid: 35,
+            uname: 'stu35',
+            title: '独立域名考试',
+            requestHost: 'lab.oj.test',
+            domainHost: 'lab.oj.test',
+        });
+        expect(hostRes.loginHandler.session.uid).to.equal(0);
+        expect(hostRes.loginHandler.response.redirect).to.equal(`/client-required-notice?tid=${hostRes.cid.toHexString()}`);
+        expect(hostRes.noticeHandler.response.body.title).to.equal('独立域名考试');
+        expect(new Date(hostRes.noticeHandler.response.body.blockEnd).getTime()).to.equal(hostRes.base + 50 * 60_000);
     });
 
     function loadHydroSessionOmit(): <T extends object>(obj: T, keys: string[]) => Record<string, unknown> {

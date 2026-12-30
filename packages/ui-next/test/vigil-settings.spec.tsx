@@ -314,3 +314,60 @@ it('translates rollout failure reasons and stages without exposing snake_case in
     expect(document.body.textContent).not.toContain(leaked);
   }
 });
+
+it('translates comma-separated media_failed track lists cleanly (#608)', async () => {
+  const rolloutOp = {
+    operationId: 'video',
+    state: 'paused',
+    revision: 4,
+    reason: 'dvr_stalled',
+    seats: [],
+    layer: { scope: 'event', values: { jpegQuality: 60 } },
+    machines: [
+      {
+        ...pilot.machines[0],
+        machineId: 'pc1',
+        state: 'failed',
+        reason: 'media_failed:screen,camera',
+        restart: [],
+        stages: {},
+        recovery: {},
+      },
+      {
+        ...pilot.machines[0],
+        machineId: 'pc2',
+        state: 'failed',
+        reason: 'media_failed:camera,screen',
+        restart: [],
+        stages: {},
+        recovery: {},
+      },
+      {
+        ...pilot.machines[0],
+        machineId: 'pc3',
+        state: 'failed',
+        reason: 'media_failed: , ',
+        restart: [],
+        stages: {},
+        recovery: {},
+      },
+    ],
+  };
+  const user = setup({ ...view, settingsId: 'video' });
+  vi.mocked(postJson).mockResolvedValueOnce(rolloutOp);
+  render(<VigilSettings eventId="exam" />);
+  expect(await screen.findByText(/屏幕、摄像头推流或采样失败/)).toBeInTheDocument();
+  for (const leaked of ['screen,camera', 'media_failed:screen,camera']) {
+    expect(document.body.textContent).not.toContain(leaked);
+  }
+  const machineFilter = screen.getByRole('textbox', { name: '查找预览机器' });
+  await user.type(machineFilter, 'pc2');
+  expect(await screen.findByText(/摄像头、屏幕推流或采样失败/)).toBeInTheDocument();
+  for (const leaked of ['camera,screen', 'media_failed:camera,screen']) {
+    expect(document.body.textContent).not.toContain(leaked);
+  }
+  await user.clear(machineFilter);
+  await user.type(machineFilter, 'pc3');
+  expect(await screen.findByText(/媒体推流或采样失败/)).toBeInTheDocument();
+  expect(document.body.textContent).not.toContain('media_failed:');
+});

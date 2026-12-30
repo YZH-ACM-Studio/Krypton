@@ -34,10 +34,10 @@ function label(key: string): string {
   const field = VIGIL_FIELDS.find((k) => k === key);
   if (field) return VIGIL_LIMITS[field][2];
   if (key.startsWith('media_failed:')) {
-    const target = key.slice('media_failed:'.length);
-    return target ? `${label(target)}推流或采样失败` : '媒体推流或采样失败';
+    const parts = key.slice('media_failed:'.length).split(',').map((part) => part.trim()).filter(Boolean);
+    return parts.length ? `${parts.map((part) => label(part)).join('、')}推流或采样失败` : '媒体推流或采样失败';
   }
-  if (/^[a-z0-9_.:-]+$/i.test(key)) return '状态异常';
+  if (/^[a-z0-9_.,:-]+$/i.test(key)) return '状态异常';
   return key;
 }
 

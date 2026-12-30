@@ -278,9 +278,9 @@ describe('CourseChapterFilesHandler & CourseFilesHandler concurrency CAS (#37:T0
             while (!putCalls.includes(waitTarget)) {
                 await new Promise((r) => setTimeout(r, 1));
             }
-            await h2.postUploadFile(domainId, courseId, 2, 'ch2.pptx');
+            const p2 = h2.postUploadFile(domainId, courseId, 2, 'ch2.pptx');
             uploadGate.release();
-            await p1;
+            await Promise.all([p1, p2]);
 
             const finalDag = (storedCourse as unknown as { dag: TrainingNode[] }).dag;
             expect(finalDag[0]?.files?.map((f) => f.name)).to.deep.equal(['ch1.pptx']);
@@ -333,10 +333,85 @@ describe('CourseChapterFilesHandler & CourseFilesHandler concurrency CAS (#37:T0
             while (!putCalls.includes(waitTarget)) {
                 await new Promise((r) => setTimeout(r, 1));
             }
-            await cf2.postUploadFile(domainId, courseId, 'file2.pdf');
+            const cp2 = cf2.postUploadFile(domainId, courseId, 'file2.pdf');
             uploadGate.release();
-            await cp1;
+            await Promise.all([cp1, cp2]);
             expect(((storedCourse as unknown as { files: FileInfo[] }).files || []).map((f) => f.name)).to.have.members(['file1.pdf', 'file2.pdf']);
+
+            // 5. Failed replacement on existing chapter/course filename never deletes the live storage object (P49-11)
+            resetCourse();
+            const existingChapterTarget = chapterFileStoragePath(domainId, courseId.toHexString(), 1, 'slides.pptx');
+            const existingCourseTarget = `course/${domainId}/${courseId.toHexString()}/syllabus.pdf`;
+            (storedCourse as any).dag[0].files = [
+                { _id: 'slides.pptx', name: 'slides.pptx', size: 128, etag: 'etag-old', lastModified: new Date('2026-10-18T00:00:00Z') },
+            ];
+            (storedCourse as any).files = [
+                { _id: 'syllabus.pdf', name: 'syllabus.pdf', size: 128, etag: 'etag-old', lastModified: new Date('2026-10-18T00:00:00Z') },
+            ];
+            blobs.set(existingChapterTarget, { size: 128, lastModified: new Date('2026-10-18T00:00:00Z'), etag: 'etag-old' });
+            blobs.set(existingCourseTarget, { size: 128, lastModified: new Date('2026-10-18T00:00:00Z'), etag: 'etag-old' });
+            forceUpdateError = new Error('mongo write down');
+
+            const hReplaceFail = makeHandler(routeMap.course_chapter_files, 'slides.pptx');
+            await hReplaceFail.prepare(domainId, courseId, 1);
+            let replaceErr: unknown = null;
+            try {
+                await hReplaceFail.postUploadFile(domainId, courseId, 1, 'slides.pptx');
+            } catch (err) {
+                replaceErr = err;
+            }
+            expect(replaceErr).to.be.instanceOf(Error);
+            expect(blobs.has(existingChapterTarget), 'chapter replacement failure must preserve existing blob').to.equal(true);
+            expect(delCalls, 'chapter replacement failure must not call storage.del on shared target').to.deep.equal([]);
+
+            const cfReplaceFail = makeHandler(routeMap.course_files, 'syllabus.pdf');
+            await cfReplaceFail.prepare(domainId, courseId);
+            let courseReplaceErr: unknown = null;
+            try {
+                await cfReplaceFail.postUploadFile(domainId, courseId, 'syllabus.pdf');
+            } catch (err) {
+                courseReplaceErr = err;
+            }
+            expect(courseReplaceErr).to.be.instanceOf(Error);
+            expect(blobs.has(existingCourseTarget), 'course replacement failure must preserve existing blob').to.equal(true);
+            expect(delCalls, 'course replacement failure must not call storage.del on shared target').to.deep.equal([]);
+
+            // 6. Concurrent same-filename uploads serialize under the mutation boundary; failing second upload cannot wipe first committed blob (P49-11)
+            resetCourse();
+            let releaseSameNameGate!: () => void;
+            uploadGate = {
+                promise: new Promise<void>((resolve) => {
+                    releaseSameNameGate = resolve;
+                }),
+                release: releaseSameNameGate,
+            };
+            const sameTarget = chapterFileStoragePath(domainId, courseId.toHexString(), 1, 'notes.pptx');
+            waitTarget = sameTarget;
+            const c1 = makeHandler(routeMap.course_chapter_files, 'notes.pptx');
+            await c1.prepare(domainId, courseId, 1);
+            const c2 = makeHandler(routeMap.course_chapter_files, 'notes.pptx');
+            await c2.prepare(domainId, courseId, 1);
+
+            const pFirst = c1.postUploadFile(domainId, courseId, 1, 'notes.pptx');
+            while (!putCalls.includes(sameTarget)) {
+                await new Promise((r) => setTimeout(r, 1));
+            }
+            const pSecond = c2.postUploadFile(domainId, courseId, 1, 'notes.pptx');
+            await new Promise((r) => setTimeout(r, 20));
+            expect(putCalls, 'second same-filename upload must wait for mutex before storage.put').to.have.lengthOf(1);
+
+            uploadGate.release();
+            await pFirst;
+            forceUpdateError = new Error('second upload DB error');
+            let secondErr: unknown = null;
+            try {
+                await pSecond;
+            } catch (err) {
+                secondErr = err;
+            }
+            expect(secondErr).to.be.instanceOf(Error);
+            expect(blobs.has(sameTarget), 'second failed upload must not delete first committed blob').to.equal(true);
+            expect(delCalls).to.deep.equal([]);
         } finally {
             Module._load = originalLoad;
             for (const key of Object.keys(require.cache)) {

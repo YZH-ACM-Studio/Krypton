@@ -74,6 +74,58 @@ export async function withCourseVideoMutationBoundary<T>(
     }
 }
 
+export async function updateCourseFieldWithoutUpsertLocked<K extends 'dag' | 'files', T>(
+    handler: Handler,
+    domainId: string,
+    tid: ObjectId,
+    field: K,
+    mutate: (latestTdoc: TrainingDoc) => { value: TrainingDoc[K]; result: T },
+): Promise<T> {
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const latestTdoc = await loadCourse(domainId, tid);
+        await assertCanManage(handler, domainId, latestTdoc);
+        const { value: nextValue, result } = mutate(latestTdoc);
+        const filter: Record<string, unknown> = {
+            _id: latestTdoc._id,
+            domainId,
+            docType: document.TYPE_TRAINING,
+            docId: tid,
+            kind: 'course',
+        };
+        const currentValue = latestTdoc[field];
+        if (currentValue === undefined) {
+            filter.$or = [{ [field]: { $exists: false } }, { [field]: null }];
+        } else {
+            filter[field] = currentValue;
+        }
+        const writeResult = await document.coll.updateOne(
+            filter as any,
+            { $set: { [field]: nextValue } },
+            { upsert: false },
+        );
+        if (writeResult.matchedCount === 1) {
+            return result;
+        }
+        const stillExists = await document.coll.findOne(
+            { domainId, docType: document.TYPE_TRAINING, docId: tid, kind: 'course' },
+            { projection: { _id: 1 } },
+        );
+        if (!stillExists) {
+            throw new TrainingNotFoundError(domainId, tid);
+        }
+        logger.warn(
+            'Course %s CAS retry domain=%s tid=%s attempt=%d/%d',
+            field,
+            domainId,
+            tid,
+            attempt,
+            maxAttempts,
+        );
+    }
+    throw new ValidationError(field, null, localizedErrorText`课程章节已被同时修改，请重试`);
+}
+
 export async function updateCourseFieldWithoutUpsert<K extends 'dag' | 'files', T>(
     handler: Handler,
     domainId: string,
@@ -81,51 +133,13 @@ export async function updateCourseFieldWithoutUpsert<K extends 'dag' | 'files', 
     field: K,
     mutate: (latestTdoc: TrainingDoc) => { value: TrainingDoc[K]; result: T },
 ): Promise<T> {
-    return withCourseVideoMutationBoundary(domainId, tid, async () => {
-        const maxAttempts = 3;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            const latestTdoc = await loadCourse(domainId, tid);
-            await assertCanManage(handler, domainId, latestTdoc);
-            const { value: nextValue, result } = mutate(latestTdoc);
-            const filter: Record<string, unknown> = {
-                _id: latestTdoc._id,
-                domainId,
-                docType: document.TYPE_TRAINING,
-                docId: tid,
-                kind: 'course',
-            };
-            const currentValue = latestTdoc[field];
-            if (currentValue === undefined) {
-                filter.$or = [{ [field]: { $exists: false } }, { [field]: null }];
-            } else {
-                filter[field] = currentValue;
-            }
-            const writeResult = await document.coll.updateOne(
-                filter as any,
-                { $set: { [field]: nextValue } },
-                { upsert: false },
-            );
-            if (writeResult.matchedCount === 1) {
-                return result;
-            }
-            const stillExists = await document.coll.findOne(
-                { domainId, docType: document.TYPE_TRAINING, docId: tid, kind: 'course' },
-                { projection: { _id: 1 } },
-            );
-            if (!stillExists) {
-                throw new TrainingNotFoundError(domainId, tid);
-            }
-            logger.warn(
-                'Course %s CAS retry domain=%s tid=%s attempt=%d/%d',
-                field,
-                domainId,
-                tid,
-                attempt,
-                maxAttempts,
-            );
-        }
-        throw new ValidationError(field, null, localizedErrorText`课程章节已被同时修改，请重试`);
-    });
+    return withCourseVideoMutationBoundary(domainId, tid, () => updateCourseFieldWithoutUpsertLocked(
+        handler,
+        domainId,
+        tid,
+        field,
+        mutate,
+    ));
 }
 
 async function updateCourseDagWithoutUpsert<T>(
@@ -140,7 +154,7 @@ async function updateCourseDagWithoutUpsert<T>(
     });
 }
 
-async function loadCourse(domainId: string, tid: ObjectId): Promise<TrainingDoc> {
+export async function loadCourse(domainId: string, tid: ObjectId): Promise<TrainingDoc> {
     const tdoc = await training.get(domainId, tid);
     if (!isCourseKind(tdoc.kind)) throw new NotFoundError(localizedErrorText`course`);
     return tdoc;
@@ -160,7 +174,7 @@ async function assertCanView(handler: Handler, domainId: string, tdoc: TrainingD
     return { canManage, myGroups: new Set<string>() };
 }
 
-async function assertCanManage(handler: Handler, domainId: string, tdoc: TrainingDoc) {
+export async function assertCanManage(handler: Handler, domainId: string, tdoc: TrainingDoc) {
     if (canManageCourse(handler.user, tdoc, PERM.PERM_EDIT_COURSE)) return;
     const myGroups = await courseUserGroupIds(domainId, handler.user._id);
     if (!(await courseAccessibleTo(domainId, handler.user._id, tdoc, myGroups, false))) {

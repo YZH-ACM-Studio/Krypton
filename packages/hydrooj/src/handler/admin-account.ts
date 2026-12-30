@@ -139,7 +139,11 @@ function integerArg(value: unknown, field: string, positive = true): number {
     return parsed;
 }
 
-function legacyAccountDetailPath(args: any, uid: number): string {
+function legacyAccountDetailPath(
+    args: any,
+    uid: number,
+    handler?: { url?: (name: string, args?: Record<string, unknown>) => string },
+): string {
     const returnParams = new URLSearchParams();
     for (const key of ACCOUNT_LIST_RETURN_QUERY_KEYS) {
         const value = args[key];
@@ -154,6 +158,11 @@ function legacyAccountDetailPath(args: any, uid: number): string {
         if (args[key]) detailParams.set(key, String(args[key]));
     }
     detailParams.set('returnTo', normalizeAccountListReturnTo(`/admin/accounts${returnParams.size ? `?${returnParams}` : ''}`));
+    const url = handler?.url?.('admin_account_detail', {
+        uid,
+        query: Object.fromEntries(detailParams),
+    });
+    if (url && url !== '#') return url;
     return `/admin/accounts/${uid}?${detailParams}`;
 }
 
@@ -984,7 +993,7 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
     async get(args: any) {
         if (args.uid != null && String(args.uid).trim() !== '') {
             const uid = integerArg(args.uid, 'uid');
-            this.response.redirect = legacyAccountDetailPath(args, uid);
+            this.response.redirect = legacyAccountDetailPath(args, uid, this);
             return;
         }
         const query = parseListQuery(args);
@@ -1695,7 +1704,8 @@ class AdminAccountsReturnHandler extends Handler {
             },
             actorUid,
         );
-        this.response.redirect = '/';
+        const homeUrl = typeof this.url === 'function' ? this.url('homepage') : '/';
+        this.response.redirect = homeUrl && homeUrl !== '#' ? homeUrl : '/';
     }
 }
 

@@ -91,7 +91,12 @@ import {
     removedChapterFilePaths,
 } from '../lib/course-chapter-file';
 import { registerCourseChapterFileRoutes, sendInlineFile } from './course-chapter-file';
-import { updateCourseFieldWithoutUpsert } from './course-video';
+import {
+    assertCanManage,
+    loadCourse,
+    updateCourseFieldWithoutUpsertLocked,
+    withCourseVideoMutationBoundary,
+} from './course-video';
 import { computePrerequisiteClosure, ProblemSetStageGraphError } from '../lib/problem-set-stage';
 import { canManageProblemSet, problemSetAccessService } from '../model/problem-set-access';
 import { getVisibleReferencedProblems, normalizeProblemDocIds } from './problem-reference';
@@ -1639,7 +1644,7 @@ class CourseDetailHandler extends Handler {
                           completedPids: donePidsInChapter,
                           tids: (node.tids || [])
                               .map((t) => String(t))
-                              .filter((id) => canManage || cdict[id]?.hidden !== true),
+                              .filter((id) => canManage || Boolean(cdict[id] && cdict[id].hidden !== true)),
                           files: canDownloadFiles
                               ? (node.files || []).map((file) => ({ name: file.name, size: file.size || 0 }))
                               : [],
@@ -2655,51 +2660,68 @@ class CourseFilesHandler extends Handler {
     @param('tid', Types.ObjectId)
     @post('filename', Types.Filename)
     async postUploadFile(_domainId: string, tid: ObjectId, filename: string) {
-        const initialFiles = this.tdoc.files || [];
-        const initialPrevious = initialFiles.find((item) => item.name === filename);
         const file = this.request.files?.file;
         if (!file) throw new ValidationError('file');
         const limits = {
             count: system.get('limit.contest_files'),
             size: system.get('limit.contest_files_size'),
         };
-        assertCourseFileRoom(initialFiles, this.tdoc.dag, {
-            size: file.size,
-            replacing: Boolean(initialPrevious),
-            replacedSize: initialPrevious?.size || 0,
-        }, limits);
         const target = `${courseFilePrefix(this.domainId, tid)}${filename}`;
-        let uploaded = false;
-        let payload!: Record<string, unknown> & { _id: string; name: string; size: number };
-        try {
-            await storage.put(target, file.filepath, this.user._id);
-            uploaded = true;
-            const meta = await storage.getMeta(target);
-            if (!meta) throw new FileUploadError();
-            payload = { _id: filename, name: filename, ...pick(meta, ['size', 'lastModified', 'etag']) } as Record<string, unknown> & {
-                _id: string;
-                name: string;
-                size: number;
-            };
-            await updateCourseFieldWithoutUpsert(this, this.domainId, tid, 'files', (latestTdoc) => {
-                const current = latestTdoc.files || [];
-                const previous = current.find((item) => item.name === filename);
-                assertCourseFileRoom(current, latestTdoc.dag, {
-                    size: file.size,
-                    replacing: Boolean(previous),
-                    replacedSize: previous?.size || 0,
-                }, limits);
-                return {
-                    value: current.filter((item) => item.name !== filename).concat(payload as any),
-                    result: undefined,
+        const payload = await withCourseVideoMutationBoundary(this.domainId, tid, async () => {
+            const initialTdoc = await loadCourse(this.domainId, tid);
+            await assertCanManage(this, this.domainId, initialTdoc);
+            const initialFiles = initialTdoc.files || [];
+            const initialPrevious = initialFiles.find((item) => item.name === filename);
+            const replacingExisting = Boolean(initialPrevious);
+            assertCourseFileRoom(initialFiles, initialTdoc.dag, {
+                size: file.size,
+                replacing: replacingExisting,
+                replacedSize: initialPrevious?.size || 0,
+            }, limits);
+            let uploaded = false;
+            let filePayload!: Record<string, unknown> & { _id: string; name: string; size: number };
+            try {
+                await storage.put(target, file.filepath, this.user._id);
+                uploaded = true;
+                const meta = await storage.getMeta(target);
+                if (!meta) throw new FileUploadError();
+                filePayload = { _id: filename, name: filename, ...pick(meta, ['size', 'lastModified', 'etag']) } as Record<string, unknown> & {
+                    _id: string;
+                    name: string;
+                    size: number;
                 };
-            });
-        } catch (error) {
-            if (uploaded) {
-                await storage.del([target], this.user._id).catch(() => undefined);
+                await updateCourseFieldWithoutUpsertLocked(this, this.domainId, tid, 'files', (latestTdoc) => {
+                    const current = latestTdoc.files || [];
+                    const previous = current.find((item) => item.name === filename);
+                    assertCourseFileRoom(current, latestTdoc.dag, {
+                        size: file.size,
+                        replacing: Boolean(previous),
+                        replacedSize: previous?.size || 0,
+                    }, limits);
+                    return {
+                        value: current.filter((item) => item.name !== filename).concat(filePayload as any),
+                        result: undefined,
+                    };
+                });
+            } catch (error) {
+                // Only remove newly created targets; failed replacements must preserve the previous committed object.
+                if (uploaded && !replacingExisting) {
+                    try {
+                        await storage.del([target], this.user._id);
+                    } catch (cleanupError) {
+                        logger.warn(
+                            'Failed to clean up course file after failed upload domain=%s tid=%s target=%s err=%s',
+                            this.domainId,
+                            tid,
+                            target,
+                            (cleanupError as Error)?.message || String(cleanupError),
+                        );
+                    }
+                }
+                throw error;
             }
-            throw error;
-        }
+            return filePayload;
+        });
         await oplog.log(this, 'course.file.upload', { tid, filename, size: payload.size });
         this.response.body = { file: payload };
     }
@@ -2707,17 +2729,19 @@ class CourseFilesHandler extends Handler {
     @param('tid', Types.ObjectId)
     @post('files', Types.ArrayOf(Types.Filename))
     async postDeleteFiles(_domainId: string, tid: ObjectId, files: string[]) {
-        await updateCourseFieldWithoutUpsert(this, this.domainId, tid, 'files', (latestTdoc) => {
-            for (const filename of files) listedCourseFile(latestTdoc, filename);
-            return {
-                value: (latestTdoc.files || []).filter((item) => !files.includes(item.name)),
-                result: undefined,
-            };
+        await withCourseVideoMutationBoundary(this.domainId, tid, async () => {
+            await updateCourseFieldWithoutUpsertLocked(this, this.domainId, tid, 'files', (latestTdoc) => {
+                for (const filename of files) listedCourseFile(latestTdoc, filename);
+                return {
+                    value: (latestTdoc.files || []).filter((item) => !files.includes(item.name)),
+                    result: undefined,
+                };
+            });
+            await storage.del(
+                files.map((filename) => `${courseFilePrefix(this.domainId, tid)}${filename}`),
+                this.user._id,
+            );
         });
-        await storage.del(
-            files.map((filename) => `${courseFilePrefix(this.domainId, tid)}${filename}`),
-            this.user._id,
-        );
         await oplog.log(this, 'course.file.delete', { tid, files });
         this.response.body = { deleted: files };
     }

@@ -333,7 +333,7 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
         expect(privUpdates).to.deep.equal([{ uid, priv: 0 }]);
     });
 
-    it('blocks UserDeleteHandler.post before creating a schedule or setting user.del when shared assets exist', async () => {
+    function loadUserDeleteHandlerHarness() {
         const userHandlerPath = require.resolve('../src/handler/user.ts');
         const originalLoad = Module._load;
         let hasSharedAsset = true;
@@ -414,6 +414,19 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
             else delete require.cache[userHandlerPath];
         }
 
+        return {
+            UserDeleteHandler,
+            setHasSharedAsset: (v: boolean) => { hasSharedAsset = v; },
+            setScheduleRecord: (v: unknown) => { scheduleRecord = v; },
+            scheduleAdds,
+            scheduleGets,
+            userSetCalls,
+        };
+    }
+
+    it('blocks UserDeleteHandler.post before creating a schedule or setting user.del when shared assets exist', async () => {
+        const { UserDeleteHandler, setHasSharedAsset, setScheduleRecord, scheduleAdds, scheduleGets, userSetCalls } = loadUserDeleteHandlerHarness();
+
         const makeHandler = (del?: ObjectId) => {
             const h = new UserDeleteHandler();
             h.user = {
@@ -438,7 +451,7 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
         expect(userSetCalls).to.have.lengthOf(0);
 
         // 2. User owns no shared asset -> schedules cleanUserEffect and writes user.del
-        hasSharedAsset = false;
+        setHasSharedAsset(false);
         const allowed = makeHandler();
         await allowed.post({ password: 'secret' });
         expect(scheduleAdds).to.have.lengthOf(1);
@@ -449,7 +462,7 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
 
         // 3. Active schedule still exists -> get() & post() preserve pending state without unsetting user.del
         const activeId = new ObjectId('64d000000000000000000002');
-        scheduleRecord = { _id: activeId };
+        setScheduleRecord({ _id: activeId });
         userSetCalls.length = 0;
         scheduleAdds.length = 0;
         scheduleGets.length = 0;
@@ -465,7 +478,7 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
 
         // 4. Stale user.del whose schedule was already consumed/deleted -> get() & post() clear del and recover (#219:G01-02)
         const staleId = new ObjectId('64d000000000000000000009');
-        scheduleRecord = null;
+        setScheduleRecord(null);
         userSetCalls.length = 0;
         scheduleAdds.length = 0;
         scheduleGets.length = 0;
@@ -523,5 +536,88 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
         }
         expect(err).to.be.instanceOf(ValidationError);
         expect(opLog).to.deep.equal([]);
+    });
+
+    it('reads and clears real User._udoc.del when own user.del is undefined in UserDeleteHandler and cleanUserEffect worker (P49-08)', async () => {
+        const { UserDeleteHandler, setHasSharedAsset, setScheduleRecord, scheduleAdds, scheduleGets, userSetCalls } = loadUserDeleteHandlerHarness();
+        setHasSharedAsset(false);
+        const makeRealShapedUserHandler = (delId?: ObjectId) => {
+            const h = new UserDeleteHandler();
+            h.user = {
+                _id: 42,
+                _udoc: delId ? { _id: 42, del: delId } : { _id: 42 },
+                checkPassword: async () => undefined,
+            };
+            h.response = {};
+            return h;
+        };
+
+        // 1. Active schedule stored on _udoc.del -> get() & post() detect pending without duplicate schedule
+        const activeId = new ObjectId('64d000000000000000000012');
+        setScheduleRecord({ _id: activeId });
+        const activeGet = makeRealShapedUserHandler(activeId);
+        await activeGet.get();
+        expect(scheduleGets).to.have.lengthOf(1);
+        expect(activeGet.response.template).to.equal('user_delete_pending.html');
+        expect(activeGet.response.body).to.deep.equal({ pending: true, scheduleId: activeId });
+        expect(userSetCalls).to.have.lengthOf(0);
+
+        const activePost = makeRealShapedUserHandler(activeId);
+        await activePost.post({ password: 'secret' });
+        expect(activePost.response.template).to.equal('user_delete_pending.html');
+        expect(scheduleAdds).to.have.lengthOf(0);
+
+        // 2. Stale schedule on _udoc.del -> get() clears MongoDB del + _udoc.del; post() clears and reschedules
+        const staleId = new ObjectId('64d000000000000000000019');
+        setScheduleRecord(null);
+        scheduleGets.length = 0;
+        userSetCalls.length = 0;
+        const staleGet = makeRealShapedUserHandler(staleId);
+        await staleGet.get();
+        expect(scheduleGets).to.have.lengthOf(1);
+        expect(userSetCalls[0]).to.deep.equal({ uid: 42, patch: undefined, unset: { del: '' } });
+        expect(staleGet.user._udoc.del).to.equal(undefined);
+        expect(staleGet.response.template).to.equal('user_delete.html');
+        expect(staleGet.response.body.pending).to.equal(false);
+
+        scheduleGets.length = 0;
+        userSetCalls.length = 0;
+        scheduleAdds.length = 0;
+        const stalePost = makeRealShapedUserHandler(staleId);
+        await stalePost.post({ password: 'secret' });
+        expect(scheduleGets).to.have.lengthOf(1);
+        expect(userSetCalls[0]).to.deep.equal({ uid: 42, patch: undefined, unset: { del: '' } });
+        expect(stalePost.user._udoc.del).to.equal(undefined);
+        expect(scheduleAdds).to.have.lengthOf(1);
+        expect(userSetCalls[1]).to.deep.equal({ uid: 42, patch: { del: new ObjectId('64d000000000000000000001') }, unset: undefined });
+        expect(stalePost.response.template).to.equal('user_delete_pending.html');
+
+        // 3. cleanUserEffect worker with real User shape (_udoc.del set, top-level del undefined)
+        const taskId = new ObjectId('64d000000000000000000021');
+        const store = emptyStore();
+        store['domain.user'].push({ _id: new ObjectId(), domainId: 'system', uid: 77, role: 'default' });
+        const { mod, tokenDeleted, privUpdates } = loadDeleteUserHarness({
+            store,
+            udoc: { _id: 77, uname: 'carol', mail: 'carol@example.edu', _udoc: { _id: 77, del: taskId } },
+        });
+        let workerHandler: ((task: any) => Promise<void>) | null = null;
+        mod.apply({
+            addScript() {},
+            inject(_deps: string[], fn: (c: any) => void) {
+                fn({
+                    worker: {
+                        addHandler(type: string, handler: (task: any) => Promise<void>) {
+                            if (type === 'script') workerHandler = handler;
+                        },
+                    },
+                });
+            },
+        } as any);
+        expect(workerHandler).to.be.a('function');
+        await workerHandler!({ _id: new ObjectId('64d000000000000000000099'), id: 'cleanUserEffect', args: { uid: 77 } });
+        expect(privUpdates).to.deep.equal([]);
+        await workerHandler!({ _id: taskId, id: 'cleanUserEffect', args: { uid: 77 } });
+        expect(tokenDeleted).to.deep.equal([77]);
+        expect(privUpdates).to.deep.equal([{ uid: 77, priv: 0 }]);
     });
 });

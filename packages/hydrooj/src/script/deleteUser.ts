@@ -146,8 +146,9 @@ export const apply = (ctx: Context) => {
         c.worker.addHandler('script', async (task: { _id?: unknown; id?: string; args?: { uid?: number } }) => {
             if (task?.id !== 'cleanUserEffect' || typeof task.args?.uid !== 'number') return;
             const udoc = await user.getById('system', task.args.uid);
-            if (!udoc || !udoc.del) return;
-            if (task._id && String(udoc.del) !== String(task._id)) return;
+            const delId = udoc?.del ?? udoc?._udoc?.del;
+            if (!udoc || !delId) return;
+            if (task._id && String(delId) !== String(task._id)) return;
             await runCleanUserEffect({ uid: task.args.uid });
         });
     });

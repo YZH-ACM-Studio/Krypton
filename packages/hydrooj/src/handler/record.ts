@@ -92,6 +92,29 @@ import { assertHomeworkAccessOrHide, ContestDetailBaseHandler, hideAssignRestric
 
 const logger = new Logger('record-handler');
 
+function isolatedDomainUser<T extends object>(actor: T): T {
+    return Object.assign(Object.create(actor), {
+        _permitPids: undefined,
+        _authoredPids: undefined,
+        _maintainedPids: undefined,
+        _dataContributionPids: undefined,
+        _tagContributionPids: undefined,
+        _problemCapabilitiesByPid: undefined,
+        _aclFencedPids: undefined,
+        _ownsLegacyProblems: undefined,
+        _shareGrantPids: undefined,
+        _managedContainerPids: undefined,
+        _managedContainerPidsLoaded: false,
+        _problemAclDomainId: undefined,
+        _problemAclLoaded: false,
+        _pidNamespaceAuthorIds: undefined,
+        _pidNamespaceManagerIds: undefined,
+        _pidNamespaceEditAllIds: undefined,
+        _pidNamespaceAclDomainId: undefined,
+        _pidNamespaceAclLoaded: false,
+    }) as T;
+}
+
 function resolveAfterDeadlineState(
     domainId: string,
     tid: ObjectId,
@@ -956,7 +979,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                     user.getList(domainId, uids),
                     ...Array.from(pidsByDomain.entries()).map(async ([dId, pidSet]) => [
                         dId,
-                        await problem.getListViewableAuthorized(dId, Array.from(pidSet), this.user, problem.PROJECTION_LIST),
+                        await problem.getListViewableAuthorized(dId, Array.from(pidSet), isolatedDomainUser(this.user), problem.PROJECTION_LIST),
                     ] as const),
                 ]);
                 udict = loadedUdict;
@@ -2000,7 +2023,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
                     }),
                     ...Array.from(publicPidsByDomain.entries()).map(async ([dId, pidSet]) => {
                         const pids = Array.from(pidSet);
-                        const dict = await problem.getListViewableAuthorized(dId, pids, this.user, problem.PROJECTION_LIST);
+                        const dict = await problem.getListViewableAuthorized(dId, pids, isolatedDomainUser(this.user), problem.PROJECTION_LIST);
                         for (const pid of pids) {
                             const pdoc = dict[pid];
                             if (pdoc) pdocByKey.set(`${dId}:${pid}`, pdoc);

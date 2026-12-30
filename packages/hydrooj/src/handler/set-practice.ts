@@ -1,5 +1,5 @@
 import type { ObjectId } from 'mongodb';
-import { examShowsVerdict, type SetProblemFact } from '@hydrooj/common';
+import { examShowsVerdict, formalSetEnd, type SetProblemFact } from '@hydrooj/common';
 import type { Context } from '../context';
 import { localizeError, localizedErrorText, NotFoundError, ValidationError } from '../error';
 import type { Tdoc } from '../interface';
@@ -227,6 +227,7 @@ export class SetPracticeRecordsHandler extends Handler {
                 .sort({ _id: -1 }).skip((page - 1) * limit).limit(limit).toArray() : [];
         const cfg = storedSetConfigOrNull(tdoc);
         const now = new Date();
+        const formalEnd = cfg ? formalSetEnd(cfg.settings.late, tdoc.endAt) : tdoc.endAt;
         const detailsVisible = (language: string, binding?: { kind?: unknown; judged?: unknown }) => {
             const bindingKind: 'programming' | 'function' | 'program_fill' | null =
                 binding?.kind === 'programming' || binding?.kind === 'function' || binding?.kind === 'program_fill'
@@ -236,7 +237,7 @@ export class SetPracticeRecordsHandler extends Handler {
                 ? { kind: bindingKind, judged: binding.judged }
                 : { kind: 'programming', judged: language !== '_' };
             return cfg
-                ? getSetResultVisibility(cfg.settings, fact, { now, endAt: tdoc.endAt, roundClosedAt: tdoc.endAt, afterDeadlineOpen: true }).details
+                ? getSetResultVisibility(cfg.settings, fact, { now, endAt: formalEnd, roundClosedAt: formalEnd, afterDeadlineOpen: true }).details
                 : examShowsVerdict(tdoc) && (fact.judged || homeworkShowsObjectiveVerdict(tdoc));
         };
         this.response.body = { rdocs: rows.map(({ _id, pid: problemId, status: verdict, lang: language, score, judgeAt, time, memory, setPractice }) => ({

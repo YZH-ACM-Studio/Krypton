@@ -1005,3 +1005,177 @@ describe('setPractice record detail projection and WebSocket 4003 revocation (#7
         delete require.cache[subPath];
     });
 });
+
+describe('configured client_required set formalSetEnd practice visibility (#P49-05)', () => {
+    const setPracticeHandlerPath = require.resolve('../src/handler/set-practice.ts');
+    const subPath = require.resolve('../src/lib/set-practice-submission.ts');
+    const tid = new ObjectId('689000000000000000000044');
+    const rid = new ObjectId('689000010000000000000044');
+    let tdoc: any;
+    let rdoc: any;
+    let setPracticeMod: typeof import('../src/handler/set-practice');
+    let subMod: typeof import('../src/lib/set-practice-submission');
+
+    before(() => {
+        class StubHandler {
+            args: any = {};
+            domain = { _id: 'd' };
+            user = { _id: 7, uname: 's7', hasPerm: () => false, hasPriv: () => false, own: () => false };
+            session = {};
+            request: any = { method: 'get', body: {} };
+            response: any = { body: {}, addHeader() {} };
+            url(n: string) { return `/${n}`; }
+            translate(s: string) { return s; }
+        }
+        Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+            if (request.endsWith('/service/bus') || request === './bus') {
+                return { __esModule: true, default: { parallel: async () => undefined, on: () => undefined, emit: () => undefined } };
+            }
+            if (request.endsWith('/service/db') || request === './db') {
+                return { __esModule: true, default: { collection: () => new Proxy({}, { get: () => async () => undefined }) } };
+            }
+            if (parent?.filename === setPracticeHandlerPath) {
+                if (request === '../error') return errorModule;
+                if (request === '../service/server') {
+                    return {
+                        Handler: StubHandler,
+                        param: () => () => undefined,
+                        query: () => () => undefined,
+                        route: () => () => undefined,
+                        Types: new Proxy({}, { get: () => () => ({}) }),
+                    };
+                }
+                if (request === '../model/contest') return { get: async () => tdoc };
+                if (request === '../model/builtin') return { PERM, PRIV, STATUS, STATUS_TEXTS: {} };
+                if (request === '../model/problem') return { PROJECTION_CONTEST_DETAIL: ['docId', 'title'], get: async () => null };
+                if (request === '../model/setting') return { langs: { 'cc.cc17': { display: 'C++17' } } };
+                if (request === '../model/system') return { get: () => 20 };
+                if (request === '../model/record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            coll: {
+                                find: () => ({
+                                    sort: () => ({
+                                        skip: () => ({
+                                            limit: () => ({
+                                                toArray: async () => [rdoc],
+                                            }),
+                                        }),
+                                    }),
+                                }),
+                            },
+                        },
+                    };
+                }
+                if (request === '../lib/set-practice') {
+                    return { requirePracticePaper: async () => ({ key: 'fixed', pids: [1], points: { 1: { points: 100, rawMax: 100 } } }) };
+                }
+                if (request === '../lib/set-practice-submission') {
+                    return { acceptPractice: async () => rid, acceptPracticePretest: async () => rid, readPracticeResult: async () => ({}) };
+                }
+                if (request === './paper') return { projectAndAbsolutizeStudentPdict: (p: unknown) => p };
+                if (request === '../lib/problem-attachment') return { sendProblemAttachment: async () => undefined };
+                if (request === '../lib/set-workspace') {
+                    return { buildSetWorkspace: () => ({}), scoreWorkspaceProblems: async () => ({}) };
+                }
+                if (request === '../lib/set-workspace-response') return { setWorkspaceResponse: () => ({}) };
+            }
+            if (parent?.filename === subPath) {
+                if (request === '../error') return errorModule;
+                if (request === '../model/contest') return { get: async () => tdoc };
+                if (request === '../model/contest-team-gate') {
+                    return { withContestTeamReadBoundary: async (_d: string, _t: unknown, work: () => Promise<unknown>) => work() };
+                }
+                if (request === '../model/user') return { deleteUserCache: () => undefined };
+                if (request === '../model/domain') return { default: {} };
+                if (request === '../model/record') return { default: {} };
+                if (request === '../model/setting') return { langs: {} };
+                if (request === '../model/system') return { default: { get: () => 20 } };
+                if (request === '../model/task') return { default: {} };
+                if (request === '../model/document') return {};
+                if (request === './set-practice') return { requirePracticePaper: async () => ({ key: 'fixed', pids: [1], points: { 1: 100 } }) };
+                if (request === './set-participant-boundary') return { withSetParticipantBoundary: async () => undefined };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            delete require.cache[setPracticeHandlerPath];
+            delete require.cache[subPath];
+            setPracticeMod = require(setPracticeHandlerPath);
+            subMod = require(subPath);
+        } finally {
+            Module._load = originalLoad;
+        }
+    });
+
+    beforeEach(() => {
+        const now = Date.now();
+        const formalEnd = new Date(now - 60_000);
+        const futureEnd = new Date(now + 3_600_000);
+        const cfg = createDraftConfig('exam');
+        cfg.publication = 'published';
+        cfg.settings.late = {
+            enabled: false,
+            practice: true,
+            history: [
+                {
+                    revision: 1,
+                    until: formalEnd,
+                    endAt: futureEnd,
+                    terms: { enabled: true, onTimeAt: new Date(formalEnd.getTime() - 60_000), rules: { 1: 0.8 } },
+                },
+            ],
+        };
+        cfg.settings.feedback = {
+            ...cfg.settings.feedback,
+            code: { when: 'after_round', reveal: 'full', afterDeadline: 'same' },
+            objective: { when: 'after_round', reveal: 'full' },
+        };
+        tdoc = {
+            domainId: 'd',
+            docId: tid,
+            rule: 'exam',
+            entryMode: 'client_required',
+            allowPostContestView: true,
+            allowPostContestSubmit: true,
+            pids: [1],
+            beginAt: new Date(now - 7_200_000),
+            endAt: futureEnd,
+            setConfig: cfg,
+            setPoints: { 1: { points: 100, rawMax: 100 } },
+        };
+        rdoc = {
+            _id: rid,
+            domainId: 'd',
+            pid: 1,
+            uid: 7,
+            status: STATUS.STATUS_ACCEPTED,
+            lang: 'cc.cc17',
+            score: 100,
+            judgeAt: new Date(now - 10_000),
+            time: 15,
+            memory: 4096,
+            testCases: [{ id: 1, subtaskId: 1, status: STATUS.STATUS_ACCEPTED, score: 100 }],
+            setPractice: { tid, paperKey: 'fixed', kind: 'programming', judged: true },
+        };
+    });
+
+    it('shows time/memory in SetPracticeRecordsHandler and cases in practiceResult between formalSetEnd and tdoc.endAt', async () => {
+        const handler = new (setPracticeMod.SetPracticeRecordsHandler as any)();
+        await handler.get({}, tid, 'fixed');
+        expect(handler.response.body.rdocs).to.have.length(1);
+        expect(handler.response.body.rdocs[0].time).to.equal(15);
+        expect(handler.response.body.rdocs[0].memory).to.equal(4096);
+
+        const detail = subMod.practiceResult(tdoc, rdoc);
+        expect(detail.cases).to.deep.equal([
+            { id: 1, subtaskId: 1, status: STATUS.STATUS_ACCEPTED, score: 100 },
+        ]);
+    });
+
+    after(() => {
+        delete require.cache[setPracticeHandlerPath];
+        delete require.cache[subPath];
+    });
+});

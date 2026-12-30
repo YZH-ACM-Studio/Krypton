@@ -1,5 +1,5 @@
 import type { ObjectId } from 'mongodb';
-import { isRecord, examShowsVerdict, STATUS } from '@hydrooj/common';
+import { isRecord, examShowsVerdict, formalSetEnd, STATUS } from '@hydrooj/common';
 import { Logger } from '@hydrooj/utils';
 import { localizedErrorText, NotFoundError, ProblemNotAllowPretestError, ValidationError } from '../error';
 import type { RecordDoc, Tdoc } from '../interface';
@@ -102,7 +102,8 @@ export function practiceResult(tdoc: Tdoc, rdoc: RecordDoc) {
     const binding = rdoc.setPractice;
     if (!binding || !binding.tid.equals(tdoc.docId) || rdoc.domainId !== tdoc.domainId) throw new Error('set_practice_record_binding');
     const cfg = storedSetConfigOrNull(tdoc);
-    const visible = cfg ? getSetResultVisibility(cfg.settings, binding, { now: new Date(), endAt: tdoc.endAt, roundClosedAt: tdoc.endAt, afterDeadlineOpen: true }).details
+    const formalEnd = cfg ? formalSetEnd(cfg.settings.late, tdoc.endAt) : tdoc.endAt;
+    const visible = cfg ? getSetResultVisibility(cfg.settings, binding, { now: new Date(), endAt: formalEnd, roundClosedAt: formalEnd, afterDeadlineOpen: true }).details
         : examShowsVerdict(tdoc) && (binding.judged || homeworkShowsObjectiveVerdict(tdoc));
     return { rid: rdoc._id.toHexString(), pid: rdoc.pid, status: rdoc.status,
         score: rdoc.judgeAt ? rdoc.score : null, done: !!rdoc.judgeAt,

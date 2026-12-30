@@ -164,7 +164,8 @@ interface PaperHandler {
     url: UrlFn;
     _prepare: (domainId: string, tid: ObjectId) => Promise<void>;
     get: (args: { domainId: string }) => Promise<void>;
-    post: (args: { domainId: string }, pidOrKind?: number | string, answers?: string) => Promise<void>;
+    post(args: { domainId: string }, pidOrKind?: number | string, answers?: string): Promise<void>;
+    post(domainId: string, tid: ObjectId): Promise<void>;
 }
 
 interface ExamModeHandler {
@@ -346,6 +347,7 @@ function handlerUrl(name: string, ...kwargsList: UrlArgs[]): string {
         paper_layout: (routeArgs) => `/paper/${routeArgs.tid}`,
         contest_detail: (routeArgs) => `/contest/${routeArgs.tid}`,
         exam_mode_entry: (routeArgs) => `/exam-mode/${routeArgs.tid}`,
+        exam_mode_start: (routeArgs) => `/exam-mode/${routeArgs.tid}/start`,
         homework_detail: (routeArgs) => `/homework/${routeArgs.tid}`,
         problem_submit: (routeArgs) => `/p/${routeArgs.pid}/submit`,
         record_detail: (routeArgs) => `/record/${routeArgs.rid}`,
@@ -395,7 +397,7 @@ function acmClientUrls(tid: string): Record<string, string | null> {
         ranking: `/exam-mode/${tid}/ranking`,
         clarify: `/exam-mode/${tid}/announcements`,
         print: `/exam-mode/${tid}/print`,
-        start: null,
+        start: `/exam-mode/${tid}/start`,
         attend: null,
         draftList: null,
         saveAnswers: null,
@@ -2498,7 +2500,7 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(thrown, 'homework exam-mode error').to.equal(undefined);
     });
 
-    it('issues the untimed homework once when an early bound client first sees its questions', async () => {
+    it('issues the untimed homework once on explicit start after an early bound client enters', async () => {
         const tid = new ObjectId();
         const doc = makeContest({
             docId: tid, rule: 'homework', entryMode: 'client_required', beginAt: at(HOUR), endAt: at(2 * HOUR), pids: [PROBLEM_PID],
@@ -2506,19 +2508,35 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         clientSession = { contestId: tid, domainId: DOMAIN, uid: CLIENT_UID };
         const student = makeUser(CLIENT_UID);
         const early = bindExamMode(student, doc, { attend: 1 });
+        early.session = { sessionId: 'bound-session' };
         await early.get(DOMAIN, tid);
         expect(early.response.body.workspaceProblems).to.deep.equal({});
         expect(currentStatus).to.deep.equal({ attend: 1 });
         const live = { ...doc, beginAt: at(-HOUR) };
-        const first = bindExamMode(student, live, currentStatus);
-        await first.get(DOMAIN, tid);
+        const waiting = bindExamMode(student, live, currentStatus);
+        waiting.session = { sessionId: 'bound-session' };
+        await waiting.get(DOMAIN, tid);
+        expect(waiting.response.body.workspaceProblems).to.deep.equal({});
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+        const unbound = bindPaperRoute('exam_mode_start', student, live, currentStatus);
+        unbound.request.method = 'post';
+        expect(errorName(await settle(unbound.post(DOMAIN, tid)))).to.equal('PermissionError');
+        expect(currentStatus).to.deep.equal({ attend: 1 });
+        const open = bindPaperRoute('exam_mode_start', student, live, currentStatus, 'bound-session');
+        open.request.method = 'post';
+        await open.post(DOMAIN, tid);
+        expect(open.response.body).to.have.property('started', true);
         const issued = currentStatus;
+        const first = bindExamMode(student, live, issued);
+        first.session = { sessionId: 'bound-session' };
+        await first.get(DOMAIN, tid);
         expect(issued?.issuedPaperPids).to.deep.equal([PROBLEM_PID]);
         expect(issued?.issuedStatements).to.deep.equal({ [PROBLEM_PID]: `version-${PROBLEM_PID}` });
         expect(issued?.startAt).to.be.instanceOf(Date);
         expect(first.response.body.workspaceProblems).to.have.nested.property(`${PROBLEM_PID}.title`, 'Original sum');
         expect(JSON.stringify(first.response.body)).not.to.include('issuedStatements');
         const resumed = bindExamMode(student, live, issued);
+        resumed.session = { sessionId: 'bound-session' };
         await resumed.get(DOMAIN, tid);
         expect(currentStatus).to.equal(issued);
         expect(resumed.response.body.workspaceProblems).to.deep.equal(first.response.body.workspaceProblems);

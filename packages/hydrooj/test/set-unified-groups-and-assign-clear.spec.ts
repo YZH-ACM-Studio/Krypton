@@ -485,10 +485,16 @@ describe('Unified set-settings audience + authorization, school scope, legacyAss
 
     it('clears legacyAssign only via explicit clear-legacy-assign endpoint or operation with oplog audit and exposes it on TeachWorkbenchPayload', async () => {
         await withStudentDirectory(makeDirectory(), async () => {
-            // TeachWorkbenchPayload exposes read-only legacyAssign
-            const payload = await buildTeachWorkbenchPayload(
+            const restricted = await buildTeachWorkbenchPayload(
                 domainId,
                 makeActor() as unknown as Parameters<typeof buildTeachWorkbenchPayload>[1],
+                'exam',
+                currentDoc,
+            );
+            expect(restricted.legacyAssign).to.deep.equal([]);
+            const payload = await buildTeachWorkbenchPayload(
+                domainId,
+                makeActor({ editContestSelf: true }) as unknown as Parameters<typeof buildTeachWorkbenchPayload>[1],
                 'exam',
                 currentDoc,
             );

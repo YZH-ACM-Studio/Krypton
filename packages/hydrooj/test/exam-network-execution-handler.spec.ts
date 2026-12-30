@@ -341,7 +341,14 @@ describe('exam network execution handler runtime auth, validation, and service-t
     it('enforces prepare() permission gate, domain/event isolation, and exact request body schema', async () => {
         const env = await loadExecutionHandler();
         try {
-            expect(env.routes.map((r) => r.path)).to.deep.equal(['/api/admin/exam-events/:eventId/network-execution']);
+            expect(env.routes.map((r) => r.path)).to.deep.equal([
+                '/api/admin/exam-events/:eventId/network-execution',
+                '/api/admin/exam-events/:eventId/network-execution/window-status',
+            ]);
+            const WindowStatus = env.routes[1].cls;
+            const windowGuest = new WindowStatus();
+            windowGuest.user = makeActor({ uid: 0 });
+            expect(await expectReject(() => windowGuest.prepare())).to.be.instanceOf(env.hydroErrors.PermissionError);
             const { ExecutionHandler } = env;
 
             const guest = new ExecutionHandler();

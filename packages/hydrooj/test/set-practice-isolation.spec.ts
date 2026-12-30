@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { expect } from 'chai';
-import { type Collection, MongoClient, ObjectId } from 'mongodb';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { type Collection, ObjectId } from 'mongodb';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
+import { useExamControlStore } from './helpers/exam-control-store';
+
+const controlDb = useExamControlStore();
 
 const Module = require('node:module');
 const originalLoad = Module._load;
@@ -366,14 +368,8 @@ describe('contest scoreboard practice isolation and legacy permissions (#8 #1, #
         resetModelState();
     });
 
-    it('keeps only post-contest personal results on legacy OI and IOI boards', async (t) => {
-        const mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
-        const client = new MongoClient(mongo.getUri());
-        t.after(async () => {
-            await client.close();
-            await mongo.stop();
-        });
-        records.coll = client.db('practice').collection('record');
+    it('keeps only post-contest personal results on legacy OI and IOI boards', async () => {
+        records.coll = controlDb().collection('record');
         const endAt = new Date('2025-01-01T00:00:00Z');
         const rid = (offset: number) => ObjectId.createFromTime(endAt.getTime() / 1000 + offset);
         const submission = (offset: number, pid: number, extra: Record<string, unknown> = {}) => ({

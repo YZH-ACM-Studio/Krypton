@@ -213,6 +213,7 @@ describe('Vigil contest mirror failure boundary', () => {
                 if (request === './src/handler') return { applyHandlers: () => undefined };
                 if (request === './src/helpers') return helperProxy;
                 if (request === './src/lockout') return helperProxy;
+                if (request === 'hydrooj/src/handler/exam-readiness') return helperProxy;
                 if (request === './src/migration') return { migrationScripts: [] };
             }
             return originalLoad.call(this, request, parent, isMain);

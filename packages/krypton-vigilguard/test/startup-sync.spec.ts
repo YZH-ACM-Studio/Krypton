@@ -56,6 +56,7 @@ function loadVigilguardModule(mongoDb: Db): LoadedVigilguardModule {
         if (request === './src/handler') return { applyHandlers: () => undefined };
         if (request === './src/helpers') return {};
         if (request === './src/lockout') return {};
+        if (request === 'hydrooj/src/handler/exam-readiness') return {};
         if (request === './src/migration') return { migrationScripts: [] };
         return originalLoad.call(this, request, parent, isMain);
     };

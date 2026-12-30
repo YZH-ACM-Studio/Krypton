@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
-import { MongoClient, ObjectId, type Collection } from 'mongodb';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { ObjectId, type Collection } from 'mongodb';
 import { createDraftConfig, STATUS } from '@hydrooj/common';
+import { useExamControlStore } from './helpers/exam-control-store';
+
+const controlDb = useExamControlStore();
 
 global.Hydro ||= { model: {}, module: {}, ui: {} } as typeof global.Hydro;
 const Module = require('module'); const load = Module._load;
@@ -146,10 +148,8 @@ describe('practice submissions', () => {
         assert.equal(judgeCount, 1);
     });
     it('counts a failed enqueue and concurrent retries exactly once in both Mongo counters', async () => {
-        const mongo = await MongoMemoryServer.create({ binary: { version: '8.2.1' } });
-        const client = await new MongoClient(mongo.getUri()).connect();
         try {
-            const db = client.db('practice');
+            const db = controlDb();
             documents.coll = db.collection('problem');
             domain.collUser = db.collection('member');
             await db.collection('problem').insertOne({ domainId: 'class', docType: 10, docId: 1, nSubmit: 9 });
@@ -164,7 +164,6 @@ describe('practice submissions', () => {
             assert.equal(problem.pendingPracticeSubmits, undefined); assert.equal(member.pendingPracticeSubmits, undefined);
         } finally {
             documents.coll = emptyCounter; domain.collUser = documents.coll;
-            await client.close(); await mongo.stop();
         }
     });
     it('returns the owner verdict and score independently from withheld details', async () => {

@@ -439,7 +439,7 @@ it('expires stale draining entries after TTL so a dropped daemon task does not b
 });
 
 it('caps draining map size by evicting oldest entries and clears draining state on cleanup', { timeout: 2000 }, async (t) => {
-    let now = 1_700_000_000_000;
+    const now = 1_700_000_000_000;
     t.mock.method(Date, 'now', () => now);
     const handler = connection();
     const draining = Reflect.get(handler, 'draining') as Map<string, number>;

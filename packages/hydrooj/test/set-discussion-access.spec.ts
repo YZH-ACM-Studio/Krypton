@@ -5,6 +5,9 @@ import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS } f
 import { ContestNotFoundError, DiscussionNodeNotFoundError } from '../src/error';
 import type { Tdoc } from '../src/interface';
 import type { User } from '../src/model/user';
+import { useExamControlStore } from './helpers/exam-control-store';
+
+useExamControlStore();
 
 global.Hydro ||= { model: {} } as typeof global.Hydro;
 const tid = new ObjectId();

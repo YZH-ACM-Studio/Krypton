@@ -291,6 +291,7 @@ for (const pkg of modules) {
             '../krypton-external-rating/src/serialize.ts',
             '../krypton-external-rating/src/types.ts',
             '../krypton-permits/src/**/*.ts',
+            '../krypton-userbind/src/**/*.ts',
             '../krypton-vigilguard/src/migration.ts',
         ];
     }

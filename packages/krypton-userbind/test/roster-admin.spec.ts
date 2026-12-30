@@ -529,7 +529,7 @@ describe('updateStudent enrollment year clear', () => {
         const pending = updateStudent(domainId, record._id, { realName: '王五' }).then(() => {
             completed = true;
         });
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((done) => setTimeout(done, 20));
         expect(completed).to.equal(false);
         expect((await students.findOne({ _id: record._id })).realName).to.equal('张三');
         expect((await usersColl.findOne({ _id: 11 })).realName).to.equal('张三');

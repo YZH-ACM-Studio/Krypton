@@ -274,8 +274,8 @@ describe('P2.9 listStudents DB boundary', () => {
         const collection = {
             countDocuments: () => {
                 countStarted = true;
-                return new Promise<number>((resolve) => {
-                    resolveCount = resolve;
+                return new Promise<number>((done) => {
+                    resolveCount = done;
                 });
             },
             find: () => {
@@ -285,8 +285,8 @@ describe('P2.9 listStudents DB boundary', () => {
                     limit: () => cursor,
                     toArray: () => {
                         findStarted = true;
-                        return new Promise<any[]>((resolve) => {
-                            resolveFind = resolve;
+                        return new Promise<any[]>((done) => {
+                            resolveFind = done;
                         });
                     },
                 };

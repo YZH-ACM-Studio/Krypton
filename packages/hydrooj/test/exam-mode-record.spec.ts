@@ -259,7 +259,7 @@ describe('Exam Mode record code payload', () => {
         expect(paperSource).to.include('if (rev) throw new PermissionError(PERM.PERM_VIEW_RECORD)');
         expect(paperSource).to.include('if (this.contestPretestRecordAccess)');
         expect(paperSource).to.include('if (!routeTid || !pretestTid?.equals?.(routeTid))');
-        expect(paperSource).to.include('if (!boundClient && redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;');
+        expect(paperSource).to.include('if (!boundClient && await redirectEndedProgrammingWorkspace(this, this.tdoc, tsdoc, contestId, isAdminBypass)) return;');
         expect(paperSource).to.include('if (this.response.redirect || this.request.json) return;');
         expect(paperSource).to.include('if (this.tdoc?.setConfig || this.tdoc?.rule === \'exam\')');
         expect(paperSource).to.include('String(this.user._id)');

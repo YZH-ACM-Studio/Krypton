@@ -5,6 +5,9 @@ import { ObjectId } from 'mongodb';
 import { buildDraftFields, createDraftConfig, SET_EXPERIENCE_DEFAULTS, SET_DEFAULT_PERMISSIONS } from '@hydrooj/common';
 import type { Tdoc } from '../src/interface';
 import { ValidationError } from '../src/error';
+import { useExamControlStore } from './helpers/exam-control-store';
+
+useExamControlStore();
 
 const Module = require('node:module') as {
     _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;

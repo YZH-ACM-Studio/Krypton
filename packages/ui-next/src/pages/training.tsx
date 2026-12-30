@@ -17,6 +17,7 @@ import { DescriptionList, Panel } from '@/components/ui/panel';
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { formatPlainTextSummary, replaceRouteTokens } from '@/lib/format';
 import { practiceProblemEntryUrl } from '@/lib/practice-integrity';
 import { useRefreshPracticeOnReturn } from './problem-sets/use-practice-history';
@@ -961,7 +962,7 @@ export function TrainingDetailPage() {
             {canManage ? (
               <>
                 <Button asChild variant="secondary" size="sm">
-                  <a href={`/teach/practice/${tdoc.docId}`}>管理</a>
+                  <a href={domainPath(`/teach/practice/${tdoc.docId}`)}>管理</a>
                 </Button>
                 {data.canDelete === true ? (
                   <form

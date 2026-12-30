@@ -18,6 +18,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 
 const LIST_PATH = '/user-groups';
 const REMOVE_FORM_ID = 'teacher-group-remove-members';
@@ -319,8 +320,12 @@ function readTeacherGroupDetailPayload(data: unknown): TeacherGroupDetailPayload
   };
 }
 
+function listPath(): string {
+  return domainPath(LIST_PATH);
+}
+
 function teacherGroupPath(groupId: string): string {
-  return `${LIST_PATH}/${groupId}`;
+  return domainPath(`${LIST_PATH}/${groupId}`);
 }
 
 function boundLabel(bound: boolean): string {
@@ -537,12 +542,13 @@ export function TeacherUserGroupsPage() {
         || group.schoolSynced !== undefined,
     );
   const localGroupsToRender = readonlyGroups.length > 0 ? localGroups : payload.groups;
+  const listAction = listPath();
 
   return (
     <Page width="wide">
       <PageHeader title="我的用户组" description="在你的学校范围内新建用户组，并维护组里的学生。" />
       <Panel title="新建用户组">
-        <form method="post" action={LIST_PATH} className="space-y-5">
+        <form method="post" action={listAction} className="space-y-5">
           <input type="hidden" name="operation" value="create" />
           <FormRow columns={2}>
             <FormField label="学校" htmlFor="teacher-group-school">
@@ -604,7 +610,7 @@ export function TeacherUserGroupsPage() {
                             key={`${group._id}:${group.syncToClassSignin ? '1' : '0'}`}
                             groupId={group._id}
                             enabled={group.syncToClassSignin === true}
-                            action={LIST_PATH}
+                            action={listAction}
                             switchId={`teacher-group-sync-${group._id}`}
                           />
                         ) : group.schoolSynced === false ? (
@@ -651,7 +657,7 @@ export function TeacherUserGroupsPage() {
                   <TableCell className="tabular">{group.memberCount}</TableCell>
                   <TableCell>{archiveBadge(group.archived)}</TableCell>
                   <TableCell>
-                    <form method="post" action={LIST_PATH} className="inline-block">
+                    <form method="post" action={listAction} className="inline-block">
                       <input type="hidden" name="operation" value="copyFromSynced" />
                       <input type="hidden" name="groupId" value={group._id} />
                       <Button type="submit" variant="secondary" size="sm">
@@ -687,7 +693,7 @@ export function TeacherUserGroupDetailPage() {
           title={payload.group.name}
           description={[payload.group.schoolName, courseMeta].filter(Boolean).join(' · ')}
           breadcrumb={(
-            <a href={LIST_PATH} className="text-sm text-fg-muted hover:text-fg">
+            <a href={listPath()} className="text-sm text-fg-muted hover:text-fg">
               返回我的用户组
             </a>
           )}
@@ -757,7 +763,7 @@ export function TeacherUserGroupDetailPage() {
         title={payload.group.name}
         description={payload.group.schoolName}
         breadcrumb={(
-          <a href={LIST_PATH} className="text-sm text-fg-muted hover:text-fg">
+          <a href={listPath()} className="text-sm text-fg-muted hover:text-fg">
             返回我的用户组
           </a>
         )}

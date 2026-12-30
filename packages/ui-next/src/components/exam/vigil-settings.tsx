@@ -17,12 +17,22 @@ const checkLabels: Record<string, string> = {
   camera_missing: '未检测到摄像头', camera_no_frame: '摄像头未取得有效画面', camera_open_failed: '无法打开摄像头',
   camera_format_unavailable: '摄像头格式不可用', display_unavailable: '无法采集屏幕', no_desktop: '等待进入桌面',
   measurement_expired: '结果已过期', authorization_changed: '权限或座位已变化', build_mismatch: '程序版本不匹配',
-  service_unavailable: '常驻服务不可用', unsupported_capability: '设备不支持此项',
+  service_unavailable: '常驻服务不可用', unsupported: '设备不支持此项', unsupported_capability: '设备不支持此项',
+};
+const capabilityLabels: Record<string, string> = {
+  'vigil.prepare': '考前设备自检',
 };
 const pageSize = 12;
 
 export function checkResultLabel(state: string) {
-  return checkLabels[state] ?? state;
+  if (Object.hasOwn(checkLabels, state)) return checkLabels[state];
+  if (state.startsWith('unsupported_capability:')) {
+    const cap = state.slice('unsupported_capability:'.length);
+    const name = Object.hasOwn(capabilityLabels, cap) ? capabilityLabels[cap] : '';
+    return name ? `设备不支持所需能力（${name}）` : '设备不支持所需能力';
+  }
+  if (/^[a-z0-9_.:-]+$/i.test(state)) return '暂不可用';
+  return state;
 }
 
 function Needs({ view, busy, send }: RuntimeControls) {
@@ -138,19 +148,24 @@ function Preparation({ view, busy, send, checks, task, machineId }: RuntimeContr
                   <TableCell>
                     {r.result ? (
                       <>
+                        {r.result.reason ? (
+                          <div className="text-xs">{checkResultLabel(r.result.reason)}</div>
+                        ) : null}
                         {VIGIL_CHECKS.map((k) => {
                           const fact = r.result?.items[k];
                           if (!fact || fact.state === 'passed') return null;
                           return <div key={k} className="text-xs">{VIGIL_CHECK_LABEL[k]} · {checkResultLabel(fact.reason || fact.state)}</div>;
                         })}
-                        <details>
-                          <summary className="cursor-pointer text-xs">各项结果</summary>
-                          {VIGIL_CHECKS.map((k) => {
-                            const fact = r.result?.items[k];
-                            return fact ? <p className="text-xs" key={k}>{VIGIL_CHECK_LABEL[k]} · {checkResultLabel(fact.state)}
-                              {fact.validUntil ? ` · 有效至 ${new Date(fact.validUntil).toLocaleTimeString()}` : ''}</p> : null;
-                          })}
-                        </details>
+                        {VIGIL_CHECKS.some((k) => r.result?.items[k]) ? (
+                          <details>
+                            <summary className="cursor-pointer text-xs">各项结果</summary>
+                            {VIGIL_CHECKS.map((k) => {
+                              const fact = r.result?.items[k];
+                              return fact ? <p className="text-xs" key={k}>{VIGIL_CHECK_LABEL[k]} · {checkResultLabel(fact.state)}
+                                {fact.validUntil ? ` · 有效至 ${new Date(fact.validUntil).toLocaleTimeString()}` : ''}</p> : null;
+                            })}
+                          </details>
+                        ) : null}
                       </>
                     ) : '—'}
                   </TableCell>

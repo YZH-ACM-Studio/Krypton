@@ -20,6 +20,9 @@ let assign: string[] = [];
 let inviteCode = '';
 let attended = true;
 let groupNames: string[] = [];
+let networkLockdownMode = false;
+let vigilEnabled = true;
+let contestLookupError: Error | null = null;
 let assignmentSchemaVersion: 1 | 2 = 1;
 let seatPlanSchemaVersion: 1 | 2 = 1;
 let v2FacingChanged = false;
@@ -35,19 +38,23 @@ function stub(modulePath: string, exports: Record<string, unknown>): void {
 stub('../src/service/db.ts', { __esModule: true, default: { collection: () => ({}) } });
 stub('../src/model/contest.ts', {
     __esModule: true,
-    get: async () => ({
-        _id: contestId,
-        docId: contestId,
-        domainId,
-        beginAt: new Date('2026-08-12T01:30:00.000Z'),
-        endAt: new Date('2026-08-12T03:00:00.000Z'),
-        clientLoginBlockBeforeMinutes: 60,
-        vigilEnabled: true,
-        entryMode: 'client_required',
-        participationMode: 'individual',
-        assign,
-        _code: inviteCode,
-    }),
+    get: async () => {
+        if (contestLookupError) throw contestLookupError;
+        return {
+            _id: contestId,
+            docId: contestId,
+            domainId,
+            beginAt: new Date('2026-08-12T01:30:00.000Z'),
+            endAt: new Date('2026-08-12T03:00:00.000Z'),
+            clientLoginBlockBeforeMinutes: 60,
+            vigilEnabled,
+            entryMode: 'client_required',
+            networkLockdownMode,
+            participationMode: 'individual',
+            assign,
+            _code: inviteCode,
+        };
+    },
     getStatus: async () => ({ attend: attended ? 1 : 0 }),
     getParticipationMode: () => 'individual',
     isClientFinished: () => false,
@@ -240,6 +247,9 @@ beforeEach(() => {
     inviteCode = '';
     attended = true;
     groupNames = [];
+    networkLockdownMode = false;
+    vigilEnabled = true;
+    contestLookupError = null;
     assignmentSchemaVersion = 1;
     seatPlanSchemaVersion = 1;
     v2FacingChanged = false;
@@ -514,4 +524,71 @@ test('retry reports an issued ticket active-session conflict as a readiness bloc
             return true;
         },
     );
+});
+
+test('fails fast before endpoint preflight when linked contest enables networkLockdownMode (#67)', async () => {
+    assignmentSchemaVersion = 2;
+    networkLockdownMode = true;
+    let preflightCalls = 0;
+    await assert.rejects(
+        loadExamPreloginPreparation(
+            event(),
+            2,
+            async () => {
+                preflightCalls += 1;
+                return [
+                    {
+                        endpointId: 'ep_one',
+                        online: true,
+                        compatible: true,
+                        serviceVersion: '0.5.0',
+                        protocolVersion: 2,
+                        capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['launch_prelogin'] }],
+                        activeSessionId: null,
+                        resumableSessionId: null,
+                    },
+                ];
+            },
+            new Date('2026-08-12T01:00:00.000Z'),
+        ),
+        (error: unknown) => {
+            assert.equal(error instanceof Error && error.name, 'ValidationError');
+            return true;
+        },
+    );
+    assert.equal(preflightCalls, 0);
+});
+
+test('fails fast on non-ContestNotFoundError from contestModel.get while allowing ContestNotFoundError to fall through (#P48-4)', async () => {
+    assignmentSchemaVersion = 2;
+    contestLookupError = new Error('mongo_unavailable');
+    let preflightCalls = 0;
+    const preflight = async () => {
+        preflightCalls += 1;
+        return [
+            {
+                endpointId: 'ep_one',
+                online: true,
+                compatible: true,
+                serviceVersion: '0.5.0',
+                protocolVersion: 2,
+                capabilities: [{ name: 'exam.prelogin', version: 1, commands: ['launch_prelogin'] }],
+                activeSessionId: null,
+                resumableSessionId: null,
+            },
+        ];
+    };
+    await assert.rejects(
+        loadExamPreloginPreparation(event(), 2, preflight, new Date('2026-08-12T01:00:00.000Z')),
+        (error: unknown) => {
+            assert.equal(error instanceof Error ? error.message : '', 'mongo_unavailable');
+            return true;
+        },
+    );
+    assert.equal(preflightCalls, 0);
+
+    contestLookupError = Object.assign(new Error('contest not found'), { name: 'ContestNotFoundError' });
+    const preparation = await loadExamPreloginPreparation(event(), 2, preflight, new Date('2026-08-12T01:00:00.000Z'));
+    assert.equal(preflightCalls, 1);
+    assert.equal(preparation.items[0].ready, false);
 });

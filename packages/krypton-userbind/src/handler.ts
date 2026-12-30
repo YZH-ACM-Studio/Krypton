@@ -49,10 +49,38 @@ async function currentCanonicalBinding(domainId: string, userId: number) {
     return (await currentCanonicalBindingWithSchool(domainId, userId)).binding;
 }
 
-function safeUserbindReturnTo(raw: string | undefined, fallback: string): string {
+export function safeUserbindReturnTo(raw: string | undefined, fallback: string, expectedDomainId?: string): string {
     const value = (raw || '').trim();
-    if (!value.startsWith('/admin/userbind')) return fallback;
-    if (value.includes('://') || value.includes('\\') || value.includes('\n')) return fallback;
+    if (!value || value.startsWith('//')) return fallback;
+    if (value.includes('://') || value.includes('\\') || value.includes('\n') || value.includes('\r') || value.includes('\0')) {
+        return fallback;
+    }
+    const pathOnly = value.split(/[?#]/, 1)[0] || '';
+    if (pathOnly.split('/').includes('..')) return fallback;
+
+    const prefixed = /^\/d\/([^/?#]+)\/admin\/userbind(?:\/|\?|$)/.exec(value);
+    if (prefixed) {
+        let targetDomain: string;
+        try {
+            targetDomain = decodeURIComponent(prefixed[1]);
+        } catch {
+            return fallback;
+        }
+        const fallbackPrefix = /^\/d\/([^/?#]+)\//.exec(fallback);
+        let expected = expectedDomainId;
+        if (!expected && fallbackPrefix) {
+            try {
+                expected = decodeURIComponent(fallbackPrefix[1]);
+            } catch {
+                return fallback;
+            }
+        }
+        if (!expected || targetDomain !== expected) return fallback;
+        return value;
+    }
+
+    if (!/^\/admin\/userbind(?:\/|\?|$)/.test(value)) return fallback;
+    if (/^\/d\/[^/]+\//.test(fallback)) return fallback;
     return value;
 }
 
@@ -871,7 +899,7 @@ class AdminStudentsHandler extends UserbindAdminHandler {
             studentRecordId,
             fields: Object.keys(patch),
         });
-        this.response.redirect = safeUserbindReturnTo(returnTo, this.url('admin_userbind_students'));
+        this.response.redirect = safeUserbindReturnTo(returnTo, this.url('admin_userbind_students'), domainId);
     }
 
     @param('studentRecordId', Types.ObjectId)
@@ -888,7 +916,7 @@ class AdminStudentsHandler extends UserbindAdminHandler {
             studentRecordId: result.studentRecordId,
             unboundUserId: result.unboundUserId,
         });
-        this.response.redirect = safeUserbindReturnTo(returnTo, this.url('admin_userbind_students'));
+        this.response.redirect = safeUserbindReturnTo(returnTo, this.url('admin_userbind_students'), domainId);
     }
 
     @param('studentRecordId', Types.ObjectId)
@@ -896,7 +924,7 @@ class AdminStudentsHandler extends UserbindAdminHandler {
     async postDeleteStudent({ domainId }: { domainId: string }, studentRecordId: ObjectId, returnTo?: string) {
         await userBindModel.deleteStudent(domainId, studentRecordId);
         await OplogModel.log(this, 'userbind.student.delete', { studentRecordId });
-        this.response.redirect = safeUserbindReturnTo(returnTo, this.url('admin_userbind_students'));
+        this.response.redirect = safeUserbindReturnTo(returnTo, this.url('admin_userbind_students'), domainId);
     }
 }
 
@@ -1272,7 +1300,7 @@ class BindLandingHandler extends Handler {
         const invitation = await bindTokensColl.findOne({ _id: token });
         this.response.template = 'user_bind_landing.html';
         const page = { token, signedIn: this.user._id !== 0 };
-        if (!invitation) {
+        if (!invitation || invitation.domainId !== domainId) {
             this.response.body = { ...page, kind: null, error: 'invalid_token', errorMessage: '邀请链接无效或已过期。' };
             return;
         }
@@ -1345,7 +1373,7 @@ class BindLandingHandler extends Handler {
     async post({ domainId }: { domainId: string }, token: string, studentIdInput?: string, realNameInput?: string) {
         this.checkPriv(PRIV.PRIV_USER_PROFILE);
         const tokenDoc = await bindTokensColl.findOne({ _id: token });
-        if (!tokenDoc) throw new NotFoundError(localizedErrorText`Bind token`);
+        if (!tokenDoc || tokenDoc.domainId !== domainId) throw new NotFoundError(localizedErrorText`Bind token`);
         if (tokenDoc.expiresAt && tokenDoc.expiresAt < new Date()) {
             throw new ValidationError('token', null, localizedErrorText`Token expired`);
         }

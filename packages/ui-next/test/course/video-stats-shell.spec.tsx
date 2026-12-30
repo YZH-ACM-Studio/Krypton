@@ -1,5 +1,5 @@
 import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap.tsx';
 import { CourseVideoStatsPage } from '../../src/pages/course/video-stats.tsx';
 
@@ -37,6 +37,10 @@ const rosterData = {
 };
 
 describe('course watch stats inside the course workbench shell', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
   it('shows the workbench breadcrumb and tabs, with 观看统计 selected', () => {
     renderStats(rosterData);
 
@@ -68,5 +72,22 @@ describe('course watch stats inside the course workbench shell', () => {
     expect(screen.getByText('没有绑定班级，无法出观看名单')).toBeTruthy();
     expect(screen.getByRole('link', { name: '去设置班级' }).getAttribute('href')).toBe('/course/course-1/edit?tab=students');
     expect(screen.queryByRole('link', { name: '导出 CSV' })).toBeNull();
+  });
+
+  it('preserves /d/demo path prefix across breadcrumb, tabs, preview, CSV export, filter form, and empty-state action', () => {
+    window.history.replaceState(null, '', '/d/demo/course/course-1/videos');
+    const view = renderStats({ ...rosterData, groups: [{ _id: 'g1', name: '一班' }], groupIds: ['g1'] });
+
+    const breadcrumb = screen.getByRole('navigation', { name: 'breadcrumb' });
+    expect(within(breadcrumb).getByRole('link', { name: '课程' }).getAttribute('href')).toBe('/d/demo/teach/courses');
+    expect(screen.getByRole('tab', { name: '章节' }).getAttribute('href')).toBe('/d/demo/course/course-1/edit');
+    expect(screen.getByRole('tab', { name: '学生与可见性' }).getAttribute('href')).toBe('/d/demo/course/course-1/edit?tab=students');
+    expect(screen.getByRole('link', { name: '学生视角' }).getAttribute('href')).toBe('/d/demo/course/course-1');
+    expect(screen.getByRole('link', { name: '导出 CSV' }).getAttribute('href')).toBe('/d/demo/course/course-1/videos.csv?groupIds=g1');
+    expect(screen.getByRole('button', { name: '查看' }).closest('form')?.getAttribute('action')).toBe('/d/demo/course/course-1/videos');
+
+    view.unmount();
+    renderStats({ ...rosterData, rosterUnavailable: 'no_groups' });
+    expect(screen.getByRole('link', { name: '去设置班级' }).getAttribute('href')).toBe('/d/demo/course/course-1/edit?tab=students');
   });
 });

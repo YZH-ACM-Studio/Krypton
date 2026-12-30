@@ -18,6 +18,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
 import { readAntiAiMarkerDrafts, serializeAntiAiMarkerInput, type AntiAiMarkerDraft } from '@/lib/anti-ai-marker';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { saveProblemForm } from '@/lib/problem-save-response';
 
 interface SubjectiveProblemDocument extends StructuredProblemMetadataDocument {
@@ -60,7 +61,7 @@ export function SubjectiveProblemEditorPage() {
   const canPublish = !isCreate && (capabilities ? capabilities.canPublish === true : true);
   const metadataOnlyMode = !isCreate && !canEditContent && (canEditDraftMetadata || canEditTags);
   const canSave = canEditContent || metadataOnlyMode;
-  const canArchive = !isCreate && capabilities?.canArchive === true && !pdoc.archivedAt;
+  const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
   const canManageCollaborators = !isCreate && capabilities?.canManageCollaborators === true;
   const canManageContributions = !isCreate && capabilities?.canManageContributions === true;
   const pid = String(pdoc.pid || pdoc.docId || '');
@@ -162,7 +163,7 @@ export function SubjectiveProblemEditorPage() {
         actions={(
           <>
             <Button asChild variant="ghost" size="sm" iconOnly>
-              <a href={isCreate ? '/problem/create' : `/p/${pid}`} aria-label="返回">
+              <a href={domainPath(isCreate ? '/problem/create' : `/p/${pid}`)} aria-label="返回">
                 <ArrowLeft />
               </a>
             </Button>
@@ -260,7 +261,7 @@ export function SubjectiveProblemEditorPage() {
       {!isCreate && canArchive ? (
         <form
           method="post"
-          action={String(bs.urls.problems || '/p')}
+          action={domainPath(String(bs.urls.problems || '/p'))}
           className="rounded-lg border border-warning-line bg-warning-soft p-4"
           onSubmit={(event) => {
             void confirmFormSubmit(

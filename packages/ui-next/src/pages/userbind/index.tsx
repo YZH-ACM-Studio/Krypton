@@ -195,10 +195,12 @@ function StudentFilterBar({
   preserveStudentsTab?: boolean;
 }) {
   const boundAtWithoutBoundRecords = values.bindingStatus === 'unbound' && values.timeField === 'boundAt';
+  const resolvedAction = domainPath(action);
+  const resolvedClearHref = domainPath(clearHref);
   return (
     <Card>
       <CardContent className="space-y-3 p-5">
-        <form method="get" action={action} className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <form method="get" action={resolvedAction} className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
           {preserveStudentsTab && <input type="hidden" name="tab" value="students" />}
           {groupId && <input type="hidden" name="groupId" value={groupId} />}
           {schools && (
@@ -264,7 +266,7 @@ function StudentFilterBar({
               筛选
             </Button>
             <Button asChild type="button" variant="secondary">
-              <a href={clearHref}>清空</a>
+              <a href={resolvedClearHref}>清空</a>
             </Button>
           </div>
         </form>
@@ -289,10 +291,10 @@ export function AdminUserbindOverviewPage() {
     pendingRequests: number;
   };
   const stats = [
-    { label: '学校', value: data.schoolCount, href: '/admin/userbind/schools' },
-    { label: '用户组', value: data.groupCount, href: '/admin/userbind/groups' },
-    { label: '学生', value: data.studentCount, href: '/admin/userbind/students' },
-    { label: '待审申请', value: data.pendingRequests, href: '/admin/userbind/requests' },
+    { label: '学校', value: data.schoolCount, href: domainPath('/admin/userbind/schools') },
+    { label: '用户组', value: data.groupCount, href: domainPath('/admin/userbind/groups') },
+    { label: '学生', value: data.studentCount, href: domainPath('/admin/userbind/students') },
+    { label: '待审申请', value: data.pendingRequests, href: domainPath('/admin/userbind/requests') },
   ];
   return (
     <ModuleWorkspace {...USERBIND_WORKSPACE_PROPS} title="管理总览" description="学校、用户组、学生记录和绑定流程的管理面板。" activeKey="schools">
@@ -355,7 +357,7 @@ export function AdminUserbindSchoolsPage() {
                 schools.map((s) => (
                   <TableRow key={s._id}>
                     <TableCell className="pl-5 font-medium">
-                      <a href={`/admin/userbind/schools/${s._id}`} className="text-brand-fg hover:underline">
+                      <a href={domainPath(`/admin/userbind/schools/${s._id}`)} className="text-brand-fg hover:underline">
                         {s.name}
                       </a>
                     </TableCell>
@@ -364,7 +366,7 @@ export function AdminUserbindSchoolsPage() {
                     </TableCell>
                     <TableCell>
                       <TableActions>
-                        <TableAction href={`/admin/userbind/schools/${s._id}`}>查看</TableAction>
+                        <TableAction href={domainPath(`/admin/userbind/schools/${s._id}`)}>查看</TableAction>
                         <TableAction onClick={() => setRenameSchool(s)} icon={Pencil}>
                           重命名
                         </TableAction>
@@ -385,7 +387,7 @@ export function AdminUserbindSchoolsPage() {
           open
           onClose={() => setRenameSchool(null)}
           title="重命名学校"
-          action="/admin/userbind/schools"
+          action={domainPath('/admin/userbind/schools')}
           hidden={{ schoolId: renameSchool._id }}
           currentName={renameSchool.name}
           fieldLabel="学校名称"
@@ -475,13 +477,14 @@ function SchoolGroupsList({
   query: string;
 }) {
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const schoolPath = domainPath(`/admin/userbind/schools/${schoolId}`);
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex flex-wrap items-center justify-between gap-3 text-md">
           <span>用户组 ({total})</span>
           <Button asChild size="sm" variant="secondary">
-            <a href={`/admin/userbind/groups?schoolId=${schoolId}`}>
+            <a href={domainPath(`/admin/userbind/groups?schoolId=${schoolId}`)}>
               <Users className="size-3.5" />
               在用户组页新建
             </a>
@@ -489,7 +492,7 @@ function SchoolGroupsList({
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
-        <form method="get" action={`/admin/userbind/schools/${schoolId}`} className="flex flex-wrap gap-2">
+        <form method="get" action={schoolPath} className="flex flex-wrap gap-2">
           <input type="hidden" name="tab" value="groups" />
           <Input name="groupQ" placeholder="搜索用户组名称" defaultValue={query} className="max-w-sm" />
           <Button type="submit" variant="secondary">
@@ -515,7 +518,7 @@ function SchoolGroupsList({
                     return (
                       <li key={g._id} className="min-w-0">
                         <a
-                          href={`/admin/userbind/groups/${g._id}`}
+                          href={domainPath(`/admin/userbind/groups/${g._id}`)}
                           className="flex min-w-0 items-center gap-3 px-4 py-2.5 transition-colors hover:bg-surface-hover"
                         >
                           <Users className="size-4 shrink-0 text-fg-subtle" />
@@ -544,7 +547,7 @@ function SchoolGroupsList({
                 <Pagination
                   current={page}
                   total={pageCount}
-                  baseUrl={`/admin/userbind/schools/${schoolId}?tab=groups&groupQ=${encodeURIComponent(query)}`}
+                  baseUrl={`${schoolPath}?tab=groups&groupQ=${encodeURIComponent(query)}`}
                   pageParam="groupPage"
                 />
               </div>
@@ -641,6 +644,7 @@ function SyncedStudentRosterActions({
   showInviteToken?: boolean;
 }) {
   const bound = !!(student.boundUserId && student.boundUserId > 0);
+  const studentsAction = domainPath('/admin/userbind/students');
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <Badge variant="outline" size="sm">
@@ -649,7 +653,7 @@ function SyncedStudentRosterActions({
       {bound ? (
         <TableActions className="flex-wrap">
           <TableAction
-            formAction="/admin/userbind/students"
+            formAction={studentsAction}
             variant="destructive"
             icon={Unlink}
             confirm={`确认解绑学号「${student.studentId}」当前绑定的账号 UID ${student.boundUserId}？解绑后该账号将不再关联此学生记录。`}
@@ -666,7 +670,7 @@ function SyncedStudentRosterActions({
       ) : showInviteToken ? (
         <TableActions className="flex-wrap">
           <TableAction
-            formAction="/admin/userbind/students"
+            formAction={studentsAction}
             icon={KeyRound}
             hidden={{ operation: 'generateStudentToken', studentRecordId: student._id }}
           >
@@ -866,7 +870,7 @@ export function AdminUserbindSchoolDetailPage() {
   const studentLimit = data.studentLimit || 50;
   const studentPageCount = Math.max(1, Math.ceil((data.studentTotal || 0) / studentLimit));
   const studentFilterValues = normalizeStudentFilterValues(data.studentQuery, data.studentFilters);
-  const schoolStudentsHref = `/admin/userbind/schools/${data.school._id}`;
+  const schoolStudentsHref = domainPath(`/admin/userbind/schools/${data.school._id}`);
   const schoolStudentsClearHref = `${schoolStudentsHref}?tab=students`;
   const studentPaginationParams = buildStudentFilterParams(studentFilterValues, { tab: 'students' });
   const studentPaginationBaseUrl = `${schoolStudentsHref}?${studentPaginationParams.toString()}`;
@@ -890,24 +894,24 @@ export function AdminUserbindSchoolDetailPage() {
               label: '学生',
               count: data.studentTotal || 0,
               icon: GraduationCap,
-              href: `/admin/userbind/schools/${data.school._id}?tab=students`,
+              href: schoolStudentsClearHref,
             },
             ...(data.classsigninSynced === true
               ? []
-              : [{ value: 'import', label: '导入', icon: UserPlus, href: `/admin/userbind/schools/${data.school._id}?tab=import` }]),
+              : [{ value: 'import', label: '导入', icon: UserPlus, href: `${schoolStudentsHref}?tab=import` }]),
             {
               value: 'groups',
               label: '用户组',
               count: data.groupTotal || 0,
               icon: Users,
-              href: `/admin/userbind/schools/${data.school._id}?tab=groups`,
+              href: `${schoolStudentsHref}?tab=groups`,
             },
             {
               value: 'links',
               label: '邀请链接',
               count: (data.schoolTokens || []).length,
               icon: LinkIcon,
-              href: `/admin/userbind/schools/${data.school._id}?tab=links`,
+              href: `${schoolStudentsHref}?tab=links`,
             },
           ]}
           value={activeTab}
@@ -1019,10 +1023,10 @@ export function AdminUserbindSchoolDetailPage() {
             <RosterImporter
               title="导入学生到本校"
               description="批量导入会先建档；搜索导入会从已有 OJ 用户中选择，并在学号姓名精确匹配后直接绑定。"
-              action={`/admin/userbind/schools/${data.school._id}`}
+              action={schoolStudentsHref}
               hiddenFields={{ operation: 'importText' }}
               enableSearch
-              searchUrl={`/admin/userbind/schools/${data.school._id}`}
+              searchUrl={schoolStudentsHref}
               searchHiddenFields={{ tab: 'import' }}
               searchParamName="importQ"
               searchResults={data.importSearchResults || []}
@@ -1071,7 +1075,7 @@ export function AdminUserbindSchoolDetailPage() {
             ) : (
               <div className="space-y-2">
                 {data.schoolTokens.map((t) => {
-                  const url = `${origin}/bind/${t._id}`;
+                  const url = `${origin}${domainPath(`/bind/${t._id}`)}`;
                   return (
                     <div key={t._id} className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface-sunken p-3 text-xs">
                       <code className="min-w-0 flex-1 break-all font-mono">{url}</code>
@@ -1095,7 +1099,7 @@ export function AdminUserbindSchoolDetailPage() {
                           '永久'
                         )}
                       </span>
-                      <form method="post" action="/admin/userbind/tokens" className="inline-block">
+                      <form method="post" action={domainPath('/admin/userbind/tokens')} className="inline-block">
                         <input type="hidden" name="operation" value="revoke" />
                         <input type="hidden" name="tokenId" value={t._id} />
                         <Button type="submit" variant="danger-soft" size="sm">
@@ -1116,7 +1120,7 @@ export function AdminUserbindSchoolDetailPage() {
           open
           onClose={() => setRenameSchoolOpen(false)}
           title="重命名学校"
-          action="/admin/userbind/schools"
+          action={domainPath('/admin/userbind/schools')}
           hidden={{ schoolId: data.school._id }}
           currentName={data.school.name}
           fieldLabel="学校名称"
@@ -1233,25 +1237,25 @@ export function AdminUserbindGroupsPage() {
                     <TableCell>
                       {isReadonly ? (
                         <TableActions>
-                          <TableAction href={`/admin/userbind/groups/${g._id}`}>查看</TableAction>
-                          <TableAction formAction="/admin/userbind/groups" icon={Copy} hidden={{ operation: 'copyToLocal', groupId: g._id }}>
+                          <TableAction href={domainPath(`/admin/userbind/groups/${g._id}`)}>查看</TableAction>
+                          <TableAction formAction={domainPath('/admin/userbind/groups')} icon={Copy} hidden={{ operation: 'copyToLocal', groupId: g._id }}>
                             复制为本地组
                           </TableAction>
                         </TableActions>
                       ) : (
                         <TableActions>
-                          <TableAction href={`/admin/userbind/groups/${g._id}`}>查看</TableAction>
+                          <TableAction href={domainPath(`/admin/userbind/groups/${g._id}`)}>查看</TableAction>
                           <TableAction onClick={() => setRenameGroup(g)} icon={Pencil}>
                             重命名
                           </TableAction>
                           {g.archivedAt ? (
                             <>
-                              <TableAction formAction="/admin/userbind/groups" hidden={{ operation: 'unarchive', groupId: g._id }}>
+                              <TableAction formAction={domainPath('/admin/userbind/groups')} hidden={{ operation: 'unarchive', groupId: g._id }}>
                                 恢复
                               </TableAction>
                               <TableAction
                                 variant="destructive"
-                                formAction="/admin/userbind/groups"
+                                formAction={domainPath('/admin/userbind/groups')}
                                 hidden={{ operation: 'delete', groupId: g._id }}
                                 confirm={`确认永久删除用户组「${g.name}」？该操作无法恢复。要求：组内无成员且未被任务/课程引用。`}
                               >
@@ -1260,7 +1264,7 @@ export function AdminUserbindGroupsPage() {
                             </>
                           ) : (
                             <TableAction
-                              formAction="/admin/userbind/groups"
+                              formAction={domainPath('/admin/userbind/groups')}
                               hidden={{ operation: 'archive', groupId: g._id }}
                               confirm={`归档用户组「${g.name}」？成员关系保留，可随时恢复；归档后不再出现在选择器中。`}
                             >
@@ -1296,7 +1300,7 @@ export function AdminUserbindGroupsPage() {
           open
           onClose={() => setRenameGroup(null)}
           title="重命名用户组"
-          action="/admin/userbind/groups"
+          action={domainPath('/admin/userbind/groups')}
           hidden={{ groupId: renameGroup._id }}
           currentName={renameGroup.name}
           fieldLabel="用户组名称"
@@ -1395,7 +1399,7 @@ export function AdminUserbindGroupDetailPage() {
   const memberPageCount = Math.max(1, Math.ceil(memberTotal / memberLimit));
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const activeTab = data.tab || 'overview';
-  const groupHref = `/admin/userbind/groups/${data.group._id}`;
+  const groupHref = domainPath(`/admin/userbind/groups/${data.group._id}`);
   const isArchived = !!data.group.archivedAt;
   const isReadonly = isReadonlyClassSigninGroup(data.group);
   const sourceMeta = formatClassSigninSourceMeta(data.group.sourceBinding);
@@ -1525,7 +1529,7 @@ export function AdminUserbindGroupDetailPage() {
                 ) : (
                   <div className="space-y-2">
                     {data.groupTokens.map((t) => {
-                      const url = `${origin}/bind/${t._id}`;
+                      const url = `${origin}${domainPath(`/bind/${t._id}`)}`;
                       return (
                         <div key={t._id} className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface-sunken p-3 text-xs">
                           <code className="min-w-0 flex-1 break-all font-mono">{url}</code>
@@ -1549,7 +1553,7 @@ export function AdminUserbindGroupDetailPage() {
                               '永久'
                             )}
                           </span>
-                          <form method="post" action="/admin/userbind/tokens" className="inline-block">
+                          <form method="post" action={domainPath('/admin/userbind/tokens')} className="inline-block">
                             <input type="hidden" name="operation" value="revoke" />
                             <input type="hidden" name="tokenId" value={t._id} />
                             <Button type="submit" variant="danger-soft" size="sm">
@@ -1609,7 +1613,7 @@ export function AdminUserbindGroupDetailPage() {
                                   <UserCheck className="size-3" />
                                   已绑定
                                 </Badge>
-                                <a href={`/user/${m.boundUserId}`} className="font-mono text-xs text-brand-fg hover:underline">
+                                <a href={domainPath(`/user/${m.boundUserId}`)} className="font-mono text-xs text-brand-fg hover:underline">
                                   UID {m.boundUserId}
                                 </a>
                                 {boundUser?.uname && <span className="text-xs text-fg-subtle">{boundUser.uname}</span>}
@@ -1714,7 +1718,7 @@ export function AdminUserbindGroupDetailPage() {
           open
           onClose={() => setRenameGroupOpen(false)}
           title="重命名用户组"
-          action="/admin/userbind/groups"
+          action={domainPath('/admin/userbind/groups')}
           hidden={{ groupId: data.group._id }}
           currentName={data.group.name}
           fieldLabel="用户组名称"
@@ -1757,8 +1761,9 @@ export function AdminUserbindStudentsPage() {
     schoolId: data.filterSchoolId,
     groupId: data.filterGroupId,
   });
-  const paginationBaseUrl = `/admin/userbind/students?${baseParams.toString()}`;
-  const clearHref = '/admin/userbind/students';
+  const studentsPath = domainPath('/admin/userbind/students');
+  const paginationBaseUrl = `${studentsPath}?${baseParams.toString()}`;
+  const clearHref = studentsPath;
   const syncedSchoolSet = new Set(data.syncedSchoolIds || []);
   const syncedSchoolNames = data.schools.filter((s) => syncedSchoolSet.has(s._id)).map((s) => s.name);
   const filterSchoolSynced = Boolean(data.filterSchoolId && syncedSchoolSet.has(data.filterSchoolId));
@@ -1772,7 +1777,7 @@ export function AdminUserbindStudentsPage() {
         </Alert>
       ) : null}
       <StudentFilterBar
-        action="/admin/userbind/students"
+        action={studentsPath}
         values={filterValues}
         clearHref={clearHref}
         schools={data.schools}
@@ -1980,7 +1985,7 @@ export function AdminUserbindStudentsImportPage() {
         <RosterImporter
           title="名单导入"
           description="提交前可在下方预览每一行的校验状态。"
-          action="/admin/userbind/students/import"
+          action={domainPath('/admin/userbind/students/import')}
           hiddenFields={target === 'school' ? { targetKind: 'school', schoolId } : { targetKind: 'user_group', groupId }}
           submitLabel="开始导入"
         />
@@ -2024,7 +2029,7 @@ export function AdminUserbindTokensPage() {
     if (nextKind) params.set('kind', nextKind);
     if (nextUnusedOnly) params.set('unusedOnly', '1');
     const query = params.toString();
-    return query ? `/admin/userbind/tokens?${query}` : '/admin/userbind/tokens';
+    return domainPath(query ? `/admin/userbind/tokens?${query}` : '/admin/userbind/tokens');
   };
   const tokensBaseUrl = buildTokensHref(data.kind, data.unusedOnly);
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -2064,7 +2069,7 @@ export function AdminUserbindTokensPage() {
             </TableHeader>
             <TableBody>
               {data.tokens.map((t) => {
-                const url = `${origin}/bind/${t._id}`;
+                const url = `${origin}${domainPath(`/bind/${t._id}`)}`;
                 const kindInfo = KIND_LABELS[t.kind] || { label: t.kind, tone: 'neutral' as const };
                 return (
                   <TableRow key={t._id}>
@@ -2173,9 +2178,10 @@ export function AdminUserbindRequestsPage() {
     throw new RangeError(`绑定申请的 total 无效: ${String(data.total)}`);
   }
   const pageCount = Math.max(1, Math.ceil(data.total / pageSize));
+  const requestsPath = domainPath('/admin/userbind/requests');
   const requestsBaseUrl = data.status
-    ? `/admin/userbind/requests?status=${encodeURIComponent(data.status)}`
-    : '/admin/userbind/requests';
+    ? `${requestsPath}?status=${encodeURIComponent(data.status)}`
+    : requestsPath;
   return (
     <ModuleWorkspace {...USERBIND_WORKSPACE_PROPS} title="绑定申请" description={`共 ${data.total} 条`}>
       <Card>
@@ -2185,10 +2191,10 @@ export function AdminUserbindRequestsPage() {
               size="md"
               value={data.status || 'all'}
               items={[
-                { value: 'all', label: '全部', href: '/admin/userbind/requests' },
-                { value: 'pending', label: '待审核', href: '/admin/userbind/requests?status=pending' },
-                { value: 'approved', label: '已通过', href: '/admin/userbind/requests?status=approved' },
-                { value: 'rejected', label: '已拒绝', href: '/admin/userbind/requests?status=rejected' },
+                { value: 'all', label: '全部', href: requestsPath },
+                { value: 'pending', label: '待审核', href: `${requestsPath}?status=pending` },
+                { value: 'approved', label: '已通过', href: `${requestsPath}?status=approved` },
+                { value: 'rejected', label: '已拒绝', href: `${requestsPath}?status=rejected` },
               ]}
             />
           </div>
@@ -2222,7 +2228,7 @@ export function AdminUserbindRequestsPage() {
                         <p className="max-w-xs text-xs text-warning-fg">
                           花名册中该学号的姓名是「{r.approvalIssue.rosterRealName}」，与申请姓名不一致。请先
                           <a
-                            href={`/admin/userbind/students?q=${encodeURIComponent(r.studentIdInput)}&schoolId=${r.schoolId}`}
+                            href={domainPath(`/admin/userbind/students?q=${encodeURIComponent(r.studentIdInput)}&schoolId=${r.schoolId}`)}
                             className="underline"
                           >
                             编辑学生记录
@@ -2234,7 +2240,7 @@ export function AdminUserbindRequestsPage() {
                         <p className="max-w-xs text-xs text-warning-fg">
                           该学号已绑定账号 UID {r.approvalIssue.boundUserId}。请先到
                           <a
-                            href={`/admin/userbind/students?q=${encodeURIComponent(r.studentIdInput)}&schoolId=${r.schoolId}`}
+                            href={domainPath(`/admin/userbind/students?q=${encodeURIComponent(r.studentIdInput)}&schoolId=${r.schoolId}`)}
                             className="underline"
                           >
                             学生记录
@@ -2405,7 +2411,7 @@ export function UserBindPage() {
       {data.hasPending ? (
         <Alert tone="warning" title="你已有待审核的申请">
           {data.signing ? '已有申请不代表已绑定，仍需按本次花名册核对身份。' : <>请耐心等待管理员审核。你可以前往「
-          <a href="/userbind/applications" className="text-fg underline">
+          <a href={domainPath('/userbind/applications')} className="text-fg underline">
             我的申请
           </a>
           」查看进度。若学号姓名已在花名册中，提交仍会立即绑定。</>}
@@ -2435,7 +2441,7 @@ export function UserBindPage() {
             </FormField>
           </FormRow>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {!data.signing ? <a href="/userbind/applications" className="text-xs text-fg-subtle hover:underline">
+            {!data.signing ? <a href={domainPath('/userbind/applications')} className="text-xs text-fg-subtle hover:underline">
               查看我的申请记录 →
             </a> : null}
             <Button type="submit" variant="primary">{data.signing ? '绑定并继续签署' : '绑定'}</Button>
@@ -2477,7 +2483,7 @@ export function UserBindApplicationsPage() {
         description="所有绑定申请的状态、审核结果和驳回理由都在这里。"
         actions={data.alreadyBound ? undefined : (
           <Button asChild variant="primary" size="sm">
-            <a href="/userbind">提交新申请</a>
+            <a href={domainPath('/userbind')}>提交新申请</a>
           </Button>
         )}
       />
@@ -2494,7 +2500,7 @@ export function UserBindApplicationsPage() {
           title="你还没有提交过任何绑定申请。"
           action={data.alreadyBound ? undefined : (
             <Button asChild variant="secondary">
-              <a href="/userbind">现在去申请</a>
+              <a href={domainPath('/userbind')}>现在去申请</a>
             </Button>
           )}
         />
@@ -2556,7 +2562,8 @@ export function UserBindApplicationsPage() {
  * /bind/:token — 3-kind landing page.
  */
 export function UserBindLandingPage() {
-  const data = useBootstrap().page.data as {
+  const bs = useBootstrap();
+  const data = bs.page.data as {
     token: string;
     signedIn: boolean;
     kind: 'student' | 'school' | 'user_group' | null;
@@ -2569,6 +2576,8 @@ export function UserBindLandingPage() {
     inviter?: { uid: number; uname: string } | null;
     tokenInfo?: { createdAt: string; expiresAt: string | null; used?: boolean };
   };
+  const loginBase = domainPath(bs.urls?.login || '/login');
+  const loginRedirectHref = `${loginBase}${loginBase.includes('?') ? '&' : '?'}redirect=${encodeURIComponent(domainPath(`/bind/${data.token}`))}`;
 
   if (data.error) {
     return (
@@ -2638,7 +2647,7 @@ export function UserBindLandingPage() {
               </form>
             ) : (
               <Button asChild variant="primary" className="w-full">
-                <a href={`/login?redirect=${encodeURIComponent(`/bind/${data.token}`)}`}>登录后绑定</a>
+                <a href={loginRedirectHref}>登录后绑定</a>
               </Button>
             )}
           </div>
@@ -2680,7 +2689,7 @@ export function UserBindLandingPage() {
               </form>
             ) : (
               <Button asChild variant="primary" className="w-full">
-                <a href={`/login?redirect=${encodeURIComponent(`/bind/${data.token}`)}`}>登录后继续</a>
+                <a href={loginRedirectHref}>登录后继续</a>
               </Button>
             )}
           </FormSection>
@@ -2729,7 +2738,7 @@ export function UserBindSuccessPage() {
         </div>
       </Alert>
       <Button asChild variant="primary" className="w-full">
-        <a href="/">前往首页</a>
+        <a href={domainPath('/')}>前往首页</a>
       </Button>
     </Page>
   );

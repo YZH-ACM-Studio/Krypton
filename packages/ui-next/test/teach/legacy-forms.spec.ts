@@ -708,6 +708,22 @@ describe('contest snapshot parser', () => {
     const missing = editPayload(4);
     delete missing.inviteCode;
     expect(thrownMessage(() => parseContestSnapshot(missing))).toBe('teach_payload_invalid:inviteCode');
+  });
+
+  it('decouples omitted networkLockdownMode from lockdownMode and parses global whitelist + linked ExamEvents', () => {
+    const raw = editPayload(4, { lockdownMode: true, networkLockdownMode: undefined });
+    delete (raw.tdoc as Record<string, unknown>).networkLockdownMode;
+    raw.vigilGlobalProcessWhitelist = ['Code.exe', 'helper.exe'];
+    raw.vigilLinkedExamEvents = [{ id: '66b800000000000000000101', title: '春季机考' }];
+    const parsed = parseContestSnapshot(raw);
+    expect(parsed.networkLockdownModePresent).toBe(false);
+    expect(parsed.state.vigil.lockdownMode).toBe(true);
+    expect(parsed.state.vigil.networkLockdownMode).toBe(false);
+    expect(parsed.extras.globalProcessWhitelist).toEqual(['Code.exe', 'helper.exe']);
+    expect(parsed.extras.linkedExamEvents).toEqual([{ id: '66b800000000000000000101', title: '春季机考' }]);
+    const minimal = parseContestSnapshot(editPayload(4));
+    expect(minimal.extras.globalProcessWhitelist).toEqual([]);
+    expect(minimal.extras.linkedExamEvents).toEqual([]);
     expect(thrownMessage(() => parseContestSnapshot(editPayload(4, {}, 12)))).toBe('teach_payload_invalid:inviteCode');
     const blank = parseContestSnapshot(editPayload(4, {}, ''));
     expect(blank.state.code).toBe('');

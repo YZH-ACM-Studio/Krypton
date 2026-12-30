@@ -922,4 +922,82 @@ describe('w3-05 authoring capability guards & metadataOnly workflows', () => {
     expect(postBodies[1]!.get('operation')).toBe('save_structured_cases');
     expect(postBodies[1]!.get('expectedStructureRevision')).toBe('5');
   });
+
+  it('preserves /d/:domainId/ prefix on back links and fallback archive action in subjective and objective editors (T02-C-02 / T02-D-03 / T03B-03)', () => {
+    window.history.replaceState(null, '', '/d/cs2026/problem/create/subjective');
+    const createSubj = render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_create_subjective',
+            pdoc: {},
+            structuredConfig: { main: {} },
+            knowledgeMindmapOptions: [],
+          })}
+        >
+          <SubjectiveProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    expect(screen.getByRole('link', { name: '返回' })).toHaveAttribute('href', '/d/cs2026/problem/create');
+    createSubj.unmount();
+
+    window.history.replaceState(null, '', '/d/cs2026/problem/create/single');
+    const createObj = render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_create_single',
+            pdoc: {},
+            structuredConfig: { main: { options: ['A', 'B'], answerIndex: 0 } },
+            knowledgeMindmapOptions: [],
+          })}
+        >
+          <SingleProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    expect(screen.getByRole('link', { name: '返回' })).toHaveAttribute('href', '/d/cs2026/problem/create');
+    createObj.unmount();
+
+    window.history.replaceState(null, '', '/d/cs2026/p/S101/edit');
+    const subjBoot = makeBootstrap({
+      page_name: 'problem_edit_subjective',
+      pdoc: { docId: 501, pid: 'S101', title: '主观题', content: '题面', difficulty: 1, hidden: true, structureRevision: 2 },
+      structuredConfig: { main: {} },
+      knowledgeMindmapOptions: [],
+      problemAuthoringCapabilities: { canEditContent: true, canEditDraftMetadata: true, canEditTags: true, canPublish: true, canArchive: true },
+    });
+    subjBoot.urls.problems = '';
+    const editSubj = render(
+      <ToastProvider>
+        <BootstrapProvider bootstrap={subjBoot}>
+          <SubjectiveProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    expect(screen.getByRole('link', { name: '返回' })).toHaveAttribute('href', '/d/cs2026/p/S101');
+    expect(document.querySelector('form[action="/d/cs2026/p"]')).not.toBeNull();
+    editSubj.unmount();
+
+    window.history.replaceState(null, '', '/d/cs2026/p/B101/edit');
+    const objBoot = makeBootstrap({
+      page_name: 'problem_edit_single',
+      pdoc: { docId: 502, pid: 'B101', title: '单选题', content: '题面', difficulty: 1, hidden: true, structureRevision: 2 },
+      structuredConfig: { main: { options: ['A', 'B'], answerIndex: 0 } },
+      knowledgeMindmapOptions: [],
+      problemAuthoringCapabilities: { canEditContent: true, canEditDraftMetadata: true, canEditTags: true, canPublish: true, canArchive: true },
+    });
+    objBoot.urls.problems = '';
+    const editObj = render(
+      <ToastProvider>
+        <BootstrapProvider bootstrap={objBoot}>
+          <SingleProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    expect(screen.getByRole('link', { name: '返回' })).toHaveAttribute('href', '/d/cs2026/p/B101');
+    expect(document.querySelector('form[action="/d/cs2026/p"]')).not.toBeNull();
+    editObj.unmount();
+  });
 });

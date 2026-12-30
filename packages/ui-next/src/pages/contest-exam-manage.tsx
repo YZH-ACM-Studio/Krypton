@@ -31,6 +31,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { examContestId, isExamRule, readContestId } from '@/lib/contest-exam-display';
+import { domainPath } from '@/lib/domain-path';
 import { replaceRouteTokens } from '@/lib/format';
 import { isSystemAdmin } from '@/lib/perms';
 import { ContestExamScoreBatch, readLegacyScoreVersion, type ExamScorePdictRow } from './contest-exam-score-batch';
@@ -157,13 +158,13 @@ function examManagementItems(tdoc: ExamManageTdoc, contestUrl: string, canGradeS
     {
       key: 'grading',
       label: '主观题阅卷',
-      href: `/manage/grading/${encodeURIComponent(tid)}`,
+      href: domainPath(`/manage/grading/${encodeURIComponent(tid)}`),
       icon: ClipboardCheck,
       show: canGradeSubjective,
     },
     { key: 'print', label: '打印服务', href: `${contestUrl}/print`, icon: Printer, show: !!tdoc.allowPrint },
     { key: 'scoreboard', label: '排行榜', href: `${contestUrl}/scoreboard`, icon: Trophy },
-    { key: 'records', label: '全部提交', href: `/record?tid=${encodeURIComponent(tid)}`, icon: Send },
+    { key: 'records', label: '全部提交', href: domainPath(`/record?tid=${encodeURIComponent(tid)}`), icon: Send },
     { key: 'code', label: '导出代码', href: `${contestUrl}/code`, icon: Download },
   ];
   return items.filter((item) => item.show !== false);
@@ -307,7 +308,7 @@ export function ExamContestManagePage({ seat }: { seat?: ReactNode }) {
             机房座位、卷面分值和考生材料。排行、全部提交和代码从侧栏进入。
           </p>
           {seat}
-          {tdoc.configured ? <Button asChild variant="secondary"><a href={teachComposePath('exam', examContestId(tdoc))}>编辑试卷与配分</a></Button>
+          {tdoc.configured ? <Button asChild variant="secondary"><a href={domainPath(teachComposePath('exam', examContestId(tdoc)))}>编辑试卷与配分</a></Button>
             : <ContestExamScoreBatch pids={tdoc.pids} pdict={data.pdict} scores={tdoc.score} legacyPaperVersion={data.legacyPaperVersion} />}
           <div className="space-y-3">
             <div>

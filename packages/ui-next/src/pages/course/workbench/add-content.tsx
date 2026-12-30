@@ -38,6 +38,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { toast } from '@/components/ui/toast';
+import { domainPath } from '@/lib/domain-path';
 import type { ChapterDraft, CourseAuthorVideo, SectionDraft } from '../types';
 import { CourseVideoEditor } from '../video-editor';
 import { getJson } from '../../teach/api';
@@ -774,7 +775,7 @@ function newSetHref(type: 'practice' | 'homework', courseId: string, chapterId: 
     fromCourse: courseId,
     chapter: String(chapterId),
   });
-  return `/teach/new?${params.toString()}`;
+  return domainPath(`/teach/new?${params.toString()}`);
 }
 
 function collectHref(courseId: string, chapterId: number): string {
@@ -782,7 +783,7 @@ function collectHref(courseId: string, chapterId: number): string {
     fromCourse: courseId,
     chapter: String(chapterId),
   });
-  return `/admin/collect/create?${params.toString()}`;
+  return domainPath(`/admin/collect/create?${params.toString()}`);
 }
 
 function onMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {

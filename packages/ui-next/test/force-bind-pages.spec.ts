@@ -56,7 +56,7 @@ describe('force-bind homepage banner contracts', () => {
     expect(defaultShell).to.include('bindRequired');
     expect(defaultShell).to.match(/templateName\s*===\s*'main\.html'/);
     expect(defaultShell).to.include('/userbind');
-    expect(defaultShell).to.match(/href=["']\/userbind["']/);
+    expect(defaultShell).to.match(/href=\{domainPath\(['"]\/userbind['"]\)\}/);
     expect(defaultShell).to.include('去绑定');
     expect(defaultShell).to.include('请先绑定学生身份');
     expect(defaultShell).to.include('请先绑定学生身份，才能使用题目、比赛和作业。');

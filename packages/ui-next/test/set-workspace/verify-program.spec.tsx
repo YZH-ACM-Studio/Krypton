@@ -403,6 +403,7 @@ describe('program verify in the workspace', () => {
   });
 
   afterEach(() => {
+    window.history.replaceState(null, '', '/');
     delete window.__KRYPTON_BOOTSTRAP__;
     vi.useRealTimers();
   });
@@ -997,6 +998,7 @@ describe('student program submit stays unchanged', () => {
   });
 
   afterEach(() => {
+    window.history.replaceState(null, '', '/');
     delete window.__KRYPTON_BOOTSTRAP__;
     vi.useRealTimers();
   });
@@ -1064,5 +1066,22 @@ describe('student program submit stays unchanged', () => {
     expect(posted.body.examShell).toBe(true);
     expect(posted.body.code).toBe(CODE);
     expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it('preserves /d/:domainId/ prefix in VerifyAttemptList detail links under a path domain (T09-4-B1 / T09-A-03)', async () => {
+    window.history.replaceState(null, '', `/d/cs2026/homework/${TID}?preview=1`);
+    const current = item(PID);
+    seedCode(PID);
+    seedLang(PID);
+    transport.postForm.mockResolvedValue({ rid: RID });
+    transport.getJson.mockImplementation((path: string) => {
+      if (path === `/record/${RID}`) return Promise.resolve(recordBody(1, SCORE));
+      return Promise.resolve({ rdocs: [] });
+    });
+
+    mount(homeworkVerify(current), current, programmingProblems());
+    fireEvent.click(verifyButton());
+
+    await waitFor(() => expect(detailHrefs()).toContain(`/d/cs2026/record/${RID}`));
   });
 });

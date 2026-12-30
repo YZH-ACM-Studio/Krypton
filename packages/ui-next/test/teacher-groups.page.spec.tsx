@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap.tsx';
@@ -415,5 +415,69 @@ describe('teacher user group entry points', () => {
     );
     expect(await screen.findByRole('button', { name: '删除用户组' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '创建用户组' })).not.toBeInTheDocument();
+  });
+
+  it('preserves /d/:domainId/ across list, readonly synced, and detail teacher group forms and links', () => {
+    try {
+      window.history.replaceState(null, '', '/d/lab/user-groups');
+      renderList({
+        noScopeMessage: null,
+        schools: [{ _id: 'school-1', name: '民航大学' }],
+        groups: [
+          {
+            _id: 'group-1',
+            name: '计网1班',
+            schoolId: 'school-1',
+            schoolName: '民航大学',
+            archived: false,
+            memberCount: 4,
+            canToggleSync: true,
+            syncToClassSignin: false,
+          },
+          {
+            _id: 'group-ro',
+            name: '签到同步班',
+            schoolId: 'school-1',
+            schoolName: '民航大学',
+            archived: false,
+            memberCount: 2,
+            origin: 'classsignin',
+            readonly: true,
+          },
+        ],
+      });
+      expect(screen.getByRole('button', { name: '创建用户组' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups');
+      expect(screen.getByRole('button', { name: '保存同步' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups');
+      expect(screen.getByRole('button', { name: '复制为本地组' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups');
+      expect(screen.getByRole('link', { name: '计网1班' })).toHaveAttribute('href', '/d/lab/user-groups/group-1');
+      expect(screen.getByRole('link', { name: '签到同步班' })).toHaveAttribute('href', '/d/lab/user-groups/group-ro');
+
+      cleanup();
+      window.history.replaceState(null, '', '/d/lab/user-groups/group-1');
+      renderDetail(detailPayload());
+      expect(screen.getByRole('link', { name: '返回我的用户组' })).toHaveAttribute('href', '/d/lab/user-groups');
+      expect(screen.getByRole('button', { name: '保存名称' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups/group-1');
+      expect(screen.getByRole('button', { name: '搜索' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups/group-1');
+      expect(screen.getByRole('button', { name: '导入' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups/group-1');
+
+      cleanup();
+      window.history.replaceState(null, '', '/d/lab/user-groups/group-ro');
+      renderDetail(detailPayload({
+        group: {
+          _id: 'group-ro',
+          name: '签到同步班',
+          schoolId: 'school-1',
+          schoolName: '民航大学',
+          archived: false,
+          origin: 'classsignin',
+          readonly: true,
+        } as DetailGroup,
+      }));
+      expect(screen.getByRole('link', { name: '返回我的用户组' })).toHaveAttribute('href', '/d/lab/user-groups');
+      expect(screen.getByRole('button', { name: '复制为本地组' }).closest('form')?.getAttribute('action')).toBe('/d/lab/user-groups/group-ro');
+    } finally {
+      cleanup();
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

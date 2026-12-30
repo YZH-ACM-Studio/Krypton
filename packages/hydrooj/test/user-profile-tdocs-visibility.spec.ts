@@ -86,6 +86,10 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
         20: [groupB],
         21: [groupA],
     };
+    const problemSetId = new ObjectId('66c100000000000000000099');
+    let targetTimeZone: unknown = 'Asia/Shanghai';
+    let problemSetsEnabled = false;
+    const aggregatePipelines: any[][] = [];
 
     const userHandlerPath = requireFromTest.resolve('../src/handler/user.ts');
     const homeworkAccessPath = requireFromTest.resolve('../src/model/homework-access.ts');
@@ -182,7 +186,11 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
                     return { __esModule: true, default: { collection: () => ({ find: () => makeCursor([]), findOne: async () => null }) } };
                 }
                 if (resolved === trainingPath) {
-                    return { getMulti: () => makeCursor([]), getListStatus: async () => ({}), getPids: () => [] };
+                    return {
+                        getMulti: () => makeCursor(problemSetsEnabled ? [{ docId: problemSetId, title: 'Set 1', dag: [{ pids: [101] }] }] : []),
+                        getListStatus: async () => ({}),
+                        getPids: () => (problemSetsEnabled ? [101] : []),
+                    };
                 }
                 if (resolved === teachCollabPath) {
                     return { TEACH_COLLAB_DOC_TYPE_CONTEST: 30, listActiveDocIdsForUser: async () => [] };
@@ -201,6 +209,11 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
                         domain: any = { _id: 'system' };
                         args: any = {};
                         request: any = { headers: {}, query: {}, body: {} };
+                        url(name: string, kwargs: Record<string, any> = {}) {
+                            const prefix = this.domain?._id && this.domain._id !== 'system' ? `/d/${this.domain._id}` : '';
+                            if (name === 'training_detail') return `${prefix}/problem-sets/${kwargs.tid}`;
+                            return `${prefix}/${name}`;
+                        }
                     },
                     param: noop,
                     post: noop,
@@ -215,7 +228,7 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
                     deleteUserCache: () => undefined,
                     default: {
                         async getById(_d: string, uid: number) {
-                            return { _id: uid, uname: `u${uid}`, rp: 100, rank: 1, avatar: '' };
+                            return { _id: uid, uname: `u${uid}`, rp: 100, rank: 1, avatar: '', timeZone: targetTimeZone };
                         },
                         async listGroup() {
                             return [];
@@ -230,8 +243,8 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
                     __esModule: true,
                     default: {
                         PROJECTION_LIST: ['docId', 'pid', 'title', 'tag'],
-                        getMultiStatus: () => makeCursor([]),
-                        getListViewableAuthorized: async () => ({}),
+                        getMultiStatus: () => makeCursor(problemSetsEnabled ? [{ docId: 101 }] : []),
+                        getListViewableAuthorized: async () => (problemSetsEnabled ? { 101: { docId: 101, pid: 'P101', title: 'P101', tag: [] } } : {}),
                     },
                 };
             }
@@ -243,10 +256,13 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
                         RECORD_GENERATE: new ObjectId(),
                         RECORD_VERIFY: new ObjectId(),
                         coll: {
-                            aggregate: () => ({
-                                next: async () => ({ nSubmit: 0, nAccept: 0 }),
-                                toArray: async () => [],
-                            }),
+                            aggregate: (pipeline: any[]) => {
+                                aggregatePipelines.push(pipeline);
+                                return {
+                                    next: async () => ({ nSubmit: 0, nAccept: 0 }),
+                                    toArray: async () => [],
+                                };
+                            },
                         },
                     },
                 };
@@ -262,9 +278,9 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
             }
             if (request === '../model/training') {
                 return {
-                    getMulti: () => makeCursor([]),
+                    getMulti: () => makeCursor(problemSetsEnabled ? [{ docId: problemSetId, title: 'Set 1', dag: [{ pids: [101] }] }] : []),
                     getListStatus: async () => ({}),
-                    getPids: () => [],
+                    getPids: () => (problemSetsEnabled ? [101] : []),
                 };
             }
             if (request === '../model/domain') return { __esModule: true, default: { collUser: {}, getMultiUserInDomain: () => makeCursor([]) } };
@@ -272,8 +288,16 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
             if (request === '../model/oplog') return { log: async () => undefined };
             if (request === '../model/schedule') return { __esModule: true, default: {} };
             if (request === '../model/contextual-completion') return { contextualCompletionService: {} };
-            if (request === '../model/practice-integrity') return { practiceIntegrityService: {} };
-            if (request === '../model/problem-set-access') return { problemSetAccessService: {} };
+            if (request === '../model/practice-integrity') {
+                return { practiceIntegrityService: { listLatestPublished: async () => [] } };
+            }
+            if (request === '../model/problem-set-access') {
+                return {
+                    problemSetAccessService: {
+                        evaluateMany: async () => new Map([[String(problemSetId), { discoverable: true }]]),
+                    },
+                };
+            }
             if (request === '../model/virtual-account') {
                 return {
                     isReservedVirtualAccountEmail: () => false,
@@ -366,5 +390,43 @@ describe('UserDetailHandler.get attended tdocs visibility (#25:T08-A4 & #59:T08-
 
         const adminTitles = await fetchTdocTitles(makeViewer(1, [], [PRIV.PRIV_EDIT_SYSTEM]));
         expect(adminTitles).to.have.members(['公开比赛', '隐藏机考', '未发布草稿测验', 'A班专享比赛', 'A班私密作业']);
+    });
+
+    it('passes user timeZone (with Asia/Shanghai fallback) to heatmap $dateToString aggregation and builds domain-prefixed training href (#48:T01-C-05, #83:T01A-10, #25:T08-A6)', async () => {
+        const readProfile = async (domainId: string, tz: unknown, withSets = false) => {
+            aggregatePipelines.length = 0;
+            targetTimeZone = tz;
+            problemSetsEnabled = withSets;
+            const h = new UserDetailHandlerCtor();
+            h.user = makeViewer(1, [PERM.PERM_VIEW_PROBLEM, PERM.PERM_VIEW_TRAINING], [PRIV.PRIV_EDIT_SYSTEM]);
+            h.domain = { _id: domainId };
+            h.args = { domainId };
+            h.response = {};
+            h.UiContext = {};
+            await h.get(domainId, 50);
+            const heatmapPipeline = aggregatePipelines.find((p) => p.some((stage) => stage.$group?._id?.$dateToString));
+            return {
+                timezone: heatmapPipeline?.find((stage) => stage.$group)?.$group?._id?.$dateToString?.timezone,
+                completions: h.response.body.problemSetCompletions as Array<{ href: string }>,
+            };
+        };
+
+        try {
+            const defaultTz = await readProfile('system', 'Asia/Shanghai');
+            expect(defaultTz.timezone).to.equal('Asia/Shanghai');
+
+            const customTz = await readProfile('system', 'America/New_York');
+            expect(customTz.timezone).to.equal('America/New_York');
+
+            const invalidTz = await readProfile('system', 'Invalid/Zone');
+            expect(invalidTz.timezone).to.equal('Asia/Shanghai');
+
+            const domainProfile = await readProfile('schoolA', 'Asia/Shanghai', true);
+            expect(domainProfile.completions).to.have.lengthOf(1);
+            expect(domainProfile.completions[0].href).to.equal(`/d/schoolA/problem-sets/${problemSetId.toHexString()}`);
+        } finally {
+            targetTimeZone = 'Asia/Shanghai';
+            problemSetsEnabled = false;
+        }
     });
 });

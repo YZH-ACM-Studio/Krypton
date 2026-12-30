@@ -438,4 +438,34 @@ describe('user account messages', () => {
     expect(screen.queryByRole('button', { name: '返回' })).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/输入消息/)).not.toBeInTheDocument();
   });
+
+  it('prefixes /home/messages requests and profile links with /d/:domainId on path domains (#25:T08-A6)', async () => {
+    const fetchUrls: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      fetchUrls.push(String(url));
+      if (init?.method === 'POST' && typeof init.body === 'string') {
+        return Response.json({ updated: 1, unreadMsg: 0 });
+      }
+      if (init?.method === 'POST' && init.body instanceof FormData) {
+        const op = init.body.get('operation');
+        if (op === 'send') {
+          return Response.json({ mdoc: { _id: '66a72f000000000000000009', from: 2, to: [4], content: 'hello' } });
+        }
+        return Response.json({ messageId: String(init.body.get('messageId') || '') });
+      }
+      return Response.json({ messages: twoConversations() });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState({}, '', '/d/schoolA/home/messages?target=4');
+
+    renderPanel(twoConversations());
+    await waitFor(() => expect(fetchUrls).toContain('/d/schoolA/home/messages'));
+    expect(screen.getByRole('link', { name: /资料/ })).toHaveAttribute('href', '/d/schoolA/user/4');
+
+    const input = screen.getByPlaceholderText(/输入消息/);
+    fireEvent.change(input, { target: { value: 'hello' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(fetchUrls.filter((u) => u === '/d/schoolA/home/messages').length).toBeGreaterThanOrEqual(3));
+    expect(fetchUrls.every((u) => u.startsWith('/d/schoolA/'))).toBe(true);
+  });
 });

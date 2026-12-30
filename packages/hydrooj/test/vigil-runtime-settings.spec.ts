@@ -3,7 +3,7 @@ import { it } from 'node:test';
 import { MongoClient, ObjectId } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { parseVigilTask, resolveVigilLayers, validateVigilLayer, type VigilLayer } from '@hydrooj/common';
-import { PermissionError, ValidationError } from '../src/error';
+import { localizedErrorText, PermissionError, ValidationError } from '../src/error';
 import { ReadinessRepository, assertVigilMediaChange } from '../src/model/exam-readiness-store';
 import { preflightSources, preflightSteps, RuntimeRepository, type RuntimeSnapshot, type RuntimeCall } from '../src/model/vigil-runtime-settings';
 
@@ -857,5 +857,103 @@ it('enforces assignedRooms, listedTargets, active client sessions and active cla
         delete require.cache[handlerPath];
         await client.close();
         await mongo.stop();
+    }
+});
+
+it('maps 409 verification_pending to distinct rollout guidance from target_changed (#53/#69)', async () => {
+    const Module = require('node:module') as {
+        _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
+    };
+    const handlerPath = require.resolve('../src/handler/vigil-runtime-settings.ts');
+    const originalLoad = Module._load;
+    const eventId = new ObjectId();
+
+    class FakeVigilHttpError extends Error {
+        constructor(
+            readonly status: number,
+            readonly detailReason: string,
+            readonly detail = detailReason,
+        ) {
+            super(`Vigil HTTP ${status}: ${detailReason}`);
+        }
+    }
+
+    let nextError: FakeVigilHttpError | null = null;
+    class StubHandler {
+        domain = { _id: 'system' };
+        user = { _id: 4 };
+        request: { params: Record<string, string>; body: Record<string, unknown> } = { params: {}, body: {} };
+        response: { body: unknown } = { body: undefined };
+    }
+
+    Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+        if (parent?.filename === handlerPath) {
+            if (request === 'hydrooj') {
+                return {
+                    Context: class {},
+                    Handler: StubHandler,
+                    OplogModel: { log: async () => undefined },
+                    PermissionError,
+                    ValidationError,
+                    requireServiceToken: () => undefined,
+                    UserModel: { getById: async () => ({ _id: 4, isVirtual: false, hasPriv: () => true }) },
+                    localizedErrorText: (strings: TemplateStringsArray, ...values: unknown[]) =>
+                        String.raw({ raw: strings }, ...values),
+                };
+            }
+            if (request === '../service/db') return { __esModule: true, default: { collection: () => ({}) } };
+            if (request === '../model/vigil-runtime-settings') {
+                return {
+                    RuntimeRepository: class {
+                        async read() { return {}; }
+
+                        async run() {
+                            if (nextError) throw nextError;
+                            return {};
+                        }
+
+                        async authorize() { return {}; }
+
+                        async promote() { return {}; }
+
+                        async indexes() { return undefined; }
+                    },
+                };
+            }
+            if (request === '../service/vigil-bridge') {
+                return { VigilHttpError: FakeVigilHttpError, runtimeOnVigil: async () => ({}) };
+            }
+            if (request === '../error') {
+                return { ValidationError, localizedErrorText };
+            }
+            if (request.startsWith('../') || request.startsWith('./')) return {};
+        }
+        return originalLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+        delete require.cache[handlerPath];
+        const { VigilRuntimeHandler } = require(handlerPath) as typeof import('../src/handler/vigil-runtime-settings');
+        const handler = new VigilRuntimeHandler(undefined as never, undefined as never);
+        (handler as unknown as { request: { params: Record<string, string>; body: Record<string, unknown> } }).request = {
+            params: { eventId: eventId.toHexString() },
+            body: { action: 'resume', operationId: 'op-1', revision: 3 },
+        };
+
+        nextError = new FakeVigilHttpError(409, 'verification_pending');
+        const pendingErr = await (handler.post() as Promise<unknown>).then(() => null, (e: unknown) => e);
+        assert.ok(pendingErr instanceof ValidationError);
+        const pendingText = String((pendingErr as { params?: unknown[] }).params?.[2] ?? pendingErr.message);
+        assert.match(pendingText, /结束后续批次/);
+        assert.doesNotMatch(pendingText, /设备、授权或任务状态已变化/);
+
+        nextError = new FakeVigilHttpError(409, 'target_changed');
+        const targetErr = await (handler.post() as Promise<unknown>).then(() => null, (e: unknown) => e);
+        assert.ok(targetErr instanceof ValidationError);
+        const targetText = String((targetErr as { params?: unknown[] }).params?.[2] ?? targetErr.message);
+        assert.match(targetText, /设备、授权或任务状态已变化/);
+    } finally {
+        Module._load = originalLoad;
+        delete require.cache[handlerPath];
     }
 });

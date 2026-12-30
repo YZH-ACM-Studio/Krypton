@@ -5,6 +5,10 @@ import { useVigilSocket, type SnapshotMsg, type VigilEventMessage } from '../src
 import { invalidateVigilTokenCache } from '../src/lib/vigil-api.ts';
 import { toast } from '../src/components/ui/toast.tsx';
 
+vi.mock('@/lib/bootstrap', () => ({
+  useBootstrap: () => ({ user: { id: 7, name: '王老师' } }),
+}));
+
 const TOKEN_ENDPOINT = '/api/admin/vigil/dashboard-token';
 
 function tokenBody() {
@@ -362,7 +366,12 @@ describe('useProctorCommands', () => {
     expect(outcome).toEqual({ pushed: 1, result: receipt });
     const call = fetchSpy.mock.calls.find(([url]) => String(url) === COMMANDS_URL)!;
     expect(JSON.parse(String(call[1]?.body))).toEqual({
-      contestId: 'c1', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'lock_screen',
+      contestId: 'c1',
+      targetMachineId: 'm1',
+      expectedSessionId: 's1',
+      bindingEpoch: 2,
+      command: 'lock_screen',
+      actor: { uid: 7, displayName: '王老师' },
     });
     expect(success).toHaveBeenCalledWith('锁屏已完成', expect.anything());
   });
@@ -458,6 +467,7 @@ describe('useProctorCommands', () => {
       audienceFilter: 'all',
       command: 'show_message',
       payload: { body: 'hi' },
+      actor: { uid: 7, displayName: '王老师' },
     });
   });
 
@@ -509,16 +519,19 @@ describe('useProctorCommands', () => {
   });
 
   it('rethrows http failures from the command endpoint', async () => {
+    const error = vi.spyOn(toast, 'error');
     stubCommandFetch(() => jsonResponse({ detail: 'forbidden' }, 403));
     const { result } = renderHook(() => useProctorCommands({ contestId: 'c1' }));
 
     let thrown: unknown;
     try {
-      await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'flush_logs' });
+      await result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'capture_screenshot' });
     } catch (e) {
       thrown = e;
     }
     expect((thrown as Error).message).to.contain('403 forbidden');
+    await expect(result.current.sendCommand({ targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'flush_logs' })).rejects.toThrow('403 forbidden');
+    expect(error).toHaveBeenCalledWith('flush_logs失败', expect.anything());
   });
 
   it('refuses an individual send when the selected card has no session identity', async () => {

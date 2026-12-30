@@ -247,3 +247,70 @@ it('caps camera.maxKbps at 1000 for permanent scopes even when view.record is fa
   await user.click(screen.getByRole('option', { name: '平台默认' }));
   expect(screen.getByLabelText('摄像头码率（kbps）')).toHaveAttribute('max', '1000');
 });
+
+it('renders localized status and top-level reason for unsupported preflight seats without leaking raw codes (#80)', async () => {
+  const unsupportedOp = {
+    operationId: 'test',
+    state: 'preflight',
+    revision: 1,
+    machines: [],
+    seats: [{ machineId: 'pc1', state: 'unsupported', reason: 'unsupported_capability:vigil.prepare', items: {} }],
+  };
+  setup({ ...view, preflightId: 'test' });
+  vi.mocked(postJson).mockResolvedValueOnce(unsupportedOp);
+  render(<VigilSettings eventId="exam" />);
+  await screen.findByText('设备不支持此项');
+  expect(screen.getByText(/不支持所需能力/)).toBeInTheDocument();
+  expect(document.body.textContent).not.toContain('unsupported');
+  expect(document.body.textContent).not.toContain('vigil.prepare');
+});
+
+it('translates rollout failure reasons and stages without exposing snake_case in primary text (#90)', async () => {
+  const rolloutOp = {
+    operationId: 'video',
+    state: 'paused',
+    revision: 3,
+    reason: 'dvr_stalled',
+    seats: [],
+    layer: { scope: 'event', values: { jpegQuality: 60 } },
+    machines: [
+      {
+        ...pilot.machines[0],
+        machineId: 'pc1',
+        state: 'failed',
+        reason: 'media_failed:camera',
+        restart: [],
+        stages: { capture: 'rejected', transfer: 'rejected' },
+        recovery: { capture: 'expired' },
+      },
+      {
+        ...pilot.machines[0],
+        machineId: 'pc2',
+        state: 'pending',
+        reason: 'capture_rejected',
+        restart: [],
+        stages: { transfer: 'transfer_rejected' },
+        recovery: { camera: 'machine_update_in_progress' },
+      },
+    ],
+  };
+  setup({ ...view, settingsId: 'video' });
+  vi.mocked(postJson).mockResolvedValueOnce(rolloutOp);
+  render(<VigilSettings eventId="exam" />);
+  expect(await screen.findByText(/录像写入停滞/)).toBeInTheDocument();
+  expect(screen.getByText(/摄像头推流或采样失败/)).toBeInTheDocument();
+  expect(screen.getByText(/截图 · 已拒绝/)).toBeInTheDocument();
+  expect(screen.getByText(/补传 · 已拒绝/)).toBeInTheDocument();
+  expect(screen.getByText(/截图 · 已过期/)).toBeInTheDocument();
+  for (const leaked of [
+    'dvr_stalled',
+    'media_failed:camera',
+    'capture_rejected',
+    'transfer_rejected',
+    'machine_update_in_progress',
+    'rejected',
+    'expired',
+  ]) {
+    expect(document.body.textContent).not.toContain(leaked);
+  }
+});

@@ -21,7 +21,7 @@ export function RedeemPage() {
           {result?.ok ? (
             <Alert tone="success">
               兑换成功{typeof result.title === 'string' && result.title ? `：${result.title}` : '。可以打开对应内容继续学习。'}
-              {typeof result.href === 'string' && /^\/(?:course|problem-sets)\/[A-Za-z0-9]+$/.test(result.href) ? (
+              {typeof result.href === 'string' && /^(?:\/d\/[A-Za-z0-9_-]+)?\/(?:course|problem-sets)\/[A-Za-z0-9]+$/.test(result.href) ? (
                 <>
                   {' '}
                   <a href={result.href} className="font-medium text-brand-fg underline-offset-2 hover:underline">

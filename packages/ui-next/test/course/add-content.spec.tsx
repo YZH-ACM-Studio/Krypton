@@ -852,4 +852,23 @@ describe('course editor practice creation flag', () => {
     expect(choice('作业')).not.toBeNull();
     expect(screen.getByRole('menuitem', { name: /引用已有题目集/ })).toBeInTheDocument();
   });
+
+  it('preserves /d/demo path prefix on AddContentMenu new-set and collect links', async () => {
+    window.history.replaceState(null, '', '/d/demo/course/course-1/edit');
+    try {
+      const user = userEvent.setup();
+      renderCourseEditor(editorPayload({ canCreatePractice: true, canCreateQuiz: true }));
+      await user.click(screen.getByRole('button', { name: '添加内容' }));
+      const practice = choice('练习');
+      const homework = choice('作业');
+      const collect = screen.getByRole('menuitem', { name: /文件收集/ });
+      expect(practice).not.toBeNull();
+      expect(homework).not.toBeNull();
+      expect(destination(practice as HTMLElement)).toBe('/d/demo/teach/new?type=practice&fromCourse=course-1&chapter=1');
+      expect(destination(homework as HTMLElement)).toBe('/d/demo/teach/new?type=homework&fromCourse=course-1&chapter=1');
+      expect(collect.getAttribute('href')).toBe('/d/demo/admin/collect/create?fromCourse=course-1&chapter=1');
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

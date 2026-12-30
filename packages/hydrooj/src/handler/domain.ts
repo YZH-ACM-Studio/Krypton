@@ -385,13 +385,22 @@ class DomainJoinApplicationsHandler extends ManageHandler {
         const r = await domain.getRoles(this.domain);
         const roles = r.map((role) => role._id).sort();
         this.response.body.rolesWithText = roles.filter((i) => i !== 'guest').map((role) => [role, role]);
-        this.response.body.joinSettings = domain.getJoinSettings(this.domain, roles);
+        const joinSettings = domain.getJoinSettings(this.domain, roles);
+        this.response.body.joinSettings = joinSettings;
         this.response.body.expirations = { ...domain.JOIN_EXPIRATION_RANGE };
         if (!this.response.body.joinSettings) {
             delete this.response.body.expirations[domain.JOIN_EXPIRATION_KEEP_CURRENT];
         }
-        this.response.body.url_prefix = (this.domain.host || [])[0] || system.get('server.url');
-        if (!this.response.body.url_prefix.endsWith('/')) this.response.body.url_prefix += '/';
+        const rawPrefix = (this.domain.host || [])[0] || system.get('server.url');
+        const urlPrefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+        this.response.body.url_prefix = urlPrefix;
+        const joinPath = this.domain.host?.length || this.domain._id === 'system'
+            ? 'domain/join'
+            : `d/${encodeURIComponent(this.domain._id)}/domain/join`;
+        const joinCodeQuery = joinSettings?.method === domain.JOIN_METHOD_CODE && joinSettings.code
+            ? `?code=${encodeURIComponent(joinSettings.code)}`
+            : '';
+        this.response.body.joinUrl = `${urlPrefix}${joinPath}${joinCodeQuery}`;
         this.response.template = 'domain_join_applications.html';
     }
 

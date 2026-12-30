@@ -995,6 +995,18 @@ function examModeEntryUrl(handler: Pick<Handler, 'domain' | 'url'>, tid: ObjectI
     return domainId && domainId !== 'system' ? `/d/${encodeURIComponent(domainId)}${suffix}` : suffix;
 }
 
+function examModeDiscussionDetailUrl(handler: Pick<Handler, 'domain' | 'url'>, tid: ObjectId, did: ObjectId): string {
+    try {
+        const resolved = handler.url?.('exam_mode_discussion_detail', { tid, did });
+        if (typeof resolved === 'string' && resolved.includes('/discussion/')) return resolved;
+    } catch {
+        // Test stubs may omit exam_mode_discussion_detail.
+    }
+    const domainId = String(handler.domain?._id || '');
+    const suffix = `/exam-mode/${tid.toHexString()}/discussion/${did.toHexString()}`;
+    return domainId && domainId !== 'system' ? `/d/${encodeURIComponent(domainId)}${suffix}` : suffix;
+}
+
 function getVigilGuardModel(): any {
     return (global as any).Hydro?.model?.vigilguard;
 }
@@ -4024,7 +4036,7 @@ class ExamModeProblemDetailHandler extends ProblemDetailHandler {
         // exam-mode overview which IS wrapped in exam-shell and shows a
         // friendly "等待开始" view.
         if (!isAdminBypass && this.tdoc && contest.isNotStarted(this.tdoc)) {
-            this.response.redirect = `/exam-mode/${tid.toHexString()}`;
+            bounceExamOverview(this, tid);
             return;
         }
         if (!isAdminBypass && !access.previewMode && this.tdoc) {
@@ -4130,7 +4142,7 @@ class ExamModeProblemSubmitHandler extends ProblemSubmitHandler {
         const { tsdoc, isAdminBypass } = access;
         this.tsdoc = tsdoc;
         if (!isAdminBypass && this.tdoc && contest.isNotStarted(this.tdoc)) {
-            this.response.redirect = `/exam-mode/${tid.toHexString()}`;
+            bounceExamOverview(this, tid);
             return;
         }
         if (!isAdminBypass && !access.previewMode && this.tdoc) {
@@ -4405,7 +4417,7 @@ class ExamModeDiscussionCreateHandler extends Handler {
             this.vnode?.hidden ?? false,
         );
         this.response.body = { did };
-        this.response.redirect = `/exam-mode/${tid.toHexString()}/discussion/${did.toHexString()}`;
+        this.response.redirect = examModeDiscussionDetailUrl(this, tid, did);
     }
 }
 

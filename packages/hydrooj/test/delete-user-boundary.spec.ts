@@ -337,8 +337,10 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
         const userHandlerPath = require.resolve('../src/handler/user.ts');
         const originalLoad = Module._load;
         let hasSharedAsset = true;
+        let scheduleRecord: unknown = { _id: new ObjectId('64d000000000000000000001') };
         const scheduleAdds: unknown[] = [];
-        const userSetCalls: unknown[] = [];
+        const scheduleGets: unknown[] = [];
+        const userSetCalls: Array<{ uid: number; patch: unknown; unset?: unknown }> = [];
 
         const noopDecorator = () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor;
         const fakeModel = new Proxy({}, { get: (_t, key) => (key === '__esModule' ? true : key === 'default' ? {} : () => undefined) });
@@ -356,6 +358,10 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
                     return {
                         __esModule: true,
                         default: {
+                            async get(id: unknown) {
+                                scheduleGets.push(id);
+                                return scheduleRecord;
+                            },
                             async add(doc: unknown) {
                                 scheduleAdds.push(doc);
                                 return new ObjectId('64d000000000000000000001');
@@ -367,8 +373,8 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
                     return {
                         __esModule: true,
                         default: {
-                            async setById(uid: number, patch: unknown) {
-                                userSetCalls.push({ uid, patch });
+                            async setById(uid: number, patch: unknown, unset?: unknown) {
+                                userSetCalls.push({ uid, patch, unset });
                             },
                         },
                         deleteUserCache: () => true,
@@ -376,7 +382,11 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
                 }
                 if (request === '../service/server') {
                     return {
-                        Handler: class Handler {},
+                        Handler: class Handler {
+                            url(name: string) {
+                                return name === 'user_delete' ? '/user/delete' : '/';
+                            }
+                        },
                         param: noopDecorator,
                         post: noopDecorator,
                         Query: noopDecorator,
@@ -404,11 +414,11 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
             else delete require.cache[userHandlerPath];
         }
 
-        const makeHandler = () => {
+        const makeHandler = (del?: ObjectId) => {
             const h = new UserDeleteHandler();
             h.user = {
                 _id: 42,
-                del: undefined,
+                del,
                 checkPassword: async () => undefined,
             };
             h.response = {};
@@ -436,6 +446,47 @@ describe('ARCH-004 deleteUser shared-asset boundary & complete cleanup', { concu
         expect((scheduleAdds[0] as any).args).to.deep.equal({ uid: 42 });
         expect(userSetCalls).to.have.lengthOf(1);
         expect(allowed.response.template).to.equal('user_delete_pending.html');
+
+        // 3. Active schedule still exists -> get() & post() preserve pending state without unsetting user.del
+        const activeId = new ObjectId('64d000000000000000000002');
+        scheduleRecord = { _id: activeId };
+        userSetCalls.length = 0;
+        scheduleAdds.length = 0;
+        scheduleGets.length = 0;
+        const activeGet = makeHandler(activeId);
+        await activeGet.get();
+        expect(activeGet.response.template).to.equal('user_delete_pending.html');
+        expect(userSetCalls).to.have.lengthOf(0);
+        const activePost = makeHandler(activeId);
+        await activePost.post({ password: 'secret' });
+        expect(activePost.response.template).to.equal('user_delete_pending.html');
+        expect(scheduleAdds).to.have.lengthOf(0);
+        expect(userSetCalls).to.have.lengthOf(0);
+
+        // 4. Stale user.del whose schedule was already consumed/deleted -> get() & post() clear del and recover (#219:G01-02)
+        const staleId = new ObjectId('64d000000000000000000009');
+        scheduleRecord = null;
+        userSetCalls.length = 0;
+        scheduleAdds.length = 0;
+        scheduleGets.length = 0;
+        const staleGet = makeHandler(staleId);
+        await staleGet.get();
+        expect(scheduleGets).to.have.lengthOf(1);
+        expect(userSetCalls[0]).to.deep.equal({ uid: 42, patch: undefined, unset: { del: '' } });
+        expect(staleGet.user.del).to.equal(undefined);
+        expect(staleGet.response.template).to.equal('user_delete.html');
+        expect(staleGet.response.body.pending).to.equal(false);
+
+        userSetCalls.length = 0;
+        scheduleAdds.length = 0;
+        scheduleGets.length = 0;
+        const stalePost = makeHandler(staleId);
+        await stalePost.post({ password: 'secret' });
+        expect(scheduleGets).to.have.lengthOf(1);
+        expect(userSetCalls[0]).to.deep.equal({ uid: 42, patch: undefined, unset: { del: '' } });
+        expect(scheduleAdds).to.have.lengthOf(1);
+        expect(userSetCalls[1]).to.deep.equal({ uid: 42, patch: { del: new ObjectId('64d000000000000000000001') }, unset: undefined });
+        expect(stalePost.response.template).to.equal('user_delete_pending.html');
     });
 
     it('rejects worker execution if a user acquired a shared asset during the grace period', async () => {

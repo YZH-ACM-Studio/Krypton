@@ -774,4 +774,55 @@ describe('teacher home page', () => {
     expect(url.pathname).toBe('/p');
     expect(url.searchParams.get('q')).toBe('二分 查找');
   });
+
+  it('preserves /d/:domainId prefix on API fetches and set/course navigation links (#25:T08-A6, #35:BUG-T08-D-4)', async () => {
+    window.history.replaceState(null, '', '/d/schoolA/');
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL): Promise<Response> => {
+        const url = requestUrl(input);
+        urls.push(`${url.pathname}${url.search}`);
+        if (url.pathname.endsWith('/api/announce/homepage')) {
+          return Promise.resolve(jsonResponse({ docs: [] }));
+        }
+        if (url.pathname === '/d/schoolA/teach' && url.searchParams.get('status') === 'running') {
+          return Promise.resolve(jsonResponse(homeListBody('running', [LOOP], limitNumber(url))));
+        }
+        if (url.pathname === '/d/schoolA/teach' && url.searchParams.get('status') === 'upcoming') {
+          return Promise.resolve(jsonResponse(homeListBody('upcoming', [], limitNumber(url))));
+        }
+        if (url.pathname === '/d/schoolA/teach/courses' && url.searchParams.get('scope') === 'mine') {
+          return Promise.resolve(jsonResponse(courseBody([INTRO])));
+        }
+        return Promise.resolve(jsonResponse({}));
+      }),
+    );
+
+    try {
+      const bs = makeBootstrap(true);
+      bs.domain = { id: 'schoolA', name: '实验学院', bulletin: '', avatar: '' };
+      render(
+        <BootstrapProvider bootstrap={bs}>
+          <TeacherHomePage />
+        </BootstrapProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText(LOOP.title)).toBeInTheDocument();
+        expect(screen.getByText(INTRO.title)).toBeInTheDocument();
+      });
+
+      expect(asked(urls, '/d/schoolA/teach', { view: 'home', scope: 'mine', status: 'running', limit: '5' })).toBe(true);
+      expect(asked(urls, '/d/schoolA/teach/courses', { scope: 'mine' })).toBe(true);
+      expect(screen.getByRole('link', { name: '新建题目集' })).toHaveAttribute('href', '/d/schoolA/teach/new');
+      const allLinks = screen.getAllByRole('link').map((el) => el.getAttribute('href'));
+      expect(allLinks).toContain('/d/schoolA/teach');
+      expect(allLinks).toContain('/d/schoolA/teach/courses');
+      expect(allLinks).toContain(`/d/schoolA/teach/homework/${LOOP.id}`);
+      expect(allLinks).toContain(`/d/schoolA/course/${INTRO.id}/edit`);
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

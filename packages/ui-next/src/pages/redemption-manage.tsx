@@ -10,6 +10,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 
 interface RedemptionHint {
   codeId: string;
@@ -234,7 +235,7 @@ export function RedemptionCodeManagePage() {
 
       <Panel title="停用码 / 撤销单人兑换来源">
         <div className="space-y-4">
-          <form method="get" action="/manage/redemption-codes" className="flex flex-wrap items-end gap-2">
+          <form method="get" action={domainPath('/manage/redemption-codes')} className="flex flex-wrap items-end gap-2">
             <FormField label="查找用户权益" htmlFor="redemption-lookup-uid" className="min-w-40 flex-1">
               <Input id="redemption-lookup-uid" name="uid" defaultValue={lookupUid ? String(lookupUid) : ''} required />
             </FormField>

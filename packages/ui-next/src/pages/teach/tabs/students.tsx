@@ -27,6 +27,7 @@ import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from '@/compo
 import { Switch } from '@/components/ui/switch';
 import { toast } from '@/components/ui/toast';
 import { StudentAnswerControlPanel } from '@/components/exam/student-answer-control-panel';
+import { domainPath } from '@/lib/domain-path';
 import { getJson, postJson } from '../api';
 import {
   contestFormBody,
@@ -734,7 +735,7 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved, onLegacyAssignCleared
           description="名单按用户组实时计算，变更立即生效。"
           actions={(
             <Button asChild variant="link" size="sm">
-              <a href="/user-groups">管理用户组</a>
+              <a href={domainPath('/user-groups')}>管理用户组</a>
             </Button>
           )}
           footer={<p className="text-xs text-fg-muted">要加人或删人，请直接维护对应的用户组。</p>}
@@ -1163,7 +1164,7 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
             description="按用户组或学校实时计算参与名单。"
             actions={(
               <Button asChild variant="link" size="sm">
-                <a href="/user-groups">打开我的用户组</a>
+                <a href={domainPath('/user-groups')}>打开我的用户组</a>
               </Button>
             )}
             footer={<p className="text-xs text-fg-muted">要加人或删人，去改用户组本身。</p>}
@@ -1257,7 +1258,7 @@ function LegacyStudentsTab({ payload, onNavigateTab }: TeachTabProps) {
             </Button>
           ) : (
             <Button asChild variant="link" size="sm">
-              <a href="/user-groups">打开我的用户组</a>
+              <a href={domainPath('/user-groups')}>打开我的用户组</a>
             </Button>
           )}
           footer={(

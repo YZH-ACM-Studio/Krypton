@@ -18,6 +18,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { TableAction, TableActions } from '@/components/ui/table-actions';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { USERBIND_WORKSPACE_PROPS } from './index';
 
 type ClassSigninMode = 'disabled' | 'shadow' | 'enabled';
@@ -574,12 +575,16 @@ const CONFLICT_KIND_LABELS: Record<ConflictKind, string> = {
 
 const ACTION_PATH = '/admin/userbind/classsignin';
 
+function actionPath(): string {
+  return domainPath(ACTION_PATH);
+}
+
 function conflictFilterUrl(status: ConflictFilterStatus, schoolId: string | null): string {
   const params = new URLSearchParams();
   if (status !== 'all') params.set('status', status);
   if (schoolId) params.set('schoolId', schoolId);
   const query = params.toString();
-  return query ? `${ACTION_PATH}?${query}` : ACTION_PATH;
+  return domainPath(query ? `${ACTION_PATH}?${query}` : ACTION_PATH);
 }
 
 function ConflictStatusBadge({ status }: { status: ConflictStatus }) {
@@ -773,7 +778,7 @@ export function AdminUserbindClasssigninPage() {
       description="配置 ClassSignin 与 OJ 的双向同步、学校 1 对 1 映射、Shadow 预览对账及冲突人工裁决。"
       actions={(
         <div className="flex flex-wrap items-center gap-2">
-          <form method="post" action={ACTION_PATH}>
+          <form method="post" action={actionPath()}>
             <input type="hidden" name="operation" value="syncNow" />
             <input type="hidden" name="forceFullSnapshot" value="false" />
             <Button type="submit" variant="secondary" disabled={config.mode === 'disabled' || data.syncRunning}>
@@ -781,14 +786,14 @@ export function AdminUserbindClasssigninPage() {
               立即同步
             </Button>
           </form>
-          <form method="post" action={ACTION_PATH}>
+          <form method="post" action={actionPath()}>
             <input type="hidden" name="operation" value="syncNow" />
             <input type="hidden" name="forceFullSnapshot" value="true" />
             <Button type="submit" variant="ghost" size="sm" disabled={config.mode === 'disabled' || data.syncRunning}>
               全量重建拉取
             </Button>
           </form>
-          <form method="post" action={ACTION_PATH}>
+          <form method="post" action={actionPath()}>
             <input type="hidden" name="operation" value="pushNow" />
             <Button type="submit" variant="secondary" disabled={config.mode !== 'enabled' || !config.pushEnabled}>
               <Send className="size-3.5" />
@@ -877,7 +882,7 @@ export function AdminUserbindClasssigninPage() {
       </Panel>
 
       <Panel title="连接与同步设置" description="默认停用（disabled）。建议先使用 shadow 演练模式核对对账报告后再切换到 enabled。">
-        <form method="post" action={ACTION_PATH} className="space-y-5">
+        <form method="post" action={actionPath()} className="space-y-5">
           <input type="hidden" name="operation" value="saveConfig" />
           <input type="hidden" name="pushEnabled" value={pushEnabled ? 'true' : 'false'} />
           <FormSection>
@@ -1015,7 +1020,7 @@ export function AdminUserbindClasssigninPage() {
 
       <Panel title="学校 1 对 1 映射" description="只有启用映射且处于 enabled 模式的学校才会锁定手工名册并执行双向同步。">
         <div className="space-y-5">
-          <form method="post" action={ACTION_PATH} className="space-y-4 rounded-md border border-line bg-surface-sunken p-4">
+          <form method="post" action={actionPath()} className="space-y-4 rounded-md border border-line bg-surface-sunken p-4">
             <input type="hidden" name="operation" value="upsertMapping" />
             <input type="hidden" name="enabled" value={mappingEnabled ? 'true' : 'false'} />
             <FormRow columns={2}>
@@ -1104,13 +1109,13 @@ export function AdminUserbindClasssigninPage() {
                     <TableCell>
                       <TableActions>
                         <TableAction
-                          formAction={ACTION_PATH}
+                          formAction={actionPath()}
                           hidden={{ operation: 'toggleMapping', mappingId: m._id, enabled: m.enabled ? 'false' : 'true' }}
                         >
                           {m.enabled ? '停用' : '启用'}
                         </TableAction>
                         <TableAction
-                          formAction={ACTION_PATH}
+                          formAction={actionPath()}
                           variant="destructive"
                           icon={Trash2}
                           confirm={`确认删除学校映射「${m.localSchoolName || m.localSchoolId}」？`}
@@ -1198,7 +1203,7 @@ export function AdminUserbindClasssigninPage() {
                             const userInfo = data.candidateUserMap[String(uid)];
                             const detail = userInfo?.uname ? `${userInfo.uname} (UID ${uid})` : `UID ${uid}`;
                             return (
-                              <form key={uid} method="post" action={ACTION_PATH} className="inline-block">
+                              <form key={uid} method="post" action={actionPath()} className="inline-block">
                                 <input type="hidden" name="operation" value="resolveConflict" />
                                 <input type="hidden" name="conflictId" value={c._id} />
                                 <input type="hidden" name="action" value="bind_uid" />
@@ -1214,7 +1219,7 @@ export function AdminUserbindClasssigninPage() {
 
                       <div className="flex flex-wrap items-center gap-2">
                         {canBindUid ? (
-                          <form method="post" action={ACTION_PATH} className="flex flex-wrap items-center gap-2">
+                          <form method="post" action={actionPath()} className="flex flex-wrap items-center gap-2">
                             <input type="hidden" name="operation" value="resolveConflict" />
                             <input type="hidden" name="conflictId" value={c._id} />
                             <input type="hidden" name="action" value="bind_uid" />
@@ -1234,7 +1239,7 @@ export function AdminUserbindClasssigninPage() {
                         ) : null}
 
                         {canAcceptClasssignin ? (
-                          <form method="post" action={ACTION_PATH} className="inline-block">
+                          <form method="post" action={actionPath()} className="inline-block">
                             <input type="hidden" name="operation" value="resolveConflict" />
                             <input type="hidden" name="conflictId" value={c._id} />
                             <input type="hidden" name="action" value="accept_classsignin" />
@@ -1245,7 +1250,7 @@ export function AdminUserbindClasssigninPage() {
                         ) : null}
 
                         {canKeepUnbound ? (
-                          <form method="post" action={ACTION_PATH} className="inline-block">
+                          <form method="post" action={actionPath()} className="inline-block">
                             <input type="hidden" name="operation" value="resolveConflict" />
                             <input type="hidden" name="conflictId" value={c._id} />
                             <input type="hidden" name="action" value="keep_unbound" />
@@ -1255,7 +1260,7 @@ export function AdminUserbindClasssigninPage() {
                           </form>
                         ) : null}
 
-                        <form method="post" action={ACTION_PATH} className="inline-block">
+                        <form method="post" action={actionPath()} className="inline-block">
                           <input type="hidden" name="operation" value="resolveConflict" />
                           <input type="hidden" name="conflictId" value={c._id} />
                           <input type="hidden" name="action" value="keep_local" />
@@ -1264,7 +1269,7 @@ export function AdminUserbindClasssigninPage() {
                           </Button>
                         </form>
 
-                        <form method="post" action={ACTION_PATH} className="inline-block">
+                        <form method="post" action={actionPath()} className="inline-block">
                           <input type="hidden" name="operation" value="resolveConflict" />
                           <input type="hidden" name="conflictId" value={c._id} />
                           <input type="hidden" name="action" value="dismiss" />

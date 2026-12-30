@@ -2406,6 +2406,14 @@ class VigilResetStudentFinishHandler extends VigilApiHandler {
             this.response.body = { error: 'contest_not_found' };
             return;
         }
+        if (contestSupportsExamAnswerControl(tdoc)) {
+            this.response.status = 409;
+            this.response.body = {
+                error: 'use_exam_control_undo_hand_in',
+                message: '当前比赛/考试由考中作答控制管理，请前往考生详情「作答控制」使用「撤回交卷」。',
+            };
+            return;
+        }
         const domainId = tdoc.domainId || 'system';
         await contestModel.clearClientFinished(domainId, tid, ojUserId);
         invalidateVigilLockoutForUser(domainId, ojUserId);

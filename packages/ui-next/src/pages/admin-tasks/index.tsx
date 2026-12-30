@@ -376,9 +376,9 @@ export function AdminTasksListPage() {
                           <TableAction href={domainPath(`/admin/tasks/${task._id}/stats`)}>统计</TableAction>
                           <TableAction href={domainPath(`/admin/tasks/${task._id}/assign`)}>分配</TableAction>
                           <TableAction href={domainPath(`/admin/tasks/${task._id}/edit`)}>编辑</TableAction>
-                          <TableAction formAction="/admin/tasks" hidden={{ operation: 'clone', tid: task._id }} icon={Copy} hint="复制" />
+                          <TableAction formAction={domainPath('/admin/tasks')} hidden={{ operation: 'clone', tid: task._id }} icon={Copy} hint="复制" />
                           <TableAction
-                            formAction="/admin/tasks"
+                            formAction={domainPath('/admin/tasks')}
                             hidden={{ operation: 'delete', tid: task._id }}
                             icon={Trash2}
                             variant="destructive"
@@ -1185,7 +1185,7 @@ export function AdminTasksStatsPage() {
           )}
           <form
             method="post"
-            action={`/admin/tasks/${data.task._id}/stats`}
+            action={domainPath(`/admin/tasks/${data.task._id}/stats`)}
             onSubmit={(e) => {
               void confirmFormSubmit(e, '对该任务所有「未完成」的分配强制重算进度？已完成的不受影响。', { destructive: true });
             }}
@@ -1372,7 +1372,7 @@ export function AdminTasksStatsPage() {
                         node={n}
                         preset={n.presetId ? presetMap[n.presetId] : null}
                         result={r}
-                        redirectTo={`/admin/tasks/${data.task._id}/stats`}
+                        redirectTo={domainPath(`/admin/tasks/${data.task._id}/stats`)}
                       />
                     );
                   })}
@@ -1389,7 +1389,7 @@ export function AdminTasksStatsPage() {
             <DialogHeader>
               <DialogTitle>导出任务成员为用户组</DialogTitle>
             </DialogHeader>
-            <form method="post" action={`/admin/tasks/${data.task._id}/stats`}>
+            <form method="post" action={domainPath(`/admin/tasks/${data.task._id}/stats`)}>
               <DialogBody className="space-y-4">
                 <input type="hidden" name="operation" value="export_group" />
                 <FormField label="用户组名称" required>
@@ -1664,7 +1664,7 @@ export function AdminTasksCandidatesPage() {
                         node={n}
                         preset={n.presetId ? presetMap[n.presetId] : null}
                         result={r}
-                        redirectTo={`/admin/tasks/${data.task._id}/candidates`}
+                        redirectTo={domainPath(`/admin/tasks/${data.task._id}/candidates`)}
                       />
                     );
                   })}
@@ -1774,7 +1774,7 @@ function AdminNodeProgressRow({
       </div>
       <div className="flex items-center">
         {canOverride ? (
-          <form method="post" action={`/admin/tasks/${taskId}/override`}>
+          <form method="post" action={domainPath(`/admin/tasks/${taskId}/override`)}>
             <input type="hidden" name="aid" value={assignment._id} />
             <input type="hidden" name="pointId" value={node.id} />
             <input type="hidden" name="completed" value={completed ? 'false' : 'true'} />
@@ -1810,7 +1810,7 @@ function BulkActionForm({
   return (
     <form
       method="post"
-      action={`/admin/tasks/${taskId}/candidates`}
+      action={domainPath(`/admin/tasks/${taskId}/candidates`)}
       onSubmit={(e) => {
         if (confirm) void confirmFormSubmit(e, confirm, { destructive: true });
       }}
@@ -1936,7 +1936,7 @@ export function AdminTasksScoresPage() {
       description="录入 PAT / GPLT / CSP / CACC 等外部比赛成绩；这些成绩会被任务点用作完成判定的输入。"
     >
       <div className="max-w-full overflow-x-auto">
-        <MiniTabs size="md" value={data.tab} items={tabs.map((t) => ({ value: t.key, label: t.label, href: `/admin/tasks/scores?tab=${t.key}` }))} />
+        <MiniTabs size="md" value={data.tab} items={tabs.map((t) => ({ value: t.key, label: t.label, href: domainPath(`/admin/tasks/scores?tab=${t.key}`) }))} />
       </div>
 
       {data.tab === 'pat' && <PatScoreTab scores={data.scores} udict={data.udict} studentDict={data.studentDict} settings={data.settings} />}
@@ -2036,12 +2036,12 @@ function PatScoreTab({
   return (
     <>
       <BulkScoreImport
-        action="/admin/tasks/scores?tab=pat"
+        action={domainPath('/admin/tasks/scores?tab=pat')}
         operation="pat_import"
         formatHint="学号,advanced|basic,年,spring|summer|autumn|winter,分"
       />
       <Panel title="添加 / 更新 PAT 成绩">
-          <form method="post" action="/admin/tasks/scores?tab=pat" className="space-y-3">
+          <form method="post" action={domainPath('/admin/tasks/scores?tab=pat')} className="space-y-3">
             <input type="hidden" name="operation" value="pat" />
             <FormRow columns={4}>
               <FormField label="学号" required>
@@ -2137,9 +2137,9 @@ function GpltScoreTab({
 }) {
   return (
     <>
-      <BulkScoreImport action="/admin/tasks/scores?tab=gplt" operation="gplt_import" formatHint="学号,school|national,年,分" />
+      <BulkScoreImport action={domainPath('/admin/tasks/scores?tab=gplt')} operation="gplt_import" formatHint="学号,school|national,年,分" />
       <Panel title="添加 / 更新天梯赛成绩">
-          <form method="post" action="/admin/tasks/scores?tab=gplt" className="space-y-3">
+          <form method="post" action={domainPath('/admin/tasks/scores?tab=gplt')} className="space-y-3">
             <input type="hidden" name="operation" value="gplt" />
             <FormRow columns={4}>
               <FormField label="学号" required>
@@ -2223,9 +2223,9 @@ function CspScoreTab({
 }) {
   return (
     <>
-      <BulkScoreImport action="/admin/tasks/scores?tab=csp" operation="csp_import" formatHint="学号,轮次,分" />
+      <BulkScoreImport action={domainPath('/admin/tasks/scores?tab=csp')} operation="csp_import" formatHint="学号,轮次,分" />
       <Panel title="添加 / 更新 CSP 成绩">
-          <form method="post" action="/admin/tasks/scores?tab=csp" className="space-y-3">
+          <form method="post" action={domainPath('/admin/tasks/scores?tab=csp')} className="space-y-3">
             <input type="hidden" name="operation" value="csp" />
             <FormRow columns={3}>
               <FormField label="学号" required>
@@ -2296,9 +2296,9 @@ function CaccScoreTab({
   return (
     <>
       <p className="text-xs text-fg-subtle">批量导入只升不降：库里已有更高等级的行会跳过并列在结果里；要改成更低等级，请用下方单条录入。</p>
-      <BulkScoreImport action="/admin/tasks/scores?tab=cacc" operation="cacc_import" formatHint="学号,年份,区域赛|决赛,一等奖|二等奖|三等奖|参赛" />
+      <BulkScoreImport action={domainPath('/admin/tasks/scores?tab=cacc')} operation="cacc_import" formatHint="学号,年份,区域赛|决赛,一等奖|二等奖|三等奖|参赛" />
       <Panel title="添加 / 更新 CACC 成绩">
-          <form method="post" action="/admin/tasks/scores?tab=cacc" className="space-y-3">
+          <form method="post" action={domainPath('/admin/tasks/scores?tab=cacc')} className="space-y-3">
             <input type="hidden" name="operation" value="cacc" />
             <FormRow columns={4}>
               <FormField label="学号" required>
@@ -2400,7 +2400,7 @@ function CaccScoreTab({
                     <TableCell>
                       <form
                         method="post"
-                        action="/admin/tasks/scores?tab=cacc"
+                        action={domainPath('/admin/tasks/scores?tab=cacc')}
                         className="inline"
                         onSubmit={(ev) => {
                           void confirmFormSubmit(ev, '确定删除这条 CACC 成绩？已完成的任务不会因此撤销', { destructive: true });
@@ -2427,7 +2427,7 @@ function StayCountTab({ events, schools, udict }: { events: StayEvent[]; schools
   return (
     <>
       <Panel title="单条录入留校事件">
-          <form method="post" action="/admin/tasks/scores?tab=stay" className="space-y-3">
+          <form method="post" action={domainPath('/admin/tasks/scores?tab=stay')} className="space-y-3">
             <input type="hidden" name="operation" value="stay" />
             <FormRow columns={4}>
               <FormField label="学校" required>
@@ -2457,7 +2457,7 @@ function StayCountTab({ events, schools, udict }: { events: StayEvent[]; schools
               </Panel>
 
       <Panel title="TSV 批量导入">
-          <form method="post" action="/admin/tasks/scores?tab=stay" className="space-y-3">
+          <form method="post" action={domainPath('/admin/tasks/scores?tab=stay')} className="space-y-3">
             <input type="hidden" name="operation" value="stayImport" />
             <FormField label="选择学校" required>
               <SimpleSelect
@@ -2519,7 +2519,7 @@ function StayCountTab({ events, schools, udict }: { events: StayEvent[]; schools
                       <TableCell>
                         <form
                           method="post"
-                          action="/admin/tasks/scores?tab=stay"
+                          action={domainPath('/admin/tasks/scores?tab=stay')}
                           className="inline"
                           onSubmit={(ev) => {
                             void confirmFormSubmit(ev, '确定删除该事件？此操作不会撤销已完成的任务', { destructive: true });

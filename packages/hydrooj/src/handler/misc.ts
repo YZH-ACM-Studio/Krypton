@@ -181,7 +181,7 @@ export class SwitchAccountHandler extends Handler {
         // Compatibility entry only. The actual identity switch is a POST on
         // /admin/accounts with current-admin password re-authentication,
         // protected-target checks and a dedicated audit trail.
-        this.response.redirect = `/admin/accounts?uid=${uid}&action=impersonate`;
+        this.response.redirect = this.url('admin_accounts', { query: { uid, action: 'impersonate' } });
     }
 }
 

@@ -35,6 +35,7 @@ import { readTeamExamModeContext } from '@/components/team-exam-mode';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime, replaceRouteTokens, toDate } from '@/lib/format';
 import {
   defaultRecordDetailTab,
@@ -354,7 +355,7 @@ function virtualRejudgeHref(record: Pick<RecordDocument, 'virtualAttemptId' | 's
   const attemptId = normalizeId(record.virtualAttemptId);
   const tid = normalizeId(record.sourceContestId);
   if (!attemptId || !tid) return '';
-  return `/contest/${encodeURIComponent(tid)}/virtual/rejudge?attemptId=${encodeURIComponent(attemptId)}`;
+  return domainPath(`/contest/${encodeURIComponent(tid)}/virtual/rejudge?attemptId=${encodeURIComponent(attemptId)}`);
 }
 
 function formatJudgeText(text: unknown): string {

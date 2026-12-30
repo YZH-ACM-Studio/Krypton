@@ -504,14 +504,14 @@ function managementItems(tdoc: ContestDoc, contestUrl: string, canGradeSubjectiv
     {
       key: 'grading',
       label: '主观题阅卷',
-      href: `/manage/grading/${encodeURIComponent(contestId(tdoc))}`,
+      href: domainPath(`/manage/grading/${encodeURIComponent(contestId(tdoc))}`),
       icon: ClipboardCheck,
       show: canGradeSubjective,
     },
     { key: 'balloon', label: '气球分发', href: `${contestUrl}/balloon`, icon: Trophy, show: !isExamRule(tdoc.rule) },
     { key: 'print', label: '打印服务', href: `${contestUrl}/print`, icon: Printer, show: !!tdoc.allowPrint },
     { key: 'scoreboard', label: '排行榜', href: `${contestUrl}/scoreboard`, icon: Trophy },
-    { key: 'records', label: '全部提交', href: `/record?tid=${encodeURIComponent(contestId(tdoc))}`, icon: Send },
+    { key: 'records', label: '全部提交', href: domainPath(`/record?tid=${encodeURIComponent(contestId(tdoc))}`), icon: Send },
     { key: 'code', label: '导出代码', href: `${contestUrl}/code`, icon: Download },
   ];
   return items.filter((item) => item.show !== false);
@@ -1108,7 +1108,7 @@ function ContestAcmManagePage() {
               </CardHeader>
               <CardContent className="p-0">
                 {tdoc.setConfig ? (
-                  <Button asChild variant="secondary" className="m-3"><a href={teachComposePath(teachTypeOfContestRule(tdoc.rule), String(tid))}>编辑试卷</a></Button>
+                  <Button asChild variant="secondary" className="m-3"><a href={domainPath(teachComposePath(teachTypeOfContestRule(tdoc.rule), String(tid)))}>编辑试卷</a></Button>
                 ) : pids.length && !legacyPaperVersion ? <MissingScoreVersion /> : pids.length > 0 ? (
                   <Table>
                     <TableHeader>
@@ -1724,7 +1724,7 @@ export function ContestUserPage() {
           {isTeamMode && !isExamRule(tdoc.rule) ? (
             <p className="text-sm text-fg-muted">
               团队赛请到
-              <a href={`/contest/${tid}/teams`} className="text-brand-fg underline-offset-4 hover:underline">
+              <a href={domainPath(`/contest/${tid}/teams`)} className="text-brand-fg underline-offset-4 hover:underline">
                 队伍页
               </a>
               设置打星。

@@ -15,7 +15,7 @@ describe('admin stats echarts dashboard', () => {
   });
 
   it('keeps GET field names, CSV filenames, and formula-safe headers', () => {
-    expect(page).to.include('action="/admin/stats"');
+    expect(page).to.include("action={domainPath('/admin/stats')}");
     expect(page).to.include('name="view"');
     expect(page).to.include('contestId');
     expect(page).to.include('trainingId');

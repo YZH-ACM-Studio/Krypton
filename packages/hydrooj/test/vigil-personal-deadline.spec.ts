@@ -802,13 +802,52 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
         });
     });
 
-    it('invalidates lockout cache and returns updated studentControl on reset-student-finish', async () => {
-        statusByUid.set(42, { clientFinishedAt: new Date(now - 60_000) });
-        const h = new (routes.get('vigil_reset_student_finish')!)();
-        await h.post({}, 'ses_1', 42, endedTid.toHexString(), 2);
-        expect(h.response.body.ok).to.equal(true);
-        expect(h.response.body.studentControl.clientFinished).to.equal(false);
-        expect(invalidations).to.deep.equal([{ domainId: 'course', uid: 42 }]);
+    it('allows reset-student-finish on legacy non-exam-control contests and rejects exam-control contests with HTTP 409 (T10A-05)', async () => {
+        const legacyAcmTid = new ObjectId('64a000000000000000000804');
+        contestDocs[legacyAcmTid.toHexString()] = {
+            _id: legacyAcmTid,
+            docId: legacyAcmTid,
+            docType: 30,
+            domainId: 'course',
+            owner: 9,
+            maintainer: [],
+            title: '个人 ACM 练习',
+            rule: 'acm',
+            entryMode: 'client_required',
+            vigilEnabled: true,
+            beginAt: new Date(now - 30 * 60_000),
+            endAt: new Date(now + 60 * 60_000),
+        };
+        try {
+            statusByUid.set(42, { clientFinishedAt: new Date(now - 60_000) });
+            const acmHandler = new (routes.get('vigil_reset_student_finish')!)();
+            await acmHandler.post({}, 'ses_acm', 42, legacyAcmTid.toHexString(), 2);
+            expect(acmHandler.response.status ?? 200).to.equal(200);
+            expect(acmHandler.response.body.ok).to.equal(true);
+            expect(acmHandler.response.body.studentControl.clientFinished).to.equal(false);
+            expect(invalidations).to.deep.equal([{ domainId: 'course', uid: 42 }]);
+
+            invalidations.length = 0;
+            statusByUid.set(42, { clientFinishedAt: new Date(now - 60_000) });
+            const teamHandler = new (routes.get('vigil_reset_student_finish')!)();
+            await teamHandler.post({}, 'ses_team', 42, teamTid.toHexString(), 2);
+            expect(teamHandler.response.status ?? 200).to.equal(200);
+            expect(teamHandler.response.body.ok).to.equal(true);
+            expect(invalidations).to.deep.equal([{ domainId: 'course', uid: 42 }]);
+
+            invalidations.length = 0;
+            for (const targetTid of [endedTid, legacyExamTid]) {
+                statusByUid.set(42, { clientFinishedAt: new Date(now - 60_000) });
+                const h = new (routes.get('vigil_reset_student_finish')!)();
+                await h.post({}, 'ses_1', 42, targetTid.toHexString(), 2);
+                expect(h.response.status).to.equal(409);
+                expect(h.response.body.error).to.equal('use_exam_control_undo_hand_in');
+                expect(statusByUid.get(42)?.clientFinishedAt).to.be.instanceOf(Date);
+                expect(invalidations).to.deep.equal([]);
+            }
+        } finally {
+            delete contestDocs[legacyAcmTid.toHexString()];
+        }
     });
 
     it('projects canManageExamAnswers on VigilAdminExamStudentControlsHandler without relaxing PRIV_EDIT_SYSTEM', async () => {

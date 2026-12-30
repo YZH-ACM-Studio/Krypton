@@ -696,4 +696,63 @@ describe('adminAccountDetailPage permissions label and virtual account detail gu
     expect(backUrl.searchParams.get('accountType')).toBe('virtual');
     expect(backUrl.searchParams.get('q')).toBe('算法');
   });
+
+  it('displays canonical gender labels (0=男, 1=女, 2=其他) and defaults unset gender to 2 (#33:T01-D-05)', async () => {
+    const user = userEvent.setup();
+    const renderGender = (gender?: number) =>
+      render(
+        <BootstrapProvider
+          bootstrap={makeBootstrap('admin_account_detail.html', {
+            detail: {
+              account: {
+                ...makeRegularRow(10),
+                profileVersion: 'v1',
+                avatar: '',
+                qq: '',
+                ...(gender === undefined ? {} : { gender }),
+                bio: '',
+                registrationIps: [],
+                lastLoginIp: '',
+                disabled: null,
+                banReason: '',
+              },
+              security: { hasTfa: false, authenticators: [], oauth: [], sessions: [], apiTokens: [] },
+              memberships: [],
+              groups: [],
+              binding: { available: true, student: null },
+              related: {
+                submissionCount: 0,
+                acceptedCount: 0,
+                ownedProblems: 0,
+                links: { submissions: '/record?uidOrName=10', ownedProblems: '/p?owner=10' },
+              },
+              activity: [],
+              audit: [],
+            },
+            metadata: BASE_METADATA,
+            returnTo: '/admin/accounts',
+          })}
+        >
+          <AdminAccountDetailPage />
+        </BootstrapProvider>,
+      );
+
+    window.history.replaceState(null, '', '/d/lab/admin/accounts/10');
+    const first = renderGender(1);
+    const genderTrigger = screen.getByText('性别').parentElement?.parentElement?.querySelector('[role="combobox"]');
+    expect(genderTrigger).not.toBeNull();
+    expect(genderTrigger).toHaveTextContent('女');
+    await user.click(genderTrigger!);
+    expect(await screen.findByRole('option', { name: '男' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '女' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '其他' })).toBeInTheDocument();
+    await user.click(screen.getByRole('option', { name: '男' }));
+    expect(genderTrigger).toHaveTextContent('男');
+    first.unmount();
+
+    const unset = renderGender(undefined);
+    const unsetTrigger = screen.getByText('性别').parentElement?.parentElement?.querySelector('[role="combobox"]');
+    expect(unsetTrigger).toHaveTextContent('其他');
+    unset.unmount();
+  });
 });

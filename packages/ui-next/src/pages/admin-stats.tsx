@@ -16,6 +16,7 @@ import { SimpleSelect } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { PRIV } from '@/lib/perms';
 
 interface SelectorDoc {
@@ -126,11 +127,12 @@ interface AdminStatsData {
 }
 
 function statsFilterHref(data: AdminStatsData, target: string) {
-  const url = new URL(target, window.location.origin);
+  const origin = typeof window === 'undefined' ? 'http://localhost' : window.location.origin;
+  const url = new URL(target, origin);
   url.searchParams.set('range', String(data.range));
   if (data.from) url.searchParams.set('from', data.from);
   if (data.to) url.searchParams.set('to', data.to);
-  return `${url.pathname}${url.search}`;
+  return domainPath(`${url.pathname}${url.search}`);
 }
 
 function StatsTimeHidden({ data }: { data: AdminStatsData }) {
@@ -145,7 +147,7 @@ function StatsTimeFilter({ data }: { data: AdminStatsData }) {
   const [choice, setChoice] = useState(data.from || data.to ? 'custom' : String(data.range));
   const custom = choice === 'custom';
   return (
-    <form method="get" action="/admin/stats" className="my-5 flex flex-wrap items-end gap-3">
+    <form method="get" action={domainPath('/admin/stats')} className="my-5 flex flex-wrap items-end gap-3">
       {Object.entries({ view: data.view, contestId: data.selectedContest?.docId, trainingId: data.selectedTraining?.docId, uid: data.selectedUser?.uid, q: data.q, groupIds: data.groupIds.join(','), tag: data.tag }).map(([name, value]) => value != null ? <input key={name} type="hidden" name={name} value={value} /> : null)}
       <input type="hidden" name="range" value={custom ? '0' : choice} />
       <FormField label="统计时间">
@@ -364,7 +366,7 @@ function problemLabel(problemById: Map<number, ProblemSummary>, pid: number): st
 
 function Selector({ docs, selectedId, data }: { docs: SelectorDoc[]; selectedId?: string; data: AdminStatsData }) {
   return (
-    <form method="get" action="/admin/stats" className="flex w-full min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
+    <form method="get" action={domainPath('/admin/stats')} className="flex w-full min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
       <StatsTimeHidden data={data} />
       <input type="hidden" name="view" value="training" />
       <div className="min-w-0 flex-1 space-y-1.5">
@@ -406,7 +408,7 @@ function ContestView({ data }: { data: AdminStatsData }) {
   return (
     <div className="w-full min-w-0 space-y-5">
       <div className="flex w-full min-w-0 flex-col gap-2 lg:flex-row lg:items-end">
-        <form method="get" action="/admin/stats" className="flex min-w-0 flex-1 flex-col gap-3">
+        <form method="get" action={domainPath('/admin/stats')} className="flex min-w-0 flex-1 flex-col gap-3">
           <StatsTimeHidden data={data} />
           <input type="hidden" name="view" value={data.view} />
           <div className="grid w-full min-w-0 gap-3 lg:grid-cols-2 lg:items-end">
@@ -609,7 +611,7 @@ function UserView({ data }: { data: AdminStatsData }) {
   return (
     <div className="w-full min-w-0 space-y-5">
       <div className="flex w-full min-w-0 flex-col gap-2 lg:flex-row lg:items-end">
-        <form method="get" action="/admin/stats" className="flex min-w-0 flex-1 gap-2">
+        <form method="get" action={domainPath('/admin/stats')} className="flex min-w-0 flex-1 gap-2">
           <StatsTimeHidden data={data} />
           <input type="hidden" name="view" value="user" />
           <div className="min-w-0 flex-1 space-y-1.5">
@@ -660,7 +662,7 @@ function UserView({ data }: { data: AdminStatsData }) {
                   {stats.student?.studentId ? ` · ${stats.student.studentId}` : ''}
                 </p>
               </div>
-              <a href={`/user/${data.selectedUser.uid}`} className={cn('shrink-0 rounded-sm text-sm text-brand-fg hover:underline', FOCUS_RING)}>
+              <a href={domainPath(`/user/${data.selectedUser.uid}`)} className={cn('shrink-0 rounded-sm text-sm text-brand-fg hover:underline', FOCUS_RING)}>
                 查看用户主页
               </a>
             </div>
@@ -690,7 +692,7 @@ function UserView({ data }: { data: AdminStatsData }) {
             <Panel title="参加的比赛" className="w-full min-w-0">
               <div className="flex flex-col gap-2">
                 {stats.contests.map((item) => (
-                  <a key={item.docId} className={cn('block min-w-0 truncate rounded-sm text-sm text-brand-fg hover:underline', FOCUS_RING)} href={`/contest/${item.docId}`}>
+                  <a key={item.docId} className={cn('block min-w-0 truncate rounded-sm text-sm text-brand-fg hover:underline', FOCUS_RING)} href={domainPath(`/contest/${item.docId}`)}>
                     {item.title}
                   </a>
                 ))}
@@ -700,7 +702,7 @@ function UserView({ data }: { data: AdminStatsData }) {
             <Panel title="参加的题集" className="w-full min-w-0">
               <div className="flex flex-col gap-2">
                 {stats.trainings.map((item) => (
-                  <a key={item.docId} className={cn('block min-w-0 truncate rounded-sm text-sm text-brand-fg hover:underline', FOCUS_RING)} href={`/problem-sets/${item.docId}`}>
+                  <a key={item.docId} className={cn('block min-w-0 truncate rounded-sm text-sm text-brand-fg hover:underline', FOCUS_RING)} href={domainPath(`/problem-sets/${item.docId}`)}>
                     {item.title}
                   </a>
                 ))}
@@ -727,7 +729,7 @@ function GroupView({ data }: { data: AdminStatsData }) {
   return (
     <div className="w-full min-w-0 space-y-5">
       <div className="flex w-full min-w-0 flex-col gap-2 lg:flex-row lg:items-end">
-        <form method="get" action="/admin/stats" className="min-w-0 flex-1 space-y-3">
+        <form method="get" action={domainPath('/admin/stats')} className="min-w-0 flex-1 space-y-3">
           <StatsTimeHidden data={data} />
           <input type="hidden" name="view" value="group" />
           <input type="hidden" name="groupIds" value={selected.join(',')} />
@@ -872,7 +874,7 @@ function ProblemView({ data }: { data: AdminStatsData }) {
   return (
     <div className="w-full min-w-0 space-y-5">
       <div className="flex w-full min-w-0 flex-col gap-2 lg:flex-row lg:items-end">
-        <form method="get" action="/admin/stats" className="flex min-w-0 flex-1 gap-2">
+        <form method="get" action={domainPath('/admin/stats')} className="flex min-w-0 flex-1 gap-2">
           <StatsTimeHidden data={data} />
           <input type="hidden" name="view" value="problem" />
           <div className="min-w-0 flex-1 space-y-1.5">
@@ -918,7 +920,7 @@ function ProblemView({ data }: { data: AdminStatsData }) {
                 {stats.difficulty.map((row) => (
                   <TableRow key={row.pid}>
                     <TableCell className="min-w-0 pl-5">
-                      <a href={`/p/${row.displayId.startsWith('#') ? row.pid : row.displayId}`} className={cn('block min-w-0 truncate rounded-sm font-medium text-brand-fg hover:underline', FOCUS_RING)}>
+                      <a href={domainPath(`/p/${row.displayId.startsWith('#') ? row.pid : row.displayId}`)} className={cn('block min-w-0 truncate rounded-sm font-medium text-brand-fg hover:underline', FOCUS_RING)}>
                         {row.displayId} {row.title}
                       </a>
                     </TableCell>

@@ -170,6 +170,8 @@ export interface ContestSnapshot {
     canUpdatePlannedTeamBatch: boolean;
     teamBatchId: string | null;
     teamBatches: Array<{ batchId: string; name: string; status: string; teamCount: number; memberCount: number }>;
+    globalProcessWhitelist: string[];
+    linkedExamEvents: Array<{ id: string; title: string }>;
   };
   networkLockdownModePresent: boolean;
   verifiers: number[];
@@ -443,7 +445,7 @@ function readVigil(tdoc: Record<string, unknown> | null): ContestVigilFields {
   const networkLockdownMode =
     hasOwn(tdoc, 'networkLockdownMode') && tdoc.networkLockdownMode != null
       ? requireBoolean(tdoc.networkLockdownMode, 'networkLockdownMode')
-      : lockdownMode;
+      : false;
   return {
     vigilEnabled: readBoolean(tdoc, 'vigilEnabled', false),
     entryMode: readEntryMode(tdoc.entryMode),
@@ -553,6 +555,17 @@ function readTeamBatches(value: unknown): ContestSnapshot['extras']['teamBatches
       teamCount: requireNonNegativeInt(row.teamCount, 'teamBatches.teamCount'),
       memberCount: requireNonNegativeInt(row.memberCount, 'teamBatches.memberCount'),
     };
+  });
+}
+
+function readLinkedExamEvents(value: unknown): ContestSnapshot['extras']['linkedExamEvents'] {
+  if (!Array.isArray(value)) throw invalid('vigilLinkedExamEvents');
+  return value.map((item, index) => {
+    const row = asRecord(item, `vigilLinkedExamEvents[${index}]`);
+    const id = requireString(row.id, 'vigilLinkedExamEvents.id');
+    const title = requireString(row.title, 'vigilLinkedExamEvents.title');
+    if (!id) throw invalid('vigilLinkedExamEvents.id');
+    return { id, title };
   });
 }
 
@@ -760,6 +773,14 @@ function contestExtras(record: Record<string, unknown>, teamBatchId: string | nu
     canUpdatePlannedTeamBatch: requireBoolean(record.canUpdatePlannedTeamBatch, 'canUpdatePlannedTeamBatch'),
     teamBatchId,
     teamBatches: readTeamBatches(record.teamBatches),
+    globalProcessWhitelist:
+      hasOwn(record, 'vigilGlobalProcessWhitelist') && record.vigilGlobalProcessWhitelist != null
+        ? readStringList(record.vigilGlobalProcessWhitelist, 'vigilGlobalProcessWhitelist')
+        : [],
+    linkedExamEvents:
+      hasOwn(record, 'vigilLinkedExamEvents') && record.vigilLinkedExamEvents != null
+        ? readLinkedExamEvents(record.vigilLinkedExamEvents)
+        : [],
   };
 }
 

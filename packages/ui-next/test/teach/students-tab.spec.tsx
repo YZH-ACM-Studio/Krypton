@@ -1,5 +1,5 @@
 import { createDraftConfig, type TeachType } from '@hydrooj/common';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DialogHost } from '@/components/ui/dialog';
@@ -1715,6 +1715,79 @@ describe('students tab', () => {
     const teamSwitch = await screen.findByRole('switch', { name: '组队参赛' });
     expect(teamSwitch).toBeDisabled();
     expect(screen.getByText(/自由补题/)).toBeVisible();
+  });
+
+  it('preserves /d/:domainId/ prefix on user-groups links in ConfiguredStudentsTab and LegacyStudentsTab (X1-B1 / O-T06-05)', async () => {
+    window.history.replaceState(null, '', `/d/cs101/teach/homework/${HOMEWORK_ID}`);
+    try {
+      const config = createDraftConfig('exam');
+      config.publication = 'published';
+      installFetch(({ url, method }) => {
+        if (method === 'GET' && url.pathname === `/d/cs101/teach/exam/${EXAM_ID}/set-settings`) {
+          return jsonResponse({
+            purpose: 'exam',
+            rule: 'exam',
+            entryMode: 'open',
+            settings: config.settings,
+            revision: 2,
+            lockAt: null,
+            audience: {
+              participantScopeMode: 'none',
+              participantGroupIds: [],
+              participantSchoolIds: [],
+              hasInviteCode: false,
+              participationMode: 'individual',
+              participationRevision: 1,
+              activeTeamCount: 0,
+              teamModeClearConfirmation: '',
+            },
+            langs: [],
+            languageOptions: [],
+            groups: [],
+            schools: [],
+            contestOptions: {
+              allowVirtual: false,
+              allowPostContestView: true,
+              allowPostContestPractice: false,
+              allowPostContestSubmit: true,
+              allowViewCode: false,
+              allowPrint: false,
+            },
+            postExamBufferMinutes: 0,
+            clientLoginBlockAfterMinutes: 30,
+          });
+        }
+        if (method === 'GET' && url.pathname === `/d/cs101/contest/${ACM_ID}/edit`) {
+          return jsonResponse(contestRaw('acm'));
+        }
+        if (method === 'GET' && url.pathname === `/d/cs101/homework/${HOMEWORK_ID}/edit`) {
+          return jsonResponse(homeworkRaw('mount'));
+        }
+        return hydroError(`unexpected ${url.pathname}`, 404);
+      });
+
+      const cfgPayload: TeachWorkbenchPayload = {
+        ...workbench('exam', EXAM_ID, 'exam', 'individual'),
+        container: {
+          ...workbench('exam', EXAM_ID, 'exam', 'individual').container,
+          setPublication: 'published',
+          setPurpose: 'exam',
+        },
+      };
+      renderTab(cfgPayload);
+      expect(await screen.findByRole('link', { name: '管理用户组' })).toHaveAttribute('href', '/d/cs101/user-groups');
+
+      cleanup();
+      renderTab(workbench('acm', ACM_ID, 'acm', 'team'));
+      expect(await screen.findByRole('link', { name: '打开我的用户组' })).toHaveAttribute('href', '/d/cs101/user-groups');
+
+      cleanup();
+      renderTab(workbench('homework', HOMEWORK_ID, 'homework', 'individual'));
+      const hwLinks = await screen.findAllByRole('link', { name: '打开我的用户组' });
+      expect(hwLinks.every((node) => node.getAttribute('href') === '/d/cs101/user-groups')).toBe(true);
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });
 

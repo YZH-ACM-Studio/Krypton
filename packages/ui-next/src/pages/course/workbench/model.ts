@@ -1,4 +1,5 @@
 import { isRecord } from '@hydrooj/common';
+import { domainPath } from '@/lib/domain-path';
 import type { DomainUserOption } from '@/components/domain-user-search';
 import type { ChapterDraft, CourseAuthorVideo, CourseExamBinding, CourseFile, CourseMindmapWorkspace, CourseRecord, GroupRefView, SectionDraft } from '../types';
 
@@ -34,9 +35,9 @@ export const COURSE_TABS: ReadonlyArray<{ value: CourseTab; label: string }> = [
 
 /** 观看统计 is its own server page; every other tab lives on the course editor. */
 export function courseTabHref(courseId: string, tab: CourseTab): string {
-  if (tab === 'videos') return `/course/${courseId}/videos`;
-  if (tab === 'chapters') return `/course/${courseId}/edit`;
-  return `/course/${courseId}/edit?tab=${tab}`;
+  if (tab === 'videos') return domainPath(`/course/${courseId}/videos`);
+  if (tab === 'chapters') return domainPath(`/course/${courseId}/edit`);
+  return domainPath(`/course/${courseId}/edit?tab=${tab}`);
 }
 
 /** Page payload copied from the previous course editor. Fields stay complete for the shell rewrite. */

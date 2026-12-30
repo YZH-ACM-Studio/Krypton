@@ -793,6 +793,7 @@ export function DomainGroupPage() {
   const [showImport, setShowImport] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [importText, setImportText] = useState('');
+  const [busy, setBusy] = useState(false);
   const selectedGroupList = Array.from(selectedGroups);
   const exportText = groups.map((group) => [group.name, groupValues[group.name] || ''].filter(Boolean).join(',')).join('\n');
 
@@ -816,11 +817,25 @@ export function DomainGroupPage() {
     });
   };
 
-  const saveAllGroups = async () => {
-    for (const group of groups) {
-      await postGroup('update', String(group.name), groupValues[group.name] || '');
+  const runGroupMutation = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+      window.location.reload();
+    } catch (error) {
+      void alertDialog(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
     }
-    window.location.reload();
+  };
+
+  const saveAllGroups = async () => {
+    await runGroupMutation(async () => {
+      for (const group of groups) {
+        await postGroup('update', String(group.name), groupValues[group.name] || '');
+      }
+    });
   };
 
   const importGroups = async (event: React.FormEvent) => {
@@ -838,10 +853,12 @@ export function DomainGroupPage() {
         return { name, uids: uids.join(',') };
       })
       .filter((row) => row.name);
-    for (const row of rows) {
-      await postGroup('update', row.name, row.uids);
-    }
-    window.location.reload();
+    if (!rows.length) return;
+    await runGroupMutation(async () => {
+      for (const row of rows) {
+        await postGroup('update', row.name, row.uids);
+      }
+    });
   };
 
   return (
@@ -884,7 +901,7 @@ export function DomainGroupPage() {
               required
             />
             <div className="flex justify-end">
-              <Button type="submit" variant="secondary" size="sm">
+              <Button type="submit" variant="secondary" size="sm" disabled={busy}>
                 <FileUp />
                 导入
               </Button>
@@ -906,12 +923,15 @@ export function DomainGroupPage() {
             type="button"
             size="sm"
             variant="danger-soft"
+            disabled={busy}
             onClick={async () => {
+              if (busy) return;
               if (!(await confirmDialog('确认删除选中的用户组吗？', { destructive: true }))) return;
-              for (const name of selectedGroupList) {
-                await postGroup('del', name);
-              }
-              window.location.reload();
+              await runGroupMutation(async () => {
+                for (const name of selectedGroupList) {
+                  await postGroup('del', name);
+                }
+              });
             }}
           >
             删除选中
@@ -926,7 +946,7 @@ export function DomainGroupPage() {
           flush
           footer={(
             <div className="flex justify-end">
-              <Button type="button" variant="primary" size="sm" onClick={() => saveAllGroups().catch((error) => { void alertDialog(error instanceof Error ? error.message : String(error)); })}>
+              <Button type="button" variant="primary" size="sm" disabled={busy} onClick={() => { void saveAllGroups(); }}>
                 <Save />
                 保存全部
               </Button>

@@ -219,7 +219,7 @@ describe('independent account entry', () => {
     await openEntry('user_login.html', {
       signingReturn: path,
       signingAuthLinks: { login: '/sign/login', register: '/sign/register', lostpass: '/sign/reset', oauth: { example: '/sign/oauth' } },
-      oauth: [{ type: 'example', name: '校园账号' }],
+      loginMethods: [{ id: 'example', text: '校园账号', name: '校园账号' }],
     });
     const submit = await screen.findByRole('button', { name: '登录' });
     expect(submit.dataset.variant).toBe('primary');
@@ -248,6 +248,48 @@ describe('independent account entry', () => {
     fireEvent.submit(form);
     fireEvent.input(password, { target: { value: 'new sample' } });
     expect(submit.hasAttribute('disabled')).toBe(false);
+  });
+
+  it('renders loginMethods OAuth links and hides password form when builtInLogin is false (#33:T01-D-03)', async () => {
+    const original = window.location.href;
+    window.history.replaceState(null, '', '/d/class/login');
+    try {
+      await openEntry('user_login.html', {
+        builtInLogin: false,
+        loginMethods: [{ id: 'github', text: 'GitHub', name: 'GitHub' }],
+      });
+      const oauthLink = await screen.findByRole('link', { name: 'GitHub' });
+      expect(oauthLink.getAttribute('href')).toBe('/d/class/oauth/github/login');
+      expect(screen.queryByLabelText('账号')).toBeNull();
+      expect(screen.queryByLabelText('密码')).toBeNull();
+      expect(screen.queryByRole('button', { name: '登录' })).toBeNull();
+    } finally {
+      window.history.replaceState(null, '', original);
+    }
+  });
+
+  it('renders self-service account deletion form for user_delete.html (#33:T01-D-04)', async () => {
+    const bs = shellBootstrap();
+    bs.user.signedIn = true;
+    bs.page = {
+      templateName: 'user_delete.html',
+      data: {
+        pending: false,
+        graceDays: 7,
+        actionUrl: '/d/class/user/delete',
+        guidance: '提交当前密码确认后，账号将在 7 天宽限期结束后执行删除清理。',
+      },
+    };
+    installMatchMedia(1366);
+    renderShell(bs);
+    const passwordInput = await screen.findByLabelText('当前密码');
+    expect(passwordInput.getAttribute('type')).toBe('password');
+    expect(passwordInput.getAttribute('name')).toBe('password');
+    const form = passwordInput.closest('form')!;
+    expect(form.getAttribute('method')).toBe('post');
+    expect(form.getAttribute('action')).toBe('/d/class/user/delete');
+    expect(screen.getAllByText(/7 天/).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /确认删除/ })).toBeTruthy();
   });
 
   it.each(['user_register_with_code.html', 'user_lostpass_with_code.html'])('checks confirmation for %s and accepts corrections', async (templateName) => {

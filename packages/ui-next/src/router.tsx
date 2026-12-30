@@ -29,6 +29,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { ToastProvider } from '@/components/ui/toast';
 import { SimpleTooltip } from '@/components/ui/tooltip';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { examModeTidFromPath, isExamModeSelectorPath, paperTidFromPath } from '@/lib/exam-mode-path';
 import { makeInitials, replaceRouteTokens } from '@/lib/format';
 import { useThemePreference, type ThemePreference } from '@/lib/theme';
@@ -378,7 +379,7 @@ function DefaultAppShell() {
                     <>，开始于 <time dateTime={bs.user.impersonation.startedAt}>{new Date(bs.user.impersonation.startedAt).toLocaleString('zh-CN')}</time></>
                   ) : null}
                 </span>
-                <form method="post" action="/admin/accounts/return">
+                <form method="post" action={domainPath('/admin/accounts/return')}>
                   <Button type="submit" variant="secondary" size="sm">
                     <RotateCcw />
                     返回原账号
@@ -391,7 +392,7 @@ function DefaultAppShell() {
                 <User className="size-4 shrink-0 text-warning-fg" aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate">请先绑定学生身份，才能使用题目、比赛和作业。</span>
                 <Button asChild variant="secondary" size="sm">
-                  <a href="/userbind">去绑定</a>
+                  <a href={domainPath('/userbind')}>去绑定</a>
                 </Button>
               </div>
             ) : null}

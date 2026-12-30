@@ -43,6 +43,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { evaluateSelfTeamName } from '@/lib/contest-team-form';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { formatDateTime } from '@/lib/format';
 
@@ -340,7 +341,7 @@ export function ContestTeamsPage() {
   const users = (data.users || {}) as Record<string, TeamUser>;
   const capabilities = data.capabilities || {};
   const managedTeams = (data.teams || []) as TeamView[];
-  const teamsUrl = String(data.workspaceUrl || `/contest/${encodeURIComponent(tid)}/teams`);
+  const teamsUrl = domainPath(String(data.workspaceUrl || `/contest/${encodeURIComponent(tid)}/teams`));
   const teamSearch = String(data.teamSearch || '');
   const teamPageUrl = teamSearch ? `${teamsUrl}?teamSearch=${encodeURIComponent(teamSearch)}` : teamsUrl;
   const currentUid = Number(bs.user.id);
@@ -452,12 +453,12 @@ export function ContestTeamsPage() {
           <Breadcrumb
             items={isBatch
               ? [
-                { label: '返回队伍中心', href: '/teams' },
+                { label: '返回队伍中心', href: domainPath('/teams') },
                 { label: '赛前组队' },
               ]
               : [
-                { label: '返回比赛', href: '/contest' },
-                { label: '比赛详情', href: `/contest/${encodeURIComponent(tid)}` },
+                { label: '返回比赛', href: domainPath('/contest') },
+                { label: '比赛详情', href: domainPath(`/contest/${encodeURIComponent(tid)}`) },
                 { label: '比赛队伍' },
               ]}
           />
@@ -471,7 +472,7 @@ export function ContestTeamsPage() {
               <span className="mt-1 block text-xs text-fg-subtle">
                 复制自{' '}
                 <a
-                  href={`/teams/${encodeURIComponent(String(copiedFromBatch.batchId))}`}
+                  href={domainPath(`/teams/${encodeURIComponent(String(copiedFromBatch.batchId))}`)}
                   className="font-medium text-brand-fg underline-offset-4 hover:underline"
                 >
                   {copiedFromBatch.name}

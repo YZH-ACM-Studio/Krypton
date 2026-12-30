@@ -16,6 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { AdminPage } from '@/components/admin/admin-page';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 
 interface DomainJoinInfo {
   name?: string;
@@ -26,6 +27,7 @@ interface DomainJoinSettings {
   method?: number;
   role?: string;
   code?: string;
+  group?: string;
 }
 
 interface DomainMiscPageData {
@@ -37,6 +39,7 @@ interface DomainMiscPageData {
   rolesWithText?: Array<[string, string]>;
   expirations?: Record<string, string>;
   url_prefix?: string;
+  joinUrl?: string;
   bindings?: Array<{ _id: number; loginip: string }>;
 }
 
@@ -149,6 +152,9 @@ export function DomainJoinApplicationsPage() {
   const rolesWithText = data.rolesWithText || [];
   const expirations = data.expirations || {};
   const urlPrefix = data.url_prefix || '';
+  const joinUrl = data.joinUrl || (urlPrefix
+    ? `${urlPrefix}${domainPath('/domain/join').replace(/^\//, '')}${joinSettings?.method === 2 && joinSettings.code ? `?code=${encodeURIComponent(joinSettings.code)}` : ''}`
+    : '');
 
   const METHOD_LABELS: Record<number, string> = {
     0: '禁止加入',
@@ -171,9 +177,9 @@ export function DomainJoinApplicationsPage() {
               <Code className="min-w-0 break-all">{joinSettings.code}</Code>
             </div>
           )}
-          {urlPrefix && (
+          {joinUrl && (
             <p className="mt-2 min-w-0 text-xs text-fg-subtle">
-              加入链接: <Code className="break-all">{urlPrefix}domain/join</Code>
+              加入链接: <Code className="break-all">{joinUrl}</Code>
             </p>
           )}
         </Panel>
@@ -223,7 +229,7 @@ export function DomainJoinApplicationsPage() {
           </FormField>
 
           <FormField label="加入用户组 (可选)" htmlFor="group">
-            <Input id="group" name="group" placeholder="组名" />
+            <Input id="group" name="group" defaultValue={joinSettings?.group || ''} placeholder="组名" />
           </FormField>
 
           <div className="flex justify-end">

@@ -2,9 +2,13 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExamContestShell } from '../src/components/layout/exam-shell';
 import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '../src/lib/bootstrap';
-import { ContestDetailPage } from '../src/pages/contests';
+import { ContestDetailPage, ContestsPage } from '../src/pages/contests';
+import { ContestManagePage, ContestUserPage } from '../src/pages/contest-manage';
+import { ExamContestManagePage } from '../src/pages/contest-exam-manage';
+import { ContestTeamsPage } from '../src/pages/contest-teams';
 import { DiscussionDetailPage } from '../src/pages/discussions';
 import { ProblemDetailPage } from '../src/pages/problem-detail';
+import { VirtualContestPage } from '../src/pages/virtual-contest';
 
 const PROBLEM_PID = 'P1002';
 const PROBLEM_URL = `/p/${PROBLEM_PID}`;
@@ -470,6 +474,176 @@ describe('discussion entries follow canViewDiscussion', () => {
       expect(currentExamSections()).toEqual(['讨论']);
       expect(screen.getByRole('heading', { name: DISCUSSION_COPY })).toBeTruthy();
       expect(screen.getByText(DISCUSSION_TITLE)).toBeTruthy();
+    });
+  });
+
+  describe('domain-prefixed navigation links (W4-07)', () => {
+    afterEach(() => {
+      window.history.replaceState(null, '', '/');
+    });
+
+    it('preserves /d/:domainId/ on ProblemDetailPage virtual back link and discussionNode fallback (T03B-03)', () => {
+      window.history.replaceState(null, '', `/d/demo/p/${PROBLEM_PID}?tid=${CONTEST_TID}&virtual=1`);
+      const boot = bootstrap('problem_detail.html', {
+        mode: 'contest',
+        virtualContestActive: true,
+        tdoc: { docId: CONTEST_TID, title: '校赛', rule: 'acm' },
+        discussionCount: 2,
+        pdoc: { docId: 1002, pid: PROBLEM_PID, title: 'A+B Problem', content: '求和' },
+      }, true);
+      boot.urls = {
+        ...URLS,
+        problemDetail: `/d/demo${URLS.problemDetail}`,
+        records: `/d/demo${URLS.records}`,
+        recordDetail: `/d/demo${URLS.recordDetail}`,
+        discussionNode: '',
+      };
+      const virtualView = render(<BootstrapProvider bootstrap={boot}><ProblemDetailPage /></BootstrapProvider>);
+
+      const virtualLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(virtualLinks).toContain(`/d/demo/contest/${CONTEST_TID}/virtual`);
+      virtualView.unmount();
+
+      window.history.replaceState(null, '', `/d/demo/p/${PROBLEM_PID}`);
+      const normalBoot = bootstrap('problem_detail.html', {
+        mode: 'normal',
+        discussionCount: 2,
+        pdoc: { docId: 1002, pid: PROBLEM_PID, title: 'A+B Problem', content: '求和' },
+      }, true);
+      normalBoot.urls = {
+        ...URLS,
+        problemDetail: `/d/demo${URLS.problemDetail}`,
+        records: `/d/demo${URLS.records}`,
+        recordDetail: `/d/demo${URLS.recordDetail}`,
+        discussionNode: '',
+      };
+      render(<BootstrapProvider bootstrap={normalBoot}><ProblemDetailPage /></BootstrapProvider>);
+      const normalLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(normalLinks).toContain('/d/demo/discuss/problem/1002');
+    });
+
+    it('preserves /d/:domainId/ on VirtualContestPage, ContestsPage team link, and ContestTeamsPage (T04-D03 / O-T06-05 / T06-B-5)', () => {
+      window.history.replaceState(null, '', `/d/demo/contest/${CONTEST_TID}/virtual`);
+      const vpBoot = bootstrap('contest_virtual.html', {
+        tdoc: { docId: CONTEST_TID, title: '校赛', rule: 'acm' },
+        attempt: {
+          _id: 'att-vp-1',
+          status: 'active',
+          remainingMs: 300_000,
+          snapshot: { pids: [1002] },
+          detail: {},
+        },
+        pdict: { 1002: { title: 'A+B' } },
+        rejudgePreview: { attemptId: 'att-vp-1', count: 1, recordIds: ['rec-1'], snapshotRule: 'acm' },
+        canManage: true,
+        adminAttempts: [{ _id: 'att-admin-1', uid: 7, uname: 's', status: 'ended', accept: 1 }],
+      });
+      vpBoot.urls = { ...URLS, contestDetail: `/d/demo${URLS.contestDetail}` };
+      const vpView = render(<BootstrapProvider bootstrap={vpBoot}><VirtualContestPage /></BootstrapProvider>);
+      expect(document.querySelector(`form[action="/d/demo/contest/${CONTEST_TID}/virtual/rejudge"]`)).not.toBeNull();
+      const vpLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(vpLinks).toContain(`/d/demo/p/1002?tid=${CONTEST_TID}&virtual=1`);
+      expect(vpLinks).toContain(`/d/demo/contest/${CONTEST_TID}/virtual/rejudge?attemptId=att-admin-1`);
+      vpView.unmount();
+
+      window.history.replaceState(null, '', '/d/demo/contest');
+      const listBoot = bootstrap('contest_main.html', {
+        tdocs: [{ docId: CONTEST_TID, title: '团队校赛', rule: 'acm', participationMode: 'team', beginAt: '2099-01-01T00:00:00.000Z', endAt: '2099-01-01T05:00:00.000Z' }],
+        tsdict: {},
+        page: 1,
+        tpcount: 1,
+      });
+      listBoot.urls = { ...URLS, contests: `/d/demo${URLS.contests}`, contestDetail: `/d/demo${URLS.contestDetail}` };
+      const listView = render(<BootstrapProvider bootstrap={listBoot}><ContestsPage /></BootstrapProvider>);
+      const teamLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(teamLinks).toContain(`/d/demo/contest/${CONTEST_TID}/teams`);
+      listView.unmount();
+
+      window.history.replaceState(null, '', `/d/demo/contest/${CONTEST_TID}/teams`);
+      const ctBoot = bootstrap('contest_teams.html', {
+        workspaceKind: 'contest',
+        tdoc: { docId: CONTEST_TID, title: '团队校赛', rule: 'acm' },
+        teams: [],
+        users: {},
+        capabilities: {},
+      });
+      const ctView = render(<BootstrapProvider bootstrap={ctBoot}><ContestTeamsPage /></BootstrapProvider>);
+      const ctLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(ctLinks).toContain('/d/demo/contest');
+      expect(ctLinks).toContain(`/d/demo/contest/${CONTEST_TID}`);
+      ctView.unmount();
+
+      window.history.replaceState(null, '', '/d/demo/teams/batch-2');
+      const batchBoot = bootstrap('team_batch_manage.html', {
+        workspaceKind: 'batch',
+        batch: { _id: 'batch-2', name: '二批' },
+        copiedFromBatch: { batchId: 'batch-1', name: '一批' },
+        teams: [],
+        users: {},
+        capabilities: {},
+      });
+      const batchView = render(<BootstrapProvider bootstrap={batchBoot}><ContestTeamsPage /></BootstrapProvider>);
+      const batchLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(batchLinks).toContain('/d/demo/teams');
+      expect(batchLinks).toContain('/d/demo/teams/batch-1');
+      batchView.unmount();
+    });
+
+    it('preserves /d/:domainId/ on ContestManagePage, ContestUserPage, and ExamContestManagePage links (T06-D-06 / T06-B-5)', () => {
+      window.history.replaceState(null, '', `/d/demo/contest/${CONTEST_TID}/management`);
+      const oiBoot = bootstrap('contest_manage.html', {
+        tdoc: {
+          docId: CONTEST_TID,
+          title: 'OI 比赛',
+          rule: 'oi',
+          owner: 7,
+          pids: [1002],
+          setConfig: { settings: {} },
+        },
+        files: [],
+        privateFiles: [],
+        pdict: {},
+      });
+      oiBoot.urls = { ...URLS, contestDetail: `/d/demo${URLS.contestDetail}` };
+      const oiView = render(<BootstrapProvider bootstrap={oiBoot}><ContestManagePage /></BootstrapProvider>);
+      const oiLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(oiLinks).toContain(`/d/demo/manage/grading/${CONTEST_TID}`);
+      expect(oiLinks).toContain(`/d/demo/record?tid=${CONTEST_TID}`);
+      expect(oiLinks).toContain(`/d/demo/teach/oi/${CONTEST_TID}/compose`);
+      oiView.unmount();
+
+      const userBoot = bootstrap('contest_user.html', {
+        tdoc: { docId: CONTEST_TID, title: '团队赛', rule: 'acm', participationMode: 'team', owner: 7, pids: [1002] },
+        tsdocs: [],
+        udict: {},
+      });
+      userBoot.urls = { ...URLS, contestDetail: `/d/demo${URLS.contestDetail}` };
+      const userView = render(<BootstrapProvider bootstrap={userBoot}><ContestUserPage /></BootstrapProvider>);
+      expect(Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'))).toContain(
+        `/d/demo/contest/${CONTEST_TID}/teams`,
+      );
+      userView.unmount();
+
+      const examBoot = bootstrap('contest_manage.html', {
+        tdoc: {
+          docId: CONTEST_TID,
+          title: '期中考试',
+          rule: 'exam',
+          owner: 7,
+          pids: [1002],
+          setConfig: { settings: {} },
+        },
+        files: [],
+        privateFiles: [],
+        pdict: {},
+      });
+      examBoot.urls = { ...URLS, contestDetail: `/d/demo${URLS.contestDetail}` };
+      const examView = render(<BootstrapProvider bootstrap={examBoot}><ExamContestManagePage /></BootstrapProvider>);
+      const examLinks = Array.from(document.querySelectorAll('a'), (el) => el.getAttribute('href'));
+      expect(examLinks).toContain(`/d/demo/manage/grading/${CONTEST_TID}`);
+      expect(examLinks).toContain(`/d/demo/record?tid=${CONTEST_TID}`);
+      expect(examLinks).toContain(`/d/demo/teach/exam/${CONTEST_TID}/compose`);
+      examView.unmount();
     });
   });
 });

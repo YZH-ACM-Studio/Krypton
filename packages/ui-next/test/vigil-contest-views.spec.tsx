@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -245,7 +245,7 @@ describe('contest views in Vigil', () => {
     act(() => socket.emit({ ...msg, status: 'locked' }));
     await userEvent.click(screen.getByRole('button', { name: '解锁屏幕' }));
     expect(api.sendProctorCommandV2).toHaveBeenCalledWith({
-      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'unlock_screen',
+      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'unlock_screen', actor: { uid: 2 },
     }, expect.any(AbortSignal));
     act(() => socket.emit({ ...msg, status: 'online' }));
     expect(screen.getByRole('button', { name: '锁屏' })).toBeInTheDocument();
@@ -258,7 +258,7 @@ describe('contest views in Vigil', () => {
     });
     await userEvent.click(screen.getByRole('button', { name: '实时截屏' }));
     expect(api.sendProctorCommandV2).toHaveBeenCalledWith(expect.objectContaining({
-      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'capture_screenshot',
+      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'capture_screenshot', actor: { uid: 2 },
     }), expect.any(AbortSignal));
     const signal = api.sendProctorCommandV2.mock.calls.at(-1)?.[1];
     expect(signal.aborted).toBe(false);
@@ -777,5 +777,242 @@ describe('contest views in Vigil', () => {
     } finally {
       infoSpy.mockRestore();
     }
+  });
+
+  it('wires screenshot, lock, unlock, and message actions in double-click LivePlayerDialog and locked StudentDetailSheet (T12-D-01)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'));
+    const user = userEvent.setup();
+    try {
+      api.listContestStudents.mockResolvedValue({
+        page: 1,
+        total: 2,
+        counters: { total: 2, online: 1, locked: 1 },
+        audienceCounts: { all: 2, online: 2, anomaly: 0 },
+        items: [
+          { machineId: 'm1', examSessionId: 's1', bindingEpoch: 2, uid: 101, name: '张三', status: 'online', eventCount: 0 },
+          { machineId: 'm2', examSessionId: 's2', bindingEpoch: 4, uid: 102, name: '李四', status: 'locked', eventCount: 0 },
+        ],
+      });
+      controls.mockResolvedValue({
+        examId: 'current',
+        contestDomainId: 'course',
+        contestType: 'exam',
+        contestRule: 'exam',
+        contestEndAt: null,
+        entryMode: 'client_required',
+        clientLoginBlockAfterMinutes: 30,
+        canManageExamAnswers: false,
+        examControlSupported: true,
+        canAdjustClientPerformance: false,
+        canApproveOpenException: false,
+        seatRosterStatus: 'none',
+        byUid: {},
+      });
+      api.sendProctorCommandV2.mockImplementation(async (req: { targetMachineId?: string; command?: string }) => ({
+        command_ids: [`cmd-${req.command ?? 'live'}`],
+        targets: [req.targetMachineId ?? 'm1'],
+        pushed: [req.targetMachineId ?? 'm1'],
+        offline: [],
+        failed: [],
+        unknown: [],
+        skipped: 0,
+      }));
+
+      render(<AdminVigilExamDetailPage />);
+      const zhang = await screen.findByText('张三');
+      await user.dblClick(zhang);
+
+      const shotBtn = await screen.findByRole('button', { name: '截屏' });
+      expect(shotBtn).toBeEnabled();
+      await user.click(shotBtn);
+      await waitFor(() => {
+        expect(api.sendProctorCommandV2).toHaveBeenCalledWith(expect.objectContaining({
+          contestId: 'current',
+          targetMachineId: 'm1',
+          expectedSessionId: 's1',
+          bindingEpoch: 2,
+          command: 'capture_screenshot',
+          actor: { uid: 2 },
+        }), expect.any(AbortSignal));
+      });
+      act(() => socket.emit({
+        type: 'command_result',
+        contestId: 'current',
+        commandId: 'cmd-capture_screenshot',
+        machineId: 'm1',
+        examSessionId: 's1',
+        result: 'ok',
+      }));
+
+      await user.click(screen.getByRole('button', { name: '锁屏' }));
+      await screen.findByText('锁定学生屏幕');
+      await user.click(screen.getByRole('button', { name: '确认锁屏' }));
+      await waitFor(() => {
+        expect(api.sendProctorCommandV2).toHaveBeenCalledWith(expect.objectContaining({
+          contestId: 'current',
+          targetMachineId: 'm1',
+          expectedSessionId: 's1',
+          bindingEpoch: 2,
+          command: 'lock_screen',
+          actor: { uid: 2 },
+        }), expect.any(AbortSignal));
+      });
+      act(() => socket.emit({
+        type: 'command_result',
+        contestId: 'current',
+        commandId: 'cmd-lock_screen',
+        machineId: 'm1',
+        examSessionId: 's1',
+        result: 'ok',
+      }));
+      await waitFor(() => expect(screen.queryByText('锁定学生屏幕')).toBeNull());
+
+      await user.click(screen.getByRole('button', { name: '消息' }));
+      expect(await screen.findByText('向 张三 发送消息')).toBeInTheDocument();
+      await user.type(screen.getByPlaceholderText('发送给学生的消息内容…'), '直播窗口提醒');
+      await user.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => {
+        expect(notice).toHaveBeenCalledWith('current', expect.objectContaining({
+          action: 'send',
+          machineId: 'm1',
+          expectedSessionId: 's1',
+          bindingEpoch: 2,
+        }), expect.any(AbortSignal));
+      });
+      await screen.findByText('发送结果待核，请先核对本条通知。');
+
+      await user.click(screen.getByRole('button', { name: '取消' }));
+      await user.click(screen.getByRole('button', { name: '关闭' }));
+      await user.click(screen.getByText('李四'));
+      await user.click(await screen.findByRole('button', { name: '查看实时画面' }));
+      const liveDialog = await screen.findByRole('dialog', { name: /直播 · 李四/ });
+      const unlockInLive = within(liveDialog).getByRole('button', { name: '解锁屏幕' });
+      expect(within(liveDialog).queryByRole('button', { name: '锁屏' })).toBeNull();
+      await user.click(unlockInLive);
+      expect(screen.queryByText('锁定学生屏幕')).toBeNull();
+      await waitFor(() => {
+        expect(api.sendProctorCommandV2).toHaveBeenCalledWith(expect.objectContaining({
+          contestId: 'current',
+          targetMachineId: 'm2',
+          expectedSessionId: 's2',
+          bindingEpoch: 4,
+          command: 'unlock_screen',
+          actor: { uid: 2 },
+        }), expect.any(AbortSignal));
+      });
+      act(() => socket.emit({
+        type: 'command_result',
+        contestId: 'current',
+        commandId: 'cmd-unlock_screen',
+        machineId: 'm2',
+        examSessionId: 's2',
+        result: 'ok',
+      }));
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('hides 允许重进 in SessionsTable for exam-control contests and points to StudentAnswerControlPanel (T10A-05)', async () => {
+    controls.mockResolvedValue({
+      examId: 'current',
+      contestDomainId: 'course',
+      contestType: 'exam',
+      contestRule: 'exam',
+      contestEndAt: null,
+      entryMode: 'client_required',
+      clientLoginBlockAfterMinutes: 30,
+      canManageExamAnswers: true,
+      examControlSupported: true,
+      canAdjustClientPerformance: false,
+      canApproveOpenException: false,
+      seatRosterStatus: 'none',
+      byUid: {},
+    });
+    api.fetchExamSessions.mockResolvedValueOnce([{
+      id: 's-fin',
+      oj_contest_id: 'current',
+      oj_user_id: 5,
+      machine_id: 'seat-fin',
+      began_at: '2026-01-01T00:00:00Z',
+      status: 'student_finished',
+    }]);
+    const show = await openDetail();
+    await show('会话表');
+    await screen.findByText('主动结束');
+    expect(screen.queryByRole('button', { name: '允许重进' })).toBeNull();
+    expect(screen.getByText(/作答控制/)).toBeInTheDocument();
+  });
+
+  it('fetches controlMeta once per non-empty student list, tab switches, empty-roster sessions, and errors (P48-3)', async () => {
+    const metaPayload = {
+      examId: 'current',
+      contestDomainId: 'course',
+      contestType: 'exam' as const,
+      contestRule: 'exam',
+      contestEndAt: null,
+      entryMode: 'client_required',
+      clientLoginBlockAfterMinutes: 30,
+      canManageExamAnswers: true,
+      examControlSupported: true,
+      canAdjustClientPerformance: false,
+      canApproveOpenException: false,
+      seatRosterStatus: 'none' as const,
+      byUid: {},
+    };
+    controls.mockResolvedValue(metaPayload);
+    api.listContestStudents.mockResolvedValue({
+      page: 1,
+      total: 2,
+      counters: { total: 2, online: 2, anomaly: 0 },
+      audienceCounts: { all: 2, online: 2, anomaly: 0 },
+      items: [
+        { machineId: 'm1', examSessionId: 's1', bindingEpoch: 1, uid: 101, name: '同学甲', status: 'online', eventCount: 0 },
+        { machineId: 'm2', examSessionId: 's2', bindingEpoch: 1, uid: 102, name: '同学乙', status: 'online', eventCount: 0 },
+      ],
+    });
+    const user = userEvent.setup();
+    const view = render(<AdminVigilExamDetailPage />);
+    await screen.findByText('同学甲');
+    await waitFor(() => expect(controls).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(controls).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByLabelText('更多视图'));
+    await user.click(await screen.findByRole('option', { name: '事件表' }));
+    await user.click(screen.getByLabelText('更多视图'));
+    await user.click(await screen.findByRole('option', { name: '审批表' }));
+    expect(controls).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    controls.mockReset().mockResolvedValue(metaPayload);
+    api.listContestStudents.mockResolvedValue({
+      page: 1,
+      total: 0,
+      counters: {},
+      audienceCounts: { all: 0, online: 0, anomaly: 0 },
+      items: [],
+    });
+    const showEmpty = await openDetail();
+    expect(controls).not.toHaveBeenCalled();
+    await showEmpty('会话表');
+    await waitFor(() => expect(controls).toHaveBeenCalledTimes(1));
+    await showEmpty('审批表');
+    await showEmpty('会话表');
+    expect(controls).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    controls.mockReset().mockRejectedValue(new Error('controls_unavailable'));
+    const showErr = await openDetail();
+    await showErr('会话表');
+    await waitFor(() => expect(controls).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(controls).toHaveBeenCalledTimes(1);
   });
 });

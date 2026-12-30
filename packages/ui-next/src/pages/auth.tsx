@@ -7,13 +7,26 @@ import { Input } from '@/components/ui/input';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
+
+interface LoginMethodItem {
+  id: string;
+  text?: string;
+  name?: string;
+  icon?: string;
+}
 
 interface AuthPageData {
   mail?: string;
-  oauth?: Array<{ type: string; name: string }>;
+  loginMethods?: LoginMethodItem[];
+  builtInLogin?: boolean;
   uname?: string;
   signingReturn?: string;
   signingAuthLinks?: { login: string; register: string; lostpass: string; oauth: Record<string, string> };
+  pending?: boolean;
+  graceDays?: number;
+  actionUrl?: string;
+  guidance?: string;
 }
 
 function useAuth() {
@@ -172,22 +185,40 @@ function AuthForm({ title, description, submit, children, footer, providers }: A
 
 export function LoginPage() {
   const { data, domain, register, lostpass } = useAuth();
+  const methods = data.loginMethods || [];
+  const providers = methods.length ? (
+    <div className="flex flex-col gap-3">
+      {data.builtInLogin !== false ? <p className="text-center text-xs text-fg-subtle">其他登录方式</p> : null}
+      {methods.map((item) => (
+        <Button key={item.id} asChild variant={data.builtInLogin === false ? 'primary' : 'secondary'} size="lg">
+          <a href={data.signingAuthLinks?.oauth?.[item.id] || domainPath(`/oauth/${encodeURIComponent(item.id)}/login`)}>
+            {item.text || item.name || item.id}
+          </a>
+        </Button>
+      ))}
+    </div>
+  ) : null;
+
+  if (data.builtInLogin === false) {
+    return (
+      <div className="flex flex-col gap-6">
+        <PageHeader
+          title="欢迎回来"
+          description={domain.id === 'system' ? '登录你的 Krypton 账号' : <>登录到 <span className="break-all">{domain.name}</span></>}
+        />
+        {data.signingReturn ? <Alert tone="info">登录并绑定身份后，将返回知情书签署页。</Alert> : null}
+        {providers}
+      </div>
+    );
+  }
+
   return (
     <AuthForm
       title="欢迎回来"
       description={domain.id === 'system' ? '登录你的 Krypton 账号' : <>登录到 <span className="break-all">{domain.name}</span></>}
       submit="登录"
       footer={<>还没有账号？ <a href={register} className="font-medium text-brand-fg">立即注册</a></>}
-      providers={data.oauth?.length ? (
-        <div className="flex flex-col gap-3">
-          <p className="text-center text-xs text-fg-subtle">其他登录方式</p>
-          {data.oauth.map((item) => (
-            <Button key={item.type} asChild variant="secondary" size="lg">
-              <a href={data.signingAuthLinks ? data.signingAuthLinks.oauth[item.type] : `/oauth/${item.type}/login`}>{item.name || item.type}</a>
-            </Button>
-          ))}
-        </div>
-      ) : null}
+      providers={providers}
     >
       <AccountField />
       <PasswordField lostpass={lostpass} />
@@ -299,6 +330,40 @@ export function LogoutPage() {
         </Button>
       </form>
     </div>
+  );
+}
+
+export function UserDeletePage() {
+  const { data } = useAuth();
+  const { urls } = useBootstrap();
+  const graceDays = typeof data.graceDays === 'number' && data.graceDays > 0 ? data.graceDays : 7;
+  const actionUrl = data.actionUrl || domainPath('/user/delete');
+
+  return (
+    <Page width="form">
+      <PageHeader title="删除账号" description={`确认后将进入 ${graceDays} 天宽限期`} />
+      <Panel>
+        <form method="post" action={actionUrl} className="flex flex-col gap-5">
+          <Alert tone="warning">{data.guidance || `提交当前密码确认后，账号将在 ${graceDays} 天宽限期结束后执行删除清理。`}</Alert>
+          <FormField label="当前密码" htmlFor="user-delete-password">
+            <Input
+              id="user-delete-password"
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              required
+              placeholder="输入当前密码以确认删除"
+            />
+          </FormField>
+          <div className="flex justify-end gap-3">
+            <Button asChild variant="ghost">
+              <a href={domainPath(urls.security || '/home/security')}>取消</a>
+            </Button>
+            <Button type="submit" variant="danger">确认删除账号</Button>
+          </div>
+        </form>
+      </Panel>
+    </Page>
   );
 }
 

@@ -5,6 +5,7 @@ import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTi
 import { FormField } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { TableAction, TableActions } from '@/components/ui/table-actions';
+import { domainPath } from '@/lib/domain-path';
 
 export interface RosterStudentRow {
   _id: string;
@@ -15,9 +16,10 @@ export interface RosterStudentRow {
 }
 
 export function currentUserbindReturnTo(fallback: string): string {
-  if (typeof window === 'undefined') return fallback;
+  const resolvedFallback = domainPath(fallback);
+  if (typeof window === 'undefined') return resolvedFallback;
   const path = `${window.location.pathname}${window.location.search}`;
-  return path.startsWith('/admin/userbind') ? path : fallback;
+  return /^(?:\/d\/[^/]+)?\/admin\/userbind(?:\/|\?|$)/.test(path) ? path : resolvedFallback;
 }
 
 export function StudentRosterActions({
@@ -32,6 +34,7 @@ export function StudentRosterActions({
   const [editOpen, setEditOpen] = useState(false);
   const [editMounted, setEditMounted] = useState(false);
   const bound = !!(student.boundUserId && student.boundUserId > 0);
+  const studentsAction = domainPath('/admin/userbind/students');
 
   return (
     <>
@@ -47,7 +50,7 @@ export function StudentRosterActions({
         </TableAction>
         {bound ? (
           <TableAction
-            formAction="/admin/userbind/students"
+            formAction={studentsAction}
             variant="destructive"
             icon={Unlink}
             confirm={`确认解绑学号「${student.studentId}」当前绑定的账号 UID ${student.boundUserId}？解绑后该账号将不再关联此学生记录。`}
@@ -64,7 +67,7 @@ export function StudentRosterActions({
           <>
             {showInviteToken ? (
               <TableAction
-                formAction="/admin/userbind/students"
+                formAction={studentsAction}
                 icon={KeyRound}
                 hidden={{ operation: 'generateStudentToken', studentRecordId: student._id }}
               >
@@ -72,7 +75,7 @@ export function StudentRosterActions({
               </TableAction>
             ) : null}
             <TableAction
-              formAction="/admin/userbind/students"
+              formAction={studentsAction}
               variant="destructive"
               icon={Trash2}
               confirm={`确认删除未绑定的学生记录「${student.studentId}」？此操作无法恢复。`}
@@ -109,7 +112,7 @@ function EditStudentDialog({
         </DialogHeader>
         <form
           method="post"
-          action="/admin/userbind/students"
+          action={domainPath('/admin/userbind/students')}
           className="flex min-w-0 flex-col"
           onSubmit={(event) => {
             const form = event.currentTarget;
@@ -194,7 +197,7 @@ export function RenameEntityDialog({
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
-        <form method="post" action={action} className="flex flex-col">
+        <form method="post" action={domainPath(action)} className="flex flex-col">
           <DialogBody className="space-y-5">
             <input type="hidden" name="operation" value="rename" />
             {Object.entries(hidden).map(([key, value]) => (

@@ -793,4 +793,25 @@ describe('records tab', () => {
     });
     expect(participantRequests(fetchWithRoster)[0]?.url.search).toBe('?fields=identity');
   });
+
+  it('preserves /d/:domainId/ prefix on /record fetch and submission row links (T04-D03)', async () => {
+    window.history.replaceState(null, '', `/d/cs2026/teach/homework/${TID}`);
+    const fetchMock = installFetch((url) => {
+      if (url.pathname === `/d/cs2026/teach/homework/${TID}/participants`) {
+        return jsonResponse(participantsResponse());
+      }
+      if (url.pathname === '/d/cs2026/record') {
+        return jsonResponse(recordResponse(pageOneRows()));
+      }
+      return hydroError(`unexpected ${url.pathname}`, 404);
+    });
+    renderRecords();
+
+    await waitFor(() => {
+      expect(document.querySelector(`a[href="/d/cs2026/record/${TODAY_ID}"]`)).not.toBeNull();
+    });
+    const requests = seenRequests(fetchMock).filter((req) => req.url.pathname === '/d/cs2026/record');
+    expect(requests.length).toBeGreaterThan(0);
+    expect(seenRequests(fetchMock).some((req) => req.url.pathname === '/record')).toBe(false);
+  });
 });

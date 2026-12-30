@@ -4,6 +4,7 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Toolbar } from '@/components/ui/page';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 
 export interface ModuleWorkspaceNavItem {
   key: string;
@@ -57,7 +58,7 @@ function moduleRailLink(item: ModuleWorkspaceNavItem, activeKey: string) {
   return (
     <a
       key={item.key}
-      href={item.href}
+      href={domainPath(item.href)}
       aria-current={active ? 'page' : undefined}
       className={cn(
         railItemClass,
@@ -125,7 +126,7 @@ export function ModuleWorkspace({
                 items={navItems.map((item) => ({
                   value: item.key,
                   label: item.label,
-                  href: item.href,
+                  href: domainPath(item.href),
                 }))}
               />
             </nav>

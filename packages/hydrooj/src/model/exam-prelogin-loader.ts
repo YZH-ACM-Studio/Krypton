@@ -1,4 +1,5 @@
 import { ObjectId } from 'mongodb';
+import { localizedErrorText, ValidationError } from '../error';
 import * as contestModel from './contest';
 import * as contestTeam from './contest-team';
 import { PERM } from './builtin';
@@ -298,6 +299,19 @@ export async function loadExamPreloginPreparation(
         publication.assignment.fingerprint !== assignment.fingerprint
     ) {
         throw new TypeError('exam_prelogin_assignment_not_published');
+    }
+    if (event.type === 'krypton' && event.contestId && typeof contestModel.get === 'function') {
+        const linkedContest = await contestModel.get(event.domainId, event.contestId).catch((error: unknown) => {
+            if (error instanceof Error && error.name === 'ContestNotFoundError') return null;
+            throw error;
+        });
+        if (linkedContest && linkedContest.vigilEnabled !== false && linkedContest.networkLockdownMode === true) {
+            throw new ValidationError(
+                'examPrelogin',
+                null,
+                localizedErrorText`关联比赛已启用「考试网络锁」，与考务活动的持久网络策略冲突；请先在比赛的「高级设置 → Vigil 反作弊」关闭网络锁。`,
+            );
+        }
     }
     let assignments: Array<{
         uid: number;

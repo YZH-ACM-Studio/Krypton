@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { Logger } from '@hydrooj/utils';
 import { ObjectId } from 'mongodb';
-import { Context, Handler, OplogModel, param, PermissionError, Types, ValidationError } from 'hydrooj';
+import { Context, Handler, localizedErrorText, OplogModel, param, PermissionError, Types, ValidationError } from 'hydrooj';
 import { ClassSigninClassroomMigrationError } from '../lib/classsignin-classroom-migration';
 import { throwExamTeacherValidationError } from '../lib/exam-teacher-http-error';
 import { PERM } from '../model/builtin';
@@ -99,6 +99,33 @@ function serializeExecution(execution: ExamNetworkExecutionDoc | null) {
         createdAt: execution.createdAt.toISOString(),
         updatedAt: execution.updatedAt.toISOString(),
     };
+}
+
+async function assertNoContestNetworkLockdownConflict(domainId: string, event: ExamEventDoc): Promise<void> {
+    if (event.type !== 'krypton' || !event.contestId) return;
+    const registered = (global as {
+        Hydro?: {
+            model?: {
+                contest?: {
+                    get?: (d: string, tid: ObjectId) => Promise<{ vigilEnabled?: boolean; networkLockdownMode?: boolean } | null>;
+                };
+            };
+        };
+    }).Hydro?.model?.contest?.get;
+    const getContest = typeof registered === 'function'
+        ? registered
+        : (require('../model/contest') as typeof import('../model/contest')).get;
+    const linked = await getContest(domainId, event.contestId).catch((error: unknown) => {
+        if (error instanceof Error && error.name === 'ContestNotFoundError') return null;
+        throw error;
+    });
+    if (linked && linked.vigilEnabled !== false && linked.networkLockdownMode === true) {
+        throw new ValidationError(
+            'examNetworkExecution',
+            null,
+            localizedErrorText`关联比赛已启用「考试网络锁」，与考务活动的持久网络策略冲突；请先在比赛的「高级设置 → Vigil 反作弊」关闭网络锁。`,
+        );
+    }
 }
 
 function sameRevisionRef(left: ExamNetworkRevisionRef, right: ExamNetworkRevisionRef): boolean {
@@ -324,6 +351,7 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                     if (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended') {
                         throw new ExamNetworkExecutionError('event_not_runnable');
                     }
+                    await assertNoContestNetworkLockdownConflict(domainId, event);
                     const currentExecution = await examNetworkExecutionService.get(domainId, eventId);
                     const currentConfigured = await resolveConfig(domainId, eventId, event.schoolId);
                     return { configured: currentConfigured, current: currentExecution };
@@ -354,6 +382,7 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                     if (event.lifecycle !== 'scheduled' || examEventDisplayStatus(event) === 'ended') {
                         throw new ExamNetworkExecutionError('event_not_runnable');
                     }
+                    await assertNoContestNetworkLockdownConflict(domainId, event);
                     const configured = await resolveConfig(domainId, eventId, event.schoolId);
                     if (configured.configRevision !== expectedConfigRevision) {
                         throw new ExamNetworkExecutionError('config_revision_conflict');
@@ -485,6 +514,7 @@ class ExamNetworkExecutionHandler extends ExamNetworkExecutionBaseHandler {
                     if (!current) throw new ExamNetworkExecutionError('execution_not_found');
                     if (event.lifecycle === 'archived') throw new ExamNetworkExecutionError('event_archived');
                     if (current.desiredState === 'active') {
+                        await assertNoContestNetworkLockdownConflict(domainId, event);
                         const configured = await resolveConfig(domainId, eventId, event.schoolId);
                         if (!sameRevisionRef(current.policyRef, configured.policyRef) || !sameRevisionRef(current.targetRef, configured.targetRef)) {
                             throw new ExamNetworkExecutionError('retry_requires_current_config');

@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { describe, expect, it } from 'vitest';
@@ -1140,5 +1140,64 @@ describe('teacherUserGroups sync UI', () => {
     expect(screen.getAllByRole('button', { name: '采用签到资料' })).toHaveLength(2);
     expect(screen.getAllByRole('button', { name: '保留本地记录' })).toHaveLength(3);
     expect(screen.getAllByRole('button', { name: '忽略' })).toHaveLength(3);
+  });
+
+  it('preserves /d/:domainId/ on AdminUserbindClasssigninPage forms, conflict filter tabs, pagination, and workspace nav', () => {
+    try {
+      window.history.replaceState(null, '', '/d/lab/admin/userbind/classsignin?status=open');
+      const overview = baseClassSigninOverview({
+        mappings: [
+          {
+            _id: 'm1',
+            sourceInstanceId: '11111111-1111-4111-8111-111111111111',
+            sourceSchoolId: '33333333-3333-4333-8333-333333333333',
+            sourceSchoolName: '测试源校',
+            localSchoolId: 'school-1',
+            localSchoolName: '中国民航大学',
+            enabled: true,
+          },
+        ],
+        conflicts: [
+          {
+            _id: 'c1',
+            sourceInstanceId: '11111111-1111-4111-8111-111111111111',
+            sourceSchoolId: '33333333-3333-4333-8333-333333333333',
+            localSchoolId: 'school-1',
+            localSchoolName: '中国民航大学',
+            sourceStudentId: 'src-1',
+            sourceStudentNumber: '20240011',
+            sourceRealName: '张三',
+            kind: 'ambiguous_oj_users',
+            reason: '多账号',
+            status: 'open',
+            existingStudentRecordId: null,
+            existingStudentId: null,
+            existingRealName: null,
+            existingBoundUserId: null,
+            candidateUserIds: [101],
+            resolvedAction: null,
+            resolvedBy: null,
+            resolvedAt: null,
+            createdAt: '2026-12-14T03:00:00.000Z',
+          },
+        ],
+        conflictTotal: 61,
+        conflictPage: 1,
+        conflictPageSize: 30,
+        conflictStatus: 'open',
+      });
+
+      renderWithBootstrap('admin_userbind_classsignin.html', <AdminUserbindClasssigninPage />, overview);
+      expect(formOf(screen.getByRole('button', { name: '立即同步' })).getAttribute('action')).toBe('/d/lab/admin/userbind/classsignin');
+      expect(formOf(screen.getByRole('button', { name: '保存同步配置' })).getAttribute('action')).toBe('/d/lab/admin/userbind/classsignin');
+      expect(formOf(screen.getByRole('button', { name: '停用' })).getAttribute('action')).toBe('/d/lab/admin/userbind/classsignin');
+      expect(formOf(screen.getByRole('button', { name: '保留本地记录' })).getAttribute('action')).toBe('/d/lab/admin/userbind/classsignin');
+      expect(screen.getByRole('tab', { name: '已解决' })).toHaveAttribute('href', '/d/lab/admin/userbind/classsignin?status=resolved');
+      expect(screen.getByRole('link', { name: '2' })).toHaveAttribute('href', '/d/lab/admin/userbind/classsignin?status=open&page=2');
+      expect(screen.getAllByRole('link', { name: '学校' }).some((el) => el.getAttribute('href') === '/d/lab/admin/userbind/schools')).toBe(true);
+    } finally {
+      cleanup();
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

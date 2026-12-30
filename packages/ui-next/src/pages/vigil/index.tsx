@@ -69,6 +69,7 @@ import {
   approveRequest,
   mergeMonotonicStudentListResponse,
   parseVigilNetworkWindowUpdate,
+  proctorTarget,
   type StudentControlProjectionPatch,
   fetchApprovals,
   fetchClients,
@@ -101,6 +102,7 @@ import { useVigilSocket, type VigilEventMessage } from '@/hooks/use-vigil-socket
 import { useProctorCommands, notifyCommandResult } from '@/hooks/use-proctor-commands';
 import { StudentCard } from '@/pages/vigil/student-card';
 import { StudentDetailSheet } from '@/pages/vigil/student-detail-sheet';
+import { ConfirmActionDialog } from '@/pages/vigil/confirm-action-dialog';
 import { MediaNodeBadge } from '@/pages/vigil/media-node-badge';
 import { NoticeHistory } from './notice-results';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
@@ -1330,16 +1332,20 @@ function ContestMonitor() {
     return Array.from(uids).sort((a, b) => a - b).join(',');
   }, [students]);
 
+  const needMetaForSessions = !studentUidsKey && secondary === 'sessions' && controlMeta === null;
+
   // Fetch OJ-authoritative student control projections for visible UIDs and merge monotonically.
   useEffect(() => {
-    if (!examId || !studentUidsKey) return undefined;
-    const uids = studentUidsKey.split(',').map((raw) => Number(raw)).filter((n) => Number.isSafeInteger(n) && n > 0);
-    if (uids.length === 0) return undefined;
+    if (!examId || (!studentUidsKey && !needMetaForSessions)) return undefined;
+    const uids = studentUidsKey
+      ? studentUidsKey.split(',').map((raw) => Number(raw)).filter((n) => Number.isSafeInteger(n) && n > 0)
+      : [];
+    if (uids.length === 0 && !needMetaForSessions) return undefined;
     const controller = new AbortController();
     const finish = beginControls(controller.signal);
-    void fetchVigilExamStudentControls(examId, uids, { signal: controller.signal })
+    void Promise.resolve(fetchVigilExamStudentControls(examId, uids, { signal: controller.signal }))
       .then((resp) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !resp) return;
         setControlMeta({
           contestDomainId: resp.contestDomainId,
           contestType: resp.contestType,
@@ -1379,7 +1385,60 @@ function ContestMonitor() {
     return () => {
       controller.abort();
     };
-  }, [examId, controlVersion, beginControls, setStudentResp, studentUidsKey]);
+  }, [examId, controlVersion, beginControls, setStudentResp, studentUidsKey, needMetaForSessions]);
+
+  const [liveDialogSubstate, setLiveDialogSubstate] = useState<{ binding: string; lockOpen: boolean; messageOpen: boolean } | null>(null);
+  const liveBinding = selection?.view === 'live' && selectedStudent && selectedStudent.status !== 'ended'
+    ? selection.binding
+    : null;
+  const liveLockOpen = Boolean(liveBinding && liveDialogSubstate?.binding === liveBinding && liveDialogSubstate.lockOpen);
+  const liveMessageOpen = Boolean(liveBinding && liveDialogSubstate?.binding === liveBinding && liveDialogSubstate.messageOpen);
+  const setLiveLockOpen = useCallback((open: boolean) => {
+    setLiveDialogSubstate((prev) => {
+      if (!liveBinding) return null;
+      return {
+        binding: liveBinding,
+        lockOpen: open,
+        messageOpen: prev?.binding === liveBinding ? prev.messageOpen : false,
+      };
+    });
+  }, [liveBinding]);
+  const setLiveMessageOpen = useCallback((open: boolean) => {
+    setLiveDialogSubstate((prev) => {
+      if (!liveBinding) return null;
+      return {
+        binding: liveBinding,
+        lockOpen: prev?.binding === liveBinding ? prev.lockOpen : false,
+        messageOpen: open,
+      };
+    });
+  }, [liveBinding]);
+
+  const handleLiveImmediate = useCallback((command: 'capture_screenshot' | 'unlock_screen') => {
+    if (!selectedStudent || selectedStudent.status === 'ended') return;
+    void sendCommand({
+      ...proctorTarget(selectedStudent),
+      command,
+      payload: command === 'capture_screenshot' ? { reason_tag: 'command' } : undefined,
+    }).catch((error: unknown) => {
+      console.error('[vigil] 学生端命令发送失败', {
+        contestId: examId,
+        command,
+        sessionId: selectedStudent.examSessionId,
+        reason: error instanceof Error ? error.name : 'unknown',
+      });
+    });
+  }, [examId, selectedStudent, sendCommand]);
+
+  const handleLiveLock = useCallback(async (reason: string) => {
+    if (!selectedStudent || selectedStudent.status === 'ended') return;
+    await sendCommand({
+      ...proctorTarget(selectedStudent),
+      command: 'lock_screen',
+      payload: { message: '请等待监考老师指示' },
+      reason: reason || undefined,
+    });
+  }, [selectedStudent, sendCommand]);
 
   const handleControlStateSynced = useCallback((snapshot: StudentControlSnapshot) => {
     const key = String(snapshot.uid);
@@ -1961,7 +2020,12 @@ function ContestMonitor() {
               emptyMessage="此考试暂无会话。"
               emptyIcon={Layers}
             >
-              <SessionsTable sessions={sessionsQ.data ?? []} proctorOjUserId={bs.user.id} onChanged={onSessionChanged} />
+              <SessionsTable
+                sessions={sessionsQ.data ?? []}
+                proctorOjUserId={bs.user.id}
+                examControlSupported={controlMeta?.examControlSupported}
+                onChanged={onSessionChanged}
+              />
             </VigilQueryBody>
           )}
           {secondary === 'approvals' && (
@@ -2068,6 +2132,32 @@ function ContestMonitor() {
             contestId={examId}
             student={selectedStudent}
             recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
+            onCaptureScreenshot={() => handleLiveImmediate('capture_screenshot')}
+            onLockScreen={() => setLiveLockOpen(true)}
+            onUnlockScreen={() => handleLiveImmediate('unlock_screen')}
+            onSendMessage={() => setLiveMessageOpen(true)}
+          />
+          <ConfirmActionDialog
+            open={liveLockOpen}
+            onOpenChange={setLiveLockOpen}
+            title="锁定学生屏幕"
+            description={
+              <>
+                确定要锁定 <strong>{selectedStudent.name}</strong>
+                {selectedStudent.studentId && <span className="ml-1 font-mono text-xs">{selectedStudent.studentId}</span>}{' '}
+                的屏幕吗？学生将看到全屏遮罩，无法答题，直到解锁。
+              </>
+            }
+            confirmLabel="确认锁屏"
+            confirmVariant="destructive"
+            onConfirm={handleLiveLock}
+          />
+          <SendMessageDialog
+            contestId={examId}
+            open={liveMessageOpen}
+            onOpenChange={setLiveMessageOpen}
+            student={selectedStudent}
+            sendCommand={sendCommand}
           />
         </Suspense>
       ) : null}
@@ -2144,7 +2234,17 @@ function isFinishPending(session: VigilExamSession) {
   return session.status === 'active' && session.close_reason === 'student_finish_pending';
 }
 
-function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: VigilExamSession[]; proctorOjUserId?: number; onChanged: () => void }) {
+function SessionsTable({
+  sessions,
+  proctorOjUserId,
+  examControlSupported,
+  onChanged,
+}: {
+  sessions: VigilExamSession[];
+  proctorOjUserId?: number;
+  examControlSupported?: boolean;
+  onChanged: () => void;
+}) {
   const [invalidateTarget, setInvalidateTarget] = useState<VigilExamSession | null>(null);
   const [resetTarget, setResetTarget] = useState<VigilExamSession | null>(null);
   const [reason, setReason] = useState('监考老师作废本次客户端会话');
@@ -2178,7 +2278,13 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
       setResetTarget(null);
       onChanged();
     } catch (e) {
-      setActionError(e instanceof Error && e.message ? e.message : '重置主动结束状态失败');
+      if (e instanceof VigilHttpError && e.status === 409) {
+        setResetTarget(null);
+        setActionError(e.detail);
+        onChanged();
+      } else {
+        setActionError(e instanceof Error && e.message ? e.message : '重置主动结束状态失败');
+      }
     } finally {
       setBusy(false);
     }
@@ -2240,10 +2346,14 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
                   </Button>
                 )}
                 {s.status === 'student_finished' && (
-                  <Button size="sm" variant="secondary" onClick={() => setResetTarget(s)} disabled={busy}>
-                    <RefreshCw />
-                    允许重进
-                  </Button>
+                  examControlSupported === true ? (
+                    <span className="text-xs text-fg-subtle">前往考生详情「作答控制」撤回交卷</span>
+                  ) : (
+                    <Button size="sm" variant="secondary" onClick={() => setResetTarget(s)} disabled={busy}>
+                      <RefreshCw />
+                      允许重进
+                    </Button>
+                  )
                 )}
               </TableCell>
             </TableRow>
@@ -2304,7 +2414,7 @@ function SessionsTable({ sessions, proctorOjUserId, onChanged }: { sessions: Vig
       </Dialog>
 
       <Dialog
-        open={!!resetTarget}
+        open={!!resetTarget && examControlSupported !== true}
         onOpenChange={(open) => {
           if (!open && !busy) setResetTarget(null);
         }}

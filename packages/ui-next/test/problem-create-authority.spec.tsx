@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ProblemEditorWorkspace } from '../src/components/problem-editor-workspace.tsx';
 import {
   ManagedKnowledgeSuggestionField,
   ManagedPublishProtocolFields,
@@ -217,5 +218,25 @@ describe('managed programming creation authority UI', () => {
     const broad = renderToStaticMarkup(<ProblemCreationActions canCreateAny canImport />);
     expect(broad).to.include('href="/problem/create"');
     expect(broad).to.include('href="/problem/import/hydro"');
+  });
+
+  afterEach(() => {
+    if (typeof window !== 'undefined') window.history.replaceState(null, '', '/');
+  });
+
+  it('preserves /d/:domainId/ prefix in ProblemCreationActions and ProblemEditorWorkspace create links (T09-4-B2 / T03B-03)', () => {
+    window.history.replaceState(null, '', '/d/cs2026/p');
+    const actions = renderToStaticMarkup(<ProblemCreationActions canCreateAny canImport />);
+    expect(actions).to.include('href="/d/cs2026/problem/create"');
+    expect(actions).to.include('href="/d/cs2026/problem/import/hydro"');
+
+    window.history.replaceState(null, '', '/d/cs2026/problem/create/programming');
+    const workspace = renderToStaticMarkup(
+      <ProblemEditorWorkspace page="edit" isCreate problemUrl="/d/cs2026/p/1" title="" pid="">
+        <div>form</div>
+      </ProblemEditorWorkspace>,
+    );
+    expect(workspace).to.include('href="/d/cs2026/problem/create"');
+    expect(workspace).to.include('href="/d/cs2026/problem/create/programming"');
   });
 });

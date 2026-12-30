@@ -56,6 +56,7 @@ import { useRecordSocket } from '@/hooks/use-record-socket';
 import { useBootstrap } from '@/lib/bootstrap';
 import { canSubmitProblemMode, getContestProblemStatus } from '@/lib/contest-exam-display';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import {
   isProblemLockedBySupplement,
@@ -503,7 +504,7 @@ function recordEntryFromRdoc(rdoc: RawRecordDoc, recordDetailRoute: string): Rec
   const recordUrl = replaceRouteTokens(recordDetailRoute, { RID: rid });
   return {
     rid,
-    url: recordUrl || rdoc.url || `/record/${rid}`,
+    url: domainPath(recordUrl || rdoc.url || `/record/${rid}`),
     lang: String(rdoc.lang || ''),
     status: Number.isFinite(status) ? status : 0,
     time: typeof rdoc.time === 'number' ? rdoc.time : undefined,
@@ -1239,7 +1240,7 @@ export function ProblemDetailPage() {
   const recordPracticeScope = postContestPracticeActive || undefined;
   const contestUrl = tid
     ? virtualContestActive
-      ? `/contest/${encodeURIComponent(tid)}/virtual`
+      ? domainPath(`/contest/${encodeURIComponent(tid)}/virtual`)
       : examUrls.overview || replaceRouteTokens(isHomework ? bs.urls.homeworkDetail : bs.urls.contestDetail, { TID: tid })
     : null;
   const recordFilterPid = pdoc.docId ?? pid;
@@ -1389,7 +1390,7 @@ export function ProblemDetailPage() {
   const companionName = companionProblemName(String(pid), baseTitle);
   const companionGroup = inContest && tdoc?.title ? `Krypton - ${tdoc.title}` : 'Krypton';
   const companionUrl = typeof window === 'undefined' ? problemUrl : window.location.href;
-  const showCompanion = !examMode?.enabled && !ideOnlySubmit && !blockExternalCode && !antiAiCopyMarkers.length && practicePolicy?.antiAiCopyInjection !== true;
+  const showCompanion = !examMode?.enabled && !blockExternalCode && !ideOnlySubmit && !antiAiCopyMarkers.length && practicePolicy?.antiAiCopyInjection !== true;
   const canSubmitBack = showCompanion && canSubmit && !controlReadOnly && !isObjective && !isStructuredAnswer && !isSubjective && tdoc?.participationMode !== 'team';
   const limitsElement = useMemo(() => <LimitsSection config={config} />, [config]);
   const renderStatement = (includeLegacyLimits: boolean) => {
@@ -2079,10 +2080,10 @@ export function ProblemDetailPage() {
                 </a>
                 {canViewDiscussion ? (
                   <a
-                    href={replaceRouteTokens(bs.urls.discussionNode || '/discuss/{TYPE}/{NAME}', {
+                    href={domainPath(replaceRouteTokens(bs.urls.discussionNode || '/discuss/__TYPE__/__NAME__', {
                       TYPE: 'problem',
                       NAME: pdoc.docId ?? pid,
-                    })}
+                    }))}
                     className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg"
                   >
                     <MessageSquare className="size-3" />

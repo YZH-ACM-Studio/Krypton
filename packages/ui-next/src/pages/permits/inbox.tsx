@@ -355,7 +355,7 @@ function parseTeachCollaborations(raw: unknown): TeachCollaborationRow[] {
       revision,
       grantedBy: asOptionalNonNegativeInt(entry.grantedBy, '题目集协作邀请人'),
       grantedAt: asOptionalDateText(entry.grantedAt, '题目集协作邀请时间'),
-      workbenchUrl: asOptionalString(entry.workbenchUrl, '题目集工作台链接') || `/teach/${teachType}/${asIdString(entry.docId, '题目集编号')}`,
+      workbenchUrl: domainPath(asOptionalString(entry.workbenchUrl, '题目集工作台链接') || `/teach/${teachType}/${asIdString(entry.docId, '题目集编号')}`),
       canSelfRevoke,
     };
   });
@@ -646,7 +646,7 @@ export function MyVerifyInboxPage() {
     try {
       const fd = new FormData();
       fd.set('permitId', permit._id);
-      const r = await fetchHydroResponse(`/p/${permit.pid}/permits/revoke`, {
+      const r = await fetchHydroResponse(domainPath(`/p/${permit.pid}/permits/revoke`), {
         method: 'POST',
         body: fd,
         credentials: 'include',
@@ -678,7 +678,7 @@ export function MyVerifyInboxPage() {
     try {
       const fd = new FormData();
       fd.set('uid', String(bs.user.id));
-      const r = await fetchHydroResponse(`/contest/${tid}/verifiers/remove`, {
+      const r = await fetchHydroResponse(domainPath(`/contest/${tid}/verifiers/remove`), {
         method: 'POST',
         body: fd,
         credentials: 'include',
@@ -703,7 +703,7 @@ export function MyVerifyInboxPage() {
       fd.set('scope', row.scope);
       fd.set('status', 'completed');
       fd.set('requestId', createRequestId());
-      const response = await fetchHydroResponse(`/p/${row.pid}/contributions/status`, {
+      const response = await fetchHydroResponse(domainPath(`/p/${row.pid}/contributions/status`), {
         method: 'POST',
         body: fd,
         credentials: 'include',
@@ -1064,7 +1064,7 @@ export function MyVerifyInboxPage() {
               ? domainPath(contest.url)
               : isPractice
                 ? domainPath(`/teach/practice/${tid}`)
-                : `/contest/${tid}`;
+                : domainPath(`/contest/${tid}`);
             const canLeaveViaPractice = isPractice && matchingTeachCollab?.canSelfRevoke === true;
             const leavingThisContest = isPractice && matchingTeachCollab
               ? leavingKey === `teach:${matchingTeachCollab._id}`
@@ -1189,7 +1189,7 @@ function ContributionRowItem({
   const p = pdict[row.pid];
   const assigner = udict[row.assignedBy];
   const pidText = formatProblemCode(p, row.pid);
-  const problemHref = `/p/${pidText}`;
+  const problemHref = domainPath(`/p/${pidText}`);
   const actorLabel = formatActorLabel(assigner, row.assignedBy, '分配');
   const metaItems: ReactNode[] = [
     actorLabel ? <span>{actorLabel}</span> : null,
@@ -1267,7 +1267,7 @@ function PermitRowItem({
   const pidText = formatProblemCode(p, permit.pid);
   const titleText = p?.title || '题目';
   const menuTargetLabel = p?.title ? `${pidText} ${titleText}` : `${pidText} 题目`;
-  const problemHref = `/p/${pidText}`;
+  const problemHref = domainPath(`/p/${pidText}`);
   const canEdit = permit.role === 'author' || permit.role === 'maintainer';
   const lockedMaintainer = !inContest && permit.role === 'maintainer' && p?.authoringMode === 'managed';
   const difficulty = validDifficultyLevel(p?.difficulty);

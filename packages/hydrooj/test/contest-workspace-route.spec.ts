@@ -374,6 +374,8 @@ function handlerUrl(name: string, ...kwargsList: UrlArgs[]): string {
         set_round_hand_in_paper: (routeArgs) => `/paper/${routeArgs.tid}/round/hand-in`,
         contest_virtual: (routeArgs) => `/contest/${routeArgs.tid}/virtual`,
         exam_mode_problem_detail: (routeArgs) => `/exam-mode/${routeArgs.tid}/problem/${routeArgs.pid}`,
+        exam_mode_problem_submit: (routeArgs) => `/exam-mode/${routeArgs.tid}/problem/${routeArgs.pid}/submit`,
+        exam_mode_discussion_detail: (routeArgs) => `/exam-mode/${routeArgs.tid}/discussion/${routeArgs.did}`,
         exam_mode_record_list: (routeArgs) => `/exam-mode/${routeArgs.tid}/record`,
         exam_mode_record_detail: (routeArgs) => `/exam-mode/${routeArgs.tid}/record/${routeArgs.rid}`,
         problem_file_download: (routeArgs) => `/p/${routeArgs.pid}/file/${routeArgs.filename}`,
@@ -3559,5 +3561,36 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         } finally {
             participantControlOverride = null;
         }
+    });
+
+    it('preserves /d/:domainId/ prefix on ExamModeProblemDetailHandler and ExamModeProblemSubmitHandler pre-start redirects (T06-D-06 / T06-B-5)', async () => {
+        const student = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+        const tid = new ObjectId();
+        const futureContest = makeContest({
+            docId: tid,
+            domainId: 'cs101',
+            rule: 'acm',
+            entryMode: 'open',
+            beginAt: at(HOUR),
+            endAt: at(2 * HOUR),
+            pids: [PROBLEM_PID],
+        });
+        const domainUrl: UrlFn = (name, ...kwargsList) => `/d/cs101${handlerUrl(name, ...kwargsList)}`;
+
+        const detail = bindPaperRoute('exam_mode_problem_detail', student, futureContest, { attend: 1 });
+        detail.domain = { _id: 'cs101' };
+        detail.url = domainUrl;
+        detail.request.params = { tid: tid.toHexString() };
+        (detail as unknown as { authoritativeDomainId: () => string }).authoritativeDomainId = () => 'cs101';
+        await (detail as unknown as { _prepare: (d: string, pid: number, tid: ObjectId) => Promise<void> })._prepare('cs101', PROBLEM_PID, tid);
+        expect(detail.response.redirect).to.equal(`/d/cs101/exam-mode/${tid.toHexString()}`);
+
+        const submit = bindPaperRoute('exam_mode_problem_submit', student, futureContest, { attend: 1 });
+        submit.domain = { _id: 'cs101' };
+        submit.url = domainUrl;
+        submit.request.params = { tid: tid.toHexString() };
+        (submit as unknown as { authoritativeDomainId: () => string }).authoritativeDomainId = () => 'cs101';
+        await (submit as unknown as { _prepare: (d: string, pid: number, tid: ObjectId) => Promise<void> })._prepare('cs101', PROBLEM_PID, tid);
+        expect(submit.response.redirect).to.equal(`/d/cs101/exam-mode/${tid.toHexString()}`);
     });
 });

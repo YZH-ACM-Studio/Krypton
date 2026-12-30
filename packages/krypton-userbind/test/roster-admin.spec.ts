@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { expect } from 'chai';
 import { Document, ObjectId } from 'mongodb';
 import { describe, it, beforeEach } from 'node:test';
-import { localizeErrorParameter, localizedErrorText, NotFoundError, SystemError, ValidationError } from '@hydrooj/framework';
+import { BadRequestError, CreateError, ForbiddenError, localizeErrorParameter, localizedErrorText, NotFoundError, SystemError, ValidationError } from '@hydrooj/framework';
 import type { BindingRequest, School, StudentRecord, UserGroup } from '../src/types';
 
 class FakeCollection {
@@ -726,5 +726,271 @@ describe('UserModel._deleteUserCache synchronization across direct UserModel.col
         deletedUserCaches.length = 0;
         await unbindStudent(domainId, rec._id, 501);
         expect(deletedUserCaches.some((entry: any) => entry?._id === 501)).to.equal(true);
+    });
+});
+
+describe('safeUserbindReturnTo, AdminStudentsHandler returnTo, and BindLandingHandler domain isolation (W4-08)', () => {
+    function loadHandlerFixture() {
+        const Module = require('module');
+        const originalLoad = Module._load;
+        const { Handler: BaseHandler, param: hydroParam, Types: hydroTypes } = (() => {
+            class MockHandler {
+                user: { _id: number; hasPriv: (p: number) => boolean } = { _id: 0, hasPriv: () => false };
+                response: { template?: string; body?: any; redirect?: string; status?: number } = {};
+                request: Record<string, any> = { body: {}, query: {}, params: {}, headers: {}, method: 'GET', path: '/' };
+                args: Record<string, any> = {};
+                domain: Record<string, any> = { _id: 'system' };
+                checkPriv(p: number) {
+                    if (!this.user?.hasPriv?.(p)) {
+                        const err = new Error('Permission denied');
+                        err.name = 'PermissionError';
+                        throw err;
+                    }
+                }
+
+                url(name: string, params: Record<string, unknown> = {}) {
+                    const dom = String(this.args?.domainId || this.domain?._id || 'system');
+                    const prefix = dom === 'system' ? '' : `/d/${encodeURIComponent(dom)}`;
+                    if (name === 'admin_userbind_students') return `${prefix}/admin/userbind/students`;
+                    if (name === 'user_bind_applications') return `${prefix}/userbind/applications`;
+                    return `${prefix}/${name}?${Object.entries(params).map(([k, v]) => `${k}=${String(v)}`).join('&')}`;
+                }
+            }
+            const { param: realParam } = require('@hydrooj/framework/decorators');
+            const { Types: realTypes } = require('@hydrooj/framework/validator');
+            return { Handler: MockHandler, param: realParam, Types: realTypes };
+        })();
+
+        const localCollections = new Map<string, FakeCollection>();
+        const localUsersColl = new FakeCollection();
+        const localCollection = (name: string) => {
+            let coll = localCollections.get(name);
+            if (!coll) {
+                coll = new FakeCollection();
+                localCollections.set(name, coll);
+            }
+            return coll;
+        };
+        const hydroojMock = {
+            db: { collection: localCollection },
+            ObjectId,
+            UserModel: {
+                coll: localUsersColl,
+                getMulti: () => ({ toArray: async () => [] }),
+                getById: async (_dom: string, uid: number) => ({ _id: uid, uname: `user_${uid}` }),
+                _deleteUserCache: () => true,
+            },
+            OplogModel: { log: async () => undefined },
+            MessageModel: { FLAG_UNREAD: 1, FLAG_I18N: 16, send: async () => undefined },
+            Handler: BaseHandler,
+            Context: class Context {},
+            param: hydroParam,
+            Types: hydroTypes,
+            PRIV: { PRIV_EDIT_SYSTEM: 1, PRIV_USER_PROFILE: 2 },
+            ValidationError,
+            NotFoundError,
+            SystemError,
+            BadRequestError,
+            ForbiddenError,
+            CreateError,
+            localizedErrorText,
+            localizeErrorParameter,
+            isSchoolInStaffScope: async () => true,
+        };
+
+        Module._load = function load(request: string, parent: unknown, isMain: boolean) {
+            if (request === 'hydrooj') return hydroojMock;
+            if (request === 'hydrooj/src/lib/collect-signing-return' || String(request).includes('collect-signing-return')) {
+                return {
+                    collectSigningReturnFromPath: () => null,
+                    parseCollectSigningReturn: () => null,
+                    withCollectSigningReturn: (url: string) => url,
+                };
+            }
+            if (request === 'hydrooj/src/model/record' || String(request).includes('hydrooj/src/model/record')) {
+                return { default: { coll: localCollection('record') }, coll: localCollection('record') };
+            }
+            if (request === './binding-notification' || String(request).replace(/\\/g, '/').endsWith('/binding-notification')) {
+                return { notifyBindingRequest: async () => true };
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        try {
+            const sep = require('node:path').sep;
+            for (const key of Object.keys(require.cache)) {
+                if (key.includes(`${sep}krypton-userbind${sep}src${sep}`)) delete require.cache[key];
+            }
+            const handlerMod = require('../src/handler');
+            require('../src/binding');
+            const routes = new Map<string, any>();
+            handlerMod.applyHandlers({
+                Route: (name: string, _path: string, ctor: unknown) => routes.set(name, ctor),
+                on: () => undefined,
+            });
+            return { handlerMod, routes, localCollection, localUsersColl, localCollections };
+        } finally {
+            Module._load = originalLoad;
+        }
+    }
+
+    it('safeUserbindReturnTo accepts matching /d/:domainId/admin/userbind and rejects cross-domain or malformed targets', () => {
+        const { handlerMod, routes, localCollection, localCollections } = loadHandlerFixture();
+        for (const coll of localCollections.values()) coll.clear();
+        expect(typeof handlerMod.safeUserbindReturnTo).to.equal('function');
+
+        expect(handlerMod.safeUserbindReturnTo('/d/lab/admin/userbind/students?q=alice', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/students?q=alice');
+        expect(handlerMod.safeUserbindReturnTo('/d/lab/admin/userbind/schools/abc?tab=students', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/schools/abc?tab=students');
+
+        expect(handlerMod.safeUserbindReturnTo('/d/other/admin/userbind/students', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/students');
+        expect(handlerMod.safeUserbindReturnTo('/admin/userbind/students', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/students');
+        expect(handlerMod.safeUserbindReturnTo('/admin/userbind/students?q=1', '/admin/userbind/students', 'lab'))
+            .to.equal('/admin/userbind/students?q=1');
+        expect(handlerMod.safeUserbindReturnTo('/d/lab/admin/userbind-evil', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/students');
+        expect(handlerMod.safeUserbindReturnTo('/d/lab/admin/userbind/../../p/1', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/students');
+        expect(handlerMod.safeUserbindReturnTo('https://evil.com/admin/userbind', '/d/lab/admin/userbind/students', 'lab'))
+            .to.equal('/d/lab/admin/userbind/students');
+
+        const AdminStudentsCtor = routes.get('admin_userbind_students');
+        expect(AdminStudentsCtor).to.be.a('function');
+        expect(localCollection('userbind.students')).to.not.equal(null);
+    });
+
+    it('AdminStudentsHandler preserves same-domain returnTo and falls back cleanly on cross-domain returnTo', async () => {
+        const { routes, localCollection, localCollections } = loadHandlerFixture();
+        for (const coll of localCollections.values()) coll.clear();
+        const labSchoolId = new ObjectId();
+        const recId = new ObjectId();
+        await localCollection('userbind.schools').insertOne({ _id: labSchoolId, domainId: 'lab', name: '实验学院', createdAt: new Date(), createdBy: 2 });
+        await localCollection('userbind.students').insertOne({
+            _id: recId,
+            domainId: 'lab',
+            schoolId: labSchoolId,
+            studentId: '20260001',
+            realName: '甲',
+            groupIds: [],
+            boundUserId: null,
+        });
+
+        const AdminStudentsCtor = routes.get('admin_userbind_students');
+        const h = new AdminStudentsCtor();
+        h.user = { _id: 2, hasPriv: () => true };
+        h.args = { domainId: 'lab' };
+        h.domain = { _id: 'lab' };
+
+        await h.postUpdateStudent({ domainId: 'lab' }, recId, '2026', false, '乙', '/d/lab/admin/userbind/students?q=2026');
+        expect(h.response.redirect).to.equal('/d/lab/admin/userbind/students?q=2026');
+
+        await h.postUpdateStudent({ domainId: 'lab' }, recId, '2026', false, '丙', '/d/other/admin/userbind/students?q=2026');
+        expect(h.response.redirect).to.equal('/d/lab/admin/userbind/students');
+
+        await h.postDeleteStudent({ domainId: 'lab' }, recId, '/d/lab/admin/userbind/schools/s1?tab=students');
+        expect(h.response.redirect).to.equal('/d/lab/admin/userbind/schools/s1?tab=students');
+    });
+
+    it('BindLandingHandler enforces tokenDoc.domainId === domainId on GET and POST across token kinds', async () => {
+        const { routes, localCollection, localCollections, localUsersColl } = loadHandlerFixture();
+        for (const coll of localCollections.values()) coll.clear();
+        localUsersColl.clear();
+
+        const mathSchoolId = new ObjectId();
+        const mathGroupId = new ObjectId();
+        const mathStudentId = new ObjectId();
+        await localCollection('userbind.schools').insertOne({ _id: mathSchoolId, domainId: 'math', name: '数学学院', createdAt: new Date(), createdBy: 2 });
+        await localCollection('userbind.user_groups').insertOne({
+            _id: mathGroupId,
+            domainId: 'math',
+            schoolId: mathSchoolId,
+            name: '数分1班',
+            createdAt: new Date(),
+            createdBy: 2,
+        });
+        await localCollection('userbind.students').insertOne({
+            _id: mathStudentId,
+            domainId: 'math',
+            schoolId: mathSchoolId,
+            studentId: 'M001',
+            realName: '钱同学',
+            groupIds: [],
+            boundUserId: null,
+        });
+        await localUsersColl.insertOne({ _id: 301, uname: 'm301' });
+
+        await localCollection('userbind.bind_tokens').insertOne({
+            _id: 'tok-math-school',
+            domainId: 'math',
+            kind: 'school',
+            schoolId: mathSchoolId,
+            createdAt: new Date(),
+            createdBy: 2,
+            expiresAt: null,
+            used: false,
+            usedBy: null,
+            usedAt: null,
+        });
+        await localCollection('userbind.bind_tokens').insertOne({
+            _id: 'tok-math-group',
+            domainId: 'math',
+            kind: 'user_group',
+            userGroupId: mathGroupId,
+            createdAt: new Date(),
+            createdBy: 2,
+            expiresAt: null,
+            used: false,
+            usedBy: null,
+            usedAt: null,
+        });
+        await localCollection('userbind.bind_tokens').insertOne({
+            _id: 'tok-math-student',
+            domainId: 'math',
+            kind: 'student',
+            studentRecordId: mathStudentId,
+            createdAt: new Date(),
+            createdBy: 2,
+            expiresAt: null,
+            used: false,
+            usedBy: null,
+            usedAt: null,
+        });
+
+        const LandingCtor = routes.get('user_bind_landing');
+        for (const token of ['tok-math-school', 'tok-math-group', 'tok-math-student']) {
+            const getWrong = new LandingCtor();
+            getWrong.args = { domainId: 'system' };
+            getWrong.domain = { _id: 'system' };
+            await getWrong.get({ domainId: 'system' }, token);
+            expect(getWrong.response.body.error, `GET ${token} from wrong domain must fail`).to.equal('invalid_token');
+            expect(getWrong.response.body.school).to.equal(undefined);
+
+            const postWrong = new LandingCtor();
+            postWrong.user = { _id: 301, hasPriv: () => true };
+            postWrong.args = { domainId: 'system' };
+            postWrong.domain = { _id: 'system' };
+            const err = await captureFailure(postWrong.post({ domainId: 'system' }, token, 'M001', '钱同学'));
+            expect(err, `POST ${token} from wrong domain must throw NotFoundError`).to.be.instanceOf(NotFoundError);
+        }
+
+        expect((await localCollection('userbind.students').findOne({ _id: mathStudentId })).boundUserId).to.equal(null);
+
+        // Same-domain works as expected
+        const getOk = new LandingCtor();
+        getOk.args = { domainId: 'math' };
+        getOk.domain = { _id: 'math' };
+        await getOk.get({ domainId: 'math' }, 'tok-math-school');
+        expect(getOk.response.body.error).to.equal(undefined);
+        expect(getOk.response.body.school.name).to.equal('数学学院');
+
+        const postOk = new LandingCtor();
+        postOk.user = { _id: 301, hasPriv: () => true };
+        postOk.args = { domainId: 'math' };
+        postOk.domain = { _id: 'math' };
+        await postOk.post({ domainId: 'math' }, 'tok-math-student');
+        expect((await localCollection('userbind.students').findOne({ _id: mathStudentId })).boundUserId).to.equal(301);
     });
 });

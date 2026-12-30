@@ -12,6 +12,7 @@ import { readMessageResponse } from '@/lib/message-response';
 import { useBootstrap, type KryptonBootstrap } from '@/lib/bootstrap';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { ConversationList } from './conversation-list';
 import { MessageThread } from './thread';
 import { MessageComposer } from './composer';
@@ -112,7 +113,7 @@ function initMessagesPanel(pageData: unknown, selfUid: number, search: string): 
 }
 
 async function fetchMessageConversations(): Promise<Conv[]> {
-  const response = await fetchHydroResponse('/home/messages', { headers: { Accept: 'application/json' }, credentials: 'include' }, '刷新消息失败');
+  const response = await fetchHydroResponse(domainPath('/home/messages'), { headers: { Accept: 'application/json' }, credentials: 'include' }, '刷新消息失败');
   const { messages } = await readMessageResponse(response, '刷新消息失败');
   if (!isRecord(messages)) throw new Error('刷新消息失败，服务器没有返回会话列表。');
   return parseConversations(messages);
@@ -199,7 +200,7 @@ function ActiveMessageComposerImpl({
       form.append('uid', String(sent.uid));
       form.append('content', sentContent);
       const response = await fetchHydroResponse(
-        '/home/messages',
+        domainPath('/home/messages'),
         {
           method: 'POST',
           body: form,
@@ -347,7 +348,7 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
     let cancelled = false;
     void (async () => {
       try {
-        const response = await fetchHydroResponse('/home/messages', {
+        const response = await fetchHydroResponse(domainPath('/home/messages'), {
           method: 'POST',
           credentials: 'include',
           headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
@@ -549,7 +550,7 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
     form.append('messageId', String(msg._id));
     try {
       const response = await fetchHydroResponse(
-        '/home/messages',
+        domainPath('/home/messages'),
         {
           method: 'POST',
           body: form,
@@ -653,7 +654,7 @@ function AccountMessages({ bs }: { bs: KryptonBootstrap }): JSX.Element {
             onLoadEarlier={hiddenCount > 0 ? handleLoadEarlier : undefined}
             selfUid={selfUid}
             locale={bs.locale}
-            userDetailUrl={bs.urls.userDetail}
+            userDetailUrl={domainPath(bs.urls.userDetail)}
             seen={seen}
             onQuote={insertQuote}
             onAskDelete={setPendingDelete}

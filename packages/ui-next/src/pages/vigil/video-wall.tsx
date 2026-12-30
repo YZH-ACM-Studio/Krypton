@@ -24,6 +24,14 @@ const failure: Record<string, string> = {
   unsupported_capability: '客户端不支持',
   stream_failed: '推流失败',
   publish_failed: '启动失败',
+  no_camera_device: '未检测到摄像头',
+  camera_format_unavailable: '摄像头格式不可用',
+  invalid_ffmpeg_args: '推流参数无效',
+  media_device_in_use: '音视频设备正被占用',
+  media_lease_unavailable: '媒体通道暂不可用',
+  encoder_failed: '视频编码失败',
+  ffmpeg_start_failed: '推流进程启动失败',
+  generation_conflict: '画面状态已变更，请重试',
 };
 
 function Track({ item, student, base, large, onZoom }: {
@@ -35,7 +43,7 @@ function Track({ item, student, base, large, onZoom }: {
 }) {
   const source = kinds[item.kind];
   const caption = `${student.name || student.studentId || student.machineId} · ${student.seatLabel || student.machineId}`;
-  const message = item.state === 'starting' ? '正在连接…' : failure[item.reason ?? ''] ?? item.reason ?? '暂时不可用';
+  const message = item.state === 'starting' ? '正在连接…' : failure[item.reason ?? ''] ?? '暂时不可用';
   return (
     <article
       className={cn('relative flex min-h-0 min-w-0 flex-col overflow-hidden rounded-md bg-black text-white', large && 'order-first col-span-full row-span-3')}

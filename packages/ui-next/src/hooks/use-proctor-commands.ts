@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { useBootstrap } from '@/lib/bootstrap';
 import { sendProctorCommandV2, VigilOfflineError, type ProctorCommand, type ProctorCommandRequest } from '@/lib/vigil-api';
 import type { CommandResultMsg } from '@/hooks/use-vigil-socket';
 import { toast } from '@/components/ui/toast';
@@ -11,7 +12,6 @@ const COMMAND_LABELS: Record<string, string> = {
   show_message: '发送消息',
   notify_warning: '发送提醒',
   restart_stream: '重启直播',
-  flush_logs: '导出日志',
 };
 
 export type SendCommandInput = ProctorCommand & { label?: string };
@@ -105,7 +105,16 @@ async function sendSingle(
   }
 }
 
-export function useProctorCommands({ contestId }: { contestId: string }) {
+export function useProctorCommands({
+  contestId,
+  actor,
+}: {
+  contestId: string;
+  actor?: { uid?: number; displayName?: string };
+}) {
+  const bs = useBootstrap();
+  const actorUid = actor ? actor.uid : (bs.user.id || undefined);
+  const actorDisplayName = actor ? actor.displayName : (bs.user.name || undefined);
   const pending = useRef(new Set<AbortController>());
   useEffect(() => {
     const requests = pending.current;
@@ -117,7 +126,17 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
   const sendCommand = useCallback(
     async (input: SendCommandInput): Promise<SendCommandOutcome> => {
       const { label = COMMAND_LABELS[input.command] || input.command, ...body } = input;
-      const request = { contestId, ...body };
+      const defaultActor = actorUid !== undefined || actorDisplayName !== undefined
+        ? {
+            ...(actorUid !== undefined ? { uid: actorUid } : {}),
+            ...(actorDisplayName !== undefined ? { displayName: actorDisplayName } : {}),
+          }
+        : undefined;
+      const request: ProctorCommandRequest = {
+        contestId,
+        ...body,
+        ...(defaultActor && !body.actor ? { actor: defaultActor } : {}),
+      };
       const id = toast.loading(`${body.targetMachineId ? '' : '群发'}${label}…`);
       const controller = new AbortController();
       pending.current.add(controller);
@@ -200,7 +219,7 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
         pending.current.delete(controller);
       }
     },
-    [contestId],
+    [actorDisplayName, actorUid, contestId],
   );
   return { sendCommand };
 }

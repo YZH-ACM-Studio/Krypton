@@ -21,13 +21,24 @@ const states: Record<string, string> = {
   recovered: '已恢复原参数', verifying: '正在核实', verified: '已核实', unknown: '待核', unavailable: '需人工处理', applied: '已应用',
   queued: '已排队', sent: '已发送', delivered: '已送达', screen: '屏幕', camera: '摄像头', capture: '截图', transfer: '补传',
   authorization_changed: '授权或会话已变化', verification_timeout: '核实超时', operator: '教师操作', version_changed: '参数版本已变化',
-  target_changed: '座位或会话变化', recording_stalled: '录像停滞', configuration_rejected: '设备拒绝了这组参数',
+  target_changed: '座位或会话变化', recording_stalled: '录像停滞', dvr_stalled: '录像写入停滞',
+  capture_rejected: '截图被设备拒绝', transfer_rejected: '补传被设备拒绝', rejected: '已拒绝', expired: '已过期',
+  machine_update_in_progress: '机器配置正在更新', configuration_rejected: '设备拒绝了这组参数',
   unsupported_capability: '客户端未报告所需能力', disabled: '未启用', empty_range: '没有可用范围', stream: '视频',
   invalid_size: '宽和高至少指定一项', protection_out_of_range: '自动保护后的参数超出限制', boot_mismatch: '启动代次不一致',
 };
 
-function label(key: string) {
-  return states[key] ?? (Object.hasOwn(sources, key) ? sources[key as keyof typeof sources] : key);
+function label(key: string): string {
+  if (Object.hasOwn(states, key)) return states[key];
+  if (Object.hasOwn(sources, key)) return sources[key as keyof typeof sources];
+  const field = VIGIL_FIELDS.find((k) => k === key);
+  if (field) return VIGIL_LIMITS[field][2];
+  if (key.startsWith('media_failed:')) {
+    const target = key.slice('media_failed:'.length);
+    return target ? `${label(target)}推流或采样失败` : '媒体推流或采样失败';
+  }
+  if (/^[a-z0-9_.:-]+$/i.test(key)) return '状态异常';
+  return key;
 }
 
 function rejection(detail: string) {

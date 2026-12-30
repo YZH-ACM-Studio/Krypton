@@ -577,6 +577,7 @@ export function StudentDetailSheet({
             recordEnabled={recordEnabled}
             onCaptureScreenshot={() => handleImmediate('capture_screenshot')}
             onLockScreen={() => setConfirmLock(true)}
+            onUnlockScreen={() => handleImmediate('unlock_screen')}
             onSendMessage={() => setMessageOpen(true)}
           />
         </Suspense>

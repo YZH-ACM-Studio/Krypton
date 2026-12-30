@@ -5,6 +5,7 @@ import { ProblemSelfCheckBadge } from '@/components/problem-self-check-badge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import type { ProblemSelfCheckSummaryView } from '@/lib/problem-self-check';
 
 export type ProblemEditorWorkspacePage = 'edit' | 'collaboration' | 'config' | 'files' | 'self-check';
@@ -63,7 +64,7 @@ export function ProblemEditorWorkspace({
   const canOpenAdditional = additionalFilesEnabled ?? (dataEnabled || editEnabled);
   const effectiveConfigEnabled = configEnabled ?? dataEnabled;
   const items = useMemo<WorkspaceItem[]>(() => {
-    const editUrl = isCreate ? (typeof window === 'undefined' ? '/problem/create/programming' : window.location.pathname) : `${problemUrl}/edit`;
+    const editUrl = isCreate ? (typeof window === 'undefined' ? domainPath('/problem/create/programming') : window.location.pathname) : `${problemUrl}/edit`;
     const createDisabledReason = '创建题目后可用';
     return [
       {
@@ -179,7 +180,7 @@ export function ProblemEditorWorkspace({
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="min-w-0 space-y-1">
             {isCreate ? (
-              <a href="/problem/create" className="mb-2 inline-flex items-center gap-1.5 text-xs text-fg-subtle hover:text-fg">
+              <a href={domainPath('/problem/create')} className="mb-2 inline-flex items-center gap-1.5 text-xs text-fg-subtle hover:text-fg">
                 <ArrowLeft className="size-3.5 shrink-0" />
                 选择其他题型
               </a>

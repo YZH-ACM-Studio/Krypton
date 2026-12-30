@@ -2150,7 +2150,7 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
     displayName: account.displayName,
     avatar: account.avatar || '',
     qq: account.qq || '',
-    gender: String(account.gender ?? 0),
+    gender: String(account.gender ?? 2),
     bio: account.bio || '',
     school: account.school || '',
     studentId: account.studentId || '',
@@ -2166,7 +2166,7 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
   useEffect(() => {
     setTab(detailTabFromUrl());
     setPending(null);
-    setProfile({ username: account.username, email: account.email, displayName: account.displayName, avatar: account.avatar || '', qq: account.qq || '', gender: String(account.gender ?? 0), bio: account.bio || '', school: account.school || '', studentId: account.studentId || '' });
+    setProfile({ username: account.username, email: account.email, displayName: account.displayName, avatar: account.avatar || '', qq: account.qq || '', gender: String(account.gender ?? 2), bio: account.bio || '', school: account.school || '', studentId: account.studentId || '' });
     setNextPassword('');
     setVerifyPassword('');
     setPriv(account.priv);
@@ -2331,7 +2331,7 @@ function AccountDetailPanel({ detail, metadata }: { detail: AccountDetail; metad
                 <FormField label="system 域展示名"><Input value={profile.displayName} disabled={account.protected} onChange={(event) => setProfile((current) => ({ ...current, displayName: event.target.value }))} /></FormField>
                 <FormField label="头像规格"><Input value={profile.avatar} disabled={account.protected} onChange={(event) => setProfile((current) => ({ ...current, avatar: event.target.value }))} placeholder="gravatar:… 或 url:…" /></FormField>
                 <FormField label="QQ"><Input value={profile.qq} disabled={account.protected} onChange={(event) => setProfile((current) => ({ ...current, qq: event.target.value }))} /></FormField>
-                <FormField label="性别"><SimpleSelect value={profile.gender} disabled={account.protected} onValueChange={(gender) => setProfile((current) => ({ ...current, gender }))} options={[{ value: '0', label: '未设置' }, { value: '1', label: '男' }, { value: '2', label: '女' }]} /></FormField>
+                <FormField label="性别"><SimpleSelect value={profile.gender} disabled={account.protected} onValueChange={(gender) => setProfile((current) => ({ ...current, gender }))} options={[{ value: '0', label: '男' }, { value: '1', label: '女' }, { value: '2', label: '其他' }]} /></FormField>
                 <FormField label="学校"><Input value={profile.school} disabled={account.protected} onChange={(event) => setProfile((current) => ({ ...current, school: event.target.value }))} /></FormField>
                 <FormField label="学号"><Input value={profile.studentId} disabled={account.protected} onChange={(event) => setProfile((current) => ({ ...current, studentId: event.target.value }))} /></FormField>
               </FormRow>

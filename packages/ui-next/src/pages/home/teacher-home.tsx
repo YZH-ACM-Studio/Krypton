@@ -11,6 +11,7 @@ import { SearchInput } from '@/components/ui/input';
 import { Page, PageHeader } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { useExamNow } from '@/lib/exam-server-clock';
 import { getJson, teachApi } from '@/pages/teach/api';
 import { parseTeachCourseListPayload, type TeachCourseListPayload, type TeachCourseRow } from '@/pages/teach/courses';
@@ -304,7 +305,7 @@ function SetLink({ item, now }: { item: HomeSetRow; now: number }) {
   const extra = running ? remainingText(runningEnd(item), now) : daysUntil(item.beginMs, now);
   return (
     <a
-      href={teachPath(row.type, row.id)}
+      href={domainPath(teachPath(row.type, row.id))}
       className="grid min-w-0 grid-cols-1 gap-y-1 px-4 py-3 hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring 3xl:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto] 3xl:items-center 3xl:gap-x-4"
     >
       <span className="flex min-w-0 items-center gap-2 3xl:contents">
@@ -338,7 +339,7 @@ function SetsPanel({ running, upcoming, generatedAt }: { running: Load<HomeSetLi
       flush={rows.length > 0}
       actions={(
         <Button asChild variant="ghost" size="sm">
-          <a href="/teach">
+          <a href={domainPath('/teach')}>
             全部
             <ChevronRight />
           </a>
@@ -363,7 +364,7 @@ function SetsPanel({ running, upcoming, generatedAt }: { running: Load<HomeSetLi
           description="新建一份作业或考试，布置给你的用户组。"
           action={(
             <Button asChild variant="link" size="sm">
-              <a href="/teach/new">新建</a>
+              <a href={domainPath('/teach/new')}>新建</a>
             </Button>
           )}
         />
@@ -380,7 +381,7 @@ function SetsPanel({ running, upcoming, generatedAt }: { running: Load<HomeSetLi
 function CourseLink({ row }: { row: TeachCourseRow }) {
   return (
     <a
-      href={`/course/${row.id}/edit`}
+      href={domainPath(`/course/${row.id}/edit`)}
       className="flex min-w-0 items-center gap-3 px-4 py-3 hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
     >
       <span className="min-w-0 flex-1">
@@ -407,7 +408,7 @@ function CoursesPanel({ courses }: { courses: Load<TeachCourseListPayload> }) {
       flush={rows.length > 0}
       actions={(
         <Button asChild variant="ghost" size="sm">
-          <a href="/teach/courses">
+          <a href={domainPath('/teach/courses')}>
             全部
             <ChevronRight />
           </a>
@@ -436,7 +437,7 @@ function CoursesPanel({ courses }: { courses: Load<TeachCourseListPayload> }) {
 export function TeacherHomePage() {
   const bs = useBootstrap();
   const { running, upcoming } = useHomeSets();
-  const courses = useTeacherJson(COURSES_PATH, COURSES_FAILED, parseTeachCourseListPayload);
+  const courses = useTeacherJson(domainPath(COURSES_PATH), COURSES_FAILED, parseTeachCourseListPayload);
   const showSearch = bs.user.canBrowseProblemBank === true;
 
   return (
@@ -445,7 +446,7 @@ export function TeacherHomePage() {
         title={bs.domain.name}
         actions={(
           <Button asChild variant="primary">
-            <a href="/teach/new">
+            <a href={domainPath('/teach/new')}>
               <Plus />
               新建题目集
             </a>
@@ -460,7 +461,7 @@ export function TeacherHomePage() {
           <Stat label="我的课程" value={countMark(courses, courses.status === 'ready' ? courses.data.rows.length : 0)} />
         </div>
       </Panel>
-      {showSearch ? <ProblemSearch problemsUrl={bs.urls.problems} /> : null}
+      {showSearch ? <ProblemSearch problemsUrl={domainPath(bs.urls.problems)} /> : null}
       <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <SetsPanel running={running} upcoming={upcoming} generatedAt={bs.generatedAt} />
         <CoursesPanel courses={courses} />

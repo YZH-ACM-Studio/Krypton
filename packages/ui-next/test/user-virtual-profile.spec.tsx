@@ -317,4 +317,26 @@ describe('userDetailPage virtual account profile', () => {
 
     expect(screen.queryByRole('link', { name: /发消息/ })).toBeNull();
   });
+
+  it('preserves /d/:domainId on edit-profile and send-message action links and reads timeZone (#25:T08-A6, #35:BUG-T08-D-4, #48:T01-C-05)', () => {
+    window.history.replaceState(null, '', '/d/cs101/user/10');
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap({
+          isSelfProfile: true,
+          canSendMessage: true,
+          udoc: { _id: 10, uname: 'student_a', role: 'default', timeZone: 'Asia/Shanghai' },
+          profileStats: { nSubmit: 5, nAccept: 3, rp: 10, rank: 2 },
+          pdocs: [],
+          daily: {},
+        })}
+      >
+        <UserDetailPage />
+      </BootstrapProvider>,
+    );
+
+    expect(screen.getByRole('link', { name: /编辑资料/ })).toHaveAttribute('href', '/d/cs101/home/settings/account');
+    expect(screen.getByRole('link', { name: /发消息/ })).toHaveAttribute('href', '/d/cs101/home/messages?target=10');
+    expect(screen.getByText('Asia/Shanghai')).toBeInTheDocument();
+  });
 });

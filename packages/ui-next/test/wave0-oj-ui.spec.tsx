@@ -19,10 +19,13 @@ import { DomainDashboardPage, ManageDashboardPage } from '../src/pages/admin';
 import { CourseEditPage } from '../src/pages/course/editor';
 import { ChapterPanel } from '../src/pages/course/workbench/chapter-panel';
 import { BsodPage, ErrorPage } from '../src/pages/error';
+import { AdminTasksCandidatesPage, AdminTasksListPage, AdminTasksScoresPage, AdminTasksStatsPage } from '../src/pages/admin-tasks';
 import { ProblemCreateHubPage } from '../src/pages/problem-create-hub';
 import { ProblemMinePage } from '../src/pages/problem-mine';
 import { CalendarMonth } from '../src/pages/problem-sets/calendar-month';
 import type { MonthCell } from '../src/pages/problem-sets/calendar-layout';
+import { RedeemPage } from '../src/pages/redeem';
+import { RedemptionCodeManagePage } from '../src/pages/redemption-manage';
 import {
   flushEndCodeDrafts,
   readEndCodeDrafts,
@@ -31,6 +34,7 @@ import {
 } from '../src/pages/set-workspace/end-save';
 import type { SetWorkspace } from '../src/pages/set-workspace/model';
 import { SetWorkspacePage } from '../src/pages/set-workspace/page';
+import { TaskCenterPage, TaskDetailPage, TaskMyPage } from '../src/pages/tasks';
 import { TeamBatchesPage } from '../src/pages/team-batches';
 import { PlannedTeamBatchSection, VerifierSection } from '../src/pages/teach/advanced/contest-sections';
 import { buildGrades, parseScoreboard } from '../src/pages/teach/grades-model';
@@ -40,6 +44,7 @@ import { LegacySnapshotProvider, WorkbenchDirtyProvider } from '../src/pages/tea
 import { ManagementTab } from '../src/pages/teach/tabs/management';
 import { SetAdvancedSettings } from '../src/pages/teach/tabs/set-advanced-settings';
 import { TeachWorkbenchPage } from '../src/pages/teach/workbench';
+import { TrainingDetailPage } from '../src/pages/training';
 import { UserSettingsPage } from '../src/pages/user-account-settings-page';
 import { RecordingPlaybackDialog } from '../src/pages/vigil/recording-playback-dialog';
 
@@ -1304,5 +1309,417 @@ describe('p0-08: RecordingPlaybackDialog heartbeat stability', () => {
 
     expect(vigilMocks.probeRecordingDuration).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('slider')).toHaveAttribute('aria-valuenow', positionBeforeHeartbeat ?? '');
+  });
+});
+
+describe('w4-09: domain-prefixed paths across training, redeem, redemption-manage, tasks, and admin-tasks', () => {
+  it('prefixes manage link on TrainingDetailPage under /d/schoolA/', () => {
+    const tid = '64b8000000000000000000b1';
+    window.history.replaceState(null, '', `/d/schoolA/problem-sets/${tid}`);
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('problem_set_detail.html', {
+          tdoc: { docId: tid, title: '指针专项练习', dag: [{ _id: 1, title: '阶段 1', requireNids: [], pids: [] }] },
+          ndict: { 1: { _id: 1, title: '阶段 1', requireNids: [], pids: [] } },
+          nsdict: { 1: { isOpen: true, hasAccess: true, donePids: [] } },
+          pdict: {},
+          psdict: {},
+          tsdoc: {},
+          access: { enrolled: false, sources: [{ kind: 'public' }] },
+          completedProblemCount: 0,
+          totalProblemCount: 0,
+          integrityControlled: false,
+          canManage: true,
+          canViewRoster: false,
+        })}
+      >
+        <TrainingDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '管理' })).toHaveAttribute('href', `/d/schoolA/teach/practice/${tid}`);
+  });
+
+  it('accepts /d/:domainId/course|problem-sets links on RedeemPage while still rejecting traversal', () => {
+    window.history.replaceState(null, '', '/d/schoolA/redeem');
+    const view = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('redeem.html', {
+          result: { ok: true, title: '课程甲', href: '/d/schoolA/course/507f1f77bcf86cd799439011' },
+        })}
+      >
+        <RedeemPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '打开内容' })).toHaveAttribute('href', '/d/schoolA/course/507f1f77bcf86cd799439011');
+    view.unmount();
+
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('redeem.html', {
+          result: { ok: true, title: '非法路径', href: '/d/../course/507f1f77bcf86cd799439011' },
+        })}
+      >
+        <RedeemPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('link', { name: '打开内容' })).toBeNull();
+  });
+
+  it('prefixes lookup form action on RedemptionCodeManagePage under /d/schoolA/', () => {
+    window.history.replaceState(null, '', '/d/schoolA/manage/redemption-codes');
+    render(
+      <BootstrapProvider
+        bootstrap={{
+          ...makeBootstrap('redemption_code_manage.html', { batches: [], canManageAll: true }),
+          user: { ...makeBootstrap('redemption_code_manage.html', {}).user, canManageRedemptionCodes: true },
+        }}
+      >
+        <RedemptionCodeManagePage />
+      </BootstrapProvider>,
+    );
+    const lookupBtn = screen.getByRole('button', { name: '查找' });
+    expect(lookupBtn.closest('form')?.getAttribute('action')).toBe('/d/schoolA/manage/redemption-codes');
+  });
+
+  it('prefixes links and forms across TaskCenterPage, TaskMyPage, and TaskDetailPage', () => {
+    const taskId = '6a13ccf5dadec1f0af7f7152';
+    const assignmentId = '6a13d56edadec1f0af7f7225';
+    const taskDoc = {
+      _id: taskId,
+      domainId: 'schoolA',
+      title: '寒假冲刺任务',
+      description: '完成指定题目',
+      tags: ['算法'],
+      graph: { nodes: [{ id: 'n1', type: 'task', presetId: 'manual_confirm', name: '确认', params: {}, position: { x: 0, y: 0 } }], edges: [] },
+      access: { type: 'public' },
+      isActive: true,
+      startDate: null,
+      endDate: null,
+      claimStartAt: null,
+      claimEndAt: null,
+      maxAssignments: null,
+      currentAssignments: 1,
+      admissionMode: 'auto',
+      quota: null,
+      createdAt: '2026-10-01T08:00:00.000Z',
+      createdBy: 7,
+    };
+
+    window.history.replaceState(null, '', '/d/schoolA/tasks');
+    const centerBootstrap = makeBootstrap('tasks_center.html', {
+      tasks: [taskDoc],
+      assignmentMap: {},
+      q: '',
+      tag: '',
+      tagOptions: [],
+      canManage: true,
+      page: 1,
+      pageCount: 1,
+      count: 1,
+    });
+    centerBootstrap.user.canManageTasks = true;
+    const centerView = render(
+      <BootstrapProvider bootstrap={centerBootstrap}>
+        <TaskCenterPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '我的任务' })).toHaveAttribute('href', '/d/schoolA/tasks/my');
+    expect(screen.getByRole('link', { name: '管理任务' })).toHaveAttribute('href', '/d/schoolA/admin/tasks');
+    expect(screen.getByRole('link', { name: '查看详情' })).toHaveAttribute('href', `/d/schoolA/tasks/${taskId}`);
+    centerView.unmount();
+
+    window.history.replaceState(null, '', '/d/schoolA/tasks/my');
+    const myBootstrap = makeBootstrap('tasks_my.html', {
+      assignments: [
+        {
+          _id: assignmentId,
+          taskId,
+          userId: 7,
+          assignedBy: 7,
+          assignedAt: '2026-10-01T08:00:00.000Z',
+          canCancel: true,
+          status: 'pending',
+          completedAt: null,
+          progress: {},
+          progressUpdatedAt: null,
+          note: '',
+        },
+      ],
+      tasks: { [taskId]: taskDoc },
+    });
+    myBootstrap.user.canManageTasks = true;
+    const myView = render(
+      <BootstrapProvider bootstrap={myBootstrap}>
+        <TaskMyPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '任务中心' })).toHaveAttribute('href', '/d/schoolA/tasks');
+    expect(screen.getByRole('link', { name: '管理任务' })).toHaveAttribute('href', '/d/schoolA/admin/tasks');
+    expect(screen.getByRole('link', { name: '寒假冲刺任务' })).toHaveAttribute('href', `/d/schoolA/tasks/${taskId}`);
+    expect(screen.getByRole('link', { name: '查看进度' })).toHaveAttribute('href', `/d/schoolA/tasks/${taskId}`);
+    expect(screen.getByRole('button', { name: '立即重算进度' }).closest('form')?.getAttribute('action')).toBe(
+      `/d/schoolA/tasks/assignments/${assignmentId}`,
+    );
+    expect(screen.getByRole('button', { name: '取消' }).closest('form')?.getAttribute('action')).toBe(
+      `/d/schoolA/tasks/assignments/${assignmentId}`,
+    );
+    myView.unmount();
+
+    const emptyMyView = render(
+      <BootstrapProvider bootstrap={makeBootstrap('tasks_my.html', { assignments: [], tasks: {} })}>
+        <TaskMyPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '浏览任务' })).toHaveAttribute('href', '/d/schoolA/tasks');
+    emptyMyView.unmount();
+
+    window.history.replaceState(null, '', `/d/schoolA/tasks/${taskId}`);
+    const detailUnclaimed = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('tasks_detail.html', {
+          task: taskDoc,
+          assignment: null,
+          progress: {},
+          creatorName: 'teacher',
+          assignmentCount: 0,
+          presets: [],
+          canManage: true,
+        })}
+      >
+        <TaskDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('link', { name: '编辑' })).toHaveAttribute('href', `/d/schoolA/admin/tasks/${taskId}/edit`);
+    expect(screen.getByRole('link', { name: '统计' })).toHaveAttribute('href', `/d/schoolA/admin/tasks/${taskId}/stats`);
+    expect(screen.getByRole('button', { name: '认领任务' }).closest('form')?.getAttribute('action')).toBe(`/d/schoolA/tasks/${taskId}`);
+    detailUnclaimed.unmount();
+
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('tasks_detail.html', {
+          task: taskDoc,
+          assignment: {
+            _id: assignmentId,
+            taskId,
+            userId: 7,
+            assignedBy: 7,
+            assignedAt: '2026-10-01T08:00:00.000Z',
+            canCancel: true,
+            status: 'pending',
+            completedAt: null,
+            progress: {},
+            progressUpdatedAt: null,
+            note: '',
+          },
+          progress: {},
+          creatorName: 'teacher',
+          assignmentCount: 1,
+          presets: [],
+          canManage: false,
+        })}
+      >
+        <TaskDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('button', { name: '立即检查' }).closest('form')?.getAttribute('action')).toBe(
+      `/d/schoolA/tasks/assignments/${assignmentId}`,
+    );
+  });
+
+  it('prefixes forms, table actions, tabs, and bulk imports across AdminTasksListPage, Stats, Candidates, and Scores', async () => {
+    const taskId = '6a13ccf5dadec1f0af7f7152';
+    const assignmentId = '6a13d56edadec1f0af7f7225';
+    const taskDoc = {
+      _id: taskId,
+      domainId: 'schoolA',
+      title: '留校任务',
+      description: '',
+      tags: [],
+      graph: { nodes: [{ id: 'n1', type: 'task', presetId: 'manual_confirm', name: '确认节点', params: {}, position: { x: 0, y: 0 } }], edges: [] },
+      access: { type: 'public' },
+      isActive: true,
+      startDate: null,
+      endDate: null,
+      claimStartAt: null,
+      claimEndAt: null,
+      maxAssignments: null,
+      currentAssignments: 1,
+      admissionMode: 'quota',
+      quota: 5,
+      createdAt: '2026-10-01T08:00:00.000Z',
+      createdBy: 7,
+    };
+    const assignment = {
+      _id: assignmentId,
+      taskId,
+      userId: 101,
+      assignedBy: 7,
+      assignedAt: '2026-10-01T08:00:00.000Z',
+      canCancel: false,
+      status: 'qualified',
+      completedAt: null,
+      qualifiedAt: '2026-10-01T08:05:00.000Z',
+      admittedAt: null,
+      admissionNote: '',
+      note: '',
+      progress: {},
+      progressUpdatedAt: null,
+    };
+    const presets = [{ id: 'manual_confirm', name: '人工确认', description: '管理员确认', category: 'condition', params: [] }];
+    const user = userEvent.setup();
+
+    window.history.replaceState(null, '', '/d/schoolA/admin/tasks');
+    const listView = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('admin_tasks.html', {
+          tasks: [taskDoc],
+          q: '',
+          tag: '',
+          tagOptions: [],
+          canManage: true,
+          page: 1,
+          pageCount: 1,
+          count: 1,
+        })}
+      >
+        <AdminTasksListPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('button', { name: '复制' }).closest('form')?.getAttribute('action')).toBe('/d/schoolA/admin/tasks');
+    expect(screen.getByRole('button', { name: '删除' }).closest('form')?.getAttribute('action')).toBe('/d/schoolA/admin/tasks');
+    listView.unmount();
+
+    window.history.replaceState(null, '', `/d/schoolA/admin/tasks/${taskId}/stats`);
+    const statsView = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('admin_tasks_stats.html', {
+          task: taskDoc,
+          assignments: [assignment],
+          udict: { 101: { _id: 101, uname: 'alice' } },
+          studentByUid: { 101: { studentId: 'S01', realName: 'Alice', schoolId: 'sc1' } },
+          audit: [],
+          presets,
+          canExportUserGroup: true,
+          exportUserGroupDefaultName: '导出组',
+          exportUserGroupMemberCount: 1,
+        })}
+      >
+        <AdminTasksStatsPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('button', { name: '全部重算' }).closest('form')?.getAttribute('action')).toBe(
+      `/d/schoolA/admin/tasks/${taskId}/stats`,
+    );
+    await user.click(screen.getByRole('button', { name: '导出为用户组' }));
+    const exportBtn = await screen.findByRole('button', { name: '创建用户组' });
+    expect(exportBtn.closest('form')?.getAttribute('action')).toBe(`/d/schoolA/admin/tasks/${taskId}/stats`);
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await user.click(screen.getByRole('button', { name: /alice/ }));
+    const overrideStatsForm = (await screen.findByRole('button', { name: '确认完成' })).closest('form');
+    expect(overrideStatsForm?.getAttribute('action')).toBe(`/d/schoolA/admin/tasks/${taskId}/override`);
+    expect(overrideStatsForm?.querySelector('input[name="redirect"]')?.getAttribute('value')).toBe(
+      `/d/schoolA/admin/tasks/${taskId}/stats`,
+    );
+    statsView.unmount();
+
+    window.history.replaceState(null, '', `/d/schoolA/admin/tasks/${taskId}/candidates`);
+    const candView = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('admin_tasks_candidates.html', {
+          task: taskDoc,
+          assignments: [assignment],
+          udict: { 101: { _id: 101, uname: 'alice' } },
+          studentByUid: { 101: { studentId: 'S01', realName: 'Alice', schoolId: 'sc1' } },
+          schools: [],
+          userGroups: [],
+          counts: { qualified: 1, admitted: 0, completed: 0 },
+          presets,
+        })}
+      >
+        <AdminTasksCandidatesPage />
+      </BootstrapProvider>,
+    );
+    const checkboxes = screen.getAllByRole('checkbox');
+    await user.click(checkboxes[1]!);
+    expect((await screen.findByRole('button', { name: '批量录取' })).closest('form')?.getAttribute('action')).toBe(
+      `/d/schoolA/admin/tasks/${taskId}/candidates`,
+    );
+    await user.click(screen.getByRole('button', { name: /alice/ }));
+    const overrideCandForm = (await screen.findByRole('button', { name: '确认完成' })).closest('form');
+    expect(overrideCandForm?.getAttribute('action')).toBe(`/d/schoolA/admin/tasks/${taskId}/override`);
+    expect(overrideCandForm?.querySelector('input[name="redirect"]')?.getAttribute('value')).toBe(
+      `/d/schoolA/admin/tasks/${taskId}/candidates`,
+    );
+    candView.unmount();
+
+    window.history.replaceState(null, '', '/d/schoolA/admin/tasks/scores?tab=pat');
+    const fetchMock = vi.fn(async () => jsonResponse({ imported: 0, errors: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const baseScoreData = {
+      schools: [{ _id: 'sc1', name: '一中' }],
+      udict: { 101: { _id: 101, uname: 'alice' } },
+      studentDict: { sd1: { studentId: 'S01', realName: 'Alice', schoolId: 'sc1', boundUserId: 101 } },
+      settings: { maxPatScore: 100, maxGpltScore: 290, maxCspScore: 500 },
+      level: '',
+      year: 2025,
+    };
+
+    const scoreTabs: Array<{ tab: 'pat' | 'gplt' | 'csp' | 'cacc'; label: string }> = [
+      { tab: 'pat', label: 'PAT 认证' },
+      { tab: 'gplt', label: '天梯赛' },
+      { tab: 'csp', label: 'CSP 认证' },
+      { tab: 'cacc', label: 'CACC' },
+    ];
+    for (const entry of scoreTabs) {
+      fetchMock.mockClear();
+      const scoreView = render(
+        <BootstrapProvider
+          bootstrap={makeBootstrap('admin_tasks_scores.html', {
+            ...baseScoreData,
+            tab: entry.tab,
+            scores: entry.tab === 'cacc'
+              ? [{ _id: 'cacc1', studentDocId: 'sd1', year: 2025, stage: 'regional', award: 'first', createdAt: '2026-10-01T08:00:00.000Z' }]
+              : [],
+          })}
+        >
+          <AdminTasksScoresPage />
+        </BootstrapProvider>,
+      );
+      expect(screen.getByRole('tab', { name: entry.label })).toHaveAttribute('href', `/d/schoolA/admin/tasks/scores?tab=${entry.tab}`);
+      expect(screen.getByRole('button', { name: '保存' }).closest('form')?.getAttribute('action')).toBe(
+        `/d/schoolA/admin/tasks/scores?tab=${entry.tab}`,
+      );
+      if (entry.tab === 'cacc') {
+        expect(screen.getByRole('button', { name: '删除' }).closest('form')?.getAttribute('action')).toBe(
+          '/d/schoolA/admin/tasks/scores?tab=cacc',
+        );
+      }
+      const bulkTextarea = document.querySelector('textarea');
+      if (!bulkTextarea) throw new Error('missing BulkScoreImport textarea');
+      await user.type(bulkTextarea, 'S01,row');
+      await user.click(screen.getByRole('button', { name: '导入' }));
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(`/d/schoolA/admin/tasks/scores?tab=${entry.tab}`, expect.objectContaining({ method: 'POST' })),
+      );
+      scoreView.unmount();
+    }
+
+    const stayView = render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('admin_tasks_scores.html', {
+          ...baseScoreData,
+          tab: 'stay',
+          scores: [],
+          stayEvents: [{ _id: 'st1', userId: 101, year: 2025, source: 'manual:admin', createdAt: '2026-10-01T08:00:00.000Z' }],
+        })}
+      >
+        <AdminTasksScoresPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('tab', { name: '留校次数' })).toHaveAttribute('href', '/d/schoolA/admin/tasks/scores?tab=stay');
+    expect(screen.getByRole('button', { name: '添加' }).closest('form')?.getAttribute('action')).toBe('/d/schoolA/admin/tasks/scores?tab=stay');
+    expect(screen.getByRole('button', { name: '批量导入' }).closest('form')?.getAttribute('action')).toBe('/d/schoolA/admin/tasks/scores?tab=stay');
+    expect(screen.getByRole('button', { name: '删除' }).closest('form')?.getAttribute('action')).toBe('/d/schoolA/admin/tasks/scores?tab=stay');
+    stayView.unmount();
   });
 });

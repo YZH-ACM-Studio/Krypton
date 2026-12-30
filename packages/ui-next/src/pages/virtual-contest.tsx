@@ -15,6 +15,7 @@ import { scoreTone } from '@/components/ui/verdict';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import { contestProblemLetter } from '@/lib/competitive-companion';
+import { domainPath } from '@/lib/domain-path';
 import { formatDateTime, replaceRouteTokens } from '@/lib/format';
 import { scoreboardExportPlainText } from '@/lib/scoreboard-image-export';
 import { VirtualContestReplay } from './virtual-contest-replay';
@@ -217,7 +218,7 @@ export function VirtualContestPage() {
               即将重测 {data.rejudgePreview.count || 0} 条记录，规则快照 {data.rejudgePreview.snapshotRule}。Record ID：
               {(data.rejudgePreview.recordIds || []).map((id) => String(id)).join(', ') || '无'}
             </p>
-            <form method="post" action={`/contest/${tid}/virtual/rejudge`} className="space-y-2">
+            <form method="post" action={domainPath(`/contest/${tid}/virtual/rejudge`)} className="space-y-2">
               <input type="hidden" name="attemptId" value={String(data.rejudgePreview.attemptId || '')} />
               {data.rejudgePreview.pid ? <input type="hidden" name="pid" value={String(data.rejudgePreview.pid)} /> : null}
               <label className="flex flex-col gap-1.5">
@@ -263,7 +264,7 @@ export function VirtualContestPage() {
           ) : null}
           {attempt?.status === 'ended' ? (
             <Button asChild variant="secondary" className="h-auto whitespace-normal">
-              <a href={`/contest/${tid}/virtual/scoreboard`}>
+              <a href={domainPath(`/contest/${tid}/virtual/scoreboard`)}>
                 <Trophy />
                 虚拟榜单
               </a>
@@ -326,10 +327,11 @@ export function VirtualContestPage() {
             {pids.map((pid, index) => {
               const title = data.pdict?.[String(pid)]?.title || `P${pid}`;
               const cell = attempt?.detail?.[String(pid)];
-              const href =
+              const href = domainPath(
                 attempt?.status === 'active'
                   ? `/p/${pid}?tid=${encodeURIComponent(tid)}&virtual=1`
-                  : `/p/${pid}?tid=${encodeURIComponent(tid)}`;
+                  : `/p/${pid}?tid=${encodeURIComponent(tid)}`,
+              );
               const submitted = Boolean(cell);
               const accepted = cell?.status === 1;
               return (
@@ -384,7 +386,7 @@ export function VirtualContestPage() {
                     </form>
                   ) : null}
                   <Button asChild size="sm" variant="secondary">
-                    <a href={`/contest/${tid}/virtual/rejudge?attemptId=${encodeURIComponent(String(row._id))}`}>
+                    <a href={domainPath(`/contest/${tid}/virtual/rejudge?attemptId=${encodeURIComponent(String(row._id))}`)}>
                       <Flag />
                       预览并重测
                     </a>

@@ -1145,6 +1145,55 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
     }
   });
 
+  it('clears pending pollTimer on pollNow() so the scheduled boundary does not abort an in-flight wake poll (t09-3-02)', async () => {
+    const initial = makeControl({ controlVersion: 1, serverNow: BASE_ISO });
+    const clock = createAnchoredExamClock(BASE_ISO);
+    const signals: AbortSignal[] = [];
+    let calls = 0;
+
+    const poller = new ExamControlPoller({
+      initialStatus: initial,
+      clock,
+      pollIntervalMs: 5_000,
+      requestTimeoutMs: 4_000,
+      disconnectThresholdMs: 15_000,
+      fetcher: (_url, signal) => {
+        calls += 1;
+        signals.push(signal);
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(makeControl({
+              controlVersion: calls + 1,
+              serverNow: '2026-10-18T09:59:06.000Z',
+            }));
+          }, 1_500);
+        });
+      },
+      onChange: () => {},
+    });
+
+    try {
+      poller.start();
+      vi.advanceTimersByTime(4_000);
+      const wakePoll = poller.pollNow();
+      expect(calls).toBe(1);
+      expect(signals[0].aborted).toBe(false);
+
+      vi.advanceTimersByTime(1_000);
+      expect(calls).toBe(1);
+      expect(signals[0].aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(500);
+      await wakePoll;
+      expect(poller.current().status.controlVersion).toBe(2);
+
+      vi.advanceTimersByTime(5_000);
+      expect(calls).toBe(2);
+    } finally {
+      poller.stop();
+    }
+  });
+
   it.each(['manual', 'end', 'uncertain', 'inflight'] as const)('preserves a formal text fill through obscuring (%s)', async (mode) => {
     setLocation(`/paper/${TID}`, `?section=problems&q=${FILL_PID}`);
     const start = '2026-10-18T09:59:20.000Z';

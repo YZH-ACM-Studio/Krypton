@@ -45,6 +45,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { scoreTone } from '@/components/ui/verdict';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import {
   examContestId,
   filterOfficialScoreboardRows,
@@ -237,7 +238,7 @@ function isTeamContest(c: ContestDoc): boolean {
 }
 
 function teamWorkspaceUrl(c: ContestDoc): string {
-  return `/contest/${encodeURIComponent(String(c.docId))}/teams`;
+  return domainPath(`/contest/${encodeURIComponent(String(c.docId))}/teams`);
 }
 
 /** Live countdown that re-renders every second while the contest matters, and stops immediately once expired. */

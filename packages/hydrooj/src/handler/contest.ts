@@ -170,6 +170,7 @@ import * as contestTeamStatus from '../model/contest-team-status';
 import * as discussion from '../model/discussion';
 import * as document from '../model/document';
 import { assertHomeworkAccess } from '../model/homework-access';
+import * as examEvent from '../model/exam-event';
 import message from '../model/message';
 import * as oplog from '../model/oplog';
 import problem from '../model/problem';
@@ -2427,13 +2428,16 @@ export class ContestEditHandler extends Handler {
         ts = ts - (ts % (15 * Time.minute)) + 15 * Time.minute;
         const beginAt = moment(this.tdoc?.beginAt || new Date(ts)).tz(this.user.timeZone);
         const canManageTeamBatches = contestTeamBatch.canManageTeamBatches(this.user);
-        const [activeTeamCount, recordCount, teamBatches, pdict] = await Promise.all([
+        const [activeTeamCount, recordCount, teamBatches, pdict, linkedActiveEvents] = await Promise.all([
             tid ? contestTeam.countActiveTeams(authoritativeDomainId, tid) : Promise.resolve(0),
             tid ? record.coll.countDocuments({ domainId: authoritativeDomainId, contest: tid }) : Promise.resolve(0),
             canManageTeamBatches ? contestTeamBatch.listBatches(authoritativeDomainId) : Promise.resolve([]),
             tid && this.tdoc.pids?.length
                 ? problem.getList(authoritativeDomainId, this.tdoc.pids, true, true, ['docId', 'pid', 'title', 'problemKind'], true)
                 : Promise.resolve({}),
+            tid && typeof examEvent.listActiveKryptonEventsForContest === 'function'
+                ? examEvent.listActiveKryptonEventsForContest(authoritativeDomainId, tid, 5)
+                : Promise.resolve([]),
         ]);
         const participationRevision = this.tdoc?.participationRevision ?? 0;
         const canUpdatePlannedTeamBatch =
@@ -2501,6 +2505,11 @@ export class ContestEditHandler extends Handler {
                 closedAt: batch.closedAt,
             })),
             teamModeClearConfirmation: tid && activeTeamCount > 0 ? contest.teamModeClearConfirmation(tid, participationRevision) : '',
+            vigilGlobalProcessWhitelist: parseStringList(system.get('vigil.processWhitelistGlobal')),
+            vigilLinkedExamEvents: (linkedActiveEvents ?? []).map((event) => ({
+                id: typeof event._id === 'string' ? event._id : event._id.toHexString(),
+                title: event.title,
+            })),
         };
     }
 

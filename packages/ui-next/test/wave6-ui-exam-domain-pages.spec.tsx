@@ -20,6 +20,7 @@ import {
 import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls, type KryptonUser } from '@/lib/bootstrap';
 import { PRIV } from '@/lib/perms';
 import { DomainEditPage, DomainGroupPage, DomainUserPage } from '@/pages/domain-manage';
+import { DomainJoinApplicationsPage } from '@/pages/domain-misc';
 import { ExamContestPage } from '@/pages/exam-mode/contest';
 import { ExamModeHomePage } from '@/pages/exam-mode/index';
 import { ContestWorkspaceContent, ContestWorkspacePage } from '@/pages/exam-mode/workspace';
@@ -755,6 +756,78 @@ describe('domain management pages', () => {
 
     await waitFor(() => {
       expect(screen.getByText('用户组写入被拒绝')).toBeInTheDocument();
+    });
+  });
+
+  it('hydrates DomainJoinApplicationsPage group value and preserves /d/:domainId join URL (#33:T01-D-07, #83:T01A-09)', () => {
+    window.history.replaceState(null, '', '/d/lab/domain/join_applications');
+    const first = renderWithBootstrap(<DomainJoinApplicationsPage />, 'domain_join_applications.html', {
+      joinSettings: { method: 2, role: 'student', group: 'cs101', code: 'ABC' },
+      rolesWithText: [['default', 'default'], ['student', 'student']],
+      expirations: { '-1': 'keep', 0: 'forever' },
+      url_prefix: 'https://oj.test/',
+    });
+
+    expect(document.querySelector<HTMLInputElement>('input[name="group"]')?.value).toBe('cs101');
+    expect(screen.getByText('https://oj.test/d/lab/domain/join?code=ABC')).toBeInTheDocument();
+    first.unmount();
+
+    renderWithBootstrap(<DomainJoinApplicationsPage />, 'domain_join_applications.html', {
+      joinSettings: { method: 2, role: 'student', group: 'cs101', code: 'ABC' },
+      rolesWithText: [['default', 'default'], ['student', 'student']],
+      expirations: { '-1': 'keep', 0: 'forever' },
+      url_prefix: 'https://lab.oj.test/',
+      joinUrl: 'https://lab.oj.test/domain/join?code=ABC',
+    });
+    expect(screen.getByText('https://lab.oj.test/domain/join?code=ABC')).toBeInTheDocument();
+  });
+
+  it('surfaces errors via alertDialog and guards busy state on DomainGroupPage importGroups and bulk delete (#48:T01-C-06)', async () => {
+    let rejectPending!: (res: Response) => void;
+    const deferred = new Promise<Response>((resolve) => {
+      rejectPending = resolve;
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockReturnValueOnce(deferred)
+      .mockResolvedValueOnce(hydroErrorResponse('批量删除被拒绝', 403, 'PermissionError'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderWithBootstrap(<DomainGroupPage />, 'domain_group.html', {
+      groups: [
+        { name: 'acm-team', uids: [101, 102] },
+        { name: 'freshmen', uids: [201] },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '导入' }));
+    const importTextarea = screen.getByPlaceholderText(/group1,1001,1002/);
+    fireEvent.change(importTextarea, { target: { value: 'acm-team,101,103' } });
+    const importForm = importTextarea.closest('form')!;
+    const submitImportBtn = within(importForm).getByRole('button', { name: '导入' });
+    fireEvent.submit(importForm);
+
+    await waitFor(() => {
+      expect(submitImportBtn).toBeDisabled();
+    });
+    rejectPending(hydroErrorResponse('导入用户组失败', 403, 'PermissionError'));
+
+    await waitFor(() => {
+      expect(screen.getByText('导入用户组失败')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '知道了' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    const firstRowCheckbox = screen.getAllByRole('checkbox')[0]!;
+    fireEvent.click(firstRowCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: '删除选中' }));
+    const confirmModal = await screen.findByRole('dialog');
+    fireEvent.click(within(confirmModal).getByRole('button', { name: '确认' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('批量删除被拒绝')).toBeInTheDocument();
     });
   });
 });

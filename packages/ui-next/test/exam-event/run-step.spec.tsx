@@ -397,6 +397,8 @@ describe('exam event run step', () => {
     const message = screen.getByText(/offline 不是已释放/);
 
     expect(message.closest('[role="status"], [role="alert"]')).not.toBeNull();
+    expect(message.textContent).toContain('KryptonVigilService.exe --network-lock-recover');
+    expect(message.textContent).not.toContain('KryptonVigilClient.exe --network-lock-recover');
   });
 
   it('已绑定终端显示座位标签，未绑定显示位置未知', async () => {

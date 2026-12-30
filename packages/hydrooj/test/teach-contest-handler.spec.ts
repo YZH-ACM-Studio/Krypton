@@ -85,6 +85,7 @@ const clearedTeamBatches: Array<[string, string]> = [];
 const latchBeforeCalls: unknown[][] = [];
 let vigilMediaError: Error | null = null;
 let globalProcessWhitelist = '';
+let linkedExamEvents: Array<{ _id: string | { toHexString(): string }; title: string }> = [];
 let contestModule: {
     ContestEditHandler: new () => Editor;
     runContestScheduleTask: (task: unknown) => Promise<void>;
@@ -470,6 +471,15 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
     if (request === '../model/storage') return storageStub;
     if (request === '../model/user') return userStub;
     if (request === '../service/server') return serverStub;
+    if (request === '../model/exam-event') {
+        return {
+            __esModule: true,
+            listActiveKryptonEventsForContest: async () => linkedExamEvents,
+            examEventService: {
+                listActiveKryptonEventsForContest: async () => linkedExamEvents,
+            },
+        };
+    }
     if (request.startsWith('../model/')) return genericModel;
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -654,6 +664,7 @@ beforeEach(() => {
     latchBeforeCalls.length = 0;
     vigilMediaError = null;
     globalProcessWhitelist = '';
+    linkedExamEvents = [];
     problemRows.clear();
     recalcCalls.length = 0;
     failRecalc = false;
@@ -1731,5 +1742,16 @@ describe('contest Vigil & buffer pre-write validation (#60 & #72)', { concurrenc
         expect(overflowErr?.field).to.equal('clientLoginBlockAfterMinutes');
         expect(edits).to.have.length(0);
         expect(latchBeforeCalls).to.have.length(0);
+    });
+
+    it('exposes parsed vigilGlobalProcessWhitelist and vigilLinkedExamEvents on ContestEditHandler.get (#40/#108/#67)', async () => {
+        globalProcessWhitelist = 'Code.exe\npython.exe, msedge.exe';
+        linkedExamEvents = [{ _id: { toHexString: () => '66b800000000000000000101' }, title: '期末机考' }];
+        const handler = makeEditor('acm', [5]);
+        await handler.get('system', 'contest');
+        expect(handler.response.body.vigilGlobalProcessWhitelist).to.deep.equal(['Code.exe', 'python.exe', 'msedge.exe']);
+        expect(handler.response.body.vigilLinkedExamEvents).to.deep.equal([
+            { id: '66b800000000000000000101', title: '期末机考' },
+        ]);
     });
 });

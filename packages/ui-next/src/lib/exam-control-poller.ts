@@ -487,6 +487,10 @@ export class ExamControlPoller {
 
   pollNow(): Promise<void> {
     if (this.stopped) return Promise.resolve();
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
     this.checkDisconnectNow();
     if (this.activeTimeout !== null) {
       clearTimeout(this.activeTimeout);

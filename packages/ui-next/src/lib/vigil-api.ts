@@ -1238,10 +1238,14 @@ export async function sendProctorCommandV2(body: ProctorCommandRequest, signal?:
     throw new TypeError('监考命令响应缺少推送结果');
   }
   const skippedTargets = parseSkippedTargets(response.skipped_targets);
+  if (typeof skipped !== 'number' || skipped < 0) {
+    throw new TypeError('监考命令响应中的推送对象与目标不一致');
+  }
   const expected = 'retryCommandIds' in body ? body.retryCommandIds.length : targets.length;
+  const countedSkips = 'retryCommandIds' in body ? skipped + (skippedTargets?.length ?? 0) : skipped;
   const pending = new Set(targets);
   if (
-    typeof skipped !== 'number' || skipped < 0 || targets.length + skipped !== expected ||
+    targets.length + countedSkips !== expected ||
     (body.targetMachineId && (targets.length !== 1 || targets[0] !== body.targetMachineId)) ||
     [...pushed, ...offline, ...failed, ...uncertain].some((id) => !pending.delete(id)) ||
     pending.size

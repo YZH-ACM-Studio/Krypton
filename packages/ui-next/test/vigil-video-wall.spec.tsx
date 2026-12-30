@@ -257,4 +257,46 @@ describe('watching independent video tracks', () => {
     expect(requests.at(-1)?.action).toBe('release');
     expect(document.querySelector('video')).toBeNull();
   });
+
+  it('translates camera and encoder failure reasons to Chinese without exposing raw snake_case (#90)', async () => {
+    const wallFailures: Array<{ reason: string; expected: RegExp }> = [
+      { reason: 'no_camera_device', expected: /未检测到摄像头/ },
+      { reason: 'camera_format_unavailable', expected: /摄像头格式不可用/ },
+      { reason: 'invalid_ffmpeg_args', expected: /推流参数无效/ },
+      { reason: 'media_device_in_use', expected: /音视频设备正被占用/ },
+      { reason: 'media_lease_unavailable', expected: /媒体通道暂不可用/ },
+      { reason: 'encoder_failed', expected: /视频编码失败/ },
+      { reason: 'ffmpeg_start_failed', expected: /推流进程启动失败/ },
+      { reason: 'generation_conflict', expected: /画面状态已变更/ },
+      { reason: 'unknown_wall_reason_code', expected: /暂时不可用/ },
+    ];
+    for (const { reason, expected } of wallFailures) {
+      api.fetch.mockImplementation(async (_path: string, { body }: { body: string }) => {
+        const request: WallRequest = JSON.parse(body);
+        if (request.action === 'preview') {
+          return Response.json({ ...response([], 'slot'), projected: request.selection.length });
+        }
+        if (request.action === 'release') return Response.json(response([], null));
+        return Response.json({
+          revision: 'new',
+          local: 1,
+          projected: 1,
+          used: 1,
+          limit: 50,
+          remaining: 49,
+          ttlMs: 45000,
+          renewAfterMs: 15000,
+          items: [{ ...camera, state: 'failed', dvr: 'failed', reason }],
+        });
+      });
+      const tree = render(<VideoWall contestId="exam" open onOpenChange={vi.fn()} cameraEnabled />);
+      await screen.findByText('学生0');
+      fireEvent.click(screen.getByRole('button', { name: '全选摄像头' }));
+      fireEvent.click(screen.getByRole('button', { name: '预览选择' }));
+      fireEvent.click(await screen.findByRole('button', { name: '确认监看' }));
+      expect(await screen.findByText(expected)).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain(reason);
+      tree.unmount();
+    }
+  });
 });

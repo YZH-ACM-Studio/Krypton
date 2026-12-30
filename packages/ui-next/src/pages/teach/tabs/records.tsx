@@ -12,6 +12,7 @@ import { Panel } from '@/components/ui/panel';
 import { SimpleSelect, type SimpleSelectOption } from '@/components/ui/select';
 import { STATUS_DISPLAY, Verdict } from '@/components/ui/verdict';
 import { useBootstrap } from '@/lib/bootstrap';
+import { domainPath } from '@/lib/domain-path';
 import { scheduleClockTarget, useClockDayNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { getJson, teachApi } from '../api';
 import { effectiveTeachCapabilities, parseTeachParticipants } from '../model';
@@ -184,7 +185,7 @@ function recordListPath(id: string, page: number, problemId: string, status: str
   if (lang) params.set('lang', lang);
   if (from) params.set('from', from);
   if (to) params.set('to', to);
-  return `/record?${params.toString()}`;
+  return domainPath(`/record?${params.toString()}`);
 }
 
 function pad2(value: number): string {
@@ -282,7 +283,7 @@ function submissionRowKey(row: Submission): string {
 }
 
 function submissionRowHref(row: Submission): string {
-  return `/record/${row.id}`;
+  return domainPath(`/record/${row.id}`);
 }
 
 function submissionProblemLabel(row: Submission, labels: Map<number, string>): string {

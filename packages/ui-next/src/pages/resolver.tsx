@@ -86,6 +86,7 @@ const LostPasswordPage = lazyPage(loadAuth, 'LostPasswordPage');
 const LostPasswordWithCodePage = lazyPage(loadAuth, 'LostPasswordWithCodePage');
 const RegisterMailSentPage = lazyPage(loadAuth, 'RegisterMailSentPage');
 const RegisterPage = lazyPage(loadAuth, 'RegisterPage');
+const UserDeletePage = lazyPage(loadAuth, 'UserDeletePage');
 const UserDeletePendingPage = lazyPage(loadAuth, 'UserDeletePendingPage');
 const AdminAuthTokenPage = lazyPage(() => import('@/pages/authtoken'), 'AdminAuthTokenPage');
 const BlankProblemEditorPage = lazyPage(loadBasicObjectiveEditors, 'BlankProblemEditorPage');
@@ -351,6 +352,7 @@ const PAGE_MAP: Record<string, PageComponent> = {
   ...AUTH_PAGES,
   'user_sudo.html': SudoPage,
   'user_sudo_redirect.html': SudoRedirectPage,
+  'user_delete.html': UserDeletePage,
   'user_delete_pending.html': UserDeletePendingPage,
   'user_changemail_mail_sent.html': ChangeMailSentPage,
   'contest_mode.html': ContestModePage,

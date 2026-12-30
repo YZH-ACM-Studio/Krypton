@@ -27,7 +27,7 @@ import {
 import avatar from '../lib/avatar';
 import { listAuthTokens, revokeAuthTokensByUid } from '../lib/auth-token';
 import { Logger } from '../logger';
-import { PERM, PRIV, STATUS } from '../model/builtin';
+import { PERM, PRIV, STATUS, USER_GENDER_OTHER } from '../model/builtin';
 import * as document from '../model/document';
 import domain from '../model/domain';
 import * as oplog from '../model/oplog';
@@ -213,7 +213,7 @@ function safeUserSummary(udoc: any, displayName = '') {
         displayName: String(displayName || ''),
         avatar: String(udoc.avatar || ''),
         qq: String(udoc.qq || ''),
-        gender: Number.isSafeInteger(udoc.gender) ? udoc.gender : 0,
+        gender: Number.isSafeInteger(udoc.gender) ? udoc.gender : USER_GENDER_OTHER,
         bio: String(udoc.bio || ''),
         school: String(udoc.school || ''),
         studentId: String(udoc.studentId || ''),
@@ -970,7 +970,7 @@ async function setDomainRole(domainId: string, role: string, uids: number[]) {
     if (!ddoc) validation('domainId', localizedErrorText`所选域不存在`);
     const roles = await domain.getRoles(ddoc);
     if (!roles.some((item) => item._id === role)) validation('role', localizedErrorText`所选角色不存在`);
-    for (const uid of uids) await domain.setUserRole(domainId, uid, role, true);
+    if (uids.length) await domain.setUserRole(domainId, uids, role, true);
 }
 
 class AdminAccountManagementHandler extends Handler {
@@ -1253,7 +1253,7 @@ export class AdminAccountsHandler extends AdminAccountManagementHandler {
         const patch = {
             avatar: stringArg(args.avatar, 'avatar', 500).trim(),
             qq: stringArg(args.qq, 'qq', 100).trim(),
-            gender: integerArg(args.gender ?? 0, 'gender', false),
+            gender: integerArg(args.gender ?? USER_GENDER_OTHER, 'gender', false),
             bio: stringArg(args.bio, 'bio', 10_000),
             school: stringArg(args.school, 'school', 200).trim(),
             studentId: stringArg(args.studentId, 'studentId', 100).trim(),

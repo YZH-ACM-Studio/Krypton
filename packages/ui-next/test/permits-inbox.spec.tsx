@@ -179,6 +179,7 @@ describe('permits inbox redesigned layout and interactions', () => {
   });
 
   afterEach(() => {
+    window.history.replaceState(null, '', '/');
     vi.restoreAllMocks();
   });
 
@@ -300,6 +301,7 @@ describe('permits inbox redesigned layout and interactions', () => {
     expect(screen.getByText('共 2 项 · 1 项贡献待完成')).toBeInTheDocument();
 
     // Switching to contests tab (empty, no active filter) shows category-empty copy without clear button
+    await user.click(screen.getByRole('tab', { name: /题目协作/ }));
     await user.click(screen.getByRole('tab', { name: /比赛验题/ }));
     expect(screen.getByText('共 0 项')).toBeInTheDocument();
     expect(screen.queryByText(/贡献待完成/)).toBeNull();
@@ -448,5 +450,90 @@ describe('permits inbox redesigned layout and interactions', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('network down');
     expect(screen.getByRole('button', { name: '标记完成' })).not.toBeDisabled();
+  });
+
+  it('preserves /d/:domainId/ prefix across actions, links, and fallback teach workbench URLs (T02-C-02 / T02-D-03 / T02-A-05 / T02-B6)', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/d/class-a/permits/inbox');
+    fetchHydroResponse.mockImplementation(async () => new Response(JSON.stringify({
+      error: {
+        name: 'ValidationError',
+        errorCode: 'ValidationError',
+        code: 400,
+        status: 400,
+        params: [],
+        message: 'stop',
+      },
+    }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+
+    const payload = {
+      ...richInboxData(),
+      teachCollaborations: [
+        {
+          _id: 'teach-1',
+          docType: 30,
+          docId: '64b8000000000000000000a1',
+          teachType: 'exam',
+          title: '期中考试',
+          status: 'draft',
+          preset: 'verifier',
+          capabilities: ['view_set', 'verify_set'],
+          syncProblemVerify: false,
+        },
+      ],
+    };
+    await renderInbox(payload);
+
+    // 1. Contribution links & complete POST stay in /d/class-a/
+    expect(screen.getAllByRole('link', { name: '区间最小覆盖点数' })[0]).toHaveAttribute('href', '/d/class-a/p/P5012/edit');
+    expect(screen.getAllByRole('link', { name: 'IDE' })[0]).toHaveAttribute('href', '/d/class-a/p/P5012?ide=1');
+    expect(screen.getAllByRole('link', { name: '提交' })[0]).toHaveAttribute('href', '/d/class-a/p/P5012/submit');
+    await user.click(screen.getByRole('button', { name: '标记完成' }));
+    await waitFor(() => {
+      expect(fetchHydroResponse).toHaveBeenCalledWith(
+        '/d/class-a/p/5012/contributions/status',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    // 2. Teach fallback link & contest verifier links/revoke POST stay in /d/class-a/
+    await user.click(screen.getByRole('tab', { name: /题目集协作/ }));
+    expect(screen.getByRole('link', { name: '进入工作台' })).toHaveAttribute(
+      'href',
+      '/d/class-a/teach/exam/64b8000000000000000000a1',
+    );
+
+    await user.click(screen.getByRole('tab', { name: /题目协作/ }));
+    await user.click(screen.getByRole('tab', { name: /比赛验题/ }));
+    expect(screen.getByRole('link', { name: '2026 校赛热身赛' })).toHaveAttribute('href', '/d/class-a/contest/contest-1');
+    expect(screen.getByRole('link', { name: '进入比赛' })).toHaveAttribute('href', '/d/class-a/contest/contest-1');
+    expect(screen.getByRole('link', { name: '有效打卡天数' })).toHaveAttribute('href', '/d/class-a/p/C1001');
+    await user.click(screen.getByRole('button', { name: '退出本场验题' }));
+    const confirmDialogEl = await screen.findByRole('dialog');
+    await user.click(within(confirmDialogEl).getByRole('button', { name: '退出本场验题' }));
+    await waitFor(() => {
+      expect(fetchHydroResponse).toHaveBeenCalledWith(
+        '/d/class-a/contest/contest-1/verifiers/remove',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    // 3. Direct permit links & revoke POST stay in /d/class-a/
+    await user.click(screen.getByRole('tab', { name: /直接邀请/ }));
+    expect(screen.getByRole('link', { name: '编辑' })).toHaveAttribute('href', '/d/class-a/p/P5024/edit');
+    await user.click(screen.getByRole('button', { name: '更多操作：P5012 区间最小覆盖点数' }));
+    const revokeItem = await screen.findByRole('menuitem', { name: '退出此题协作' });
+    await user.click(revokeItem);
+    const directDialog = await screen.findByRole('dialog');
+    await user.click(within(directDialog).getByRole('button', { name: '退出角色' }));
+    await waitFor(() => {
+      expect(fetchHydroResponse).toHaveBeenCalledWith(
+        '/d/class-a/p/5012/permits/revoke',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
   });
 });

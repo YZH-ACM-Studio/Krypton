@@ -1,4 +1,5 @@
 import { Plus, Upload } from 'lucide-react';
+import { domainPath } from '@/lib/domain-path';
 import { Button } from './ui/button';
 
 export function ProblemCreationActions({ canCreateAny, canImport }: { canCreateAny: boolean; canImport: boolean }) {
@@ -7,7 +8,7 @@ export function ProblemCreationActions({ canCreateAny, canImport }: { canCreateA
     <div className="flex flex-wrap gap-2">
       {canImport ? (
         <Button asChild variant="outline" className="h-auto min-h-11">
-          <a href="/problem/import/hydro">
+          <a href={domainPath('/problem/import/hydro')}>
             <Upload className="size-4" />
             导入
           </a>
@@ -15,7 +16,7 @@ export function ProblemCreationActions({ canCreateAny, canImport }: { canCreateA
       ) : null}
       {canCreateAny ? (
         <Button asChild className="h-auto min-h-11">
-          <a href="/problem/create">
+          <a href={domainPath('/problem/create')}>
             <Plus className="size-4" />
             新建题目
           </a>

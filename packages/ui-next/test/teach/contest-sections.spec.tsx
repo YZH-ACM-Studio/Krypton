@@ -536,6 +536,113 @@ describe('vigil entry section', () => {
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/525600/), { timeout: 2500 });
     expect(updateBody(calls)).toBeNull();
   });
+
+  it('discloses global process whitelist and defers 800ms autosave when reviewProcessStarts is ON with empty effective whitelist (#40/#108)', async () => {
+    const raw = checkedSnapshot(contestEdit(
+      { vigilEnabled: true, reviewProcessStarts: false, vigilProcessWhitelist: [] },
+      { vigilGlobalProcessWhitelist: [] },
+    ));
+    const calls = installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    expect(await screen.findByText(/服务器全局默认白名单：未配置/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('switch', { name: '名单外启动待核' }));
+    await new Promise((done) => setTimeout(done, 950));
+    expect(updateBody(calls)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(/请至少填写一个允许的进程名/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/进程白名单/), 'Code.exe');
+    await waitFor(() => expect(updateBody(calls)).not.toBeNull(), { timeout: 2500 });
+    expect(updateBody(calls)?.get('reviewProcessStarts')).toBe('true');
+    expect(updateBody(calls)?.get('vigilProcessWhitelist')).toBe('Code.exe');
+  });
+
+  it('shows inherited global whitelist entries and allows reviewProcessStarts without local entries (#40/#108)', async () => {
+    const raw = checkedSnapshot(contestEdit(
+      { vigilEnabled: true, reviewProcessStarts: false, vigilProcessWhitelist: [] },
+      { vigilGlobalProcessWhitelist: ['python.exe', 'msedge.exe'] },
+    ));
+    const calls = installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    expect(await screen.findByText(/python\.exe/)).toBeInTheDocument();
+    expect(screen.getByText(/msedge\.exe/)).toBeInTheDocument();
+    await user.click(screen.getByRole('switch', { name: '名单外启动待核' }));
+    await waitFor(() => expect(updateBody(calls)).not.toBeNull(), { timeout: 2500 });
+    expect(updateBody(calls)?.get('reviewProcessStarts')).toBe('true');
+  });
+
+  it('disables liveEnabled when recordEnabled is ON and gates networkLockdownFailurePolicy by networkLockdownMode (#108)', async () => {
+    const raw = checkedSnapshot(contestEdit({
+      vigilEnabled: true,
+      liveEnabled: true,
+      recordEnabled: true,
+      networkLockdownMode: false,
+      networkLockdownFailurePolicy: 'off',
+    }));
+    installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    const live = await screen.findByRole('switch', { name: LIVE_LABEL });
+    expect(live).toBeDisabled();
+    expect(live).toBeChecked();
+    expect(screen.getByText(/开启服务器录屏时必须保持实时屏幕直播/)).toBeInTheDocument();
+
+    const policySelect = screen.getByRole('combobox', { name: '失败策略' });
+    expect(policySelect).toBeDisabled();
+
+    await user.click(screen.getByRole('switch', { name: '启用网络锁' }));
+    expect(policySelect).toBeEnabled();
+    await user.click(policySelect);
+    expect(screen.queryByRole('option', { name: /off：不启用系统网络锁/ })).toBeNull();
+    expect(screen.getByRole('option', { name: /strict：失败则不进入考试/ })).toBeInTheDocument();
+  });
+
+  it('does not enable networkLockdownMode when toggling lockdownMode and surfaces ExamEvent conflict warning (#67)', async () => {
+    const raw = checkedSnapshot(contestEdit(
+      { vigilEnabled: true, lockdownMode: false },
+      { vigilLinkedExamEvents: [{ id: '66b800000000000000000101', title: '高数期末机考' }] },
+    ));
+    installFetch(raw);
+    renderSection(VigilEntrySection, 'acm', workbench({
+      type: 'acm',
+      rule: 'acm',
+      team: false,
+      systemAdmin: false,
+      manageBatches: false,
+    }), 0);
+    const user = userEvent.setup();
+    const lockdown = await screen.findByRole('switch', { name: '启用客户端锁屏 / 热键拦截' });
+    const networkLockdown = screen.getByRole('switch', { name: '启用网络锁' });
+    expect(networkLockdown).not.toBeChecked();
+    await user.click(lockdown);
+    expect(lockdown).toBeChecked();
+    expect(networkLockdown).not.toBeChecked();
+
+    await user.click(networkLockdown);
+    expect(screen.getByText(/高数期末机考/)).toBeInTheDocument();
+    expect(screen.getByText(/持久网络策略冲突/)).toBeInTheDocument();
+  });
 });
 
 describe('planned team batch section', () => {

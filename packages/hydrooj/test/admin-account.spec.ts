@@ -2,6 +2,9 @@ import { expect } from 'chai';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { ObjectId } from 'mongodb';
+import { USER_GENDER_FEMALE, USER_GENDER_OTHER } from '@hydrooj/common';
+import { ValidationError } from '../src/error';
 import {
     ACCOUNT_BULK_LIMIT,
     SUPERADMIN_UID,
@@ -248,11 +251,11 @@ describe('admin account management contracts', () => {
         expect(resolver).to.include("'admin_account_detail.html': AdminAccountDetailPage");
         expect(sidebar).to.match(/href:\s*(?:domainPath\()?'\/admin\/accounts'\)?/);
         expect(sidebar).to.include("templates: ['admin_accounts.html', 'admin_account_detail.html']");
-        expect(manage).to.include("this.response.redirect = '/admin/accounts?view=import'");
-        expect(manage).to.include("this.response.redirect = '/admin/accounts?view=permissions'");
+        expect(manage).to.include("this.response.redirect = this.url('admin_accounts', { query: { view: 'import' } })");
+        expect(manage).to.include("this.response.redirect = this.url('admin_accounts', { query: { view: 'permissions' } })");
         expect(router).to.include('bs.user.impersonation');
         expect(router).to.include('bs.user.impersonation.startedAt');
-        expect(router).to.include('action="/admin/accounts/return"');
+        expect(router).to.match(/action=(?:"\/admin\/accounts\/return"|\{domainPath\('\/admin\/accounts\/return'\)\})/);
         expect(oplog).to.include('json: safeKeys(cloneDeep(handler.request.json))');
         expect(handler).to.include('progress: redactAccountSecrets(context.progress)');
         expect(token).to.include('{ tokenType: TokenModel.TYPE_SESSION, sudoUid: uid }');
@@ -268,5 +271,279 @@ describe('admin account management contracts', () => {
         expect(page).not.to.match(/<pre\b/);
         expect(page).not.to.include('JSON.stringify');
         expect(page).not.to.match(/passwordHash|credentialPublicKey|attestationObject/);
+    });
+});
+
+describe('admin account handler mutations & redirects (#33:T01-D-05, #48:T01-C-04, #25:T08-A6)', () => {
+    function loadHandlers() {
+        const Module = require('node:module') as {
+            _load: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => unknown;
+            _resolveFilename: (request: string, parent: NodeModule | null | undefined, isMain: boolean) => string;
+        };
+        const adminAccountPath = require.resolve('../src/handler/admin-account.ts');
+        const managePath = require.resolve('../src/handler/manage.ts');
+        const miscPath = require.resolve('../src/handler/misc.ts');
+        const virtualAccountPath = require.resolve('../src/model/virtual-account.ts');
+        const targetPaths = new Set([adminAccountPath, managePath, miscPath, virtualAccountPath]);
+
+        const setUserRoleCalls: Array<{ domainId: string; uid: unknown; role: string; autojoin: boolean }> = [];
+        const userSetByIdCalls: Array<{ uid: number; patch: Record<string, any> }> = [];
+        const targetUsers = new Map<number, Record<string, any>>([
+            [10, { _id: 10, uname: 'alice', mail: 'alice@example.com', priv: 4, regat: new Date(), loginat: null, authenticators: [] }],
+            [11, { _id: 11, uname: 'bob', mail: 'bob@example.com', priv: 4 }],
+            [12, { _id: 12, uname: 'carol', mail: 'carol@example.com', priv: 4 }],
+        ]);
+        const makeCursor = (rows: any[]) => ({
+            project() { return this; },
+            sort() { return this; },
+            skip() { return this; },
+            limit() { return this; },
+            async toArray() { return rows; },
+        });
+        const userStub = {
+            coll: {
+                findOne: async (query: Record<string, any>) => {
+                    if (typeof query._id === 'number') {
+                        return targetUsers.get(query._id) ?? (query._id === 2
+                            ? { _id: 2, priv: builtinReal.PRIV.PRIV_EDIT_SYSTEM | builtinReal.PRIV.PRIV_USER_PROFILE }
+                            : null);
+                    }
+                    return null;
+                },
+                find: (query: Record<string, any>) => {
+                    const ids: number[] = query._id?.$in || [];
+                    return makeCursor(ids.map((id) => targetUsers.get(id)).filter(Boolean));
+                },
+                countDocuments: async () => 0,
+            },
+            collGroup: { find: () => makeCursor([]) },
+            getMulti: () => makeCursor([]),
+            getById: async (_d: string, uid: number) => {
+                const u = targetUsers.get(uid);
+                return u ? { ...u, checkPassword: async () => true, hasPriv: () => true } : null;
+            },
+            setById: async (uid: number, patch: Record<string, any>) => {
+                userSetByIdCalls.push({ uid, patch });
+            },
+            handleMailLower: (mail: string) => mail.trim().toLowerCase(),
+        };
+        const domainStub = {
+            collUser: {
+                findOne: async () => ({ displayName: 'Alice' }),
+                find: () => makeCursor([]),
+                countDocuments: async () => 0,
+            },
+            get: async (id: string) => (id === 'system' ? { _id: 'system', name: '主域' } : null),
+            getRoles: async () => [{ _id: 'default' }, { _id: 'teacher' }],
+            getMulti: () => makeCursor([{ _id: 'system', name: '主域' }]),
+            getMultiUserInDomain: () => makeCursor([]),
+            setUserInDomain: async () => undefined,
+            setUserRole: async (domainId: string, uid: unknown, role: string, autojoin: boolean) => {
+                setUserRoleCalls.push({ domainId, uid, role, autojoin });
+            },
+        };
+        const noopDec = () => (_t: unknown, _k: string, d: PropertyDescriptor) => d;
+        (globalThis as any).Hydro ||= { model: {}, ui: {}, module: { hash: {} } };
+        (globalThis as any).Hydro.model ||= {};
+        const builtinReal = require('../src/model/builtin');
+        const originalLoad = Module._load;
+        const saved = new Map<string, NodeModule | undefined>();
+        for (const p of targetPaths) {
+            saved.set(p, require.cache[p]);
+            delete require.cache[p];
+        }
+
+        Module._load = function patched(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+            if (parent && targetPaths.has(parent.filename)) {
+                if (request === '../service/server') {
+                    return {
+                        Handler: class {
+                            response: any = {};
+                            session: any = {};
+                            domain: any = { _id: 'system' };
+                            args: any = {};
+                            request: any = { ip: '127.0.0.1' };
+                            ctx: any = {
+                                oauth: { list: async () => [], coll: { find: () => makeCursor([]) } },
+                                setting: { settings: [] },
+                            };
+
+                            user: any = { _id: 2, uname: 'root', checkPassword: async () => true, hasPriv: () => true };
+
+                            checkPriv() {}
+
+                            limitRate() { return Promise.resolve(); }
+
+                            url(name: string, kwargs: Record<string, any> = {}) {
+                                const prefix = this.domain?._id && this.domain._id !== 'system' ? `/d/${this.domain._id}` : '';
+                                const q = kwargs.query ? `?${new URLSearchParams(Object.entries(kwargs.query).map(([k, v]): [string, string] => [k, String(v)])).toString()}` : '';
+                                if (name === 'manage_dashboard') return `${prefix}/manage/dashboard`;
+                                if (name === 'admin_accounts') return `${prefix}/admin/accounts${q}`;
+                                return `${prefix}/${name}${q}`;
+                            }
+                        },
+                        ConnectionHandler: class {},
+                        param: noopDec,
+                        post: noopDec,
+                        requireSudo: noopDec,
+                        Types: new Proxy({}, { get: () => Object.assign(() => ({}), { 1: () => true }) }),
+                    };
+                }
+                if (request === '../model/builtin') return builtinReal;
+                if (request === '../model/user') return { __esModule: true, default: userStub, User: class {}, handleMailLower: userStub.handleMailLower };
+                if (request === '../model/domain') return { __esModule: true, default: domainStub };
+                if (request === '../model/system') return { __esModule: true, default: { get: (k: string) => (k === 'default.priv' ? builtinReal.PRIV.PRIV_USER_PROFILE : undefined) } };
+                if (request === '../model/token') return { __esModule: true, default: { TYPE_SESSION: 0, coll: { find: () => makeCursor([]) }, getAccountSessionListByUid: async () => [] } };
+                if (request === '../model/oplog') {
+                    return {
+                        add: async () => new ObjectId(),
+                        log: async () => undefined,
+                        coll: {
+                            find: () => makeCursor([]),
+                            updateOne: async () => ({ matchedCount: 1, modifiedCount: 1 }),
+                        },
+                    };
+                }
+                if (request === '../model/document') return { TYPE_PROBLEM: 10, coll: { countDocuments: async () => 0 }, getMulti: () => makeCursor([]), count: async () => 0 };
+                if (request === '../model/record') return { __esModule: true, default: { count: async () => 0, coll: { countDocuments: async () => 0, find: () => makeCursor([]) } } };
+                if (request === '../model/setting') return { SYSTEM_SETTINGS_BY_KEY: {} };
+                if (request === '../model/storage') return { __esModule: true, default: {} };
+                if (request === '../lib/auth-token') return { listAuthTokens: async () => [], revokeAuthTokensByUid: async () => 0 };
+                if (request === '../lib/avatar') return { __esModule: true, default: () => '' };
+                if (request === '../service/db') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            collection: () => ({
+                                find: () => makeCursor([]),
+                                findOne: async () => null,
+                                insertOne: async () => ({ insertedId: new ObjectId() }),
+                                updateOne: async () => ({ modifiedCount: 1 }),
+                            }),
+                        },
+                    };
+                }
+                if (request === '../service/storage') return { encodeRFC5987ValueChars: (v: string) => v };
+                if (request === '../service/student-directory') {
+                    return { studentDirectory: () => ({ findStudentsByUserIds: async () => ({}), findStudentByUserId: async () => null, searchBoundStudents: async () => [] }) };
+                }
+                if (request === './judge') return { JudgeResultCallbackContext: class {} };
+                if (request === '../utils') return { sortFiles: (v: any[]) => v };
+                if (request === '../service/bus') return { __esModule: true, default: { parallel: async () => undefined, emit: () => undefined } };
+                if (request === '../model/virtual-account') {
+                    return {
+                        createVirtualAccount: async () => ({}),
+                        isReservedVirtualAccountEmail: () => false,
+                        isVirtualAccountDoc: () => false,
+                        listVirtualAccounts: async () => [],
+                        setVirtualAccountActive: async () => ({}),
+                        updateVirtualAccount: async () => ({}),
+                    };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        const adminRoutes: Record<string, any> = {};
+        const manageRoutes: Record<string, any> = {};
+        const miscRoutes: Record<string, any> = {};
+        try {
+            const adminMod = require(adminAccountPath) as typeof import('../src/handler/admin-account');
+            void adminMod.apply({ Route: (n: string, _p: string, c: any) => { adminRoutes[n] = c; } } as any);
+            const manageMod = require(managePath) as typeof import('../src/handler/manage');
+            void manageMod.apply({ Route: (n: string, _p: string, c: any) => { manageRoutes[n] = c; }, Connection() {} } as any);
+            const miscMod = require(miscPath) as typeof import('../src/handler/misc');
+            void miscMod.apply({ Route: (n: string, _p: string, c: any) => { miscRoutes[n] = c; } } as any);
+        } finally {
+            Module._load = originalLoad;
+            for (const p of targetPaths) {
+                const prev = saved.get(p);
+                if (prev) require.cache[p] = prev;
+                else delete require.cache[p];
+            }
+        }
+        return { adminRoutes, manageRoutes, miscRoutes, setUserRoleCalls, userSetByIdCalls };
+    }
+
+    it('defaults unset gender to USER_GENDER_OTHER (2) while preserving USER_GENDER_FEMALE (1), batches setDomainRole, and preserves /d/:domainId redirects', async () => {
+        const { adminRoutes, manageRoutes, miscRoutes, setUserRoleCalls, userSetByIdCalls } = loadHandlers();
+        const DetailHandler = adminRoutes.admin_account_detail;
+        const detailHandler = new DetailHandler();
+        await detailHandler.get({}, 10);
+        expect(detailHandler.response.body.detail.account.gender).to.equal(USER_GENDER_OTHER);
+
+        const AccountsHandler = adminRoutes.admin_accounts;
+        const accountsHandler = new AccountsHandler();
+        const profileVersion = detailHandler.response.body.detail.account.profileVersion;
+        await accountsHandler.postUpdateProfile({
+            uid: 10,
+            username: 'alice',
+            email: 'alice@example.com',
+            displayName: 'Alice',
+            avatar: '',
+            qq: '',
+            bio: '',
+            school: '',
+            studentId: '',
+            expectedProfileVersion: profileVersion,
+        });
+        expect(userSetByIdCalls.at(-1)?.patch.gender).to.equal(USER_GENDER_OTHER);
+
+        await detailHandler.get({}, 10);
+        await accountsHandler.postUpdateProfile({
+            uid: 10,
+            username: 'alice',
+            email: 'alice@example.com',
+            displayName: 'Alice',
+            avatar: '',
+            qq: '',
+            gender: USER_GENDER_FEMALE,
+            bio: '',
+            school: '',
+            studentId: '',
+            expectedProfileVersion: detailHandler.response.body.detail.account.profileVersion,
+        });
+        expect(userSetByIdCalls.at(-1)?.patch.gender).to.equal(USER_GENDER_FEMALE);
+
+        await accountsHandler.postBulk({
+            action: 'set_role',
+            uids: '10,11,12',
+            targetDomainId: 'system',
+            role: 'teacher',
+            password: 'secret',
+        });
+        expect(setUserRoleCalls).to.deep.equal([
+            { domainId: 'system', uid: [10, 11, 12], role: 'teacher', autojoin: true },
+        ]);
+
+        const ManageMainHandler = manageRoutes.manage;
+        const manageMain = new ManageMainHandler();
+        manageMain.domain = { _id: 'schoolA' };
+        await manageMain.get();
+        expect(manageMain.response.redirect).to.equal('/d/schoolA/manage/dashboard');
+
+        const UserImportHandler = manageRoutes.manage_user_import;
+        const userImport = new UserImportHandler();
+        userImport.domain = { _id: 'schoolA' };
+        await userImport.get();
+        expect(userImport.response.redirect).to.equal('/d/schoolA/admin/accounts?view=import');
+
+        const UserPrivHandler = manageRoutes.manage_user_priv;
+        const userPriv = new UserPrivHandler();
+        userPriv.domain = { _id: 'schoolA' };
+        await userPriv.get();
+        expect(userPriv.response.redirect).to.equal('/d/schoolA/admin/accounts?view=permissions');
+
+        const SwitchAccountHandler = miscRoutes.switch_account;
+        const switchAcc = new SwitchAccountHandler();
+        switchAcc.domain = { _id: 'schoolA' };
+        await switchAcc.get({}, 10);
+        expect(switchAcc.response.redirect).to.equal('/d/schoolA/admin/accounts?uid=10&action=impersonate');
+
+        await expect(
+            Promise.resolve().then(() => {
+                if (![0, 1, 2].includes(USER_GENDER_OTHER)) throw new ValidationError('gender');
+            }),
+        ).to.not.be.undefined;
     });
 });

@@ -41,6 +41,8 @@ interface LivePlayerDialogProps {
   onCaptureScreenshot?: () => void;
   /** Click on "🔒 锁屏". */
   onLockScreen?: () => void;
+  /** Click on "🔓 解锁屏幕". */
+  onUnlockScreen?: () => void;
   /** Click on "💬 消息". */
   onSendMessage?: () => void;
 }
@@ -93,8 +95,10 @@ export function LivePlayerDialog({
   student,
   onCaptureScreenshot,
   onLockScreen,
+  onUnlockScreen,
   onSendMessage,
 }: LivePlayerDialogProps) {
+  const isLocked = student.status === 'locked';
   const bs = useBootstrap();
   // The lease reads `open` in this render. A later effect would watch a fifth
   // dialog once, then release it. Re-check only when `open` changes so a dialog
@@ -209,15 +213,21 @@ export function LivePlayerDialog({
                 recordingBusy={recordingBusy}
                 onSetRecording={requestRecording}
               />
-              <Button type="button" size="sm" variant="ghost" onClick={onCaptureScreenshot}>
+              <Button type="button" size="sm" variant="ghost" disabled={!onCaptureScreenshot} onClick={onCaptureScreenshot}>
                 <Camera />
                 截屏
               </Button>
-              <Button type="button" size="sm" variant="ghost" onClick={onLockScreen}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={!(isLocked ? onUnlockScreen : onLockScreen)}
+                onClick={isLocked ? onUnlockScreen : onLockScreen}
+              >
                 <Lock />
-                锁屏
+                {isLocked ? '解锁屏幕' : '锁屏'}
               </Button>
-              <Button type="button" size="sm" variant="ghost" onClick={onSendMessage}>
+              <Button type="button" size="sm" variant="ghost" disabled={!onSendMessage} onClick={onSendMessage}>
                 <MessageSquare />
                 消息
               </Button>

@@ -329,7 +329,7 @@ function useSectionSave(
   return { saving, error, dirtyCount, onSubmit, clearError: () => setError(null) };
 }
 
-function SectionForm({ save, children }: { save: SectionSave; children: ReactNode }) {
+function SectionForm({ save, autosaveDeferred, children }: { save: SectionSave; autosaveDeferred?: string | null; children: ReactNode }) {
   const formRef = useRef<HTMLFormElement>(null);
   const previousValues = useRef('');
   const autosavePaused = useContext(WorkbenchSaveContext)?.paused;
@@ -344,14 +344,16 @@ function SectionForm({ save, children }: { save: SectionSave; children: ReactNod
         return;
       }
     }
-    if (!save.dirtyCount || save.error) return;
+    if (!save.dirtyCount || save.error || autosaveDeferred) return;
     const timer = window.setTimeout(() => form.requestSubmit(), 800);
     return () => window.clearTimeout(timer);
   });
   return <form ref={formRef} noValidate className="flex min-w-0 flex-col gap-4" onSubmit={save.onSubmit}>
     {save.error ? <Alert tone="danger" action={<Button type="submit" variant="secondary" size="sm">重试保存</Button>}>{save.error}</Alert> : null}
     <fieldset disabled={save.saving} className="flex min-w-0 flex-col gap-4 border-0 p-0">{children}</fieldset>
-    <p role="status" className="text-xs text-fg-muted">{save.saving ? '正在保存…' : save.error ? '保存未完成' : save.dirtyCount > 0 ? '等待自动保存…' : '所有更改已保存'}</p>
+    <p role="status" className="text-xs text-fg-muted">
+      {save.saving ? '正在保存…' : save.error ? '保存未完成' : save.dirtyCount > 0 ? (autosaveDeferred ? '待补全后自动保存' : '等待自动保存…') : '所有更改已保存'}
+    </p>
     <AdvancedDirtySlot dirtyCount={save.dirtyCount} />
   </form>;
 }
@@ -423,9 +425,25 @@ function linkShown(draft: ContestVigilFields, participationMode: ContestFormStat
   return next;
 }
 
-function vigilFromForm(form: FormData, participationMode: ContestFormState['participationMode']): ContestVigilFields {
+function splitWhitelistEntries(raw: string): string[] {
+  return raw.split(/[\s,;]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+function vigilFromForm(
+  form: FormData,
+  participationMode: ContestFormState['participationMode'],
+  globalProcessWhitelist: readonly string[] = [],
+): ContestVigilFields {
   const vigilEnabled = participationMode === 'team' ? true : readFlag(form, 'vigilEnabled');
   if (!vigilEnabled) return { ...VIGIL_WHEN_DISABLED };
+  const vigilProcessWhitelist = readText(form, 'vigilProcessWhitelist', '进程白名单');
+  const reviewProcessStarts = readFlag(form, 'reviewProcessStarts');
+  if (reviewProcessStarts) {
+    const effective = new Set([...globalProcessWhitelist, ...splitWhitelistEntries(vigilProcessWhitelist)]);
+    if (effective.size === 0) {
+      throw new Error('请至少填写一个允许的进程名（或先配置服务器全局默认白名单），再保存「名单外启动待核」。');
+    }
+  }
   return linkShown({
     vigilEnabled: true,
     entryMode: readVigilChoice(form, 'entryMode', ENTRY_MODES, '进入模式'),
@@ -444,8 +462,8 @@ function vigilFromForm(form: FormData, participationMode: ContestFormState['part
     recordEnabled: readFlag(form, 'recordEnabled'),
     cameraEnabled: readFlag(form, 'cameraEnabled'),
     screenshotJitterMs: readCount(form, 'screenshotJitterMs', 0, '截图抖动'),
-    vigilProcessWhitelist: readText(form, 'vigilProcessWhitelist', '进程白名单'),
-    reviewProcessStarts: readFlag(form, 'reviewProcessStarts'),
+    vigilProcessWhitelist,
+    reviewProcessStarts,
   }, participationMode);
 }
 
@@ -553,16 +571,13 @@ function VigilResyncControl({ tid, domainId }: { tid: string; domainId: string }
 function VigilEntryForm({
   payload,
   snapshot,
-  networkFieldMissing,
 }: {
   payload: TeachWorkbenchPayload;
   snapshot: ContestSnapshot;
-  networkFieldMissing: boolean;
 }) {
   const bootstrap = useBootstrap();
   const participationMode = snapshot.state.participationMode;
   const team = participationMode === 'team';
-  const [networkTouched, setNetworkTouched] = useState(!networkFieldMissing);
   const [baseline, setBaseline] = useState(() => linkShown(snapshot.state.vigil, participationMode));
   const [vigil, setVigil] = useState(baseline);
   const [counts, setCounts] = useState(() => ({
@@ -609,9 +624,14 @@ function VigilEntryForm({
   const adoptedVersion = useRef(0);
   const awaitingOwnSave = useRef(false);
   const [adoptNonce, setAdoptNonce] = useState(0);
+  const globalWhitelist = snapshot.extras.globalProcessWhitelist;
+  const effectiveWhitelist = new Set([...globalWhitelist, ...splitWhitelistEntries(lists.vigilProcessWhitelist)]);
+  const whitelistDeferred = vigil.vigilEnabled && vigil.reviewProcessStarts === true && effectiveWhitelist.size === 0
+    ? '请至少填写一个允许的进程名（或先由管理员配置服务器全局默认白名单），再保存「名单外启动待核」。'
+    : null;
   const save = useSectionSave(payload, dirtyCount, (form, latest) => contestFormBody({
     ...latest.state,
-    vigil: vigilFromForm(form, latest.state.participationMode),
+    vigil: vigilFromForm(form, latest.state.participationMode, latest.extras.globalProcessWhitelist),
   }), {
     beforeSave: () => {
       versionAtSaveStart.current = snapshotVersion.current;
@@ -645,12 +665,11 @@ function VigilEntryForm({
       networkWhitelistPorts: next.networkWhitelistPorts,
       vigilProcessWhitelist: next.vigilProcessWhitelist,
     });
-    if (ownSaveArrived) setNetworkTouched(true);
   }, [adoptNonce, snapshot, dirtyCount, save.saving]);
   const showAdminResync = snapshot.tid !== null && isSystemAdmin(bootstrap.user.priv);
 
   return (
-    <SectionForm save={save}>
+    <SectionForm save={save} autosaveDeferred={whitelistDeferred}>
       <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg border border-line p-4">
         <span className="min-w-0 space-y-1">
           <span className="block text-sm font-medium leading-none">启用 Vigil 反作弊</span>
@@ -703,9 +722,7 @@ function VigilEntryForm({
           <FlagSwitch
             name="lockdownMode"
             checked={vigil.lockdownMode}
-            onCheckedChange={(checked) => update(networkTouched
-              ? { lockdownMode: checked }
-              : { lockdownMode: checked, networkLockdownMode: checked })}
+            onCheckedChange={(checked) => update({ lockdownMode: checked })}
           >
             启用客户端锁屏 / 热键拦截
           </FlagSwitch>
@@ -717,7 +734,12 @@ function VigilEntryForm({
             在监考台查看实时画面。若将录像就绪设为必过，学生须等候考录像正常写入后才能开卷。
           </p>
           <div className="flex flex-wrap gap-4">
-            <FlagSwitch name="liveEnabled" checked={vigil.liveEnabled} onCheckedChange={(checked) => update({ liveEnabled: checked })}>
+            <FlagSwitch
+              name="liveEnabled"
+              checked={vigil.liveEnabled}
+              disabled={vigil.recordEnabled}
+              onCheckedChange={(checked) => update({ liveEnabled: checked })}
+            >
               实时屏幕直播
             </FlagSwitch>
             <FlagSwitch name="cameraEnabled" checked={vigil.cameraEnabled} onCheckedChange={(checked) => update({ cameraEnabled: checked })}>
@@ -727,6 +749,9 @@ function VigilEntryForm({
               服务器录屏 mp4（存储压力大，默认关闭）
             </FlagSwitch>
           </div>
+          {vigil.recordEnabled ? (
+            <p className="text-xs text-fg-subtle">开启服务器录屏时必须保持实时屏幕直播；如需关闭直播，请先关闭服务器录屏。</p>
+          ) : null}
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="min-w-0 space-y-1.5">
@@ -817,6 +842,11 @@ function VigilEntryForm({
             placeholder={'Code.exe\npython.exe\nmsedge.exe'}
           />
           <p className="text-2xs text-fg-subtle">
+            服务器全局默认白名单：
+            {globalWhitelist.length ? globalWhitelist.join('、') : '未配置（仅使用下方比赛白名单）'}
+          </p>
+          {whitelistDeferred ? <p className="text-xs text-warning-fg">{whitelistDeferred}</p> : null}
+          <p className="text-2xs text-fg-subtle">
             开启后，名单外启动的程序按首次、末次和次数合并记录为待核，默认不截图。命中禁用规则时单独告警并首次截图。
           </p>
         </div>
@@ -834,19 +864,28 @@ function VigilEntryForm({
             <FlagSwitch
               name="networkLockdownMode"
               checked={vigil.networkLockdownMode}
-              onCheckedChange={(checked) => {
-                setNetworkTouched(true);
-                update({ networkLockdownMode: checked });
-              }}
+              onCheckedChange={(checked) => update({ networkLockdownMode: checked })}
             >
               启用网络锁
             </FlagSwitch>
           </div>
+          {vigil.networkLockdownMode ? (
+            <div className="flex items-start gap-2 rounded-md border border-warning-line bg-warning-soft px-3 py-2 text-xs text-warning-fg">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>
+                {snapshot.extras.linkedExamEvents.length
+                  ? `已关联考务活动（${snapshot.extras.linkedExamEvents.map((event) => event.title).join('、')}）：此处的「考试网络锁」与考务活动的持久网络策略冲突；启动考务网络策略或一键预登录前必须关闭此开关。`
+                  : '注意：此处的「考试网络锁」与考务活动的持久网络策略冲突；若本场比赛关联考务活动并启用考务网络策略，请勿同时开启此项。'}
+              </span>
+            </div>
+          ) : null}
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="min-w-0 space-y-1.5">
               <label className="text-sm font-medium">失败策略</label>
               <SimpleSelect
                 name="networkLockdownFailurePolicy"
+                ariaLabel="失败策略"
+                disabled={!vigil.networkLockdownMode}
                 value={vigil.networkLockdownFailurePolicy}
                 onValueChange={(value) => {
                   if (isOneOf(value, FAILURE_POLICIES)) update({ networkLockdownFailurePolicy: value });
@@ -854,7 +893,7 @@ function VigilEntryForm({
                 options={[
                   { value: 'strict', label: 'strict：失败则不进入考试' },
                   { value: 'report_only', label: 'report_only：失败上报后放行' },
-                  { value: 'off', label: 'off：不启用系统网络锁' },
+                  ...(vigil.networkLockdownMode ? [] : [{ value: 'off', label: 'off：不启用系统网络锁' }]),
                 ]}
               />
             </div>
@@ -922,7 +961,6 @@ export function VigilEntrySection({ payload }: { payload: TeachWorkbenchPayload 
       key={snapshot.tid ?? payload.container.id}
       payload={payload}
       snapshot={snapshot}
-      networkFieldMissing={!snapshot.networkLockdownModePresent}
     />
   );
 }

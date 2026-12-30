@@ -14,6 +14,7 @@ import { Page, PageHeader } from '@/components/ui/page';
 import { PageTabs } from '@/components/ui/page-tabs';
 import { Panel } from '@/components/ui/panel';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { useBootstrap } from '@/lib/bootstrap';
 import { coveragePercent } from '@/lib/course-video-watch';
 import { COURSE_TABS, courseTabHref } from './workbench/model';
@@ -218,7 +219,7 @@ export function CourseVideoStatsPage() {
       <PageHeader
         breadcrumb={(
           <Breadcrumb items={[
-            { label: '课程', href: '/teach/courses' },
+            { label: '课程', href: domainPath('/teach/courses') },
             { label: title },
           ]}
           />
@@ -234,14 +235,14 @@ export function CourseVideoStatsPage() {
         actions={(
           <>
             <Button asChild variant="secondary">
-              <a href={`/course/${tid}`} target="_blank" rel="noreferrer">
+              <a href={domainPath(`/course/${tid}`)} target="_blank" rel="noreferrer">
                 <Eye />
                 学生视角
               </a>
             </Button>
             {rosterBlocked ? null : (
               <Button asChild variant="secondary" size="sm">
-                <a href={`/course/${tid}/videos.csv${groupIds.length ? `?groupIds=${encodeURIComponent(groupIds.join(','))}` : ''}`}>
+                <a href={domainPath(`/course/${tid}/videos.csv${groupIds.length ? `?groupIds=${encodeURIComponent(groupIds.join(','))}` : ''}`)}>
                   <Download strokeWidth={1.75} />
                   导出 CSV
                 </a>
@@ -266,7 +267,7 @@ export function CourseVideoStatsPage() {
       ) : (
         <div className="flex flex-col gap-6">
           <StatsGroupFilterForm
-            action={`/course/${tid}/videos`}
+            action={domainPath(`/course/${tid}/videos`)}
             groups={groups}
             selectedIds={groupIds}
             hint="不选则统计本课全部班级。选择后只看这些用户组。已绑定的学生才有观看进度。"

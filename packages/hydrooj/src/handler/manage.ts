@@ -57,7 +57,7 @@ class SystemHandler extends Handler {
 
 class SystemMainHandler extends SystemHandler {
     async get() {
-        this.response.redirect = '/manage/dashboard';
+        this.response.redirect = this.url('manage_dashboard');
     }
 }
 
@@ -303,21 +303,21 @@ class SystemConfigHandler extends SystemHandler {
 
 class SystemUserImportHandler extends SystemHandler {
     async get() {
-        this.response.redirect = '/admin/accounts?view=import';
+        this.response.redirect = this.url('admin_accounts', { query: { view: 'import' } });
     }
 
     async post() {
-        this.response.redirect = '/admin/accounts?view=import';
+        this.response.redirect = this.url('admin_accounts', { query: { view: 'import' } });
     }
 }
 
 class SystemUserPrivHandler extends SystemHandler {
     async get() {
-        this.response.redirect = '/admin/accounts?view=permissions';
+        this.response.redirect = this.url('admin_accounts', { query: { view: 'permissions' } });
     }
 
     async post() {
-        this.response.redirect = '/admin/accounts?view=permissions';
+        this.response.redirect = this.url('admin_accounts', { query: { view: 'permissions' } });
     }
 }
 

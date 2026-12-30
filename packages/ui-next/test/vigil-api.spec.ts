@@ -475,6 +475,29 @@ describe('payload shaping', () => {
       sendProctorCommandV2({ contestId: 'c1', audienceFilter: 'all', command: 'show_message' }),
     ).rejects.toThrow('跳过目标格式无效');
   });
+
+  it('accounts for skipped_targets on retryCommandIds without double-counting skipped (T12-D-04)', async () => {
+    stubVigilFetch(() => mockResponse({
+      json: {
+        command_ids: [],
+        targets: [],
+        pushed: [],
+        offline: [],
+        failed: [],
+        unknown: [],
+        skipped: 0,
+        skipped_targets: [{ machine_id: 'm2', reason: 'target_screen_locked' }],
+      },
+    }));
+    const res = await sendProctorCommandV2({
+      contestId: 'c1',
+      retryCommandIds: ['cmd-2'],
+      command: 'show_message',
+      payload: { severity: 'critical', body: 'hi' },
+    });
+    expect(res.skipped).to.equal(0);
+    expect(res.skipped_targets).to.deep.equal([{ machine_id: 'm2', reason: 'target_screen_locked' }]);
+  });
 });
 
 describe('recording download + delete', () => {

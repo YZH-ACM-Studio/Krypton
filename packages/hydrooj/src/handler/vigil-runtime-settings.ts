@@ -228,7 +228,16 @@ export class VigilRuntimeHandler extends Handler {
             if (!(error instanceof VigilHttpError)) throw error;
             logger.warn('runtime action=%s actor=%d event=%s http=%d reason=%s', action, this.user._id, eventId, error.status, error.detailReason || error.detail);
             if (error.status === 403) throw new PermissionError();
-            if (error.status === 409) throw new ValidationError('operationId', null, localizedErrorText`设备、授权或任务状态已变化，请刷新后重新检查。`);
+            if (error.status === 409) {
+                if (error.detailReason === 'verification_pending') {
+                    throw new ValidationError(
+                        'operationId',
+                        null,
+                        localizedErrorText`存在失败、待核或仍在恢复/核实中的机器，暂时不能继续分批；请等待恢复与核实完成，或点击「结束后续批次」。`,
+                    );
+                }
+                throw new ValidationError('operationId', null, localizedErrorText`设备、授权或任务状态已变化，请刷新后重新检查。`);
+            }
             throw new ValidationError('vigil', null, localizedErrorText`暂时无法确认监考服务的处理结果，请刷新任务状态。`);
         }
     }

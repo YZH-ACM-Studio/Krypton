@@ -65,6 +65,7 @@ interface UserProfileDocument {
   disabledAt?: string | null;
   rank?: string | number;
   regat?: unknown;
+  timeZone?: string;
   timezone?: string;
 }
 
@@ -610,7 +611,7 @@ export function UserDetailPage() {
               <>
                 {isSelfProfile ? (
                   <Button asChild variant="secondary" size="sm">
-                    <a href="/home/settings/account">
+                    <a href={domainPath('/home/settings/account')}>
                       <SettingsIcon />
                       编辑资料
                     </a>
@@ -618,7 +619,7 @@ export function UserDetailPage() {
                 ) : null}
                 {canSendMessage && udoc._id ? (
                   <Button asChild variant="secondary" size="sm">
-                    <a href={`/home/messages?target=${udoc._id}`} target="_blank" rel="noreferrer">
+                    <a href={domainPath(`/home/messages?target=${udoc._id}`)} target="_blank" rel="noreferrer">
                       <MessageSquare />
                       发消息
                     </a>
@@ -690,7 +691,7 @@ export function UserDetailPage() {
                 {tdocs.slice(0, 12).map((t) => (
                   <a
                     key={String(t.docId)}
-                    href={replaceRouteTokens(bs.urls.contestDetail, { TID: String(t.docId) })}
+                    href={domainPath(replaceRouteTokens(bs.urls.contestDetail, { TID: String(t.docId) }))}
                     className="flex min-h-12 items-center gap-2 px-4 py-3 text-sm transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover"
                   >
                     <span className="truncate">{t.title || '未命名'}</span>
@@ -711,7 +712,7 @@ export function UserDetailPage() {
                 { term: 'UID', detail: <span className="font-mono">{String(udoc._id ?? '—')}</span> },
                 { term: '注册', detail: udoc.regat ? formatDateTime(udoc.regat, bs.locale) : '—' },
                 { term: '最近活跃', detail: lastActive ? formatDateTime(lastActive, bs.locale) : '离线' },
-                ...(udoc.timezone ? [{ term: '时区', detail: String(udoc.timezone) }] : []),
+                ...((udoc.timeZone || udoc.timezone) ? [{ term: '时区', detail: String(udoc.timeZone || udoc.timezone) }] : []),
               ]}
             />
           </Panel>
@@ -731,7 +732,7 @@ export function UserDetailPage() {
               title="最近题解"
               flush
               actions={solutionsHref ? (
-                <a href={solutionsHref} className="text-xs font-medium text-brand-fg underline-offset-4 hover:underline">
+                <a href={domainPath(solutionsHref)} className="text-xs font-medium text-brand-fg underline-offset-4 hover:underline">
                   全部题解
                 </a>
               ) : null}
@@ -742,7 +743,7 @@ export function UserDetailPage() {
                   return (
                     <a
                       key={String(ps._id)}
-                      href={`${replaceRouteTokens(bs.urls.problemDetail, { PID: String(ps.parentId) })}/solution/${ps._id}`}
+                      href={domainPath(`${replaceRouteTokens(bs.urls.problemDetail, { PID: String(ps.parentId) })}/solution/${ps._id}`)}
                       className="flex min-h-12 items-center gap-2 px-4 py-3 text-xs transition-colors duration-(--dur-1) ease-(--ease-standard) hover:bg-surface-hover"
                     >
                       <span className="font-mono text-2xs text-fg-subtle">{ps.parentId}</span>

@@ -618,7 +618,7 @@ export function RunStep({
         />
         {activeOfflineEndpoints.length > 0 ? (
           <Alert tone="warning">
-            {`${activeOfflineEndpoints.length} 台终端离线（${activeOfflineEndpoints.map((item) => item.endpointId).join('、')}）。offline 不是已释放。请等这些机器上线后再点停止；已还原或状态不可读的机器先在本机管理员运行 KryptonVigilClient.exe --network-lock-recover。`}
+            {`${activeOfflineEndpoints.length} 台终端离线（${activeOfflineEndpoints.map((item) => item.endpointId).join('、')}）。offline 不是已释放。请等这些机器上线后再点停止；已还原或状态不可读的机器先在本机管理员运行 KryptonVigilService.exe --network-lock-recover。`}
           </Alert>
         ) : null}
         {status.state === 'attention' ? (

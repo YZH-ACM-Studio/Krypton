@@ -251,3 +251,37 @@ describe('device reports', () => {
     expect(view.container.textContent).not.toMatch(/已补齐|已完成|暂缓重启/);
   });
 });
+
+describe('persistent notice expiry guard on retry (T12-D-05)', () => {
+  it('stops retry with expiry message instead of unknown-retry loop once expiresAt elapses', async () => {
+    let fakeNow = Date.parse('2026-11-19T08:00:00.000Z');
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const expiryDate = new Date(fakeNow + 60_000);
+    const expiryLocal = `${expiryDate.getFullYear()}-${String(expiryDate.getMonth() + 1).padStart(2, '0')}-${String(expiryDate.getDate()).padStart(2, '0')}T${String(expiryDate.getHours()).padStart(2, '0')}:${String(expiryDate.getMinutes()).padStart(2, '0')}`;
+    const calls = wire(() => {
+      throw new TypeError('offline');
+    });
+    const user = userEvent.setup();
+    try {
+      render(<SendMessageDialog {...props} />);
+      fireEvent.change(screen.getByPlaceholderText('发送给学生的消息内容…'), { target: { value: '持续提醒内容' } });
+      await user.click(screen.getByRole('checkbox', { name: '持续有效' }));
+      fireEvent.change(screen.getByLabelText('有效至'), { target: { value: expiryLocal } });
+      await user.click(screen.getByRole('button', { name: '发送给全员 12 人' }));
+
+      await screen.findByText('发送结果待核，请先核对本条通知。');
+      expect(calls).toHaveLength(1);
+
+      fakeNow += 120_000;
+      await user.click(screen.getByRole('button', { name: '沿用原编号重试' }));
+
+      expect(await screen.findByText('通知已过有效期。')).toBeVisible();
+      expect(screen.queryByText('发送结果待核，请先核对本条通知。')).toBeNull();
+      expect(screen.getByRole('button', { name: '沿用原编号重试' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: '核对发送结果' })).toBeEnabled();
+      expect(calls).toHaveLength(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});

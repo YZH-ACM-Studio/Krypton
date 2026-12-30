@@ -131,6 +131,7 @@ describe('exam network execution handler runtime auth, validation, and service-t
         eventDoc?: ExamEventDoc | null;
         executionDoc?: Record<string, unknown> | null;
         configDoc?: Record<string, unknown> | null;
+        contestDoc?: Record<string, unknown> | null;
         dispatchError?: Error | null;
         dispatchDeliveryUnknown?: boolean;
         beginStopResult?: Record<string, unknown>;
@@ -144,7 +145,9 @@ describe('exam network execution handler runtime auth, validation, and service-t
             service: {},
             model: {
                 user: { getById: async () => null },
-                contest: { get: async () => ({ owner: 10, maintainer: [] }) },
+                contest: {
+                    get: async () => (overrides.contestDoc === undefined ? { owner: 10, maintainer: [] } : overrides.contestDoc),
+                },
             },
         };
         const framework = require('@hydrooj/framework');
@@ -592,6 +595,42 @@ describe('exam network execution handler runtime auth, validation, and service-t
             expect(projectionHandler.response.body).to.deep.equal({ ok: true, changed: true });
         } finally {
             (global as any).Hydro = previousHydro;
+        }
+    });
+
+    it('fails fast on preflight and start when a linked krypton contest enables networkLockdownMode while still allowing stop (#67)', async () => {
+        const linkedContestId = new ObjectId('66b800000000000000000899');
+        const env = await loadExecutionHandler({
+            eventDoc: makeEvent({ type: 'krypton', contestId: linkedContestId }),
+            executionDoc: makeExecution(),
+            contestDoc: { owner: 10, maintainer: [], vigilEnabled: true, networkLockdownMode: true },
+        });
+        try {
+            const perms = [env.PERM.PERM_CREATE_EXAM_EVENT, env.PERM.PERM_EDIT_CONTEST];
+            const hPreflight = new env.ExecutionHandler();
+            hPreflight.user = makeActor({ uid: 10, perms, schoolIds: [schoolA] });
+            hPreflight.request.body = { action: 'preflight' };
+            const preErr = await expectReject(() =>
+                hPreflight.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'preflight' }),
+            );
+            expect(preErr).to.be.instanceOf(env.hydroErrors.ValidationError);
+
+            const hStart = new env.ExecutionHandler();
+            hStart.user = makeActor({ uid: 10, perms, schoolIds: [schoolA] });
+            hStart.request.body = { action: 'start', expectedRevision: 0, expectedConfigRevision: 2 };
+            const startErr = await expectReject(() =>
+                hStart.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'start' }),
+            );
+            expect(startErr).to.be.instanceOf(env.hydroErrors.ValidationError);
+            expect(env.sequence).to.deep.equal([]);
+
+            const hStop = new env.ExecutionHandler();
+            hStop.user = makeActor({ uid: 10, perms, schoolIds: [schoolA] });
+            hStop.request.body = { action: 'stop', expectedRevision: 1 };
+            await hStop.post({ domainId: 'system', eventId: eventId.toHexString(), action: 'stop' });
+            expect(env.sequence).to.deep.equal(['beginStop', 'dispatch']);
+        } finally {
+            env.cleanup();
         }
     });
 });

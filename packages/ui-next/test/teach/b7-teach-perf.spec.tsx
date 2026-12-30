@@ -390,10 +390,10 @@ describe('perf-071: AdvancedTab single /edit snapshot and lazy category mounting
     expect(calls.filter((c) => c.pathname === '/api/admin/exam-events')).toHaveLength(0);
     expect(calls.filter((c) => c.pathname === collaboratorsPath)).toHaveLength(0);
 
-    // Toggling lockdownMode while networkLockdownMode was absent links networkLockdownMode without extra /edit fetch.
+    // Toggling lockdownMode does NOT silently enable networkLockdownMode (#67:T10-D-01).
     await user.click(lockdownSwitch);
     expect(lockdownSwitch).toBeChecked();
-    expect(networkLockSwitch).toBeChecked();
+    expect(networkLockSwitch).not.toBeChecked();
 
     // Edit whitelist draft before switching away.
     const whitelist = screen.getByLabelText(/进程白名单/);

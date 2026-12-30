@@ -247,6 +247,7 @@ function NoticeForm(props: NoticeFormProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [unknown, setUnknown] = useState<NewNotice | null>(null);
+  const [unknownExpired, setUnknownExpired] = useState(false);
   const [view, setView] = useState<VigilNoticeSummary>();
   const controller = useRef<AbortController | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
@@ -256,11 +257,17 @@ function NoticeForm(props: NoticeFormProps) {
   const labels = choices.map((entry) => entry.trim());
   const optionsValid = kind !== 'choice' || (labels.every(Boolean) && new Set(labels).size === labels.length);
   const expiryValid = !persistent || Date.parse(expiry) > Date.now();
+  const retryExpired = unknownExpired || Boolean(unknown?.notice.expiresAt && !(Date.parse(unknown.notice.expiresAt) > Date.now()));
   const canSend = targetValid && optionsValid && expiryValid && message.trim() && !busy && !unknown;
   const close = () => onOpenChange(false);
 
   const send = async (request: NewNotice, lookup: boolean) => {
     if (controller.current) return;
+    if (!lookup && request.notice.expiresAt && !(Date.parse(request.notice.expiresAt) > Date.now())) {
+      setUnknownExpired(true);
+      setError('通知已过有效期。');
+      return;
+    }
     const abort = new AbortController();
     controller.current = abort;
     setBusy(true);
@@ -272,6 +279,7 @@ function NoticeForm(props: NoticeFormProps) {
       if (abort.signal.aborted) return;
       if (!lookup && cause instanceof ProctorRefused) {
         setUnknown(null);
+        setUnknownExpired(false);
         setError(proctorError(cause));
       } else {
         setUnknown(request);
@@ -419,7 +427,7 @@ function NoticeForm(props: NoticeFormProps) {
           {unknown ? (
             <>
               <Button type="button" variant="secondary" disabled={busy} onClick={() => send(unknown, true)}>核对发送结果</Button>
-              <Button type="button" variant="primary" disabled={busy} onClick={() => send(unknown, false)}>沿用原编号重试</Button>
+              <Button type="button" variant="primary" disabled={busy || retryExpired} onClick={() => send(unknown, false)}>沿用原编号重试</Button>
             </>
           ) : (
             <Button type="button" variant="primary" disabled={!canSend} loading={busy} onClick={submit}>

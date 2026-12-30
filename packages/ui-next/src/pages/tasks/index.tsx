@@ -28,6 +28,7 @@ import {
 import { TaskListFilters, TaskListPagination, type TaskListData } from '@/components/task-list-filters';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
+import { domainPath } from '@/lib/domain-path';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -673,14 +674,14 @@ export function TaskCenterPage() {
         actions={
           <>
             <Button asChild variant="secondary" size="sm">
-              <a href="/tasks/my">
+              <a href={domainPath('/tasks/my')}>
                 <ListChecks />
                 我的任务
               </a>
             </Button>
             {bs.user.canManageTasks ? (
               <Button asChild variant="primary" size="sm">
-                <a href="/admin/tasks">
+                <a href={domainPath('/admin/tasks')}>
                   <Trophy />
                   管理任务
                 </a>
@@ -735,7 +736,7 @@ export function TaskCenterPage() {
                 <TaskTimeBlock task={task} status={status} assignedAt={assignedAt} compact />
                 <div className="mt-auto pt-1">
                   <Button asChild className="w-full" variant="secondary" size="sm">
-                    <a href={`/tasks/${task._id}`}>
+                    <a href={domainPath(`/tasks/${task._id}`)}>
                       {status === 'not-claimed' ? '查看详情' : '查看进度'}
                       <ChevronRight />
                     </a>
@@ -804,14 +805,14 @@ export function TaskMyPage() {
         actions={
           <>
             <Button asChild variant="secondary" size="sm">
-              <a href="/tasks">
+              <a href={domainPath('/tasks')}>
                 <ClipboardList />
                 任务中心
               </a>
             </Button>
             {bs.user.canManageTasks ? (
               <Button asChild variant="primary" size="sm">
-                <a href="/admin/tasks">
+                <a href={domainPath('/admin/tasks')}>
                   <Trophy />
                   管理任务
                 </a>
@@ -840,7 +841,7 @@ export function TaskMyPage() {
           title={assignments.length === 0 ? '还没有认领任何任务' : '没有匹配的任务'}
           action={
             <Button asChild variant="secondary" size="sm">
-              <a href="/tasks">浏览任务</a>
+              <a href={domainPath('/tasks')}>浏览任务</a>
             </Button>
           }
           compact
@@ -853,7 +854,7 @@ export function TaskMyPage() {
               <Panel key={a._id}>
                 <div className="flex flex-col gap-3">
                   <div className="flex min-w-0 items-start justify-between gap-2">
-                    <a href={`/tasks/${task._id}`} className="min-w-0 flex-1 break-words text-sm font-semibold text-fg hover:underline">
+                    <a href={domainPath(`/tasks/${task._id}`)} className="min-w-0 flex-1 break-words text-sm font-semibold text-fg hover:underline">
                       {task.title}
                     </a>
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -885,14 +886,14 @@ export function TaskMyPage() {
                   <div className="flex gap-2">
                     <div className="flex-1">
                       <Button asChild size="sm" variant="secondary" className="w-full">
-                        <a href={`/tasks/${task._id}`}>
+                        <a href={domainPath(`/tasks/${task._id}`)}>
                           查看进度
                           <ChevronRight />
                         </a>
                       </Button>
                     </div>
                     {a.status === 'pending' && (
-                      <form method="post" action={`/tasks/assignments/${a._id}`}>
+                      <form method="post" action={domainPath(`/tasks/assignments/${a._id}`)}>
                         <input type="hidden" name="operation" value="recheck" />
                         <Button type="submit" size="sm" variant="ghost" iconOnly title="立即重算进度" aria-label="立即重算进度">
                           <RefreshCw />
@@ -902,7 +903,7 @@ export function TaskMyPage() {
                     {a.status === 'pending' && a.canCancel && (
                       <form
                         method="post"
-                        action={`/tasks/assignments/${a._id}`}
+                        action={domainPath(`/tasks/assignments/${a._id}`)}
                         onSubmit={(event: FormEvent<HTMLFormElement>) => {
                           void confirmFormSubmit(event, '认领窗口关闭后将无法再次认领。', {
                             destructive: true,
@@ -999,15 +1000,15 @@ export function TaskDetailPage() {
             {data.canManage && (
               <>
                 <Button asChild variant="secondary" size="sm">
-                  <a href={`/admin/tasks/${task._id}/edit`}>编辑</a>
+                  <a href={domainPath(`/admin/tasks/${task._id}/edit`)}>编辑</a>
                 </Button>
                 <Button asChild variant="secondary" size="sm">
-                  <a href={`/admin/tasks/${task._id}/stats`}>统计</a>
+                  <a href={domainPath(`/admin/tasks/${task._id}/stats`)}>统计</a>
                 </Button>
               </>
             )}
             {!assignment && claimState.canClaim && (
-              <form method="post" action={`/tasks/${task._id}`}>
+              <form method="post" action={domainPath(`/tasks/${task._id}`)}>
                 <input type="hidden" name="operation" value="claim" />
                 <Button type="submit" size="sm" variant="primary">
                   认领任务
@@ -1021,7 +1022,7 @@ export function TaskDetailPage() {
               </Button>
             )}
             {assignment?.status === 'pending' && (
-              <form method="post" action={`/tasks/assignments/${assignment._id}`}>
+              <form method="post" action={domainPath(`/tasks/assignments/${assignment._id}`)}>
                 <input type="hidden" name="operation" value="recheck" />
                 <Button type="submit" variant="primary" size="sm">
                   <RefreshCw />

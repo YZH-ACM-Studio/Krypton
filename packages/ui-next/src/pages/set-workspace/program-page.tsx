@@ -830,7 +830,7 @@ function VerifyAttemptList({ rows }: { rows: readonly VerifyAttempt[] }) {
           <span className="shrink-0 font-mono tabular text-fg">{row.score === null ? '—' : String(row.score)}</span>
           {row.timedOut ? <span className="min-w-0 text-fg-muted">{VERIFY_STILL_JUDGING}</span> : null}
           {row.error ? <span className="min-w-0 text-danger-fg">{row.error}</span> : null}
-          <a className="ml-auto shrink-0 text-brand-fg hover:underline" href={`/record/${row.rid}`}>查看详情</a>
+          <a className="ml-auto shrink-0 text-brand-fg hover:underline" href={domainPath(`/record/${row.rid}`)}>查看详情</a>
         </div>
       ))}
     </div>

@@ -70,6 +70,13 @@ import { assertUserHasNoSharedAssets } from '../script/deleteUser';
 import { Handler, param, post, Query, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
 
+function resolveValidTimeZone(raw: unknown): string {
+    if (typeof raw !== 'string') return 'Asia/Shanghai';
+    const trimmed = raw.trim();
+    if (!trimmed) return 'Asia/Shanghai';
+    return moment.tz.zone(trimmed) ? trimmed : 'Asia/Shanghai';
+}
+
 function isDraftSetPublication(tdoc: { setConfig?: unknown }): boolean {
     return Boolean(
         tdoc.setConfig
@@ -901,7 +908,7 @@ class UserDetailHandler extends Handler {
                                 integrity,
                                 scopedDonePids,
                             }),
-                            href: `/problem-sets/${tdoc.docId}`,
+                            href: this.url('training_detail', { tid: tdoc.docId }),
                         };
                     }),
                 ),
@@ -954,8 +961,8 @@ class UserDetailHandler extends Handler {
                                 $dateToString: {
                                     format: '%Y-%m-%d',
                                     date: { $toDate: '$_id' },
-                                    // Use the user's recorded timezone if any, otherwise server TZ.
-                                    ...(udoc.timezone ? { timezone: String(udoc.timezone) } : {}),
+                                    // Use the user's configured timeZone when valid, falling back to Asia/Shanghai.
+                                    timezone: resolveValidTimeZone(udoc.timeZone),
                                 },
                             },
                             count: { $sum: 1 },
@@ -1080,8 +1087,17 @@ class UserSolutionListHandler extends Handler {
 }
 
 export class UserDeleteHandler extends Handler {
+    private async hasActiveDeleteSchedule(): Promise<boolean> {
+        if (!this.user.del) return false;
+        const schedule = await ScheduleModel.get(this.user.del);
+        if (schedule) return true;
+        await user.setById(this.user._id, undefined, { del: '' });
+        delete this.user.del;
+        return false;
+    }
+
     async get() {
-        if (this.user.del) {
+        if (await this.hasActiveDeleteSchedule()) {
             this.response.template = 'user_delete_pending.html';
             this.response.body = { pending: true, scheduleId: this.user.del };
             return;
@@ -1098,7 +1114,7 @@ export class UserDeleteHandler extends Handler {
     async post({ password }) {
         if (typeof password !== 'string' || !password) throw new ValidationError('password');
         await this.user.checkPassword(password);
-        if (this.user.del) {
+        if (await this.hasActiveDeleteSchedule()) {
             this.response.template = 'user_delete_pending.html';
             return;
         }

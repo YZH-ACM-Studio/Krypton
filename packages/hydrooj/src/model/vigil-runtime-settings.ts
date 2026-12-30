@@ -64,7 +64,7 @@ interface Operation {
     seats: RuntimeSeat[];
     remote: boolean;
     requestJson: string;
-    phase: 'new' | 'preview' | 'confirming' | 'active' | 'cancelled';
+    phase: 'new' | 'preview' | 'confirming' | 'rolling' | 'active' | 'cancelled';
     edit?: {
         key: string;
         definition: string;
@@ -73,6 +73,8 @@ interface Operation {
         selection: string;
         restart: boolean;
         denied: boolean;
+        limited?: boolean;
+        eligible?: string[];
         previewUntil: number;
     };
 }
@@ -316,7 +318,7 @@ export class RuntimeRepository {
         const last = async (type: Operation['type']) => (await this.operations.findOne({
             domainId, eventId, tid, type, remote: true, expiresAt: { $gt: new Date() },
             $or: [
-                { phase: 'active' },
+                { phase: { $in: ['active', 'rolling'] } },
                 { phase: { $in: ['preview', 'confirming'] }, actorUid: actor, 'edit.previewUntil': { $gt: Date.now() } },
             ],
         }, { sort: { createdAt: -1 }, projection: { _id: 1 } }))?._id;
@@ -388,7 +390,7 @@ export class RuntimeRepository {
         log.info('operation=%s type=%s event=%s actor=%d phase=%s machines=%d', op._id, op.type, op.eventId, op.actorUid, phase, op.seats.length);
     }
 
-    private async preview(s: Loaded, actor: number, body: Record<string, unknown>) {
+    private async preview(s: Loaded, actor: number, body: Record<string, unknown>, eligible?: Set<string>) {
         fields(body, ['layer']);
         let layer: VigilLayer;
         try {
@@ -400,21 +402,25 @@ export class RuntimeRepository {
         if (!mayEdit(s, layer.scope)) throw new PermissionError();
         const { seats, key, layers, previous } = materialize(s, layer);
         const op = this.order(s, actor, why(body), 'settings');
-        op.seats = seats.filter((t) => t.sitting && !permanent(layer.scope));
+        op.seats = seats.filter((t) => t.sitting && !permanent(layer.scope) && (!eligible || eligible.has(t.machineId)));
+        if (eligible && (!eligible.size || eligible.size !== op.seats.length)) changed();
         op.remote = !!op.seats.length;
         op.phase = 'preview';
         op.policyRev = previous + 1;
-        const message = op.remote ? planRequest(op, layers) : {};
+        const message = op.remote ? { ...planRequest(op, layers), publishProfile: !eligible } : {};
         op.requestJson = JSON.stringify(message);
         const result = op.remote ? projectVigilOperation(await this.call('settings/preview', message), op) : localPlan(s, layer, op);
         if (result.state !== 'preview' || !result.previewUntil) throw new Error('invalid_settings_preview');
         result.layer = layer;
-        result.deferred = seats.length - op.seats.length;
+        if (eligible) result.limited = true;
+        result.deferred = eligible ? 0 : seats.length - op.seats.length;
         op.edit = {
             key, previous, definition: JSON.stringify(layer), selection: targetVersion(seats, !permanent(layer.scope)),
             environment: environment(s, s.profiles, key),
             restart: result.machines.some((m) => m.restart.length > 0), denied: result.machines.some((m) => m.denied.length > 0),
             previewUntil: Date.parse(result.previewUntil),
+            ...(eligible && { limited: true }),
+            ...(op.remote && { eligible: result.machines.filter((m) => !m.denied.length).map((m) => m.machineId) }),
         };
         await this.operations.insertOne(op);
         log.info('preview operation=%s event=%s actor=%d scope=%s online=%d deferred=%d restart=%s denied=%s',
@@ -427,16 +433,16 @@ export class RuntimeRepository {
         if (!e || s.tid !== op.tid || op.expiresAt.getTime() <= Date.now() || s.eventRev !== op.eventRev
             || e.environment !== environment(s, s.profiles, e.key) || e.key !== keyOf(s, layer.scope, layer.key)) return false;
         const row = s.profiles.find((p) => p._id === e.key);
-        if (!before) return row?.operationId === op._id;
+        if (!before) return row?.operationId === op._id || (op.phase === 'rolling' && (row?.revision ?? 0) === e.previous);
         const seats = s.seats.filter((seat) => vigilScopeMatches(layer, seat));
         return (row?.revision ?? 0) === e.previous && targetVersion(seats, !permanent(layer.scope)) === e.selection;
     }
 
-    /** A lost response may be settled by the first authenticated dispatch query after confirmation. */
+    /** Only an authenticated, fully verified rollout can replace a live event profile. */
     private async commit(s: Loaded, op: Operation, layer: VigilLayer) {
-        if (!op.edit || op.phase !== 'confirming') changed();
-        if (!this.current(s, op, layer, false)) {
-            if (!this.current(s, op, layer, true)) changed();
+        if (!op.edit || op.edit.limited || op.phase !== (op.remote ? 'rolling' : 'confirming')) changed();
+        if (!s.profiles.some((p) => p._id === op.edit!.key && p.operationId === op._id)) {
+            if (!this.current(s, op, layer, !op.remote)) changed();
             const { key, previous, definition } = op.edit;
             const row = {
                 scope: layer.scope, definition, operationId: op._id, revision: previous + 1, actorUid: op.actorUid, updatedAt: new Date(),
@@ -457,6 +463,41 @@ export class RuntimeRepository {
         await this.phase(op, 'active');
     }
 
+    async promote(raw: unknown) {
+        if (!isRecord(raw) || !Array.isArray(raw.targets) || !raw.targets.length || raw.targets.length > 1000) invalid();
+        const operationId = id(raw.operationId);
+        const domainId = id(raw.domainId);
+        const eventId = id(raw.eventId);
+        const policyRev = positive(raw.policyRev);
+        const actorUid = positive(raw.actorUid);
+        const receipt = { operationId, policyRev, saved: false };
+        const op = await this.operations.findOne({ _id: operationId, domainId, eventId, policyRev, actorUid, type: 'settings' });
+        if (!op?.edit || op.edit.limited || !op.remote || op.tid !== raw.tid || !['rolling', 'active'].includes(op.phase)
+            || op.seats.length !== raw.targets.length) return receipt;
+        const confirmed = new Map(op.seats.map((seat) => [seat.machineId, seat.sitting]));
+        for (const item of raw.targets) {
+            const target = parseVigilSitting(item);
+            if (!isDeepStrictEqual(confirmed.get(target.machineId), target)) return receipt;
+            confirmed.delete(target.machineId);
+        }
+        const layer = validateVigilLayer(JSON.parse(op.edit.definition));
+        let s: Loaded;
+        try {
+            s = await this.load(domainId, eventId, actorUid);
+        } catch (error) {
+            if (error instanceof PermissionError) return receipt;
+            throw error;
+        }
+        if (!mayEdit(s, layer.scope) || !this.current(s, op, layer, false)) return receipt;
+        if (op.phase !== 'active') {
+            const seats = new Map(s.seats.map((seat) => [seat.machineId, seat]));
+            if (op.seats.some((seat) => !isDeepStrictEqual(seats.get(seat.machineId)?.sitting, seat.sitting)
+                || seats.get(seat.machineId)?.roomId !== seat.roomId)) return receipt;
+            await this.commit(s, op, layer);
+        }
+        return { ...receipt, saved: true };
+    }
+
     private async manage(s: Loaded, actor: number, body: Record<string, unknown>): Promise<VigilOperation> {
         fields(body, ['operationId', 'revision', 'confirmRestart']);
         const op = await this.operations.findOne({ _id: id(body.operationId), domainId: s.domainId, eventId: s.eventId, tid: s.tid });
@@ -475,13 +516,20 @@ export class RuntimeRepository {
         const edit = op.edit ?? changed();
         const layer = validateVigilLayer(JSON.parse(edit.definition));
         if (!mayEdit(s, layer.scope)) throw new PermissionError();
-        if (op.phase !== 'active' && op.actorUid !== actor) throw new PermissionError();
+        if (!['active', 'rolling'].includes(op.phase) && op.actorUid !== actor) throw new PermissionError();
+        if (action === 'previewEligible') {
+            if (!op.remote || op.phase !== 'preview' || !edit.denied || !edit.eligible?.length
+                || edit.previewUntil <= Date.now() || !this.current(s, op, layer, true)) changed();
+            const next = await this.preview(s, actor, { layer, reason: op.reason }, new Set(edit.eligible));
+            return { ...next, sourceOperationId: op._id };
+        }
         if (action === 'status') {
             if (!op.remote) return localPlan(s, layer, op);
             const result = projectVigilOperation(await this.call('settings/status', orderScope(op)), op);
             result.layer = layer;
+            if (edit.limited) result.limited = true;
             if (op.phase === 'confirming' && result.state !== 'preview' && result.state !== 'cancelled' && actor === op.actorUid) {
-                await this.commit(s, op, layer);
+                await this.phase(op, 'rolling');
             }
             return result;
         }
@@ -492,7 +540,7 @@ export class RuntimeRepository {
         const confirmRestart = body.confirmRestart === true;
         if (action === 'confirm' || action === 'resume') {
             const before = action === 'confirm';
-            if (before ? (revision !== 1 || !['preview', 'confirming'].includes(op.phase) || edit.previewUntil <= Date.now()) : op.phase !== 'active') changed();
+            if (before ? (revision !== 1 || !['preview', 'confirming'].includes(op.phase) || edit.previewUntil <= Date.now()) : !['active', 'rolling'].includes(op.phase)) changed();
             if (!this.current(s, op, layer, before)) changed();
             if (edit.denied || (edit.restart && !confirmRestart)) invalid();
             if (before && op.phase === 'preview') await this.phase(op, 'confirming');
@@ -502,6 +550,7 @@ export class RuntimeRepository {
             result = projectVigilOperation(await this.call('settings/control', {
                 ...orderScope(op), actorUid: actor, reason, action, revision, confirmRestart,
             }), op);
+            if (edit.limited) result.limited = true;
             if (result.revision <= revision || result.state === 'preview' || (result.state === 'cancelled') !== (action === 'cancel')) changed();
         } else {
             if (revision !== 1 || (action !== 'cancel' && action !== 'confirm') || op.phase === 'active') invalid();
@@ -511,7 +560,8 @@ export class RuntimeRepository {
         if (action === 'confirm') {
             const fresh = await this.load(s.domainId, s.eventId, actor);
             if (!mayEdit(fresh, layer.scope)) throw new PermissionError();
-            await this.commit(fresh, op, layer);
+            if (op.remote) await this.phase(op, 'rolling');
+            else await this.commit(fresh, op, layer);
         } else if (action === 'cancel') await this.phase(op, 'cancelled');
         return result;
     }
@@ -587,8 +637,8 @@ export class RuntimeRepository {
                     if (command === 'apply' && actor !== op.actorUid) return response;
                     if (command === 'apply' && op.phase === 'confirming') {
                         if (!this.current(s, op, layer, true) && !this.current(s, op, layer, false)) return response;
-                        await this.commit(s, op, layer);
-                    } else if (op.phase !== 'active' || !this.current(s, op, layer, false)) return response;
+                        await this.phase(op, 'rolling');
+                    } else if (!['active', 'rolling'].includes(op.phase) || !this.current(s, op, layer, false)) return response;
                 }
             }
         }

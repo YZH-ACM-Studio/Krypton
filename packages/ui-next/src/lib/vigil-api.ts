@@ -1423,6 +1423,7 @@ export type VigilStreamMode = 'record' | 'manual' | 'watch' | 'legacy';
 export type VigilWatchStatus = 'starting' | 'live' | 'failed';
 export type VigilWatchFailure =
   | 'client_offline'
+  | 'wall_limit'
   | 'live_disabled'
   | 'no_media_node'
   | 'publish_failed'

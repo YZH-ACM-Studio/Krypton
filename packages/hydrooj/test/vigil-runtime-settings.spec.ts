@@ -88,9 +88,10 @@ it('binds self-checks, approvals, persistent profiles and rollout commits to the
                 operationId, policyRev: scope.policyRev, revision: path === 'settings/preview' ? 1 : 2,
                 state: path === 'settings/preview' ? 'preview' : data.action === 'cancel' ? 'cancelled' : 'confirmed',
                 previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: scope.expiresAt, batch: 0,
-                machines: current.seats.slice(0, 1).map(({ sitting }) => ({
+                machines: current.seats.filter((seat) => Array.isArray(scope.targets)
+                    && scope.targets.some((v) => v.machineId === seat.machineId)).map(({ sitting }) => ({
                     target: sitting, requested: { jpegQuality: 55 }, source: { jpegQuality: 'eventMachine' }, actual: { jpegQuality: 60 },
-                    denied: [], restart: requiresRestart ? ['screen'] : [], lastVerified: {}, state: 'pending', batch: 0,
+                    denied: sitting?.machineId === 'm2' ? ['stream:unsupported_capability'] : [], restart: requiresRestart ? ['screen'] : [], lastVerified: {}, state: 'pending', batch: 0,
                 })),
             };
         });
@@ -176,6 +177,32 @@ it('binds self-checks, approvals, persistent profiles and rollout commits to the
         assert.equal((await repo.read(domainId, eventId, 8)).settingsId, approved.operationId);
         assert.deepEqual((await repo.authorize('settings', proof)).allowed, ['m1']);
         assert.deepEqual((await repo.authorize('settings', { ...proof, targets: [seat(2).sitting] })).allowed, []);
+        const beforePilot = await repo.baseline(current.seats[0].sitting!, 4);
+        assert.equal(JSON.stringify(beforePilot).includes('screen.fps'), false);
+        assert.equal((await view()).layers.length, 1);
+        const verified = { ...proof, targets: [seat(1).sitting] };
+        assert.equal((await repo.promote({ ...verified, targets: [seat(2).sitting] })).saved, false);
+        current.rights.adjust = false;
+        assert.equal((await repo.promote(verified)).saved, false);
+        current.rights.adjust = true;
+        assert.equal((await repo.promote(verified)).saved, true);
+        assert.equal((await repo.promote(verified)).saved, true);
+        assert.equal((await view()).layers.length, 2);
+        assert.ok(JSON.stringify(await repo.baseline(current.seats[0].sitting!, 4)).includes('screen.fps'));
+        const mixed = await plan({ scope: 'event', values: { 'screen.fps': 12 } });
+        assert.equal(mixed.machines.length, 2);
+        await assert.rejects(confirm(mixed.operationId, true));
+        const partial = await action({ action: 'previewEligible', operationId: mixed.operationId });
+        assert.equal(partial.limited, true);
+        assert.deepEqual(partial.machines.map((m) => m.machineId), ['m1']);
+        assert.equal(calls.at(-1)!.data.publishProfile, false);
+        await assert.rejects(confirm(partial.operationId));
+        await confirm(partial.operationId, true);
+        const restricted = { ...proof, policyRev: 1, operationId: partial.operationId };
+        assert.deepEqual((await repo.authorize('settings', restricted)).allowed, ['m1']);
+        assert.deepEqual((await repo.authorize('settings', { ...restricted, targets: [seat(2).sitting] })).allowed, []);
+        assert.equal((await repo.promote(restricted)).saved, false);
+        assert.equal((await view()).layers.length, 2);
         const clear = await plan({ scope: 'eventMachine', key: machineId, values: {} });
         current.rights.system = true;
         const limit = await plan({ scope: 'platform', values: {}, bounds: { jpegQuality: { min: 60, max: 90 } } });

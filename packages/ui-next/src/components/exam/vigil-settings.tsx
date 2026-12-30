@@ -295,7 +295,7 @@ function Console({ eventId, machineId, expectedSessionId, bindingEpoch, domainId
 
   useEffect(() => {
     if (!view || error || (!task && !operation)) return undefined;
-    const active = operation && ['confirmed', 'pilot', 'running', 'verifying', 'paused'].includes(operation.state);
+    const active = operation && ['confirmed', 'pilot', 'running', 'verifying', 'paused', 'promoting'].includes(operation.state);
     if (!active && !task) return undefined;
     let current = true;
     let polling = false;
@@ -310,6 +310,11 @@ function Console({ eventId, machineId, expectedSessionId, bindingEpoch, domainId
           task ? runtimeOperation(eventId, { action: 'current' }, domainId) : null,
         ]);
         if (!usable()) return;
+        if (status?.state === 'complete') {
+          const latest = await runtimeView(eventId, undefined, domainId);
+          if (!usable()) return;
+          setView(latest);
+        }
         if (status) setOperation(status);
         if (seats) setChecks(seats.seats);
       };

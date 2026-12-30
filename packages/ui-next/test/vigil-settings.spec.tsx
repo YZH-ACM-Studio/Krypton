@@ -94,6 +94,21 @@ describe('考前设备与性能', () => {
     expect(screen.getByRole('button', { name: '确认应用' })).toBeDisabled();
   });
 
+  it('requires a second preview and a fresh restart approval for just the eligible seats', async () => {
+    const user = setup();
+    render(<VigilSettings eventId="exam" />);
+    vi.mocked(postJson).mockResolvedValueOnce({ ...pilot, machines: [
+      ...pilot.machines, { ...pilot.machines[0], machineId: 'pc2', denied: ['stream:unsupported_capability'] },
+    ] });
+    await user.click(await screen.findByRole('button', { name: '预览调整' }));
+    await user.click(await screen.findByRole('checkbox', { name: '确认允许重启所列视频流' }));
+    vi.mocked(postJson).mockResolvedValueOnce({ ...pilot, operationId: 'second', sourceOperationId: 'video', limited: true });
+    await user.click(screen.getByRole('button', { name: '仅重新预览可用的 1 台' }));
+    expect(bodies().at(-1)).toMatchObject({ action: 'previewEligible', operationId: 'video' });
+    await screen.findByText(/仅应用于本次预览/);
+    expect(screen.getByRole('button', { name: '确认应用' })).toBeDisabled();
+  });
+
   it('takes a manual pause during a slow status refresh and ignores its late response', async () => {
     const user = setup();
     const polling = vi.spyOn(window, 'setInterval');

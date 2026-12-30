@@ -301,6 +301,24 @@ describe('contest views in Vigil', () => {
     expect(screen.getByRole('button', { name: '打包下载录像' })).toBeEnabled();
   });
 
+  it('shows a scoped overload alert even for a machine on a different page', async () => {
+    api.listContestStudents.mockResolvedValue({
+      page: 1, total: 1, counters: { total: 1, online: 1, anomaly: 0 },
+      items: [{ machineId: 'm1', examSessionId: 's1', name: '张三', status: 'online', eventCount: 0 }],
+      audienceCounts: { all: 1, online: 1, anomaly: 0 },
+    });
+    render(<AdminVigilExamDetailPage />);
+    await screen.findByText('张三');
+    const msg = {
+      type: 'event_added', contestId: 'current', machineId: 'pc-42', eventId: 'over-1', examSessionId: 's42',
+      bindingEpoch: 1, severity: 'warning', eventType: 'performance.overloaded', summary: '过载', ts: '2026-10-01T11:00Z',
+    } as const;
+    act(() => socket.emit({ ...msg, contestId: 'other' }));
+    expect(screen.queryByText(/仍持续过载/)).toBeNull();
+    act(() => socket.emit(msg));
+    await screen.findByText(/pc-42.*仍持续过载/);
+  });
+
   it('reloads authoritative anomaly counts once per burst including the trailing event', async () => {
     const page = (count: number) => ({
       page: 1, total: 1, counters: { total: 1, online: 1, anomaly: 1 },

@@ -195,6 +195,14 @@ class AuthorizeSettings extends RuntimeCallback {
     async post() { this.response.body = await runtime.authorize('settings', this.request.body); }
 }
 
+class VerifiedSettings extends RuntimeCallback {
+    async post() {
+        const { body } = this.request;
+        if (!isRecord(body) || typeof body.domainId !== 'string') throw new ValidationError('domainId');
+        this.response.body = await withExamEventBoundary(body.domainId, oid(body.eventId), () => runtime.promote(body));
+    }
+}
+
 class RuntimeTarget extends RuntimeCallback {
     async post() {
         this.response.body = await discoverRuntimeTarget(db, this.request.body);
@@ -216,6 +224,7 @@ export async function apply(ctx: Context) {
     ctx.Route('exam_runtime_settings', '/api/admin/exam-events/:eventId/runtime', VigilRuntimeHandler, PRIV.PRIV_USER_PROFILE);
     ctx.Route('vigil_preflight_authorize', '/api/vigil/preflight-authorize', AuthorizePreflight);
     ctx.Route('vigil_settings_authorize', '/api/vigil/settings-authorize', AuthorizeSettings);
+    ctx.Route('vigil_verified_settings', '/api/vigil/settings-verified', VerifiedSettings);
     ctx.Route('vigil_runtime_target', '/api/vigil/runtime-target', RuntimeTarget);
     ctx.Route('vigil_settings_baseline', '/api/vigil/settings-baseline', BaselineSettings);
 }

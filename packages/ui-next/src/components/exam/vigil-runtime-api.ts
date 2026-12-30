@@ -56,6 +56,7 @@ function isOperation(value: unknown): value is VigilOperation {
       && mapOf(s.items, (item) => isRecord(item) && word(item.state) && (item.reason === undefined || word(item.reason))
         && (item.validUntil === undefined || word(item.validUntil))))
     && Array.isArray(value.machines) && value.machines.length <= 1000 && value.machines.every(isMachine)
+    && (value.limited === undefined || typeof value.limited === 'boolean')
     && (value.layer === undefined || !!validateVigilLayer(value.layer))
     && (value.reason === undefined || word(value.reason)) && (value.deferred === undefined || positiveOrZero(value.deferred))
     && (value.batch === undefined || positiveOrZero(value.batch)) && (value.expiresAt === undefined || word(value.expiresAt))
@@ -74,7 +75,9 @@ export async function runtimeView(eventId: string, signal?: AbortSignal, domainI
 
 export async function runtimeOperation(eventId: string, body: Record<string, unknown>, domainId?: string) {
   const data: unknown = await postJson(path(eventId, domainId), body, '设备操作未确认');
-  if (!isOperation(data) || (body.operationId && body.operationId !== data.operationId)) {
+  if (!isOperation(data) || (body.action === 'previewEligible'
+    ? !data.limited || data.sourceOperationId !== body.operationId || data.operationId === body.operationId || data.state !== 'preview'
+    : body.operationId && body.operationId !== data.operationId)) {
     throw new Error('设备操作响应格式不正确，请刷新任务状态。');
   }
   return data;

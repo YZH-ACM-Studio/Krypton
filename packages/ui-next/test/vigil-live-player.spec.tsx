@@ -123,6 +123,7 @@ vi.mock('hls.js', () => {
 
 const FAILURES: Array<{ reason: VigilWatchFailure; detail: string; text: string }> = [
   { reason: 'client_offline', detail: '', text: '考生离线，客户端重新连上后会自动恢复画面' },
+  { reason: 'wall_limit', detail: '', text: '本场实时画面名额不足，请先关闭其他画面后重试。' },
   { reason: 'live_disabled', detail: '', text: '本场考试未开启直播' },
   { reason: 'no_media_node', detail: '', text: '无可用媒体节点，请联系管理员检查流媒体服务' },
   { reason: 'publish_failed', detail: 'Connection refused', text: '考生端推流启动失败：Connection refused' },

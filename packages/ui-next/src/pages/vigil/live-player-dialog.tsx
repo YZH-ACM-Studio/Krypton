@@ -49,6 +49,8 @@ function failureCopy(reason: VigilWatchFailure | null, detail: string): string {
   switch (reason) {
     case 'client_offline':
       return '考生离线，客户端重新连上后会自动恢复画面';
+    case 'wall_limit':
+      return '本场实时画面名额不足，请先关闭其他画面后重试。';
     case 'live_disabled':
       return '本场考试未开启直播';
     case 'no_media_node':

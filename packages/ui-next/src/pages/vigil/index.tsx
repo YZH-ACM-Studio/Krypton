@@ -1055,7 +1055,7 @@ function updateStudentCard(
 
 type CardEvent = Extract<VigilEventMessage, { type: 'student_status_update' | 'screenshot_added' | 'stream_status_change' }>;
 
-function matchesBinding(card: VigilStudentCardData, event: CardEvent) {
+function matchesBinding(card: VigilStudentCardData, event: Pick<CardEvent, 'machineId' | 'examSessionId' | 'bindingEpoch'>) {
   return card.machineId === event.machineId && card.examSessionId === event.examSessionId
     && (card.bindingEpoch == null || card.bindingEpoch === event.bindingEpoch);
 }
@@ -1288,6 +1288,7 @@ function ContestMonitor() {
   // newEventVersion bumps every time a WS event_added matches the open drawer
   // — the drawer keys its event-list reload off this.
   const [newEventVersion, setNewEventVersion] = useState(0);
+  const [overload, setOverload] = useState<{ examId: string; machines: string[] } | null>(null);
 
   const refreshChangedStudent = useCallback(() => {
     setSelection(null);
@@ -1616,6 +1617,16 @@ function ContestMonitor() {
       if (msg.type === 'student_status_update' && (statusFilter.size || sortKey === 'status_priority')) queueStudentsReload();
       setStudentResp((prev) => applyCardEvent(prev, msg));
     } else if (msg.type === 'event_added') {
+      if (msg.eventType === 'performance.overloaded' && msg.examSessionId && msg.bindingEpoch) {
+        const card = students.find((item) => item.machineId === msg.machineId);
+        if (!card || matchesBinding(card, msg)) {
+          setOverload((previous) => ({
+            examId,
+            machines: [msg.machineId, ...(previous?.examId === examId
+              ? previous.machines.filter((id) => id !== msg.machineId).slice(0, 4) : [])],
+          }));
+        }
+      }
       if (selectedStudent?.machineId === msg.machineId) setNewEventVersion((v) => v + 1);
       if (isVigilAnomalySeverity(msg.severity)) queueStudentsReload();
     }
@@ -1686,6 +1697,11 @@ function ContestMonitor() {
       }
     >
       {offline && <OfflineBanner err={offline} onRetry={retryStudents} />}
+      {overload && overload.examId === examId && (
+        <Alert tone="warning" title="设备负载提醒" onDismiss={() => setOverload(null)}>
+          {overload.machines.join('、')} 开启自动保护后仍持续过载。请查看异常记录，按需在本机配置中确认调低视频档位。
+        </Alert>
+      )}
 
       <Panel>
         <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 lg:grid-cols-6">

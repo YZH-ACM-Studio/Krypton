@@ -211,6 +211,8 @@ export interface VigilOperation {
     machines: VigilMachineResult[];
     layer?: VigilLayer;
     deferred?: number;
+    limited?: boolean;
+    sourceOperationId?: string;
 }
 
 export function buildContestMediaSyncPayload(tdoc: {

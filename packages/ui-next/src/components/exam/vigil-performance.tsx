@@ -16,6 +16,7 @@ const sources: Record<VigilScope | 'package' | 'legacyEvent', string> = {
 };
 const states: Record<string, string> = {
   preview: '待确认', pending: '等待下发', saved: '已保存', deferred: '下次入场应用', cancelled: '已取消', confirmed: '已确认',
+  staged: '等待首次开播', promoting: '正在保存已核实的配置', profile_not_saved: '本批参数未保存为默认配置',
   pilot: '小批试用', running: '分批下发', paused: '已暂停', failed: '失败', complete: '已处理', recovering: '正在恢复',
   recovered: '已恢复原参数', verifying: '正在核实', verified: '已核实', unknown: '待核', unavailable: '需人工处理', applied: '已应用',
   queued: '已排队', sent: '已发送', delivered: '已送达', screen: '屏幕', camera: '摄像头', capture: '截图', transfer: '补传',
@@ -234,7 +235,8 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
         <Button variant="ghost" type="button" size="sm" disabled={busy} onClick={() => control('status')}>刷新调整状态</Button>
       </div>
       {action.reason ? <p className="text-xs">{label(action.reason)}</p> : null}
-      {action.deferred ? <p className="text-xs">{action.deferred} 台将在下次入场时应用并核对设备能力。</p> : null}
+      {action.limited && <Alert tone="info">仅应用于本次预览中列出的机器，不改变其他机器和后续入场的配置。</Alert>}
+      {action.deferred ? <p className="text-xs">{action.deferred} 台将在配置保存后于下次入场时应用并核对设备能力。</p> : null}
       {preview && action.previewUntil ? <p className="text-xs text-fg-subtle">预览有效至 {new Date(action.previewUntil).toLocaleTimeString()}</p> : null}
       {denied.length || failed.length ? <Alert tone="warning">{denied.length} 台参数被拒，{failed.length} 台执行失败或待核。</Alert> : null}
       {streams && (preview || paused) ? (
@@ -262,6 +264,12 @@ function Rollout({ action, view, send, busy }: RuntimeControls & { action: Vigil
         <Checkbox label="确认允许重启所列视频流" checked={checked} disabled={busy} onCheckedChange={setChecked} />
       ) : null}
       <div className="flex flex-wrap gap-2">
+        {preview && denied.length > 0 && denied.length < machines.length && machines.every((m) => m.state !== 'deferred') ? (
+          <Button type="button" variant="secondary" size="sm" disabled={busy}
+            onClick={() => send({ action: 'previewEligible', operationId })}>
+            仅重新预览可用的 {machines.length - denied.length} 台
+          </Button>
+        ) : null}
         {preview || paused ? (
           <Button
             type="button"

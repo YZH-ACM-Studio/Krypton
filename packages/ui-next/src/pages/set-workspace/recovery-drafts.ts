@@ -198,6 +198,8 @@ export class RecoverySync {
   private readonly own = new Map<number, { revision: number; value: RecoveryValue }>();
   private readonly officialWrites = new Map<number, { rev?: string; value: RecoveryValue; matchesEdit: boolean }>();
   private readonly discards = new Set<number>();
+  // An unacknowledged put may still race the discard CAS, even after a successful index read.
+  private readonly abandoned = new Map<number, RecoveryChange>();
   private readonly conflicts = new Set<number>();
   private rows = new Map<number, RecoveryMeta>();
   private target?: Target;
@@ -278,6 +280,7 @@ export class RecoverySync {
 
   edit(pid: number, value: RecoveryValue) {
     this.discards.delete(pid);
+    this.abandoned.delete(pid);
     const before = this.edits.get(pid);
     const at = performance.now();
     this.lastAt = at;
@@ -299,7 +302,9 @@ export class RecoverySync {
     for (const pid of pids) {
       // Cancel unsent content synchronously, including the pagehide flush.
       if (this.edits.get(pid)?.value !== null) this.edits.delete(pid);
-      if (this.own.has(pid) || this.sent.get(pid)?.action === 'put') this.discards.add(pid);
+      const sent = this.sent.get(pid);
+      if (sent?.action === 'put') this.abandoned.set(pid, sent);
+      if (this.own.has(pid) || this.abandoned.has(pid)) this.discards.add(pid);
     }
     if (this.discards.size) this.retry();
     else {
@@ -367,6 +372,7 @@ export class RecoverySync {
     const { pid } = change;
     if (receipt.revision !== change.expectedRev + 1 || !receipt.updatedAt) return invalid();
     if (this.edits.get(pid)?.operationId === change.operationId) this.edits.delete(pid);
+    this.abandoned.delete(pid);
     if (change.action === 'discard') this.own.delete(pid);
     else this.own.set(pid, { revision: receipt.revision, value: change });
     this.syncedAt = receipt.updatedAt;
@@ -381,9 +387,16 @@ export class RecoverySync {
     for (const [pid, row] of rows) {
       const previous = this.rows.get(pid);
       const sent = this.sent.get(pid);
-      const accepted = sent && row.lastOperationId === sent.operationId;
-      if (accepted) this.acknowledge(sent, row);
-      this.sent.delete(pid);
+      const abandoned = this.abandoned.get(pid);
+      const accepted = sent && row.lastOperationId === sent.operationId ? sent
+        : abandoned && row.lastOperationId === abandoned.operationId ? abandoned : undefined;
+      if (accepted) this.acknowledge(accepted, row);
+      const mayArrive = (change?: RecoveryChange) => change?.action === 'put'
+        && row.revision === change.expectedRev && row.problemRev === change.problemRev
+        && row.answerRev === change.baseAnswerRev && target.paperRev === this.target?.paperRev;
+      if (!mayArrive(sent)) this.sent.delete(pid);
+      const fence = mayArrive(abandoned);
+      if (!fence) this.abandoned.delete(pid);
       const own = this.own.get(pid);
       const official = this.officialWrites.get(pid);
       const confirmed = official && (official.rev ? official.rev === row.answerRev : previous && previous.answerRev !== row.answerRev);
@@ -391,13 +404,13 @@ export class RecoverySync {
       const changedAnswer = previous && previous.answerRev !== row.answerRev && !confirmed;
       const changedSurface = previous && previous.problemRev !== row.problemRev;
       const changedDraft = previous && previous.revision !== row.revision && !accepted;
-      const discard = this.discards.delete(pid);
+      const discard = this.discards.delete(pid) || (abandoned && accepted?.action === 'put');
       if (this.edits.get(pid)?.value === null && (changedDraft || changedSurface || changedAnswer)) {
         this.edits.delete(pid);
       }
       if ((hasCopy(row) && !known) || (this.edits.has(pid) && (changedDraft || changedSurface || changedAnswer))) {
         this.conflicts.add(pid);
-      } else if (discard && known && !changedSurface && !changedAnswer && !this.conflicts.has(pid)) {
+      } else if (discard && (known || fence) && !changedSurface && !changedAnswer && !this.conflicts.has(pid)) {
         this.edits.set(pid, { at: performance.now(), operationId: createRequestId(), value: null });
       } else if (confirmed && known && official && !changedSurface && !this.conflicts.has(pid)) {
         if (!this.edits.has(pid) && (official.matchesEdit || sameValue(own.value, official.value))) {
@@ -449,6 +462,7 @@ export class RecoverySync {
       if (receipt.status === 'draft_conflict') {
         // A formal save can reach OJ first. Reconcile its exact revision before blocking a newer edit.
         if (change.action === 'discard' && this.edits.get(pid)?.operationId === change.operationId) this.edits.delete(pid);
+        if (change.action === 'discard' && this.abandoned.has(pid)) this.discards.add(pid);
         if (!this.officialWrites.has(pid) && !this.discards.has(pid)) this.conflicts.add(pid);
         this.refresh = true;
         return;

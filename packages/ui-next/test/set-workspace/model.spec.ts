@@ -525,6 +525,8 @@ describe('set workspace view model', () => {
       const paper = paperWorkspace();
       const contest = contestWorkspace();
       expect(parseSetWorkspace(homework)).toEqual(homework);
+      const issued = { ...homework, mode: 'client', legacyRecoveryRoundId: 'legacy.123456.0' };
+      expect(parseSetWorkspace(issued)).toEqual(issued);
       expect(parseSetWorkspace(paper)).toEqual(paper);
       expect(parseSetWorkspace(contest)).toEqual(contest);
       if (!paper.paper) throw new TypeError('paper');

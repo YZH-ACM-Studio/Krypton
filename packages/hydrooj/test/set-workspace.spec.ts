@@ -525,6 +525,10 @@ describe('set workspace phase and lock', () => {
             mode: 'client',
         }).ws;
         expectLocked(client, null);
+        expect(client.legacyRecoveryRoundId).to.equal(undefined);
+        const startAt = at('09:30:00');
+        const issued = built({ tdoc, problems, tsdoc: statusOf({ attend: 1, startAt }), mode: 'client' }).ws;
+        expect(issued.legacyRecoveryRoundId).to.equal(`legacy.${startAt.getTime()}.0`);
         expect(titlesOf(client)).to.deep.equal(['可见题']);
 
         const ended = built({

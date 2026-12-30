@@ -83,12 +83,13 @@ export async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId |
     const now = new Date();
     const answerRevs = new Map<number, string>();
     if (!config) {
-        if (tdoc.rule !== 'exam' || teamId) refuse('round');
+        const exam = tdoc.rule === 'exam';
+        if (exam && teamId) refuse('round');
         const status = await contest.getStatus(domainId, tid, uid);
-        const id = legacyExamRoundId(status);
+        const id = legacyExamRoundId(exam ? status : { startAt: status?.startAt });
         if (!status?.attend || !id || !isExamPaperStarted(status) || isExamPaperFinalized(status)
             || isExamDraftsClearing(status) || contest.isClientFinished(status)) refuse('round');
-        await assertSetAudience(domainId, tdoc, handler.user, 'exam', 'participant');
+        await assertSetAudience(domainId, tdoc, handler.user, exam ? 'exam' : tdoc.rule === 'homework' ? 'homework' : 'contest', 'participant');
         const formal = tdoc.legacyDeadline
             ? { ...tdoc, endAt: formalSetEnd(tdoc.legacyDeadline.late, tdoc.endAt) } : tdoc;
         if (!isExamPaperInWindow(formal, status, now)) refuse('round');
@@ -97,12 +98,12 @@ export async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId |
             roundState: 'open', now, effectiveDeadline: deadline,
         });
         const lockedKinds = new Set<string>();
-        const pids = resolveExamPaperPids(tdoc, status);
+        const pids = exam ? resolveExamPaperPids(tdoc, status) : tdoc.pids;
         const allowed = new Set(pids);
         const ids = selected ? selected.filter((pid) => allowed.has(pid)) : pids;
-        const versions = await officialDrafts.find({ domainId, tid, uid }, {
+        const versions = exam ? await officialDrafts.find({ domainId, tid, uid }, {
             projection: { pid: 1, createdAt: 1, contentAcceptedAt: 1, updatedAt: 1, submittedRid: 1, lockedKinds: 1 },
-        }).toArray();
+        }).toArray() : [];
         for (const draft of versions) {
             if (!examStatusAcceptsDraft(status, draft)) continue;
             for (const kind of draft.lockedKinds ?? []) lockedKinds.add(kind);
@@ -112,8 +113,8 @@ export async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId |
         }
         const submissions = await record.coll.aggregate<{ _id: number; rid: ObjectId }>([
             { $match: {
-                domainId, contest: tid, uid, pid: { $in: ids },
-                ...status.examJournalAfter instanceof ObjectId ? { _id: { $gt: status.examJournalAfter } } : {},
+                domainId, contest: tid, ...teamId ? { contestTeamId: teamId } : { uid }, pid: { $in: ids },
+                ...exam && status.examJournalAfter instanceof ObjectId ? { _id: { $gt: status.examJournalAfter } } : {},
             } },
             { $group: { _id: '$pid', rid: { $max: '$_id' } } },
         ]).toArray();

@@ -145,7 +145,7 @@ async function setup(t: import('node:test').TestContext, mode: 'configured' | 'l
     const preview = async () => (await post({ phase: 'preview', editRev: 'edit.1' })).preview;
     const confirm = async ({ operationId, revision }: { operationId: string; revision: string }) =>
         (await post({ phase: 'confirm', attempt: 0, revision, operationId, editRev: 'edit.1' })).result;
-    return { preview, confirm, changes, calls, writes, round, config, client, lookupClientFinishes };
+    return { preview, confirm, changes, calls, writes, round, config, client, lookupClientFinishes, status, tdoc };
 }
 
 for (const mode of ['legacy', 'configured'] as const) {
@@ -228,5 +228,19 @@ for (const change of ['answer', 'version', 'control', 'machine'] as const) {
         };
         assert.equal((await f.confirm(await f.preview())).state, 'rejected');
         assert.deepEqual(f.writes, []);
+    });
+}
+
+for (const rule of ['acm', 'homework']) {
+    it(`leaving a legacy ${rule} waiting room keeps future admission`, async (t) => {
+        const f = await setup(t, 'plain');
+        f.tdoc.rule = rule;
+        delete f.status.startAt;
+        const preview = await f.preview();
+        assert.equal(preview.action, 'leave');
+        assert.equal((await f.confirm(preview)).state, 'accepted');
+        assert.deepEqual(f.writes, []);
+        assert.equal(f.calls.at(-1)?.intent.action, 'leave');
+        assert.equal(f.status.clientFinishedAt, undefined);
     });
 }

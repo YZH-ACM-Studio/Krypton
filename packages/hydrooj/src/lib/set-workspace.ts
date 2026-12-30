@@ -26,7 +26,7 @@ import {
 } from '@hydrooj/common';
 import type { Tdoc } from '../interface';
 import type ProblemModel from '../model/problem';
-import { isExamDraftsClearing } from './exam-paper';
+import { isExamDraftsClearing, legacyExamRoundId } from './exam-paper';
 import { homeworkShowsObjectiveVerdict } from './homework-objective-verdict';
 import { getSetResultVisibility } from './set-result-visibility';
 
@@ -152,6 +152,7 @@ export interface SetWorkspace {
         paperVersion?: string;
         supplementPids?: number[];
     } | null;
+    legacyRecoveryRoundId?: string;
     examJournalAfter?: string;
     urls: {
         back: string | null;
@@ -858,6 +859,8 @@ export function buildSetWorkspace(input: SetWorkspaceInput): SetWorkspace {
         numbering: contestLike ? 'letter' : 'pta',
         window: workspaceWindow(input.tdoc, clock),
         ...(resolvedPaperVersion ? { paperVersion: resolvedPaperVersion } : {}),
+        ...(!config && input.tdoc.rule !== 'exam' && !input.practice && mode === 'client' && phase === 'answering' && !locked && clock.startAt
+            ? { legacyRecoveryRoundId: legacyExamRoundId({ startAt: clock.startAt })! } : {}),
         ...(!config && kind === 'paper' && !locked && mode !== 'preview' && input.tsdoc?.examJournalAfter instanceof ObjectId
             ? { examJournalAfter: input.tsdoc.examJournalAfter.toHexString() } : {}),
         ...(input.practice ? { practice: input.practice } : config ? {

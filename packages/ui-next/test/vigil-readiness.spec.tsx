@@ -57,6 +57,22 @@ describe('online exception review', () => {
     expect(screen.getByRole('checkbox', { name: '允许录像就绪例外' })).not.toBeChecked();
   });
 
+  it('accepts the canonical OJ receipt when a teacher checks recording first', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', async (_: string, init: RequestInit) => {
+      if (init.method !== 'POST') return Response.json(state);
+      const { operationId } = JSON.parse(String(init.body));
+      return Response.json({ operationId, items: state.required, approvedAt: '2026-12-29T09:04:00.000Z' });
+    });
+    render(<ReadinessPanel {...scope} candidate={candidate} />);
+    await user.click(await screen.findByRole('checkbox', { name: '允许录像就绪例外' }));
+    await user.click(screen.getByRole('checkbox', { name: '允许摄像头取帧例外' }));
+    await user.type(screen.getByRole('textbox', { name: '批准原因' }), '已现场核实');
+    await user.click(screen.getByRole('button', { name: '核对例外开卷' }));
+    await user.click(screen.getByRole('button', { name: '确认批准所选项' }));
+    await screen.findByText(/已批准 录像就绪、摄像头取帧，/);
+  });
+
   it.each([{ target: { ...target, bindingEpoch: 5 } }, { target: { ...target, domainId: 'else' } },
     { blocking: ['microphone'] }, { excepted: ['cameraFrame'] }])('blocks changed or inconsistent results %j', async (change) => {
     vi.stubGlobal('fetch', async () => Response.json({ ...state, ...change }));

@@ -92,11 +92,13 @@ interface ProgramFocus {
 
 type ProblemFocus = ObjectiveFocus | ProgramFocus;
 
-function clientRound(ws: SetWorkspace) {
+function clientRound(ws: SetWorkspace, recovery = false) {
   if (ws.officialRound) {
     return { id: ws.officialRound.id, mode: isSupplementMode(ws) ? 'supplement' as const : 'regular' as const };
   }
-  if (ws.officialRound !== undefined || !ws.urls.finalize) return null;
+  if (ws.officialRound !== undefined) return null;
+  if (recovery && ws.legacyRecoveryRoundId) return { id: ws.legacyRecoveryRoundId, mode: 'regular' as const };
+  if (!ws.urls.finalize) return null;
   const attempt = new URL(ws.urls.finalize, window.location.href).searchParams.get('examAttempt');
   return attempt ? { id: `legacy.${attempt}`, mode: 'regular' as const } : null;
 }
@@ -1114,7 +1116,7 @@ export function SetWorkspacePage(): ReactElement {
   const recovery = useWorkspaceRecovery(
     isRecord(bootstrap.page.data) ? bootstrap.page.data.vigilPage : null,
     bootstrap.domain.id, bootstrap.user.id, ws.tid,
-    ws.mode === 'client' && !ws.practice && ws.team?.role !== 'member' && !ws.locked ? clientRound(ws) : null,
+    ws.mode === 'client' && !ws.practice && ws.team?.role !== 'member' && !ws.locked ? clientRound(ws, true) : null,
     ws.phase === 'answering' && ws.action.canSubmit && !controlReadOnly && !controlObscured && !paperSyncError
       && !waitingForDrafts && !draftError && activePaperKey === syncedPaperKeyRef.current,
     expectedControlVersion, activePaperKey,

@@ -114,7 +114,9 @@ async function prepare(
         status?.startAt, status?.paperFinalizedAt, status?.examAttemptsUsed, last?._id, last?.state, last?.closedAt, last?.paperVersion,
     ];
     if (member) return finishSnapshot({ ...identity, action: 'member' }, versions);
-    if (!config && tdoc.rule !== 'exam') return finishSnapshot({ ...identity, action: 'end' }, versions);
+    if (!config && tdoc.rule !== 'exam') {
+        return finishSnapshot({ ...identity, action: isExamPaperStarted(status) ? 'end' : 'leave' }, versions);
+    }
     const now = new Date();
     if (config) {
         if (config.publication !== 'published') changed();

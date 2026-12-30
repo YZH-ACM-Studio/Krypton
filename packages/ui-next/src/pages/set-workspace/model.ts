@@ -192,6 +192,7 @@ export interface SetWorkspace {
     paperVersion?: string;
     supplementPids?: number[];
   } | null;
+  legacyRecoveryRoundId?: string;
   examJournalAfter?: string;
   examControl?: StudentExamControlStatus;
 }
@@ -753,6 +754,9 @@ export function parseSetWorkspace(raw: unknown): SetWorkspace {
     } }),
     ...(record.rules === undefined ? {} : { rules: parseWorkspaceRules(record.rules) }),
     ...(typeof record.paperVersion === 'string' && record.paperVersion.length > 0 ? { paperVersion: record.paperVersion } : {}),
+    ...(record.legacyRecoveryRoundId === undefined ? {} : {
+      legacyRecoveryRoundId: requireString(record.legacyRecoveryRoundId, 'legacyRecoveryRoundId'),
+    }),
     ...(record.examJournalAfter === undefined ? {} : { examJournalAfter: requireString(record.examJournalAfter, 'examJournalAfter') }),
     ...(record.examControl === undefined || record.examControl === null ? {} : { examControl: parseStudentExamControl(record.examControl) }),
     ...(record.officialRound === undefined ? {} : {

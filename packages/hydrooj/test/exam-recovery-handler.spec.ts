@@ -13,14 +13,16 @@ interface Endpoint {
     post(): Promise<void>;
 }
 
-for (const legacy of [true, false]) {
-    it(`only the active student on the issued ${legacy ? 'legacy' : 'configured'} paper can recover`, async () => {
+for (const variant of ['exam', 'acm', 'homework', 'configured']) {
+    const legacy = variant !== 'configured';
+    const plain = legacy && variant !== 'exam';
+    it(`only the active student on the issued ${variant} paper can recover`, async () => {
         const tid = new ObjectId();
         const teamId = new ObjectId();
         let captain = false;
         const now = Date.now();
         const tdoc = {
-            domainId: 'school', docId: tid, rule: 'exam', pids: [1, 2], beginAt: new Date(now - 120000), endAt: new Date(now + 60000),
+            domainId: 'school', docId: tid, rule: plain ? variant : 'exam', pids: [1, 2], beginAt: new Date(now - 120000), endAt: new Date(now + 60000),
             ...legacy ? {} : { setConfig: { ...createDraftConfig('exam'), publication: 'published' } },
         };
         const examJournalAfter = new ObjectId();
@@ -86,13 +88,15 @@ for (const legacy of [true, false]) {
                     if (!legacy) return [];
                     assert.equal($match.uid, 202);
                     assert.equal($match.contest, tid);
-                    assert.deepEqual($match._id, { $gt: examJournalAfter });
+                    assert.deepEqual($match._id, plain ? undefined : { $gt: examJournalAfter });
                     return submissions;
                 },
             }) } },
             '../model/system': { get: () => 4096 },
             '../model/set-round': { isActiveSupplementRound: () => false },
-            '../lib/set-participation-access': { assertSetAudience: async () => {}, assertSetParticipation: async () => ({ hasClient: true, status }) },
+            '../lib/set-participation-access': { assertSetAudience: async (_d: string, _t: unknown, _u: unknown, purpose: string) => {
+                assert.equal(purpose, variant === 'acm' ? 'contest' : variant);
+            }, assertSetParticipation: async () => ({ hasClient: true, status }) },
         };
         try {
             loaded._load = function inject(id, parent, main) {
@@ -119,6 +123,15 @@ for (const legacy of [true, false]) {
                 const paper = await Reflect.apply(endpoint.issuedFor, null, [handler, tdoc, teamId]);
                 assert.equal(paper.controlVersion, 8);
                 captain = false;
+            }
+            if (plain) {
+                const start = status.startAt;
+                Reflect.deleteProperty(status, 'startAt');
+                await assert.rejects(handler.get());
+                status.startAt = start;
+                tdoc.endAt = new Date(now - 500);
+                await assert.rejects(handler.get());
+                tdoc.endAt = machine.expiresAt;
             }
             await handler.get();
             const { items, ...target } = handler.response.body;
@@ -157,7 +170,13 @@ for (const legacy of [true, false]) {
             machine.active = true;
             paused = true;
             await assert.rejects(handler.get(), /paused/);
-            if (legacy) {
+            if (plain) {
+                assert.equal(target.roundId, `legacy.${status.startAt.getTime()}.0`);
+                paused = false;
+                submissions.push({ _id: 1, rid: new ObjectId() });
+                await handler.get();
+                assert.equal(handler.response.body.items[0].status, 'draft_conflict');
+            } else if (legacy) {
                 paused = false;
                 tdoc.pids.push(3);
                 official.push(...[1, 2].map((pid) => ({ pid, createdAt: new Date(), lockedKinds: ['single'] })));

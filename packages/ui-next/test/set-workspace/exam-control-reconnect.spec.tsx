@@ -1281,4 +1281,41 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
       '保存答案失败。',
     );
   });
+
+  it('does not auto-save partial text-mode program_fill edits typed inside final 30s after empty D-30s check (t09-3-01 / BUG-T09-B3)', async () => {
+    setLocation(`/paper/${TID}`, `?section=problems&q=${FILL_PID}`);
+    vi.setSystemTime(Date.parse('2026-10-18T09:59:20.000Z'));
+    const ws = makeWorkspace({
+      autoSaveBeforeEnd: true,
+      control: makeControl({
+        serverNow: '2026-10-18T09:59:20.000Z',
+        controlVersion: 1,
+        effectiveDeadlineAt: END_ISO,
+      }),
+    });
+    transport.getJson.mockImplementation(async (path) => {
+      if (path.includes('/round/answers')) return { roundId: ROUND_ID, drafts: [] };
+      if (path.includes('/round/control-status')) {
+        return { ...ws.examControl!, serverNow: new Date(Date.now()).toISOString() };
+      }
+      throw new Error(`unexpected GET ${path}`);
+    });
+    transport.postJson.mockResolvedValue({ accepted: true, changed: [], unchanged: [], versions: {} });
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap(ws, makeProblems(true, true))}>
+        <SetWorkspacePage />
+      </BootstrapProvider>,
+    );
+    await act(async () => { await flushMicrotasks(); });
+
+    // Cross D-30s while clean (nothing unsaved)
+    await advance(15_000);
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    // Typing a partial 1-char edit at D-25s must NOT trigger an automatic /round/save
+    fireEvent.change(screen.getByLabelText('第 1 空'), { target: { value: '(' } });
+    await act(async () => { await flushMicrotasks(); });
+    expect(transport.postJson).not.toHaveBeenCalled();
+  });
 });

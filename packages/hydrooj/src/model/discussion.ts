@@ -237,10 +237,16 @@ export function getListReply(domainId: string, did: ObjectId): Promise<Discussio
 
 export async function react(domainId: string, docType: keyof document.DocType, did: ObjectId, id: string, uid: number, reverse = false) {
     let doc;
-    const sdoc = await document.setIfNotStatus(domainId, docType, did, uid, `react.${id}`, reverse ? 0 : 1, reverse ? 0 : 1, {});
+    const sdoc = reverse
+        ? await document.collStatus.findOneAndUpdate(
+              { domainId, docType, docId: did, uid, [`react.${id}`]: 1 } as Filter<any>,
+              { $set: { [`react.${id}`]: 0 } } as any,
+              { returnDocument: 'after' },
+          )
+        : await document.setIfNotStatus(domainId, docType, did, uid, `react.${id}`, 1, 1, {});
     if (sdoc) doc = await document.inc(domainId, docType, did, `react.${id}`, reverse ? -1 : 1);
     else doc = await document.get(domainId, docType, did, ['react']);
-    return [doc, sdoc];
+    return [doc, sdoc || false];
 }
 
 export async function getReaction(domainId: string, docType: keyof document.DocType, did: ObjectId, uid: number) {

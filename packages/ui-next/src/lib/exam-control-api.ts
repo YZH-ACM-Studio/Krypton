@@ -154,6 +154,7 @@ export interface VigilExamStudentControlsResponse {
   entryMode: string | null;
   clientLoginBlockAfterMinutes: number;
   canManageExamAnswers: boolean;
+  examControlSupported?: boolean;
   canAdjustClientPerformance?: boolean;
   canApproveOpenException?: boolean;
   seatRosterStatus: string;
@@ -612,6 +613,7 @@ export function parseVigilExamStudentControlsResponse(raw: unknown): VigilExamSt
     entryMode: readNullableString(raw.entryMode, 'entryMode'),
     clientLoginBlockAfterMinutes: blockAfter,
     canManageExamAnswers: readBool(raw.canManageExamAnswers, 'canManageExamAnswers'),
+    ...(raw.examControlSupported !== undefined && { examControlSupported: readBool(raw.examControlSupported, 'examControlSupported') }),
     ...(raw.canApproveOpenException !== undefined && { canApproveOpenException: readBool(raw.canApproveOpenException, 'canApproveOpenException') }),
     ...(raw.canAdjustClientPerformance !== undefined && { canAdjustClientPerformance: readBool(raw.canAdjustClientPerformance, 'canAdjustClientPerformance') }),
     seatRosterStatus: readString(raw.seatRosterStatus, 'seatRosterStatus'),

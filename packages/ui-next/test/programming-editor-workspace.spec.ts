@@ -127,7 +127,7 @@ describe('p3.15 programming editor workspace correction', () => {
       expect(edit).to.include(`name="${name}"`);
     }
     expect(edit).to.include(
-      "name={canEditContent && (!managed || canSubmitManagedTitle) ? (canSubmitManagedFormalTitle ? 'formalTitle' : 'title') : undefined}",
+      "name={canSaveMetadataOrContent && (!managed || canSubmitManagedTitle) ? (canSubmitManagedFormalTitle ? 'formalTitle' : 'title') : undefined}",
     );
     expect(edit).to.include("const managedMetadataDraft = pdoc.managedAuthoring?.metadataStatus === 'draft'");
     expect(edit).to.match(/managedMetadataDraft\s*\? pdoc\.managedAuthoring\?\.workingTitle \|\| ''\s*: pdoc\.title \|\| ''/);
@@ -203,7 +203,7 @@ describe('p3.15 programming editor workspace correction', () => {
       "managed && !isCreate && pdoc.managedAuthoring?.metadataStatus === 'confirmed' && capabilities.canEditFormalTitle === true;",
     );
     expect(edit).to.include('const canSubmitManagedTitle = canSubmitManagedWorkingTitle || canSubmitManagedFormalTitle;');
-    expect(edit).to.include('readOnly={!canEditContent || (managed ? !canSubmitManagedTitle : !canEditDraftMetadata)}');
+    expect(edit).to.include('readOnly={!canSaveMetadataOrContent || (managed ? !canSubmitManagedTitle : !canEditDraftMetadata)}');
     const titleDrop =
       "if (canSubmitManagedFormalTitle && String(fd.get('formalTitle') ?? '') === (pdoc.title || '')) fd.delete('formalTitle');";
     expect(edit).to.include(titleDrop);

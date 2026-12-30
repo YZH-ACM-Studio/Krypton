@@ -5108,6 +5108,9 @@ export class ProblemConfigHandler extends ProblemManageHandler {
     async get() {
         this.pdoc = await requireStableViewDataProblem(this.user, this.pdoc, problem.PROJECTION_MANAGED_EDITOR);
         if (this.pdoc.reference) throw new ProblemIsReferencedError(localizedErrorText`edit config`);
+        if (effectiveProblemKind(this.pdoc) !== 'programming') {
+            throw new ValidationError('problemKind', null, localizedErrorText`结构化题或客观题配置请在题目编辑页修改`);
+        }
         const capabilities = problemAuthoringCapabilities(this.user, this.pdoc);
         this.response.body.pdoc = this.pdoc;
         this.response.body.problemAuthoringCapabilities = capabilities;

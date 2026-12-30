@@ -1,5 +1,6 @@
 import {
   contestSupportsExamAnswerControl,
+  deadlineMode,
   SET_CONFIG_TEXT,
   SET_EXPERIENCE_DEFAULTS,
   SET_SCOREBOARDS,
@@ -506,6 +507,7 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved, onLegacyAssignCleared
   async function changeTeam(next: boolean) {
     if (savingRef.current || teamConfirmRef.current || !draft || !loaded) return;
     if (next === (draft.participationMode === 'team')) return;
+    if (next && deadlineMode(loaded.settings.late) === 'practice') return;
     const activeTeamCount = loaded.audience?.activeTeamCount ?? 0;
     const clearToken = loaded.audience?.teamModeClearConfirmation ?? '';
     teamConfirmRef.current = true;
@@ -800,18 +802,26 @@ function ConfiguredStudentsTab({ payload, onSettingsSaved, onLegacyAssignCleared
                     </div>
                   ) : null}
                 </div>
-                {usesAcmScoring(payload.container) ? (
-                  <SwitchRow
-                    id={teamId}
-                    label="组队参赛"
-                    description={TEAM_DESCRIPTION}
-                    checked={draft.participationMode === 'team'}
-                    disabled={saving}
-                    onCheckedChange={(next) => {
-                      void changeTeam(next);
-                    }}
-                  />
-                ) : null}
+                {usesAcmScoring(payload.container) ? (() => {
+                  const practiceLateConflict = draft.participationMode !== 'team'
+                    && deadlineMode(loaded.settings.late) === 'practice';
+                  return (
+                    <SwitchRow
+                      id={teamId}
+                      label="组队参赛"
+                      description={
+                        practiceLateConflict
+                          ? '当前已开启「自由补题」，组队参赛与自由补题互斥；如需开启，请先在「设置 → 作答与时间」关闭自由补题。'
+                          : TEAM_DESCRIPTION
+                      }
+                      checked={draft.participationMode === 'team'}
+                      disabled={saving || practiceLateConflict}
+                      onCheckedChange={(next) => {
+                        void changeTeam(next);
+                      }}
+                    />
+                  );
+                })() : null}
               </div>
             </div>
           ) : null}

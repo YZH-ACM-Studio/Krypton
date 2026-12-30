@@ -87,6 +87,7 @@ interface SubtaskView extends JsonRecord {
 
 interface RecordDocument {
   _id?: unknown;
+  domainId?: string;
   cases?: RecordCase[];
   code?: unknown;
   compilerTexts?: unknown;
@@ -144,6 +145,8 @@ interface RecordsPageData extends RecordLanguageContext {
   page: number;
   pageSize: number;
   pdict?: Record<string, RecordProblemSummary>;
+  pdictByDomain?: Record<string, Record<string, RecordProblemSummary>>;
+  previewMode?: boolean;
   postContestPracticeActive?: boolean;
   rdocs?: RecordDocument[];
   recordDetailTid?: unknown;
@@ -158,12 +161,21 @@ interface RecordsPageData extends RecordLanguageContext {
   notification?: Array<{ name?: string }>;
   examMode?: {
     enabled?: boolean;
+    previewMode?: boolean;
+    teamContext?: { teamRole?: string } | null;
     urls?: {
       records?: string;
       record?: string;
       problem?: string;
     };
   };
+}
+
+function domainRecordRoute(template: string, rowDomainId: string | undefined, currentDomainId: string, allDomain: boolean): string {
+  if (!allDomain || !rowDomainId || rowDomainId === currentDomainId) return template;
+  const stripped = template.replace(/^\/d\/[^/]+(?=\/)/, '');
+  if (!stripped.startsWith('/')) return template;
+  return `/d/${encodeURIComponent(rowDomainId)}${stripped}`;
 }
 
 interface RecordExamModeData {
@@ -720,6 +732,26 @@ export function RecordsPage() {
   const examUrls = data.examMode?.enabled ? data.examMode.urls || {} : {};
   const examRecordsUrl = examUrls.records || '';
   const inExam = Boolean(examRecordsUrl);
+  const isExamAdmin = Boolean(
+    data.examMode?.previewMode
+    || data.previewMode
+    || data.canSearchStudents
+    || data.examMode?.teamContext?.teamRole === 'admin_preview',
+  );
+  const hideAllScopeCheckboxes = postContestPracticeActive || virtualRecords || Boolean(data.filterTid);
+  const isAllDomainList = Boolean(data.allDomain);
+  const lookupRecordProblem = (row: RecordDocument | null | undefined): RecordProblemSummary => {
+    if (!row) return {};
+    const pidKey = String(row.pid);
+    const rowDomain = typeof row.domainId === 'string' && row.domainId ? row.domainId : undefined;
+    if (rowDomain && data.pdictByDomain?.[rowDomain]?.[pidKey]) {
+      return data.pdictByDomain[rowDomain][pidKey];
+    }
+    if (!isAllDomainList || !rowDomain || rowDomain === bs.domain.id) {
+      return pdict[pidKey] || {};
+    }
+    return {};
+  };
   const listUrl = examRecordsUrl || bs.urls.records;
   const filterParams = {
     uidOrName: data.filterUidOrName || '',
@@ -854,9 +886,11 @@ export function RecordsPage() {
           {postContestPracticeActive ? <input type="hidden" name="practice" value="1" /> : null}
           {virtualRecords ? <input type="hidden" name="virtual" value="1" /> : null}
           <Toolbar className="items-end">
-            <FormField label="用户" className="w-full sm:w-56">
-              <Input name="uidOrName" size="sm" defaultValue={data.filterUidOrName || ''} placeholder={data.canSearchStudents ? '学号、姓名、用户名或 UID' : '用户名或 UID'} />
-            </FormField>
+            {inExam && !isExamAdmin ? null : (
+              <FormField label="用户" className="w-full sm:w-56">
+                <Input name="uidOrName" size="sm" defaultValue={data.filterUidOrName || ''} placeholder={data.canSearchStudents ? '学号、姓名、用户名或 UID' : '用户名或 UID'} />
+              </FormField>
+            )}
             <FormField label="题目" className="w-full sm:w-32">
               <Input name="pid" size="sm" defaultValue={data.filterPid || ''} placeholder="题号" />
             </FormField>
@@ -893,18 +927,29 @@ export function RecordsPage() {
                 ]}
               />
             </FormField>
-            <FormField label="开始日期（北京时间）" htmlFor="record-from" className="w-full sm:w-48">
-              <Input id="record-from" name="from" type="date" size="sm" defaultValue={data.filterFrom || ''} />
-            </FormField>
-            <FormField label="结束日期（含当天）" htmlFor="record-to" className="w-full sm:w-48">
-              <Input id="record-to" name="to" type="date" size="sm" defaultValue={data.filterTo || ''} />
-            </FormField>
+            {inExam ? null : (
+              <>
+                <FormField label="开始日期（北京时间）" htmlFor="record-from" className="w-full sm:w-48">
+                  <Input id="record-from" name="from" type="date" size="sm" defaultValue={data.filterFrom || ''} />
+                </FormField>
+                <FormField label="结束日期（含当天）" htmlFor="record-to" className="w-full sm:w-48">
+                  <Input id="record-to" name="to" type="date" size="sm" defaultValue={data.filterTo || ''} />
+                </FormField>
+              </>
+            )}
             <Button type="submit" variant="primary" size="sm">
               <Filter />
               筛选
             </Button>
             <Button asChild variant="secondary" size="sm">
-              <a href={buildUrlWithQuery(listUrl, { tid: filterParams.tid, practice: filterParams.practice, virtual: filterParams.virtual })}>
+              <a
+                href={buildUrlWithQuery(listUrl, {
+                  tid: filterParams.tid,
+                  practice: filterParams.practice,
+                  virtual: filterParams.virtual,
+                  pid: postContestPracticeActive ? filterParams.pid : undefined,
+                })}
+              >
                 <RotateCcw />
                 重置
               </a>
@@ -912,14 +957,18 @@ export function RecordsPage() {
           </Toolbar>
           {inExam ? null : (
             <div className="flex flex-wrap gap-4 text-xs text-fg-subtle">
-              <label className="inline-flex items-center gap-2">
-                <Checkbox size="sm" name="all" value="1" defaultChecked={!!data.all} />
-                包含比赛记录
-              </label>
-              <label className="inline-flex items-center gap-2">
-                <Checkbox size="sm" name="allDomain" value="1" defaultChecked={!!data.allDomain} />
-                全站域记录
-              </label>
+              {hideAllScopeCheckboxes ? null : (
+                <>
+                  <label className="inline-flex items-center gap-2">
+                    <Checkbox size="sm" name="all" value="1" defaultChecked={!!data.all} />
+                    包含比赛记录
+                  </label>
+                  <label className="inline-flex items-center gap-2">
+                    <Checkbox size="sm" name="allDomain" value="1" defaultChecked={!!data.allDomain} />
+                    全站域记录
+                  </label>
+                </>
+              )}
               <label className="inline-flex items-center gap-2">
                 <Checkbox size="sm" name="stat" value="1" defaultChecked={!!statistics} />
                 显示统计
@@ -957,20 +1006,32 @@ export function RecordsPage() {
               ) : (
                 rdocs.map((r) => {
                   const user = getUser(udict, r.uid);
-                  const pdoc = pdict[String(r.pid)] || {};
+                  const pdoc = lookupRecordProblem(r);
                   const recordUrl = inExam && examUrls.record
                     ? replaceRouteTokens(examUrls.record, { RID: String(r._id) })
-                    : buildUrlWithQuery(replaceRouteTokens(bs.urls.recordDetail, { RID: String(r._id) }), {
-                        tid: practiceTid,
-                        practice: postContestPracticeActive,
-                        virtual: virtualRecords,
-                      });
+                    : buildUrlWithQuery(
+                        replaceRouteTokens(
+                          domainRecordRoute(bs.urls.recordDetail, r.domainId, bs.domain.id, isAllDomainList),
+                          { RID: String(r._id) },
+                        ),
+                        {
+                          tid: practiceTid,
+                          practice: postContestPracticeActive,
+                          virtual: virtualRecords,
+                        },
+                      );
                   const problemUrl = inExam && examUrls.problem
                     ? replaceRouteTokens(examUrls.problem, { PID: String(r.pid) })
-                    : buildUrlWithQuery(replaceRouteTokens(bs.urls.problemDetail, { PID: String(r.pid) }), {
-                        tid: practiceTid,
-                        virtual: virtualAttemptOpen,
-                      });
+                    : buildUrlWithQuery(
+                        replaceRouteTokens(
+                          domainRecordRoute(bs.urls.problemDetail, r.domainId, bs.domain.id, isAllDomainList),
+                          { PID: String(r.pid) },
+                        ),
+                        {
+                          tid: practiceTid,
+                          virtual: virtualAttemptOpen,
+                        },
+                      );
                   const scoreAction = recordScoreActions[String(r._id)];
                   const vpHref = virtualRejudgeHref(r);
                   const problemLabel = pdoc.title ? `${r.pid}. ${pdoc.title}` : String(r.pid ?? '');
@@ -1059,12 +1120,13 @@ export function RecordsPage() {
         action={selectedScoreAction}
         endpoint={
           selectedScoreRecord
-            ? replaceRouteTokens(bs.urls.recordDetail, {
-                RID: String(selectedScoreRecord._id),
-              })
+            ? replaceRouteTokens(
+                domainRecordRoute(bs.urls.recordDetail, selectedScoreRecord.domainId, bs.domain.id, isAllDomainList),
+                { RID: String(selectedScoreRecord._id) },
+              )
             : ''
         }
-        problemTitle={selectedScoreRecord ? String(pdict[String(selectedScoreRecord.pid)]?.title || selectedScoreRecord.pid) : ''}
+        problemTitle={selectedScoreRecord ? String(lookupRecordProblem(selectedScoreRecord)?.title || selectedScoreRecord.pid) : ''}
         username={selectedScoreRecord ? String(getUser(udict, selectedScoreRecord.uid)?.uname || `#${selectedScoreRecord.uid}`) : ''}
         onOpenChange={(open) => {
           if (!open) setScoreActionRid('');
@@ -1324,7 +1386,7 @@ export function RecordDetailPage() {
     },
     onRecordScoreAction: (action) => setRecordScoreAction((action as RecordScoreAction | null) || null),
     onTestHints: (hints) => setTestHints(readRecordTestHints(hints)),
-    disabled: !rdoc._id || detailMode === 'exam-code',
+    disabled: !rdoc._id || detailMode === 'exam-code' || Boolean(data.rev),
   });
 
   const examPollSeqRef = useRef(0);

@@ -307,6 +307,37 @@ it('does not requeue or regrade a terminal message during disconnect', { timeout
     assert.equal(reset.mock.callCount(), 0);
 });
 
+it('skips destructive record.reset on hackRejudge disconnect and avoids broadcasting/requeuing deleted records (#58:T04-B2)', async (t) => {
+    const handler = connection();
+    const reset = t.mock.method(records, 'reset');
+    const add = t.mock.method(queue, 'add');
+    const broadcast = t.mock.method(handler.ctx, 'broadcast');
+
+    const hackTask = { ...job(), meta: { hackRejudge: 'hack-1.in' } };
+    const pendingHack = handler.newTask(hackTask);
+    await new Promise((r) => setImmediate(r));
+    broadcast.mock.resetCalls();
+    await handler.cleanup();
+    await pendingHack;
+    assert.equal(reset.mock.callCount(), 0, 'hackRejudge disconnect must not call destructive record.reset');
+    assert.deepEqual(add.mock.calls.map((c) => c.arguments), [[hackTask]]);
+    assert.equal(broadcast.mock.callCount(), 0);
+
+    // Deleted record: records.reset returns null -> must neither broadcast null nor requeue
+    const deletedHandler = connection();
+    t.mock.method(records, 'reset', async () => null);
+    const deletedAdd = t.mock.method(queue, 'add');
+    const deletedBroadcast = t.mock.method(deletedHandler.ctx, 'broadcast');
+    const deletedTask = job();
+    const pendingDeleted = deletedHandler.newTask(deletedTask);
+    await new Promise((r) => setImmediate(r));
+    deletedBroadcast.mock.resetCalls();
+    await deletedHandler.cleanup();
+    await pendingDeleted;
+    assert.equal(deletedBroadcast.mock.callCount(), 0);
+    assert.equal(deletedAdd.mock.callCount(), 0);
+});
+
 // Load the built-in host and run real objective submissions without starting a sandbox.
 interface BuiltinConsumer {
     handle: (task: Task) => Promise<void>;

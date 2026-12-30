@@ -22,7 +22,7 @@ import {
     ValidationError,
     VerifyPasswordError,
 } from '../error';
-import { TokenDoc, TrainingDoc, Udoc, User } from '../interface';
+import { Tdoc, TokenDoc, TrainingDoc, Udoc, User } from '../interface';
 import avatar from '../lib/avatar';
 import { parseCollectSigningReturn, withCollectSigningReturn } from '../lib/collect-signing-return';
 import { sendMail } from '../lib/mail';
@@ -47,10 +47,13 @@ import {
 } from '../lib/user-solutions';
 import { verifyTFA } from '../lib/verifyTFA';
 import BlackListModel from '../model/blacklist';
+import { contestViewerClass, loadTeacherContainerScope, teacherSeesContest, type TeacherContainerScope } from '../lib/container-visibility';
+import { isListVisibleToUser, type ContestListParticipantScopeInput } from '../lib/contest-list-access';
 import { PERM, PRIV, STATUS } from '../model/builtin';
 import * as ContestModel from '../model/contest';
 import { contextualCompletionService } from '../model/contextual-completion';
 import domain from '../model/domain';
+import { canBypassHomeworkAccess, getHomeworkUserGroupIds, homeworkParticipantScopeAllows } from '../model/homework-access';
 import * as oplog from '../model/oplog';
 import { practiceIntegrityService } from '../model/practice-integrity';
 import problem, { ProblemDoc } from '../model/problem';
@@ -66,6 +69,131 @@ import { isReservedVirtualAccountEmail, isVirtualAccountDoc } from '../model/vir
 import { assertUserHasNoSharedAssets } from '../script/deleteUser';
 import { Handler, param, post, Query, Types } from '../service/server';
 import { studentDirectory } from '../service/student-directory';
+
+function isDraftSetPublication(tdoc: { setConfig?: unknown }): boolean {
+    return Boolean(
+        tdoc.setConfig
+        && typeof tdoc.setConfig === 'object'
+        && (tdoc.setConfig as { publication?: unknown }).publication === 'draft',
+    );
+}
+
+async function loadVisibleAttendedContests(
+    domainId: string,
+    viewer: Handler['user'],
+    attendedDocIds: ObjectId[],
+): Promise<Array<{ docId: ObjectId; title: string; rule: string }>> {
+    if (!attendedDocIds.length) return [];
+    const canViewContest =
+        viewer.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+        || viewer.hasPerm(PERM.PERM_EDIT_CONTEST)
+        || viewer.hasPerm(PERM.PERM_VIEW_CONTEST);
+    const canViewHomework = canBypassHomeworkAccess(viewer) || viewer.hasPerm(PERM.PERM_VIEW_HOMEWORK);
+    if (!canViewContest && !canViewHomework) return [];
+
+    const rawTdocs = await ContestModel.getMulti(domainId, { docId: { $in: attendedDocIds } })
+        .project<Tdoc>({
+            docId: 1,
+            title: 1,
+            rule: 1,
+            hidden: 1,
+            owner: 1,
+            maintainer: 1,
+            assign: 1,
+            participantScopeMode: 1,
+            participantGroupIds: 1,
+            participantSchoolIds: 1,
+            'setConfig.publication': 1,
+        })
+        .sort({ _id: -1 })
+        .toArray();
+    if (!rawTdocs.length) return [];
+
+    const rules = ContestModel.RULES || {};
+    const hasContestCandidates = canViewContest && rawTdocs.some((t) => t.rule !== 'homework' && !rules[t.rule]?.hidden);
+    const hasHomeworkCandidates = canViewHomework && rawTdocs.some((t) => t.rule === 'homework');
+    if (!hasContestCandidates && !hasHomeworkCandidates) return [];
+
+    const contestClass = hasContestCandidates ? contestViewerClass(viewer, 'acm') : null;
+    const homeworkClass = hasHomeworkCandidates ? contestViewerClass(viewer, 'homework') : null;
+
+    let teacherScope: TeacherContainerScope | null = null;
+    if (contestClass === 'teacher' || homeworkClass === 'teacher') {
+        teacherScope = await loadTeacherContainerScope(domainId, viewer._id);
+    }
+
+    let legacyGroups: string[] | null = null;
+    let participantScope: ContestListParticipantScopeInput | null = null;
+    let homeworkGroupIds: Set<string> | null = null;
+    if (contestClass === 'student' || homeworkClass === 'student') {
+        const [groups, contestScope, hwGroups] = await Promise.all([
+            viewer._id > 1 ? user.listGroup(domainId, viewer._id).then((rows) => rows.map((i) => i.name)) : Promise.resolve([]),
+            contestClass === 'student'
+                ? ContestModel.resolveContestListParticipantScope(
+                      domainId,
+                      viewer._id,
+                      false,
+                      ContestModel.parentSchoolIdsFromUser(viewer),
+                  )
+                : Promise.resolve(null),
+            homeworkClass === 'student' && viewer._id > 1
+                ? getHomeworkUserGroupIds(domainId, viewer._id)
+                : Promise.resolve(new Set<string>()),
+        ]);
+        legacyGroups = groups;
+        participantScope = contestScope;
+        homeworkGroupIds = hwGroups;
+    }
+
+    const legacyGroupSet = new Set(legacyGroups || []);
+    return rawTdocs
+        .filter((tdoc) => {
+            const isDraft = isDraftSetPublication(tdoc);
+            if (tdoc.rule === 'homework') {
+                if (!canViewHomework) return false;
+                if (homeworkClass === 'all') {
+                    if (
+                        isDraft
+                        && !viewer.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+                        && !viewer.hasPerm(PERM.PERM_EDIT_HOMEWORK)
+                        && !viewer.own(tdoc)
+                    ) {
+                        return false;
+                    }
+                    return true;
+                }
+                if (homeworkClass === 'teacher') {
+                    return teacherSeesContest(teacherScope!, tdoc);
+                }
+                if (viewer.own(tdoc)) return true;
+                if (tdoc.hidden === true || isDraft) return false;
+                if (tdoc.assign?.length && !tdoc.assign.some((name) => legacyGroupSet.has(name))) return false;
+                return homeworkParticipantScopeAllows(tdoc, homeworkGroupIds!);
+            }
+            if (rules[tdoc.rule]?.hidden || !canViewContest) return false;
+            if (contestClass === 'all') {
+                if (
+                    isDraft
+                    && !viewer.hasPriv(PRIV.PRIV_EDIT_SYSTEM)
+                    && !viewer.hasPerm(PERM.PERM_EDIT_CONTEST)
+                    && !viewer.own(tdoc)
+                ) {
+                    return false;
+                }
+                return true;
+            }
+            if (contestClass === 'teacher') {
+                return teacherSeesContest(teacherScope!, tdoc);
+            }
+            if (isDraft && !viewer.own(tdoc)) return false;
+            return isListVisibleToUser(tdoc, viewer._id, legacyGroups!, false, participantScope!);
+        })
+        .map((tdoc) => ({
+            docId: tdoc.docId,
+            title: tdoc.title,
+            rule: tdoc.rule,
+        }));
+}
 
 function exposeSigningReturn(handler: Handler, destination: string) {
     handler.response.body.signingReturn = destination;
@@ -108,6 +236,7 @@ async function successfulAuth(this: Handler, udoc: User) {
     this.session.sudoUid = null;
     this.session.scope = PERM.PERM_ALL.toString();
     this.session.oauthBind = null;
+    this.session.vigilLockoutNotice = null;
     this.session.recreate = true;
     if (udoc._id !== 0) {
         await oplog.log(this, 'user.loginSuccess', { uid: udoc._id });
@@ -162,6 +291,15 @@ async function blockNormalBrowserLoginIfNeeded(this: Handler, domainId: string, 
     if (!decision) return false;
     this.session.uid = 0;
     this.session.scope = PERM.PERM_ALL.toString();
+    if (typeof decision.blockEnd === 'number' && Number.isFinite(decision.blockEnd)) {
+        this.session.vigilLockoutNotice = {
+            domainId,
+            contestId: decision.contestId,
+            blockEnd: decision.blockEnd,
+        };
+    } else {
+        this.session.vigilLockoutNotice = null;
+    }
     this.response.redirect = `/client-required-notice?tid=${encodeURIComponent(decision.contestId)}`;
     await oplog.log(this, 'vigilguard.login_blocked', {
         uid: udoc._id,
@@ -782,10 +920,11 @@ class UserDetailHandler extends Handler {
         const tsdocs = await ContestModel.getMultiStatus(domainId, { uid, attend: { $exists: true } })
             .project({ docId: 1 })
             .toArray();
-        const tdocs = await ContestModel.getMulti(domainId, { docId: { $in: tsdocs.map((i) => i.docId) } })
-            .project({ docId: 1, title: 1, rule: 1 })
-            .sort({ _id: -1 })
-            .toArray();
+        const tdocs = await loadVisibleAttendedContests(
+            domainId,
+            this.user,
+            tsdocs.map((i) => i.docId),
+        );
         // Daily submission heatmap — past ~53 weeks aligned to today.
         // Range: from the Sunday before "today - 364 days" up to today
         // (inclusive). Each cell is a YYYY-MM-DD string -> submission count.

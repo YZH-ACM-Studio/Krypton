@@ -1648,6 +1648,74 @@ describe('students tab', () => {
     expect(await screen.findByText('服务端读取失败')).toBeVisible();
     expect(screen.queryByText('新容器考生丙')).toBeNull();
   });
+
+  it('disables team-mode toggle in ConfiguredStudentsTab when free practice late policy is active (X1-B2 / T05-D-04)', async () => {
+    const config = createDraftConfig('exam');
+    config.publication = 'published';
+    config.settings.codePolicy = 'acm';
+    config.settings.late = { enabled: false, practice: true };
+
+    installFetch(({ url, method }) => {
+      if (method === 'GET' && url.pathname === `/teach/exam/${EXAM_ID}/set-settings`) {
+        return jsonResponse({
+          purpose: 'exam',
+          rule: 'exam',
+          entryMode: 'open',
+          settings: config.settings,
+          revision: 2,
+          lockAt: null,
+          basic: {
+            title: '期中考试',
+            content: '',
+            beginAt: '2026-10-16T06:00:00.000Z',
+            endAt: '2026-10-16T11:00:00.000Z',
+            hidden: false,
+            maintainer: [],
+          },
+          audience: {
+            participantScopeMode: 'none',
+            participantGroupIds: [],
+            participantSchoolIds: [],
+            hasInviteCode: false,
+            participationMode: 'individual',
+            participationRevision: 1,
+            activeTeamCount: 0,
+            teamModeClearConfirmation: '',
+          },
+          langs: [],
+          languageOptions: [],
+          groups: [],
+          schools: [],
+          contestOptions: {
+            allowVirtual: false,
+            allowPostContestView: true,
+            allowPostContestPractice: false,
+            allowPostContestSubmit: true,
+            allowViewCode: false,
+            allowPrint: false,
+          },
+          postExamBufferMinutes: 0,
+          clientLoginBlockAfterMinutes: 30,
+        });
+      }
+      return hydroError('未知请求', 404);
+    });
+
+    const payload: TeachWorkbenchPayload = {
+      ...workbench('exam', EXAM_ID, 'exam', 'individual'),
+      container: {
+        ...workbench('exam', EXAM_ID, 'exam', 'individual').container,
+        setPublication: 'published',
+        setPurpose: 'exam',
+        setCodePolicy: 'acm',
+      },
+    };
+    renderTab(payload);
+
+    const teamSwitch = await screen.findByRole('switch', { name: '组队参赛' });
+    expect(teamSwitch).toBeDisabled();
+    expect(screen.getByText(/自由补题/)).toBeVisible();
+  });
 });
 
 afterEach(() => {

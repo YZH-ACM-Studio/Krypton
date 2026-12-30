@@ -237,3 +237,57 @@ it('opens only a new supplement after a voluntary hand-in, preserving the origin
         await mongo.stop();
     }
 });
+
+it('runs only one vigil.client_sessions lookup before next() in withStudent(open|resource) while rejecting unready sittings', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri(), { monitorCommands: true });
+    try {
+        const db = client.db('with_student_budget');
+        const domainId = 'lab';
+        const [tid, eventId, schoolId, roundId] = Array.from({ length: 4 }, () => new ObjectId());
+        const owner = { domainId, tid, uid: 18, sid: 'sid-18', sessionId: 'exam-18' };
+        await db.collection('vigil.client_sessions').insertOne({
+            domainId, contestId: tid, uid: 18, sid: 'sid-18', vigilSessionId: 'exam-18', machineId: 'm18',
+            bindingRevision: 1, bindingEpoch: 2, active: true, expiresAt: new Date(Date.now() + 60000),
+        });
+        await db.collection('exam.events').insertOne({ _id: eventId, domainId, schoolId, type: 'krypton', lifecycle: 'scheduled', contestId: tid, revision: 1 });
+        await db.collection('exam.endpointSeatBindings').insertOne({ domainId, schoolId, endpointId: 'm18', status: 'active', revision: 1 });
+        await db.collection('contest.rounds').insertOne({ _id: roundId, participantKey: 'u:18', domainId, tid, state: 'open', roundNo: 1 });
+        const gate = new ReadinessRepository(db, async (target, policyRev) => ({
+            schema: 1, target, bootId: 'boot', processId: 'gui', policyRev, sequence: 1, observedAt: new Date().toISOString(),
+            validUntil: new Date(Date.now() + 12000).toISOString(), items: [],
+        }), async () => null, async () => assert.fail('no supplement'));
+        await gate.policy({ domainId, tid, eventId, schoolId, actorUid: 3, expectedRevision: 0, required: ['recording'] });
+        const scope = await gate.prepare(owner);
+        assert.ok(scope);
+        await gate.approve(scope, {
+            operationId: 'exc-18', actorUid: 3, confirmed: true, reason: '现场已核对录像', target: scope.current.target,
+            items: ['recording'], intent: { roundId: roundId.toHexString(), roundNo: 1 }, controlVersion: 0, policyRev: 1,
+        }, async () => {});
+
+        let sessionFinds = 0;
+        let counting = false;
+        client.on('commandStarted', ({ commandName, command }) => {
+            if (counting && commandName === 'find' && command?.find === 'vigil.client_sessions') sessionFinds += 1;
+        });
+
+        const checkModeOnce = async (mode: 'resource' | 'open') => {
+            sessionFinds = 0;
+            counting = true;
+            assert.equal(await gate.withStudent(owner, mode, async () => {
+                counting = false;
+                return 'ok';
+            }), 'ok');
+            assert.equal(sessionFinds, 1, `mode=${mode} queried vigil.client_sessions ${sessionFinds} times`);
+        };
+        await checkModeOnce('resource');
+        await checkModeOnce('open');
+
+        await db.collection('contest.examControls').insertOne({ domainId, tid, uid: 18, paused: true, controlVersion: 1 });
+        await assert.rejects(gate.withStudent(owner, 'open', async () => 'blocked'));
+        await assert.rejects(gate.withStudent(owner, 'resource', async () => 'blocked'));
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});

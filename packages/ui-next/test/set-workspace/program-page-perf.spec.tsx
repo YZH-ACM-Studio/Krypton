@@ -1,5 +1,5 @@
 import { EditorView } from '@codemirror/view';
-import { act, render } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../../src/lib/bootstrap';
 import { codeDraftScope, flushEndCodeDrafts } from '../../src/pages/set-workspace/end-save';
@@ -321,5 +321,61 @@ describe('perf-066 ProgramProblemPage keystroke performance', () => {
     expect(editorDom).not.toBeNull();
     const cmView = EditorView.findFromDOM(editorDom!);
     expect(cmView?.state.doc.toString()).toBe('int v = 2;');
+  });
+
+  it('registers formal text-mode program_fill objective answers once without re-running on keystrokes (T06-C-04 / t09-3-01)', () => {
+    const item: WsItem = {
+      pid: 3001,
+      label: '5-1',
+      title: '文本填空',
+      kind: 'program_fill',
+      score: 20,
+      state: 'empty',
+      submits: 0,
+      lastScore: null,
+    };
+    const ws = makeWorkspace(item);
+    const problem: WorkspaceProblem = {
+      title: '文本填空',
+      content: '补全代码。',
+      questions: null,
+      programKind: 'program_fill',
+      attachments: [],
+      raw: {
+        config: {
+          type: 'program_fill',
+          mode: 'text',
+          langs: ['cc.cc17'],
+          template: {
+            lang: 'cc.cc17',
+            surface: [
+              { type: 'code', code: 'int x = ' },
+              { type: 'region', id: 'r1', title: '第 1 空', prompt: '初值' },
+              { type: 'code', code: ';\n' },
+            ],
+          },
+        },
+      },
+    };
+    const problems = new Map([[3001, problem]]);
+    const registerObjectiveAnswers = vi.fn(() => () => undefined);
+
+    render(
+      <BootstrapProvider bootstrap={bootstrap()}>
+        <ProgramProblemPage
+          ws={ws}
+          item={item}
+          problems={problems}
+          langRange={LANGS}
+          registerObjectiveAnswers={registerObjectiveAnswers}
+        />
+      </BootstrapProvider>,
+    );
+
+    const input = screen.getByLabelText('第 1 空');
+    for (const val of ['(', '(a', '(a+', '(a+b', '(a+b)']) {
+      fireEvent.change(input, { target: { value: val } });
+    }
+    expect(registerObjectiveAnswers).toHaveBeenCalledTimes(1);
   });
 });

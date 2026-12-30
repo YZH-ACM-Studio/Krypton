@@ -290,8 +290,12 @@ export function isRankboardStatsMode(input: {
   return input.typeFilterSize > 0 || input.ladderGroupSelected || input.schoolFilter !== 'all' || input.yearFilter !== 'all' || input.search.trim() !== '';
 }
 
-export function rankboardTableRows<T extends { rank: number }>(filtered: T[], statsMode: boolean): T[] {
-  return statsMode ? filtered : filtered.filter((row) => row.rank > 3);
+export function rankboardTableRows<T extends { person: { _id: string } }>(
+  filtered: T[],
+  statsMode: boolean,
+  podiumIds: ReadonlySet<string>,
+): T[] {
+  return statsMode ? filtered : filtered.filter((row) => !podiumIds.has(row.person._id));
 }
 
 /** 荣誉榜学院：人员覆盖优先，否则回落花名册学校名。 */

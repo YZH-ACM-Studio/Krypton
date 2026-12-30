@@ -47,4 +47,34 @@ describe('objective record view', () => {
     expect(rows[0].selectedLabel).to.equal('错误');
     expect(rows[0].correct).to.equal(false);
   });
+
+  it('preserves commas in blank/subjective answers and matches naturally sorted S-C keys by subtaskId-id (#28:T04-D07)', () => {
+    const rows = buildObjectiveAnswerRows({
+      pdoc: {
+        title: '复合题',
+        config: {
+          type: 'objective',
+          questions: [
+            { key: '1-2', kind: 'blank', prompt: '填空1', score: 10 },
+            { key: '1-10', kind: 'subjective', prompt: '简答2', score: 50 },
+            { key: '2-1', kind: 'blank', prompt: '填空3', score: 5 },
+            { key: '1-1', kind: 'blank', prompt: '填空4', score: 5 },
+          ],
+        },
+      },
+      code: "'1-2': '1, 2'\n'1-10': \"a\\nb\"\n'2-1': ','\n'1-1': 'ok'\n",
+      cases: [
+        { subtaskId: 1, id: 10, status: 1, score: 50 },
+        { subtaskId: 1, id: 2, status: 2, score: 0 },
+        { subtaskId: 1, id: 1, status: 2, score: 0 },
+        { subtaskId: 2, id: 1, status: 1, score: 5 },
+      ],
+    });
+    expect(rows.map((r) => ({ key: r.key, selectedLabel: r.selectedLabel, unanswered: r.unanswered, correct: r.correct, score: r.score }))).to.deep.equal([
+      { key: '1-2', selectedLabel: '1, 2', unanswered: false, correct: false, score: 0 },
+      { key: '1-10', selectedLabel: 'a\nb', unanswered: false, correct: true, score: 50 },
+      { key: '2-1', selectedLabel: ',', unanswered: false, correct: true, score: 5 },
+      { key: '1-1', selectedLabel: 'ok', unanswered: false, correct: false, score: 0 },
+    ]);
+  });
 });

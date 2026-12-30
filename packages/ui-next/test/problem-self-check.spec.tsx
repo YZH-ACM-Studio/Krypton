@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProblemEditorWorkspace } from '../src/components/problem-editor-workspace';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import type { ProblemSelfCheckSummaryView } from '../src/lib/problem-self-check';
+import { ProblemFilesPage } from '../src/pages/problem-manage';
 import { ProblemReviewPage } from '../src/pages/problem-review';
 import { ProblemSelfCheckPage } from '../src/pages/problem-self-check';
 import { PageResolver } from '../src/pages/resolver';
@@ -478,7 +479,7 @@ describe('problemSelfCheckPage', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('renders read-only structured template regions with /config link and runs without sending code', async () => {
+  it('renders read-only structured template regions with /edit link and runs without sending code', async () => {
     const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       expect(body).toEqual({ operation: 'run_self_check', scope: 'testdata' });
@@ -572,7 +573,8 @@ describe('problemSelfCheckPage', () => {
     expect(screen.getByText('第 3–5 行')).toBeInTheDocument();
     expect(screen.getByText('第 7 行')).toBeInTheDocument();
     expect(screen.getByText(/return a \+ b;/)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /前往评测配置修改/ })).toHaveAttribute('href', '/p/F1001/config');
+    expect(screen.queryByRole('link', { name: /前往评测配置修改/ })).toBeNull();
+    expect(screen.getByRole('link', { name: /前往题目编辑修改/ })).toHaveAttribute('href', '/p/F1001/edit');
     expect(screen.getByRole('button', { name: /仅跑样例点/ })).toBeDisabled();
     expect(screen.getAllByText('未配置样例').length).toBeGreaterThan(0);
 
@@ -686,6 +688,118 @@ describe('problemSelfCheckPage', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(await screen.findByText('通过测试点 1 / 1 · 得分 100')).toBeInTheDocument();
   });
+
+  it('keeps /config and /files workspace links enabled with 只读 badges for canViewData-only users', () => {
+    const data = makeProgrammingSelfCheckData({
+      problemAuthoringCapabilities: {
+        canViewData: true,
+        canEditData: false,
+        canEditContent: false,
+        canEditTags: false,
+        canEditDraftMetadata: false,
+        canViewSelfCheck: true,
+        canEditReferenceSolution: false,
+        canRunSelfCheck: true,
+      },
+    });
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('problem_self_check.html', data)}>
+        <ProblemSelfCheckPage />
+      </BootstrapProvider>,
+    );
+
+    const configLinks = screen.getAllByRole('link', { name: /评测配置/ });
+    const testdataLinks = screen.getAllByRole('link', { name: /测试数据/ });
+    const additionalLinks = screen.getAllByRole('link', { name: /附加文件/ });
+    expect(configLinks.length).toBeGreaterThan(0);
+    expect(testdataLinks.length).toBeGreaterThan(0);
+    expect(additionalLinks.length).toBeGreaterThan(0);
+    for (const link of configLinks) {
+      expect(link).toHaveAttribute('href', '/p/P5001/config');
+      expect(link).not.toHaveAttribute('aria-disabled', 'true');
+      expect(within(link).getByText('只读')).toBeInTheDocument();
+    }
+    for (const link of testdataLinks) {
+      expect(link).toHaveAttribute('href', '/p/P5001/files?section=testdata');
+      expect(link).not.toHaveAttribute('aria-disabled', 'true');
+      expect(within(link).getByText('只读')).toBeInTheDocument();
+    }
+    for (const link of additionalLinks) {
+      expect(link).toHaveAttribute('href', '/p/P5001/files?section=additional');
+      expect(link).not.toHaveAttribute('aria-disabled', 'true');
+    }
+  });
+
+  it('disables 评测配置 tab on non-programming problems in ProblemSelfCheckPage and ProblemFilesPage', () => {
+    const fnSelfCheckData = makeProgrammingSelfCheckData({
+      pdoc: { docId: 2002, pid: 'F1001', title: '求和函数', problemKind: 'function' },
+      problemAuthoringCapabilities: {
+        canEditContent: true,
+        canEditData: true,
+        canViewData: true,
+        canViewSelfCheck: true,
+        canEditReferenceSolution: false,
+        canRunSelfCheck: true,
+      },
+      selfCheck: {
+        supported: true,
+        problemKind: 'function',
+        solutionSource: 'structured_template',
+        referenceSolution: null,
+        structuredTemplate: { lang: 'c', regions: [] },
+        testdataCodeFiles: [],
+        currentSamples: [],
+        hasTestdata: false,
+        testdataCount: 0,
+        summary: {
+          status: 'not_run',
+          staleReasons: [],
+          hasReferenceSolution: true,
+          hasTestdata: false,
+          sampleCount: 0,
+          checkerMode: 'default',
+          testdataState: 'skipped',
+          samplesState: 'no_samples',
+        },
+        detail: {
+          testdata: { state: 'skipped' },
+          samples: { state: 'no_samples', items: [] },
+        },
+      },
+    });
+
+    const selfCheckView = render(
+      <BootstrapProvider bootstrap={makeBootstrap('problem_self_check.html', fnSelfCheckData)}>
+        <ProblemSelfCheckPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('link', { name: /评测配置/ })).toBeNull();
+    expect(screen.getAllByLabelText('评测配置，当前题型请在题目编辑页修改配置').length).toBeGreaterThan(0);
+    expect(screen.getByText('请前往题目编辑页完善完整源码与作答区范围。')).toBeInTheDocument();
+    selfCheckView.unmount();
+
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap('problem_files.html', {
+          pdoc: { docId: 2002, pid: 'PF1001', title: '程序填空题', problemKind: 'program_fill' },
+          testdata: [],
+          additional_file: [],
+          problemAuthoringCapabilities: {
+            canEditContent: false,
+            canEditData: true,
+            canViewData: true,
+            canViewSelfCheck: true,
+          },
+        })}
+      >
+        <ProblemFilesPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('link', { name: /评测配置/ })).toBeNull();
+    expect(screen.getAllByLabelText('评测配置，当前题型请在题目编辑页修改配置').length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('link', { name: /测试数据/ }).length).toBeGreaterThan(0);
+  });
 });
 
 describe('problemReviewPage non-blocking self-check status badge', () => {
@@ -780,5 +894,58 @@ describe('problemReviewPage non-blocking self-check status badge', () => {
     for (const btn of [...returnButtons, ...saveButtons]) {
       expect(btn).toBeEnabled();
     }
+  });
+
+  it('excludes disabled PID namespaces from NamespaceCorrection candidate options', () => {
+    const reviewData = {
+      pdocs: [
+        {
+          docId: 3003,
+          pid: 'P5012',
+          title: '草稿题',
+          difficulty: 2,
+          structureRevision: 1,
+          pidNamespaceId: 'builtin:self',
+          managedAuthoring: {
+            metadataStatus: 'draft',
+            workingTitle: '草稿题',
+            selectedMindmapNodeIds: [],
+          },
+        },
+      ],
+      page: 1,
+      ppcount: 1,
+      pcount: 1,
+      qs: '',
+      status: 'all',
+      problemReviewUrl: '/p/review',
+      managedAuthorsByDocId: { 3003: [{ _id: 10, uname: 'alice' }] },
+      pendingContributionsByDocId: {},
+      pendingContributionFingerprintByDocId: {},
+      contributionUdict: {},
+      managedSourceTemplates: [
+        { id: 'self', name: '自命题', fields: [], tags: ['自命题'] },
+      ],
+      managedTrainingOptions: [],
+      knowledgeMindmapOptions: [],
+      canCorrectPidNamespaces: true,
+      pidNamespaces: [
+        { namespaceId: 'builtin:self', enabled: true, name: '自命题 P5', pidPattern: 'P5xxx', sourceTemplates: ['self'] },
+        { namespaceId: 'ns-enabled', enabled: true, name: '启用命名空间', pidPattern: 'C1xxx', sourceTemplates: ['self'] },
+        { namespaceId: 'ns-disabled', enabled: false, name: '已停用命名空间', pidPattern: 'D1xxx', sourceTemplates: ['self'] },
+      ],
+      selfCheckSummaryByDocId: {},
+    };
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('problem_review.html', reviewData)}>
+        <ProblemReviewPage />
+      </BootstrapProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '纠正命名空间' }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getAllByText(/启用命名空间/).length).toBeGreaterThan(0);
+    expect(within(dialog).queryByText(/已停用命名空间/)).toBeNull();
   });
 });

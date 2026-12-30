@@ -9,13 +9,22 @@ class TeachParticipantsHandler extends Handler {
     @param('id', Types.ObjectId)
     @param('grades', Types.String, true)
     @param('scores', Types.String, true)
-    async get(_domainId: string, type: string, id: ObjectId, grades?: string, scores?: string) {
+    @param('fields', Types.Range(['identity', 'activity']), true)
+    async get(
+        _domainId: string,
+        type: string,
+        id: ObjectId,
+        grades?: string,
+        scores?: string,
+        fields?: 'identity' | 'activity',
+    ) {
         const domainId = teachDomainId(this);
         if (scores !== undefined && grades === undefined) throw new ValidationError('grades');
+        const fieldMode = fields ?? 'activity';
         this.response.template = null;
         this.response.body = grades === undefined
-            ? await loadTeachParticipants(domainId, this.user, type, id)
-            : await loadTeachGradeParticipants(domainId, this.user, teachRouteType(type), id, grades, scores);
+            ? await loadTeachParticipants(domainId, this.user, type, id, fieldMode)
+            : await loadTeachGradeParticipants(domainId, this.user, teachRouteType(type), id, grades, scores, fieldMode);
     }
 }
 

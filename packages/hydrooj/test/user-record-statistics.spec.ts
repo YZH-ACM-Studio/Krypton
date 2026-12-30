@@ -91,4 +91,61 @@ describe('user submission statistics', () => {
         const records = { aggregate() { throw failure; } };
         await assert.rejects(getUserRecordStatistics(records, excluded, { domainId: 'system', uid: 1371 }), failure);
     });
+
+    it('drops removed psdoc schema option from problemStat while preserving empty/daily pref runs (#219:G01-03)', async () => {
+        const db = client.db('problem_stat_schema_test');
+        const originalLoad = Module._load;
+        const psPath = require.resolve('../src/script/problemStat.ts');
+        const prevPs = require.cache[psPath];
+        delete require.cache[psPath];
+
+        let capturedName = '';
+        let capturedDesc = '';
+        let capturedSchema: any;
+        let capturedRun!: (arg: Record<string, unknown>, report: (ev: unknown) => void) => Promise<boolean>;
+
+        try {
+            Module._load = function load(request: string, parent: { filename?: string }, isMain: boolean) {
+                if (parent?.filename?.endsWith('/script/problemStat.ts')) {
+                    if (request === '../model/builtin') return { STATUS: { STATUS_ACCEPTED: 1, STATUS_CANCELED: 9 } };
+                    if (request === '../model/document') {
+                        return { coll: db.collection('document'), TYPE_PROBLEM: 10, TYPE_PROBLEM_SOLUTION: 11 };
+                    }
+                    if (request === '../model/record') {
+                        return { RECORD_PRETEST: excluded[0], RECORD_GENERATE: excluded[1], RECORD_VERIFY: excluded[2] };
+                    }
+                    if (request === '../service/db') return { collection: (name: string) => db.collection(name) };
+                }
+                return originalLoad.call(this, request, parent, isMain);
+            };
+            const psMod = require(psPath) as typeof import('../src/script/problemStat');
+            Module._load = originalLoad;
+
+            psMod.apply({
+                addScript(name: string, desc: string, schema: unknown, fn: typeof capturedRun) {
+                    capturedName = name;
+                    capturedDesc = desc;
+                    capturedSchema = schema;
+                    capturedRun = fn;
+                },
+            } as any);
+
+            assert.equal(capturedName, 'problemStat');
+            assert.match(capturedDesc, /problem|pdoc/i);
+            assert.match(capturedDesc, /user|udoc/i);
+            assert.equal(Object.hasOwn(capturedSchema?.dict || {}, 'psdoc'), false, 'psdoc must not exist on problemStat schema');
+            assert.deepEqual(Object.keys(capturedSchema?.dict || {}).sort(), ['pdoc', 'udoc']);
+
+            await assert.rejects(() => capturedRun({ pdoc: false, udoc: false, psdoc: true }, () => {}));
+
+            const messages: string[] = [];
+            assert.equal(await capturedRun({ record: 5, rp: 2 }, (ev: any) => messages.push(String(ev?.message || ''))), true);
+            assert.equal(messages.some((m) => m.includes('pdoc finished')), true);
+            assert.equal(messages.some((m) => m.includes('udoc finished')), true);
+        } finally {
+            Module._load = originalLoad;
+            if (prevPs) require.cache[psPath] = prevPs;
+            else delete require.cache[psPath];
+        }
+    });
 });

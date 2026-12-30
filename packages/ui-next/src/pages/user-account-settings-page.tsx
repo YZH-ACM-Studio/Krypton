@@ -1,5 +1,5 @@
 import { isRecord } from '@hydrooj/common';
-import { lazy, Suspense, type ReactNode } from 'react';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
 import { RefreshCw, Trophy } from 'lucide-react';
 import { RedeemDialogButton } from '@/components/redeem-dialog';
 import { Button } from '@/components/ui/button';
@@ -223,8 +223,11 @@ function ExternalRatingSiteFields({
   const publicName = publicSetting?.key || publicKey;
   const handleDisabled = !!((handleSetting?.flag ?? 0) & 2);
   const publicDisabled = !!((publicSetting?.flag ?? 0) & 2);
-  const handleValue = readOptionalText(current[handleName]) || readOptionalText(snapshot.handle);
-  const publicChecked = snapshot.publicShow === true;
+  const initialHandle = readOptionalText(current[handleName]) || readOptionalText(snapshot.handle);
+  const [handleText, setHandleText] = useState(initialHandle);
+  const [publicShow, setPublicShow] = useState(snapshot.publicShow === true);
+  const hasHandle = handleText.trim().length > 0;
+  const handleChanged = handleText.trim() !== initialHandle.trim();
   const fetchedAt = toDate(unwrapDateValue(snapshot.fetchedAt));
   const lastError = formatExternalRatingError(snapshot.lastError);
   return (
@@ -232,8 +235,13 @@ function ExternalRatingSiteFields({
       <p className="text-sm font-medium">{siteLabel}</p>
       <FormField label={handleLabel} hint="留空则清空该站账号">
         <Input
-          name={handleName}
-          defaultValue={handleValue}
+          name={handleChanged ? handleName : undefined}
+          value={handleText}
+          onChange={(e) => {
+            const next = e.target.value;
+            setHandleText(next);
+            if (!next.trim()) setPublicShow(false);
+          }}
           disabled={handleDisabled}
           placeholder={handlePlaceholder}
           maxLength={handleMaxLength}
@@ -243,7 +251,15 @@ function ExternalRatingSiteFields({
       </FormField>
       <FormField label={publicLabel} hint="默认关闭。打开后公开资料和排行榜可以展示该站分数。">
         <label className="inline-flex cursor-pointer items-center gap-2">
-          <Switch name={publicName} value="on" defaultChecked={publicChecked} disabled={publicDisabled} />
+          <Switch
+            name={publicName}
+            value="on"
+            checked={hasHandle && publicShow}
+            onCheckedChange={(checked) => {
+              if (hasHandle) setPublicShow(checked);
+            }}
+            disabled={publicDisabled || !hasHandle}
+          />
           <span className="text-sm text-fg-muted">展示</span>
         </label>
       </FormField>

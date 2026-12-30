@@ -25,6 +25,7 @@ export function CategoryEditorDialog({ category, onClose }: { category: Category
         <form method="post" action={domainPath('/admin/announce/categories')} className="flex flex-col">
           <DialogBody className="space-y-4 p-5">
             <input type="hidden" name="operation" value="upsert" />
+            {!isNew ? <input type="hidden" name="key" value={key} /> : null}
             <FormRow columns={2}>
               <FormField label="Key" required htmlFor="cat-key">
                 <Input id="cat-key" name="key" value={key} onChange={(e) => setKey(e.target.value)} disabled={!isNew} required className="min-h-10" />

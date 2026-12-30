@@ -45,6 +45,7 @@ const LazyRecordsPage = lazy(() => loadRecords().then((m) => ({ default: m.Recor
 
 const PROBLEM_BEARING_TEMPLATES = new Set([
   'contest_problemlist.html',
+  'exam_announcements.html',
   'problem_detail.html',
   'problem_submit.html',
   'contest_print.html',

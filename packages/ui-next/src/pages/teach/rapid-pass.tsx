@@ -72,7 +72,7 @@ export function useRapidPassReview(url: string | null) {
   return { review, saving, error, save, reload: () => setAttempt((previous) => previous + 1) };
 }
 
-export function RapidPassControls({ state }: { state: ReturnType<typeof useRapidPassReview> }) {
+export function RapidPassControls({ state, canEdit = true }: { state: ReturnType<typeof useRapidPassReview>; canEdit?: boolean }) {
   const { review, saving, save } = state;
   return <div className="space-y-2">
     {state.error ? <Alert tone="warning" action={<Button size="sm" variant="secondary" onClick={state.reload}>重新读取</Button>}>{state.error}</Alert> : null}
@@ -81,26 +81,32 @@ export function RapidPassControls({ state }: { state: ReturnType<typeof useRapid
         作答速度提示
         <span className="ml-2 font-normal text-fg-subtle">{review.rule.enabled ? `${review.rule.minutes} 分钟内至少通过 ${review.rule.minProblems} 题` : '已关闭'}</span>
       </summary>
-      <fieldset disabled={saving} className="mt-3 flex flex-wrap items-end gap-x-5 gap-y-3 text-sm">
+      <fieldset disabled={saving || !canEdit} className="mt-3 flex flex-wrap items-end gap-x-5 gap-y-3 text-sm">
         <label className="flex items-center gap-2">
-          <Switch checked={review.rule.enabled} onCheckedChange={(enabled) => { void save({ ...review.rule, enabled }); }} />
+          <Switch
+            checked={review.rule.enabled}
+            disabled={saving || !canEdit}
+            onCheckedChange={(enabled) => { if (canEdit) void save({ ...review.rule, enabled }); }}
+          />
           在成绩行提示
         </label>
         {review.rule.enabled ? (['minutes', 'minProblems'] as const).map((key) => (
           <label key={key} className="flex flex-col gap-1 text-xs text-fg-subtle">
             {key === 'minutes' ? '时间窗口（分钟）' : '至少通过题数'}
             <Input
-key={review.revision}
-type="number"
-className="w-28"
-min={key === 'minutes' ? 1 : 2}
-max={key === 'minutes' ? 180 : 200}
+              key={review.revision}
+              type="number"
+              className="w-28"
+              min={key === 'minutes' ? 1 : 2}
+              max={key === 'minutes' ? 180 : 200}
               defaultValue={review.rule[key]}
-onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
+              onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
               onBlur={(event) => {
+                if (!canEdit) return;
                 const value = event.currentTarget.valueAsNumber;
                 if (value !== review.rule[key]) void save({ ...review.rule, [key]: value });
-              }} />
+              }}
+            />
           </label>
         )) : null}
         {saving ? <span role="status" className="text-xs text-fg-muted">正在保存…</span> : null}

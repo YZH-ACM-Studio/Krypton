@@ -1545,6 +1545,9 @@ class VigilLookupStudentHandler extends VigilApiHandler {
                         uid: result.userId,
                     });
                     if (cursor && typeof cursor.toArray === 'function') {
+                        for (const tidObj of postEndTids) {
+                            statusByTid.set(tidObj.toHexString(), null);
+                        }
                         const rows = (await cursor.toArray()) as Array<Record<string, unknown>>;
                         for (const row of rows) {
                             if (row?.docId !== undefined && row?.docId !== null) {
@@ -3055,7 +3058,8 @@ class VigilAdminExamStudentControlsHandler extends Handler {
         }
         const contestDomainId = contest.domainId || domainId;
         const access = await resolveTeachCapabilitiesForContestDoc(contestDomainId, this.user, contest);
-        const canManageExamAnswers = contestSupportsExamAnswerControl(contest) && access.canManageExamAnswers;
+        const examControlSupported = contestSupportsExamAnswerControl(contest);
+        const canManageExamAnswers = examControlSupported && access.canManageExamAnswers;
         const seatRoster = await tryLoadPublishedSeatRoster(contestDomainId, tid);
         const requestedUids = new Set<number>(
             (uids || [])
@@ -3080,6 +3084,7 @@ class VigilAdminExamStudentControlsHandler extends Handler {
             entryMode: contest.entryMode || null,
             clientLoginBlockAfterMinutes: contest.clientLoginBlockAfterMinutes ?? 30,
             canManageExamAnswers,
+            examControlSupported,
             canAdjustClientPerformance: access.canAdjustClientPerformance,
             canApproveOpenException: access.canApproveOpenException,
             seatRosterStatus: seatRoster?.status ?? 'none',

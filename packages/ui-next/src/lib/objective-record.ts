@@ -52,19 +52,24 @@ function choiceLabel(choices: string[] | undefined, token: string, presentation?
   return token;
 }
 
-function tokensOf(value: unknown): string[] {
+function isFreeTextKind(kind: string | undefined): boolean {
+  return kind === 'blank' || kind === 'subjective';
+}
+
+function tokensOf(value: unknown, splitComma = true): string[] {
   if (value == null || value === '') return [];
   if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
   const text = String(value).trim();
   if (!text) return [];
-  if (text.includes(',')) return text.split(',').map((item) => item.trim()).filter(Boolean);
+  if (splitComma && text.includes(',')) return text.split(',').map((item) => item.trim()).filter(Boolean);
   return [text];
 }
 
 function selectedLabel(question: ObjectiveQuestionView, value: unknown): string {
-  const tokens = tokensOf(value);
+  const freeText = isFreeTextKind(question.kind);
+  const tokens = tokensOf(value, !freeText);
   if (!tokens.length) return '未作答';
-  if (question.kind === 'blank' || question.kind === 'subjective') return tokens.join('\n');
+  if (freeText) return tokens.join('\n');
   return tokens.map((token) => choiceLabel(question.choices, token, question.presentation)).join('、');
 }
 
@@ -98,7 +103,7 @@ function questionsFromConfig(config: unknown): ObjectiveQuestionView[] {
 export function buildObjectiveAnswerRows(input: {
   pdoc: { title?: unknown; content?: unknown; config?: unknown };
   code: unknown;
-  cases: Array<{ id?: unknown; status?: unknown; score?: unknown; message?: unknown }>;
+  cases: Array<{ id?: unknown; subtaskId?: unknown; status?: unknown; score?: unknown; message?: unknown }>;
 }): ObjectiveAnswerRow[] {
   const questions = questionsFromConfig(input.pdoc.config);
   const answers = parseObjectiveSubmission(input.code);
@@ -107,10 +112,16 @@ export function buildObjectiveAnswerRows(input: {
   return keys.map((key, index) => {
     const question = questions.find((item) => item.key === key) || { key };
     const matchedCase =
-      input.cases.find((item) => String(item.id) === key) ||
+      input.cases.find((item) => {
+        const stid = typeof item.subtaskId === 'number' && Number.isSafeInteger(item.subtaskId) && item.subtaskId > 0
+          ? item.subtaskId
+          : null;
+        return stid !== null && item.id != null && `${stid}-${item.id}` === key;
+      }) ||
+      input.cases.find((item) => item.id != null && String(item.id) === key) ||
       (questions.length === input.cases.length ? input.cases[index] : undefined);
     const selected = answers[key];
-    const unanswered = tokensOf(selected).length === 0;
+    const unanswered = tokensOf(selected, !isFreeTextKind(question.kind)).length === 0;
     const status = typeof matchedCase?.status === 'number' ? matchedCase.status : null;
     return {
       key,

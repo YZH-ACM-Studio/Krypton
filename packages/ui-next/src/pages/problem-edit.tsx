@@ -535,6 +535,8 @@ export function ProblemEditPage() {
   const canEditTags = !isCreate && capabilities.canEditTags === true;
   const canSubmitProblem = !isCreate && capabilities.canSubmitProblem === true;
   const canEditDraftMetadata = isCreate || capabilities.canEditDraftMetadata === true;
+  const canEditMetadataOnly = !isCreate && !canEditContent && canEditDraftMetadata;
+  const canSaveMetadataOrContent = canEditContent || canEditMetadataOnly;
   const canPublish = !isCreate && capabilities.canPublish === true;
   const canDelete = !isCreate && capabilities.canDelete === true;
   const canArchive = !isCreate && capabilities.canArchive === true && !pdoc.archivedAt;
@@ -843,7 +845,8 @@ export function ProblemEditPage() {
   }, [dirtyState.markClean, persistedHidden, persistedStructureRevision]);
   const contentDirty = dirtyState.dirty || editorRevisionKey !== initialEditorKey;
   const navigationGuard = useUnsavedChangesGuard(
-    (canEditContent && (contentDirty || saveState === 'saving')) || pendingImages > 0 || tagSelectionDirty || tagOperationState === 'applying',
+    (canEditContent && (contentDirty || saveState === 'saving')) || pendingImages > 0 || tagSelectionDirty || tagOperationState === 'applying' ||
+      (canEditMetadataOnly && (contentDirty || saveState === 'saving')),
   );
 
   const searchManagedAuthors = useCallback(
@@ -1224,7 +1227,7 @@ export function ProblemEditPage() {
   const handleSave = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (saveDisabled || tagPreview) return;
-    if (!canEditContent) {
+    if (!canSaveMetadataOrContent) {
       setSaveError('当前贡献范围不能修改题面或基础信息。');
       setSaveState('error');
       return;
@@ -1235,27 +1238,32 @@ export function ProblemEditPage() {
       setSaveState('error');
       return;
     }
+    const form = e.currentTarget;
+    const fd = new FormData(form);
+    // Send the formal title only when it was edited, so a stale page never writes back an older title.
+    if (canSubmitManagedFormalTitle && String(fd.get('formalTitle') ?? '') === (pdoc.title || '')) fd.delete('formalTitle');
+    if (canSubmitManagedFormalTitle && fd.has('formalTitle') && persistedHidden && !hiddenValue) {
+      setSaveError('修改正式标题时不能同时公开题目，请先保存标题后再取消隐藏。');
+      setSaveState('error');
+      return;
+    }
     if (tagSelectionDirty && editorRevisionKey === initialEditorKey && !dirtyState.hasChanges()) {
       await requestTagNormalizationPreview();
       return;
     }
-    const structuredSave = !isCreate && (structuredExisting || convertingLegacy);
+    const structuredSave = canEditContent && !isCreate && (structuredExisting || convertingLegacy);
     const contentText = typeof draftContent === 'string' ? draftContent : JSON.stringify(draftContent);
-    if (!isCreate && !structuredSave && !contentText.trim()) {
+    if (canEditContent && !isCreate && !structuredSave && !contentText.trim()) {
       const message = '请填写题面正文。';
       setSaveError(message);
       setSaveState('error');
       return;
     }
-    const form = e.currentTarget;
-    const fd = new FormData(form);
     if (pidEditable && tagSelectionDirty && fd.get('pid') !== (typeof pid === 'string' ? pid : '')) {
       setSaveError('保存知识点后题号将锁定。请先撤销知识点选择并保存新题号，再添加知识点。');
       setSaveState('error');
       return;
     }
-    // Send the formal title only when it was edited, so a stale page never writes back an older title.
-    if (canSubmitManagedFormalTitle && String(fd.get('formalTitle') ?? '') === (pdoc.title || '')) fd.delete('formalTitle');
     if (fd.get('hidden') !== null && fd.get('hidden') === String(persistedHidden)) fd.delete('hidden');
     if (fd.get('lockHidden') !== null && fd.get('lockHidden') === String(!!pdoc.lockHidden)) fd.delete('lockHidden');
     if (fd.get('difficulty') !== null && Number(fd.get('difficulty')) === Number(pdoc.difficulty || 0)) fd.delete('difficulty');
@@ -1267,7 +1275,25 @@ export function ProblemEditPage() {
         fd.delete('chapterId');
       }
     }
-    if (structuredSave && antiAiMarkers.some((marker) => !marker.anchor.path.startsWith('programmingStatement.'))) {
+    if (canEditMetadataOnly) {
+      fd.delete('content');
+      fd.delete('antiAiMarkers');
+      fd.delete('programmingStatement');
+      fd.delete('conversionFingerprint');
+      fd.delete('conversionUnclassified');
+      fd.delete('pid');
+      fd.delete('hidden');
+      fd.delete('lockHidden');
+      const initialTitle = managed && managedMetadataDraft ? pdoc.managedAuthoring?.workingTitle || '' : pdoc.title || '';
+      if (fd.has('title') && String(fd.get('title') ?? '') === initialTitle) {
+        fd.delete('title');
+      }
+      if (!fd.has('title') && !fd.has('formalTitle') && !fd.has('difficulty') && !fd.has('trainingId') && !tagSelectionDirty) {
+        setSaveError('请先修改标题或难度后再保存。');
+        setSaveState('error');
+        return;
+      }
+    } else if (structuredSave && antiAiMarkers.some((marker) => !marker.anchor.path.startsWith('programmingStatement.'))) {
       setSaveError('旧题面的防 AI 标记不能猜测迁移到结构化区块；请取消转换，删除这些标记后再转换。');
       setSaveState('error');
       return;
@@ -1288,12 +1314,14 @@ export function ProblemEditPage() {
       }
     }
     const persistedContentText = typeof persistedContent === 'string' ? persistedContent : JSON.stringify(persistedContent);
-    const contentChanged = structuredSave
-      ? convertingLegacy || JSON.stringify(programmingStatement) !== JSON.stringify(persistedProgrammingStatement)
-      : contentText !== persistedContentText;
-    const markerChanged = JSON.stringify(antiAiMarkers) !== JSON.stringify(persistedAntiAiMarkers);
-    const statementChanged = markerChanged || contentChanged;
-    if (!isCreate && (markerChanged || (contentChanged && persistedAntiAiMarkers.length > 0))) {
+    const contentChanged = canEditContent && (
+      structuredSave
+        ? convertingLegacy || JSON.stringify(programmingStatement) !== JSON.stringify(persistedProgrammingStatement)
+        : contentText !== persistedContentText
+    );
+    const markerChanged = canEditContent && JSON.stringify(antiAiMarkers) !== JSON.stringify(persistedAntiAiMarkers);
+    const statementChanged = canEditContent && (markerChanged || contentChanged);
+    if (canEditContent && !isCreate && (markerChanged || (contentChanged && persistedAntiAiMarkers.length > 0))) {
       try {
         fd.set('antiAiMarkers', JSON.stringify(serializeAntiAiMarkerInput(antiAiMarkers)));
         if (!pdoc.problemKind) fd.set('expectedStructureRevision', String(persistedStructureRevision ?? 0));
@@ -1445,7 +1473,7 @@ export function ProblemEditPage() {
           {downloading ? '打包中…' : '打包下载'}
         </Button>
       ) : null}
-      {canEditContent ? (
+      {canSaveMetadataOrContent ? (
         <Button variant="secondary" type="submit" form="programming-problem-form" size="sm" disabled={saveDisabled}>
           {saveState === 'saving' ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Save className="size-3.5" />}
           {isCreate ? '创建题目' : '保存修改'}
@@ -1473,7 +1501,7 @@ export function ProblemEditPage() {
         selfCheckSummary={selfCheckSummary}
         collaborationEnabled={collaborationEnabled}
         canSubmit={canSubmitProblem}
-        status={showCollaboration || !canEditContent ? undefined : status}
+        status={showCollaboration || !canSaveMetadataOrContent ? undefined : status}
         actions={showCollaboration ? undefined : actions}
       >
       {showCollaboration ? (
@@ -1527,7 +1555,7 @@ export function ProblemEditPage() {
             ref={formRef}
             method="post"
             onSubmit={handleSave}
-            onChange={canEditContent ? markDirty : undefined}
+            onChange={canSaveMetadataOrContent ? markDirty : undefined}
             inert={saveState === 'saving' || tagOperationState === 'previewing' || tagOperationState === 'applying'}
             aria-busy={saveState === 'saving'}
             className="space-y-6"
@@ -1551,13 +1579,13 @@ export function ProblemEditPage() {
                     </label>
                     <Input
                       id="edit-title"
-                      name={canEditContent && (!managed || canSubmitManagedTitle) ? (canSubmitManagedFormalTitle ? 'formalTitle' : 'title') : undefined}
+                      name={canSaveMetadataOrContent && (!managed || canSubmitManagedTitle) ? (canSubmitManagedFormalTitle ? 'formalTitle' : 'title') : undefined}
                       defaultValue={managed && !isCreate && managedMetadataDraft ? pdoc.managedAuthoring?.workingTitle || '' : pdoc.title || ''}
                       placeholder={
                         managed ? (canSubmitManagedFormalTitle ? '题目正式标题' : '用于审核协作，不会直接作为正式标题发布') : '题目标题'
                       }
-                      readOnly={!canEditContent || (managed ? !canSubmitManagedTitle : !canEditDraftMetadata)}
-                      required={canEditContent}
+                      readOnly={!canSaveMetadataOrContent || (managed ? !canSubmitManagedTitle : !canEditDraftMetadata)}
+                      required={canEditContent || (canEditMetadataOnly && (!managed || canSubmitManagedTitle))}
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -1580,7 +1608,7 @@ export function ProblemEditPage() {
                     <label className="text-sm font-medium" htmlFor="edit-difficulty">
                       难度
                     </label>
-                    {!canEditContent || (managed && !isCreate && !canEditDraftMetadata) ? (
+                    {!canSaveMetadataOrContent || (managed && !isCreate && !canEditDraftMetadata) ? (
                       <Input
                         id="edit-difficulty"
                         value={difficultyOptions.find((option) => Number(option.value) === Number(pdoc.difficulty || 0))?.label || '未评定'}
@@ -2220,11 +2248,11 @@ export function ProblemEditPage() {
                     <label className="flex min-w-0 cursor-pointer items-center gap-2 rounded-lg bg-surface-sunken px-3 py-2">
                       <Switch
                         checked={lockHiddenValue}
-                        disabled={managed && !canPublish}
+                        disabled={!canPublish}
                         onCheckedChange={setLockHiddenValue}
                         aria-label="锁定隐藏"
                       />
-                      <span className="flex min-w-0 items-center gap-1.5 text-sm">
+                      <span className="min-w-0 flex items-center gap-1.5 text-sm">
                         <Lock className="size-3.5 shrink-0" />
                         <span className="min-w-0">锁定隐藏（比赛结束后不自动公开）</span>
                       </span>
@@ -2257,7 +2285,7 @@ export function ProblemEditPage() {
               </div>
             </Panel>
 
-            {canEditContent ? (
+            {canSaveMetadataOrContent ? (
               <footer className="flex flex-col gap-3 border-t border-line pt-5 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">{status}</div>
                 <Button variant="primary" type="submit" className="w-full sm:w-auto" disabled={saveDisabled}>

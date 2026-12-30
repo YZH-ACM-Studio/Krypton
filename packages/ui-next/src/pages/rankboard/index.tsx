@@ -445,6 +445,7 @@ export function RankBoardMainPage() {
   }, [data.rows, collegeFilter, yearFilter, typeFilter, ladderGroupSelected, search, typeMap]);
 
   const top3 = data.rows.slice(0, 3);
+  const podiumIds = useMemo(() => new Set(top3.map((row) => row.person._id)), [top3]);
   const statsMode = isRankboardStatsMode({
     typeFilterSize: typeFilter.size,
     ladderGroupSelected,
@@ -452,7 +453,7 @@ export function RankBoardMainPage() {
     yearFilter,
     search,
   });
-  const tableRows = useMemo(() => rankboardTableRows(filtered, statsMode), [filtered, statsMode]);
+  const tableRows = useMemo(() => rankboardTableRows(filtered, statsMode, podiumIds), [filtered, statsMode, podiumIds]);
   const tableTotals = useMemo(() => {
     if (!statsMode || tableRows.length === 0) return null;
     let tally = emptyAwardTally();
@@ -557,8 +558,8 @@ export function RankBoardMainPage() {
 
       {top3.length > 0 ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          {top3.map((row, index) => (
-            <PodiumCard key={row.person._id} row={row} rank={index + 1} />
+          {top3.map((row) => (
+            <PodiumCard key={row.person._id} row={row} rank={row.rank} />
           ))}
           {Array.from({ length: 3 - top3.length }).map((_, index) => (
             <div key={`empty-${index}`} className="flex items-center justify-center rounded-lg border border-dashed border-line bg-surface-sunken p-5 text-center text-xs text-fg-subtle">

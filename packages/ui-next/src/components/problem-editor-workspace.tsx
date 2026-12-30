@@ -30,6 +30,7 @@ export function ProblemEditorWorkspace({
   fileSection = 'testdata',
   editEnabled = true,
   dataEnabled = true,
+  configEnabled,
   dataReadOnly = false,
   additionalFilesEnabled,
   selfCheckEnabled = false,
@@ -48,6 +49,7 @@ export function ProblemEditorWorkspace({
   fileSection?: ProblemEditorFileSection;
   editEnabled?: boolean;
   dataEnabled?: boolean;
+  configEnabled?: boolean;
   dataReadOnly?: boolean;
   additionalFilesEnabled?: boolean;
   selfCheckEnabled?: boolean;
@@ -59,6 +61,7 @@ export function ProblemEditorWorkspace({
   children: ReactNode;
 }) {
   const canOpenAdditional = additionalFilesEnabled ?? (dataEnabled || editEnabled);
+  const effectiveConfigEnabled = configEnabled ?? dataEnabled;
   const items = useMemo<WorkspaceItem[]>(() => {
     const editUrl = isCreate ? (typeof window === 'undefined' ? '/problem/create/programming' : window.location.pathname) : `${problemUrl}/edit`;
     const createDisabledReason = '创建题目后可用';
@@ -78,8 +81,12 @@ export function ProblemEditorWorkspace({
         description: dataReadOnly ? '只读查看语言、时空限制、用例与子任务' : '语言、时空限制、用例与子任务',
         href: `${problemUrl}/config`,
         icon: Settings2,
-        disabled: isCreate || !dataEnabled,
-        disabledReason: isCreate ? createDisabledReason : '当前角色没有评测数据权限',
+        disabled: isCreate || !effectiveConfigEnabled,
+        disabledReason: isCreate
+          ? createDisabledReason
+          : dataEnabled && !effectiveConfigEnabled
+            ? '当前题型请在题目编辑页修改配置'
+            : '当前角色没有评测数据权限',
         badge: !isCreate && dataReadOnly ? <Badge tone="neutral" variant="soft" size="sm">只读</Badge> : null,
       },
       {
@@ -124,7 +131,7 @@ export function ProblemEditorWorkspace({
         disabledReason: isCreate ? createDisabledReason : '当前角色无协作管理权限',
       },
     ];
-  }, [canOpenAdditional, collaborationEnabled, dataEnabled, dataReadOnly, editEnabled, isCreate, problemUrl, selfCheckEnabled, selfCheckSummary]);
+  }, [canOpenAdditional, collaborationEnabled, dataEnabled, dataReadOnly, editEnabled, effectiveConfigEnabled, isCreate, problemUrl, selfCheckEnabled, selfCheckSummary]);
 
   const activeKey = page === 'config' ? 'config' : page === 'files' ? fileSection : page;
 

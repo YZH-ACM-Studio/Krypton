@@ -417,4 +417,40 @@ describe('exam record feedback projection', () => {
     await act(() => vi.advanceTimersByTimeAsync(6000));
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it('does not open a live WebSocket when viewing a historical revision (?rev=) (#49:T04C-3)', () => {
+    const wsSpy = vi.fn();
+    vi.stubGlobal('WebSocket', class HistoricalSocket {
+      constructor(url: string) { wsSpy(url); }
+      close() {}
+    });
+    const initial = makeExamBootstrap({});
+    initial.page.data = {
+      rev: '65f000000000000000000001',
+      allRevs: { '65f000000000000000000001': '2026-11-10T00:00:00.000Z' },
+      rdoc: { _id: RID, pid: 1001, uid: 7, status: 2, score: 20, lang: 'cc.cc17' },
+      pdoc: { title: 'P1' },
+      udoc: { _id: 7, uname: 'student' },
+    };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    expect(wsSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('20')).toBeVisible();
+  });
+
+  it('preserves multi-line objective blank/subjective answers with whitespace-pre-wrap (#28:T04-D07)', () => {
+    const initial = makeExamBootstrap({});
+    initial.page.data = {
+      pdoc: {
+        title: '客观题',
+        problemKind: 'subjective',
+        config: { type: 'objective', questions: [{ key: 'main', kind: 'subjective', score: 100 }] },
+      },
+      rdoc: { _id: RID, pid: 1001, uid: 7, status: 1, score: 100, testCases: [{ id: 'main', status: 1, score: 100 }] },
+      code: 'main: "line1\\nline2"\n',
+      udoc: { _id: 7, uname: 'student' },
+    };
+    render(<BootstrapProvider bootstrap={initial}><RecordDetailPage /></BootstrapProvider>);
+    const answerEl = screen.getByText(/line1/);
+    expect(answerEl.className).toContain('whitespace-pre-wrap');
+  });
 });

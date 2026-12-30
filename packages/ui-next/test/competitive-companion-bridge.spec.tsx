@@ -1,7 +1,10 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { createDraftConfig } from '@hydrooj/common';
 import { describe, expect, it, vi } from 'vitest';
 import { CompetitiveCompanionBridge, ContestCompanionBridge, HydroCompanionMarkup } from '../src/components/competitive-companion-bridge';
+import { BootstrapProvider, type KryptonBootstrap, type KryptonUrls } from '../src/lib/bootstrap';
+import { ProblemDetailPage } from '../src/pages/problem-detail';
 
 function parseLikeHydro(root: HTMLElement) {
   const name = root.querySelector('.section__title')?.lastChild?.textContent?.trim();
@@ -132,5 +135,125 @@ describe('contest companion bridge', () => {
     const sent = fetchImpl.mock.calls.find(([url]) => String(url) === 'http://127.0.0.1:27121/');
     expect(sent).not.to.equal(undefined);
     fetchImpl.mockRestore();
+  });
+
+  it('hides CompetitiveCompanionBridge and submit-back on ProblemDetailPage under PracticeIntegrityPolicy or prohibitCodePaste', () => {
+    const urls = {
+      home: '/',
+      problems: '/p',
+      contests: '/contest',
+      homework: '/homework',
+      training: '/training',
+      ranking: '/ranking',
+      discussions: '/discuss',
+      domains: '/domains',
+      messages: '/messages',
+      login: '/login',
+      register: '/register',
+      logout: '/logout',
+      settings: '/settings',
+      security: '/security',
+      files: '/files',
+      records: '/record',
+      domainDashboard: '/domain/dashboard',
+      domainPermission: '/domain/permission',
+      manage: '/manage',
+      status: '/status',
+      problemDetail: '/p/__PID__',
+      contestDetail: '/contest/__TID__',
+      homeworkDetail: '/homework/__TID__',
+      trainingDetail: '/training/__TID__',
+      discussionDetail: '/discuss/__DID__',
+      discussionNode: '/discuss/__TYPE__/__NAME__',
+      userDetail: '/user/__UID__',
+      recordDetail: '/record/__RID__',
+    } as KryptonUrls;
+
+    const makeDetailBootstrap = (extraData: Record<string, unknown>): KryptonBootstrap => ({
+      appName: 'Krypton',
+      siteName: 'Krypton OJ',
+      locale: 'zh_CN',
+      theme: 'light',
+      generatedAt: '2026-12-30T00:00:00.000Z',
+      user: { id: 7, name: 'student', mail: '', signedIn: true, priv: 0 } as KryptonBootstrap['user'],
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls,
+      udict: {},
+      page: {
+        templateName: 'problem_detail.html',
+        data: {
+          mode: 'normal',
+          pdoc: { docId: 1002, pid: 'P1002', title: '受控题', content: '描述' },
+          canSubmit: true,
+          ...extraData,
+        },
+      },
+    });
+
+    const controlled = render(
+      <BootstrapProvider
+        bootstrap={makeDetailBootstrap({
+          practiceIntegrity: {
+            controlled: true,
+            bypassed: false,
+            previewAvailable: false,
+            entry: {
+              containerKind: 'course',
+              containerId: '64b8000000000000000000d1',
+              scopeKind: 'chapter',
+              scopeId: 1,
+            },
+            contextId: '64b8000000000000000000e1',
+            expiresAt: '2026-12-30T12:00:00.000Z',
+            mode: 'student',
+            policy: {
+              prohibitExternalCodeInjection: true,
+              removeIndependentSubmitForm: true,
+              antiAiCopyInjection: false,
+            },
+            revisions: [
+              {
+                containerKind: 'course',
+                containerId: '64b8000000000000000000d1',
+                scopeKind: 'chapter',
+                scopeId: 1,
+                revision: 1,
+              },
+            ],
+          },
+        })}
+      >
+        <ProblemDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('button', { name: '发送到 CPH' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '回传提交' })).toBeNull();
+    controlled.unmount();
+
+    const setCfg = createDraftConfig('contest');
+    setCfg.publication = 'published';
+    setCfg.settings.experience = {
+      announcement: '',
+      discussion: true,
+      allowSelfTest: true,
+      autoSaveBeforeEnd: false,
+      prohibitCodePaste: true,
+      showDisplayName: false,
+      showDifficulty: false,
+      hideTestCases: false,
+      hideTotalScore: false,
+    };
+    render(
+      <BootstrapProvider
+        bootstrap={makeDetailBootstrap({
+          mode: 'contest',
+          tdoc: { docId: '64b8000000000000000000c1', title: '禁粘贴赛', rule: 'contest', setConfig: setCfg },
+        })}
+      >
+        <ProblemDetailPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('button', { name: '发送到 CPH' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '回传提交' })).toBeNull();
   });
 });

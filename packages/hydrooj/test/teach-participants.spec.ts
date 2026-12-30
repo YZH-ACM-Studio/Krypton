@@ -124,6 +124,7 @@ const participantKeys = [
 const calls: ReadCall[] = [];
 const logLines: unknown[][] = [];
 const statuses: StatusRow[] = [];
+const recordedStatusProjections: Array<Record<string, unknown>> = [];
 const names = new Map<number, string>();
 let contestDoc: Record<string, unknown> | null = null;
 let trainingDoc: Record<string, unknown> | null = null;
@@ -247,7 +248,10 @@ function cursor(rows: StatusRow[]): StatusCursor {
     let limited = rows.length;
     const api: StatusCursor = {
         project(fields) {
-            if (isRecord(fields)) projection = fields;
+            if (isRecord(fields)) {
+                projection = fields;
+                recordedStatusProjections.push(fields);
+            }
             return api;
         },
         sort() {
@@ -475,6 +479,7 @@ beforeEach(() => {
     calls.length = 0;
     logLines.length = 0;
     statuses.length = 0;
+    recordedStatusProjections.length = 0;
     names.clear();
     contestDoc = null;
     trainingDoc = null;
@@ -716,10 +721,19 @@ function readPayload(body: unknown): Payload {
 
 const { routeNamed } = teachRoutes<TeachHandler>(requireFromTest('../src/handler/teach-participants.ts'));
 
-async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomain = domainId, grades?: string, scores?: string): Promise<unknown> {
+async function invoke(
+    user: TeachActor,
+    type: string,
+    id: ObjectId,
+    requestDomain = domainId,
+    grades?: string,
+    scores?: string,
+    fields?: string,
+): Promise<unknown> {
     const { HandlerClass } = routeNamed('teach_participants');
     calls.length = 0;
     logLines.length = 0;
+    recordedStatusProjections.length = 0;
     const handler = new HandlerClass();
     handler.domain = { _id: requestDomain };
     handler.user = user;
@@ -732,7 +746,7 @@ async function invoke(user: TeachActor, type: string, id: ObjectId, requestDomai
     handler.checkPriv = (...privs: number[]) => {
         if (!user.hasPriv(...privs)) throw new PermissionError(...privs);
     };
-    const methodArgs = ['forged-domain', type, id, grades, scores];
+    const methodArgs = ['forged-domain', type, id, grades, scores, fields];
     return withStudentDirectory(directory, async () => {
         if (typeof handler.prepare === 'function') await handler.prepare(...methodArgs);
         await handler.get(...methodArgs);
@@ -1360,5 +1374,14 @@ describe('teach participants', () => {
             id,
         )));
         expect(practiceErr).to.be.instanceOf(ValidationError);
+    });
+
+    it('forwards fields=identity from TeachParticipantsHandler to loadTeachParticipants using ATTENDANCE_PROJECTION without journal (T05-C-03)', async () => {
+        const id = new ObjectId();
+        useContest(contestDocument(id, 'homework'));
+        attend(id, 10);
+        await invoke(manager('homework'), 'homework', id, domainId, undefined, undefined, 'identity');
+        expect(recordedStatusProjections).to.have.length(1);
+        expect(Object.hasOwn(recordedStatusProjections[0], 'journal')).to.equal(false);
     });
 });

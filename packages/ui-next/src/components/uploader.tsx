@@ -628,12 +628,37 @@ function ProviderPicker({ endpoint, onClose, onSubmitted }: { endpoint: string; 
         credentials: 'include',
         headers: { Accept: 'application/json' },
       });
-      if (res.ok || res.redirected) {
-        onSubmitted(`${provider}:${value.trim()}`);
-        onClose();
-      } else {
+      if (!res.ok) {
         throw new Error(await readHydroResponseError(res, '头像保存失败'));
       }
+      if (res.redirected) {
+        throw new Error('保存请求发生重定向，头像未保存');
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('服务器未返回 JSON 确认，头像未保存');
+      }
+      const payload: unknown = await res.json();
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new Error('服务器返回无效确认，头像未保存');
+      }
+      const record = payload as Record<string, unknown>;
+      if ('error' in record && record.error != null) {
+        throw new Error('服务器返回错误，头像未保存');
+      }
+      const redirectUrl = typeof record.url === 'string' ? record.url.trim() : '';
+      if (!redirectUrl) {
+        throw new Error('服务器未返回确认地址，头像未保存');
+      }
+      if (
+        redirectUrl.includes('/login') ||
+        redirectUrl.includes('/domain/join') ||
+        redirectUrl.includes('/client-required-notice')
+      ) {
+        throw new Error('登录状态或访问受限，头像未保存');
+      }
+      onSubmitted(`${provider}:${value.trim()}`);
+      onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : '保存失败');
     } finally {

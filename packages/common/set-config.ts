@@ -831,8 +831,8 @@ function legacyCodePolicy(rule: LegacyContestRule): SetCodePolicy {
 }
 
 function legacyScoreboard(rule: LegacyContestRule, keepHidden: boolean): SetScoreboard {
-    if (rule === 'homework' || rule === 'acm' || rule === 'ledo') return 'live';
-    if (rule === 'ioi') return keepHidden ? 'during_only' : 'live';
+    if (rule === 'homework') return 'live';
+    if (rule === 'ioi' || rule === 'acm' || rule === 'ledo') return keepHidden ? 'during_only' : 'live';
     return keepHidden ? 'off' : 'after_end';
 }
 

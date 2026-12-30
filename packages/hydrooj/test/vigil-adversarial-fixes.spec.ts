@@ -870,6 +870,41 @@ describe('XSVC-04, VGL-03, and XSVC-06 in vigil-integration handlers', () => {
         assert.equal(harness.counters().rosterResolverCalls, 0);
         assert.equal(harness.counters().classroomsFindOneCalls, 2);
     });
+
+    it('BUG-T10-4: lookup-student avoids per-contest getStatus fallback on unattended legacy ended contests', async () => {
+        const harness = setupIntegrationHarness();
+        const now = new Date('2026-12-28T02:05:00.000Z');
+        for (let i = 0; i < 4; i += 1) {
+            const legacyEndedId = new ObjectId();
+            harness.getColl('document').docs.push({
+                _id: legacyEndedId,
+                docId: legacyEndedId,
+                docType: 30,
+                domainId: 'course',
+                owner: 2,
+                maintainer: [],
+                title: `未参赛旧版已结束考试 ${i + 1}`,
+                rule: 'exam',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                beginAt: new Date(now.getTime() - (i + 2) * 24 * 60 * 60_000),
+                endAt: new Date(now.getTime() - (i + 1) * 24 * 60 * 60_000),
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+            });
+        }
+
+        const LookupCtor = harness.routes.get('vigil_lookup_student')!.ctor;
+        const lookup = new LookupCtor();
+        await lookup.post({}, 'course', 'S1000', '学生1000');
+        assert.equal(lookup.response.status, 200);
+        const eligible = (lookup.response.body as { eligibleContests: Array<{ ojContestId: string }> }).eligibleContests;
+        assert.deepEqual(eligible.map((item) => item.ojContestId), [harness.activeTid.toHexString()]);
+        assert.equal(harness.counters().getMultiStatusCalls, 1);
+        // Only the 1 eligible active contest reads getStatus inside resolveVigilStudentControlProjection;
+        // the 4 unattended legacy ended contests issue 0 fallback getStatus calls (previously 1 + 4 = 5).
+        assert.equal(harness.counters().getStatusCalls, 1);
+    });
 });
 
 describe('OJ-02: dead exports removed from exam-network-config and krypton-vigilguard', () => {

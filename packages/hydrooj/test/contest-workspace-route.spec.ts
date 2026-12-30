@@ -163,7 +163,8 @@ interface PaperHandler {
     examPaperAdminPreview: boolean;
     url: UrlFn;
     _prepare: (domainId: string, tid: ObjectId) => Promise<void>;
-    get: (args: { domainId: string }) => Promise<void>;
+    get(args: { domainId: string }): Promise<void>;
+    get(domainId: string, tid: ObjectId): Promise<void>;
     post(args: { domainId: string }, pidOrKind?: number | string, answers?: string): Promise<void>;
     post(domainId: string, tid: ObjectId): Promise<void>;
 }
@@ -3507,5 +3508,56 @@ describe('contest and paper workspace routes', { concurrency: false }, () => {
         expect(acmDetail.response.body.workspaceProblems).to.deep.equal({});
         expect(acmDetail.response.body.pdict).to.deep.equal({});
         expect(acmStatus.startAt, 'pre-start pause must not open legacy paper clock').to.equal(undefined);
+    });
+
+    it('gates ExamModeAnnouncementsHandler on obscurePaper while keeping announcements visible when paused without obscuring (T10-D-03)', async () => {
+        const student = makeUser(CLIENT_UID, [PERM.PERM_ATTEND_CONTEST]);
+        const tid = new ObjectId();
+        const acmDoc = makeContest({
+            docId: tid,
+            rule: 'acm',
+            entryMode: 'open',
+            beginAt: at(-HOUR),
+            endAt: at(HOUR),
+            pids: [PROBLEM_PID],
+        });
+        try {
+            // 1. Pre-start pause -> obscurePaper=true: bounces to /exam-mode/:tid without pdict/pids or auto-starting clock
+            participantControlOverride = { paused: true, controlVersion: 5 };
+            const preStartStatus: StatusDoc = { attend: 1 };
+            const preStartAnn = bindPaperRoute('exam_mode_announcements', student, acmDoc, preStartStatus);
+            await preStartAnn.get(DOMAIN, tid);
+            expect(preStartAnn.response.redirect).to.equal(`/exam-mode/${tid.toHexString()}`);
+            expect(preStartAnn.response.body.pdict).to.equal(undefined);
+            expect(preStartStatus.startAt, 'obscured announcements must not trigger startLegacyClock').to.equal(undefined);
+
+            // 2. Active switch-lock wait after start -> obscurePaper=true: bounces cleanly without pdict
+            participantControlOverride = {
+                paused: false,
+                controlVersion: 6,
+                networkWait: {
+                    waiting: true,
+                    reason: 'switch_machine_lock_pending',
+                    obscurePaper: true,
+                    confirmedLockUntil: null,
+                },
+            };
+            const switchWaitAnn = bindPaperRoute('exam_mode_announcements', student, acmDoc, attendedStatus());
+            await switchWaitAnn.get(DOMAIN, tid);
+            expect(switchWaitAnn.response.redirect).to.equal(`/exam-mode/${tid.toHexString()}`);
+            expect(switchWaitAnn.response.body.pdict).to.equal(undefined);
+
+            // 3. Paused AFTER starting (obscurePaper=false): announcements remain visible with examControl attached
+            participantControlOverride = { paused: true, controlVersion: 7 };
+            const startedPausedAnn = bindPaperRoute('exam_mode_announcements', student, acmDoc, attendedStatus());
+            await startedPausedAnn.get(DOMAIN, tid);
+            expect(startedPausedAnn.response.redirect).to.equal(undefined);
+            const examMode = startedPausedAnn.response.body.examMode as { contentTemplate?: string; examControl?: { paused: boolean; obscurePaper: boolean } } | undefined;
+            expect(examMode?.contentTemplate).to.equal('exam_announcements.html');
+            expect(examMode?.examControl?.paused).to.equal(true);
+            expect(examMode?.examControl?.obscurePaper).to.equal(false);
+        } finally {
+            participantControlOverride = null;
+        }
     });
 });

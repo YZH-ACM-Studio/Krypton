@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -1257,6 +1257,189 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
       expect(text).toContain(sample.expectContains);
       expect(text).not.toContain(sample.forbid);
       expect(text).not.toContain('{');
+    }
+  });
+
+  it('shows unsupported activity message in AdminVigilExamDetailPage -> StudentDetailSheet when examControlSupported is false (T05-D-06)', async () => {
+    const { BootstrapProvider } = await import('@/lib/bootstrap');
+    const { AdminVigilExamDetailPage } = await import('../src/pages/vigil/index.tsx');
+    const { invalidateVigilTokenCache } = await import('../src/lib/vigil-api.ts');
+    invalidateVigilTokenCache();
+
+    const bootstrap = {
+      appName: 'Krypton',
+      siteName: 'Krypton OJ',
+      locale: 'zh_CN',
+      theme: 'light' as const,
+      generatedAt: '2026-12-25T02:10:00.000Z',
+      user: {
+        id: 2, name: 'admin', mail: 'a@example.com', signedIn: true, theme: 'light' as const,
+        viewLang: 'zh', unreadMessages: 0, rp: 0, bio: '', priv: -1, role: 'root',
+        tfa: false, authn: false, pinnedDomains: [], canBrowseProblemBank: true,
+      },
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: {
+        home: '/', problems: '/p', contests: '/contest', homework: '/homework', training: '/training',
+        ranking: '/ranking', discussions: '/discuss', domains: '/domains', messages: '/messages',
+        login: '/login', register: '/register', logout: '/logout', settings: '/settings',
+        security: '/security', files: '/files', records: '/records', domainDashboard: '/domain',
+        domainPermission: '/domain/perm', manage: '/manage', status: '/status',
+        problemDetail: '/p/:pid', contestDetail: '/contest/:tid', homeworkDetail: '/homework/:tid',
+        trainingDetail: '/training/:tid', discussionDetail: '/discuss/:did',
+        discussionNode: '/discuss/node/:node', userDetail: '/user/:uid', recordDetail: '/record/:rid',
+      },
+      udict: {},
+      page: { templateName: 'admin_vigil_exam_detail.html', data: { examId: 'exam-team-acm', examTitle: '团队 ACM 比赛' } },
+    };
+
+    class FakeWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        queueMicrotask(() => this.onopen?.());
+      }
+
+      send() {}
+
+      close() {}
+    }
+    let controlsLoaded = false;
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/admin/vigil/dashboard-token')) {
+        return new Response(JSON.stringify({
+          token: 'tk',
+          vigilBaseUrl: 'http://vigil.example',
+          vigilWsUrl: 'ws://vigil.example/ws',
+          expiresAt: Date.now() + 3_600_000,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/admin/vigil/exams/exam-team-acm/student-controls')) {
+        controlsLoaded = true;
+        return new Response(JSON.stringify({
+          examId: 'exam-team-acm',
+          contestDomainId: 'system',
+          contestType: 'acm',
+          contestRule: 'acm',
+          contestEndAt: '2026-12-25T03:00:00.000Z',
+          entryMode: 'client_required',
+          clientLoginBlockAfterMinutes: 30,
+          canManageExamAnswers: false,
+          examControlSupported: false,
+          seatRosterStatus: 'none',
+          byUid: {},
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/proctor/contests/exam-team-acm/students')) {
+        return new Response(JSON.stringify({
+          page: 1,
+          pageSize: 30,
+          total: 1,
+          counters: { online: 1, anomaly: 0, offline: 0, disconnected: 0, locked: 0, ended: 0, total: 1 },
+          audienceCounts: { all: 1, online: 1, anomaly: 0 },
+          items: [
+            {
+              machineId: 'm1',
+              examSessionId: 'sess-team-1',
+              bindingEpoch: 1,
+              uid: 42,
+              name: '李四',
+              studentId: '2026002',
+              status: 'online',
+              eventCount: 0,
+              examSeconds: 300,
+            },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    try {
+      window.history.replaceState(null, '', '/admin/vigil/exams/exam-team-acm');
+      render(
+        <BootstrapProvider bootstrap={bootstrap}>
+          <AdminVigilExamDetailPage />
+        </BootstrapProvider>,
+      );
+      const cardBtn = await screen.findByRole('button', { name: /李四/ });
+      await waitFor(() => expect(controlsLoaded).toBe(true));
+      fireEvent.click(cardBtn);
+      await waitFor(() => {
+        expect(screen.getByText(/当前活动不支持单人作答控制/)).toBeInTheDocument();
+        expect(screen.queryByText(/未获授本场「管理考生作答」权限/)).toBeNull();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateVigilTokenCache();
+    }
+  });
+
+  it('shows unsupported activity message instead of missing-permission copy when examControlSupported is false in StudentDetailSheet (T05-D-06)', async () => {
+    const { BootstrapProvider } = await import('@/lib/bootstrap');
+    const { StudentDetailSheet } = await import('../src/pages/vigil/student-detail-sheet.tsx');
+    const { invalidateVigilTokenCache } = await import('../src/lib/vigil-api.ts');
+    invalidateVigilTokenCache();
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.includes('/api/admin/vigil/dashboard-token')) {
+        return new Response(JSON.stringify({
+          token: 'tk',
+          vigilBaseUrl: 'http://vigil.example',
+          vigilWsUrl: 'ws://vigil.example/ws',
+          expiresAt: Date.now() + 3_600_000,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    const bootstrap = {
+      appName: 'Krypton',
+      siteName: 'Krypton OJ',
+      locale: 'zh_CN',
+      theme: 'light' as const,
+      generatedAt: '2026-12-25T02:10:00.000Z',
+      user: {
+        id: 2, name: 'admin', mail: 'a@example.com', signedIn: true, theme: 'light' as const,
+        viewLang: 'zh', unreadMessages: 0, rp: 0, bio: '', priv: -1, role: 'root',
+        tfa: false, authn: false, pinnedDomains: [], canBrowseProblemBank: true,
+      },
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: { home: '/', problems: '/p', contests: '/contest', homework: '/homework', training: '/training', ranking: '/ranking', discussions: '/discuss', domains: '/domains', messages: '/messages', login: '/login', register: '/register', logout: '/logout', settings: '/settings', security: '/security', files: '/files', records: '/records', domainDashboard: '/domain', domainPermission: '/domain/perm', manage: '/manage', status: '/status', problemDetail: '/p/:pid', contestDetail: '/contest/:tid', homeworkDetail: '/homework/:tid', trainingDetail: '/training/:tid', discussionDetail: '/discuss/:did', discussionNode: '/discuss/node/:node', userDetail: '/user/:uid', recordDetail: '/record/:rid' },
+      udict: {},
+      page: { templateName: 'admin_vigil_exam_detail.html', data: {} },
+    };
+
+    try {
+      render(
+        <BootstrapProvider bootstrap={bootstrap}>
+          <StudentDetailSheet
+            open
+            onOpenChange={vi.fn()}
+            contestId="64b7c3a2e4b0f96d1a2c3d88"
+            student={makeStudent({ examSessionId: 'sess-team-1', uid: 42, bindingEpoch: 1 })}
+            recordEnabled={false}
+            examControlContext={{
+              contestType: 'acm',
+              contestDomainId: 'system',
+              contestTitle: '团队 ACM 比赛',
+              canManageExamAnswers: false,
+              examControlSupported: false,
+            }}
+          />
+        </BootstrapProvider>,
+      );
+      expect(screen.getByText(/当前活动不支持单人作答控制/)).toBeInTheDocument();
+      expect(screen.queryByText(/未获授本场「管理考生作答」权限/)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateVigilTokenCache();
     }
   });
 });

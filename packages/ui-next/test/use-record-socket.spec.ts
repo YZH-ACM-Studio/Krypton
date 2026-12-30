@@ -106,6 +106,7 @@ class MockWebSocket {
 
   url: string;
   closed = false;
+  send = vi.fn<(data: string) => void>();
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: string }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
@@ -333,5 +334,23 @@ describe('useRecordSocket', () => {
     expect(MockWebSocket.instances).toHaveLength(3);
     vi.advanceTimersByTime(1);
     expect(MockWebSocket.instances).toHaveLength(4);
+  });
+
+  it('replies pong to text ping frames and ignores pong frames without parsing JSON (#49:T04C-2)', () => {
+    const onRdoc = vi.fn();
+    const onError = vi.fn();
+    renderHook(() => useRecordSocket({ onRdoc, onError }));
+    const ws = MockWebSocket.instances[0];
+
+    ws.onmessage?.({ data: 'ping' });
+    expect(ws.send).toHaveBeenCalledTimes(1);
+    expect(ws.send).toHaveBeenCalledWith('pong');
+    expect(onRdoc).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+
+    ws.onmessage?.({ data: 'pong' });
+    expect(ws.send).toHaveBeenCalledTimes(1);
+    expect(onRdoc).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
+import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
+import { ContestTeamsPage } from '../src/pages/contest-teams';
 
 const root = resolve(import.meta.dirname, '..');
 const hydroRoot = resolve(root, '../hydrooj/src');
@@ -146,5 +150,101 @@ describe('p1.17 pre-contest team batch workspace contracts', () => {
     const vigil = readFileSync(resolve(root, '../krypton-vigilguard/src/handler.ts'), 'utf8');
     expect(vigil).not.to.include('contest-team-batch');
     expect(vigil).not.to.include('contest.teamBatch');
+  });
+
+  it('hides unrank controls on /teams/:batchId/manage even when canManage is true (T06-D-04)', () => {
+    try {
+      const bs = {
+        appName: 'Krypton',
+        siteName: 'Krypton',
+        locale: 'zh_CN',
+        theme: 'light',
+        generatedAt: '2026-10-18T00:00:00.000Z',
+        user: {
+          id: 1,
+          name: 'teacher',
+          mail: '',
+          signedIn: true,
+          theme: 'light',
+          viewLang: 'zh_CN',
+          unreadMessages: 0,
+          rp: 0,
+          bio: '',
+          priv: 0,
+          role: 'teacher',
+          tfa: false,
+          authn: false,
+          pinnedDomains: [],
+          canBrowseProblemBank: true,
+        },
+        domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+        urls: { contestDetail: '/contest/__TID__', userDetail: '/user/__UID__' },
+        udict: {},
+        page: {
+          templateName: 'team_batch_manage.html',
+          data: {
+            workspaceKind: 'batch',
+            workspaceUrl: '/teams/b1/manage',
+            batch: { batchId: 'b1', title: '春招批次', description: '', status: 'open', revision: 1 },
+            tdoc: { docId: 'b1', title: '春招批次' },
+            capabilities: {
+              canManage: true,
+              canCreate: true,
+              canJoin: true,
+              canLeave: true,
+              canEditOwn: true,
+              canInvite: true,
+              started: false,
+              canEmergencyEdit: false,
+            },
+            ownTeam: {
+              teamId: 't1',
+              name: '第一队',
+              description: '',
+              captainUid: 1,
+              memberUids: [1, 2],
+              managementMode: 'admin',
+              revision: 1,
+              active: true,
+              unrank: false,
+            },
+            teams: [
+              {
+                teamId: 't2',
+                name: '第二队',
+                description: '',
+                captainUid: 3,
+                memberUids: [3],
+                managementMode: 'admin',
+                revision: 1,
+                active: true,
+                unrank: false,
+              },
+            ],
+            users: {
+              1: { _id: 1, uname: 'teacher', displayName: '张老师' },
+              2: { _id: 2, uname: 'stu2', displayName: '李四' },
+              3: { _id: 3, uname: 'stu3', displayName: '王五' },
+            },
+            pendingInvites: [],
+            teamSearch: '',
+            teamPage: 1,
+            teamPageCount: 1,
+          },
+        },
+      } as unknown as KryptonBootstrap;
+
+      render(
+        createElement(
+          BootstrapProvider,
+          { bootstrap: bs },
+          createElement(ContestTeamsPage),
+        ),
+      );
+
+      expect(screen.queryByRole('button', { name: /打星|恢复正式/ })).toBeNull();
+    } finally {
+      cleanup();
+    }
   });
 });

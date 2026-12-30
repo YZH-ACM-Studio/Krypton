@@ -70,6 +70,7 @@ export interface VigilStudentDetailControlContext {
   contestDomainId?: string | null;
   contestTitle?: string | null;
   canManageExamAnswers: boolean;
+  examControlSupported?: boolean;
   canAdjustClientPerformance?: boolean;
   canApproveOpenException?: boolean;
   loadError?: string | null;
@@ -463,6 +464,7 @@ export function StudentDetailSheet({
                         machineId: student.machineId,
                       }}
                       canManageExamAnswers={examControlContext.canManageExamAnswers}
+                      examControlSupported={examControlContext.examControlSupported}
                       expectedSessionId={lockedTarget?.examSessionId ?? student.examSessionId}
                       sessionChanged={sameMachineSessionChanged}
                       externalControlVersion={student.controlVersion ?? null}

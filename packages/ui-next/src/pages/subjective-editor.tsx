@@ -2,7 +2,7 @@ import { Archive, ArrowLeft, Save } from 'lucide-react';
 import { useRef, useState, type ReactNode } from 'react';
 import { PROBLEM_KIND_TO_SLUG } from '@hydrooj/common';
 import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
-import { MarkdownEditor } from '@/components/markdown-renderer';
+import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { type ProblemDataWriteGuardState, problemSaveError, useProblemStatementGuard } from '@/components/problem-data-write-guard';
 import {
   StructuredProblemMetadataPanel,
@@ -38,6 +38,10 @@ interface SubjectiveEditorPageData {
   canUseCustomPid?: boolean;
   problemAuthoringCapabilities?: {
     canArchive?: boolean;
+    canEditContent?: boolean;
+    canEditDraftMetadata?: boolean;
+    canEditTags?: boolean;
+    canPublish?: boolean;
     canManageCollaborators?: boolean;
     canManageContributions?: boolean;
   };
@@ -49,9 +53,16 @@ export function SubjectiveProblemEditorPage() {
   const pdoc = data.pdoc || {};
   const isCreate = String(data.page_name || '').startsWith('problem_create_');
   const locked = !!pdoc.structureLockedAt;
-  const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
-  const canManageCollaborators = !isCreate && data.problemAuthoringCapabilities?.canManageCollaborators === true;
-  const canManageContributions = !isCreate && data.problemAuthoringCapabilities?.canManageContributions === true;
+  const capabilities = data.problemAuthoringCapabilities;
+  const canEditContent = isCreate || capabilities?.canEditContent !== false;
+  const canEditDraftMetadata = isCreate || (capabilities ? capabilities.canEditDraftMetadata === true : true);
+  const canEditTags = isCreate || (capabilities ? capabilities.canEditTags === true : true);
+  const canPublish = !isCreate && (capabilities ? capabilities.canPublish === true : true);
+  const metadataOnlyMode = !isCreate && !canEditContent && (canEditDraftMetadata || canEditTags);
+  const canSave = canEditContent || metadataOnlyMode;
+  const canArchive = !isCreate && capabilities?.canArchive === true && !pdoc.archivedAt;
+  const canManageCollaborators = !isCreate && capabilities?.canManageCollaborators === true;
+  const canManageContributions = !isCreate && capabilities?.canManageContributions === true;
   const pid = String(pdoc.pid || pdoc.docId || '');
   const [instructions, setInstructions] = useState(String(data.structuredConfig?.main?.gradingInstructions || ''));
   const [saving, setSaving] = useState(false);
@@ -65,7 +76,43 @@ export function SubjectiveProblemEditorPage() {
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!canSave) {
+      setError('当前协作权限不可保存此题。');
+      return;
+    }
     const form = event.currentTarget;
+    if (metadataOnlyMode) {
+      const formData = new FormData();
+      formData.set('metadataOnly', 'true');
+      const rawForm = new FormData(form);
+      if (canEditDraftMetadata) {
+        const submittedTitle = rawForm.get('title');
+        if (submittedTitle !== null) formData.set('title', String(submittedTitle));
+        const submittedDifficulty = rawForm.get('difficulty');
+        if (submittedDifficulty !== null) formData.set('difficulty', String(submittedDifficulty));
+      }
+      if (canEditTags) {
+        for (const value of rawForm.getAll('knowledgeNodeIds')) {
+          formData.append('knowledgeNodeIds', String(value));
+        }
+      }
+      if (canPublish) {
+        const submittedHidden = rawForm.get('hidden');
+        if (submittedHidden !== null) formData.set('hidden', String(submittedHidden));
+      }
+      setSaving(true);
+      setError('');
+      try {
+        const { destination } = await saveProblemForm(form, formData, PROBLEM_KIND_TO_SLUG.subjective);
+        dirtyState.markClean();
+        navigationGuard.allowNavigation();
+        window.location.assign(destination);
+      } catch (caught) {
+        setError(problemSaveError(caught));
+        setSaving(false);
+      }
+      return;
+    }
     const submittedSnapshot = dirtyState.snapshot();
     if (submittedSnapshot === null) {
       setError('无法读取当前表单，未发送保存请求。');
@@ -119,10 +166,12 @@ export function SubjectiveProblemEditorPage() {
                 <ArrowLeft />
               </a>
             </Button>
-            <Button type="submit" form="subjective-form" variant="primary" disabled={saving}>
-              <Save />
-              {saving ? '保存中…' : '保存'}
-            </Button>
+            {canSave ? (
+              <Button type="submit" form="subjective-form" variant="primary" disabled={saving}>
+                <Save />
+                {saving ? '保存中…' : '保存'}
+              </Button>
+            ) : null}
           </>
         )}
       />
@@ -153,20 +202,26 @@ export function SubjectiveProblemEditorPage() {
         <input type="hidden" name="structuredConfig" value={JSON.stringify({ main: { gradingInstructions: instructions } })} />
         {!isCreate ? <input type="hidden" name="expectedStructureRevision" value={pdoc.structureRevision ?? 0} /> : null}
 
-        <div className="min-w-0 space-y-6">
+        <fieldset disabled={metadataOnlyMode || !canEditContent} className="min-w-0 space-y-6">
           <section className="space-y-3">
             <div>
               <h2 className="text-sm font-semibold">题面</h2>
               <p className="text-xs text-fg-subtle">学生作答内容原样保存，提交后进入人工待评。</p>
             </div>
-            <MarkdownEditor
-              name="content"
-              value={pdoc.content || ''}
-              minHeight={320}
-              antiAiPath={isCreate ? undefined : 'content'}
-              antiAiMarkers={antiAiMarkers}
-              onAntiAiMarkersChange={isCreate ? undefined : setAntiAiMarkers}
-            />
+            {metadataOnlyMode || !canEditContent ? (
+              <div className="rounded-lg border border-line bg-surface-sunken p-4">
+                <MarkdownView content={pdoc.content || ''} className="max-w-prose" />
+              </div>
+            ) : (
+              <MarkdownEditor
+                name="content"
+                value={pdoc.content || ''}
+                minHeight={320}
+                antiAiPath={isCreate ? undefined : 'content'}
+                antiAiMarkers={antiAiMarkers}
+                onAntiAiMarkersChange={isCreate ? undefined : setAntiAiMarkers}
+              />
+            )}
           </section>
           <fieldset disabled={locked} className={cn('space-y-2 border-t border-line pt-5', locked && 'disabled:opacity-45')}>
             <h2 className="text-sm font-semibold">阅卷说明</h2>
@@ -177,7 +232,7 @@ export function SubjectiveProblemEditorPage() {
               placeholder="仅阅卷教师可见，例如评分要点、扣分规则。"
             />
           </fieldset>
-        </div>
+        </fieldset>
 
         <StructuredProblemMetadataPanel
           pdoc={pdoc}
@@ -186,6 +241,9 @@ export function SubjectiveProblemEditorPage() {
           knowledgeMaps={data.knowledgeMaps || []}
           mindmapOptions={data.knowledgeMindmapOptions || []}
           canUseCustomPid={data.canUseCustomPid === true}
+          canEditMetadata={canEditContent || canEditDraftMetadata}
+          canEditTags={canEditContent || canEditTags}
+          canPublish={canPublish}
           formDirty={dirtyState.dirty}
           onMetadataChange={dirtyState.recompute}
         />

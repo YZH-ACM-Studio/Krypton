@@ -11,7 +11,7 @@ import {
 import {
     parseRecoveryRequest, revisionOf, type RecoveryProblem, type RecoveryScope,
 } from '../lib/exam-recovery-contract';
-import { parseProblemConfigObject } from '../lib/problem-config';
+import { parsePracticeConfigObject } from '../lib/problem-config';
 import { parseRoundTid } from '../lib/set-answer-request';
 import { participantKey, withSetParticipantBoundary, withVigilIdentity } from '../lib/set-participant-boundary';
 import { assertSetAudience, assertSetParticipation } from '../lib/set-participation-access';
@@ -186,7 +186,7 @@ export async function withRecoveryScope<T>(
             if (ids.some((pid) => !allowed.has(pid))) refuse('pid');
             const problems = new Map<number, RecoveryProblem>();
             const projection: (keyof ProblemDoc)[] = ['docId', 'problemKind', 'structureRevision'];
-            if (selected) projection.push('config');
+            if (selected) projection.push('config', 'reference');
             for await (const doc of ProblemModel.getMulti(domainId, { docId: { $in: ids } }, projection).batchSize(48)) {
                 if (issued.lockedKinds?.size) {
                     const kind = effectiveProblemKind(doc);
@@ -197,7 +197,11 @@ export async function withRecoveryScope<T>(
                         continue;
                     }
                 }
-                const config: unknown = selected ? parseProblemConfigObject(doc) : null;
+                let configSource: { config?: unknown } | null = doc;
+                if (selected && doc.reference) {
+                    configSource = await ProblemModel.get(doc.reference.domainId, doc.reference.pid, ['config'], true);
+                }
+                const config: unknown = selected ? parsePracticeConfigObject(configSource) : null;
                 if (selected && !config) refuse('config');
                 problems.set(doc.docId, {
                     problemKind: doc.problemKind, config,

@@ -704,6 +704,7 @@ describe('setPractice record detail projection and WebSocket 4003 revocation (#7
     let problemDoc: any;
     let refProblemDocs: Record<string, any>;
     let practiceRevoked: Error | null;
+    let practiceStatusResolver: ((rdoc: any) => Promise<any>) | null = null;
     let recordModule: typeof import('../src/handler/record');
 
     function loadRecordModule() {
@@ -822,8 +823,9 @@ describe('setPractice record detail projection and WebSocket 4003 revocation (#7
                 filename: subPath,
                 loaded: true,
                 exports: {
-                    async recordPracticeResult() {
+                    async recordPracticeResult(_handler: unknown, rdoc: any) {
                         if (practiceRevoked) throw practiceRevoked;
+                        if (practiceStatusResolver) return practiceStatusResolver(rdoc);
                         return {
                             done: true,
                             status: STATUS.STATUS_ACCEPTED,
@@ -958,6 +960,44 @@ describe('setPractice record detail projection and WebSocket 4003 revocation (#7
             practiceRevoked = err;
             await liveSocket.onRecordChange(recordDoc);
             expect(liveSocket.closed).to.deep.equal([{ code: 4003, reason: 'Practice record access revoked' }]);
+        }
+        clearTimeout(liveSocket.disconnectTimeout);
+    });
+
+    it('drops stale out-of-order practice updates and arms terminal 4001 disconnectTimeout (#49:T04C-5)', async () => {
+        const liveSocket = new (recordModule.RecordDetailConnectionHandler as any)();
+        recordDoc = { ...recordDoc, status: STATUS.STATUS_WAITING, judgeAt: null };
+        practiceStatusResolver = async (doc: any) => {
+            if (doc.status === STATUS.STATUS_JUDGING) {
+                await new Promise((r) => setTimeout(r, 35));
+            } else {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            return {
+                done: doc.status === STATUS.STATUS_ACCEPTED,
+                status: doc.status,
+                score: doc.status === STATUS.STATUS_ACCEPTED ? 50 : 0,
+                cases: [{ id: 1, subtaskId: 1, status: doc.status, score: doc.status === STATUS.STATUS_ACCEPTED ? 50 : 0 }],
+            };
+        };
+        try {
+            await liveSocket.prepare('d', rid);
+            clearTimeout(liveSocket.disconnectTimeout);
+            liveSocket.disconnectTimeout = null;
+            liveSocket.sendCalls.length = 0;
+
+            await Promise.all([
+                liveSocket.onRecordChange({ ...recordDoc, status: STATUS.STATUS_JUDGING, judgeAt: null }),
+                liveSocket.onRecordChange({ ...recordDoc, status: STATUS.STATUS_ACCEPTED, judgeAt: new Date() }),
+            ]);
+
+            expect(liveSocket.sendCalls.length).to.be.greaterThan(0);
+            const lastPayload = liveSocket.sendCalls.at(-1);
+            expect(lastPayload.rdoc.status).to.equal(STATUS.STATUS_ACCEPTED);
+            expect(liveSocket.disconnectTimeout).to.not.equal(null);
+        } finally {
+            practiceStatusResolver = null;
+            clearTimeout(liveSocket.disconnectTimeout);
         }
     });
 

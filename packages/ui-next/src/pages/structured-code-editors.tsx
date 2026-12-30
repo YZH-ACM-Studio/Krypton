@@ -2,7 +2,7 @@ import { buildClientStructuredCodeSurface, type ClientStructuredCodeSegment } fr
 import { Archive, ArrowLeft, ArrowRight, CheckCircle2, Copy, Eye, EyeOff, FileCode2, FlaskConical, PencilLine, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
-import { MarkdownEditor } from '@/components/markdown-renderer';
+import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import {
   prepareProblemDataWrite,
   problemSaveError,
@@ -109,6 +109,9 @@ interface StructuredEditorPageData {
     canDelete?: boolean;
     canEditContent?: boolean;
     canEditData?: boolean;
+    canEditDraftMetadata?: boolean;
+    canEditTags?: boolean;
+    canPublish?: boolean;
     canViewData?: boolean;
     canManageCollaborators?: boolean;
     canManageContributions?: boolean;
@@ -342,8 +345,16 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   });
   const requiresPublicMindmapNode = !isCreate && (metadataState.hidden === false || metadataState.inSchoolBank === true);
   const capabilities = data.problemAuthoringCapabilities;
-  const dataOnlyMode =
-    !isCreate && compileMode && capabilities?.canEditData === true && capabilities?.canEditContent === false;
+  const canEditContent = isCreate || capabilities?.canEditContent !== false;
+  const canEditData = isCreate || capabilities?.canEditData === true;
+  const canEditDraftMetadata = isCreate || (capabilities ? capabilities.canEditDraftMetadata === true : true);
+  const canEditTags = isCreate || (capabilities ? capabilities.canEditTags === true : true);
+  const canPublish = !isCreate && (capabilities ? capabilities.canPublish === true : true);
+  const canSaveData = !isCreate && compileMode && !canEditContent && capabilities?.canEditData === true;
+  const canEditMetadataOrTags = !isCreate && (canEditDraftMetadata || canEditTags);
+  const canSaveMetadata = !isCreate && !canEditContent && canEditMetadataOrTags;
+  const dataOnlyMode = canSaveData && !canSaveMetadata;
+  const canSave = canEditContent || canSaveData || canSaveMetadata;
   const [completionIssues, setCompletionIssues] = useState<StructuredCodeCompletionIssue[]>([]);
   const [activeStage, setActiveStage] = useState<StructuredAuthorStage>(() => (dataOnlyMode ? 'testdata' : 'metadata'));
   const [casesSavedNotice, setCasesSavedNotice] = useState('');
@@ -478,7 +489,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
     setActiveStage(stage);
     // scrollIntoView walks every scrollable ancestor and pushes the shell toolbar off screen.
     requestAnimationFrame(() => {
-      stagePanelRef.current?.scrollTo({ top: 0 });
+      stagePanelRef.current?.scrollTo?.({ top: 0 });
     });
   };
 
@@ -574,7 +585,15 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (saveDisabled || cloning || deleting) return;
-    if (dataOnlyMode) {
+    if (!canSave) {
+      setError('当前协作权限不可保存此题。');
+      return;
+    }
+    const form = event.currentTarget;
+    const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+    const saveCasesRequested =
+      canSaveData && (submitter?.value === 'save-cases' || !canSaveMetadata || activeStage === 'testdata');
+    if (saveCasesRequested) {
       if (locked) {
         setError('该题已有提交，测试点映射已锁定。');
         return;
@@ -616,8 +635,39 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       }
       return;
     }
-    const form = event.currentTarget;
-    const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
+    if (!canEditContent && canSaveMetadata) {
+      setSaving(true);
+      setError('');
+      try {
+        const formData = new FormData();
+        formData.set('metadataOnly', 'true');
+        const rawForm = new FormData(form);
+        if (canEditDraftMetadata) {
+          const submittedTitle = rawForm.get('title');
+          if (submittedTitle !== null) formData.set('title', String(submittedTitle));
+          const submittedDifficulty = rawForm.get('difficulty');
+          if (submittedDifficulty !== null) formData.set('difficulty', String(submittedDifficulty));
+        }
+        if (canEditTags) {
+          for (const value of rawForm.getAll('knowledgeNodeIds')) {
+            formData.append('knowledgeNodeIds', String(value));
+          }
+        }
+        if (canPublish) {
+          const submittedHidden = rawForm.get('hidden');
+          if (submittedHidden !== null) formData.set('hidden', String(submittedHidden));
+        }
+        const { destination } = await saveProblemForm(form, formData, kind);
+        dirtyState.markClean();
+        navigationGuard.allowNavigation();
+        window.location.assign(destination);
+      } catch (caught) {
+        setError(problemSaveError(caught));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     const completing = submitter?.value === 'complete';
     const requiresCompleteConfiguration = !draftCreation && (completing || !codeEvaluationDraft);
     if (requiresCompleteConfiguration) {
@@ -810,7 +860,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         </p>
       ) : null}
       {statementGuard.notice}
-      {codeEvaluationDraft ? (
+      {codeEvaluationDraft && canEditContent ? (
         <p className="border-y border-info-line bg-info-soft px-3 py-3 text-sm text-info-fg">
           草稿仅供编辑。可随时保存，配置齐全后点「完成配置」即可。
         </p>
@@ -818,6 +868,14 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
       {dataOnlyMode ? (
         <p className="border-y border-info-line bg-info-soft px-3 py-3 text-sm text-info-fg">
           当前为测试数据协作权限：可上传测试数据并保存测试点映射，题面与模板保持只读。
+        </p>
+      ) : !canEditContent && canSaveData && canSaveMetadata ? (
+        <p className="border-y border-info-line bg-info-soft px-3 py-3 text-sm text-info-fg">
+          当前为数据与元数据协作权限：可在基础信息页保存标题、难度与标签，在测试数据页保存测试点映射，题面与模板保持只读。
+        </p>
+      ) : !canSave ? (
+        <p className="border-y border-line bg-surface-sunken px-3 py-3 text-sm text-fg-muted">
+          当前协作权限仅支持只读查看题目配置。
         </p>
       ) : null}
       {casesSavedNotice ? (
@@ -879,6 +937,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
 
         <div ref={stagePanelRef} data-testid="structured-author-stage-panel" className="flex min-h-0 min-w-0 flex-1 flex-col">
           <section hidden={activeStage !== 'metadata'} data-stage="metadata" className="space-y-5">
+            <fieldset disabled={!canEditContent && !canEditMetadataOrTags} className="space-y-5">
             <div>
               <h2 className="text-lg font-semibold">题面与基础信息</h2>
               <p className="mt-1 text-sm text-fg-muted">先确定题型、标题与知识归属，再编写题面；所有输入都留在当前阶段。</p>
@@ -929,6 +988,9 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                 canToggleSchoolBank={data.canToggleSchoolBank === true}
                 inSchoolBank={data.inSchoolBank === true || Boolean(pdoc.schoolBank)}
                 hasPublishedPublicNode={data.hasPublishedPublicNode === true}
+                canEditMetadata={canEditContent || canEditDraftMetadata}
+                canEditTags={canEditContent || canEditTags}
+                canPublish={canPublish}
                 formDirty={dirtyState.dirty}
                 onMetadataChange={dirtyState.recompute}
                 onMetadataStateChange={setMetadataState}
@@ -938,22 +1000,30 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
               {!draftCreation ? (
                 <section className="min-w-0 space-y-2">
                   <h3 className="text-sm font-semibold">题面</h3>
-                  <MarkdownEditor
-                    name="content"
-                    value={pdoc.content || ''}
-                    minHeight={500}
-                    antiAiPath="content"
-                    antiAiMarkers={antiAiMarkers}
-                    onAntiAiMarkersChange={setAntiAiMarkers}
-                  />
+                  {!canEditContent ? (
+                    <div className="rounded-lg border border-line bg-surface-sunken p-4">
+                      <MarkdownView content={pdoc.content || ''} className="max-w-prose" />
+                    </div>
+                  ) : (
+                    <MarkdownEditor
+                      name="content"
+                      value={pdoc.content || ''}
+                      minHeight={500}
+                      antiAiPath="content"
+                      antiAiMarkers={antiAiMarkers}
+                      onAntiAiMarkersChange={setAntiAiMarkers}
+                    />
+                  )}
                 </section>
               ) : null}
             </div>
+            </fieldset>
           </section>
 
           {!draftCreation ? (
             <>
               <section hidden={activeStage !== 'template'} data-stage="template" className="flex min-h-0 flex-1 flex-col gap-5">
+                <fieldset disabled={!canEditContent} className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
                 <fieldset disabled={locked} className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
                   <div className="shrink-0">
                     <h2 className="text-lg font-semibold">{compileMode ? '语言、模板与作答区' : '模板与填空区'}</h2>
@@ -981,23 +1051,43 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                     />
                     {compileMode && !isCreate ? <p className="text-xs text-fg-subtle">评测语言创建后不可修改。</p> : null}
                   </div>
-                  <StructuredRegionAuthorEditor
-                    lang={lang}
-                    source={source}
-                    ranges={[
-                      ...publicRanges.map((range) => ({ ...range, state: 'public' as const })),
-                      ...regions.map((region) => ({
-                        key: region.key,
-                        startLine: region.startLine,
-                        endLine: region.endLine,
-                        state: 'answer' as const,
-                        invalid: region.invalid,
-                      })),
-                    ]}
-                    onSourceChange={updateSource}
-                    onSelectionChange={setSelection}
-                    readOnly={locked}
-                  />
+                  {!canEditContent ? (
+                    <StructuredRegionAuthorEditor
+                      lang={lang}
+                      source={source}
+                      ranges={[
+                        ...publicRanges.map((range) => ({ ...range, state: 'public' as const })),
+                        ...regions.map((region) => ({
+                          key: region.key,
+                          startLine: region.startLine,
+                          endLine: region.endLine,
+                          state: 'answer' as const,
+                          invalid: region.invalid,
+                        })),
+                      ]}
+                      onSourceChange={updateSource}
+                      onSelectionChange={setSelection}
+                      readOnly
+                    />
+                  ) : (
+                    <StructuredRegionAuthorEditor
+                      lang={lang}
+                      source={source}
+                      ranges={[
+                        ...publicRanges.map((range) => ({ ...range, state: 'public' as const })),
+                        ...regions.map((region) => ({
+                          key: region.key,
+                          startLine: region.startLine,
+                          endLine: region.endLine,
+                          state: 'answer' as const,
+                          invalid: region.invalid,
+                        })),
+                      ]}
+                      onSourceChange={updateSource}
+                      onSelectionChange={setSelection}
+                      readOnly={locked}
+                    />
+                  )}
                   <div className="shrink-0 space-y-2 rounded-lg border border-line bg-surface-sunken p-3">
                     <div className="text-xs text-fg-subtle">
                       {selection ? (
@@ -1123,10 +1213,12 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                   </details>
                   </div>
                 </fieldset>
+                </fieldset>
               </section>
 
               {compileMode ? (
                 <section hidden={activeStage !== 'testdata'} data-stage="testdata" className="space-y-5">
+                  <fieldset disabled={!canEditContent && !canEditData} className="space-y-5">
                   <fieldset disabled={locked} className="space-y-5">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
@@ -1180,6 +1272,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                       <a href={domainPath(`/p/${encodeURIComponent(pid)}/files?section=testdata`)}>打开完整文件管理</a>
                     </Button>
                   </fieldset>
+                  </fieldset>
                 </section>
               ) : null}
 
@@ -1216,7 +1309,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
                   </div>
                 )}
 
-                {compileMode && !isCreate && !codeEvaluationDraft && cloneLangOptions.length ? (
+                {compileMode && !isCreate && !codeEvaluationDraft && canEditContent && cloneLangOptions.length ? (
                   <section className="w-full space-y-2 rounded-lg border border-line p-4">
                     <h3 className="text-sm font-semibold">克隆为其他语言</h3>
                     <SimpleSelect
@@ -1311,14 +1404,47 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
           上一步
         </Button>
         {uploading ? <span role="status" className="text-sm text-fg-muted">正在上传测试文件…</span> : null}
-        {codeEvaluationDraft && !locked && !draftCreation ? (
+        {canSaveData ? (
+          <Button
+            type="submit"
+            form="structured-code-form"
+            value="save-cases"
+            variant={dataOnlyMode || activeStage === 'testdata' ? 'primary' : 'secondary'}
+            disabled={saveDisabled}
+            className="w-full sm:w-auto"
+          >
+            <Save className="size-4" />
+            {saving ? '保存中…' : '保存测试点映射'}
+          </Button>
+        ) : null}
+        {canEditContent && codeEvaluationDraft && !locked && !draftCreation ? (
           <Button type="submit" form="structured-code-form" value="save" variant="secondary" disabled={saveDisabled} className="w-full sm:w-auto">
             <Save className="size-4" />
             {saving && saveAction === 'save' ? '保存中…' : '保存草稿'}
           </Button>
         ) : null}
-        {!isCreate && !codeEvaluationDraft && activeStageIndex < stages.length - 1 ? (
-          <Button type="submit" form="structured-code-form" value="save" variant="secondary" disabled={saveDisabled} className="w-full sm:w-auto">
+        {canEditContent && !isCreate && !codeEvaluationDraft && activeStageIndex < stages.length - 1 ? (
+          <Button
+            type="submit"
+            form="structured-code-form"
+            value="save"
+            variant="secondary"
+            disabled={saveDisabled}
+            className="w-full sm:w-auto"
+          >
+            <Save className="size-4" />
+            {saving ? '保存中…' : '保存'}
+          </Button>
+        ) : null}
+        {!canEditContent && canSaveMetadata && (!canSaveData || activeStage !== 'testdata') ? (
+          <Button
+            type="submit"
+            form="structured-code-form"
+            value="save-metadata"
+            variant="primary"
+            disabled={saveDisabled}
+            className="w-full sm:w-auto"
+          >
             <Save className="size-4" />
             {saving ? '保存中…' : '保存'}
           </Button>
@@ -1326,7 +1452,7 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
         {activeStageIndex < stages.length - 1 ? (
           <Button
             type="button"
-            variant="primary"
+            variant={!canEditContent && canSaveMetadata ? 'secondary' : 'primary'}
             className="w-full sm:w-auto"
             onClick={(event) => {
               event.preventDefault();
@@ -1336,22 +1462,22 @@ function StructuredCodeEditor({ kind }: { kind: 'program_fill' | 'function' }) {
             下一步
             <ArrowRight className="size-4" />
           </Button>
-        ) : draftCreation ? (
+        ) : !canSave ? null : draftCreation ? (
           <Button type="submit" form="structured-code-form" value="save" variant="primary" disabled={saveDisabled} className="w-full sm:w-auto">
             <Save className="size-4" />
             {saving ? '创建中…' : '创建草稿'}
           </Button>
-        ) : codeEvaluationDraft && !locked ? (
+        ) : codeEvaluationDraft && canEditContent && !locked ? (
           <Button type="submit" form="structured-code-form" value="complete" variant="primary" disabled={saveDisabled} className="w-full sm:w-auto">
             <CheckCircle2 className="size-4" />
             {saving && saveAction === 'complete' ? '校验中…' : '完成配置'}
           </Button>
-        ) : (
+        ) : canEditContent ? (
           <Button type="submit" form="structured-code-form" value="save" variant="primary" disabled={saveDisabled} className="w-full sm:w-auto">
             <Save className="size-4" />
             {saving ? '保存中…' : '保存'}
           </Button>
-        )}
+        ) : null}
       </footer>
     </Workspace>
   );

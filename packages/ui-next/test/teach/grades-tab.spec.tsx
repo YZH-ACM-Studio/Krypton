@@ -942,4 +942,94 @@ describe('teach grades tab', () => {
     expect(footerText()).toContain('3 人');
     expect(footerText()).toContain('赛时成绩/补题成绩');
   });
+
+  it('skips /rapid-passes when canViewRoster is false, disables RapidPassControls when !canEditContent, and defaults to grading when canGrade && !canViewGrades (T05-C-02)', async () => {
+    const user = userEvent.setup();
+    const baseExam = examPayload();
+
+    // 1. view_grades without view_roster -> anonymous accounts /participants, zero /rapid-passes fetches, scoreboard still renders
+    const mock1 = installFetch((url) => {
+      if (url.pathname === `/teach/exam/${EXAM_ID}/participants`) {
+        return jsonResponse({
+          participants: [
+            participant({
+              uid: 10,
+              uname: 'chen',
+              studentId: '',
+              realName: '',
+              groupIds: [],
+              problems: { 202: { submits: 1, late: false } },
+            }),
+            participant({
+              uid: 11,
+              uname: 'wang',
+              studentId: '',
+              realName: '',
+              groupIds: [],
+              problems: { 202: { submits: 2, late: false } },
+            }),
+          ],
+          groups: [],
+        });
+      }
+      if (url.pathname === `/contest/${EXAM_ID}/scoreboard`) return jsonResponse(examBoard());
+      return hydroError('404', 404);
+    });
+    const first = renderGrades({
+      ...baseExam,
+      capabilities: {
+        ...baseExam.capabilities,
+        canViewGrades: true,
+        canViewRoster: false,
+        canEditContent: false,
+        canGrade: false,
+      },
+    });
+    expect(await screen.findByRole('cell', { name: /chen/ })).toBeInTheDocument();
+    expect(paths(mock1).some((p) => p.endsWith('/rapid-passes'))).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+    first.unmount();
+
+    // 2. view_grades + view_roster + !canEditContent -> RapidPassControls renders disabled switch/inputs
+    const mock2 = installFetch((url) => {
+      if (url.pathname === `/teach/exam/${EXAM_ID}/participants`) return jsonResponse(examParticipants());
+      if (url.pathname === `/contest/${EXAM_ID}/scoreboard`) return jsonResponse(examBoard());
+      return hydroError('404', 404);
+    });
+    const second = renderGrades({
+      ...baseExam,
+      capabilities: {
+        ...baseExam.capabilities,
+        canViewGrades: true,
+        canViewRoster: true,
+        canEditContent: false,
+        canGrade: false,
+      },
+    });
+    expect(await screen.findByText('作答速度提示')).toBeInTheDocument();
+    expect(screen.getByRole('switch', { name: '在成绩行提示' })).toBeDisabled();
+    expect(paths(mock2).some((p) => p.endsWith('/rapid-passes'))).toBe(true);
+    second.unmount();
+
+    // 3. canGrade && !canViewGrades -> defaults directly to grading without loading /participants or /scoreboard
+    const mock3 = installFetch((url) => {
+      if (url.pathname === `/manage/grading/${EXAM_ID}`) {
+        return jsonResponse({ problems: [], candidates: [] });
+      }
+      return hydroError('unexpected grades fetch', 403);
+    });
+    renderGrades({
+      ...baseExam,
+      capabilities: {
+        ...baseExam.capabilities,
+        canGrade: true,
+        canViewGrades: false,
+        canViewRoster: false,
+        canEditContent: false,
+      },
+    });
+    expect(screen.queryByRole('tab', { name: '成绩' })).toBeNull();
+    expect(paths(mock3).some((p) => p.includes('/participants') || p.includes('/scoreboard'))).toBe(false);
+    void user;
+  });
 });

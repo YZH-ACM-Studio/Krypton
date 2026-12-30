@@ -133,6 +133,9 @@ export interface ProblemSelfCheckPayload {
 export interface ProblemSelfCheckCapabilities {
   canEditContent: boolean;
   canEditTags: boolean;
+  canEditMetadataTags: boolean;
+  canEditDraftMetadata: boolean;
+  canViewData: boolean;
   canEditData: boolean;
   canSubmitProblem: boolean;
   canManageCollaborators: boolean;
@@ -486,6 +489,9 @@ export function parseSelfCheckCapabilities(raw: unknown): ProblemSelfCheckCapabi
   return {
     canEditContent: rec.canEditContent === true,
     canEditTags: rec.canEditTags === true,
+    canEditMetadataTags: rec.canEditMetadataTags === true,
+    canEditDraftMetadata: rec.canEditDraftMetadata === true,
+    canViewData: rec.canViewData === true,
     canEditData: rec.canEditData === true,
     canSubmitProblem: rec.canSubmitProblem === true,
     canManageCollaborators: rec.canManageCollaborators === true,

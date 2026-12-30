@@ -2,7 +2,7 @@ import { Archive, ArrowLeft, CheckCircle2, CircleDot, ListChecks, Plus, Save, Te
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { BASIC_OBJECTIVE_KIND, type BasicObjectiveKind } from '@hydrooj/common';
 import { ProblemUnifiedCollabPanel } from '@/components/collab/unified-collab-panel';
-import { MarkdownEditor } from '@/components/markdown-renderer';
+import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { type ProblemDataWriteGuardState, problemSaveError, useProblemStatementGuard } from '@/components/problem-data-write-guard';
 import {
   StructuredProblemMetadataPanel,
@@ -49,6 +49,10 @@ interface ObjectiveEditorPageData {
   structuredConfig?: { main?: StoredObjectiveMain };
   problemAuthoringCapabilities?: {
     canArchive?: boolean;
+    canEditContent?: boolean;
+    canEditDraftMetadata?: boolean;
+    canEditTags?: boolean;
+    canPublish?: boolean;
     canManageCollaborators?: boolean;
     canManageContributions?: boolean;
   };
@@ -97,9 +101,16 @@ function ObjectiveEditorShell({
   const persistedAntiAiMarkers = readAntiAiMarkerDrafts(pdoc.antiAiMarkers);
   const [antiAiMarkers, setAntiAiMarkers] = useState<AntiAiMarkerDraft[]>(() => persistedAntiAiMarkers);
   const locked = !!pdoc.structureLockedAt;
-  const canArchive = !isCreate && data.problemAuthoringCapabilities?.canArchive === true && !pdoc.archivedAt;
-  const canManageCollaborators = !isCreate && data.problemAuthoringCapabilities?.canManageCollaborators === true;
-  const canManageContributions = !isCreate && data.problemAuthoringCapabilities?.canManageContributions === true;
+  const capabilities = data.problemAuthoringCapabilities;
+  const canEditContent = isCreate || capabilities?.canEditContent !== false;
+  const canEditDraftMetadata = isCreate || (capabilities ? capabilities.canEditDraftMetadata === true : true);
+  const canEditTags = isCreate || (capabilities ? capabilities.canEditTags === true : true);
+  const canPublish = !isCreate && (capabilities ? capabilities.canPublish === true : true);
+  const metadataOnlyMode = !isCreate && !canEditContent && (canEditDraftMetadata || canEditTags);
+  const canSave = canEditContent || metadataOnlyMode;
+  const canArchive = !isCreate && capabilities?.canArchive === true && !pdoc.archivedAt;
+  const canManageCollaborators = !isCreate && capabilities?.canManageCollaborators === true;
+  const canManageContributions = !isCreate && capabilities?.canManageContributions === true;
   const configKey = JSON.stringify({ config, antiAiMarkers });
   const dirtyState = useFormDirtyState(formRef, configKey);
   const navigationGuard = useUnsavedChangesGuard(dirtyState.dirty || saving);
@@ -108,11 +119,46 @@ function ObjectiveEditorShell({
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError('');
+    if (!canSave) {
+      setError('当前协作权限不可保存此题。');
+      return;
+    }
+    const form = event.currentTarget;
+    if (metadataOnlyMode) {
+      const formData = new FormData();
+      formData.set('metadataOnly', 'true');
+      const rawForm = new FormData(form);
+      if (canEditDraftMetadata) {
+        const submittedTitle = rawForm.get('title');
+        if (submittedTitle !== null) formData.set('title', String(submittedTitle));
+        const submittedDifficulty = rawForm.get('difficulty');
+        if (submittedDifficulty !== null) formData.set('difficulty', String(submittedDifficulty));
+      }
+      if (canEditTags) {
+        for (const value of rawForm.getAll('knowledgeNodeIds')) {
+          formData.append('knowledgeNodeIds', String(value));
+        }
+      }
+      if (canPublish) {
+        const submittedHidden = rawForm.get('hidden');
+        if (submittedHidden !== null) formData.set('hidden', String(submittedHidden));
+      }
+      setSaving(true);
+      try {
+        const { destination } = await saveProblemForm(form, formData, kind);
+        dirtyState.markClean();
+        navigationGuard.allowNavigation();
+        window.location.assign(destination);
+      } catch (caught) {
+        setError(problemSaveError(caught));
+        setSaving(false);
+      }
+      return;
+    }
     if (!locked && validationError) {
       setError(validationError);
       return;
     }
-    const form = event.currentTarget;
     const submittedSnapshot = dirtyState.snapshot();
     if (submittedSnapshot === null) {
       setError('无法读取当前表单，未发送保存请求。');
@@ -170,10 +216,12 @@ function ObjectiveEditorShell({
                 <ArrowLeft />
               </a>
             </Button>
-            <Button type="submit" form="basic-objective-form" variant="primary" disabled={saving}>
-              <Save />
-              {saving ? '保存中…' : '保存'}
-            </Button>
+            {canSave ? (
+              <Button type="submit" form="basic-objective-form" variant="primary" disabled={saving}>
+                <Save />
+                {saving ? '保存中…' : '保存'}
+              </Button>
+            ) : null}
           </>
         )}
       />
@@ -204,7 +252,7 @@ function ObjectiveEditorShell({
         <input type="hidden" name="structuredConfig" value={JSON.stringify(config)} />
         {!isCreate ? <input type="hidden" name="expectedStructureRevision" value={String(pdoc.structureRevision ?? 0)} /> : null}
 
-        <div className="min-w-0 space-y-6">
+        <fieldset disabled={metadataOnlyMode || !canEditContent} className="min-w-0 space-y-6">
           <section className="space-y-4" aria-labelledby="objective-statement-title">
             <div>
               <h2 id="objective-statement-title" className="text-sm font-semibold">
@@ -212,14 +260,20 @@ function ObjectiveEditorShell({
               </h2>
               <p className="mt-0.5 text-xs text-fg-subtle">题面只保存在 content，不在选项配置中重复。</p>
             </div>
-            <MarkdownEditor
-              name="content"
-              value={pdoc.content || ''}
-              minHeight={300}
-              antiAiPath={isCreate ? undefined : 'content'}
-              antiAiMarkers={antiAiMarkers}
-              onAntiAiMarkersChange={isCreate ? undefined : setAntiAiMarkers}
-            />
+            {metadataOnlyMode || !canEditContent ? (
+              <div className="rounded-lg border border-line bg-surface-sunken p-4">
+                <MarkdownView content={pdoc.content || ''} className="max-w-prose" />
+              </div>
+            ) : (
+              <MarkdownEditor
+                name="content"
+                value={pdoc.content || ''}
+                minHeight={300}
+                antiAiPath={isCreate ? undefined : 'content'}
+                antiAiMarkers={antiAiMarkers}
+                onAntiAiMarkersChange={isCreate ? undefined : setAntiAiMarkers}
+              />
+            )}
           </section>
 
           <fieldset
@@ -235,7 +289,7 @@ function ObjectiveEditorShell({
             </div>
             {children}
           </fieldset>
-        </div>
+        </fieldset>
 
         <StructuredProblemMetadataPanel
           pdoc={pdoc}
@@ -244,6 +298,9 @@ function ObjectiveEditorShell({
           knowledgeMaps={data.knowledgeMaps || []}
           mindmapOptions={data.knowledgeMindmapOptions || []}
           canUseCustomPid={data.canUseCustomPid === true}
+          canEditMetadata={canEditContent || canEditDraftMetadata}
+          canEditTags={canEditContent || canEditTags}
+          canPublish={canPublish}
           formDirty={dirtyState.dirty}
           onMetadataChange={dirtyState.recompute}
         />

@@ -123,47 +123,83 @@ function normalizeHandle(handle: string): string {
     return normalized;
 }
 
-async function fetchUserInfo(url: string, handle: string): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), CODEFORCES_USER_INFO_TIMEOUT_MS);
+function isAbortError(error: unknown): boolean {
+    let current: unknown = error;
+    for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+        const name = 'name' in current && typeof current.name === 'string' ? current.name : '';
+        if (name === 'AbortError' || name === 'TimeoutError') return true;
+        current = 'cause' in current ? current.cause : undefined;
+    }
+    return false;
+}
+
+async function readBodyWithAbort<T>(
+    read: () => Promise<T>,
+    controller: AbortController,
+    body?: ReadableStream<Uint8Array> | null,
+): Promise<T> {
+    if (controller.signal.aborted) {
+        void body?.cancel().catch(() => {});
+        throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    }
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+            void body?.cancel().catch(() => {});
+            reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    const reading = read();
+    reading.catch(() => {});
     try {
-        return await fetch(url, {
-            method: 'GET',
-            headers: {
-                Accept: 'application/json',
-                'User-Agent': 'KryptonOJ/external-rating',
-            },
-            signal: controller.signal,
-        });
-    } catch (error: unknown) {
-        if (controller.signal.aborted) throwTimeout(handle, error);
-        throwNetwork(handle, `Codeforces request failed: ${errorMessage(error)}`, error);
+        return await Promise.race([reading, aborted]);
     } finally {
-        clearTimeout(timer);
+        controller.signal.removeEventListener('abort', onAbort);
     }
 }
 
 async function readCodeforcesJson(url: string, handle: string): Promise<unknown> {
     logStage('info', 'request', handle);
-    const response = await fetchUserInfo(url, handle);
-    logStage('info', 'http', handle, `status=${response.status}`);
-    let payload: unknown;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CODEFORCES_USER_INFO_TIMEOUT_MS);
     try {
-        payload = await response.json();
-    } catch (error: unknown) {
+        let response: Response;
+        try {
+            response = await fetch(url, {
+                method: 'GET',
+                headers: {
+                    Accept: 'application/json',
+                    'User-Agent': 'KryptonOJ/external-rating',
+                },
+                signal: controller.signal,
+            });
+        } catch (error: unknown) {
+            if (controller.signal.aborted || isAbortError(error)) throwTimeout(handle, error);
+            throwNetwork(handle, `Codeforces request failed: ${errorMessage(error)}`, error);
+        }
+        logStage('info', 'http', handle, `status=${response.status}`);
+        let payload: unknown;
+        try {
+            payload = await readBodyWithAbort(() => response.json(), controller, response.body);
+        } catch (error: unknown) {
+            if (controller.signal.aborted || isAbortError(error)) throwTimeout(handle, error);
+            if (response.status !== 200) {
+                throwNetwork(handle, `Codeforces HTTP ${response.status}`, error);
+            }
+            throwMalformed(handle, 'Codeforces response is not valid JSON', error);
+        }
+        logStage('info', 'parse', handle);
         if (response.status !== 200) {
-            throwNetwork(handle, `Codeforces HTTP ${response.status}`, error);
+            if (isRecord(payload) && typeof payload.status === 'string' && payload.status !== 'OK') {
+                throwFromNonOkStatus(payload, handle);
+            }
+            throwNetwork(handle, `Codeforces HTTP ${response.status}`);
         }
-        throwMalformed(handle, 'Codeforces response is not valid JSON', error);
+        return payload;
+    } finally {
+        clearTimeout(timer);
     }
-    logStage('info', 'parse', handle);
-    if (response.status !== 200) {
-        if (isRecord(payload) && typeof payload.status === 'string' && payload.status !== 'OK') {
-            throwFromNonOkStatus(payload, handle);
-        }
-        throwNetwork(handle, `Codeforces HTTP ${response.status}`);
-    }
-    return payload;
 }
 
 function classifyFailedComment(comment: string): CodeforcesFetchFailureKind {

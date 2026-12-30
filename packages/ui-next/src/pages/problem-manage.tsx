@@ -59,6 +59,7 @@ interface ProblemManageDocument {
   docId?: string | number;
   pid?: string | number;
   title?: string;
+  problemKind?: string;
 }
 
 interface ProblemManageCapabilities {
@@ -439,6 +440,7 @@ export function ProblemFilesPage() {
       fileSection={fileSection}
       editEnabled={capabilities.canEditContent === true || capabilities.canEditTags === true || capabilities.canEditMetadataTags === true}
       dataEnabled={canViewData}
+      configEnabled={canViewData && (!pdoc.problemKind || pdoc.problemKind === 'programming')}
       dataReadOnly={!canEditData && canViewData}
       additionalFilesEnabled={canViewData || capabilities.canEditContent === true}
       selfCheckEnabled={selfCheckEnabled}

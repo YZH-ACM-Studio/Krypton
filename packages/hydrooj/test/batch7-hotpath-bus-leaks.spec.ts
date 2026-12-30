@@ -1305,6 +1305,87 @@ describe('Batch 7: OJ Backend Hot-Path, Bus & Leaks', () => {
             expect(Object.keys(msgHandler.response.body.messages).map(Number).sort((a, b) => a - b)).to.deep.equal([1, 7, 8, 9, 10]);
             expect(msgHandler.response.body.messages[1].udoc.avatarUrl).to.equal('url:av:1');
         });
+
+        it('projects DM peer udoc via serialize without leaking private/hidden User fields (#39:T08-3-03)', async () => {
+            const serializer = require('@hydrooj/framework/serializer').default as (
+                ignoreSerializeFunction?: boolean,
+                h?: unknown,
+            ) => (k: string, v: unknown) => unknown;
+            const noop = () => (_t: unknown, _k: string, d: PropertyDescriptor) => d;
+            const emptyProxy = new Proxy({}, { get: () => () => undefined });
+            const homeMod = loadWithMockedDeps<typeof import('../src/handler/home')>(
+                path.resolve(__dirname, '../src/handler/home.ts'),
+                (request, parentFile) => {
+                    if (!parentFile.endsWith('/handler/home.ts')) return undefined;
+                    if (request === '../model/builtin') return { PERM, PRIV };
+                    if (request === '../lib/avatar') return { __esModule: true, default: (a: string) => `url:${a}`, validate: () => true };
+                    if (request === '../model/message') {
+                        return {
+                            __esModule: true,
+                            default: {
+                                getByUser: async () => [{ _id: new ObjectId(), from: 7, to: 42, content: 'hi' }],
+                            },
+                        };
+                    }
+                    if (request === '../model/user') {
+                        return {
+                            __esModule: true,
+                            default: {
+                                getList: async () => {
+                                    const userProto = {
+                                        serialize() {
+                                            return { _id: this._id, uname: this.uname, avatar: this.avatar };
+                                        },
+                                    };
+                                    const alice = Object.assign(Object.create(userProto), {
+                                        _id: 7,
+                                        uname: 'alice',
+                                        avatar: 'av:7',
+                                        codeforcesHandle: 'tourist_secret',
+                                        nowcoderName: 'nc_secret',
+                                        phone: '13800138000',
+                                        studentId: '20260099',
+                                        banReason: 'internal_ban',
+                                        codeTemplate: '// secret tpl',
+                                        tfa: true,
+                                        authn: true,
+                                    });
+                                    return { 7: alice };
+                                },
+                            },
+                        };
+                    }
+                    if (request === '../service/server') {
+                        return {
+                            Handler: class {
+                                response: { body?: any; template?: string } = {};
+                            },
+                            param: noop,
+                            query: noop,
+                            requireSudo: (_t: unknown, _k: string, d: PropertyDescriptor) => d,
+                            Types: new Proxy({}, { get: () => () => ({}) }),
+                        };
+                    }
+                    if (request === './contest') return emptyProxy;
+                    if (request === '../utils') return { camelCase: (v: string) => v, md5: (v: string) => v };
+                    if (request.startsWith('../model/') || request.startsWith('../lib/')) return emptyProxy;
+                    return undefined;
+                },
+            );
+            const msgHandler: any = Reflect.construct(homeMod.HomeMessagesHandler, []);
+            msgHandler.user = { _id: 42, hasPerm: () => false };
+            msgHandler.response = {};
+            await msgHandler.get();
+            const json = JSON.stringify(msgHandler.response.body, serializer(false, msgHandler));
+            const parsed = JSON.parse(json) as { messages: Record<string, { udoc: Record<string, unknown> }> };
+            const udoc = parsed.messages['7'].udoc;
+            expect(udoc._id).to.equal(7);
+            expect(udoc.uname).to.equal('alice');
+            expect(udoc.avatarUrl).to.equal('url:av:7');
+            for (const leaked of ['codeforcesHandle', 'nowcoderName', 'phone', 'studentId', 'banReason', 'codeTemplate', 'tfa', 'authn']) {
+                expect(Object.hasOwn(udoc, leaked), `leaked ${leaked}`).to.equal(false);
+            }
+        });
     });
 
     describe('PERF-099: DiscussionDetailHandler batches reply reactions and skips them for guests', () => {

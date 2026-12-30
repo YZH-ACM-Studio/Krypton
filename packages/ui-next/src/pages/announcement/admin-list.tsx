@@ -106,18 +106,21 @@ export function AdminAnnounceListPage() {
             <TableBody>
               {items.map((doc) => {
                 const cat = catMap.get(doc.category);
+                const canEdit = doc.scope !== 'global' || data.canEditGlobal;
                 return (
                   <TableRow
                     key={doc._id}
-                    draggable
+                    {...(canEdit ? { draggable: true } : {})}
                     onDragStart={() => {
+                      if (!canEdit) return;
                       dragRef[1](doc._id);
                     }}
                     onDragOver={(e) => {
-                      e.preventDefault();
+                      if (canEdit) e.preventDefault();
                     }}
                     onDrop={(e) => {
                       e.preventDefault();
+                      if (!canEdit) return;
                       const from = dragRef[0];
                       if (!from || from === doc._id) return;
                       const fromIdx = orderedIds.indexOf(from);
@@ -130,7 +133,7 @@ export function AdminAnnounceListPage() {
                     }}
                   >
                     <TableCell className="pl-5">
-                      <GripVertical className="size-3.5 cursor-grab text-fg-subtle" />
+                      {canEdit ? <GripVertical className="size-3.5 cursor-grab text-fg-subtle" /> : null}
                     </TableCell>
                     <TableCell>{doc.pin ? <Pin className="size-4 text-warning-fg" /> : null}</TableCell>
                     <TableCell>
@@ -172,29 +175,33 @@ export function AdminAnnounceListPage() {
                       )}
                     </TableCell>
                     <TableCell className="pr-5">
-                      <TableActions>
-                        <TableAction href={domainPath(`/admin/announce/${doc._id}/edit`)} icon={Pencil} className="min-h-10">
-                          编辑
-                        </TableAction>
-                        <TableAction
-                          formAction={domainPath(`/admin/announce/${doc._id}/edit`)}
-                          hidden={{ operation: 'update', aid: doc._id, pin: doc.pin ? 'false' : 'true' }}
-                          icon={doc.pin ? PinOff : Pin}
-                          className="min-h-10"
-                        >
-                          {doc.pin ? '取消置顶' : '置顶'}
-                        </TableAction>
-                        <TableAction
-                          formAction={domainPath(`/admin/announce/${doc._id}/edit`)}
-                          hidden={{ operation: 'delete', aid: doc._id }}
-                          icon={Trash2}
-                          variant="destructive"
-                          className="min-h-10"
-                          confirm="确定要删除这条公告吗？该操作无法撤销。"
-                        >
-                          删除
-                        </TableAction>
-                      </TableActions>
+                      {canEdit ? (
+                        <TableActions>
+                          <TableAction href={domainPath(`/admin/announce/${doc._id}/edit`)} icon={Pencil} className="min-h-10">
+                            编辑
+                          </TableAction>
+                          <TableAction
+                            formAction={domainPath(`/admin/announce/${doc._id}/edit`)}
+                            hidden={{ operation: 'update', aid: doc._id, pin: doc.pin ? 'false' : 'true' }}
+                            icon={doc.pin ? PinOff : Pin}
+                            className="min-h-10"
+                          >
+                            {doc.pin ? '取消置顶' : '置顶'}
+                          </TableAction>
+                          <TableAction
+                            formAction={domainPath(`/admin/announce/${doc._id}/edit`)}
+                            hidden={{ operation: 'delete', aid: doc._id }}
+                            icon={Trash2}
+                            variant="destructive"
+                            className="min-h-10"
+                            confirm="确定要删除这条公告吗？该操作无法撤销。"
+                          >
+                            删除
+                          </TableAction>
+                        </TableActions>
+                      ) : (
+                        <span className="text-xs text-fg-subtle">仅查看</span>
+                      )}
                     </TableCell>
                   </TableRow>
                 );

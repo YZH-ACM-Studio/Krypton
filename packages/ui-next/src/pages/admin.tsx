@@ -27,23 +27,36 @@ interface DomainDashboardData {
 interface ServerStatus {
   _id?: string;
   mid?: string;
+  type?: string;
   isOnline?: boolean;
   status?: string;
   updateAt?: string | Date;
   osinfo?: { distro?: string; release?: string; codename?: string; arch?: string };
   cpu?: { manufacturer?: string; brand?: string; speed?: number };
   memory?: { used?: number; total?: number };
+  stackSize?: number;
   stack?: number;
   reqCount?: number;
 }
 
 interface SystemStatusData {
-  ServerVersion?: string;
-  dbVersion?: string;
-  JudgeCount?: number;
   stats?: ServerStatus[];
   compilers?: Array<{ key: string[]; message: string }>;
   languages?: Record<string, string>;
+}
+
+function formatStackSize(stat: ServerStatus): string | null {
+  if (typeof stat.stackSize === 'number' && Number.isFinite(stat.stackSize) && stat.stackSize > 0) {
+    if (stat.stackSize >= 1024) {
+      const mb = stat.stackSize / 1024;
+      return `${Number.isInteger(mb) ? mb : Number(mb.toFixed(1))} MB`;
+    }
+    return `${stat.stackSize} KB`;
+  }
+  if (typeof stat.stack === 'number' && Number.isFinite(stat.stack) && stat.stack > 0) {
+    return `${stat.stack} MB`;
+  }
+  return null;
 }
 
 function formatSize(bytes: number) {
@@ -228,7 +241,11 @@ export function StatusPage() {
   const stats = data.stats || [];
   const compilers = data.compilers || [];
   const languages = data.languages || {};
-  const onlineCount = stats.filter((item) => item.isOnline).length;
+  const hasTypedNodes = stats.some((item) => item.type === 'judge' || item.type === 'server');
+  const judgeStats = hasTypedNodes ? stats.filter((item) => item.type === 'judge') : stats;
+  const serverStats = stats.filter((item) => item.type === 'server');
+  const onlineJudges = judgeStats.filter((item) => item.isOnline).length;
+  const onlineServers = serverStats.filter((item) => item.isOnline).length;
   const totalMemory = stats.reduce((sum, item) => sum + Number(item.memory?.total || 0), 0);
   const usedMemory = stats.reduce((sum, item) => sum + Number(item.memory?.used || 0), 0);
 
@@ -240,9 +257,9 @@ export function StatusPage() {
     >
       <Panel>
         <div className="grid grid-cols-2 gap-x-6 gap-y-4 xl:grid-cols-4">
-          <Stat label="服务器" value={data.ServerVersion || '—'} />
-          <Stat label="数据库" value={data.dbVersion || '—'} />
-          <Stat label="在线评测机" value={`${onlineCount}/${stats.length || data.JudgeCount || 0}`} />
+          <Stat label="在线评测机" value={`${onlineJudges}/${judgeStats.length}`} />
+          <Stat label="在线服务器" value={serverStats.length ? `${onlineServers}/${serverStats.length}` : '—'} />
+          <Stat label="支持语言" value={Object.keys(languages).length} />
           <Stat
             label="内存使用"
             value={totalMemory ? formatSize(usedMemory) : '—'}
@@ -276,6 +293,7 @@ export function StatusPage() {
               {stats.map((stat) => {
                 const osName = [stat.osinfo?.distro, stat.osinfo?.release, stat.osinfo?.codename].filter(Boolean).join(' ') || '—';
                 const cpuName = [stat.cpu?.manufacturer, stat.cpu?.brand].filter(Boolean).join(' ') || '—';
+                const stackText = formatStackSize(stat);
                 return (
                   <TableRow key={String(stat._id || stat.mid)}>
                     <TableCell className="pl-5 font-mono text-xs">{String(stat._id || stat.mid || '').slice(0, 8) || '—'}</TableCell>
@@ -309,7 +327,7 @@ export function StatusPage() {
                         <span className="whitespace-nowrap tabular">
                           {formatSize(Number(stat.memory?.used || 0))} / {formatSize(Number(stat.memory?.total || 0))}
                         </span>
-                        {stat.stack ? <span className="shrink-0 text-xs text-fg-subtle">Stack {stat.stack} MB</span> : null}
+                        {stackText ? <span className="shrink-0 text-xs text-fg-subtle">Stack {stackText}</span> : null}
                       </div>
                     </TableCell>
                     <TableCell className="pr-5 text-right font-mono text-sm tabular">{stat.reqCount ?? '—'}</TableCell>

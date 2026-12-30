@@ -89,4 +89,39 @@ describe('problem testdata file preview', () => {
       }),
     );
   });
+
+  it('keeps non-config file dirty and fails fast on redirected login HTML, 403, or { url: "/login" } JSON', async () => {
+    const redirectedHtml = new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+    Object.defineProperty(redirectedHtml, 'redirected', { value: true });
+
+    const forbidden = new Response(JSON.stringify({ error: { message: '权限不足' } }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    const loginRedirectJson = new Response(JSON.stringify({ url: '/login?redirect=/p/P1000/files' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+    for (const badResponse of [redirectedHtml, forbidden, loginRedirectJson]) {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ url: '/signed/1.in' }))
+        .mockResolvedValueOnce(new Response('1 2\n'))
+        .mockResolvedValueOnce(badResponse);
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { unmount } = render(
+        <ProblemTestdataFileDialog file={{ name: '1.in', size: 4 }} problemUrl="/p/P1000" onClose={() => undefined} />,
+      );
+      const editor = await screen.findByTestId('file-content');
+      fireEvent.change(editor, { target: { value: '3 4\n' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+      await waitFor(() => expect(screen.getByRole('button', { name: '保存' })).toBeEnabled());
+      expect(screen.queryByText('已保存')).toBeNull();
+      expect(screen.getByText('未保存')).toBeInTheDocument();
+      unmount();
+    }
+  });
 });

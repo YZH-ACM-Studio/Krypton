@@ -75,6 +75,9 @@ export function planSetSettingsUpdate(current: unknown, nextSettings: unknown, r
         throw new ValidationError('setConfig', null, localizedErrorText`请在「编辑题目」中修改抽题开关、题池及抽题数量。`);
     }
     assertSetCombination(parsed);
+    if (parsed.retake.extra > 0 && parsed.retake.onlyAfterFail && parsed.retake.passScore === null) {
+        throw new ValidationError('retake', null, localizedErrorText`开启「只有不及格才能重做」前请先设置及格线。`);
+    }
     return { ...practiceSubmitOption(currentConfig.settings.late, next), setConfig: { ...currentConfig, settings: parsed, revision: currentConfig.revision + 1 } };
 }
 

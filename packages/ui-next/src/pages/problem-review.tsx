@@ -33,6 +33,7 @@ interface MindmapOption {
 }
 interface PidNamespaceOption {
   namespaceId: string;
+  enabled?: boolean;
   name: string;
   pidPattern: string;
   sourceTemplates: string[];
@@ -247,7 +248,10 @@ function NamespaceCorrection({
   sourceTemplates: ManagedSourceTemplateOption[];
 }) {
   const candidates = namespaces.filter(
-    (namespace) => namespace.namespaceId !== String(pdoc.pidNamespaceId || '') && namespace.sourceTemplates.length,
+    (namespace) =>
+      namespace.enabled !== false &&
+      namespace.namespaceId !== String(pdoc.pidNamespaceId || '') &&
+      namespace.sourceTemplates.length,
   );
   const [open, setOpen] = useState(false);
   const [namespaceId, setNamespaceId] = useState(candidates[0]?.namespaceId || '');

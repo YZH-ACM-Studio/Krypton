@@ -315,4 +315,81 @@ describe('评测配置编辑', () => {
       Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
     }
   });
+
+  it('隐藏不支持的 float/custom Checker，通信题仅要求 manager，切换 min 时清理冲突用例分值 (#28:T04-D01, #28:T04-D02)', async () => {
+    const user = userEvent.setup();
+    const initial = {
+      type: 'default',
+      subtasks: [{ id: 1, type: 'sum', score: 40, cases: [{ input: '1.in', output: '1.out', score: 20 }, { input: '2.in', output: '2.out', score: 20 }] }],
+    };
+    const editorFiles = [...files, { name: 'm.cc' }];
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={editorFiles} initialYaml={YAML.stringify(initial)} />);
+
+    // Checker select excludes float/custom options
+    await user.click(screen.getByRole('combobox', { name: 'Checker' }));
+    expect(screen.queryByRole('option', { name: '浮点' })).toBeNull();
+    expect(screen.queryByRole('option', { name: '自定义' })).toBeNull();
+    await user.click(screen.getByRole('option', { name: '默认' }));
+
+    // Switching subtask scoring mode from sum -> min strips mismatched case scores so Save stays valid
+    await user.click(screen.getByRole('combobox', { name: '算分模式' }));
+    await user.click(screen.getByRole('option', { name: 'min' }));
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+
+    // Switching problem type to communication requires manager only
+    await user.click(screen.getByRole('combobox', { name: '题目类型' }));
+    await user.click(screen.getByRole('option', { name: '通信题' }));
+    expect(screen.queryByText('User 文件')).toBeNull();
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    await user.click(screen.getByText('Manager 文件').closest('label')!.querySelector('[role="combobox"]')!);
+    await user.click(screen.getByRole('option', { name: 'm.cc' }));
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+  });
+
+  it('省略 type 与 subtask.score 的默认 min 子任务冲突时显示清除测试点分值并可一键恢复可保存 (W3-O-F1)', () => {
+    const conflicting = {
+      subtasks: [
+        { id: 1, cases: [{ input: '1.in', output: '1.out', score: 20 }] },
+        { id: 2, cases: [{ input: '2.in', output: '2.out' }] },
+      ],
+    };
+    const { unmount } = render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(conflicting)} />);
+    const clearBtn = screen.getByRole('button', { name: '清除测试点分值' });
+    expect(clearBtn).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.click(clearBtn);
+    expect(screen.queryByRole('button', { name: '清除测试点分值' })).toBeNull();
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeEnabled();
+    unmount();
+
+    const matchingAllocated = {
+      subtasks: [
+        { id: 1, cases: [{ input: '1.in', output: '1.out', score: 50 }] },
+        { id: 2, cases: [{ input: '2.in', output: '2.out' }] },
+      ],
+    };
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(matchingAllocated)} />);
+    expect(screen.queryByRole('button', { name: '清除测试点分值' })).toBeNull();
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+
+  it('readOnly 模式下禁用平铺用例操作与文件拖拽，文件按钮展示只读查看 (#47:T03-4-08)', () => {
+    const initial = { cases: [{ input: '1.in', output: '1.out', hint: '看边界' }] };
+    render(<ProblemConfigEditor problemUrl="/p/1" pdoc={{}} files={files} initialYaml={YAML.stringify(initial)} readOnly />);
+
+    // FileRow drag handles disabled & action labeled 查看文件 instead of 编辑文件
+    const fileDragBtns = screen.getAllByRole('button', { name: '拖动以分配' });
+    expect(fileDragBtns.length).toBeGreaterThan(0);
+    for (const btn of fileDragBtns) expect(btn).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '编辑文件' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: '查看文件' }).length).toBeGreaterThan(0);
+
+    // Cases tab: CaseRow inputs, remove button, drag handle, and expanded hint scope/switch are disabled
+    fireEvent.click(screen.getByRole('tab', { name: '用例' }));
+    expect(screen.getByDisplayValue('1.in')).toBeDisabled();
+    expect(screen.getByDisplayValue('1.out')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '移除用例' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '拖动用例' })).toBeDisabled();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+  });
 });

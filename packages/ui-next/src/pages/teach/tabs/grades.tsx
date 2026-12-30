@@ -27,7 +27,7 @@ import { gradesSheet, loadGrades } from '@/pages/teach/grades-load';
 import type { ReadyGrades } from '@/pages/teach/grades-load';
 import { gradesCsv, practicePassCounts, selectGradeGroups } from '@/pages/teach/grades-model';
 import type { GradeColumn, GradePracticeCell, GradeRow, PracticePassProblem, PracticeRosterMember } from '@/pages/teach/grades-model';
-import type { TeachWorkbenchPayload } from '@/pages/teach/model';
+import { effectiveTeachCapabilities, type TeachWorkbenchPayload } from '@/pages/teach/model';
 import type { GradeFilter } from '@/pages/teach/export-center-model';
 
 const LOAD_FAILED = '读取成绩失败';
@@ -347,8 +347,9 @@ function GradesTable({
 }) {
   const recordsBase = useBootstrap().urls.records;
   const { container } = payload;
+  const caps = effectiveTeachCapabilities(payload.capabilities);
   const purpose = container.setPurpose ?? container.rule;
-  const reviewUrl = (purpose === 'homework' || purpose === 'exam') && container.participationMode !== 'team'
+  const reviewUrl = caps.canViewRoster && (purpose === 'homework' || purpose === 'exam') && container.participationMode !== 'team'
     ? teachApi.rapidPasses(container.type, container.id) : null;
   const rapid = useRapidPassReview(reviewUrl);
   const [groupId, setGroupId] = useState('all');
@@ -514,7 +515,7 @@ function GradesTable({
 
   return (
     <div className="flex flex-col gap-4">
-      {reviewUrl ? <RapidPassControls state={rapid} /> : null}
+      {reviewUrl ? <RapidPassControls state={rapid} canEdit={caps.canEditContent} /> : null}
       {grades.truncated ? <Alert tone="warning">名单已截断，下面不是全部学生。</Alert> : null}
       {exportError !== null ? <Alert tone="danger">{exportError}</Alert> : null}
       <Toolbar
@@ -655,12 +656,28 @@ function GradeResults({ payload, exportFilter }: GradesProps) {
 }
 
 export function GradesTab(props: GradesProps) {
-  const [view, setView] = useState<'results' | 'grading'>('results');
-  const grading = props.payload.capabilities.canGrade && props.payload.container.links.grading
+  const caps = effectiveTeachCapabilities(props.payload.capabilities);
+  const canViewResults = caps.canViewGrades || (props.payload.container.type === 'practice' && caps.canViewRoster);
+  const grading = caps.canGrade && props.payload.container.links.grading
     ? domainPath(props.payload.container.links.grading)
     : null;
-  return <div className="flex min-w-0 flex-col gap-5">
-    {grading ? <MiniTabs aria-label="成绩与批改" value={view} onValueChange={setView} items={[{ value: 'results', label: '成绩' }, { value: 'grading', label: '批改' }]} /> : null}
-    {view === 'grading' && grading ? <ManualGradingPanel endpoint={grading} /> : <GradeResults {...props} />}
-  </div>;
+  const [view, setView] = useState<'results' | 'grading'>(() => (!canViewResults && grading ? 'grading' : 'results'));
+  const activeView = !canViewResults && grading ? 'grading' : view;
+  return (
+    <div className="flex min-w-0 flex-col gap-5">
+      {canViewResults && grading ? (
+        <MiniTabs
+          aria-label="成绩与批改"
+          value={activeView}
+          onValueChange={setView}
+          items={[{ value: 'results', label: '成绩' }, { value: 'grading', label: '批改' }]}
+        />
+      ) : null}
+      {activeView === 'grading' && grading
+        ? <ManualGradingPanel endpoint={grading} />
+        : canViewResults
+          ? <GradeResults {...props} />
+          : null}
+    </div>
+  );
 }

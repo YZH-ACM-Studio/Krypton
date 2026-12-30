@@ -850,4 +850,28 @@ describe('POST.1 post-exam buffer, tri-state preservation, and formal late reten
             ValidationError,
         );
     });
+
+    it('rejects retake.extra > 0 when onlyAfterFail is true and passScore is null while keeping extra === 0 valid (X1-B4)', async () => {
+        const { settings, revision } = current.setConfig;
+        await rejects(
+            handler({
+                settings: {
+                    ...settings,
+                    retake: { ...settings.retake, extra: 2, onlyAfterFail: true, passScore: null },
+                },
+                expectedRevision: revision,
+            }).post('system', 'exam', String(id)),
+            ValidationError,
+        );
+        expect(writes).to.have.length(0);
+
+        await handler({
+            settings: {
+                ...settings,
+                retake: { ...settings.retake, extra: 0, onlyAfterFail: true, passScore: null },
+            },
+            expectedRevision: revision,
+        }).post('system', 'exam', String(id));
+        expect(writes).to.have.length(1);
+    });
 });

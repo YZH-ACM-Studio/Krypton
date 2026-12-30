@@ -824,20 +824,22 @@ describe('vigil-integration personal deadline, post-T relogin, seatLabel & canMa
         }
         expect(denied).to.equal(true);
 
-        // Site admin on individual published exam -> canManageExamAnswers = true
+        // Site admin on individual published exam -> canManageExamAnswers = true & examControlSupported = true
         const adminExam = new ControlsCtor();
         await adminExam.prepare();
         await adminExam.get({ domainId: 'course', examId: endedTid.toHexString() }, []);
         expect(adminExam.response.body.canManageExamAnswers).to.equal(true);
+        expect(adminExam.response.body.examControlSupported).to.equal(true);
         expect(adminExam.response.body.contestDomainId).to.equal('course');
         expect(adminExam.response.body.contestType).to.equal('exam');
         expect(adminExam.response.body.clientLoginBlockAfterMinutes).to.equal(10);
 
-        // Site admin on team ACM contest -> canManageExamAnswers = false
+        // Site admin on team ACM contest -> canManageExamAnswers = false & examControlSupported = false
         const adminTeam = new ControlsCtor();
         await adminTeam.prepare();
         await adminTeam.get({ domainId: 'course', examId: teamTid.toHexString() }, []);
         expect(adminTeam.response.body.canManageExamAnswers).to.equal(false);
+        expect(adminTeam.response.body.examControlSupported).to.equal(false);
     });
 
     it('invalidates lockout cache and returns studentControl on student-finish and batched admin student-controls', async () => {

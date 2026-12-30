@@ -37,13 +37,18 @@ function toolsFor(payload: TeachWorkbenchPayload): ToolItem[] {
     links.clarification && caps.canOperateRuntime ? { value: 'clarification', label: '答疑与公告', icon: MessageSquare, endpoint: domainPath(links.clarification) } : null,
     links.users && caps.canOperateRuntime && supportsUnrankRosterTool(payload.container)
       ? { value: 'unrank', label: '指定打星名单', icon: Star, endpoint: domainPath(links.users) } : null,
-    caps.canOperateRuntime || caps.canEditContent ? { value: 'files', label: '附件文件', icon: Folder, endpoint: domainPath(links.files) } : null,
+    links.files && (caps.canOperateRuntime || caps.canEditContent)
+      ? { value: 'files', label: '附件文件', icon: Folder, endpoint: domainPath(links.files) } : null,
     links.code && caps.canViewCode ? { value: 'code', label: '导出代码', icon: Code, endpoint: domainPath(links.code) } : null,
     links.teams && caps.canOperateRuntime ? { value: 'teams', label: '队伍', icon: Users, endpoint: domainPath(links.teams) } : null,
     links.balloon && caps.canOperateRuntime ? { value: 'balloon', label: '气球分发', icon: Trophy, endpoint: domainPath(links.balloon) } : null,
     links.print && caps.canOperateRuntime ? { value: 'print', label: '打印服务', icon: Printer, endpoint: domainPath(links.print) } : null,
   ];
   return items.filter((item): item is ToolItem => item !== null);
+}
+
+export function hasManagementTools(payload: TeachWorkbenchPayload): boolean {
+  return toolsFor(payload).length > 0;
 }
 
 function readManagementData(value: unknown, id: string, tool: ContestTool) {
@@ -310,23 +315,27 @@ export function ManagementTab({ payload }: { payload: TeachWorkbenchPayload }) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
   const choose = async (next: ToolItem) => {
-    if (next.value === item.value) return;
+    if (!item || next.value === item.value) return;
     if (dirty && !await confirmDialog('切换管理分类会丢掉还没提交的修改。', { title: '放弃未提交的修改？', confirmLabel: '放弃修改' })) return;
     setDirty(false); setSelected(next.value);
     const url = new URL(window.location.href);
     url.searchParams.set('tool', next.value);
     window.history.replaceState(null, '', url.pathname + url.search);
   };
+  if (!item) {
+    return <Alert tone="neutral">当前权限下没有可用的管理功能。</Alert>;
+  }
   return <div className="min-w-0 space-y-5">
     <MiniTabs
-aria-label="比赛管理分类"
-size="md"
-value={item.value}
-onValueChange={(value) => {
-      const next = items.find((candidate) => candidate.value === value);
-      if (next) void choose(next);
-    }}
-items={items} />
+      aria-label="比赛管理分类"
+      size="md"
+      value={item.value}
+      onValueChange={(value) => {
+        const next = items.find((candidate) => candidate.value === value);
+        if (next) void choose(next);
+      }}
+      items={items}
+    />
     {item.value === 'code' ? <CodeExport endpoint={item.endpoint} title={payload.container.title} />
       : <LoadedTool key={`${payload.container.id}:${item.value}`} payload={payload} item={item} items={items} dirty={dirty} onSelect={(next) => void choose(next)} onDirty={setDirty} />}
   </div>;

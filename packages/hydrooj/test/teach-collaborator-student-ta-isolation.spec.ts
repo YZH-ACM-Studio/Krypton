@@ -1272,7 +1272,7 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
                     };
                 }
                 if (request === '../lib/exam-live-record') {
-                    return { projectLiveExamRecord: (_t: unknown, r: unknown) => r };
+                    return { isLegacyHintsReleased: () => false, projectLiveExamRecord: (_t: unknown, r: unknown) => r };
                 }
                 if (request === '../lib/set-permissions') {
                     return {
@@ -1358,6 +1358,275 @@ describe('student TA 4-layer isolation, delete lock, scoped grants & 5-step reju
         examAnswerCodeHandler.rdoc = { ...rdoc };
         await examAnswerCodeHandler.get(domainId, rdoc._id, false);
         expect((examAnswerCodeHandler.response.body?.rdoc as Record<string, unknown> | undefined)?.code).to.equal('');
+    });
+
+    it('keeps legacy homework objective verdict and score action visible to rejudge_records collaborator across HTTP detail/list and WS (#51:T04-A-01)', async () => {
+        const recordPath = require.resolve('../src/handler/record.ts');
+        const originalLoad = Module._load;
+        const hwContestDoc = {
+            _id: contestA,
+            docId: contestA,
+            domainId,
+            docType: 30,
+            rule: 'homework',
+            homeworkShowObjectiveVerdict: false,
+            owner: ownerUid,
+            title: '客观题作业',
+            pids: [101],
+            beginAt: new Date(Date.now() - 60_000),
+            endAt: new Date(Date.now() + 3600_000),
+        } as unknown as Tdoc;
+        const objRecord = {
+            _id: new ObjectId(),
+            domainId,
+            contest: contestA,
+            pid: 101,
+            uid: 88,
+            code: 'main: A',
+            lang: '_',
+            status: 1,
+            score: 100,
+            judgeAt: new Date('2026-12-01T00:00:00.000Z'),
+        } as unknown as RecordDoc;
+        const objProblem = {
+            docId: 101,
+            pid: 'P101',
+            title: '单选 1',
+            problemKind: 'single',
+            config: { type: 'objective', answers: { main: ['single', 100, 'A'] } },
+        };
+        const rejudgeUid = 94;
+        coll.rows.push(
+            makeCollabRow({
+                domainId,
+                docType: 30,
+                docId: contestA,
+                uid: rejudgeUid,
+                capabilities: ['view_set', 'rejudge_records'],
+            }),
+        );
+        const RECORD_PRETEST = new ObjectId('000000000000000000000000');
+        const RECORD_GENERATE = new ObjectId('000000000000000000000001');
+        const RECORD_VERIFY = new ObjectId('000000000000000000000002');
+        const expectedAction = {
+            kind: 'cancel',
+            expectedStatus: 1,
+            expectedJudgeAt: objRecord.judgeAt.toISOString(),
+        };
+        Module._load = function load(request: string, parent: NodeModule, isMain: boolean) {
+            if (parent?.filename === recordPath) {
+                if (request === '../model/contest') {
+                    return {
+                        get: async () => hwContestDoc,
+                        getStatus: async () => ({ attend: 1 }),
+                        getParticipationMode: () => 'individual',
+                        canShowRecordForUser: async () => true,
+                        canShowSelfRecordForUser: async () => false,
+                        canShowScoreboardForUser: async () => true,
+                        isClientRequired: () => false,
+                        isOngoing: () => true,
+                        isDone: () => false,
+                        applyProjection: async (_t: unknown, r: unknown) => r,
+                        applyProjectionBatch: async (_t: unknown, rs: unknown[]) => rs,
+                    };
+                }
+                if (request === '../model/record') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            RECORD_PRETEST,
+                            RECORD_GENERATE,
+                            RECORD_VERIFY,
+                            PROJECTION_LIST: ['_id', 'domainId', 'uid', 'pid', 'contest', 'status', 'score', 'judgeAt', 'lang'],
+                            get: async () => objRecord,
+                            getMulti: () => ({
+                                sort: () => ({
+                                    project: () => ({
+                                        skip: () => ({
+                                            limit: () => ({
+                                                toArray: async () => [{ ...objRecord }],
+                                            }),
+                                        }),
+                                    }),
+                                }),
+                            }),
+                            coll: {},
+                            collHistory: {
+                                find: () => ({
+                                    project: () => ({
+                                        sort: () => ({ toArray: async () => [] }),
+                                    }),
+                                }),
+                            },
+                        },
+                    };
+                }
+                if (request === '../model/problem') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            PROJECTION_PUBLIC: ['docId', 'pid', 'title', 'problemKind'],
+                            PROJECTION_LIST: ['docId', 'pid', 'title', 'problemKind'],
+                            PROJECTION_CONTEST_LIST: ['docId', 'pid', 'title', 'problemKind'],
+                            get: async () => ({ ...objProblem }),
+                            getList: async () => ({ 101: { ...objProblem } }),
+                            getMulti: () => ({ toArray: async () => [{ ...objProblem }] }),
+                            assertProblemReadyForUse: () => undefined,
+                            getStatus: async () => null,
+                        },
+                    };
+                }
+                if (request === '../model/user') {
+                    return {
+                        __esModule: true,
+                        default: {
+                            getById: async () => ({ _id: 88, uname: 'student88' }),
+                            getList: async () => ({ 88: { _id: 88, uname: 'student88' } }),
+                            getListForRender: async () => ({ 88: { _id: 88, uname: 'student88' } }),
+                        },
+                    };
+                }
+                if (request === '../model/system') return { __esModule: true, default: { get: () => 20 } };
+                if (request === '../model/builtin') return { PERM, PRIV, STATUS: { STATUS_ACCEPTED: 1, STATUS_WAITING: 0, STATUS_CANCELED: 9 }, STATUS_TEXTS: {} };
+                if (request === '../logger') return { Logger: class { info() {} warn() {} error() {} } };
+                if (request === '../context') return { Context: class {} };
+                if (request === '../utils') return { buildProjection: () => ({}), Time: {} };
+                if (request === '../service/server') {
+                    return {
+                        ConnectionHandler: class {
+                            domain = { _id: domainId };
+                            args: Record<string, unknown> = { domainId };
+                            user: unknown;
+                            active = true;
+                            sent: unknown[] = [];
+                            send(payload: unknown) { this.sent.push(payload); }
+                            close() {}
+                            translate(s: string) { return s; }
+                        },
+                        Handler: class {
+                            domain = { _id: domainId };
+                            request = { method: 'get', query: {} };
+                            args: Record<string, unknown> = {};
+                            response: { body?: Record<string, unknown>; template?: string } = {};
+                            checkPerm() {}
+                            translate(s: string) { return s; }
+                            url() { return '/'; }
+                        },
+                        param: () => () => undefined,
+                        query: () => () => undefined,
+                        subscribe: () => () => undefined,
+                        Types: new Proxy({}, { get: () => 'Any' }),
+                    };
+                }
+                if (request === './contest') {
+                    return {
+                        ContestDetailBaseHandler: class {
+                            domain = { _id: domainId };
+                            request = { method: 'get', query: {} };
+                            args: Record<string, unknown> = {};
+                            response: { body?: Record<string, unknown>; template?: string } = {};
+                            checkPerm() {}
+                            translate(s: string) { return s; }
+                            url() { return '/'; }
+                        },
+                        assertHomeworkAccessOrHide: async () => undefined,
+                        hideAssignRestrictedContest: async () => undefined,
+                    };
+                }
+                if (request === '../lib/teach-permissions' || request === '../lib/homework-objective-verdict' || request === '../lib/set-judged-attempts' || request === '../lib/record-list-filter') {
+                    return originalLoad.call(this, request, parent, isMain);
+                }
+                if (request === '../lib/exam-mode-record') {
+                    return { buildExamModeRecordCodePayload: () => ({}), shouldUseLiveClientRecordCodeOnly: () => false };
+                }
+                if (request === '../lib/record-judge-presentation') {
+                    return { formatRecordJudgeMessages: (r: unknown) => r };
+                }
+                if (request === '../model/problem-access') {
+                    return { PROBLEM_ACL_INTERNAL_FIELDS: [], readContextViewableProblem: async () => ({ ...objProblem }) };
+                }
+                if (request === '../lib/exam-live-record') {
+                    return { isLegacyHintsReleased: () => false, projectLiveExamRecord: (_t: unknown, r: unknown) => r };
+                }
+                if (request === '../lib/set-permissions') {
+                    return { isSetManager: () => false, canUseSetCapability: async () => true };
+                }
+                if (request === '../lib/set-problem-access') {
+                    return { currentSetProblemPids: async () => null, projectCurrentSetTdoc: async (t: unknown) => t };
+                }
+                if (request === '../model/record-score-cancellation') {
+                    return {
+                        buildRecordScoreAction: (r: { status?: number }) => (r.status === 1 ? expectedAction : null),
+                        getRecordScoreAction: async (r: { status?: number }) => (r.status === 1 ? expectedAction : null),
+                    };
+                }
+                if (request === '../lib/rejudge-eligibility') {
+                    return { filterRejudgeRecords: async (_d: string, rs: unknown[]) => ({ eligible: rs, skippedLockedLegacy: 0 }) };
+                }
+                if (request === '../model/exam-control') {
+                    return { resolveContestAfterDeadlineState: async () => ({ open: false }) };
+                }
+                if (request === '../lib/problem-config') {
+                    return {
+                        clientProblemConfig: (c: unknown) => c,
+                        getProblemConfigErrorText: () => undefined,
+                        parseProblemConfigObject: () => ({ type: 'objective' }),
+                        parseStructuredRegionSubmission: () => ({}),
+                        validateCompiledStructuredConfig: () => undefined,
+                        validateStructuredCodeJudgeConfig: () => undefined,
+                    };
+                }
+                if (request.startsWith('../model/') || request.startsWith('../lib/') || request.startsWith('../service/')) {
+                    return { __esModule: true, default: {}, langs: {} };
+                }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+
+        let mod: typeof import('../src/handler/record');
+        try {
+            delete require.cache[recordPath];
+            mod = require(recordPath);
+        } finally {
+            Module._load = originalLoad;
+        }
+
+        const actor = makeStudentTa(rejudgeUid);
+        const detail = new (mod.RecordDetailHandler as any)();
+        detail.user = actor;
+        detail.rdoc = { ...objRecord };
+        detail.tdoc = hwContestDoc;
+        await detail.get(domainId, objRecord._id, false);
+        expect(detail.response.body.rdoc.status).to.equal(1);
+        expect(detail.response.body.recordScoreAction).to.deep.equal(expectedAction);
+
+        const list = new (mod.RecordListHandler as any)();
+        list.user = actor;
+        list.tdoc = hwContestDoc;
+        await list.get(domainId, 1, undefined, contestA);
+        expect(list.response.body.rdocs[0].status).to.equal(1);
+        expect(list.response.body.recordScoreActions[objRecord._id.toHexString()]).to.deep.equal(expectedAction);
+
+        const mainConn = new (mod.RecordMainConnectionHandler as any)();
+        mainConn.user = actor;
+        mainConn.tdoc = hwContestDoc;
+        mainConn.tid = contestA.toHexString();
+        mainConn.noTemplate = true;
+        mainConn.args = { domainId };
+        await mainConn.sendListBatch([{ ...objRecord }]);
+        expect(mainConn.sent[0].rdoc.status).to.equal(1);
+        expect(mainConn.sent[0].recordScoreAction).to.deep.equal(expectedAction);
+
+        const detailConn = new (mod.RecordDetailConnectionHandler as any)();
+        detailConn.user = actor;
+        detailConn.tdoc = hwContestDoc;
+        detailConn.pdoc = objProblem;
+        detailConn.noTemplate = true;
+        detailConn.args = { domainId };
+        await detailConn.sendUpdate({ ...objRecord });
+        clearTimeout(detailConn.disconnectTimeout);
+        expect(detailConn.sent[0].rdoc.status).to.equal(1);
+        expect(detailConn.sent[0].recordScoreAction).to.deep.equal(expectedAction);
     });
 
     it('keeps manage_exam_answers scoped to the granted contest without opening grades, roster, rapid-pass, rejudge, edit, or Vigil dashboard (A36/A37/A38/A39/X03)', async () => {

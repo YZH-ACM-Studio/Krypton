@@ -621,7 +621,7 @@ function NumberField({
   );
 }
 interface AutosaveDraftIssue {
-  area: 'basic' | 'time' | 'buffer' | 'other';
+  area: 'basic' | 'time' | 'lockAt' | 'retake' | 'buffer' | 'other';
   category: Category | null;
   severity: 'incomplete' | 'invalid';
   message: string;
@@ -676,6 +676,32 @@ function autosaveDraftIssue(
         message: '结束时间须晚于开放时间，修正后将自动保存。',
       };
     }
+    if (draft.lockTime !== '') {
+      const initialLockTime = initial.lockAt === null ? '' : localDate(new Date(initial.lockAt));
+      const effectiveLockAt = draft.lockTime === initialLockTime && initial.lockAt !== null
+        ? initial.lockAt
+        : draft.lockTime;
+      const lockMs = Date.parse(effectiveLockAt);
+      const beginMs = basic.beginAt === null ? null : Date.parse(basic.beginAt);
+      const endMs = basic.endAt === null ? null : Date.parse(basic.endAt);
+      if (!Number.isFinite(lockMs) || beginMs === null || endMs === null || lockMs < beginMs || lockMs >= endMs) {
+        return {
+          area: 'lockAt',
+          category: 'answer',
+          severity: 'invalid',
+          message: '已设置的封榜时间不在当前开放时间窗口内，请先清除封榜时间后再保存。',
+        };
+      }
+    }
+  }
+  const retake = draft.settings.retake;
+  if (retake.extra > 0 && retake.onlyAfterFail && retake.passScore === null) {
+    return {
+      area: 'retake',
+      category: 'advanced',
+      severity: 'invalid',
+      message: '开启「只有不及格才能重做」且允许重做前，请先在「成绩与反馈」设置及格线，或关闭「只有不及格才能重做」。',
+    };
   }
   const limitHours = draft.settings.personalLimit.hours;
   if (limitHours !== null && !isPositiveSafeIntMinutes(personalLimitMinutesOf(limitHours))) {
@@ -1261,6 +1287,19 @@ export function SetAdvancedSettings({
               />
             </div>
             {draftIssue?.area === 'time' ? <DraftIssueNotice issue={draftIssue} className="mt-3" /> : null}
+            {draftIssue?.area === 'lockAt' ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <DraftIssueNotice issue={draftIssue} />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => update({ ...draft, lockTime: '' })}
+                >
+                  清除封榜时间并保存
+                </Button>
+              </div>
+            ) : null}
           </Panel>
           <Panel title="作答方式">
             <div className={GRID}>
@@ -1440,6 +1479,19 @@ export function SetAdvancedSettings({
               />
               <NumberField label="及格线（分，留空不设）" value={retake.passScore} min={1} onChange={(passScore) => patchRetake({ passScore })} />
             </div>
+            {draftIssue?.area === 'retake' ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <DraftIssueNotice issue={draftIssue} />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => patchRetake({ onlyAfterFail: false })}
+                >
+                  关闭「只有不及格才能重做」并保存
+                </Button>
+              </div>
+            ) : null}
             {current.draw.enabled || hasWithdrawn ? (
               <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-fg-muted">
                 {current.draw.enabled
@@ -1524,13 +1576,32 @@ export function SetAdvancedSettings({
           <Panel title="重新作答">
             <div className={GRID}>
               <NumberField label="允许重新作答次数" value={retake.extra} onChange={(extra) => patchRetake({ extra: extra ?? 0 })} />
-              <Check label="只有不及格才能重做" value={retake.onlyAfterFail} onChange={(onlyAfterFail) => patchRetake({ onlyAfterFail })} />
+              <Check
+                label="只有不及格才能重做"
+                value={retake.onlyAfterFail}
+                disabled={retake.passScore === null && !retake.onlyAfterFail}
+                note={retake.passScore === null ? '需先在「成绩与反馈」设置及格线。' : undefined}
+                onChange={(onlyAfterFail) => patchRetake({ onlyAfterFail })}
+              />
               <Check
                 label="重做时须有完整个人限时"
                 value={retake.requireFullWindow}
                 onChange={(requireFullWindow) => patchRetake({ requireFullWindow })}
               />
             </div>
+            {draftIssue?.area === 'retake' ? (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <DraftIssueNotice issue={draftIssue} />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => patchRetake({ onlyAfterFail: false })}
+                >
+                  关闭「只有不及格才能重做」并保存
+                </Button>
+              </div>
+            ) : null}
           </Panel>
           {current.codePolicy !== 'acm' ? (
             <Panel title="随机抽题">

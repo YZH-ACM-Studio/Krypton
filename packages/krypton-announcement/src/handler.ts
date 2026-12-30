@@ -212,6 +212,7 @@ class AdminAnnounceEditHandler extends Handler {
     async get(_ctx: any, aid: ObjectId) {
         const doc = await getAnnouncement(this.domain._id, aid);
         if (!doc) throw new NotFoundError(localizedErrorText`announcement`, String(aid));
+        ensureCanEditAnnouncement(this.user, doc);
         const categories = await listCategories({ includeHidden: true });
         this.response.template = 'admin_announce_edit.html';
         this.response.body = {

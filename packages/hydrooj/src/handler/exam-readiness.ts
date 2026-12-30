@@ -20,7 +20,16 @@ function contestForCheck(domain: string, tid: ObjectId, reads: ReadinessReads = 
 export const readiness = new ReadinessRepository(db, readinessOnVigil, async (domainId, tid, uid, reads) => {
     const doc = await contestForCheck(domainId, tid, reads);
     if (!doc || storedSetConfigOrNull(doc)) return null;
-    const status = await contest.getStatus(domainId, tid, uid);
+    let status: Awaited<ReturnType<typeof contest.getStatus>> | null;
+    if (reads?.uids?.length) {
+        reads.statuses ??= (async () => {
+            const rows = await contest.getMultiStatus(domainId, { docId: tid, uid: { $in: reads.uids } }).toArray();
+            return new Map(rows.map((row) => [row.uid, row]));
+        })();
+        status = ((await reads.statuses).get(uid) as typeof status) ?? null;
+    } else {
+        status = await contest.getStatus(domainId, tid, uid);
+    }
     if (doc.rule !== 'exam') return { roundId: legacyExamRoundId(status), roundNo: 1 };
     return {
         issued: !!status?.startAt,

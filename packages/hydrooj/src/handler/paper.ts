@@ -3973,15 +3973,28 @@ class ExamModeAnnouncementsHandler extends ContestProblemListHandler {
             return;
         }
         const authoritativeDomainId = this.authoritativeDomainId();
-        const { previewMode, tsdoc, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
+        const { previewMode, tsdoc, isAdminBypass, teamContext } = await ensureExamModeAccess(this, authoritativeDomainId, tid, this.tdoc);
         this.tsdoc = tsdoc;
         const canManageContest = this.user.own(this.tdoc) || this.user.hasPerm(PERM.PERM_EDIT_CONTEST);
         if (!canManageContest && (contest.isNotStarted(this.tdoc) || (!tsdoc?.attend && !contest.isDone(this.tdoc)))) {
             bounceExamOverview(this, tid);
             return;
         }
+        const examControl = !isAdminBypass && !previewMode
+            ? await loadStudentExamControlProjection({
+                tdoc: this.tdoc,
+                uid: this.user._id,
+                tsdoc: tsdoc ?? null,
+                isTeamMember: teamContext?.teamRole === 'member',
+                statusUrl: controlStatusUrl(this, 'paper', tid),
+            })
+            : null;
+        if (examControl?.obscurePaper) {
+            bounceExamOverview(this, tid);
+            return;
+        }
         await super.get(authoritativeDomainId, tid);
-        await decorateExamMode(this, this.tdoc, 'announcements', 'exam_announcements.html', previewMode, teamContext);
+        await decorateExamMode(this, this.tdoc, 'announcements', 'exam_announcements.html', previewMode, teamContext, examControl);
     }
 }
 

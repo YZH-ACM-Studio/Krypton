@@ -824,9 +824,12 @@ export class HomeMessagesHandler extends Handler {
             const raw = m.from === this.user._id ? m.to : m.from;
             const targetArr = Array.isArray(raw) ? raw : [raw];
             for (const target of targetArr) {
+                const peer = udict[target];
                 parsed[target] ||= {
                     _id: target,
-                    udoc: { ...udict[target], avatarUrl: avatar(udict[target]?.avatar) },
+                    udoc: peer && typeof peer.serialize === 'function'
+                        ? { ...(peer.serialize(this) as Record<string, unknown>), avatarUrl: avatar(peer.avatar) }
+                        : { _id: peer?._id ?? target, uname: peer?.uname, avatarUrl: avatar(peer?.avatar) },
                     messages: [],
                 };
                 parsed[target].messages.push(m);

@@ -37,11 +37,11 @@ import { MiniTabs } from '@/components/ui/mini-tabs';
 import { Page, PageHeader, Toolbar } from '@/components/ui/page';
 import { Panel } from '@/components/ui/panel';
 import { Textarea } from '@/components/ui/textarea';
-import { confirmDialog, confirmFormSubmit } from '@/components/ui/dialog';
+import { confirmDialog, confirmFormSubmit, Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { MarkdownEditor, MarkdownView } from '@/components/markdown-renderer';
 import { useBootstrap, type GenericUserDoc } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
-import { fetchHydroResponse } from '@/lib/error-presenter';
+import { fetchHydroResponse, readHydroResponseError } from '@/lib/error-presenter';
 import { formatRelativeTime, makeInitials, replaceRouteTokens } from '@/lib/format';
 import { readMessageResponse } from '@/lib/message-response';
 
@@ -575,6 +575,7 @@ export function DiscussionDetailPage() {
   const draftPrefix = `krypton:discussion-draft:${encodeURIComponent(bs.domain.id)}:${bs.user.id}:${did}`;
   const replyEditor = useRef<ReplyEditorHandle>(null);
   const submission = useReplySubmission();
+  const [historyTarget, setHistoryTarget] = useState<HistoryTarget | null>(null);
   const canReact = !!permissions.canReact;
 
   // Floor 1 is the OP. Replies start at floor 2, DISCUSSION_REPLY_PAGE_SIZE per page.
@@ -700,10 +701,17 @@ export function DiscussionDetailPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-subtle">
               <span className="font-mono tabular">#1 (楼主)</span>
               {!inExamMode ? (
-                <a href={`${discussionUrl}/raw?history=1`} className="inline-flex items-center gap-1 hover:text-brand-fg" title="编辑历史">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-auto px-1.5 py-0.5 text-xs text-fg-subtle hover:text-brand-fg"
+                  title="编辑历史"
+                  onClick={() => setHistoryTarget({ title: '#1 (楼主) 编辑历史', rawUrl: `${discussionUrl}/raw` })}
+                >
                   <History className="size-3" />
                   历史
-                </a>
+                </Button>
               ) : null}
             </div>
             {ddoc.content ? <MentionedMarkdown content={ddoc.content} /> : <p className="text-sm text-fg-muted">无内容</p>}
@@ -786,13 +794,18 @@ export function DiscussionDetailPage() {
                         </Button>
                       ) : null}
                       {!inExamMode ? (
-                        <a
-                          href={`${discussionUrl}/raw?drid=${rid}&history=1`}
-                          className="inline-flex h-(--control-sm) items-center gap-1.5 rounded-md px-2.5 text-xs text-fg-muted hover:bg-surface-hover hover:text-fg"
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setHistoryTarget({
+                            title: `#${floor} 编辑历史`,
+                            rawUrl: `${discussionUrl}/${encodeURIComponent(rid)}/raw`,
+                          })}
                         >
                           <History className="size-3.5" />
                           历史
-                        </a>
+                        </Button>
                       ) : null}
                       {perms.canDelete ? (
                         <form
@@ -886,7 +899,135 @@ export function DiscussionDetailPage() {
       {canReply ? (
         <ReplyForm key={draftPrefix} draftKey={`${draftPrefix}:main`} submission={submission} editorRef={replyEditor} locked={ddoc.lock} />
       ) : null}
+
+      <DiscussionHistoryDialog
+        target={historyTarget}
+        udict={udict}
+        locale={locale}
+        onClose={() => setHistoryTarget(null)}
+      />
     </Page>
+  );
+}
+
+interface HistoryTarget {
+  title: string;
+  rawUrl: string;
+}
+
+interface DiscussionHistoryEntry {
+  uid?: number;
+  time?: string;
+  title?: string;
+  content?: string;
+}
+
+function parseDiscussionHistoryEntries(value: unknown): DiscussionHistoryEntry[] {
+  if (!Array.isArray(value)) return [];
+  const entries: DiscussionHistoryEntry[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    entries.push({
+      uid: typeof row.uid === 'number' ? row.uid : undefined,
+      time: typeof row.time === 'string' ? row.time : undefined,
+      title: typeof row.title === 'string' ? row.title : undefined,
+      content: typeof row.content === 'string' ? row.content : undefined,
+    });
+  }
+  return entries;
+}
+
+function DiscussionHistoryDialog({
+  target,
+  udict,
+  locale,
+  onClose,
+}: {
+  target: HistoryTarget | null;
+  udict: Record<string, GenericUserDoc>;
+  locale: string;
+  onClose: () => void;
+}) {
+  const [entries, setEntries] = useState<DiscussionHistoryEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  useEffect(() => {
+    if (!target) return undefined;
+    const controller = new AbortController();
+    setLoading(true);
+    setErrorMessage(null);
+    setEntries([]);
+    void (async () => {
+      try {
+        const res = await fetchHydroResponse(
+          `${target.rawUrl}?all=1`,
+          { headers: { Accept: 'application/json' }, signal: controller.signal },
+          '加载编辑历史失败',
+        );
+        if (!res.ok) {
+          const msg = await readHydroResponseError(res, '加载编辑历史失败');
+          if (!controller.signal.aborted) setErrorMessage(msg);
+          return;
+        }
+        const payload = (await res.json()) as { history?: unknown } | null;
+        if (!controller.signal.aborted) {
+          setEntries(parseDiscussionHistoryEntries(payload?.history));
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setErrorMessage(error instanceof Error && error.message ? error.message : '加载编辑历史失败');
+        }
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [target, reloadNonce]);
+
+  return (
+    <Dialog open={Boolean(target)} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{target?.title || '编辑历史'}</DialogTitle>
+          <DialogDescription>按时间倒序展示历次保存的修订内容。</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="space-y-4">
+          {loading ? <p className="text-sm text-fg-subtle">加载中…</p> : null}
+          {errorMessage ? (
+            <div className="space-y-2">
+              <Alert tone="danger">{errorMessage}</Alert>
+              <Button type="button" variant="secondary" size="sm" onClick={() => setReloadNonce((n) => n + 1)}>
+                重试
+              </Button>
+            </div>
+          ) : null}
+          {!loading && !errorMessage && entries.length === 0 ? (
+            <p className="text-sm text-fg-muted">暂无编辑历史。</p>
+          ) : null}
+          {!loading && !errorMessage && entries.map((entry, idx) => {
+            const author = entry.uid !== undefined ? getUser(udict, entry.uid) : undefined;
+            const authorLabel = author?.uname || (entry.uid !== undefined ? `UID ${entry.uid}` : '未知作者');
+            return (
+              <div key={`${entry.time || 'rev'}-${idx}`} className="rounded-lg border border-line bg-surface-sunken p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-fg-subtle">
+                  <span className="font-medium text-fg">{authorLabel}</span>
+                  <span>{entry.time ? formatRelativeTime(entry.time, locale) : ''}</span>
+                </div>
+                {entry.title ? <p className="mb-1 text-sm font-semibold text-fg">{entry.title}</p> : null}
+                {entry.content ? (
+                  <MarkdownView content={entry.content} />
+                ) : (
+                  <p className="text-xs text-fg-muted">无正文</p>
+                )}
+              </div>
+            );
+          })}
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
   );
 }
 

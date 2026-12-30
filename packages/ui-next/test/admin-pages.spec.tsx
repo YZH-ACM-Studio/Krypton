@@ -107,23 +107,29 @@ describe('admin dashboard pages', () => {
     expect(submitted).not.toHaveBeenCalled();
   });
 
-  it('summarizes judge health, compiler versions and language commands', () => {
+  it('summarizes judge health, compiler versions and language commands (#28:T04-D05)', () => {
     renderPage(<StatusPage />, 'status.html', {
-      ServerVersion: 'Krypton 2.0',
-      dbVersion: 'MongoDB 8',
-      JudgeCount: 3,
       stats: [
         {
-          _id: 'judge-online-1234',
+          _id: 'server-online-1234',
+          type: 'server',
           isOnline: true,
-          status: 'Ready',
-          memory: { used: 512 * 1024 * 1024, total: 1024 * 1024 * 1024 },
-          osinfo: { distro: 'Ubuntu', release: '24.04', arch: 'x64' },
-          cpu: { manufacturer: 'AMD', brand: 'EPYC', speed: 3.2 },
+          memory: { used: 256 * 1024 * 1024, total: 512 * 1024 * 1024 },
           reqCount: 18,
         },
         {
+          _id: 'judge-online-1234',
+          type: 'judge',
+          isOnline: true,
+          status: 'Ready',
+          stackSize: 8192,
+          memory: { used: 512 * 1024 * 1024, total: 1024 * 1024 * 1024 },
+          osinfo: { distro: 'Ubuntu', release: '24.04', arch: 'x64' },
+          cpu: { manufacturer: 'AMD', brand: 'EPYC', speed: 3.2 },
+        },
+        {
           _id: 'judge-offline-1234',
+          type: 'judge',
           isOnline: false,
           updateAt: '2026-07-25T12:00:00.000Z',
           memory: { used: 0, total: 0 },
@@ -134,9 +140,9 @@ describe('admin dashboard pages', () => {
     });
 
     expect(screen.getByRole('heading', { name: '系统状态' })).not.to.equal(null);
-    expect(screen.getByText('Krypton 2.0')).not.to.equal(null);
-    expect(screen.getByText('MongoDB 8')).not.to.equal(null);
+    // Excludes type: 'server' when counting online judges (1/2, not 2/3)
     expect(screen.getByText('1/2')).not.to.equal(null);
+    expect(screen.getByText('Stack 8 MB')).not.to.equal(null);
     expect(screen.getByText('Ready')).not.to.equal(null);
     expect(screen.getByText('离线')).not.to.equal(null);
     expect(screen.getByText('g++ 14.1.0')).not.to.equal(null);

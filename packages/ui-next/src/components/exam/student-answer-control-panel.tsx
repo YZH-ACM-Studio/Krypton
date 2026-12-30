@@ -93,6 +93,7 @@ export interface StudentAnswerControlPanelProps {
   actorUid?: number | null;
   student: StudentAnswerControlTarget;
   canManageExamAnswers: boolean;
+  examControlSupported?: boolean;
   /** Locked Vigil session ID captured when the proctor opens the drawer (A41). */
   expectedSessionId?: string | null;
   /** Set true when the machine/session switched away from the locked target (A41). */
@@ -212,6 +213,7 @@ export function StudentAnswerControlPanel({
   actorUid = null,
   student,
   canManageExamAnswers,
+  examControlSupported,
   expectedSessionId = null,
   sessionChanged = false,
   externalControlVersion = null,
@@ -267,7 +269,7 @@ export function StudentAnswerControlPanel({
   const commandSeqRef = useRef(0);
   const hasExplicitSetPublication = setPublication !== undefined;
   const resolvedRule = contestRule !== undefined ? contestRule : contestType;
-  const supported = contestType !== null && (
+  const supported = examControlSupported !== false && contestType !== null && (
     surface === 'vigil' && !hasExplicitSetPublication && contestRule === undefined && contestEndAt === undefined
       ? contestSupportsExamAnswerControl({
           type: contestType,
@@ -645,6 +647,15 @@ export function StudentAnswerControlPanel({
     failureReason: readonlyHint?.networkFailureReason,
   });
 
+  if (!supported) {
+    return (
+      <div className="space-y-3" data-slot="student-answer-control-panel" data-surface={surface}>
+        {identityHeader}
+        <Alert tone="info">当前活动不支持单人作答控制（例如草稿、练习或团队赛）。</Alert>
+      </div>
+    );
+  }
+
   // Read-only mode: no manage_exam_answers authorization (A36)
   if (!canManageExamAnswers) {
     const hintSync = readonlySyncLabel(readonlyHint);
@@ -682,15 +693,6 @@ export function StudentAnswerControlPanel({
             ) : null}
           </div>
         ) : null}
-      </div>
-    );
-  }
-
-  if (!supported) {
-    return (
-      <div className="space-y-3" data-slot="student-answer-control-panel" data-surface={surface}>
-        {identityHeader}
-        <Alert tone="info">当前活动不支持单人作答控制（例如草稿、练习或团队赛）。</Alert>
       </div>
     );
   }

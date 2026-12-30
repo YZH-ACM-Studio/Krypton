@@ -941,6 +941,7 @@ ${c.response.status} ${endTime - startTime}ms ${c.response.length}`);
                     if (Date.now() - lastHeartbeat > 80000) {
                         clean();
                         conn.terminate();
+                        return;
                     }
                     if (Date.now() - lastHeartbeat > 30000) conn.send('ping');
                 }, 40000);

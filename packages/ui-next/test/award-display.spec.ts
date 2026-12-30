@@ -98,9 +98,27 @@ describe('rankboard award display', () => {
         search: '',
       }),
     ).to.equal(false);
-    const rows = [{ rank: 1 }, { rank: 4 }, { rank: 2 }];
-    expect(rankboardTableRows(rows, false).map((row) => row.rank)).to.deep.equal([4]);
-    expect(rankboardTableRows(rows, true).map((row) => row.rank)).to.deep.equal([1, 4, 2]);
+    const rows = [{ rank: 1, person: { _id: 'p1' } }, { rank: 4, person: { _id: 'p4' } }, { rank: 2, person: { _id: 'p2' } }];
+    expect(rankboardTableRows(rows, false, new Set(['p1', 'p2'])).map((row) => row.rank)).to.deep.equal([4]);
+    expect(rankboardTableRows(rows, true, new Set(['p1', 'p2'])).map((row) => row.rank)).to.deep.equal([1, 4, 2]);
+    const tiedThird = [
+      { rank: 1, person: { _id: 'a' } },
+      { rank: 2, person: { _id: 'b' } },
+      { rank: 3, person: { _id: 'c' } },
+      { rank: 3, person: { _id: 'd' } },
+    ];
+    expect(
+      rankboardTableRows(tiedThird, false, new Set(['a', 'b', 'c'])).map((row) => row.person._id),
+    ).to.deep.equal(['d']);
+    const tiedFirst = [
+      { rank: 1, person: { _id: 'a' } },
+      { rank: 1, person: { _id: 'b' } },
+      { rank: 3, person: { _id: 'c' } },
+      { rank: 4, person: { _id: 'd' } },
+    ];
+    expect(
+      rankboardTableRows(tiedFirst, false, new Set(['a', 'b', 'c'])).map((row) => row.person._id),
+    ).to.deep.equal(['d']);
     const gold = tallyAwards([{ type: 'icpc_gold' }, { type: 'icpc_ec_gold' }], typeMap);
     const moreGold = tallyAwards([{ type: 'icpc_gold' }], typeMap);
     expect(mergeAwardTally(gold, moreGold).icpc.gold).to.deep.equal({ regular: 2, extra: 1 });

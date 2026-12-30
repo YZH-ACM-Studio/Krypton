@@ -26,6 +26,12 @@ before(async () => {
                     db, ObjectId, Handler: class {}, Types: {}, param: () => () => undefined,
                     PERM: { PERM_EDIT_DOMAIN: 1n }, PRIV: { PRIV_EDIT_SYSTEM: 1 },
                     ...require('@hydrooj/framework/error'),
+                    PrivilegeError: class PrivilegeError extends Error {
+                        constructor(public priv?: number) {
+                            super('PrivilegeError');
+                            this.name = 'PrivilegeError';
+                        }
+                    },
                 };
             }
             return original.call(this, request, parent, isMain);
@@ -101,4 +107,37 @@ it('fetches read IDs once, with a shared total for the first 20 rows and no cate
     assert.ok(next.docs.every((d) => d.title.startsWith('local-')));
     assert.equal((await unread(12)).count, 21);
     assert.equal((await model.listUnreadForUser(11, 'class-b'))[0].title, 'other');
+});
+
+it('rejects domain admin GET on global announcement edit route with PrivilegeError (#25:T08-A8)', async () => {
+    const EditHandler = routes.get('admin_announce_edit')!;
+    const globalDoc = await client.db('announcement_test').collection('announcement.docs').findOne({ scope: 'global' });
+    const localDoc = await client.db('announcement_test').collection('announcement.docs').findOne({ scope: 'domain', domainId: 'class-a' });
+    assert.ok(globalDoc && localDoc);
+
+    const domainAdmin = { _id: 99, hasPerm: () => true, hasPriv: () => false };
+    const sysAdmin = { _id: 2, hasPerm: () => true, hasPriv: () => true };
+
+    const denied = Object.assign(new EditHandler(), {
+        response: {},
+        user: domainAdmin,
+        domain: { _id: 'class-a' },
+    }) as { get: (ctx: unknown, aid: ObjectId) => Promise<void>; response: { body?: any } };
+    await assert.rejects(() => denied.get({}, globalDoc._id), (err: any) => err?.name === 'PrivilegeError');
+
+    const localOk = Object.assign(new EditHandler(), {
+        response: {},
+        user: domainAdmin,
+        domain: { _id: 'class-a' },
+    }) as { get: (ctx: unknown, aid: ObjectId) => Promise<void>; response: { body?: any } };
+    await localOk.get({}, localDoc._id);
+    assert.equal(localOk.response.body.doc._id, String(localDoc._id));
+
+    const sysOk = Object.assign(new EditHandler(), {
+        response: {},
+        user: sysAdmin,
+        domain: { _id: 'class-a' },
+    }) as { get: (ctx: unknown, aid: ObjectId) => Promise<void>; response: { body?: any } };
+    await sysOk.get({}, globalDoc._id);
+    assert.equal(sysOk.response.body.doc._id, String(globalDoc._id));
 });

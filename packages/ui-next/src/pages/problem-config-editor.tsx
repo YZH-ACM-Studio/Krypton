@@ -92,6 +92,9 @@ import {
   autoPair,
   classify,
   inspectJudgeConfig,
+  isDefaultOrMinSubtaskType,
+  isInvalidMinCaseScore,
+  resolveAllocatedSubtaskScores,
   type ValidationIssue,
 } from '@/lib/judge-config';
 import {
@@ -128,21 +131,22 @@ const PROBLEM_TYPES: { value: ProblemType; label: string; desc: string }[] = [
   { value: 'default', label: '传统评测', desc: '标准输入输出，逐用例判分' },
   { value: 'submit_answer', label: '提交答案', desc: '上传答案文件' },
   { value: 'interactive', label: '交互题', desc: '需要 interactor' },
-  { value: 'communication', label: '通信题', desc: '需要 user + manager' },
+  { value: 'communication', label: '通信题', desc: '需要 manager' },
 ];
 
 const CHECKER_OPTIONS: { value: CheckerType; label: string; desc: string }[] = [
   { value: 'default', label: '默认', desc: '逐 token 严格比较' },
   { value: 'strict', label: '严格', desc: '逐字节比较，包括空白' },
-  { value: 'float', label: '浮点', desc: '浮点容差，需指定精度' },
+  { value: 'testlib', label: 'Testlib', desc: 'Testlib 风格 checker — 需上传 checker 文件' },
   { value: 'lemon', label: 'Lemon', desc: 'Lemon 风格 checker — 需上传 checker 文件' },
   { value: 'syzoj', label: 'SYZOJ', desc: 'SYZOJ 风格 checker — 需上传 checker 文件' },
-  { value: 'testlib', label: 'Testlib', desc: 'Testlib 风格 checker — 需上传 checker 文件' },
-  { value: 'custom', label: '自定义', desc: '使用上传的 checker 文件' },
+  { value: 'hustoj', label: 'HUSTOJ', desc: 'HUSTOJ 风格 checker — 需上传 checker 文件' },
+  { value: 'qduoj', label: 'QDUOJ', desc: 'QDUOJ 风格 checker — 需上传 checker 文件' },
+  { value: 'kattis', label: 'Kattis', desc: 'Kattis 风格 checker — 需上传 checker 文件' },
 ];
 
 /** All checker types that require a `checker:` file path in the YAML. */
-const CHECKER_TYPES_NEEDING_FILE: CheckerType[] = ['lemon', 'syzoj', 'testlib', 'custom'];
+const CHECKER_TYPES_NEEDING_FILE: CheckerType[] = ['hustoj', 'lemon', 'qduoj', 'syzoj', 'testlib', 'kattis'];
 
 function parseUploadedTestdata(body?: Record<string, unknown>): ProblemFileEntry[] | null {
   const raw = body?.testdata;
@@ -333,9 +337,11 @@ export function ProblemConfigEditor({
   );
 
   const onDragStart = (e: DragStartEvent) => {
+    if (readOnly) return;
     setDraggedItem(e.active.data.current as DraggedItem);
   };
   const onDragEnd = (e: DragEndEvent) => {
+    if (readOnly) return;
     const active = e.active.data.current as DraggedItem | undefined;
     const over = e.over?.data.current as DropTarget | undefined;
     setDraggedItem(null);
@@ -556,7 +562,7 @@ export function ProblemConfigEditor({
         <>
           {/* Basic config strip */}
           <fieldset disabled={readOnly} className="shrink-0">
-            <BasicConfigStrip config={config} updateConfig={updateConfig} files={files} />
+            <BasicConfigStrip config={config} updateConfig={updateConfig} files={files} readOnly={readOnly} />
           </fieldset>
 
           <Panel className="shrink-0 sm:hidden">
@@ -649,10 +655,12 @@ function BasicConfigStrip({
   config,
   updateConfig,
   files,
+  readOnly = false,
 }: {
   config: JudgeConfig;
   updateConfig: (m: (c: JudgeConfig) => JudgeConfig) => void;
   files: ProblemFileEntry[];
+  readOnly?: boolean;
 }) {
   const [showAdvanced, setShowAdvanced] = useState(false);
   return (
@@ -662,27 +670,30 @@ function BasicConfigStrip({
           <Field label="题目类型">
             <SimpleSelect
               value={config.type}
+              disabled={readOnly}
+              ariaLabel="题目类型"
               onValueChange={(v) => updateConfig((c) => ({ ...c, type: v as ProblemType }))}
               size="sm"
               options={PROBLEM_TYPES.map((p) => ({ value: p.value, label: p.label }))}
             />
           </Field>
           <Field label="时间限制">
-            <DurationInput value={config.time} onChange={(v) => updateConfig((c) => ({ ...c, time: v }))} placeholder="默认 1" size="md" />
+            <DurationInput value={config.time} onChange={(v) => updateConfig((c) => ({ ...c, time: v }))} placeholder="默认 1" size="md" disabled={readOnly} />
           </Field>
           <Field label="内存限制">
-            <MemoryInput value={config.memory} onChange={(v) => updateConfig((c) => ({ ...c, memory: v }))} placeholder="默认 256" size="md" />
+            <MemoryInput value={config.memory} onChange={(v) => updateConfig((c) => ({ ...c, memory: v }))} placeholder="默认 256" size="md" disabled={readOnly} />
           </Field>
           <Field label="Checker">
             <SimpleSelect
               value={config.checker_type || 'default'}
+              disabled={readOnly}
+              ariaLabel="Checker"
               onValueChange={(v) =>
                 updateConfig((c) => ({
                   ...c,
                   checker_type: v as CheckerType,
                   // Preserve the file path when switching among checker-types
-                  // that need a file (lemon/syzoj/testlib/custom), drop it
-                  // when going back to a fileless type.
+                  // that need a file, drop it when going back to a fileless type.
                   checker: CHECKER_TYPES_NEEDING_FILE.includes(v as CheckerType) ? c.checker : undefined,
                 }))
               }
@@ -693,58 +704,26 @@ function BasicConfigStrip({
         </div>
 
         {/* Conditional fields per checker / type */}
-        {config.checker_type === 'float' ||
-        (config.checker_type && CHECKER_TYPES_NEEDING_FILE.includes(config.checker_type as CheckerType)) ||
+        {(config.checker_type && CHECKER_TYPES_NEEDING_FILE.includes(config.checker_type as CheckerType)) ||
         config.type === 'interactive' ||
         config.type === 'communication' ||
         config.type === 'submit_answer' ||
         showAdvanced ? (
           <div className="grid gap-3 border-t border-line pt-3 sm:grid-cols-2 lg:grid-cols-4">
-            {config.checker_type === 'float' ? (
-              <>
-                <Field label="相对误差">
-                  <Input
-                    type="number"
-                    step="any"
-                    value={config.float_relative ?? ''}
-                    placeholder="1e-6"
-                    onChange={(e) =>
-                      updateConfig((c) => ({ ...c, float_relative: e.target.value === '' ? undefined : Number.parseFloat(e.target.value) }))
-                    }
-                  />
-                </Field>
-                <Field label="绝对误差">
-                  <Input
-                    type="number"
-                    step="any"
-                    value={config.float_absolute ?? ''}
-                    placeholder="1e-6"
-                    onChange={(e) =>
-                      updateConfig((c) => ({ ...c, float_absolute: e.target.value === '' ? undefined : Number.parseFloat(e.target.value) }))
-                    }
-                  />
-                </Field>
-              </>
-            ) : null}
             {config.checker_type && CHECKER_TYPES_NEEDING_FILE.includes(config.checker_type as CheckerType) ? (
               <Field label="Checker 文件">
-                <FilePicker value={config.checker || ''} files={files} onChange={(v) => updateConfig((c) => ({ ...c, checker: v }))} />
+                <FilePicker value={config.checker || ''} files={files} disabled={readOnly} onChange={(v) => updateConfig((c) => ({ ...c, checker: v }))} />
               </Field>
             ) : null}
             {config.type === 'interactive' ? (
               <Field label="Interactor 文件">
-                <FilePicker value={config.interactor || ''} files={files} onChange={(v) => updateConfig((c) => ({ ...c, interactor: v }))} />
+                <FilePicker value={config.interactor || ''} files={files} disabled={readOnly} onChange={(v) => updateConfig((c) => ({ ...c, interactor: v }))} />
               </Field>
             ) : null}
             {config.type === 'communication' ? (
-              <>
-                <Field label="User 文件">
-                  <FilePicker value={config.user || ''} files={files} onChange={(v) => updateConfig((c) => ({ ...c, user: v }))} />
-                </Field>
-                <Field label="Manager 文件">
-                  <FilePicker value={config.manager || ''} files={files} onChange={(v) => updateConfig((c) => ({ ...c, manager: v }))} />
-                </Field>
-              </>
+              <Field label="Manager 文件">
+                <FilePicker value={config.manager || ''} files={files} disabled={readOnly} onChange={(v) => updateConfig((c) => ({ ...c, manager: v }))} />
+              </Field>
             ) : null}
             {config.type === 'submit_answer' ? (
               <Field label="文件名模板">
@@ -985,10 +964,11 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-function FilePicker({ value, files, onChange }: { value: JudgeProgram; files: ProblemFileEntry[]; onChange: (v: JudgeProgram) => void }) {
+function FilePicker({ value, files, onChange, disabled }: { value: JudgeProgram; files: ProblemFileEntry[]; onChange: (v: JudgeProgram) => void; disabled?: boolean }) {
   return (
     <SimpleSelect
       value={typeof value === 'string' ? value : value.file}
+      disabled={disabled}
       onValueChange={(file) => onChange(file && typeof value !== 'string' ? { ...value, file } : file)}
       size="sm"
       placeholder="— 选择文件 —"
@@ -1213,7 +1193,7 @@ function FilesColumn({
             {files.length === 0 ? '暂无文件，先上传一些' : usedInPairs.size === files.length ? '所有文件已分配' : '无匹配文件'}
           </p>
         ) : (
-          filtered.map((f) => <FileRow key={f.name} f={f} onOpen={() => onOpenFile(f)} />)
+          filtered.map((f) => <FileRow key={f.name} f={f} onOpen={() => onOpenFile(f)} readOnly={readOnly} />)
         )}
       </ScrollArea>
 
@@ -1251,11 +1231,12 @@ function FilesColumn({
   );
 }
 
-function FileRow({ f, onOpen }: { f: ProblemFileEntry; onOpen?: () => void }) {
+function FileRow({ f, onOpen, readOnly = false }: { f: ProblemFileEntry; onOpen?: () => void; readOnly?: boolean }) {
   const cls = classify(f.name);
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `file:${f.name}`,
     data: { kind: 'file', name: f.name, cls: cls.kind } satisfies DraggedItem,
+    disabled: readOnly,
   });
   return (
     <div
@@ -1271,11 +1252,12 @@ function FileRow({ f, onOpen }: { f: ProblemFileEntry; onOpen?: () => void }) {
         variant="ghost"
         size="sm"
         iconOnly
-        className="cursor-grab active:cursor-grabbing"
+        disabled={readOnly}
+        className={readOnly ? 'cursor-not-allowed opacity-45' : 'cursor-grab active:cursor-grabbing'}
         aria-label="拖动以分配"
         title="拖动以分配"
-        {...attributes}
-        {...listeners}
+        {...(readOnly ? {} : attributes)}
+        {...(readOnly ? {} : listeners)}
       >
         <GripVertical />
       </Button>
@@ -1300,8 +1282,8 @@ function FileRow({ f, onOpen }: { f: ProblemFileEntry; onOpen?: () => void }) {
         size="sm"
         iconOnly
         onClick={onOpen}
-        aria-label="编辑文件"
-        title="编辑文件"
+        aria-label={readOnly ? '查看文件' : '编辑文件'}
+        title={readOnly ? '查看文件' : '编辑文件'}
         className="invisible group-hover:visible focus-visible:visible"
       >
         <FileEdit />
@@ -1346,6 +1328,7 @@ function CasesColumn({
   const { setNodeRef: dropRef, isOver } = useDroppable({
     id: 'drop:case-pool',
     data: { kind: 'case-pool' } satisfies DropTarget,
+    disabled: readOnly,
   });
 
   const toggleSel = (i: number) => {
@@ -1443,9 +1426,10 @@ function CasesColumn({
                 idx={i}
                 fileSet={fileSet}
                 selected={selected.has(i)}
-                onToggleSelect={() => toggleSel(i)}
+                onToggleSelect={readOnly ? undefined : () => toggleSel(i)}
                 onRemove={() => removeCase(i)}
                 onUpdate={(patch) => updateCase(i, patch)}
+                readOnly={readOnly}
               />
             ))}
           </>
@@ -1464,6 +1448,7 @@ function CaseRow({
   onRemove,
   onUpdate,
   stid,
+  readOnly = false,
 }: {
   c: JudgeCase;
   idx: number;
@@ -1473,11 +1458,13 @@ function CaseRow({
   onRemove: () => void;
   onUpdate: (patch: Partial<JudgeCase>) => void;
   stid?: number;
+  readOnly?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `case:${stid ?? 'flat'}:${idx}`,
     data: { kind: 'case', case: c, fromStid: stid, fromIdx: idx } satisfies DraggedItem,
+    disabled: readOnly,
   });
   const inputMissing = c.input && c.input !== '/dev/null' && !fileSet.has(c.input);
   const outputMissing = c.output && c.output !== '/dev/null' && !fileSet.has(c.output);
@@ -1486,10 +1473,12 @@ function CaseRow({
   const { setNodeRef: dropInputRef, isOver: overInput } = useDroppable({
     id: `drop:case:${stid ?? 'flat'}:${idx}:input`,
     data: { kind: 'case-input', stid, idx } satisfies DropTarget,
+    disabled: readOnly,
   });
   const { setNodeRef: dropOutputRef, isOver: overOutput } = useDroppable({
     id: `drop:case:${stid ?? 'flat'}:${idx}:output`,
     data: { kind: 'case-output', stid, idx } satisfies DropTarget,
+    disabled: readOnly,
   });
 
   return (
@@ -1498,18 +1487,19 @@ function CaseRow({
       className={cn('rounded-lg border bg-surface text-xs', isDragging && 'invisible', selected ? 'border-brand' : 'border-line')}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-1 p-1.5">
-        {onToggleSelect ? <Checkbox checked={selected} onChange={onToggleSelect} /> : null}
+        {onToggleSelect ? <Checkbox checked={selected} disabled={readOnly} onChange={onToggleSelect} /> : null}
         {/* Dedicated drag handle — only this grip triggers drag, so the input fields stay typeable. */}
         <Button
           type="button"
           variant="ghost"
           size="sm"
           iconOnly
-          className="cursor-grab active:cursor-grabbing"
+          disabled={readOnly}
+          className={readOnly ? 'cursor-not-allowed opacity-45' : 'cursor-grab active:cursor-grabbing'}
           aria-label="拖动用例"
           title="拖动用例"
-          {...attributes}
-          {...listeners}
+          {...(readOnly ? {} : attributes)}
+          {...(readOnly ? {} : listeners)}
         >
           <GripVertical />
         </Button>
@@ -1525,6 +1515,7 @@ function CaseRow({
             <StatusDot tone="info" />
             <Input
               value={c.input}
+              disabled={readOnly}
               onChange={(e) => onUpdate({ input: e.target.value })}
               placeholder="input"
               size="sm"
@@ -1542,6 +1533,7 @@ function CaseRow({
             <StatusDot tone="violet" />
             <Input
               value={c.output}
+              disabled={readOnly}
               onChange={(e) => onUpdate({ output: e.target.value })}
               placeholder="output"
               size="sm"
@@ -1553,7 +1545,7 @@ function CaseRow({
         <Button type="button" variant="ghost" size="sm" iconOnly onClick={() => setExpanded(!expanded)} aria-label="高级" title="高级">
           <Settings />
         </Button>
-        <Button type="button" variant="danger-soft" size="sm" iconOnly onClick={onRemove} aria-label="移除用例">
+        <Button type="button" variant="danger-soft" size="sm" iconOnly disabled={readOnly} onClick={onRemove} aria-label="移除用例">
           <X />
         </Button>
       </div>
@@ -1561,16 +1553,17 @@ function CaseRow({
         <div className="grid grid-cols-1 gap-2 border-t border-line bg-surface-sunken p-2 sm:grid-cols-2">
           <label className="space-y-1">
             <span className="text-2xs text-fg-subtle">时间覆写</span>
-            <DurationInput value={c.time} onChange={(v) => onUpdate({ time: v })} placeholder="留空 = 默认" />
+            <DurationInput value={c.time} disabled={readOnly} onChange={(v) => onUpdate({ time: v })} placeholder="留空 = 默认" />
           </label>
           <label className="space-y-1">
             <span className="text-2xs text-fg-subtle">内存覆写</span>
-            <MemoryInput value={c.memory} onChange={(v) => onUpdate({ memory: v })} placeholder="留空 = 默认" />
+            <MemoryInput value={c.memory} disabled={readOnly} onChange={(v) => onUpdate({ memory: v })} placeholder="留空 = 默认" />
           </label>
           <label className="space-y-1 sm:col-span-2">
             <span className="text-2xs text-fg-subtle">测试点提示（PTA 风格，显示在评测详情该测试点旁）</span>
             <Textarea
               value={c.hint || ''}
+              disabled={readOnly}
               onChange={(e) => onUpdate({ hint: e.target.value || undefined })}
               placeholder="留空 = 无提示"
               rows={2}
@@ -1579,6 +1572,7 @@ function CaseRow({
           <TestCaseHintScope
             label={`${stid === undefined ? '' : `子任务 ${stid} `}测试点 ${idx + 1} 文字提示可见范围`}
             item={c}
+            disabled={readOnly}
             onChange={onUpdate}
           />
           <label className="space-y-1 sm:col-span-2">
@@ -1586,13 +1580,14 @@ function CaseRow({
             <Input
               type="url"
               size="sm"
+              disabled={readOnly}
               value={c.videoUrl || ''}
               onChange={(e) => onUpdate({ videoUrl: e.target.value.trim() || undefined })}
               placeholder="https://…（留空 = 无视频）"
             />
           </label>
           <label className="flex items-center gap-1.5 sm:col-span-2">
-            <Switch checked={(c.videoPublic ?? c.hintPublic) === true} onChange={(e) => onUpdate({ videoPublic: e.target.checked })} />
+            <Switch checked={(c.videoPublic ?? c.hintPublic) === true} disabled={readOnly} onChange={(e) => onUpdate({ videoPublic: e.target.checked })} />
             <span className="text-2xs text-fg-subtle">视频对外公开（未单独设置时仅跟随题库的「公开」选项）</span>
           </label>
         </div>
@@ -1625,6 +1620,7 @@ function SubtasksColumn({
   readOnly?: boolean;
 }) {
   const subtasks = config.subtasks || [];
+  const allocatedScores = useMemo(() => resolveAllocatedSubtaskScores(subtasks), [subtasks]);
   return (
     <section className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-2 pb-2">
@@ -1661,12 +1657,14 @@ function SubtasksColumn({
               <SubtaskEditor
                 key={s.id}
                 subtask={s}
+                effectiveScore={s.id !== undefined ? allocatedScores.get(s.id) ?? s.score : s.score}
                 fileSet={fileSet}
                 allIds={subtasks.map((x) => x.id!).filter((id) => id !== s.id)}
                 onUpdate={(patch) => updateSubtask(s.id!, patch)}
                 onRemove={() => removeSubtask(s.id!)}
                 onUpdateCase={(idx, patch) => updateCase(idx, patch, s.id)}
                 onRemoveCase={(idx) => removeCase(idx, s.id)}
+                readOnly={readOnly}
               />
             ))}
           </fieldset>
@@ -1687,27 +1685,36 @@ function SubtaskDepLines({ subtasks: _subtasks }: { subtasks: JudgeSubtask[] }) 
 
 function SubtaskEditor({
   subtask,
+  effectiveScore,
   fileSet,
   allIds,
   onUpdate,
   onRemove,
   onUpdateCase,
   onRemoveCase,
+  readOnly = false,
 }: {
   subtask: JudgeSubtask;
+  effectiveScore?: number;
   fileSet: Set<string>;
   allIds: number[];
   onUpdate: (patch: Partial<JudgeSubtask>) => void;
   onRemove: () => void;
   onUpdateCase: (idx: number, patch: Partial<JudgeCase>) => void;
   onRemoveCase: (idx: number) => void;
+  readOnly?: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [showDepPicker, setShowDepPicker] = useState(false);
   const { setNodeRef, isOver } = useDroppable({
     id: `drop:subtask:${subtask.id}`,
     data: { kind: 'subtask', stid: subtask.id! } satisfies DropTarget,
+    disabled: readOnly,
   });
+  const resolvedScore = effectiveScore ?? subtask.score;
+  const hasMinScoreConflict =
+    isDefaultOrMinSubtaskType(subtask.type) &&
+    subtask.cases.some((c) => isInvalidMinCaseScore(c.score, resolvedScore));
 
   return (
     <div ref={setNodeRef} className="min-w-0">
@@ -1729,6 +1736,7 @@ function SubtaskEditor({
             type="number"
             size="sm"
             step="any"
+            disabled={readOnly}
             value={subtask.score ?? ''}
             onChange={(e) => onUpdate({ score: e.target.value === '' ? undefined : e.target.valueAsNumber })}
             placeholder="分数"
@@ -1737,7 +1745,18 @@ function SubtaskEditor({
           />
           <SimpleSelect
             value={subtask.type || 'min'}
-            onValueChange={(v) => onUpdate({ type: v as ScoreMode })}
+            disabled={readOnly}
+            onValueChange={(v) => {
+              const mode = v as ScoreMode;
+              if (mode === 'min' && subtask.cases.some((c) => c.score !== undefined)) {
+                onUpdate({
+                  type: mode,
+                  cases: subtask.cases.map(({ score: _score, ...rest }) => rest),
+                });
+                return;
+              }
+              onUpdate({ type: mode });
+            }}
             size="sm"
             className="w-20 shrink-0"
             ariaLabel="算分模式"
@@ -1747,10 +1766,24 @@ function SubtaskEditor({
               { value: 'max', label: 'max' },
             ]}
           />
-          <Button type="button" variant="secondary" size="sm" onClick={() => setShowDepPicker(!showDepPicker)} title="依赖">
+          {hasMinScoreConflict && !readOnly ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                onUpdate({
+                  cases: subtask.cases.map(({ score: _score, ...rest }) => rest),
+                })
+              }
+            >
+              清除测试点分值
+            </Button>
+          ) : null}
+          <Button type="button" variant="secondary" size="sm" disabled={readOnly} onClick={() => setShowDepPicker(!showDepPicker)} title="依赖">
             if: [{(subtask.if || []).join(', ') || '—'}]
           </Button>
-          <Button type="button" variant="danger-soft" size="sm" iconOnly aria-label="删除测试点" onClick={onRemove}>
+          <Button type="button" variant="danger-soft" size="sm" iconOnly disabled={readOnly} aria-label="删除测试点" onClick={onRemove}>
             <Trash2 />
           </Button>
         </div>
@@ -1798,6 +1831,7 @@ function SubtaskEditor({
                   stid={subtask.id}
                   onRemove={() => onRemoveCase(i)}
                   onUpdate={(patch) => onUpdateCase(i, patch)}
+                  readOnly={readOnly}
                 />
               ))
             )}

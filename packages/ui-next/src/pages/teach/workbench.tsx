@@ -22,7 +22,7 @@ import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { useBootstrap } from '@/lib/bootstrap';
 import { useClockNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { AdvancedTab } from './tabs/advanced';
-import { ManagementTab } from './tabs/management';
+import { hasManagementTools, ManagementTab } from './tabs/management';
 import { GradesTab } from './tabs/grades';
 import { OverviewTab } from './tabs/overview';
 import type { PassRateProblemSelection, PassRateViewState } from './tabs/overview-pass-rates';
@@ -183,7 +183,8 @@ function StatusMark({ status }: { status: TeachStatus }) {
   );
 }
 
-function visibleTabsFor(type: TeachType, caps: EffectiveTeachCapabilities): TeachTab[] {
+function visibleTabsFor(payload: TeachWorkbenchPayload, caps: EffectiveTeachCapabilities): TeachTab[] {
+  const type = payload.container.type;
   return teachTabsFor(type).filter((tab) => {
     if (tab === 'overview' || tab === 'problems') return true;
     if (tab === 'students') {
@@ -199,10 +200,10 @@ function visibleTabsFor(type: TeachType, caps: EffectiveTeachCapabilities): Teac
         || caps.canGenerateCopyShareCode
         || caps.canGenerateCollabShareCode;
     }
-    if (tab === 'grades') return caps.canViewGrades || caps.canGrade || caps.canViewRoster;
+    if (tab === 'grades') return caps.canViewGrades || caps.canGrade || (type === 'practice' && caps.canViewRoster);
     if (tab === 'records') return caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
-    if (tab === 'management') return caps.canOperateRuntime || caps.canViewCode;
-    if (tab === 'advanced') return caps.canEditContent || caps.canManageCollaborators;
+    if (tab === 'management') return hasManagementTools(payload);
+    if (tab === 'advanced') return caps.canEditContent || (type !== 'practice' && type !== 'homework' && caps.canManageCollaborators);
     return true;
   });
 }
@@ -414,7 +415,7 @@ function WorkbenchView({
   const exportFilter = useRef<GradeFilter | null>(null);
   const container = payload.container;
   const caps = effectiveTeachCapabilities(payload.capabilities);
-  const allowedTabs = visibleTabsFor(container.type, caps);
+  const allowedTabs = visibleTabsFor(payload, caps);
   const [tab, setTab] = useState<TeachTab>(() => {
     const requested = tabFromLocation(container.type);
     return allowedTabs.includes(requested) ? requested : 'overview';

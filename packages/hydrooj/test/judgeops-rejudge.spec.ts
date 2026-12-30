@@ -30,6 +30,9 @@ const recordStub = {
             project() {
                 return this;
             },
+            sort() {
+                return this;
+            },
             limit() {
                 return this;
             },
@@ -200,5 +203,22 @@ describe('F11 JudgeRejudgeHandler gate bypass and dryRun consistency', () => {
         );
         assert.equal(judgeCalls.length, 2);
         assert.equal(oplogCalls.length, 1);
+    });
+
+    it('excludes non-rejudgeable pretest/verify/generate/virtual/hack/manualGrade records in JudgeStuckHandler matching JudgeRejudgeHandler (#28:T04-D06)', async () => {
+        const stuckHandler = Reflect.construct(judgeops.JudgeStuckHandler, []);
+        stuckHandler.response = {};
+        stuckHandler.user = { _id: 2, uname: 'judge-worker' };
+
+        await stuckHandler.get();
+        assert.equal(queries.length, 1);
+        const stuckQuery = queries[0];
+        assert.deepEqual(stuckQuery.contest, { $nin: [GENERATE, PRETEST, VERIFY] });
+        assert.deepEqual(stuckQuery.virtualAttemptId, { $exists: false });
+        assert.deepEqual(stuckQuery['files.hack'], { $exists: false });
+        assert.deepEqual(stuckQuery.manualPending, { $ne: true });
+        assert.deepEqual(stuckQuery.manualGrade, { $exists: false });
+        assert.ok(Array.isArray(stuckQuery.$or));
+        assert.deepEqual(stuckQuery.$or[1].manualPending, { $ne: true });
     });
 });

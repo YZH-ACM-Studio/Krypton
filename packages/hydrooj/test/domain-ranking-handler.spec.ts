@@ -18,6 +18,7 @@ let directoryReads = 0;
 let directoryUids: number[] = [];
 let rankReads = 0;
 let hydrated: number[] = [];
+let wrapHydratedUser: ((uid: number, row: { _id: number; uname: string }) => Record<string, unknown>) | null = null;
 const userMultiCalls: Array<{ filter: object; projection?: Record<string, unknown> }> = [];
 
 interface Body {
@@ -113,7 +114,10 @@ before(async () => {
                             hydrated = uids;
                             const users = await database.collection<{ _id: number; uname: string }>('user').find({ _id: { $in: uids } }).toArray();
                             const byId = new Map(users.map((row) => [row._id, row]));
-                            return Object.fromEntries(uids.map((uid) => [uid, byId.get(uid) ?? { _id: 0, uname: 'Guest' }]));
+                            return Object.fromEntries(uids.map((uid) => {
+                                const base = byId.get(uid) ?? { _id: 0, uname: 'Guest' };
+                                return [uid, wrapHydratedUser ? wrapHydratedUser(uid, base) : base];
+                            }));
                         },
                     };
                 }
@@ -366,4 +370,84 @@ it('fails fast when a domain.user row has no backing user document even though U
     await assert.rejects(handler.get(domainId, 1), /Ranking user missing: domain=orphan-rp uid=999/);
     handler.args = { sort: 'ac', order: 'desc' };
     await assert.rejects(handler.get(domainId, 1), /Ranking user missing: domain=orphan-rp uid=999/);
+});
+
+it('hydrates fast-path self avatarUrl/_udoc and serializes udocs/self without private User field leaks (#25:T08-A5 & #39:T08-3-04)', async () => {
+    const serializer = require('@hydrooj/framework/serializer').default as (
+        ignoreSerializeFunction?: boolean,
+        h?: unknown,
+    ) => (k: string, v: unknown) => unknown;
+    const { serializeRanking } = require('../../krypton-external-rating/src/serialize') as typeof import('../../krypton-external-rating/src/serialize');
+    const { parseUserExternalRatingState } = require('../../krypton-external-rating/src/types') as typeof import('../../krypton-external-rating/src/types');
+
+    function makeUserLike(uid: number, uname: string, extras: Record<string, unknown> = {}) {
+        const proto = {
+            serialize(h?: { user?: { hasPerm?: (p: bigint) => boolean } }) {
+                const base = { _id: uid, uname, avatar: `av:${uid}`, bio: `bio:${uid}` };
+                return h?.user?.hasPerm?.(4n) ? { ...base, phone: `1380000000${uid}`, school: `秘密学校${uid}` } : base;
+            },
+        };
+        return Object.assign(Object.create(proto), {
+            _id: uid,
+            uname,
+            avatar: `av:${uid}`,
+            bio: `bio:${uid}`,
+            phone: `1380000000${uid}`,
+            school: `秘密学校${uid}`,
+            studentId: `2026999${uid}`,
+            banReason: 'internal_ban',
+            codeTemplate: 'secret_tpl',
+            codeforcesHandle: `cf_secret_${uid}`,
+            nowcoderName: `nc_secret_${uid}`,
+            tfa: true,
+            authn: true,
+            domains: ['system'],
+            group: ['g1'],
+            hashType: 'hydro',
+            _udoc: {
+                _id: uid,
+                uname,
+                externalRating: {
+                    codeforces: { handle: `cf_${uid}`, rating: 1850, fetchedAt: new Date(), lastError: null, publicShow: true },
+                    nowcoder: { handle: `nc_${uid}`, rating: 2200, fetchedAt: new Date(), lastError: null, publicShow: false },
+                },
+            },
+            ...extras,
+        });
+    }
+
+    const leakedFields = ['phone', 'school', 'studentId', 'banReason', 'codeTemplate', 'codeforcesHandle', 'nowcoderName', 'tfa', 'authn', 'domains', 'group', 'hashType', '_udoc'];
+    wrapHydratedUser = (uid, base) => makeUserLike(uid, base.uname);
+    try {
+        for (const args of [{ board: 'rp' }, { sort: 'ac', order: 'desc' }]) {
+            const handler = new HandlerClass();
+            handler.user = makeUserLike(4, 'user4', {
+                hasPriv: (priv: number) => priv === 2,
+                hasPerm: () => false,
+                rp: 96,
+                nAccept: 4,
+            }) as any;
+            handler.args = args;
+            await handler.get('system', 1);
+            const body = handler.response.body!;
+            if (args.board === 'rp') {
+                assert.equal((body.self as any)?.avatarUrl, 'av:4');
+                const selfState = parseUserExternalRatingState((body.self as any)?._udoc?.externalRating ?? null);
+                assert.deepEqual(serializeRanking(selfState), { codeforces: 1850 });
+            }
+            assert.equal((body.udocs[0] as any)?.avatarUrl, args.board === 'rp' ? 'av:8' : 'av:4');
+
+            const serialized = JSON.parse(JSON.stringify(body, serializer(false, handler))) as {
+                udocs: Array<Record<string, unknown>>;
+                self: Record<string, unknown> | null;
+            };
+            for (const row of [...serialized.udocs, ...(serialized.self ? [serialized.self] : [])]) {
+                for (const key of leakedFields) {
+                    assert.equal(Object.hasOwn(row, key), false, `${args.board || args.sort} leaked ${key}`);
+                }
+            }
+        }
+    } finally {
+        wrapHydratedUser = null;
+    }
 });

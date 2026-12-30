@@ -756,4 +756,41 @@ describe('records tab', () => {
     });
     expect(document.querySelector('[data-slot="data-table"]')).toBeInstanceOf(HTMLElement);
   });
+
+  it('skips /participants when canViewRoster is false and requests ?fields=identity when canViewRoster is true (T05-C-03)', async () => {
+    const fetchNoRoster = installRecords();
+    const base = workbench();
+    const { unmount } = render(
+      <BootstrapProvider bootstrap={pageBootstrap()}>
+        <RecordFailureBoundary>
+          <RecordsTab
+            payload={{
+              ...base,
+              capabilities: {
+                ...base.capabilities,
+                canViewRoster: false,
+                canViewCode: true,
+              },
+            }}
+            onNavigateTab={() => undefined}
+          />
+        </RecordFailureBoundary>
+      </BootstrapProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText(UNKNOWN_UNAME).length).toBeGreaterThan(0);
+    });
+    expect(participantRequests(fetchNoRoster)).toHaveLength(0);
+    expect(screen.getAllByText(KNOWN_UNAME).length).toBeGreaterThan(0);
+    expect(screen.queryByText(PARTICIPANT_ERROR)).toBeNull();
+    unmount();
+
+    const fetchWithRoster = installRecords();
+    renderRecords();
+    await waitFor(() => {
+      expect(screen.getAllByText(KNOWN_NAME).length).toBeGreaterThan(0);
+    });
+    expect(participantRequests(fetchWithRoster)[0]?.url.search).toBe('?fields=identity');
+  });
 });

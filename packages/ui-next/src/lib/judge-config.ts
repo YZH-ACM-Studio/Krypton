@@ -27,7 +27,16 @@ import * as YAML from 'yaml';
 
 export type ProblemType = `${HydroProblemType}`;
 
-export type CheckerType = 'default' | 'strict' | 'float' | 'lemon' | 'syzoj' | 'testlib' | 'custom';
+export type CheckerType = 'default' | 'strict' | 'hustoj' | 'lemon' | 'qduoj' | 'syzoj' | 'testlib' | 'kattis';
+
+const SUPPORTED_CHECKER_TYPES = new Set<string>(['default', 'strict', 'hustoj', 'lemon', 'qduoj', 'syzoj', 'testlib', 'kattis']);
+const FILE_CHECKER_TYPES = new Set<string>(['hustoj', 'lemon', 'qduoj', 'syzoj', 'testlib', 'kattis']);
+
+function hasProgramFile(program: JudgeProgram | undefined): boolean {
+  if (typeof program === 'string') return program.trim().length > 0;
+  if (program && typeof program.file === 'string') return program.file.trim().length > 0;
+  return false;
+}
 
 export type ScoreMode = 'sum' | 'min' | 'max';
 export type JudgeProgram = string | { file: string; lang?: string };
@@ -637,6 +646,18 @@ export function inspectJudgeConfig(config: JudgeConfig, fileSet: Set<string>): {
           subtaskId: st.id,
         });
       }
+      if (isDefaultOrMinSubtaskType(st.type)) {
+        for (let j = 0; j < st.cases.length; j++) {
+          const caseScore = st.cases[j]?.score;
+          if (isInvalidMinCaseScore(caseScore, st.score)) {
+            issues.push({
+              level: 'error',
+              message: `子任务 ${st.id ?? '?'} 使用捆绑计分（type: min），测试点 #${j + 1} 不能设置与子任务分值（${st.score}）不同的 score（当前为 ${String(caseScore)}）`,
+              subtaskId: st.id,
+            });
+          }
+        }
+      }
       totalScore = addJudgeScores(totalScore, maximum);
     }
     if (totalScore > 0 && totalScore !== 100) {
@@ -649,14 +670,17 @@ export function inspectJudgeConfig(config: JudgeConfig, fileSet: Set<string>): {
     issues.push({ level: 'warning', message: '尚未配置测试用例' });
   }
 
-  if (config.checker_type === 'float' && config.float_relative == null && config.float_absolute == null) {
-    issues.push({ level: 'warning', message: 'Float checker 未指定误差精度' });
+  const checkerType = typeof config.checker_type === 'string' && config.checker_type ? config.checker_type : 'default';
+  if (!SUPPORTED_CHECKER_TYPES.has(checkerType)) {
+    issues.push({ level: 'error', message: `不支持的 Checker 类型: ${checkerType}` });
+  } else if (FILE_CHECKER_TYPES.has(checkerType) && !hasProgramFile(config.checker)) {
+    issues.push({ level: 'error', message: `${checkerType} checker 缺少 checker 文件` });
   }
-  if (config.type === 'interactive' && !config.interactor) {
+  if (config.type === 'interactive' && !hasProgramFile(config.interactor)) {
     issues.push({ level: 'error', message: '交互题缺少 interactor 文件' });
   }
-  if (config.type === 'communication' && (!config.user || !config.manager)) {
-    issues.push({ level: 'error', message: '通信题需要 user 与 manager 文件' });
+  if (config.type === 'communication' && !hasProgramFile(config.manager)) {
+    issues.push({ level: 'error', message: '通信题缺少 manager 文件' });
   }
 
   return { issues, totalScore };
@@ -665,6 +689,27 @@ export function inspectJudgeConfig(config: JudgeConfig, fileSet: Set<string>): {
 /* ────────────────────────────────────────────────────────────────── */
 /*  Manipulation helpers                                              */
 /* ────────────────────────────────────────────────────────────────── */
+
+/** Treat omitted/empty subtask `type` as `'min'` to match Hydro backend scoring defaults. */
+export function isDefaultOrMinSubtaskType(type: unknown): boolean {
+  return type === undefined || type === null || type === '' || type === 'min';
+}
+
+/** Check whether an explicit `case.score` violates `min` subtask uniform-score validation. */
+export function isInvalidMinCaseScore(caseScore: unknown, subtaskScore: number | undefined): boolean {
+  if (caseScore === undefined || caseScore === null) return false;
+  return typeof caseScore !== 'number' || !Number.isFinite(caseScore) || caseScore <= 0 || caseScore !== subtaskScore;
+}
+
+/** Resolve allocated scores per subtask ID via `assignSubtaskScores`, returning empty on structural errors. */
+export function resolveAllocatedSubtaskScores(subtasks: readonly JudgeSubtask[]): Map<number, number> {
+  try {
+    const scored = assignSubtaskScores(subtasks);
+    return new Map(scored.map((st) => [st.id, st.score]));
+  } catch {
+    return new Map();
+  }
+}
 
 export function assignSequentialIds(subtasks: JudgeSubtask[]) {
   return subtasks.map((s, i) => ({ ...s, id: s.id ?? i + 1 }));

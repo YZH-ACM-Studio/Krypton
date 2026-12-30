@@ -203,6 +203,7 @@ interface ProblemDetailPageData {
   canPreviewSubjective?: boolean;
   canRejudgeProblem?: boolean;
   canSubmitProblem?: boolean;
+  canViewProblemData?: boolean;
   ctdocs?: RelatedContestDoc[];
   dataContributorUdocs?: ProblemAuthorView[];
   discussionCount?: number;
@@ -1388,7 +1389,7 @@ export function ProblemDetailPage() {
   const companionName = companionProblemName(String(pid), baseTitle);
   const companionGroup = inContest && tdoc?.title ? `Krypton - ${tdoc.title}` : 'Krypton';
   const companionUrl = typeof window === 'undefined' ? problemUrl : window.location.href;
-  const showCompanion = !examMode?.enabled;
+  const showCompanion = !examMode?.enabled && !ideOnlySubmit && !blockExternalCode && !antiAiCopyMarkers.length && practicePolicy?.antiAiCopyInjection !== true;
   const canSubmitBack = showCompanion && canSubmit && !controlReadOnly && !isObjective && !isStructuredAnswer && !isSubjective && tdoc?.participationMode !== 'team';
   const limitsElement = useMemo(() => <LimitsSection config={config} />, [config]);
   const renderStatement = (includeLegacyLimits: boolean) => {
@@ -2077,19 +2078,27 @@ export function ProblemDetailPage() {
                   题解 ({solutionCount})
                 </a>
                 {canViewDiscussion ? (
-                  <a href={`${problemUrl}/discuss`} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
+                  <a
+                    href={replaceRouteTokens(bs.urls.discussionNode || '/discuss/{TYPE}/{NAME}', {
+                      TYPE: 'problem',
+                      NAME: pdoc.docId ?? pid,
+                    })}
+                    className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg"
+                  >
                     <MessageSquare className="size-3" />
                     讨论 ({discussionCount})
                   </a>
                 ) : null}
-                <a href={`${problemUrl}/statistics`} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
+                <a href={`${problemUrl}/stat`} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
                   <Trophy className="size-3" />
                   统计
                 </a>
-                <a href={`${problemUrl}/files`} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
-                  <FileText className="size-3" />
-                  附件
-                </a>
+                {canEditProblem || data.canViewProblemData === true ? (
+                  <a href={`${problemUrl}/files`} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
+                    <FileText className="size-3" />
+                    附件
+                  </a>
+                ) : null}
                 {bs.user?.signedIn ? (
                   <a href={problemRecordsHref} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
                     <History className="size-3" />
@@ -2101,10 +2110,6 @@ export function ProblemDetailPage() {
           ) : (
             <Panel>
               <div className="flex flex-col gap-1">
-                <a href={`${problemUrl}/files${contestQS}`} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
-                  <FileText className="size-3" />
-                  附件
-                </a>
                 {bs.user?.signedIn ? (
                   <a href={problemRecordsHref} className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-brand-fg">
                     <History className="size-3" />

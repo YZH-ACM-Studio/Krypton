@@ -40,6 +40,17 @@ const PENDING_QUERY = {
     manualPending: { $ne: true },
     $or: [{ status: { $in: [STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED] } }, QUEUED_WAITING],
 };
+
+function baseRejudgeExclusions(): Record<string, any> {
+    return {
+        contest: { $nin: [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY] },
+        virtualAttemptId: { $exists: false },
+        status: { $ne: STATUS.STATUS_CANCELED },
+        'files.hack': { $exists: false },
+        manualPending: { $ne: true },
+        manualGrade: { $exists: false },
+    };
+}
 /** A pending record older than this (minutes) is considered stuck. */
 const STUCK_MIN = 10;
 /** Safety cap on one rejudge batch. */
@@ -131,6 +142,7 @@ export class JudgeStuckHandler extends JudgeApiHandler {
         const cutoff = cutoffOid(STUCK_MIN);
         const rdocs = await record
             .getMulti(domainId, {
+                ...baseRejudgeExclusions(),
                 ...PENDING_QUERY,
                 _id: { $lt: cutoff },
             })
@@ -168,14 +180,7 @@ export class JudgeRejudgeHandler extends JudgeApiHandler {
 
         // Build the selector. At least one narrowing selector is REQUIRED so a
         // misfired request can never rejudge the whole library.
-        const baseExclusions: Record<string, any> = {
-            contest: { $nin: [record.RECORD_GENERATE, record.RECORD_PRETEST, record.RECORD_VERIFY] },
-            virtualAttemptId: { $exists: false },
-            status: { $ne: STATUS.STATUS_CANCELED },
-            'files.hack': { $exists: false },
-            manualPending: { $ne: true },
-            manualGrade: { $exists: false },
-        };
+        const baseExclusions = baseRejudgeExclusions();
         const selector: Record<string, any> = {};
         let hasSelector = false;
         if (Array.isArray(rids) && rids.length) {

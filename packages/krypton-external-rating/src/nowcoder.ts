@@ -320,29 +320,67 @@ function normalizeUid(uid: string): string {
     return uid;
 }
 
-async function fetchNowcoder(url: string, handle: string, accept: string): Promise<Response> {
+async function readBodyWithAbort<T>(
+    read: () => Promise<T>,
+    controller: AbortController,
+    body?: ReadableStream<Uint8Array> | null,
+): Promise<T> {
+    if (controller.signal.aborted) {
+        void body?.cancel().catch(() => {});
+        throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    }
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+            void body?.cancel().catch(() => {});
+            reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    const reading = read();
+    reading.catch(() => {});
+    try {
+        return await Promise.race([reading, aborted]);
+    } finally {
+        controller.signal.removeEventListener('abort', onAbort);
+    }
+}
+
+function throwTimeout(handle: string, cause?: unknown): never {
+    logStage('error', 'timeout', handle, `timeoutMs=${NOWCODER_RATING_INDEX_TIMEOUT_MS}`);
+    throw new NowcoderNetworkError(
+        handle,
+        `Nowcoder request timed out after ${NOWCODER_RATING_INDEX_TIMEOUT_MS}ms`,
+        { cause },
+    );
+}
+
+async function fetchNowcoderWithBody<T>(
+    url: string,
+    handle: string,
+    accept: string,
+    readBody: (response: Response, controller: AbortController) => Promise<T>,
+): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), NOWCODER_RATING_INDEX_TIMEOUT_MS);
     try {
-        return await fetch(url, {
-            method: 'GET',
-            headers: {
-                Accept: accept,
-                'User-Agent': 'KryptonOJ/external-rating',
-            },
-            signal: controller.signal,
-        });
-    } catch (error: unknown) {
-        const timedOut = controller.signal.aborted || isAbortError(error);
-        if (timedOut) {
-            logStage('error', 'timeout', handle, `timeoutMs=${NOWCODER_RATING_INDEX_TIMEOUT_MS}`);
-            throw new NowcoderNetworkError(
-                handle,
-                `Nowcoder request timed out after ${NOWCODER_RATING_INDEX_TIMEOUT_MS}ms`,
-                { cause: error },
-            );
+        let response: Response;
+        try {
+            response = await fetch(url, {
+                method: 'GET',
+                headers: {
+                    Accept: accept,
+                    'User-Agent': 'KryptonOJ/external-rating',
+                },
+                signal: controller.signal,
+            });
+        } catch (error: unknown) {
+            if (controller.signal.aborted || isAbortError(error)) {
+                throwTimeout(handle, error);
+            }
+            throwNetwork(handle, `Nowcoder request failed: ${errorMessage(error)}`, error);
         }
-        throwNetwork(handle, `Nowcoder request failed: ${errorMessage(error)}`, error);
+        return await readBody(response, controller);
     } finally {
         clearTimeout(timer);
     }
@@ -444,21 +482,24 @@ export async function fetchNowcoderRating(name: string): Promise<{ rating: numbe
     logStage('info', 'start', normalized);
     const url = `${NOWCODER_RATING_INDEX_URL}?searchUserName=${encodeURIComponent(normalized)}`;
     logStage('info', 'request', normalized);
-    const response = await fetchNowcoder(url, normalized, 'text/html');
-    logStage('info', 'http', normalized, `status=${response.status}`);
-    if (response.status === 404) {
-        throwNotFound(normalized);
-    }
-    if (response.status !== 200) {
-        throwNetwork(normalized, `Nowcoder HTTP ${response.status}`);
-    }
-    assertRatingIndexUrl(response.url, normalized);
-    let html: string;
-    try {
-        html = await response.text();
-    } catch (error: unknown) {
-        throwNetwork(normalized, 'Nowcoder response body failed', error);
-    }
+    const html = await fetchNowcoderWithBody(url, normalized, 'text/html', async (response, controller) => {
+        logStage('info', 'http', normalized, `status=${response.status}`);
+        if (response.status === 404) {
+            throwNotFound(normalized);
+        }
+        if (response.status !== 200) {
+            throwNetwork(normalized, `Nowcoder HTTP ${response.status}`);
+        }
+        assertRatingIndexUrl(response.url, normalized);
+        try {
+            return await readBodyWithAbort(() => response.text(), controller, response.body);
+        } catch (error: unknown) {
+            if (controller.signal.aborted || isAbortError(error)) {
+                throwTimeout(normalized, error);
+            }
+            throwNetwork(normalized, 'Nowcoder response body failed', error);
+        }
+    });
     logStage('info', 'parse', normalized);
     const result = parseNowcoderRatingIndexHtml(html, normalized);
     logStage('info', 'success', normalized, `rating=${result.rating} uid=${result.uid}`);
@@ -470,21 +511,24 @@ export async function fetchNowcoderRatingHistory(uid: string): Promise<NowcoderR
     logStage('info', 'start', normalized);
     const url = `${NOWCODER_RATING_HISTORY_URL}?uid=${encodeURIComponent(normalized)}`;
     logStage('info', 'request', normalized);
-    const response = await fetchNowcoder(url, normalized, 'application/json');
-    logStage('info', 'http', normalized, `status=${response.status}`);
-    if (response.status === 404) {
-        throwNotFound(normalized);
-    }
-    if (response.status !== 200) {
-        throwNetwork(normalized, `Nowcoder HTTP ${response.status}`);
-    }
-    assertRatingHistoryUrl(response.url, normalized);
-    let payload: unknown;
-    try {
-        payload = await response.json();
-    } catch (error: unknown) {
-        throwMalformed(normalized, 'Nowcoder rating-history response is not valid JSON', error);
-    }
+    const payload = await fetchNowcoderWithBody(url, normalized, 'application/json', async (response, controller) => {
+        logStage('info', 'http', normalized, `status=${response.status}`);
+        if (response.status === 404) {
+            throwNotFound(normalized);
+        }
+        if (response.status !== 200) {
+            throwNetwork(normalized, `Nowcoder HTTP ${response.status}`);
+        }
+        assertRatingHistoryUrl(response.url, normalized);
+        try {
+            return await readBodyWithAbort(() => response.json(), controller, response.body);
+        } catch (error: unknown) {
+            if (controller.signal.aborted || isAbortError(error)) {
+                throwTimeout(normalized, error);
+            }
+            throwMalformed(normalized, 'Nowcoder rating-history response is not valid JSON', error);
+        }
+    });
     logStage('info', 'parse', normalized);
     const result = parseNowcoderRatingHistoryJson(payload, normalized);
     logStage('info', 'success', normalized, `points=${result.length}`);

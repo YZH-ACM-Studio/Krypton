@@ -404,6 +404,81 @@ describe('Wave 1 OJ core hotpath optimizations', () => {
                 ['../src/model/record.ts'],
             );
         });
+
+        it('JudgeResultCallbackContext._next skips judgeRun null on non-setPractice tasks so progress ticks avoid findOne (#49:T04C-1)', async () => {
+            const recColl = testDb.collection('perf07_judge_next');
+            await recColl.deleteMany({});
+            let findOneCalls = 0;
+            const recProxy = new Proxy(recColl, {
+                get(target, prop, receiver) {
+                    if (prop === 'findOne') {
+                        return (...args: any[]) => {
+                            findOneCalls++;
+                            return (target.findOne as any)(...args);
+                        };
+                    }
+                    const val = Reflect.get(target, prop, receiver);
+                    return typeof val === 'function' ? val.bind(target) : val;
+                },
+            });
+            const recId = new ObjectId();
+            await recColl.insertOne({
+                _id: recId,
+                domainId: 'd',
+                uid: 10,
+                pid: 1,
+                status: STATUS.STATUS_WAITING,
+                score: 0,
+                judgeAt: null,
+            });
+            await withStubbedModules(
+                {
+                    '../service/db': {
+                        collection: (name: string) => (name === 'record' ? recProxy : testDb.collection(`perf07_j_${name}`)),
+                    },
+                    './task': { default: { deleteMany: async () => undefined }, deleteMany: async () => undefined },
+                    './problem': {
+                        default: {
+                            get: async () => ({ domainId: 'd', docId: 1, config: { type: 'default' } }),
+                            assertProblemReadyForUse: () => undefined,
+                        },
+                    },
+                    './set-round': { markRoundScoreDirty: async () => undefined, participantKey: (uid: number) => `u:${uid}` },
+                    '../lib/set-participant-boundary': {
+                        withSetParticipantBoundary: async (_d: string, _t: ObjectId, _k: string, work: () => Promise<any>) => work(),
+                    },
+                    '../model/builtin': { STATUS, STATUS_TEXTS: {} },
+                    '../model/contest': { runWithBalloonScheduler: async (_s: unknown, fn: () => Promise<unknown>) => fn() },
+                    '../model/domain': { default: {} },
+                    '../model/problem': { default: {} },
+                    '../model/setting': {},
+                    '../model/storage': { default: {} },
+                    '../model/system': { default: {} },
+                    '../model/task': { default: { add: async () => new ObjectId() } },
+                    '../model/user': { default: {} },
+                    '../service/bus': { default: { broadcast() {} }, broadcast() {} },
+                    '../service/monitor': { updateJudge: async () => undefined },
+                    '../service/server': { Handler: class {}, ConnectionHandler: class {}, post: () => () => undefined, subscribe: () => () => undefined, Types: {} },
+                    '../lib/rejudge-eligibility': { filterRejudgeRecords: async () => ({ eligible: [], skippedEndedContest: 0, skippedLockedLegacy: 0 }) },
+                    '../logger': { Logger: class { info() {} warn() {} error() {} debug() {} } },
+                },
+                (f) => f.endsWith('/model/record.ts') || f.endsWith('/handler/judge.ts'),
+                async () => {
+                    const { JudgeResultCallbackContext } = require('../src/handler/judge');
+                    const ctx = { broadcast() {} } as any;
+                    const cb = new JudgeResultCallbackContext(ctx, {
+                        type: 'judge',
+                        domainId: 'd',
+                        rid: recId,
+                        priority: 0,
+                        meta: {},
+                    } as any);
+                    await cb._next({ status: STATUS.STATUS_JUDGING, case: { id: 1, status: 1, time: 1, memory: 1 } });
+                    assert.equal(findOneCalls, 0, 'JudgeResultCallbackContext._next on non-practice task must not trigger RecordModel findOne');
+                },
+                ['../src/model/record.ts', '../src/handler/judge.ts'],
+            );
+        });
     });
 
     describe('PERF-08 & P0-49: course-portrait $strLenCP, findOne existence probe & lock staleness recheck', () => {

@@ -21,6 +21,33 @@ class ClientRequiredNoticeHandler extends Handler {
         if (tdoc && this.user?._id > 0) {
             const { resolveStudentLockoutWindowForContest } = require('./lockout') as typeof import('./lockout');
             window = await resolveStudentLockoutWindowForContest(domainId, tdoc, this.user._id);
+        } else if (tdoc && window) {
+            const { readBrowserLockoutNotice } = require('./lockout') as typeof import('./lockout');
+            const carried = readBrowserLockoutNotice(this.session, domainId, tdoc.docId.toHexString());
+            if (carried) {
+                window = { blockStart: window.blockStart, blockEnd: carried.blockEnd };
+            }
+        }
+        if (this.session && typeof this.session === 'object') {
+            const raw = (this.session as { vigilLockoutNotice?: unknown }).vigilLockoutNotice;
+            if (raw !== undefined && raw !== null) {
+                const candidate = (typeof raw === 'object' && !Array.isArray(raw))
+                    ? raw as { domainId?: unknown; contestId?: unknown; blockEnd?: unknown }
+                    : null;
+                const expiredOrInvalid = !candidate
+                    || typeof candidate.blockEnd !== 'number'
+                    || !Number.isFinite(candidate.blockEnd)
+                    || candidate.blockEnd <= Date.now();
+                const matchesContest = Boolean(
+                    tdoc
+                    && candidate
+                    && candidate.contestId === tdoc.docId.toHexString()
+                    && (candidate.domainId === undefined || candidate.domainId === domainId),
+                );
+                if (expiredOrInvalid || matchesContest) {
+                    (this.session as { vigilLockoutNotice?: unknown }).vigilLockoutNotice = null;
+                }
+            }
         }
         this.response.body = {
             title: tdoc?.title || null,

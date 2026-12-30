@@ -13,7 +13,7 @@ import type { ParticipantControlView } from './exam-control';
 import type { ExamEventDoc } from './exam-event';
 import type { EndpointSeatBindingDoc } from './endpoint-seat-binding';
 import {
-    admissionFor, approveChecks, decideReadiness, parseChecks, readReadinessFrame, requireReady, withReadiness,
+    admissionFor, approveChecks, decideReadiness, parseChecks, readReadinessFrame, withReadiness,
     type Admission, type GateApproval, type GateIntent, type GatePolicy, type ReadinessContext, type ReadinessFrame,
 } from './exam-readiness';
 
@@ -58,8 +58,12 @@ interface AdmissionRow extends Admission {
 }
 
 type RoundRow = Pick<RoundDoc, '_id' | 'domainId' | 'tid' | 'participantKey' | 'roundNo' | 'state' | 'closeReason'
-    | 'supplementPids' | 'effectiveDeadlineAt' | 'startedAt' | 'legacy'>;
-export interface ReadinessReads { contest?: Promise<Tdoc> }
+    | 'supplementPids' | 'baseDeadlineAt' | 'effectiveDeadlineAt' | 'startedAt' | 'legacy'>;
+export interface ReadinessReads {
+    contest?: Promise<Tdoc>;
+    uids?: number[];
+    statuses?: Promise<Map<number, unknown>>;
+}
 type Schedule = (domainId: string, tid: ObjectId, reads?: ReadinessReads) => Promise<{ settings: SetSettings; endAt: Date }>;
 
 export type ApprovalCommand = Omit<GateApproval, 'approvedAt'>;
@@ -75,6 +79,12 @@ function fingerprint(parts: unknown) {
 
 function changed(): never {
     throw new ValidationError('target_changed', null, localizedErrorText`考生、座位或规则已经变化，请刷新后重试。`);
+}
+
+function isVigilTargetChangedError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false;
+    const record = error as { status?: unknown; detailReason?: unknown; detail?: unknown };
+    return record.status === 409 && (record.detailReason === 'target_changed' || record.detail === 'target_changed');
 }
 
 async function intentOf(row: RoundRow, schedule: Schedule, now: Date, reads?: ReadinessReads): Promise<GateIntent> {
@@ -262,7 +272,7 @@ export class ReadinessRepository {
             this.db.collection<RoundRow>('contest.rounds').findOne({ domainId, tid, participantKey: participant }, {
                 sort: { roundNo: -1 },
                 projection: { domainId: 1, tid: 1, roundNo: 1, state: 1, closeReason: 1, supplementPids: 1,
-                    effectiveDeadlineAt: 1, startedAt: 1, 'legacy.scoreLocked': 1 },
+                    baseDeadlineAt: 1, effectiveDeadlineAt: 1, startedAt: 1, 'legacy.scoreLocked': 1 },
             }),
         ]);
         const controlVersion = control?.controlVersion ?? 0;
@@ -271,11 +281,12 @@ export class ReadinessRepository {
         const { roundId, roundNo } = round ? await intentOf(round, this.schedule, now, batch)
             : await this.legacy(domainId, tid, uid, batch) ?? { roundId: null, roundNo: 1 };
         const intent = { roundId, roundNo };
+        const roundDeadline = round ? (round.effectiveDeadlineAt ?? round.baseDeadlineAt ?? null) : null;
         const network = computeEffectiveNetworkWait({
             networkWait: control?.networkWait ?? NO_NETWORK_WAIT, networkWindow: control?.networkWindow ?? null, pendingReleaseEndpoints: [],
-        }, round?.effectiveDeadlineAt ?? control?.networkWindow?.desiredHardEndAt ?? null, now);
+        }, roundDeadline ?? control?.networkWindow?.desiredHardEndAt ?? null, now);
         const hardStop = control?.paused ? 'paused' as const : network.waiting ? 'network' as const
-            : round?.state === 'open' && round.effectiveDeadlineAt && round.effectiveDeadlineAt <= now ? 'deadline' as const : undefined;
+            : round?.state === 'open' && roundDeadline && roundDeadline <= now ? 'deadline' as const : undefined;
         const version = fingerprint([target, participant, event.revision, policy.revision, controlVersion, hardStop]);
         const key = fingerprint([domainId, tid, uid, event._id]);
         return { version, key, target, participant, policy: { revision: policy.revision, required: parseChecks(policy.required, true) }, controlVersion, intent, hardStop };
@@ -286,6 +297,7 @@ export class ReadinessRepository {
         try {
             response = await this.facts(target, revision);
         } catch (error) {
+            if (isVigilTargetChangedError(error)) changed();
             logger.warn('readiness missing event=%s epoch=%d revision=%d error=%s',
                 target.eventId, target.bindingEpoch, revision, error instanceof Error ? error.name : 'unknown');
             return null;
@@ -347,12 +359,12 @@ export class ReadinessRepository {
                 { $match: { domainId, tid, participantKey: { $in: participants } } },
                 { $sort: { participantKey: 1, roundNo: -1 } },
                 { $project: { domainId: 1, tid: 1, participantKey: 1, roundNo: 1, state: 1, closeReason: 1,
-                    supplementPids: 1, effectiveDeadlineAt: 1, startedAt: 1, 'legacy.scoreLocked': 1 } },
+                    supplementPids: 1, baseDeadlineAt: 1, effectiveDeadlineAt: 1, startedAt: 1, 'legacy.scoreLocked': 1 } },
                 { $group: { _id: '$participantKey', latest: { $first: '$$ROOT' } } },
                 { $replaceRoot: { newRoot: '$latest' } },
             ]).toArray(),
         ]);
-        return { sessions, policies, seats, events, controls, rounds };
+        return { sessions, policies, seats, events, controls, rounds, uids: [...new Set(sessions.map((s) => s.uid))] };
     }
 
     private async resolvePolls(requests: PollRequest[]) {
@@ -483,7 +495,9 @@ export class ReadinessRepository {
                     }
                 }
             }
-            if (mode === 'open' || mode === 'resource') await requireReady(domainId, tid.toHexString(), uid);
+            if ((mode === 'open' || mode === 'resource') && scope && !decideReadiness({ ...scope.current, now: Date.now() }).mayResume) {
+                throw new ValidationError('exam_control_readiness_wait', null, localizedErrorText`这台电脑还有必过项未通过，请等待复测或联系监考教师。`);
+            }
             return next();
         }, recheck);
     }

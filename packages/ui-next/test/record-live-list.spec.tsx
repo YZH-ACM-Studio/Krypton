@@ -1,4 +1,5 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BootstrapProvider, type KryptonBootstrap } from '../src/lib/bootstrap';
 import { RecordsPage } from '../src/pages/records';
@@ -125,5 +126,107 @@ describe('record list live pagination', () => {
     expect(screen.queryByText('管理')).toBeNull();
     sockets[0].onopen?.();
     expect(JSON.parse(sockets[0].send.mock.calls[0][0])).toEqual({ rids: [8, 7].map((pid) => record(pid)._id) });
+  });
+});
+
+describe('record list filters, exam mode isolation & cross-domain allDomain routing (#28:T04-D04, #58:T04-B5)', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  function makeBootstrap(data: Record<string, unknown>): KryptonBootstrap {
+    return {
+      appName: 'Krypton', siteName: 'Krypton OJ', locale: 'zh-CN', theme: 'light', generatedAt: '2026-12-01T00:00:00.000Z',
+      user: { id: 7, name: 'student', signedIn: true } as KryptonBootstrap['user'],
+      domain: { id: 'system', name: '主域', bulletin: '', avatar: '' },
+      urls: { records: '/record', recordDetail: '/record/__RID__', problemDetail: '/p/__PID__' } as KryptonBootstrap['urls'],
+      udict: {},
+      page: { templateName: 'record_main.html', data },
+    };
+  }
+
+  it('preserves pid on practice Reset and hides mutually exclusive all/allDomain checkboxes (#28:T04-D04)', () => {
+    const r1 = render(
+      <BootstrapProvider bootstrap={makeBootstrap({ page: 1, pageSize: 20, rdocs: [], postContestPracticeActive: true, filterTid: 'tid1', filterPid: '1001' })}>
+        <RecordsPage />
+      </BootstrapProvider>,
+    );
+    const resetLink = screen.getByRole('link', { name: '重置' });
+    expect(resetLink.getAttribute('href')).toContain('tid=tid1');
+    expect(resetLink.getAttribute('href')).toContain('practice=1');
+    expect(resetLink.getAttribute('href')).toContain('pid=1001');
+    expect(screen.queryByLabelText('包含比赛记录')).toBeNull();
+    expect(screen.queryByLabelText('全站域记录')).toBeNull();
+    r1.unmount();
+
+    for (const extra of [{ virtual: true, filterTid: 'tid1' }, { filterTid: 'tid1' }]) {
+      const view = render(
+        <BootstrapProvider bootstrap={makeBootstrap({ page: 1, pageSize: 20, rdocs: [], ...extra })}>
+          <RecordsPage />
+        </BootstrapProvider>,
+      );
+      expect(screen.queryByLabelText('包含比赛记录')).toBeNull();
+      expect(screen.queryByLabelText('全站域记录')).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it('hides date and student user filters in student ExamMode (#28:T04-D04)', () => {
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap({
+          page: 1,
+          pageSize: 20,
+          rdocs: [],
+          filterUidOrName: '7',
+          examMode: {
+            enabled: true,
+            urls: { records: '/exam-mode/set-1/record', record: '/exam-mode/set-1/record/__RID__', problem: '/exam-mode/set-1/problem/__PID__' },
+          },
+        })}
+      >
+        <RecordsPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByLabelText('开始日期（北京时间）')).toBeNull();
+    expect(screen.queryByLabelText('结束日期（含当天）')).toBeNull();
+    expect(screen.queryByPlaceholderText(/用户名或 UID/)).toBeNull();
+  });
+
+  it('routes allDomain=1 links, pdictByDomain lookup, and score-action dialog POST to r.domainId (#58:T04-B5)', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({
+      rdoc: { _id: '68a0000000000000000000aa', pid: 1001, uid: 7, status: 9 },
+      recordScoreAction: null,
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const rid = '68a0000000000000000000aa';
+    render(
+      <BootstrapProvider
+        bootstrap={makeBootstrap({
+          page: 1,
+          pageSize: 20,
+          allDomain: true,
+          rdocs: [{ _id: rid, domainId: 'cs101', pid: 1001, uid: 7, lang: 'c', score: 100, status: 1 }],
+          pdict: { 1001: { title: '主域同名题' } },
+          pdictByDomain: { cs101: { 1001: { title: 'CS101 题目' } } },
+          recordScoreActions: {
+            [rid]: { kind: 'cancel', expectedStatus: 1, expectedJudgeAt: '2026-12-01T00:00:00.000Z' },
+          },
+        })}
+      >
+        <RecordsPage />
+      </BootstrapProvider>,
+    );
+
+    expect(screen.getByRole('link', { name: '1001. CS101 题目' })).toHaveAttribute('href', '/d/cs101/p/1001');
+    const recLink = screen.getByTitle('Accepted');
+    expect(recLink).toHaveAttribute('href', `/d/cs101/record/${rid}`);
+
+    await user.click(screen.getByRole('button', { name: '取消成绩' }));
+    await user.click(await screen.findByRole('button', { name: '确认取消成绩' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(fetchMock.mock.calls[0][0]).toBe(`/d/cs101/record/${rid}`);
   });
 });

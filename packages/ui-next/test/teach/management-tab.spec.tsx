@@ -284,4 +284,43 @@ describe('contest management inside the teaching workbench', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(await screen.findByText('学生八')).toBeVisible();
   });
+
+  it('renders an empty fallback without throwing when capabilities yield no management tools (T05-D-01)', () => {
+    const emptyPayload: TeachWorkbenchPayload = {
+      container: {
+        id,
+        type: 'exam',
+        rule: 'exam',
+        title: '旧版考试',
+        participationMode: 'individual',
+        links: {
+          studentView: base,
+          scoreboard: null,
+          manage: null,
+          users: null,
+          clarification: null,
+          grading: null,
+          teams: null,
+          balloon: null,
+          print: null,
+          code: null,
+          files: '',
+          redemption: null,
+        },
+      },
+      capabilities: {
+        canDelete: false,
+        canShare: false,
+        canGrade: false,
+        canManageTeamBatches: false,
+        isSystemAdmin: false,
+        canPin: false,
+        canViewCode: true,
+        canOperateRuntime: false,
+        canEditContent: false,
+      },
+    } as TeachWorkbenchPayload;
+    expect(() => mount(emptyPayload)).not.toThrow();
+    expect(screen.getByText(/没有可用的管理功能/)).toBeVisible();
+  });
 });

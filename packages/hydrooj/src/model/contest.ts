@@ -399,9 +399,9 @@ const acm = buildContestRule({
     check: () => {},
     statusSort: { accept: -1, time: 1 },
     submitAfterAccept: false,
-    showScoreboard: (tdoc, now) => now > tdoc.beginAt,
+    showScoreboard: (tdoc, now) => now > tdoc.beginAt && (!tdoc.keepScoreboardHidden || now <= tdoc.endAt),
     showSelfRecord: () => true,
-    showRecord: (tdoc, now) => now > tdoc.endAt && !isLocked(tdoc),
+    showRecord: (tdoc, now) => now > tdoc.endAt && !isLocked(tdoc) && !tdoc.keepScoreboardHidden,
     stat(tdoc, journal: AcmJournal[]) {
         return scoreLegacyAcm(tdoc, journal, isLocked(tdoc) ? tdoc.lockAt : null, this.submitAfterAccept);
     },
@@ -863,9 +863,9 @@ const ledo = buildContestRule(
         TEXT: 'Ledo',
         check: () => {},
         submitAfterAccept: false,
-        showScoreboard: (tdoc, now) => now > tdoc.beginAt,
+        showScoreboard: (tdoc, now) => now > tdoc.beginAt && (!tdoc.keepScoreboardHidden || now <= tdoc.endAt),
         showSelfRecord: () => true,
-        showRecord: (tdoc, now) => now > tdoc.endAt,
+        showRecord: (tdoc, now) => now > tdoc.endAt && !tdoc.keepScoreboardHidden,
         stat(tdoc, journal) {
             const ntry = Counter<number>();
             const detail = {};

@@ -202,6 +202,7 @@ function clientRequestContext(
         method?: string;
         query?: Record<string, string>;
         json?: boolean;
+        body?: unknown;
         hasPriv?: boolean;
         hasPerm?: boolean;
         domainId?: string;
@@ -211,11 +212,11 @@ function clientRequestContext(
     const method = options.method || 'GET';
     const response = { status: null as number | null, template: null as string | null, body: {}, redirect: null as string | null };
     const context = {
-        request: { path, method, query: options.query || {} },
+        request: { path, method, query: options.query || {}, body: options.body },
         query: options.query || {},
         session: { sid: 'client-62', uid: 62 },
         HydroContext: {
-            request: { path, method: method.toLowerCase(), json: options.json === true },
+            request: { path, method: method.toLowerCase(), json: options.json === true, body: options.body },
             response,
             user: { _id: 62, hasPriv: () => options.hasPriv === true, hasPerm: () => options.hasPerm === true },
             domain: { _id: options.domainId || 'system' },
@@ -758,6 +759,22 @@ describe('Vigil exam readiness routing', () => {
             await layer(request.context, async () => { lockout.enforceBoundClientHandler(request.handler); });
             expect(calls.splice(0)).to.deep.equal(expected ? [expected] : [], path);
         }
+
+        const statusPoll = clientRequestContext('/api/exam-mode/finish', {
+            method: 'POST',
+            json: true,
+            body: { phase: 'status' },
+        });
+        await layer(statusPoll.context, async () => { lockout.enforceBoundClientHandler(statusPoll.handler); });
+        expect(calls.splice(0)).to.deep.equal([], 'POST /api/exam-mode/finish phase=status skips readiness');
+
+        const commitFinish = clientRequestContext('/api/exam-mode/finish', {
+            method: 'POST',
+            json: true,
+            body: { phase: 'commit' },
+        });
+        await layer(commitFinish.context, async () => { lockout.enforceBoundClientHandler(commitFinish.handler); });
+        expect(calls.splice(0)).to.deep.equal(['finish'], 'POST /api/exam-mode/finish phase=commit runs finish readiness');
     });
 
     it('reports a readiness failure through the selected handler once and never repeats downstream work', async () => {
@@ -1450,6 +1467,691 @@ describe('P2.9 file-collect lockout isolation', () => {
         } finally {
             releaseRead();
             contestModel.getStatus = origGetStatus;
+        }
+    });
+
+    it('carries personal blockEnd D+B across session.uid=0 lockout redirect into ClientRequiredNoticeHandler without trusting query params (T10-D-02)', async () => {
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0);
+        const cid = new ObjectId();
+        const otherCid = new ObjectId();
+        const personalDeadline = new Date(base + 40 * 60_000); // D = T + 40m -> D + B = T + 50m
+        clockNow = base + 20 * 60_000; // Between T + B (10:10) and D + B (10:50)
+        contests.push(
+            {
+                _id: cid,
+                docId: cid,
+                domainId: 'system',
+                owner: 1,
+                title: '个人延时考试',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                rule: 'exam',
+                beginAt: new Date(base - 60 * 60_000),
+                endAt: new Date(base),
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: base - 90 * 60_000,
+                blockEnd: base + 10 * 60_000,
+            },
+            {
+                _id: otherCid,
+                docId: otherCid,
+                domainId: 'system',
+                owner: 1,
+                title: '另一场考试',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                rule: 'exam',
+                beginAt: new Date(base - 60 * 60_000),
+                endAt: new Date(base + 5 * 60_000),
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: base - 90 * 60_000,
+                blockEnd: base + 15 * 60_000,
+            },
+        );
+        attended.add(`${cid.toHexString()}:32`);
+        const origGetStatus = contestModel.getStatus;
+        contestModel.getStatus = async (_domainId: string, tid: ObjectId, uid: number) => {
+            if (uid === 32 && tid.equals(cid)) {
+                return { attend: 1, startAt: new Date(base - 55 * 60_000), effectiveDeadlineAt: personalDeadline } as any;
+            }
+            return origGetStatus(_domainId, tid, uid);
+        };
+
+        const handlerPath = require.resolve('../src/handler.ts');
+        const savedHandlerMod = require.cache[handlerPath];
+        const restoreLoad = Module._load;
+        try {
+            lockout.invalidateLockoutCache('system', 32);
+            const blockedReq = ordinaryBrowserRequestContext('/record', { uid: 32, domainId: 'system' });
+            const outcome = await runOrdinaryBrowserRequest(blockedReq);
+            expect(outcome.control).to.equal('cleanup');
+            expect(blockedReq.context.session.uid).to.equal(0);
+            expect(blockedReq.response.redirect).to.equal(`/client-required-notice?tid=${cid.toHexString()}`);
+
+            const routes = new Map<string, any>();
+            Module._load = function inject(request: string, parent: NodeModule, isMain: boolean) {
+                if (parent?.filename === handlerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            ContestNotFoundError: class extends Error {},
+                            Handler: class {},
+                            ObjectId,
+                            OplogModel: { log: async () => undefined },
+                            param: () => () => undefined,
+                            PRIV: { PRIV_EDIT_SYSTEM: 1 },
+                            Types: { ObjectId: Object },
+                        };
+                    }
+                    if (request === 'hydrooj/src/model/contest') {
+                        return {
+                            ...contestModel,
+                            get: async (_domainId: string, tid: ObjectId) => contests.find((c) => c.docId.equals(tid)) ?? null,
+                            requirePublishedForStudent: () => undefined,
+                        };
+                    }
+                    if (request === './contest-sync') return { syncContestMirror: async () => undefined };
+                    if (request === './lockout') return lockout;
+                }
+                return restoreLoad.call(this, request, parent, isMain);
+            };
+            delete require.cache[handlerPath];
+            const noticeMod = require(handlerPath) as typeof import('../src/handler');
+            noticeMod.applyHandlers({
+                Route(name: string, _path: string, Ctor: any) {
+                    routes.set(name, Ctor);
+                },
+            } as any);
+            const NoticeCtor = routes.get('client_required_notice');
+            const noticeHandler = new NoticeCtor();
+            noticeHandler.user = { _id: 0 };
+            noticeHandler.session = blockedReq.context.session;
+            noticeHandler.request = { query: { tid: cid.toHexString(), blockEnd: '9999999999999' } };
+            noticeHandler.response = { body: {} };
+            await noticeHandler.get('system', cid);
+
+            expect(new Date(noticeHandler.response.body.blockEnd).getTime()).to.equal(base + 50 * 60_000);
+
+            // Different tid on the same anonymous session must NOT inherit cid's personal blockEnd
+            const otherHandler = new NoticeCtor();
+            otherHandler.user = { _id: 0 };
+            otherHandler.session = blockedReq.context.session;
+            otherHandler.request = { query: { tid: otherCid.toHexString() } };
+            otherHandler.response = { body: {} };
+            await otherHandler.get('system', otherCid);
+            expect(new Date(otherHandler.response.body.blockEnd).getTime()).to.equal(base + 15 * 60_000);
+        } finally {
+            Module._load = restoreLoad;
+            contestModel.getStatus = origGetStatus;
+            if (savedHandlerMod) require.cache[handlerPath] = savedHandlerMod;
+            else delete require.cache[handlerPath];
+        }
+    });
+
+    it('carries personal blockEnd D+B across UserLoginHandler blockNormalBrowserLoginIfNeeded session.uid=0 redirect (T10-D-02)', async () => {
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0);
+        const cid = new ObjectId();
+        const personalDeadline = new Date(base + 40 * 60_000); // D = T + 40m -> D + B = T + 50m
+        clockNow = base + 20 * 60_000;
+        contests.push({
+            _id: cid,
+            docId: cid,
+            domainId: 'system',
+            owner: 1,
+            title: '登录跳转延时考试',
+            entryMode: 'client_required',
+            vigilEnabled: true,
+            rule: 'exam',
+            beginAt: new Date(base - 60 * 60_000),
+            endAt: new Date(base),
+            clientLoginBlockBeforeMinutes: 30,
+            clientLoginBlockAfterMinutes: 10,
+            blockStart: base - 90 * 60_000,
+            blockEnd: base + 10 * 60_000,
+        });
+        attended.add(`${cid.toHexString()}:33`);
+        const origGetStatus = contestModel.getStatus;
+        contestModel.getStatus = async (_domainId: string, tid: ObjectId, uid: number) => {
+            if (uid === 33 && tid.equals(cid)) {
+                return { attend: 1, startAt: new Date(base - 55 * 60_000), effectiveDeadlineAt: personalDeadline } as any;
+            }
+            return origGetStatus(_domainId, tid, uid);
+        };
+
+        const userHandlerPath = require.resolve('../../hydrooj/src/handler/user.ts');
+        const noticeHandlerPath = require.resolve('../src/handler.ts');
+        const hydroErrorPath = require.resolve('../../hydrooj/src/error');
+        const savedUserMod = require.cache[userHandlerPath];
+        const savedNoticeMod = require.cache[noticeHandlerPath];
+        const restoreLoad = Module._load;
+        const prevHydro = Object.getOwnPropertyDescriptor(globalThis, 'Hydro');
+        try {
+            const studentUser = {
+                _id: 33,
+                uname: 'stu33',
+                tfa: false,
+                authn: false,
+                hasPriv: (p: number) => p === 1,
+                hasPerm: () => false,
+                checkPassword: async () => undefined,
+            };
+            class LoginHandlerStub {
+                args: Record<string, unknown> = { domainId: 'system' };
+                domain = { _id: 'system', registerRedirect: '/welcome' };
+                user = { _id: 0, hasPriv: () => false, hasPerm: () => false };
+                session: Record<string, unknown> = {};
+                context = { HydroContext: { user: { _id: 0 } } };
+                ctx = {};
+                request = { referer: '/login', ip: '127.0.0.1', headers: { origin: 'https://oj.test' } };
+                response = { body: {} as Record<string, unknown>, template: '', redirect: undefined as string | undefined };
+                url = (name: string) => (name === 'homepage' ? '/' : `/${name}`);
+                async limitRate() { return Promise.resolve(); }
+                checkPriv() { return undefined; }
+            }
+            const userRoutes = new Map<string, any>();
+            const noticeRoutes = new Map<string, any>();
+            const errors = require(hydroErrorPath);
+            Module._load = function inject(request: string, parent: NodeModule, isMain: boolean) {
+                if (parent?.filename === userHandlerPath) {
+                    if (request === '../service/server') {
+                        return {
+                            Handler: LoginHandlerStub,
+                            Query: () => ({}),
+                            param: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
+                            post: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
+                            Types: new Proxy({}, { get: () => Object.assign((..._a: unknown[]) => [null, () => true], [null, () => true]) }),
+                        };
+                    }
+                    if (request === '../error') return errors;
+                    if (request === '../model/builtin') return { PERM: { PERM_EDIT_CONTEST: 2, PERM_ALL: PERM.PERM_ALL }, PRIV: { PRIV_EDIT_SYSTEM: 4, PRIV_USER_PROFILE: 1 }, STATUS: {} };
+                    if (request === '../model/user') return { __esModule: true, default: { getByUname: async () => studentUser, getByEmail: async () => null, getById: async () => studentUser, setById: async () => undefined } };
+                    if (request === '../model/system') return { __esModule: true, default: { get: (k: string) => (k === 'server.login' ? true : k === 'server.url' ? 'https://oj.test/' : undefined) } };
+                    if (request === '../model/blacklist') return { __esModule: true, default: { get: async () => false } };
+                    if (request === '../model/virtual-account') return { isVirtualAccountDoc: () => false, isReservedVirtualAccountEmail: () => false };
+                    if (request === '../model/oplog') return { log: async () => undefined };
+                    if (request.startsWith('../model/') || request.startsWith('../script/') || (request.startsWith('../lib/') && request !== '../lib/collect-signing-return')) return {};
+                    if (request === '../service/student-directory') return {};
+                }
+                if (parent?.filename === noticeHandlerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            ContestNotFoundError: class extends Error {},
+                            Handler: class {},
+                            ObjectId,
+                            OplogModel: { log: async () => undefined },
+                            param: () => () => undefined,
+                            PRIV: { PRIV_EDIT_SYSTEM: 1 },
+                            Types: { ObjectId: Object },
+                        };
+                    }
+                    if (request === 'hydrooj/src/model/contest') {
+                        return {
+                            ...contestModel,
+                            get: async (_domainId: string, tid: ObjectId) => contests.find((c) => c.docId.equals(tid)) ?? null,
+                            requirePublishedForStudent: () => undefined,
+                        };
+                    }
+                    if (request === './contest-sync') return { syncContestMirror: async () => undefined };
+                    if (request === './lockout') return lockout;
+                }
+                return restoreLoad.call(this, request, parent, isMain);
+            };
+
+            Object.defineProperty(globalThis, 'Hydro', {
+                configurable: true,
+                value: { model: { vigilguard: { getBrowserLockoutDecision: lockout.getBrowserLockoutDecision } }, module: {}, ui: {} },
+            });
+            lockout.invalidateLockoutCache('system', 33);
+
+            delete require.cache[userHandlerPath];
+            const userMod = require(userHandlerPath) as { apply: (ctx: unknown) => Promise<void> };
+            await userMod.apply({
+                Route(name: string, _path: string, Ctor: any) { userRoutes.set(name, Ctor); },
+                oauth: { providers: {}, provide() {} },
+                async inject(_names: string[], cb: (ctx: { api: { provide: () => void } }) => void) { cb({ api: { provide() {} } }); },
+            } as any);
+
+            delete require.cache[noticeHandlerPath];
+            const noticeMod = require(noticeHandlerPath) as typeof import('../src/handler');
+            noticeMod.applyHandlers({
+                Route(name: string, _path: string, Ctor: any) { noticeRoutes.set(name, Ctor); },
+            } as any);
+
+            const LoginCtor = userRoutes.get('user_login');
+            const loginHandler = new LoginCtor();
+            await loginHandler.post('system', 'stu33', 'correct-password');
+            expect(loginHandler.session.uid).to.equal(0);
+            expect(loginHandler.response.redirect).to.equal(`/client-required-notice?tid=${cid.toHexString()}`);
+
+            const NoticeCtor = noticeRoutes.get('client_required_notice');
+            const noticeHandler = new NoticeCtor();
+            noticeHandler.user = { _id: 0 };
+            noticeHandler.session = loginHandler.session;
+            noticeHandler.request = { query: { tid: cid.toHexString() } };
+            noticeHandler.response = { body: {} };
+            await noticeHandler.get('system', cid);
+            expect(new Date(noticeHandler.response.body.blockEnd).getTime()).to.equal(base + 50 * 60_000);
+        } finally {
+            Module._load = restoreLoad;
+            contestModel.getStatus = origGetStatus;
+            if (prevHydro) Object.defineProperty(globalThis, 'Hydro', prevHydro);
+            else Reflect.deleteProperty(globalThis, 'Hydro');
+            if (savedUserMod) require.cache[userHandlerPath] = savedUserMod;
+            else delete require.cache[userHandlerPath];
+            if (savedNoticeMod) require.cache[noticeHandlerPath] = savedNoticeMod;
+            else delete require.cache[noticeHandlerPath];
+        }
+    });
+
+    function loadHydroSessionOmit(): <T extends object>(obj: T, keys: string[]) => Record<string, unknown> {
+        const lodashPath = require.resolve('lodash', { paths: [resolve(__dirname, '../../hydrooj')] });
+        return (require(lodashPath) as { omit: <T extends object>(obj: T, keys: string[]) => Record<string, unknown> }).omit;
+    }
+
+    async function withNoticeHandlerRoute(fn: (NoticeCtor: any) => Promise<void>) {
+        const handlerPath = require.resolve('../src/handler.ts');
+        const savedHandlerMod = require.cache[handlerPath];
+        const restoreLoad = Module._load;
+        const routes = new Map<string, any>();
+        try {
+            Module._load = function inject(request: string, parent: NodeModule, isMain: boolean) {
+                if (parent?.filename === handlerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            ContestNotFoundError: class extends Error {},
+                            Handler: class {},
+                            ObjectId,
+                            OplogModel: { log: async () => undefined },
+                            param: () => () => undefined,
+                            PRIV: { PRIV_EDIT_SYSTEM: 1 },
+                            Types: { ObjectId: Object },
+                        };
+                    }
+                    if (request === 'hydrooj/src/model/contest') {
+                        return {
+                            ...contestModel,
+                            get: async (_domainId: string, tid: ObjectId) => contests.find((c) => c.docId.equals(tid)) ?? null,
+                            requirePublishedForStudent: () => undefined,
+                        };
+                    }
+                    if (request === './contest-sync') return { syncContestMirror: async () => undefined };
+                    if (request === './lockout') return lockout;
+                }
+                return restoreLoad.call(this, request, parent, isMain);
+            };
+            delete require.cache[handlerPath];
+            const noticeMod = require(handlerPath) as typeof import('../src/handler');
+            noticeMod.applyHandlers({
+                Route(name: string, _path: string, Ctor: any) {
+                    routes.set(name, Ctor);
+                },
+            } as any);
+            await fn(routes.get('client_required_notice'));
+        } finally {
+            Module._load = restoreLoad;
+            if (savedHandlerMod) require.cache[handlerPath] = savedHandlerMod;
+            else delete require.cache[handlerPath];
+        }
+    }
+
+    it('clears vigilLockoutNotice with null on prototype-backed sessions and rejects/consumes expired or matched notices (W3-O-F4)', async () => {
+        const omit = loadHydroSessionOmit();
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0);
+        const cid = new ObjectId();
+        const otherCid = new ObjectId();
+        clockNow = base + 20 * 60_000;
+        contests.push(
+            {
+                _id: cid,
+                docId: cid,
+                domainId: 'system',
+                owner: 1,
+                title: '原型会话通知清理测试',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                rule: 'exam',
+                beginAt: new Date(base - 60 * 60_000),
+                endAt: new Date(base),
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: base - 90 * 60_000,
+                blockEnd: base + 10 * 60_000,
+            },
+            {
+                _id: otherCid,
+                docId: otherCid,
+                domainId: 'system',
+                owner: 1,
+                title: '另一场考试',
+                entryMode: 'client_required',
+                vigilEnabled: true,
+                rule: 'exam',
+                beginAt: new Date(base - 60 * 60_000),
+                endAt: new Date(base + 5 * 60_000),
+                clientLoginBlockBeforeMinutes: 30,
+                clientLoginBlockAfterMinutes: 10,
+                blockStart: base - 90 * 60_000,
+                blockEnd: base + 15 * 60_000,
+            },
+        );
+
+        const noticePayload = {
+            domainId: 'system',
+            contestId: cid.toHexString(),
+            blockEnd: base + 50 * 60_000,
+        };
+        const persistedBeforeRevoke = {
+            _id: 'sid_proto_revoke',
+            uid: 99,
+            recreate: false,
+            vigilLockoutNotice: noticePayload,
+        };
+        const revokedSession = Object.create(persistedBeforeRevoke);
+        lockout.applyBrowserLockoutResponse(revokedSession, { status: 200 }, '/login');
+        const persistedAfterRevoke = omit(revokedSession, ['_id', 'recreate']);
+        expect(persistedAfterRevoke.vigilLockoutNotice).to.equal(null);
+        expect(lockout.readBrowserLockoutNotice(persistedAfterRevoke, 'system', cid.toHexString())).to.equal(null);
+
+        clockNow = base + 50 * 60_000;
+        expect(lockout.readBrowserLockoutNotice(persistedBeforeRevoke, 'system', cid.toHexString())).to.equal(null);
+        clockNow = base + 55 * 60_000;
+        expect(lockout.readBrowserLockoutNotice(persistedBeforeRevoke, 'system', cid.toHexString())).to.equal(null);
+
+        await withNoticeHandlerRoute(async (NoticeCtor) => {
+            clockNow = base + 20 * 60_000;
+            const otherSession = Object.create({
+                _id: 'sid_other',
+                uid: 0,
+                vigilLockoutNotice: { ...noticePayload },
+            });
+            const otherHandler = new NoticeCtor();
+            otherHandler.user = { _id: 0 };
+            otherHandler.session = otherSession;
+            otherHandler.request = { query: { tid: otherCid.toHexString() } };
+            otherHandler.response = { body: {} };
+            await otherHandler.get('system', otherCid);
+            expect(new Date(otherHandler.response.body.blockEnd).getTime()).to.equal(base + 15 * 60_000);
+            expect(lockout.readBrowserLockoutNotice(omit(otherSession, ['_id', 'recreate']), 'system', cid.toHexString())?.blockEnd.getTime()).to.equal(
+                base + 50 * 60_000,
+            );
+
+            const matchSession = Object.create({
+                _id: 'sid_match',
+                uid: 0,
+                vigilLockoutNotice: { ...noticePayload },
+            });
+            const matchHandler = new NoticeCtor();
+            matchHandler.user = { _id: 0 };
+            matchHandler.session = matchSession;
+            matchHandler.request = { query: { tid: cid.toHexString() } };
+            matchHandler.response = { body: {} };
+            await matchHandler.get('system', cid);
+            expect(new Date(matchHandler.response.body.blockEnd).getTime()).to.equal(base + 50 * 60_000);
+            const persistedAfterMatch = omit(matchSession, ['_id', 'recreate']);
+            expect(persistedAfterMatch.vigilLockoutNotice).to.equal(null);
+
+            const repeatHandler = new NoticeCtor();
+            repeatHandler.user = { _id: 0 };
+            repeatHandler.session = Object.create(persistedAfterMatch);
+            repeatHandler.request = { query: { tid: cid.toHexString() } };
+            repeatHandler.response = { body: {} };
+            await repeatHandler.get('system', cid);
+            expect(new Date(repeatHandler.response.body.blockEnd).getTime()).to.equal(base + 10 * 60_000);
+
+            clockNow = base + 55 * 60_000;
+            const expiredSession = Object.create({
+                _id: 'sid_expired',
+                uid: 0,
+                vigilLockoutNotice: { ...noticePayload },
+            });
+            const expiredHandler = new NoticeCtor();
+            expiredHandler.user = { _id: 0 };
+            expiredHandler.session = expiredSession;
+            expiredHandler.request = { query: { tid: cid.toHexString() } };
+            expiredHandler.response = { body: {} };
+            await expiredHandler.get('system', cid);
+            expect(new Date(expiredHandler.response.body.blockEnd).getTime()).to.equal(base + 10 * 60_000);
+            expect(omit(expiredSession, ['_id', 'recreate']).vigilLockoutNotice).to.equal(null);
+
+            const expiredOtherSession = Object.create({
+                _id: 'sid_expired_other',
+                uid: 0,
+                vigilLockoutNotice: { ...noticePayload },
+            });
+            const expiredOtherHandler = new NoticeCtor();
+            expiredOtherHandler.user = { _id: 0 };
+            expiredOtherHandler.session = expiredOtherSession;
+            expiredOtherHandler.request = { query: { tid: otherCid.toHexString() } };
+            expiredOtherHandler.response = { body: {} };
+            await expiredOtherHandler.get('system', otherCid);
+            expect(new Date(expiredOtherHandler.response.body.blockEnd).getTime()).to.equal(base + 15 * 60_000);
+            expect(omit(expiredOtherSession, ['_id', 'recreate']).vigilLockoutNotice).to.equal(null);
+        });
+    });
+
+    it('clears vigilLockoutNotice in successfulAuth and blockNormalBrowserLoginIfNeeded else-branch on prototype-backed sessions (W3-O-F4)', async () => {
+        const omit = loadHydroSessionOmit();
+        const base = Date.UTC(2026, 11, 28, 10, 0, 0);
+        const cid = new ObjectId();
+        const personalDeadline = new Date(base + 40 * 60_000);
+        clockNow = base + 20 * 60_000;
+        contests.push({
+            _id: cid,
+            docId: cid,
+            domainId: 'system',
+            owner: 1,
+            title: '共享浏览器换号清理测试',
+            entryMode: 'client_required',
+            vigilEnabled: true,
+            rule: 'exam',
+            beginAt: new Date(base - 60 * 60_000),
+            endAt: new Date(base),
+            clientLoginBlockBeforeMinutes: 30,
+            clientLoginBlockAfterMinutes: 10,
+            blockStart: base - 90 * 60_000,
+            blockEnd: base + 10 * 60_000,
+        });
+        attended.add(`${cid.toHexString()}:33`);
+        const origGetStatus = contestModel.getStatus;
+        contestModel.getStatus = async (_domainId: string, tid: ObjectId, uid: number) => {
+            if (uid === 33 && tid.equals(cid)) {
+                return { attend: 1, startAt: new Date(base - 55 * 60_000), effectiveDeadlineAt: personalDeadline } as any;
+            }
+            return origGetStatus(_domainId, tid, uid);
+        };
+
+        const userHandlerPath = require.resolve('../../hydrooj/src/handler/user.ts');
+        const noticeHandlerPath = require.resolve('../src/handler.ts');
+        const hydroErrorPath = require.resolve('../../hydrooj/src/error');
+        const savedUserMod = require.cache[userHandlerPath];
+        const savedNoticeMod = require.cache[noticeHandlerPath];
+        const restoreLoad = Module._load;
+        const prevHydro = Object.getOwnPropertyDescriptor(globalThis, 'Hydro');
+        let decisionOverride: ((domainId: string, uid: number) => Promise<unknown>) | null = null;
+        try {
+            const stu33 = {
+                _id: 33,
+                uname: 'stu33',
+                tfa: false,
+                authn: false,
+                hasPriv: (p: number) => p === 1,
+                hasPerm: () => false,
+                checkPassword: async () => undefined,
+            };
+            const stu34 = {
+                _id: 34,
+                uname: 'stu34',
+                tfa: false,
+                authn: false,
+                hasPriv: (p: number) => p === 1,
+                hasPerm: () => false,
+                checkPassword: async () => undefined,
+            };
+            const guestUser = {
+                _id: 0,
+                uname: 'guest',
+                hasPriv: () => false,
+                hasPerm: () => false,
+            };
+            const usersByUname: Record<string, any> = { stu33, stu34 };
+            const usersById: Record<number, any> = { 0: guestUser, 33: stu33, 34: stu34 };
+
+            class LoginHandlerStub {
+                args: Record<string, unknown> = { domainId: 'system' };
+                domain = { _id: 'system', registerRedirect: '/welcome' };
+                user: any = { _id: 0, hasPriv: () => false, hasPerm: () => false };
+                session: Record<string, unknown> = Object.create({ _id: 'sid0', uid: 0 });
+                context = { HydroContext: { user: { _id: 0 } } };
+                ctx = { serial: async () => undefined };
+                request = { referer: '/login', ip: '127.0.0.1', headers: { origin: 'https://oj.test' } };
+                response = { body: {} as Record<string, unknown>, template: '', redirect: undefined as string | undefined };
+                url = (name: string) => (name === 'homepage' ? '/' : `/${name}`);
+                async limitRate() { return Promise.resolve(); }
+                checkPriv() { return undefined; }
+            }
+            const userRoutes = new Map<string, any>();
+            const noticeRoutes = new Map<string, any>();
+            const errors = require(hydroErrorPath);
+            Module._load = function inject(request: string, parent: NodeModule, isMain: boolean) {
+                if (parent?.filename === userHandlerPath) {
+                    if (request === '../service/server') {
+                        return {
+                            Handler: LoginHandlerStub,
+                            Query: () => ({}),
+                            param: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
+                            post: () => (_target: unknown, _key: string, descriptor: PropertyDescriptor) => descriptor,
+                            Types: new Proxy({}, { get: () => Object.assign((..._a: unknown[]) => [null, () => true], [null, () => true]) }),
+                        };
+                    }
+                    if (request === '../error') return errors;
+                    if (request === '../model/builtin') return { PERM: { PERM_EDIT_CONTEST: 2, PERM_ALL: PERM.PERM_ALL }, PRIV: { PRIV_EDIT_SYSTEM: 4, PRIV_USER_PROFILE: 1 }, STATUS: {} };
+                    if (request === '../model/user') {
+                        return {
+                            __esModule: true,
+                            default: {
+                                getByUname: async (_domainId: string, uname: string) => usersByUname[uname] ?? null,
+                                getByEmail: async () => null,
+                                getById: async (_domainId: string, uid: number) => usersById[uid] ?? null,
+                                setById: async () => undefined,
+                            },
+                        };
+                    }
+                    if (request === '../model/system') return { __esModule: true, default: { get: (k: string) => (k === 'server.login' ? true : k === 'server.url' ? 'https://oj.test/' : undefined) } };
+                    if (request === '../model/blacklist') return { __esModule: true, default: { get: async () => false } };
+                    if (request === '../model/virtual-account') return { isVirtualAccountDoc: () => false, isReservedVirtualAccountEmail: () => false };
+                    if (request === '../model/oplog') return { log: async () => undefined };
+                    if (request.startsWith('../model/') || request.startsWith('../script/') || (request.startsWith('../lib/') && request !== '../lib/collect-signing-return')) return {};
+                    if (request === '../service/student-directory') return {};
+                }
+                if (parent?.filename === noticeHandlerPath) {
+                    if (request === 'hydrooj') {
+                        return {
+                            ContestNotFoundError: class extends Error {},
+                            Handler: class {},
+                            ObjectId,
+                            OplogModel: { log: async () => undefined },
+                            param: () => () => undefined,
+                            PRIV: { PRIV_EDIT_SYSTEM: 1 },
+                            Types: { ObjectId: Object },
+                        };
+                    }
+                    if (request === 'hydrooj/src/model/contest') {
+                        return {
+                            ...contestModel,
+                            get: async (_domainId: string, tid: ObjectId) => contests.find((c) => c.docId.equals(tid)) ?? null,
+                            requirePublishedForStudent: () => undefined,
+                        };
+                    }
+                    if (request === './contest-sync') return { syncContestMirror: async () => undefined };
+                    if (request === './lockout') return lockout;
+                }
+                return restoreLoad.call(this, request, parent, isMain);
+            };
+
+            Object.defineProperty(globalThis, 'Hydro', {
+                configurable: true,
+                value: {
+                    model: {
+                        vigilguard: {
+                            getBrowserLockoutDecision: async (domainId: string, uid: number) => (
+                                decisionOverride
+                                    ? decisionOverride(domainId, uid)
+                                    : lockout.getBrowserLockoutDecision(domainId, uid)
+                            ),
+                        },
+                    },
+                    module: {},
+                    ui: {},
+                },
+            });
+            lockout.invalidateLockoutCache('system', 33);
+            lockout.invalidateLockoutCache('system', 34);
+
+            delete require.cache[userHandlerPath];
+            const userMod = require(userHandlerPath) as { apply: (ctx: unknown) => Promise<void> };
+            await userMod.apply({
+                Route(name: string, _path: string, Ctor: any) { userRoutes.set(name, Ctor); },
+                oauth: { providers: {}, provide() {} },
+                async inject(_names: string[], cb: (ctx: { api: { provide: () => void } }) => void) { cb({ api: { provide() {} } }); },
+            } as any);
+
+            delete require.cache[noticeHandlerPath];
+            const noticeMod = require(noticeHandlerPath) as typeof import('../src/handler');
+            noticeMod.applyHandlers({
+                Route(name: string, _path: string, Ctor: any) { noticeRoutes.set(name, Ctor); },
+            } as any);
+
+            const LoginCtor = userRoutes.get('user_login');
+            const LogoutCtor = userRoutes.get('user_logout');
+            const NoticeCtor = noticeRoutes.get('client_required_notice');
+
+            const loginA = new LoginCtor();
+            await loginA.post('system', 'stu33', 'correct-password');
+            expect(loginA.session.uid).to.equal(0);
+            const persisted1: Record<string, unknown> = { _id: 'sid1', ...omit(loginA.session, ['_id', 'recreate']) };
+            expect((persisted1.vigilLockoutNotice as { blockEnd?: number } | undefined)?.blockEnd).to.equal(base + 50 * 60_000);
+
+            const loginB = new LoginCtor();
+            loginB.session = Object.create(persisted1);
+            await loginB.post('system', 'stu34', 'correct-password');
+            expect(loginB.session.uid).to.equal(34);
+            expect(loginB.session.recreate).to.equal(true);
+            const persisted2: Record<string, unknown> = { _id: 'sid2', ...omit(loginB.session, ['_id', 'recreate']) };
+            expect(persisted2.vigilLockoutNotice).to.equal(null);
+
+            const logoutB = new LogoutCtor();
+            logoutB.user = stu34;
+            logoutB.session = Object.create(persisted2);
+            await logoutB.post({ domainId: 'system' });
+            expect(logoutB.session.uid).to.equal(0);
+            expect(logoutB.session.recreate).to.equal(true);
+            const persisted3: Record<string, unknown> = { _id: 'sid3', ...omit(logoutB.session, ['_id', 'recreate']) };
+            expect(persisted3.vigilLockoutNotice).to.equal(null);
+
+            const noticeAfterLogout = new NoticeCtor();
+            noticeAfterLogout.user = { _id: 0 };
+            noticeAfterLogout.session = Object.create(persisted3);
+            noticeAfterLogout.request = { query: { tid: cid.toHexString() } };
+            noticeAfterLogout.response = { body: {} };
+            await noticeAfterLogout.get('system', cid);
+            expect(new Date(noticeAfterLogout.response.body.blockEnd).getTime()).to.equal(base + 10 * 60_000);
+
+            decisionOverride = async () => ({ contestId: cid.toHexString(), blockEnd: undefined });
+            const loginElse = new LoginCtor();
+            loginElse.session = Object.create(persisted1);
+            await loginElse.post('system', 'stu34', 'correct-password');
+            expect(loginElse.session.uid).to.equal(0);
+            expect(omit(loginElse.session, ['_id', 'recreate']).vigilLockoutNotice).to.equal(null);
+        } finally {
+            Module._load = restoreLoad;
+            contestModel.getStatus = origGetStatus;
+            if (prevHydro) Object.defineProperty(globalThis, 'Hydro', prevHydro);
+            else Reflect.deleteProperty(globalThis, 'Hydro');
+            if (savedUserMod) require.cache[userHandlerPath] = savedUserMod;
+            else delete require.cache[userHandlerPath];
+            if (savedNoticeMod) require.cache[noticeHandlerPath] = savedNoticeMod;
+            else delete require.cache[noticeHandlerPath];
         }
     });
 });

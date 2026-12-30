@@ -296,4 +296,60 @@ describe('w3 ProblemUnifiedCollabPanel & view_data read-only UI', () => {
     const structuredCodeSource = readFileSync(resolve(workspaceRoot, 'packages/ui-next/src/pages/structured-code-editors.tsx'), 'utf8');
     expect(structuredCodeSource).toContain("operation: 'save_structured_cases'");
   });
+
+  it('disables ungrantable presets and capabilities for delegated subset grantors and picks a grantable default preset', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/p/42/collaborators')) {
+        return new Response(
+          JSON.stringify({
+            collaborators: [],
+            udict: {},
+            grantablePresets: ['viewer', 'statement_editor', 'custom'],
+            grantableCapabilities: ['view_statement', 'edit_statement', 'manage_collaborators'],
+            canManageCollaborators: true,
+            canManageContributions: false,
+            canManageMaintainers: false,
+            managed: false,
+            hasActiveAuthor: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    render(
+      <BootstrapProvider bootstrap={makeBootstrap('problem_edit.html', {})}>
+        <ProblemUnifiedCollabPanel pid="P5042" pdocId={42} canManageCollaborators />
+      </BootstrapProvider>,
+    );
+
+    const addButton = await screen.findByRole('button', { name: '添加协作者' });
+    await waitFor(() => expect(addButton).toBeEnabled());
+    fireEvent.click(addButton);
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('button', { name: /只读验题人/ })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: /数据与标程协作/ })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: /标签与元数据协作/ })).toBeDisabled();
+    const viewerBtn = within(dialog).getByRole('button', { name: /仅查看题面/ });
+    const statementBtn = within(dialog).getByRole('button', { name: /题面编辑/ });
+    expect(viewerBtn).toBeEnabled();
+    expect(viewerBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(statementBtn).toBeEnabled();
+    fireEvent.click(statementBtn);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /展开细粒度权限/ }));
+    for (const lockedLabel of ['只读测试数据', '编辑测试数据', '编辑标程', '编辑标签与元数据']) {
+      const capLabel = within(dialog).getByText(lockedLabel).closest('label')!;
+      expect(within(capLabel).getByRole('checkbox')).toBeDisabled();
+    }
+    const viewStmtLabel = within(dialog).getByText('查看题面').closest('label')!;
+    expect(within(viewStmtLabel).getByRole('checkbox')).toBeChecked();
+    expect(within(viewStmtLabel).getByRole('checkbox')).toBeDisabled();
+    const editStmtLabel = within(dialog).getByText('编辑题面').closest('label')!;
+    expect(within(editStmtLabel).getByRole('checkbox')).toBeChecked();
+    expect(within(editStmtLabel).getByRole('checkbox')).toBeEnabled();
+  });
 });

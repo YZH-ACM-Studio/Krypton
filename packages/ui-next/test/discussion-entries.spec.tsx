@@ -86,7 +86,7 @@ function bootstrap(templateName: string, data: unknown, canViewDiscussion?: bool
   };
 }
 
-function renderProblem(canViewDiscussion?: boolean) {
+function renderProblem(canViewDiscussion?: boolean, extraData: Record<string, unknown> = {}) {
   window.history.replaceState(null, '', PROBLEM_URL);
   return render(
     <BootstrapProvider
@@ -99,6 +99,7 @@ function renderProblem(canViewDiscussion?: boolean) {
           title: 'A+B Problem',
           content: '计算 A 与 B 的和。',
         },
+        ...extraData,
       }, canViewDiscussion)}
     >
       <ProblemDetailPage />
@@ -265,10 +266,14 @@ describe('discussion reply drafts', () => {
   });
 });
 
-function expectProblemCompanions() {
+function expectProblemCompanions({ showFiles = false }: { showFiles?: boolean } = {}) {
   expect(screen.getByRole('link', { name: '题解 (0)' })).toHaveAttribute('href', `${PROBLEM_URL}/solution`);
-  expect(screen.getByRole('link', { name: '统计' })).toHaveAttribute('href', `${PROBLEM_URL}/statistics`);
-  expect(screen.getByRole('link', { name: '附件' })).toHaveAttribute('href', `${PROBLEM_URL}/files`);
+  expect(screen.getByRole('link', { name: '统计' })).toHaveAttribute('href', `${PROBLEM_URL}/stat`);
+  if (showFiles) {
+    expect(screen.getByRole('link', { name: '附件' })).toHaveAttribute('href', `${PROBLEM_URL}/files`);
+  } else {
+    expect(screen.queryByRole('link', { name: '附件' })).toBeNull();
+  }
   expect(screen.getAllByRole('link', { name: '提交记录' }).length).toBeGreaterThan(0);
 }
 
@@ -361,10 +366,10 @@ function expectDiscussionPartitionHidden() {
 
 describe('discussion entries follow canViewDiscussion', () => {
   describe('problem quick links', () => {
-    it('links 讨论 to the problem discuss address when the capability is true', () => {
+    it('links 讨论 to the problem discuss node address when the capability is true', () => {
       renderProblem(true);
 
-      expect(screen.getByRole('link', { name: '讨论 (2)' })).toHaveAttribute('href', `${PROBLEM_URL}/discuss`);
+      expect(screen.getByRole('link', { name: '讨论 (2)' })).toHaveAttribute('href', '/discuss/problem/1002');
       expectProblemCompanions();
     });
 
@@ -372,7 +377,7 @@ describe('discussion entries follow canViewDiscussion', () => {
       renderProblem(false);
 
       expect(screen.queryByRole('link', { name: /讨论/ })).toBeNull();
-      expect(hrefCount(`${PROBLEM_URL}/discuss`)).toBe(0);
+      expect(hrefCount('/discuss/problem/1002')).toBe(0);
       expectProblemCompanions();
     });
 
@@ -380,8 +385,22 @@ describe('discussion entries follow canViewDiscussion', () => {
       renderProblem();
 
       expect(screen.queryByRole('link', { name: /讨论/ })).toBeNull();
-      expect(hrefCount(`${PROBLEM_URL}/discuss`)).toBe(0);
+      expect(hrefCount('/discuss/problem/1002')).toBe(0);
       expectProblemCompanions();
+    });
+
+    it('shows 附件 outside contest only when canViewProblemData or canEditProblem holds, and hides /files inside contest', () => {
+      const viewAllowed = renderProblem(false, { canViewProblemData: true });
+      expectProblemCompanions({ showFiles: true });
+      viewAllowed.unmount();
+
+      renderProblem(false, {
+        mode: 'contest',
+        tdoc: { docId: CONTEST_TID, title: '校赛', rule: 'acm' },
+        canViewProblemData: true,
+        canEditProblem: true,
+      });
+      expect(screen.queryByRole('link', { name: '附件' })).toBeNull();
     });
   });
 

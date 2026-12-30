@@ -252,7 +252,7 @@ function ManagerTeamRow({
   started: boolean;
   canEmergencyEdit: boolean;
   emergencyAdminEdit: boolean;
-  onUnrank: () => void;
+  onUnrank?: () => void;
   onEdit: () => void;
   onDeactivate: () => void;
 }) {
@@ -303,9 +303,11 @@ function ManagerTeamRow({
       </div>
 
       <div className="flex min-w-0 flex-wrap justify-end gap-2 xl:justify-self-end">
-        <Button type="button" variant="secondary" size="sm" onClick={onUnrank}>
-          <Star /> {team.unrank ? '恢复正式' : '打星'}
-        </Button>
+        {onUnrank ? (
+          <Button type="button" variant="secondary" size="sm" onClick={onUnrank}>
+            <Star /> {team.unrank ? '恢复正式' : '打星'}
+          </Button>
+        ) : null}
         <Button
           type="button"
           variant="secondary"
@@ -406,7 +408,7 @@ export function ContestTeamsPage() {
       started={!!capabilities.started}
       canEmergencyEdit={!!capabilities.canEmergencyEdit}
       emergencyAdminEdit={emergencyAdminEdit}
-      onUnrank={() => setConfirmAction(unrankConfirm(team, !team.unrank))}
+      onUnrank={isBatch ? undefined : () => setConfirmAction(unrankConfirm(team, !team.unrank))}
       onEdit={() => openAdminEdit(team)}
       onDeactivate={() => setConfirmAction({
         title: `停用「${team.name}」？`,
@@ -626,7 +628,7 @@ export function ContestTeamsPage() {
                   }
                 />
 
-                {capabilities.canManage ? (
+                {!isBatch && capabilities.canManage ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
                     <p className="min-w-0 flex-1 text-xs text-fg-subtle">
                       {ownTeam.unrank ? '本队当前是打星参赛，正式名次会让开。' : '打星后仍会出现在榜上，正式名次显示为 *。'}
@@ -635,7 +637,7 @@ export function ContestTeamsPage() {
                       <Star /> {ownTeam.unrank ? '恢复正式' : '打星参赛'}
                     </Button>
                   </div>
-                ) : ownTeam.unrank ? (
+                ) : !isBatch && ownTeam.unrank ? (
                   <p className="rounded-md bg-surface-sunken px-3 py-2 text-xs text-fg-subtle">本队已打星。比赛开始后如需改回正式，请联系管理员。</p>
                 ) : null}
 

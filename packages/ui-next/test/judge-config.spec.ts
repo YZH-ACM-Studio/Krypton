@@ -866,12 +866,19 @@ describe('validateConfig', () => {
     ).to.deep.equal([]);
   });
 
-  it('warns when a float checker has no tolerance configured', () => {
-    const issues = validateConfig({ type: 'default', checker_type: 'float', cases: [CASE_1] }, FILES_12);
-    expect(issues).to.deep.equal([{ level: 'warning', message: 'Float checker 未指定误差精度' }]);
-    expect(
-      validateConfig({ type: 'default', checker_type: 'float', float_absolute: 0.001, cases: [CASE_1] }, FILES_12),
-    ).to.deep.equal([]);
+  it('rejects unsupported checker types such as float or custom', () => {
+    for (const checker_type of ['float', 'custom']) {
+      const issues = validateConfig({ type: 'default', checker_type, cases: [CASE_1] }, FILES_12);
+      expect(issues.some((i) => i.level === 'error')).to.equal(true);
+    }
+  });
+
+  it('requires a checker file for file-based checker types', () => {
+    for (const checker_type of ['hustoj', 'lemon', 'qduoj', 'syzoj', 'testlib', 'kattis']) {
+      const missing = validateConfig({ type: 'default', checker_type, cases: [CASE_1] }, FILES_12);
+      expect(missing.some((i) => i.level === 'error')).to.equal(true);
+      expect(validateConfig({ type: 'default', checker_type, checker: 'chk.cc', cases: [CASE_1] }, FILES_12)).to.deep.equal([]);
+    }
   });
 
   it('requires an interactor for interactive problems', () => {
@@ -881,11 +888,58 @@ describe('validateConfig', () => {
     expect(validateConfig({ type: 'interactive', interactor: 'i.cc' }, new Set())).to.deep.equal([]);
   });
 
-  it('requires both user and manager for communication problems', () => {
-    expect(validateConfig({ type: 'communication', user: 'u.cc' }, new Set())).to.deep.equal([
-      { level: 'error', message: '通信题需要 user 与 manager 文件' },
-    ]);
-    expect(validateConfig({ type: 'communication', user: 'u.cc', manager: 'm.cc' }, new Set())).to.deep.equal([]);
+  it('requires only manager for communication problems', () => {
+    expect(validateConfig({ type: 'communication', user: 'u.cc' }, new Set()).some((i) => i.level === 'error')).to.equal(true);
+    expect(validateConfig({ type: 'communication', manager: 'm.cc' }, new Set())).to.deep.equal([]);
+  });
+
+  it('flags explicit case score mismatch inside type: min subtasks (#28:T04-D02)', () => {
+    const issues = inspectJudgeConfig(
+      {
+        type: 'default',
+        subtasks: [{ id: 1, type: 'min', score: 40, cases: [{ input: '1.in', output: '1.out', score: 20 }] }],
+      },
+      FILES_12,
+    ).issues;
+    expect(issues.some((i) => i.level === 'error' && i.subtaskId === 1)).to.equal(true);
+  });
+
+  it('flags explicit case score mismatch when subtask type is omitted (default min) (#28:T04-D02, W3-O-F1)', () => {
+    const explicitScoreIssues = inspectJudgeConfig(
+      {
+        type: 'default',
+        subtasks: [
+          { id: 1, score: 40, cases: [{ input: '1.in', output: '1.out', score: 20 }] },
+          { id: 2, score: 60, cases: [{ input: '2.in', output: '2.out' }] },
+        ],
+      },
+      FILES_12,
+    ).issues;
+    expect(explicitScoreIssues.some((i) => i.level === 'error' && i.subtaskId === 1)).to.equal(true);
+
+    const omittedScoreConflictIssues = inspectJudgeConfig(
+      {
+        type: 'default',
+        subtasks: [
+          { id: 1, cases: [{ input: '1.in', output: '1.out', score: 20 }] },
+          { id: 2, cases: [{ input: '2.in', output: '2.out' }] },
+        ],
+      },
+      FILES_12,
+    ).issues;
+    expect(omittedScoreConflictIssues.some((i) => i.level === 'error' && i.subtaskId === 1)).to.equal(true);
+
+    const omittedScoreMatchingIssues = inspectJudgeConfig(
+      {
+        type: 'default',
+        subtasks: [
+          { id: 1, cases: [{ input: '1.in', output: '1.out', score: 50 }] },
+          { id: 2, cases: [{ input: '2.in', output: '2.out' }] },
+        ],
+      },
+      FILES_12,
+    ).issues;
+    expect(omittedScoreMatchingIssues.filter((i) => i.level === 'error')).to.deep.equal([]);
   });
 });
 

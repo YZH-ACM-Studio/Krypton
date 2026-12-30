@@ -142,15 +142,36 @@ interface BoundClientAuthority {
     uid: number;
 }
 
+export interface BrowserLockoutNotice {
+    domainId?: string;
+    contestId: string;
+    blockEnd: number;
+}
+
 interface PendingBrowserLockout {
     notice: string;
+    lockoutNotice?: BrowserLockoutNotice;
     applied: boolean;
 }
 
-function applyBrowserLockoutResponse(session: any, response: any, notice: string): void {
+export function applyBrowserLockoutResponse(
+    session: any,
+    response: any,
+    notice: string,
+    lockoutNotice?: BrowserLockoutNotice,
+): void {
     if (session) {
         session.uid = 0;
         session.scope = PERM.PERM_ALL.toString();
+        if (lockoutNotice && Number.isFinite(lockoutNotice.blockEnd)) {
+            session.vigilLockoutNotice = {
+                contestId: lockoutNotice.contestId,
+                blockEnd: lockoutNotice.blockEnd,
+                ...(lockoutNotice.domainId ? { domainId: lockoutNotice.domainId } : {}),
+            };
+        } else {
+            session.vigilLockoutNotice = null;
+        }
     }
     if (response) {
         response.status = 302;
@@ -158,6 +179,22 @@ function applyBrowserLockoutResponse(session: any, response: any, notice: string
         response.body = {};
         response.redirect = notice;
     }
+}
+
+export function readBrowserLockoutNotice(
+    session: unknown,
+    domainId: string,
+    contestId: string,
+): { blockEnd: Date } | null {
+    if (!session || typeof session !== 'object') return null;
+    const raw = (session as { vigilLockoutNotice?: unknown }).vigilLockoutNotice;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const candidate = raw as { domainId?: unknown; contestId?: unknown; blockEnd?: unknown };
+    if (candidate.contestId !== contestId) return null;
+    if (candidate.domainId !== undefined && candidate.domainId !== domainId) return null;
+    if (typeof candidate.blockEnd !== 'number' || !Number.isFinite(candidate.blockEnd)) return null;
+    if (candidate.blockEnd <= Date.now()) return null;
+    return { blockEnd: new Date(candidate.blockEnd) };
 }
 
 // ── Whitelist ─────────────────────────────────────────────────────────────
@@ -359,7 +396,12 @@ export function enforceBoundClientHandler(handler: any): 'cleanup' | undefined {
 
     const pendingLockout = context?.[BROWSER_LOCKOUT_REDIRECT];
     if (context && pendingLockout) {
-        applyBrowserLockoutResponse(handler.session || context.session, handler.response, pendingLockout.notice);
+        applyBrowserLockoutResponse(
+            handler.session || context.session,
+            handler.response,
+            pendingLockout.notice,
+            pendingLockout.lockoutNotice,
+        );
         pendingLockout.applied = true;
         return 'cleanup';
     }
@@ -735,7 +777,13 @@ function readinessMode(ctx: KoaContext, authority: BoundClientAuthority) {
     if (!contestId || !isBoundClientRequestAllowed(ctx, domainId, contestId)) return null;
     const path = requestPathInsideDomain(ctx.request.path, domainId).replace(/\/$/, '');
     const method = ctx.request.method.toUpperCase();
-    if (path === '/api/exam-mode/finish') return 'finish';
+    if (path === '/api/exam-mode/finish') {
+        const body = (ctx.request as { body?: unknown }).body;
+        if (body && typeof body === 'object' && !Array.isArray(body) && (body as { phase?: unknown }).phase === 'status') {
+            return null;
+        }
+        return 'finish';
+    }
     if (isExamModeApiPath(path) || isExamModeSelectorPath(path) || isVigilSessionEntryPath(path, domainId)) return null;
     if (path === `/exam-mode/${contestId}` && method === 'POST') return null;
     if (method === 'POST' && /\/(?:round\/)?start$/.test(path) && isBoundClientWorkspacePath(path, contestId)) return 'open';
@@ -895,11 +943,21 @@ export const vigilGuardLockoutLayer = async (ctx: KoaContext, next: () => Promis
         ? domainPath(domainId, '/client-required-notice')
         : '/client-required-notice';
     const notice = `${noticePath}?tid=${encodeURIComponent(decision.contestId)}`;
-    const pendingLockout: PendingBrowserLockout = { notice, applied: false };
+    const lockoutNotice: BrowserLockoutNotice = {
+        domainId,
+        contestId: decision.contestId,
+        blockEnd: decision.blockEnd,
+    };
+    const pendingLockout: PendingBrowserLockout = { notice, lockoutNotice, applied: false };
     (ctx as KoaContext & { [BROWSER_LOCKOUT_REDIRECT]?: PendingBrowserLockout })[BROWSER_LOCKOUT_REDIRECT] = pendingLockout;
     await next();
     if (!pendingLockout.applied) {
-        applyBrowserLockoutResponse(ctx.session, (ctx as any).HydroContext?.response, pendingLockout.notice);
+        applyBrowserLockoutResponse(
+            ctx.session,
+            (ctx as any).HydroContext?.response,
+            pendingLockout.notice,
+            pendingLockout.lockoutNotice,
+        );
         pendingLockout.applied = true;
     }
 };

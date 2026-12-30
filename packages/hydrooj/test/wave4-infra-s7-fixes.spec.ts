@@ -425,9 +425,11 @@ describe('S7 reliability fixes', () => {
         const judgeCalls: any[] = [];
         const filterCalls: any[] = [];
         const loggedErrors: any[] = [];
+        const recordUpdates: any[] = [];
         const r1 = new ObjectId();
         const r2 = new ObjectId();
         let shouldThrowStorage = false;
+        const pdoc = { config: 'subtasks:\n  - score: 100\n    cases: []\n' };
 
         Module._load = function load(request: string, parent: NodeModule, main: boolean) {
             if (request === '../model/storage') {
@@ -442,7 +444,27 @@ describe('S7 reliability fixes', () => {
                 };
             }
             if (request === '../model/problem') {
-                return { __esModule: true, default: { addTestdata: async () => {} } };
+                return {
+                    __esModule: true,
+                    default: {
+                        addTestdata: async () => {},
+                        updateStatus: async () => ({ updated: false, firstAccepted: false }),
+                        incMany: async () => {},
+                        get: async () => pdoc,
+                    },
+                };
+            }
+            if (request === '../model/contest') {
+                return {
+                    updateStatus: async () => {},
+                    runWithBalloonScheduler: async (_s: unknown, fn: () => Promise<unknown>) => fn(),
+                };
+            }
+            if (request === '../model/domain') {
+                return { __esModule: true, default: { incUserInDomain: async () => {} } };
+            }
+            if (request === '../service/bus') {
+                return { __esModule: true, default: { broadcast() {}, parallel: async () => undefined } };
             }
             if (request === '../model/record') {
                 return {
@@ -461,6 +483,10 @@ describe('S7 reliability fixes', () => {
                         }),
                         submissionPriority: async () => -5000,
                         judge: async (...args: any[]) => { judgeCalls.push(args); },
+                        update: async (...args: any[]) => {
+                            recordUpdates.push(args);
+                            return { _id: args[1], domainId: args[0], pid: 1001, uid: 7, status: STATUS.STATUS_HACK_SUCCESSFUL, score: 0, files: { hack: 'h1#in' } };
+                        },
                     },
                 };
             }
@@ -487,8 +513,10 @@ describe('S7 reliability fixes', () => {
         const judgePath = require.resolve('../src/handler/judge.ts');
         const savedJudge = require.cache[judgePath];
         delete require.cache[judgePath];
+        let JudgeResultCallbackContextCtor: any;
         try {
-            const { apply } = require(judgePath);
+            const { apply, JudgeResultCallbackContext } = require(judgePath);
+            JudgeResultCallbackContextCtor = JudgeResultCallbackContext;
             apply({
                 Route: () => {},
                 Connection: () => {},
@@ -501,7 +529,6 @@ describe('S7 reliability fixes', () => {
         }
 
         const rdoc = { _id: new ObjectId(), domainId: 'system', pid: 1001, uid: 7, status: STATUS.STATUS_HACK_SUCCESSFUL, files: { hack: 'h1#in' } };
-        const pdoc = { config: 'subtasks:\n  - score: 100\n    cases: []\n' };
         await listeners['record/judge'](rdoc, {}, pdoc, { next: () => {} });
         expect(filterCalls).to.have.lengthOf(1);
         expect(filterCalls[0].opts).to.deep.equal({ skipEndedContests: true });
@@ -509,10 +536,26 @@ describe('S7 reliability fixes', () => {
         expect(judgeCalls[0][1]).to.deep.equal([r1]);
 
         shouldThrowStorage = true;
-        const nextEvents: any[] = [];
-        await listeners['record/judge'](rdoc, {}, pdoc, { next: (e: any) => nextEvents.push(e) });
-        expect(loggedErrors).to.have.lengthOf(1);
-        expect(nextEvents).to.have.lengthOf(1);
+        const dispose = (global.app as any).on('record/judge', listeners['record/judge']);
+        const prevBroadcast = (global.app as any).broadcast;
+        (global.app as any).broadcast = () => {};
+        try {
+            const cb = new JudgeResultCallbackContextCtor({ broadcast() {} }, {
+                _id: new ObjectId(),
+                priority: 0,
+                type: 'judge',
+                domainId: 'system',
+                rid: rdoc._id,
+                meta: {},
+            });
+            await cb.end({ status: STATUS.STATUS_HACK_SUCCESSFUL, score: 0 });
+            expect(loggedErrors).to.have.lengthOf(1);
+            const hackFailureWrite = recordUpdates.find((call) => call[3]?.judgeTexts?.message === 'Unable to apply hack: {0}');
+            expect(hackFailureWrite, 'record/judge catch must persist hack failure message after end() closes context').to.not.equal(undefined);
+        } finally {
+            (global.app as any).broadcast = prevBroadcast;
+            dispose();
+        }
     });
 
     it('counts STATUS_IGNORED as IGN, buckets >100 scores into s100, and zeros stale problems and users in problemStat.ts', async () => {
@@ -532,6 +575,9 @@ describe('S7 reliability fixes', () => {
             const batches: any[] = [];
             return {
                 batches,
+                get length() {
+                    return batches.length;
+                },
                 find(filter: any) {
                     return {
                         updateOne(update: any) {

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { createDraftConfig, SET_DEFAULT_PERMISSIONS, SET_EXPERIENCE_DEFAULTS, type SetAuthorization } from '@hydrooj/common';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { confirmDialog } from '@/components/ui/dialog';
@@ -724,5 +724,131 @@ describe('legacy exam deadline panel', () => {
     });
     const draft = { ...draftOf(initial), clientLoginBlockAfterMinutes: 525_601 };
     expect(() => settingsRequest(draft, initial)).toThrow(/525600/);
+  });
+
+  it('pauses autosave and exposes inline one-click lockAt clear when rescheduling moves basic window past stored lockAt (X1-B3)', async () => {
+    transport.getJson.mockResolvedValue({
+      ...response(),
+      beginAt: '2099-11-01T00:00:00.000Z',
+      endAt: '2099-11-01T02:00:00.000Z',
+      lockAt: '2099-11-01T01:30:00.000Z',
+      basic: {
+        title: '期中赛',
+        content: '',
+        beginAt: '2099-11-01T00:00:00.000Z',
+        endAt: '2099-11-01T02:00:00.000Z',
+        hidden: false,
+        maintainer: [],
+      },
+    });
+    const user = await open('作答与时间');
+    fireEvent.change(screen.getByLabelText('开放时间'), { target: { value: '2099-11-02T00:00' } });
+    fireEvent.change(screen.getByLabelText('结束时间'), { target: { value: '2099-11-02T02:00' } });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/封榜时间/);
+    const clearBtn = screen.getByRole('button', { name: '清除封榜时间并保存' });
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    await user.click(clearBtn);
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1]).toMatchObject({
+      lockAt: null,
+      basic: {
+        beginAt: new Date('2099-11-02T00:00').toISOString(),
+        endAt: new Date('2099-11-02T02:00').toISOString(),
+      },
+    });
+  });
+
+  it('disables onlyAfterFail when passScore is null and guards extra > 0 with legacy onlyAfterFail (X1-B4)', async () => {
+    const user = await open('高级规则');
+    const onlyAfterFailSwitch = screen.getByRole('switch', { name: '只有不及格才能重做' });
+    expect(onlyAfterFailSwitch).toBeDisabled();
+
+    // Migrated legacy exam doc may start with { extra: 0, onlyAfterFail: true, passScore: null }
+    cleanup();
+    const migrated = response();
+    migrated.settings.retake = { extra: 0, onlyAfterFail: true, requireFullWindow: false, passScore: null, pick: 'last_round' };
+    transport.getJson.mockResolvedValueOnce(migrated);
+    transport.postJson.mockClear();
+    render(<SetAdvancedSettings type="homework" id="abc" />);
+    await user.click(await screen.findByRole('tab', { name: '高级规则' }));
+
+    fireEvent.change(screen.getByLabelText('允许重新作答次数'), { target: { value: '2' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/及格线/);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '关闭「只有不及格才能重做」并保存' }));
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1].settings.retake).toMatchObject({
+      extra: 2,
+      onlyAfterFail: false,
+      passScore: null,
+    });
+  });
+
+  it('preserves valid sub-minute lockAt precision when editing unrelated fields (W3-O-F2 / X1-B3)', async () => {
+    transport.getJson.mockResolvedValueOnce({
+      ...response(),
+      lockAt: '2099-11-01T00:00:30.000Z',
+      basic: {
+        title: '期中赛',
+        content: '',
+        beginAt: '2099-11-01T00:00:12.345Z',
+        endAt: '2099-11-01T02:00:00.000Z',
+        hidden: false,
+        maintainer: [],
+      },
+    });
+    const user = await open();
+    fireEvent.change(screen.getByLabelText('题目集名称'), { target: { value: '期中赛（更新）' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1]).toMatchObject({
+      lockAt: '2099-11-01T00:00:30.000Z',
+      basic: {
+        title: '期中赛（更新）',
+        beginAt: '2099-11-01T00:00:12.345Z',
+        endAt: '2099-11-01T02:00:00.000Z',
+      },
+    });
+
+    await user.click(screen.getByRole('tab', { name: '成绩与反馈' }));
+    fireEvent.change(screen.getByLabelText('及格线（分，留空不设）'), { target: { value: '60' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(2);
+    expect(transport.postJson.mock.calls[1][1].lockAt).toBe('2099-11-01T00:00:30.000Z');
+  });
+
+  it('catches invalid sub-minute lockAt at or after endAt inside the same minute as area lockAt (W3-O-F2 / X1-B3)', async () => {
+    transport.getJson.mockResolvedValueOnce({
+      ...response(),
+      lockAt: '2099-11-01T01:59:45.000Z',
+      basic: {
+        title: '期末赛',
+        content: '',
+        beginAt: '2099-11-01T00:00:00.000Z',
+        endAt: '2099-11-01T01:59:30.000Z',
+        hidden: false,
+        maintainer: [],
+      },
+    });
+    const user = await open();
+    fireEvent.change(screen.getByLabelText('题目集名称'), { target: { value: '期末赛（更新）' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/封榜时间/);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(transport.postJson).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('tab', { name: '作答与时间' }));
+    await user.click(screen.getByRole('button', { name: '清除封榜时间并保存' }));
+    await saved();
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+    expect(transport.postJson.mock.calls[0][1].lockAt).toBeNull();
   });
 });

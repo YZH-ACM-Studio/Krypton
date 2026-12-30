@@ -47,6 +47,19 @@ const fakeDocumentColl = {
     async findOne() {
         return liveProblem ? structuredClone(liveProblem) : null;
     },
+    find() {
+        return {
+            project() {
+                return { toArray: async () => [] };
+            },
+            sort() {
+                return { toArray: async () => [] };
+            },
+            async toArray() {
+                return [];
+            },
+        };
+    },
 };
 
 const originalLoad = Module._load;
@@ -803,6 +816,17 @@ describe('W3 Problem handlers: view_data read-only, additional_file vs testdata 
         const cfgStmtOnly = makeHandler(handlerProblemMod.ProblemConfigHandler, { canEditContent: true }, pdoc);
         const cfgErr = await captureError(() => cfgStmtOnly.get());
         expect(cfgErr).to.be.instanceOf(TestPermissionError);
+
+        // Structured problems must use /edit rather than /config (config.yaml edits are rejected on POST)
+        for (const structuredKind of ['function', 'program_fill']) {
+            const cfgStructured = makeHandler(
+                handlerProblemMod.ProblemConfigHandler,
+                { canViewData: true, canEditData: true },
+                { ...pdoc, problemKind: structuredKind },
+            );
+            const structuredErr = await captureError(() => cfgStructured.get());
+            expect(structuredErr).to.be.instanceOf(TestValidationError);
+        }
     });
 });
 

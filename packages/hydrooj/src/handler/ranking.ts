@@ -54,6 +54,27 @@ function rankingStudentDict(uids: number[], students: Record<string, StudentDire
     }));
 }
 
+function projectRankingUserRow(
+    hydrated: Record<string, any>,
+    handler: Handler,
+    extra: Record<string, unknown>,
+): Record<string, unknown> {
+    const base = typeof hydrated.serialize === 'function'
+        ? (hydrated.serialize(handler) as Record<string, unknown>)
+        : hydrated;
+    const avatarUrl = typeof base.avatarUrl === 'string' && base.avatarUrl
+        ? base.avatarUrl
+        : typeof hydrated.avatar === 'string' && hydrated.avatar
+          ? avatar(hydrated.avatar, 64)
+          : undefined;
+    return {
+        ...base,
+        ...(hydrated._udoc !== undefined ? { _udoc: hydrated._udoc } : {}),
+        ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+        ...extra,
+    };
+}
+
 export class DomainRankHandler extends Handler {
     @query('page', Types.PositiveInt, true)
     async get(domainId: string, page = 1) {
@@ -159,16 +180,13 @@ export class DomainRankHandler extends Handler {
                 typeof row.rank === 'number' && row.rank > 0 ? publicRank(row.rank) : fallbackRankByRp.get(row.rp)!;
             const pageUids = pageRows.map((row) => row.uid);
             self = showSelf
-                ? {
-                      _id: this.user._id,
-                      uname: this.user.uname,
-                      avatar: this.user.avatar,
+                ? projectRankingUserRow(this.user as Record<string, any>, this, {
                       rp: normalizeStoredRp(this.user.rp),
                       rpInfo: this.user.rpInfo,
                       nAccept: this.user.nAccept,
                       rank: selfRow ? resolveRank(selfRow) : undefined,
                       bio: this.user.bio,
-                  }
+                  })
                 : null;
             const visibleUids = [...pageUids, ...(self ? [this.user._id] : [])];
             const [udict, students] = await Promise.all([
@@ -180,14 +198,13 @@ export class DomainRankHandler extends Handler {
             udocs = pageRows.map((row) => {
                 const hydrated = udict[row.uid];
                 if (!hydrated || hydrated._id !== row.uid) throw new Error(`Ranking user missing: domain=${domainId} uid=${row.uid}`);
-                return {
-                    ...hydrated,
+                return projectRankingUserRow(hydrated, this, {
                     rp: row.rp,
                     rpInfo: row.rpInfo,
                     rank: resolveRank(row),
                     nAccept: row.nAccept ?? 0,
                     nSubmit: row.nSubmit ?? 0,
-                };
+                });
             });
             ucount = totalCount;
             upcount = Math.ceil(totalCount / pageSize);
@@ -257,14 +274,13 @@ export class DomainRankHandler extends Handler {
             udocs = selected.rows.map((row) => {
                 const hydrated = udict[row.uid];
                 if (!hydrated || hydrated._id !== row.uid) throw new Error(`Ranking user missing: domain=${domainId} uid=${row.uid}`);
-                return {
-                    ...hydrated,
+                return projectRankingUserRow(hydrated, this, {
                     rp: row.rp,
                     rpInfo: row.rpInfo,
                     rank: row.rank,
                     nAccept: row.nAccept,
                     nSubmit: row.nSubmit ?? 0,
-                };
+                });
             });
             ucount = selected.count;
             upcount = selected.pages;

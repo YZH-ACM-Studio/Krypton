@@ -86,7 +86,7 @@ export class JudgeResultCallbackContext {
     private closing = false;
     private stage: 'next' | 'end' | 'postJudge' | 'reset';
     private relatedId = new ObjectId();
-    private meta: { rejudge?: JudgeMeta['rejudge'] };
+    private meta: { rejudge?: JudgeMeta['rejudge']; hackRejudge?: JudgeMeta['hackRejudge'] };
 
     constructor(
         public ctx: Context,
@@ -128,7 +128,15 @@ export class JudgeResultCallbackContext {
                 { upsert: true },
             );
         } else {
-            const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, $inc, { judgeRun: this.task.setPractice?.run ?? null });
+            const rdoc = await record.update(
+                this.task.domainId,
+                new ObjectId(this.task.rid as string),
+                $set,
+                $push,
+                $unset,
+                $inc,
+                this.task.setPractice ? { judgeRun: this.task.setPractice.run ?? null } : {},
+            );
             body.key = 'next';
             if (rdoc) this.ctx.broadcast('record/change', rdoc, $set, $push, body);
         }
@@ -230,7 +238,7 @@ export class JudgeResultCallbackContext {
         }
 
         const rdoc = await record.update(this.task.domainId, new ObjectId(this.task.rid as string), $set, $push, $unset, undefined, {
-            judgeRun: this.task.setPractice?.run ?? null,
+            ...(this.task.setPractice ? { judgeRun: this.task.setPractice.run ?? null } : {}),
             onlyIfUnjudged,
         });
         if (rdoc) {
@@ -274,8 +282,16 @@ export class JudgeResultCallbackContext {
 
     reset() {
         return this.enqueue('reset', async () => {
+            if (this.meta?.hackRejudge) {
+                const existing = typeof record.get === 'function'
+                    ? await record.get(this.task.domainId, this.task.rid)
+                    : true;
+                if (existing) await task.add(this.task);
+                this.completion.resolve(null);
+                return;
+            }
             const rdoc = await record.reset(this.task.domainId, this.task.rid, false, this.task.setPractice ? this.task.setPractice.run ?? null : undefined);
-            if (!this.task.setPractice || rdoc) {
+            if (rdoc) {
                 this.ctx.broadcast('record/change', rdoc);
                 await task.add(this.task);
             }
@@ -568,7 +584,7 @@ export async function apply(ctx: Context) {
     ctx.Route('judge_files_download', '/judge/files', JudgeFilesDownloadHandler, builtin.PRIV.PRIV_JUDGE);
     ctx.Route('judge_files_upload', '/judge/upload', JudgeFileUpdateHandler, builtin.PRIV.PRIV_JUDGE);
     ctx.Connection('judge_conn', '/judge/conn', JudgeConnectionHandler, builtin.PRIV.PRIV_JUDGE);
-    ctx.on('record/judge', async (rdoc, updated, pdoc, t) => {
+    ctx.on('record/judge', async (rdoc, updated, pdoc, _t) => {
         if (!pdoc || rdoc.status !== STATUS.STATUS_HACK_SUCCESSFUL) return;
         if (rdoc.contest || rdoc.virtualAttemptId) return;
         try {
@@ -624,12 +640,11 @@ export async function apply(ctx: Context) {
         } catch (e) {
             const errMessage = e instanceof Error ? e.message : String(e);
             logger.error('Failed to apply hack domain=%s pid=%d rid=%s error=%o', rdoc.domainId, rdoc.pid, rdoc._id, e);
-            t?.next?.({
-                rid: rdoc._id.toString(),
-                domainId: rdoc.domainId,
-                key: 'next',
-                message: { message: 'Unable to apply hack: {0}', params: [errMessage] },
-            });
+            await JudgeResultCallbackContext.next(
+                rdoc.domainId,
+                rdoc._id instanceof ObjectId ? rdoc._id : new ObjectId(rdoc._id),
+                { message: { message: 'Unable to apply hack: {0}', params: [errMessage] } },
+            );
         }
     });
 }

@@ -28,6 +28,7 @@ import { Stat } from '@/components/ui/display';
 import { DescriptionList, Panel } from '@/components/ui/panel';
 import { effectiveTeachCapabilities, type TeachAudienceSummary, type TeachContainerSummary, type TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperSummary } from '../paper';
+import { hasManagementTools } from './management';
 import {
   OverviewPassRates,
   type PassRateProblemSelection,
@@ -317,7 +318,7 @@ function quickTargets(payload: TeachWorkbenchPayload): QuickTarget[] {
   if (links.clarification) rows.push({ label: '答疑与公告', icon: MessageSquare, href: domainPath(links.clarification) });
   if (links.scoreboard) rows.push({ label: '排行榜', icon: Trophy, href: domainPath(links.scoreboard) });
   if (links.users) rows.push({ label: '参赛选手', icon: Users, href: domainPath(links.users) });
-  if (caps.canViewGrades || caps.canViewCode || caps.canGrade || caps.canRejudgeRecords) {
+  if (caps.canViewCode || caps.canGrade || caps.canRejudgeRecords) {
     rows.push({ label: '全部提交', icon: Send, tab: 'records' });
   }
   if (rows.length === 0) {
@@ -435,13 +436,14 @@ export function OverviewTab({
   const targets = useMemo(() => quickTargets(payload), [payload]);
   const info = useMemo(() => infoItems(payload.container, bootstrap.locale), [payload.container, bootstrap.locale]);
   const canOpenTab = (tab: TeachTab) => {
+    const type = payload.container.type;
     if (tab === 'overview' || tab === 'problems') return true;
     if (tab === 'students') return caps.canEditContent;
     if (tab === 'settings') return caps.canEditContent || caps.canManageCollaborators || caps.canShare || caps.canDelete;
-    if (tab === 'grades') return caps.canViewGrades || caps.canGrade || caps.canViewRoster;
+    if (tab === 'grades') return caps.canViewGrades || caps.canGrade || (type === 'practice' && caps.canViewRoster);
     if (tab === 'records') return caps.canViewCode || caps.canGrade || caps.canRejudgeRecords;
-    if (tab === 'management') return caps.canOperateRuntime || caps.canViewCode;
-    if (tab === 'advanced') return caps.canEditContent || caps.canManageCollaborators;
+    if (tab === 'management') return hasManagementTools(payload);
+    if (tab === 'advanced') return caps.canEditContent || (type !== 'practice' && type !== 'homework' && caps.canManageCollaborators);
     return true;
   };
   return (

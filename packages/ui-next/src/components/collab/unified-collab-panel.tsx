@@ -533,6 +533,7 @@ interface ProblemCollaboratorsResponse {
   collaborators: ProblemCollaboratorRecord[];
   udict: Record<string, { _id: number; uname: string }>;
   grantablePresets: ProblemCollabPreset[];
+  grantableCapabilities?: ProblemCapability[];
   canManageCollaborators: boolean;
   canManageContributions: boolean;
   canManageMaintainers: boolean;
@@ -591,10 +592,14 @@ function parseProblemCollaboratorsResponse(raw: unknown): ProblemCollaboratorsRe
     }
   }
   const grantablePresets = Array.isArray(raw.grantablePresets) ? raw.grantablePresets.filter(isProblemCollabPreset) : [];
+  const grantableCapabilities = Array.isArray(raw.grantableCapabilities)
+    ? normalizeProblemCapabilities(raw.grantableCapabilities.filter(isProblemCapability))
+    : undefined;
   return {
     collaborators,
     udict,
     grantablePresets,
+    ...(grantableCapabilities ? { grantableCapabilities } : {}),
     canManageCollaborators: raw.canManageCollaborators === true,
     canManageContributions: raw.canManageContributions === true,
     canManageMaintainers: raw.canManageMaintainers === true,
@@ -668,7 +673,7 @@ export function ProblemUnifiedCollabPanel({
 
   const presetOptions = useMemo<CollabPresetOption<ProblemCapability, ProblemCollabPreset>[]>(() => {
     const grantable = new Set<ProblemCollabPreset>(payload?.grantablePresets ?? []);
-    const options: CollabPresetOption<ProblemCapability, ProblemCollabPreset>[] = [
+    const basePresets: CollabPresetOption<ProblemCapability, ProblemCollabPreset>[] = [
       {
         value: 'verifier',
         label: '只读验题人',
@@ -700,6 +705,12 @@ export function ProblemUnifiedCollabPanel({
         capabilities: PROBLEM_COLLAB_PRESET_CAPABILITIES.tag_contributor,
       },
     ];
+    const options: CollabPresetOption<ProblemCapability, ProblemCollabPreset>[] = basePresets.map((option) => ({
+      ...option,
+      ...(payload && !grantable.has(option.value)
+        ? { disabled: true, disabledReason: '包含您未持有的能力' }
+        : {}),
+    }));
     if (managed && (grantable.has('author') || hasActiveAuthor)) {
       options.push({
         value: 'author',
@@ -718,8 +729,26 @@ export function ProblemUnifiedCollabPanel({
         capabilities: [...PROBLEM_CAPABILITIES],
       });
     }
+    if (payload && !options.some((option) => !option.disabled) && grantable.has('custom')) {
+      options.push({
+        value: 'custom',
+        label: '自定义权限',
+        description: '仅可授予您当前持有的能力子集',
+        capabilities: payload.grantableCapabilities ?? [],
+      });
+    }
     return options;
-  }, [canManageMaintainers, hasActiveAuthor, managed, payload?.grantablePresets]);
+  }, [canManageMaintainers, hasActiveAuthor, managed, payload]);
+
+  const capabilityOptions = useMemo<readonly CollabCapabilityOption<ProblemCapability>[]>(() => {
+    const rawCaps = payload?.grantableCapabilities;
+    if (!rawCaps) return PROBLEM_CAPABILITY_META;
+    const grantableSet = new Set<ProblemCapability>(rawCaps);
+    return PROBLEM_CAPABILITY_META.map((cap) => ({
+      ...cap,
+      locked: cap.locked || !grantableSet.has(cap.value),
+    }));
+  }, [payload?.grantableCapabilities]);
 
   const mutateContribution = useCallback(
     async (uid: number, scope: 'data' | 'tag', operation: 'reopen' | 'revoke') => {
@@ -945,7 +974,7 @@ export function ProblemUnifiedCollabPanel({
           </>
         )}
         presets={presetOptions}
-        capabilities={PROBLEM_CAPABILITY_META}
+        capabilities={capabilityOptions}
         defaultPreset="verifier"
         customPresetValue="custom"
         resolvePresetFromCapabilities={(caps, selectedPreset) =>

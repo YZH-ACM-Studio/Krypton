@@ -10,8 +10,10 @@ export const apply = (ctx: Context) =>
         if (config.type !== 'Local') throw new Error('Only local storage is supported');
         const dir = (config as any).dir;
         if (!dir) throw new Error('Storage dir not found');
-        const files = await readdir(dir);
-        for (const file of files) {
+        const entries = await readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            const file = entry.name;
             let inner = await readdir(resolve(dir, file));
             if (file.toLowerCase() !== file && !existsSync(resolve(dir, file.toLowerCase()))) {
                 await mkdir(resolve(dir, file.toLowerCase()));
@@ -33,13 +35,21 @@ export const apply = (ctx: Context) =>
             let hasItem = false;
             for await (const t of coll.find({ $or: [{ _id: /[A-Z]/ }, { link: /[A-Z]/ }] })) {
                 hasItem = true;
+                const lowerId = t._id.toLowerCase();
+                if (t._id === lowerId) {
+                    if (t.link) {
+                        await coll.updateOne({ _id: t._id }, { $set: { link: t.link.toLowerCase() } });
+                        console.log('Q: ', t._id, 'link ->', t.link.toLowerCase());
+                    }
+                    continue;
+                }
                 await coll.insertOne({
                     ...t,
-                    _id: t._id.toLowerCase(),
+                    _id: lowerId,
                     ...(t.link ? { link: t.link.toLowerCase() } : {}),
                 });
                 await coll.deleteOne({ _id: t._id });
-                console.log('Q: ', t._id, '->', t._id.toLowerCase());
+                console.log('Q: ', t._id, '->', lowerId);
             }
             if (!hasItem) break;
         }

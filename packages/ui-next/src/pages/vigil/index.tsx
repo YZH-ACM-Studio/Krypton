@@ -1210,7 +1210,7 @@ function ContestMonitor() {
   }, [invalidateList, invalidateControls]);
   const [controlMeta, setControlMeta] = useState<Pick<
     VigilExamStudentControlsResponse,
-    'contestDomainId' | 'contestType' | 'canManageExamAnswers' | 'canApproveOpenException' | 'canAdjustClientPerformance'
+    'contestDomainId' | 'contestType' | 'canManageExamAnswers' | 'examControlSupported' | 'canApproveOpenException' | 'canAdjustClientPerformance'
   > | null>(null);
   const [controlMetaError, setControlMetaError] = useState<string | null>(null);
   const cachedProjectionsRef = useRef<Record<string, StudentControlProjectionPatch>>({});
@@ -1344,6 +1344,7 @@ function ContestMonitor() {
           contestDomainId: resp.contestDomainId,
           contestType: resp.contestType,
           canManageExamAnswers: resp.canManageExamAnswers,
+          examControlSupported: resp.examControlSupported,
           canApproveOpenException: resp.canApproveOpenException,
           canAdjustClientPerformance: resp.canAdjustClientPerformance,
         });
@@ -2049,6 +2050,7 @@ function ContestMonitor() {
             contestDomainId: controlMeta?.contestDomainId ?? null,
             contestTitle: examTitle ?? null,
             canManageExamAnswers: controlMeta?.canManageExamAnswers ?? false,
+            examControlSupported: controlMeta?.examControlSupported,
             canAdjustClientPerformance: controlMeta?.canAdjustClientPerformance,
             canApproveOpenException: controlMeta?.canApproveOpenException,
             loadError: controlMeta ? null : controlMetaError,

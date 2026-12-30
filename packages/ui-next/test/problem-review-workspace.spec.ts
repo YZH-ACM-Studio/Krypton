@@ -134,3 +134,8 @@ it('problem hack page prevents empty submission before reaching server', () => {
   assert.match(hackPage, /preventDefault/);
   assert.match(hackPage, /size > 0/);
 });
+
+it('namespace correction filters out disabled PID namespaces', () => {
+  assert.match(review, /enabled\?:\s*boolean/);
+  assert.match(review, /namespace\.enabled\s*!==\s*false/);
+});

@@ -203,13 +203,15 @@ export async function pdoc(report) {
 export const apply = (ctx) =>
     ctx.addScript(
         'problemStat',
-        'Recalculates nSubmit and nAccept in problem status.',
+        'Recalculates problem (pdoc) and user (udoc) submission statistics.',
         Schema.object({
             udoc: Schema.boolean(),
             pdoc: Schema.boolean(),
-            psdoc: Schema.boolean(),
         }),
         async (arg, report) => {
+            if (arg && typeof arg === 'object' && Object.hasOwn(arg, 'psdoc') && (arg as Record<string, unknown>).psdoc !== undefined) {
+                throw new Error('problemStat option "psdoc" has been removed; use pdoc/udoc instead');
+            }
             if (arg.pdoc === undefined || arg.pdoc) {
                 const start = Date.now();
                 await pdoc(report);

@@ -171,6 +171,11 @@ export function useRecordSocket({
       };
       socket.onmessage = (e) => {
         if (closed || ws !== socket) return;
+        if (e.data === 'pong') return;
+        if (e.data === 'ping') {
+          socket.send('pong');
+          return;
+        }
         let payload: RecordSocketMessage | null;
         try {
           payload = JSON.parse(e.data);

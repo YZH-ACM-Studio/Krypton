@@ -900,4 +900,31 @@ describe('exam-mode subpage VigilFinishDialog wiring', () => {
       }
     }
   });
+
+  it('obscures problem titles on exam_announcements.html when obscurePaper is true (T10-D-03)', async () => {
+    const control = makeControl({
+      paused: false,
+      canWrite: false,
+      obscurePaper: true,
+      controlVersion: 4,
+      blockReason: 'exam_control_network_wait',
+    });
+
+    render(
+      <BootstrapProvider
+        bootstrap={makeExamContestBootstrap({
+          template: 'exam_announcements.html',
+          control,
+          canSubmitClarification: true,
+        })}
+      >
+        <ExamContestPage />
+      </BootstrapProvider>,
+    );
+    await act(async () => { await flushMicrotasks(); });
+
+    expect(screen.queryByText(/最短路径/)).toBeNull();
+    expect(screen.queryByRole('combobox', { name: /主题/ })).toBeNull();
+    expect(screen.getByText(/试题已暂时遮蔽/)).toBeInTheDocument();
+  });
 });

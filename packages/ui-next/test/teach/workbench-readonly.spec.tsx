@@ -923,4 +923,102 @@ describe('read-only workbench, capability gating, unified collab panel & unified
       ),
     ).toBe(false);
   });
+
+  it('gates grades, management, advanced tabs and overview quickTargets accurately across collaborator capabilities (T05-C-02 / T05-D-01 / T05-D-07)', () => {
+    const userViewPayload = readonlyViewerPayload({
+      canViewGrades: true,
+      canViewRoster: true,
+      canViewCode: false,
+      canGrade: false,
+      canRejudgeRecords: false,
+    });
+    window.history.replaceState(null, '', `/teach/acm/${CONTEST_ID}`);
+    const view1 = render(
+      <BootstrapProvider bootstrap={makeBootstrap(userViewPayload)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('button', { name: '全部提交' })).toBeNull();
+    view1.unmount();
+
+    // view_roster-only hides 成绩 on exam/homework/acm/oi while keeping it on practice
+    const rosterOnlyExam: TeachWorkbenchPayload = {
+      ...readonlyViewerPayload({ canViewRoster: true, canViewGrades: false, canGrade: false }),
+      container: { ...readonlyViewerPayload().container, type: 'exam', rule: 'exam' },
+    };
+    const view2 = render(
+      <BootstrapProvider bootstrap={makeBootstrap(rosterOnlyExam)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('tab', { name: '成绩' })).toBeNull();
+    view2.unmount();
+
+    const rosterOnlyPractice: TeachWorkbenchPayload = {
+      ...readonlyViewerPayload({ canViewRoster: true, canViewGrades: false, canGrade: false }),
+      container: {
+        ...readonlyViewerPayload().container,
+        type: 'practice',
+        rule: 'practice',
+        links: { ...readonlyViewerPayload().container.links, scoreboard: null },
+      },
+      paper: { problems: readonlyViewerPayload().paper.problems, stages: [], examPaperQuotas: null },
+    };
+    const view3 = render(
+      <BootstrapProvider bootstrap={makeBootstrap(rosterOnlyPractice)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.getByRole('tab', { name: '成绩' })).toBeVisible();
+    view3.unmount();
+
+    // view_code-only on legacy exam with links.code: null hides 管理 tab cleanly
+    const legacyCodeOnlyExam: TeachWorkbenchPayload = {
+      ...readonlyViewerPayload({ canViewCode: true, canViewGrades: false, canViewRoster: false }),
+      container: {
+        ...readonlyViewerPayload().container,
+        type: 'exam',
+        rule: 'exam',
+        setPublication: null,
+        setPurpose: null,
+        setCodePolicy: null,
+        links: { ...readonlyViewerPayload().container.links, code: null, files: '' },
+      },
+    };
+    const view4 = render(
+      <BootstrapProvider bootstrap={makeBootstrap(legacyCodeOnlyExam)}>
+        <TeachWorkbenchPage />
+      </BootstrapProvider>,
+    );
+    expect(screen.queryByRole('tab', { name: '管理' })).toBeNull();
+    view4.unmount();
+
+    // manage_collaborators-only hides blank 高级 tab on practice and homework
+    for (const containerType of ['practice', 'homework'] as const) {
+      const collabPayload: TeachWorkbenchPayload = {
+        ...readonlyViewerPayload({ canManageCollaborators: true, canViewGrades: false, canViewRoster: false }),
+        container: {
+          ...readonlyViewerPayload().container,
+          type: containerType,
+          rule: containerType,
+          links: {
+            ...readonlyViewerPayload().container.links,
+            scoreboard: containerType === 'practice' ? null : '/homework/x/scoreboard',
+            files: '',
+            redemption: null,
+            users: null,
+            clarification: null,
+          },
+        },
+        paper: { problems: readonlyViewerPayload().paper.problems, stages: containerType === 'practice' ? [] : null, examPaperQuotas: null },
+      };
+      const v = render(
+        <BootstrapProvider bootstrap={makeBootstrap(collabPayload)}>
+          <TeachWorkbenchPage />
+        </BootstrapProvider>,
+      );
+      expect(screen.queryByRole('tab', { name: '高级' })).toBeNull();
+      v.unmount();
+    }
+  });
 });

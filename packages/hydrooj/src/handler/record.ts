@@ -409,6 +409,18 @@ function hasFullRecordAccess(access?: ResolvedTeachAccess | null) {
     return Boolean(access?.canViewCode || access?.canGrade || access?.canRejudgeRecords);
 }
 
+function canSeeConcealedLegacyObjective(
+    actor: TeachActor,
+    tdoc: Tdoc | undefined | null,
+    access: ResolvedTeachAccess | null | undefined,
+): boolean {
+    return Boolean(
+        access?.canViewGrades
+        || hasFullRecordAccess(access)
+        || (tdoc?.rule === 'homework' && canManageTeachContainer(actor, 'homework', tdoc)),
+    );
+}
+
 function shouldProjectRecord(actor: TeachActor, tdoc: Tdoc, access: ResolvedTeachAccess | null, scope: 'list' | 'details') {
     return !hasFullRecordAccess(access) && !actor.own(tdoc, scope === 'details') && !actor.hasPerm(PERM.PERM_EDIT_CONTEST);
 }
@@ -766,6 +778,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
         if (virtual && practice) throw new ValidationError('virtual');
         if (virtual && !tid) throw new ValidationError('tid');
         if (virtual && (all || allDomain)) throw new ValidationError('virtual');
+        if (tid && (all || allDomain)) throw new ValidationError('tid');
         if (full) uidOrName = this.user._id.toString();
         if (uidOrName) {
             const uids = await recordUserIds(domainId, uidOrName, await canSearchRecordStudents(this.user, this.tdoc));
@@ -919,35 +932,56 @@ export class RecordListHandler extends ContestDetailBaseHandler {
             : null;
         const recordScoreActions = await resolveRecordListScoreActionsForActor(domainId, this.user, rdocs);
         rdocs = rdocs.map((rdoc) => omit(rdoc, INTERNAL_RECORD_FIELDS)) as RecordDoc[];
-        if (tdoc && concealHomeworkObjectiveFromStudent(tdoc, Boolean(mainContestAccess?.canViewGrades || mainContestAccess?.canViewCode || canManageTeachContainer(this.user, 'homework', tdoc)))) {
+        if (tdoc && concealHomeworkObjectiveFromStudent(tdoc, canSeeConcealedLegacyObjective(this.user, tdoc, mainContestAccess))) {
             const kinds = await loadHomeworkProblemKinds(tdoc.domainId, tdoc.pids || []);
             rdocs = rdocs.map((rdoc) => {
                 const kind = kinds.get(rdoc.pid);
                 return kind && homeworkKindRevealsVerdict(kind) ? rdoc : concealObjectiveRecord(rdoc);
             });
         }
-        const [udict, pdict] = full
-            ? [{}, {}]
-            : await Promise.all([
-                  user.getList(
-                      domainId,
-                      rdocs.map((rdoc) => rdoc.uid),
-                  ),
-                  tid
-                      ? problem.getList(
-                            domainId,
-                            rdocs.map((rdoc) => rdoc.pid),
-                            true,
-                            false,
-                            problem.PROJECTION_CONTEST_LIST,
-                        )
-                      : problem.getListViewableAuthorized(
-                            domainId,
-                            rdocs.map((rdoc) => rdoc.pid),
-                            this.user,
-                            problem.PROJECTION_LIST,
-                        ),
-              ]);
+        let udict: Record<number, any> = {};
+        let pdict: Record<number, ProblemDoc> = {};
+        let pdictByDomain: Record<string, Record<number, ProblemDoc>> | undefined;
+        if (!full) {
+            const uids = rdocs.map((rdoc) => rdoc.uid);
+            if (allDomain && !tid) {
+                const pidsByDomain = new Map<string, Set<number>>();
+                for (const rdoc of rdocs) {
+                    const dId = rdoc.domainId || domainId;
+                    const set = pidsByDomain.get(dId) || new Set<number>();
+                    set.add(rdoc.pid);
+                    pidsByDomain.set(dId, set);
+                }
+                const [loadedUdict, ...domainEntries] = await Promise.all([
+                    user.getList(domainId, uids),
+                    ...Array.from(pidsByDomain.entries()).map(async ([dId, pidSet]) => [
+                        dId,
+                        await problem.getListViewableAuthorized(dId, Array.from(pidSet), this.user, problem.PROJECTION_LIST),
+                    ] as const),
+                ]);
+                udict = loadedUdict;
+                pdictByDomain = Object.fromEntries(domainEntries);
+                pdict = pdictByDomain[domainId] || {};
+            } else {
+                [udict, pdict] = await Promise.all([
+                    user.getList(domainId, uids),
+                    tid
+                        ? problem.getList(
+                              domainId,
+                              rdocs.map((rdoc) => rdoc.pid),
+                              true,
+                              false,
+                              problem.PROJECTION_CONTEST_LIST,
+                          )
+                        : problem.getListViewableAuthorized(
+                              domainId,
+                              rdocs.map((rdoc) => rdoc.pid),
+                              this.user,
+                              problem.PROJECTION_LIST,
+                          ),
+                ]);
+            }
+        }
         if (
             this.tdoc &&
             !postContestPracticeActive &&
@@ -1012,6 +1046,7 @@ export class RecordListHandler extends ContestDetailBaseHandler {
                   )
                 : tdoc,
             pdict: projectedPdict,
+            ...(pdictByDomain ? { pdictByDomain } : {}),
             udict,
             studentDict,
             all,
@@ -1376,9 +1411,7 @@ export class RecordDetailHandler extends ContestDetailBaseHandler {
             }
         }
         this.response.template = 'record_detail.html';
-        const canSeeConcealedHomework = Boolean(
-            detailContestAccess?.canViewGrades || detailContestAccess?.canViewCode || detailContestAccess?.canGrade || (this.tdoc && canManageTeachContainer(this.user, 'homework', this.tdoc)),
-        );
+        const canSeeConcealedHomework = canSeeConcealedLegacyObjective(this.user, this.tdoc, detailContestAccess);
         if (this.tdoc && !immediateVerdict && concealHomeworkObjectiveFromStudent(this.tdoc, canSeeConcealedHomework)) {
             rdoc = concealObjectiveRecord(rdoc);
         }
@@ -1594,6 +1627,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
         this.dateRange = recordDateRange(from, to);
         if (practice && !tid) throw new PermissionError(PERM.PERM_VIEW_RECORD);
         if (virtual && (practice || pretest || all || allDomain)) throw new ValidationError('virtual');
+        if (tid && (all || allDomain)) throw new ValidationError('tid');
         if (virtual && !tid) throw new ValidationError('tid');
         if (virtual) {
             this.tdoc = await contest.get(domainId, tid);
@@ -1910,7 +1944,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             activeTdoc, eligible, canViewSet, isSetConfigLive, project,
             afterDeadlineOpen,
             window: recordFeedbackWindow(activeTdoc, afterDeadlineOpen),
-            canSeeActiveRecords: !!(access?.canViewGrades || access?.canViewCode || access?.canGrade),
+            canSeeActiveRecords: canSeeConcealedLegacyObjective(this.user, activeTdoc, access),
             canRejudge: !!access?.canRejudgeRecords,
         };
     }
@@ -1929,7 +1963,7 @@ export class RecordMainConnectionHandler extends ConnectionHandler {
             const { activeTdoc, eligible, canViewSet, isSetConfigLive, project, canSeeActiveRecords } = current;
             const needsTemplate = !this.pretest && !this.noTemplate;
             const needsHomeworkConceal = Boolean(
-                activeTdoc && concealHomeworkObjectiveFromStudent(activeTdoc, canSeeActiveRecords || canManageTeachContainer(this.user, 'homework', activeTdoc)),
+                activeTdoc && concealHomeworkObjectiveFromStudent(activeTdoc, canSeeActiveRecords),
             );
             const needsLiveExam = Boolean(
                 activeTdoc && activeTdoc.rule === 'exam' && !activeTdoc.setConfig
@@ -2097,6 +2131,8 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     private disposed = false;
     private updateRevision = 0;
     private preparedRecord?: RecordDoc;
+    private practicePendingRdoc: RecordDoc | null = null;
+    private practiceInFlight: Promise<void> | null = null;
     noTemplate = false;
     canViewCode = false;
     authorizedSetRecord = false;
@@ -2296,6 +2332,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
     async cleanup() {
         this.disposed = true;
         this.preparedRecord = undefined;
+        this.practicePendingRdoc = null;
         this.active = false;
         if (this.disconnectTimeout) {
             clearTimeout(this.disconnectTimeout);
@@ -2313,14 +2350,64 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         if (!payload.after.active || !payload.after.memberUids.includes(this.user._id)) this.close(4003, 'Team record access revoked');
     }
 
+    private scheduleDisconnectTimeout(rdoc: RecordDoc) {
+        if (this.disconnectTimeout) {
+            clearTimeout(this.disconnectTimeout);
+            this.disconnectTimeout = null;
+        }
+        if (rdoc.judging !== true && ![STATUS.STATUS_WAITING, STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED].includes(rdoc.status)) {
+            this.disconnectTimeout = setTimeout(() => {
+                this.disconnectTimeout = null;
+                if (this.disposed) return;
+                this.close(4001, 'Ended');
+            }, 30000);
+        }
+    }
+
     async sendUpdate(rdoc: RecordDoc) {
         if (this.disposed) return;
+        const revision = ++this.updateRevision;
         if (rdoc.setPractice || rdoc.setPracticePretest) {
             const payload = await practiceRecordPayload(this, rdoc);
-            if (!this.disposed) this.send(payload);
+            if (this.disposed || revision !== this.updateRevision) return;
+            this.send(payload);
+            this.scheduleDisconnectTimeout(rdoc);
             return;
         }
-        await this.sendDetailUpdate(rdoc, ++this.updateRevision);
+        await this.sendDetailUpdate(rdoc, revision);
+    }
+
+    private enqueuePracticeUpdate(rdoc: RecordDoc): Promise<void> {
+        if (this.practiceInFlight) {
+            this.practicePendingRdoc = rdoc;
+            return this.practiceInFlight;
+        }
+        const drain = (async () => {
+            let next: RecordDoc | null = rdoc;
+            while (next && !this.disposed) {
+                try {
+                    await this.sendUpdate(next);
+                } catch (error) {
+                    if (this.practicePendingRdoc && !this.disposed) {
+                        next = this.practicePendingRdoc;
+                        this.practicePendingRdoc = null;
+                        continue;
+                    }
+                    if (error instanceof ContestNotFoundError || error instanceof NotFoundError || error instanceof ForbiddenError) {
+                        if (!this.disposed) this.close(4003, 'Practice record access revoked');
+                        return;
+                    }
+                    throw error;
+                }
+                next = this.practicePendingRdoc;
+                this.practicePendingRdoc = null;
+            }
+        })();
+        const promise: Promise<void> = drain.finally(() => {
+            if (this.practiceInFlight === promise) this.practiceInFlight = null;
+        });
+        this.practiceInFlight = promise;
+        return promise;
     }
 
     private async detailPolicy(source: RecordDoc, tdoc: Tdoc | undefined, live: boolean) {
@@ -2346,8 +2433,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             hasRealContestRecord: true,
             afterDeadlineOpen,
         }) : this.canViewCode;
-        const canSeeHomework = Boolean(access?.canViewGrades || access?.canViewCode || access?.canGrade || access?.canRejudgeRecords
-            || (tdoc && canManageTeachContainer(this.user, 'homework', tdoc)));
+        const canSeeHomework = canSeeConcealedLegacyObjective(this.user, tdoc, access);
         const canViewProblem = !tdoc?.setConfig || await canUseSetCapability(tdoc, this.user, 'view');
         const formal = formalHintSet(source, tdoc);
         let showHints = false;
@@ -2484,15 +2570,11 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
         this.preparedRecord = undefined;
         this.updateRevision++;
         if (rdoc.setPractice || rdoc.setPracticePretest) {
-            try {
-                await this.sendUpdate(rdoc);
-            } catch (error) {
-                if (error instanceof ContestNotFoundError || error instanceof NotFoundError || error instanceof ForbiddenError) {
-                    if (!this.disposed) this.close(4003, 'Practice record access revoked');
-                    return;
-                }
-                throw error;
+            if (this.disconnectTimeout) {
+                clearTimeout(this.disconnectTimeout);
+                this.disconnectTimeout = null;
             }
+            await this.enqueuePracticeUpdate(rdoc);
             return;
         }
         if (
@@ -2507,17 +2589,7 @@ export class RecordDetailConnectionHandler extends ConnectionHandler {
             this.close(4003, 'Post-contest practice record access revoked');
             return;
         }
-        if (this.disconnectTimeout) {
-            clearTimeout(this.disconnectTimeout);
-            this.disconnectTimeout = null;
-        }
-        if (rdoc.judging !== true && ![STATUS.STATUS_WAITING, STATUS.STATUS_JUDGING, STATUS.STATUS_COMPILING, STATUS.STATUS_FETCHED].includes(rdoc.status)) {
-            this.disconnectTimeout = setTimeout(() => {
-                this.disconnectTimeout = null;
-                if (this.disposed) return;
-                this.close(4001, 'Ended');
-            }, 30000);
-        }
+        this.scheduleDisconnectTimeout(rdoc);
         // Check access and project feedback inside the throttled send, after queued updates settle.
         this.throttleSend?.(rdoc);
     }

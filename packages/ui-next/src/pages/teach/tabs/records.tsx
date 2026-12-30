@@ -14,7 +14,7 @@ import { STATUS_DISPLAY, Verdict } from '@/components/ui/verdict';
 import { useBootstrap } from '@/lib/bootstrap';
 import { scheduleClockTarget, useClockDayNow, useExamClock, type ExamServerClock } from '@/lib/exam-server-clock';
 import { getJson, teachApi } from '../api';
-import { parseTeachParticipants } from '../model';
+import { effectiveTeachCapabilities, parseTeachParticipants } from '../model';
 import type { TeachParticipant, TeachWorkbenchPayload } from '../model';
 import { paperFromPayload, paperNumbering, type PaperState } from '../paper';
 
@@ -409,9 +409,16 @@ export function RecordsTab(props: {
     return () => window.removeEventListener('popstate', restore);
   }, []);
 
+  const canViewRoster = effectiveTeachCapabilities(payload.capabilities).canViewRoster;
+
   useEffect(() => {
+    if (!canViewRoster) {
+      setParticipantsState({ status: 'ready', participants: [] });
+      return undefined;
+    }
     let active = true;
-    getJson(teachApi.participants(containerType, containerId), PARTICIPANT_LOAD_FAILED)
+    setParticipantsState({ status: 'loading' });
+    getJson(teachApi.participants(containerType, containerId, 'identity'), PARTICIPANT_LOAD_FAILED)
       .then((raw) => {
         const parsed = parseTeachParticipants(raw);
         if (!active) return;
@@ -425,7 +432,7 @@ export function RecordsTab(props: {
     return () => {
       active = false;
     };
-  }, [containerId, containerType]);
+  }, [canViewRoster, containerId, containerType]);
 
   useEffect(() => {
     const node = uidInput.current;

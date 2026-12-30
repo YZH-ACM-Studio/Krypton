@@ -1422,21 +1422,39 @@ function ProgramProblemPageImpl({
     }
   }
 
+  const textActionsRef = useRef({
+    hasUnsaved: () => submittingRef.current || textUnsavedRef.current,
+    save: saveTextAnswers,
+    discard: () => {
+      if (submittingRef.current || textMemory.request) throw new Error('请先确认上次保存结果。');
+      recovery?.discard([item.pid]);
+      textUnsavedRef.current = false;
+      textMemory.code = null;
+      codeRef.current = savedTextCode;
+      setCode(savedTextCode);
+    },
+  });
+  textActionsRef.current = {
+    hasUnsaved: () => submittingRef.current || textUnsavedRef.current,
+    save: saveTextAnswers,
+    discard: () => {
+      if (submittingRef.current || textMemory.request) throw new Error('请先确认上次保存结果。');
+      recovery?.discard([item.pid]);
+      textUnsavedRef.current = false;
+      textMemory.code = null;
+      codeRef.current = savedTextCode;
+      setCode(savedTextCode);
+    },
+  };
+
   useEffect(() => {
     if (!formalText || lockedBySupplement) return undefined;
     return registerObjectiveAnswers?.({
-      hasUnsaved: () => submittingRef.current || textUnsavedRef.current,
-      save: saveTextAnswers,
-      discard: () => {
-        if (submittingRef.current || textMemory.request) throw new Error('请先确认上次保存结果。');
-        recovery?.discard([item.pid]);
-        textUnsavedRef.current = false;
-        textMemory.code = null;
-        codeRef.current = savedTextCode;
-        setCode(savedTextCode);
-      },
+      hasUnsaved: () => textActionsRef.current.hasUnsaved(),
+      save: () => textActionsRef.current.save(),
+      discard: () => textActionsRef.current.discard(),
     });
-  });
+  }, [formalText, lockedBySupplement, registerObjectiveAnswers]);
 
   async function handleSubmit(source = answerCode, nextLang = submitLang) {
     if (!canEdit || submittingRef.current) return;

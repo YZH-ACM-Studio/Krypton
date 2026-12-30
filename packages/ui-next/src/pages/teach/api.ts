@@ -671,7 +671,7 @@ export const teachApi: {
   shareCodeClaim: '/teach/share-codes/claim';
   collaborators(type: TeachType, id: string): string;
   collaboratorsRevoke(type: TeachType, id: string): string;
-  participants(type: TeachType, id: string): string;
+  participants(type: TeachType, id: string, fields?: 'identity' | 'activity'): string;
   rapidPasses(type: TeachType, id: string): string;
   knowledgeTree(type: TeachType, options?: { virtualOwnerUid?: number | null }): string;
   bank(query: TeachBankQuery): string;
@@ -709,8 +709,9 @@ export const teachApi: {
   collaboratorsRevoke(type: TeachType, id: string): string {
     return `${teachResourcePath(type, id, 'collaborators')}/revoke`;
   },
-  participants(type: TeachType, id: string): string {
-    return teachResourcePath(type, id, 'participants');
+  participants(type: TeachType, id: string, fields?: 'identity' | 'activity'): string {
+    const base = teachResourcePath(type, id, 'participants');
+    return fields ? `${base}?fields=${encodeURIComponent(fields)}` : base;
   },
   rapidPasses(type, id) {
     return teachResourcePath(type, id, 'rapid-passes');

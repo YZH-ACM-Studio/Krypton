@@ -423,8 +423,11 @@ export function ProblemSelfCheckPage() {
         problemUrl={problemUrl}
         title={displayTitle}
         pid={pid}
-        editEnabled={capabilities.canEditContent || capabilities.canEditTags}
-        dataEnabled={capabilities.canEditData}
+        editEnabled={capabilities.canEditContent || capabilities.canEditTags || capabilities.canEditMetadataTags || capabilities.canEditDraftMetadata}
+        dataEnabled={capabilities.canEditData || capabilities.canViewData}
+        configEnabled={(capabilities.canEditData || capabilities.canViewData) && selfCheck.problemKind === 'programming' && selfCheck.solutionSource !== 'structured_template'}
+        dataReadOnly={!capabilities.canEditData && capabilities.canViewData}
+        additionalFilesEnabled={capabilities.canEditData || capabilities.canViewData || capabilities.canEditContent}
         selfCheckEnabled={capabilities.canViewSelfCheck}
         selfCheckSummary={selfCheck.supported ? summary : null}
         collaborationEnabled={collaborationEnabled}
@@ -678,21 +681,16 @@ export function ProblemSelfCheckPage() {
                       ) : null}
                     </span>
                   }
-                  description="直接从评测模板源码按作答区提取，避免双份源码漂移；如需修改请前往评测配置页。"
+                  description="直接从评测模板源码按作答区提取，避免双份源码漂移；如需修改请在题目编辑页调整。"
                   actions={
-                    <div className="flex flex-wrap items-center gap-2">
+                    capabilities.canEditContent || capabilities.canEditData ? (
                       <Button asChild variant="secondary" size="sm">
-                        <a href={`${problemUrl}/config`}>
+                        <a href={`${problemUrl}/edit`}>
                           <ExternalLink className="size-3.5" />
-                          前往评测配置修改
+                          前往题目编辑修改
                         </a>
                       </Button>
-                      {capabilities.canEditContent ? (
-                        <Button asChild variant="ghost" size="sm">
-                          <a href={`${problemUrl}/edit`}>编辑题面与模板</a>
-                        </Button>
-                      ) : null}
-                    </div>
+                    ) : null
                   }
                 >
                   {selfCheck.structuredTemplate && selfCheck.structuredTemplate.regions.length > 0 ? (
@@ -722,7 +720,7 @@ export function ProblemSelfCheckPage() {
                       compact
                       icon={<FileCode2 />}
                       title="暂无可提取的模板作答区"
-                      description="请前往评测配置或模板编辑页完善完整源码与作答区范围。"
+                      description="请前往题目编辑页完善完整源码与作答区范围。"
                     />
                   )}
                 </Panel>

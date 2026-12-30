@@ -148,11 +148,11 @@ export function ProblemTestdataFileDialog({
         },
         '保存失败',
       );
-      if (!response.ok && !response.redirected) {
+      if (!response.ok) {
         throw new Error(await readHydroResponseError(response, '保存失败'));
       }
+      await readProblemConfigUploadSuccess(response, filename);
       if (configFile) {
-        await readProblemConfigUploadSuccess(response, filename);
         onConfigSaved?.(filename);
       }
       setOriginalContent(submitted);

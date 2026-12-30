@@ -516,3 +516,20 @@ describe('F15 legacy acm and homework scoreboard tie predicates', () => {
         ]);
     });
 });
+
+describe('T06-C-05 legacy acm/ledo keepScoreboardHidden visibility', () => {
+    it('hides scoreboard and other records after endAt when keepScoreboardHidden is true on legacy acm and ledo', () => {
+        const during = new Date(beginAt.getTime() + HOUR);
+        const afterEnd = new Date(endAt.getTime() + HOUR);
+        for (const ruleName of ['acm', 'ledo'] as const) {
+            const hiddenDoc = { ...contestDoc(ruleName), lockAt: undefined, keepScoreboardHidden: true };
+            const openDoc = { ...contestDoc(ruleName), lockAt: undefined, keepScoreboardHidden: false };
+            const rule = contestModel.RULES[ruleName];
+            expect(rule.showScoreboard(hiddenDoc, during)).to.equal(true);
+            expect(rule.showScoreboard(hiddenDoc, afterEnd)).to.equal(false);
+            expect(rule.showRecord(hiddenDoc, afterEnd)).to.equal(false);
+            expect(rule.showScoreboard(openDoc, afterEnd)).to.equal(true);
+            expect(rule.showRecord(openDoc, afterEnd)).to.equal(true);
+        }
+    });
+});

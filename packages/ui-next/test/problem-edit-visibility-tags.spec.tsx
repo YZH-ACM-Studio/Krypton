@@ -4,7 +4,10 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '@/components/ui/toast';
 import { BootstrapProvider, type KryptonBootstrap } from '@/lib/bootstrap';
+import { SingleProblemEditorPage } from '@/pages/basic-objective-editors';
 import { ProblemEditPage } from '@/pages/problem-edit';
+import { FunctionProblemEditorPage, ProgramFillProblemEditorPage } from '@/pages/structured-code-editors';
+import { SubjectiveProblemEditorPage } from '@/pages/subjective-editor';
 
 function makeBootstrap(data: Record<string, unknown>): KryptonBootstrap {
   return {
@@ -416,5 +419,507 @@ describe('problemEditPage hiding a public non-managed programming problem while 
 
     expect(await screen.findByText(/题目已更新，当前标签和题面修改仍保留/)).toBeInTheDocument();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('w3-05 authoring capability guards & metadataOnly workflows', () => {
+  it('#26:T02-D-01 allows edit_metadata_tags-only user to save difficulty on ProblemEditPage without content', async () => {
+    const user = userEvent.setup();
+    const fetchCalls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        fetchCalls.push({ url, body: String(init?.body || '') });
+        return jsonResponse({ ok: true, pid: 'P101', problemKind: 'programming', url: '/p/P101' });
+      }),
+    );
+
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap(
+            makePublicNonManagedPageData({
+              pdoc: {
+                domainId: 'system',
+                docId: 101,
+                pid: 'P101',
+                title: '协同元数据题',
+                content: '',
+                difficulty: 1,
+                owner: 99,
+                tag: ['图论'],
+                hidden: false,
+                lockHidden: false,
+                problemKind: 'programming',
+                structureRevision: 3,
+              },
+              problemAuthoringCapabilities: {
+                canEditContent: false,
+                canEditData: false,
+                canEditTags: true,
+                canEditDraftMetadata: true,
+                canPublish: false,
+              },
+            }),
+          )}
+        >
+          <ProblemEditPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    const diffCombo = screen.getByRole('combobox', { name: /难度/ });
+    await user.click(diffCombo);
+    await user.click(await screen.findByRole('option', { name: '普及+/提高' }));
+
+    await user.click(screen.getAllByRole('button', { name: '保存修改' })[0]!);
+    await waitFor(() => expect(fetchCalls.some((c) => c.url.endsWith('/p/P101/edit'))).toBe(true));
+
+    const editCall = fetchCalls.find((c) => c.url.endsWith('/p/P101/edit'))!;
+    const params = new URLSearchParams(editCall.body);
+    expect(params.get('difficulty')).toBe('4');
+    expect(params.has('content')).toBe(false);
+    expect(params.has('hidden')).toBe(false);
+    expect(params.has('lockHidden')).toBe(false);
+  });
+
+  it('#26:T02-D-01 submits metadataOnly=true across objective/subjective/structured-code editors on stripped config without content or answer validation', async () => {
+    const user = userEvent.setup();
+    const calls: URLSearchParams[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push(new URLSearchParams(String(init?.body || '')));
+        return jsonResponse({ ok: true, pid: 'S101', problemKind: 'single_choice', url: '/p/S101' });
+      }),
+    );
+
+    // 1. SingleChoice with stripped structuredConfig ({ main: {} })
+    const objectiveView = render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_single_choice',
+            pdoc: {
+              docId: 501,
+              pid: 'S101',
+              title: '原单选题',
+              content: '',
+              difficulty: 1,
+              hidden: true,
+              structureRevision: 2,
+            },
+            structuredConfig: { main: {} },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditDraftMetadata: true,
+              canEditTags: true,
+              canPublish: false,
+            },
+          })}
+        >
+          <SingleProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    const titleInput = screen.getByDisplayValue('原单选题');
+    await user.clear(titleInput);
+    await user.type(titleInput, '新单选题标题');
+    expect(screen.getByRole('button', { name: '添加选项' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.get('metadataOnly')).toBe('true');
+    expect(calls[0]!.get('title')).toBe('新单选题标题');
+    expect(calls[0]!.has('content')).toBe(false);
+    expect(calls[0]!.has('structuredConfig')).toBe(false);
+    expect(calls[0]!.has('expectedStructureRevision')).toBe(false);
+    expect(calls[0]!.has('hidden')).toBe(false);
+    objectiveView.unmount();
+
+    // 2. Subjective with stripped structuredConfig
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push(new URLSearchParams(String(init?.body || '')));
+        return jsonResponse({ ok: true, pid: 'S102', problemKind: 'subjective', url: '/p/S102' });
+      }),
+    );
+    const subjView = render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_subjective',
+            pdoc: {
+              docId: 502,
+              pid: 'S102',
+              title: '原主观题',
+              content: '',
+              difficulty: 1,
+              hidden: true,
+              structureRevision: 2,
+            },
+            structuredConfig: { main: {} },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditDraftMetadata: true,
+              canEditTags: true,
+              canPublish: false,
+            },
+          })}
+        >
+          <SubjectiveProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.get('metadataOnly')).toBe('true');
+    expect(calls[1]!.has('structuredConfig')).toBe(false);
+    expect(calls[1]!.has('content')).toBe(false);
+    subjView.unmount();
+
+    // 3. Structured code metadataOnly + stripped config
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push(new URLSearchParams(String(init?.body || '')));
+        return jsonResponse({ ok: true, pid: 'F201', problemKind: 'function', url: '/p/F201' });
+      }),
+    );
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_function',
+            pdoc: {
+              docId: 503,
+              pid: 'F201',
+              title: '原函数题',
+              content: '',
+              difficulty: 1,
+              hidden: true,
+              structureRevision: 4,
+              codeEvaluationStatus: 'ready',
+            },
+            structuredConfig: { main: { mode: 'function', lang: 'c' } },
+            testdata: [],
+            langRange: { c: 'C' },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditData: false,
+              canEditDraftMetadata: true,
+              canEditTags: true,
+              canPublish: false,
+            },
+          })}
+        >
+          <FunctionProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    const fnTitle = screen.getByDisplayValue('原函数题');
+    await user.clear(fnTitle);
+    await user.type(fnTitle, '改名函数题');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]!.get('metadataOnly')).toBe('true');
+    expect(calls[2]!.get('title')).toBe('改名函数题');
+    expect(calls[2]!.has('structuredConfig')).toBe(false);
+    expect(calls[2]!.has('expectedStructureRevision')).toBe(false);
+  });
+
+  it('#26:T02-D-01 locks metadata and template stages under dataOnlyMode on FunctionProblemEditorPage', async () => {
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_function',
+            pdoc: {
+              docId: 504,
+              pid: 'F202',
+              title: '数据协作函数题',
+              content: '只读题面',
+              difficulty: 2,
+              hidden: true,
+              structureRevision: 5,
+              codeEvaluationStatus: 'draft',
+            },
+            structuredConfig: {
+              main: {
+                mode: 'function',
+                lang: 'c',
+                source: 'int solve() { return 0; }',
+                publicRanges: [],
+                regions: [{ id: 'r_1234567890abcdef', startLine: 0, endLine: 1 }],
+                cases: [{ input: '1.in', output: '1.out' }],
+              },
+            },
+            testdata: [{ name: '1.in', size: 2 }, { name: '1.out', size: 2 }],
+            langRange: { c: 'C' },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditData: true,
+              canEditDraftMetadata: false,
+              canEditTags: false,
+              canPublish: false,
+            },
+          })}
+        >
+          <FunctionProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    expect(screen.getByDisplayValue('数据协作函数题')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /完成配置/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /保存测试点映射/ })).toBeEnabled();
+
+    await user.click(screen.getByRole('button', { name: /模板与作答区/ }));
+    expect(screen.getByRole('button', { name: '公开给学生' })).toBeDisabled();
+  });
+
+  it('#26:T02-D-06 disables lockHidden switch on non-managed problem when canPublish is false', () => {
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap(
+            makePublicNonManagedPageData({
+              problemAuthoringCapabilities: {
+                canEditContent: true,
+                canEditData: false,
+                canEditTags: false,
+                canEditDraftMetadata: false,
+                canPublish: false,
+              },
+            }),
+          )}
+        >
+          <ProblemEditPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    expect(screen.getByRole('switch', { name: '锁定隐藏' })).toBeDisabled();
+  });
+
+  it('#47:T03-4-06 rejects simultaneous formalTitle edit and un-hiding on confirmed hidden managed problem with zero fetches', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap(
+            makePublicNonManagedPageData({
+              pdoc: {
+                domainId: 'system',
+                docId: 102,
+                pid: 'P102',
+                title: '已审核隐藏题',
+                content: '已审核内容',
+                authoringMode: 'managed',
+                managedAuthoring: { metadataStatus: 'confirmed', workingTitle: '原草稿' },
+                hidden: true,
+                lockHidden: false,
+                problemKind: 'programming',
+                structureRevision: 4,
+              },
+              problemAuthoringCapabilities: {
+                canEditContent: true,
+                canEditData: true,
+                canEditTags: true,
+                canEditDraftMetadata: true,
+                canEditFormalTitle: true,
+                canPublish: true,
+              },
+            }),
+          )}
+        >
+          <ProblemEditPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    const titleInput = screen.getByLabelText('正式标题');
+    await user.clear(titleInput);
+    await user.type(titleInput, '新正式标题');
+    await user.click(screen.getByRole('switch', { name: '隐藏题目' }));
+    await user.click(screen.getAllByRole('button', { name: '保存修改' })[0]!);
+
+    expect(await screen.findByText(/修改正式标题时不能同时公开题目/)).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('w3-O-F5 locks non-content/text-only edit_data collaborators and allows edit_data + edit_metadata_tags dual saving', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ collaborators: [], udict: {}, grantablePresets: [] })),
+    );
+
+    // 1. Read-only collaborator (manage_collaborators only, stripped config)
+    const roView = render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_function',
+            pdoc: {
+              docId: 505,
+              pid: 'F203',
+              title: '协作者只读函数题',
+              content: '只读题面',
+              difficulty: 2,
+              hidden: true,
+              structureRevision: 5,
+              codeEvaluationStatus: 'draft',
+            },
+            structuredConfig: { main: { mode: 'function', lang: 'c', source: '', publicRanges: [], regions: [], cases: [] } },
+            testdata: [],
+            langRange: { c: 'C' },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditData: false,
+              canEditDraftMetadata: false,
+              canEditTags: false,
+              canManageCollaborators: true,
+              canPublish: false,
+            },
+          })}
+        >
+          <FunctionProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    expect(screen.getByDisplayValue('协作者只读函数题')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /保存/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /完成配置/ })).toBeNull();
+    await user.click(screen.getByRole('button', { name: /模板与作答区/ }));
+    expect(screen.getByRole('button', { name: '公开给学生' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: /测试数据/ }));
+    expect(screen.getByRole('button', { name: '上传测试数据' })).toBeDisabled();
+    roView.unmount();
+
+    // 2. Text-mode program_fill with edit_data only (cannot save cases or template)
+    const textDataOnlyView = render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_program_fill',
+            pdoc: {
+              docId: 506,
+              pid: 'PF204',
+              title: '文本比对数据协作者题',
+              content: '只读题面',
+              difficulty: 2,
+              hidden: true,
+              structureRevision: 3,
+            },
+            structuredConfig: { main: { mode: 'text', lang: 'c', source: 'int x = 0;', publicRanges: [], regions: [] } },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditData: true,
+              canEditDraftMetadata: false,
+              canEditTags: false,
+              canPublish: false,
+            },
+          })}
+        >
+          <ProgramFillProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+    expect(screen.queryByRole('button', { name: /保存/ })).toBeNull();
+    await user.click(screen.getByRole('button', { name: /模板与作答区/ }));
+    expect(screen.getByRole('button', { name: '公开给学生' })).toBeDisabled();
+    textDataOnlyView.unmount();
+
+    // 3. Dual collaborator (edit_data + edit_metadata_tags) on FunctionProblemEditorPage
+    const postBodies: URLSearchParams[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/files')) {
+          return jsonResponse({ ok: true, canOverride: false, active: [] });
+        }
+        postBodies.push(new URLSearchParams(String(init?.body || '')));
+        if (postBodies.length === 1) {
+          return jsonResponse({ ok: true, pid: 'F205', problemKind: 'function', url: '/p/F205' });
+        }
+        return jsonResponse({ ok: true, structureRevision: 6 });
+      }),
+    );
+
+    render(
+      <ToastProvider>
+        <BootstrapProvider
+          bootstrap={makeBootstrap({
+            page_name: 'problem_edit_function',
+            pdoc: {
+              docId: 507,
+              pid: 'F205',
+              title: '双协作函数题',
+              content: '只读题面',
+              difficulty: 2,
+              hidden: true,
+              structureRevision: 5,
+              codeEvaluationStatus: 'draft',
+            },
+            structuredConfig: {
+              main: {
+                mode: 'function',
+                lang: 'c',
+                source: 'int solve() { return 0; }',
+                publicRanges: [],
+                regions: [{ id: 'r_1234567890abcdef', startLine: 0, endLine: 1 }],
+                cases: [{ input: '1.in', output: '1.out' }],
+              },
+            },
+            testdata: [{ name: '1.in', size: 2 }, { name: '1.out', size: 2 }],
+            langRange: { c: 'C' },
+            knowledgeMindmapOptions: [],
+            problemAuthoringCapabilities: {
+              canEditContent: false,
+              canEditData: true,
+              canEditDraftMetadata: true,
+              canEditTags: true,
+              canPublish: false,
+            },
+          })}
+        >
+          <FunctionProblemEditorPage />
+        </BootstrapProvider>
+      </ToastProvider>,
+    );
+
+    const dualTitle = screen.getByDisplayValue('双协作函数题');
+    expect(dualTitle).toBeEnabled();
+    await user.clear(dualTitle);
+    await user.type(dualTitle, '改名双协作函数题');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(postBodies[0]!.get('metadataOnly')).toBe('true');
+    expect(postBodies[0]!.get('title')).toBe('改名双协作函数题');
+    expect(postBodies[0]!.has('cases')).toBe(false);
+
+    await user.click(screen.getByRole('button', { name: /模板与作答区/ }));
+    expect(screen.getByRole('button', { name: '公开给学生' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: /测试数据/ }));
+    await user.click(screen.getByRole('button', { name: /保存测试点映射/ }));
+    await waitFor(() => expect(postBodies).toHaveLength(2));
+    expect(postBodies[1]!.get('operation')).toBe('save_structured_cases');
+    expect(postBodies[1]!.get('expectedStructureRevision')).toBe('5');
   });
 });

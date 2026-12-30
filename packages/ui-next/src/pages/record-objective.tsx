@@ -68,7 +68,12 @@ export function ObjectiveRecordResult({
   submittedAt,
 }: {
   pdoc: { title?: unknown; content?: unknown; config?: unknown; problemKind?: unknown };
-  rdoc: { status?: number; score?: number; testCases?: Array<{ id?: unknown; status?: unknown; score?: unknown }>; cases?: Array<{ id?: unknown; status?: unknown; score?: unknown }> };
+  rdoc: {
+    status?: number;
+    score?: number;
+    testCases?: Array<{ id?: unknown; subtaskId?: unknown; status?: unknown; score?: unknown }>;
+    cases?: Array<{ id?: unknown; subtaskId?: unknown; status?: unknown; score?: unknown }>;
+  };
   code: unknown;
   problemUrl: string;
   username: string;
@@ -152,7 +157,7 @@ export function ObjectiveRecordResult({
                     </div>
                     <div className="rounded-md bg-surface-sunken px-3 py-2 text-sm">
                       <p className="text-2xs text-fg-subtle">你的答案</p>
-                      <p className="mt-0.5 text-fg">{row.selectedLabel}</p>
+                      <p className="mt-0.5 whitespace-pre-wrap break-words text-fg">{row.selectedLabel}</p>
                     </div>
                   </div>
                 </Panel>

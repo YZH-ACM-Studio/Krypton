@@ -67,6 +67,9 @@ interface StructuredProblemMetadataPanelProps {
   onMetadataStateChange?: (state: StructuredProblemMetadataState) => void;
   layout?: 'sidebar' | 'inline';
   visibilityLockedReason?: string;
+  canEditMetadata?: boolean;
+  canEditTags?: boolean;
+  canPublish?: boolean;
   children?: ReactNode;
 }
 
@@ -125,6 +128,9 @@ export function StructuredProblemMetadataPanel({
   onMetadataStateChange,
   layout = 'sidebar',
   visibilityLockedReason,
+  canEditMetadata = true,
+  canEditTags = true,
+  canPublish = true,
   children,
 }: StructuredProblemMetadataPanelProps) {
   const windowFlags = readWindowSchoolBankFlags(pdoc);
@@ -264,7 +270,9 @@ export function StructuredProblemMetadataPanel({
         <Input
           name="title"
           value={title}
-          required
+          required={canEditMetadata}
+          readOnly={!canEditMetadata}
+          disabled={!canEditMetadata}
           pattern=".*\S.*"
           aria-invalid={titleTouched && !title.trim() ? true : undefined}
           onBlur={(event) => setTitleTouched(!event.currentTarget.value.trim())}
@@ -319,6 +327,7 @@ export function StructuredProblemMetadataPanel({
         </span>
         <MultiSelect<KnowledgeMindmapOption>
           options={mindmapOptions}
+          disabled={!canEditTags}
           value={selectedKnowledge}
           onChange={(next) => {
             setSelectedKnowledge(next);
@@ -364,6 +373,7 @@ export function StructuredProblemMetadataPanel({
         <SimpleSelect
           className="w-full min-w-0 [&>span]:min-w-0"
           name="difficulty"
+          disabled={!canEditMetadata}
           defaultValue={String(pdoc.difficulty || 0)}
           options={DIFFICULTY_LEVELS.map((d) => ({ value: String(d.value), label: d.label }))}
           onValueChange={onMetadataChange}
@@ -384,9 +394,10 @@ export function StructuredProblemMetadataPanel({
         </div>
       ) : (
         <label className="flex min-h-10 cursor-pointer items-center gap-2 border-y border-line-subtle py-2 text-sm text-fg">
-          <input type="hidden" name="hidden" value={hiddenValue ? 'true' : 'false'} />
+          {canPublish ? <input type="hidden" name="hidden" value={hiddenValue ? 'true' : 'false'} /> : null}
           <Switch
             checked={hiddenValue}
+            disabled={!canPublish}
             aria-label="隐藏题目"
             onCheckedChange={(checked) => {
               setHiddenValue(checked);

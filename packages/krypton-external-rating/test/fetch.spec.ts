@@ -1,14 +1,14 @@
 import { expect } from 'chai';
 import { after, beforeEach, describe, it } from 'node:test';
 import {
-    CODEFORCES_USER_INFO_TIMEOUT_MS, CodeforcesNetworkError, CodeforcesUserNotFoundError, fetchCodeforcesRating,
+    CODEFORCES_USER_INFO_TIMEOUT_MS, CodeforcesNetworkError, CodeforcesUserNotFoundError, fetchCodeforcesRating, fetchCodeforcesRatingHistory,
 } from '../src/cf';
 import {
     applyFetch, ExternalRatingRefreshRateLimitError, MANUAL_REFRESH_MIN_INTERVAL_MS,
     refreshBoth, refreshSite, shouldAllowManualRefresh, type FetchedHistory,
 } from '../src/fetch';
 import {
-    fetchNowcoderRating, NOWCODER_RATING_INDEX_TIMEOUT_MS, NowcoderNetworkError, NowcoderUserNotFoundError,
+    fetchNowcoderRating, fetchNowcoderRatingHistory, NOWCODER_RATING_INDEX_TIMEOUT_MS, NowcoderNetworkError, NowcoderUserNotFoundError,
 } from '../src/nowcoder';
 import {
     emptyExternalRatingSiteSnapshot as emptySite, type ExternalRatingSiteSnapshot as SiteSnapshot, type UserExternalRatingState as RatingState,
@@ -456,6 +456,51 @@ describe('krypton-external-rating fetch named errors', { concurrency: false }, (
         const missing = await applyFetch(state({ codeforces: cfSite() }), 'codeforces', 'tourist', NOW);
         expect(missing.codeforces.rating).to.equal(3301);
         expect(missing.codeforces.lastError).to.equal('not_found');
+    });
+
+    it('enforces timeout across body reads when upstream stalls after HTTP 200 headers (#39:T08-3-06)', { timeout: 1000 }, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const stalledResponse = (url: string) => {
+            const response = new Response(new ReadableStream({ start() {} }), { status: 200 });
+            Object.defineProperty(response, 'url', { value: url });
+            return response;
+        };
+
+        stub = async (url) => stalledResponse(url);
+        const cfInfoPending = expectNamed(() => fetchCodeforcesRating('tourist'), 'CodeforcesNetworkError');
+        await Promise.resolve();
+        await Promise.resolve();
+        t.mock.timers.tick(CODEFORCES_USER_INFO_TIMEOUT_MS);
+        const cfInfoErr = await cfInfoPending;
+        expect(cfInfoErr).to.be.instanceOf(CodeforcesNetworkError);
+        expect(cfInfoErr.message).to.match(/timed out/i);
+
+        stub = async (url) => stalledResponse(url);
+        const cfHistPending = expectNamed(() => fetchCodeforcesRatingHistory('tourist'), 'CodeforcesNetworkError');
+        await Promise.resolve();
+        await Promise.resolve();
+        t.mock.timers.tick(CODEFORCES_USER_INFO_TIMEOUT_MS);
+        const cfHistErr = await cfHistPending;
+        expect(cfHistErr).to.be.instanceOf(CodeforcesNetworkError);
+        expect(cfHistErr.message).to.match(/timed out/i);
+
+        stub = async (url) => stalledResponse(url);
+        const ncRatingPending = expectNamed(() => fetchNowcoderRating('jiangly'), 'NowcoderNetworkError');
+        await Promise.resolve();
+        await Promise.resolve();
+        t.mock.timers.tick(NOWCODER_RATING_INDEX_TIMEOUT_MS);
+        const ncRatingErr = await ncRatingPending;
+        expect(ncRatingErr).to.be.instanceOf(NowcoderNetworkError);
+        expect(ncRatingErr.message).to.match(/timed out/i);
+
+        stub = async (url) => stalledResponse(url);
+        const ncHistPending = expectNamed(() => fetchNowcoderRatingHistory('12345'), 'NowcoderNetworkError');
+        await Promise.resolve();
+        await Promise.resolve();
+        t.mock.timers.tick(NOWCODER_RATING_INDEX_TIMEOUT_MS);
+        const ncHistErr = await ncHistPending;
+        expect(ncHistErr).to.be.instanceOf(NowcoderNetworkError);
+        expect(ncHistErr.message).to.match(/timed out/i);
     });
 });
 

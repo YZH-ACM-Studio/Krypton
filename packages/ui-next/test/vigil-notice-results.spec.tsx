@@ -139,6 +139,56 @@ describe('proctor notices', () => {
     await waitFor(() => expect(props.sendCommand).not.toHaveBeenCalled());
   });
 
+  it('keeps the history cursor on return and clears the current receipts when permission is revoked', async () => {
+    const older = { ...notice, noticeId: 'notice-0', message: '检查网络' };
+    const user = userEvent.setup();
+    const calls = wire((req) => {
+      if (req.action === 'summary') return summary(older);
+      const page = req.before ? older : notice;
+      return { items: [{ notice: page, createdAt: '2026-11-19T04:30:00Z' }], nextBefore: req.before ? null : notice.noticeId };
+    });
+    render(<NoticeHistory contestId={tid} onClose={vi.fn()} />);
+    await user.click(await screen.findByRole('button', { name: '下一页' }));
+    await user.click(await screen.findByRole('button', { name: /检查网络/ }));
+    await screen.findByText('张三');
+    await user.click(screen.getByRole('button', { name: '返回通知列表' }));
+    await screen.findByRole('button', { name: /检查网络/ });
+    await user.click(screen.getByRole('button', { name: '上一页' }));
+    await screen.findByRole('button', { name: /发纸/ });
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    await user.click(await screen.findByRole('button', { name: /检查网络/ }));
+    await screen.findByText('张三');
+    expect(calls).toEqual([
+      { action: 'notices' }, { action: 'notices', before: notice.noticeId },
+      { action: 'summary', noticeId: older.noticeId }, { action: 'notices', before: notice.noticeId },
+      { action: 'notices' }, { action: 'notices', before: notice.noticeId }, { action: 'summary', noticeId: older.noticeId },
+    ]);
+    vi.stubGlobal('fetch', async () => Response.json({}, { status: 403 }));
+    await user.click(screen.getByRole('button', { name: '刷新回执' }));
+    await screen.findByText('当前账号已无本场监考操作权限。');
+    expect(screen.queryByText('张三')).toBeNull();
+    expect(screen.queryByText('已回复 1 人')).toBeNull();
+  });
+
+  it('retries only the original notice once and disables retries after eligibility changes', async () => {
+    const pending = summary(notice);
+    Object.assign(pending.students[2], { transport: 'offline', state: 'offline', retryable: true });
+    Object.assign(pending.counts, { offline: 1, unknown: 0 });
+    const calls = wire((req) => {
+      if (req.action === 'notices') return { items: [{ notice, createdAt: '2026-11-19T04:30:00Z' }], nextBefore: null };
+      return req.action === 'retry' ? summary(notice) : pending;
+    });
+    const user = userEvent.setup();
+    render(<NoticeHistory contestId={tid} onClose={vi.fn()} />);
+    await user.click(await screen.findByRole('button', { name: /发纸/ }));
+    await user.click(await screen.findByRole('button', { name: '仅重试未送达' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '仅重试未送达' })).toBeNull());
+    expect(calls).toEqual([
+      { action: 'notices' }, { action: 'summary', noticeId: notice.noticeId }, { action: 'retry', noticeId: notice.noticeId },
+    ]);
+    expect(screen.getByText('已回复 1 人')).toBeVisible();
+  });
+
   it('rejects empty manual diagnostic success and an obsolete binding', async () => {
     const calls = wire(() => ({ state: 'received', summary: {}, faults: [] }));
     await expect(readDiagnostic(tid, card, true)).rejects.toThrow();

@@ -1,0 +1,199 @@
+import { strict as assert } from 'node:assert';
+import { it } from 'node:test';
+import { MongoClient, ObjectId } from 'mongodb';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import { parseVigilTask, resolveVigilLayers, validateVigilLayer, type VigilLayer } from '@hydrooj/common';
+import { ReadinessRepository, assertVigilMediaChange } from '../src/model/exam-readiness-store';
+import { RuntimeRepository, type RuntimeSnapshot, type RuntimeCall } from '../src/model/vigil-runtime-settings';
+
+it('keeps each layer sparse, restores inherited values and shows the original 1s interval', () => {
+    const layers: VigilLayer[] = [
+        { scope: 'eventMachine', key: 'm1', values: { jpegQuality: 55 } },
+        { scope: 'room', key: 'r', values: { uploadKiBps: 256 } },
+        { scope: 'platform', values: { jpegQuality: 70, screenshotSec: 45 } },
+        { scope: 'eventRoom', key: 'r', values: { 'screen.fps': 10 } },
+        { scope: 'machine', key: 'm1', values: { jpegQuality: 65 } },
+        { scope: 'event', values: { uploadKiBps: 384, 'screen.fps': 12 } },
+    ];
+    const project = (machineId: string, n = 0) => resolveVigilLayers(layers.slice(n), { machineId, roomId: 'r' }, 1000, true);
+    const one = project('m1');
+    assert.equal(one.requested.jpegQuality, 55);
+    assert.equal(one.source.jpegQuality, 'eventMachine');
+    assert.equal(one.source.screenshotSec, 'legacyEvent');
+    assert.equal(one.requested.screenshotSec, 1);
+    assert.deepEqual(one.denied, ['screenshotSec:out_of_range:5:600']);
+    assert.equal(one.requested.uploadKiBps, 384);
+    assert.equal(one.requested['screen.fps'], 10);
+    assert.equal(project('m2').requested.jpegQuality, 70);
+    assert.equal(project('m1', 1).requested.jpegQuality, 65);
+    const protectedDefaults = resolveVigilLayers([{
+        scope: 'platform', values: {}, protection: { enter: 85, release: 65, sampleSec: 5, stableSec: 25 },
+        bounds: { screenshotSec: { min: 5, max: 90 }, uploadKiBps: { min: 300, max: 512 } },
+    }], { machineId: 'm2', roomId: 'r' }, 60000, true);
+    assert.deepEqual(protectedDefaults.denied, ['screenshotSec:protection_out_of_range', 'uploadKiBps:protection_out_of_range']);
+    const repaired = resolveVigilLayers([...layers.slice(0, -1), { scope: 'event', values: { screenshotSec: 6 } }],
+        { machineId: 'm1', roomId: 'r' }, 1000, true);
+    assert.deepEqual(repaired.denied, []);
+    assert.throws(() => validateVigilLayer({ scope: 'event', values: { stop: 1 } }));
+    assert.throws(() => validateVigilLayer({ scope: 'event', values: { 'screen.width': 301 } }));
+    assert.throws(() => validateVigilLayer({ scope: 'machine', values: {} }));
+    assert.throws(() => validateVigilLayer({ scope: 'event', values: {}, bounds: {} }));
+    assert.throws(() => validateVigilLayer({ scope: 'platform', values: {}, bounds: { jpegQuality: { min: 80, max: 79 } } }));
+    assert.throws(() => validateVigilLayer({ scope: 'platform', values: {}, protection: { enter: 65, release: 90, sampleSec: 1, stableSec: 5 } }));
+});
+
+it('binds self-checks, approvals, persistent profiles and rollout commits to the current actor, activity and machines', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const domainId = 'lab';
+        const eventId = new ObjectId().toHexString();
+        const tid = new ObjectId().toHexString();
+        const seat = (i: number) => ({
+            machineId: `m${i}`, seatId: `seat${i}`, bindingRev: 1, roomId: 'r', label: `教室 ${i}`,
+            sitting: { domainId, eventId, tid, uid: i, machineId: `m${i}`, bindingRev: 1, bindingEpoch: 1, sessionId: `s${i}` },
+        });
+        const current: RuntimeSnapshot = {
+            domainId, eventId, tid, eventRev: 1, schoolId: 'school', endsAt: Date.now() + 600000, record: true, live: true,
+            legacyMs: 60000, seats: [seat(1), seat(2)], policy: { revision: 2, required: ['cameraFrame'] },
+            rights: { prepare: true, adjust: true, infrastructure: false, system: false },
+        };
+        const calls: { path: RuntimeCall; data: Record<string, unknown> }[] = [];
+        const repo = new RuntimeRepository(client.db('runtime'), async (domain, event, actor) => {
+            assert.equal(domain, domainId);
+            assert.equal(event, eventId);
+            assert.ok(actor === 4 || actor === 8);
+            return structuredClone(current);
+        }, async (path, data) => {
+            calls.push({ path, data });
+            const { operationId, policyRev } = data;
+            if (path === 'preflight/submit') {
+                return { operationId, policyRev, cancelled: false, expiresAt: data.expiresAt,
+                    seats: current.seats.map(({ machineId, bindingRev, seatId }, i) => ({
+                        machineId, bindingRev, seatId, state: 'finished', items: { cameraFrame: {
+                            item: 'cameraFrame', state: i ? 'passed' : 'failed', reason: i ? undefined : 'camera_no_frame',
+                        } },
+                    })) };
+            }
+            const scope = calls.find((entry) => entry.data.operationId === operationId && entry.path === 'settings/preview')!.data;
+            const requiresRestart = JSON.stringify(scope.layers).includes('screen.fps');
+            return {
+                operationId, policyRev: scope.policyRev, revision: path === 'settings/preview' ? 1 : 2,
+                state: path === 'settings/preview' ? 'preview' : data.action === 'cancel' ? 'cancelled' : 'confirmed',
+                previewUntil: new Date(Date.now() + 60000).toISOString(), expiresAt: scope.expiresAt, batch: 0,
+                machines: current.seats.slice(0, 1).map(({ sitting }) => ({
+                    target: sitting, requested: { jpegQuality: 55 }, source: { jpegQuality: 'eventMachine' }, actual: { jpegQuality: 60 },
+                    denied: [], restart: requiresRestart ? ['screen'] : [], lastVerified: {}, state: 'pending', batch: 0,
+                })),
+            };
+        });
+        await repo.indexes();
+        const view = () => repo.read(domainId, eventId, 4);
+        const action = async (body: Record<string, unknown>) => repo.run(domainId, eventId, 4, {
+            reason: '考试前检查', version: (await view()).version, ...body,
+        });
+        const check = await action({ action: 'check' });
+        const order = calls.at(-1)!.data;
+        assert.equal(check.seats[0].items.cameraFrame.state, 'failed');
+        assert.equal(check.seats[1].items.cameraFrame.state, 'passed');
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, ['m1', 'm2']);
+        const first = current.seats[0];
+        const { machineId, bindingRev } = first;
+        assert.ok(parseVigilTask({
+            taskId: order.operationId, steps: order.steps, policyRev: 2, revision: 1, expiresAt: order.expiresAt,
+            target: { machineId, bindingRev, domainId, eventId },
+        }, Date.now()));
+        current.seats[0].bindingRev++;
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, ['m2']);
+        current.seats[0].bindingRev--;
+        current.rights.prepare = false;
+        assert.deepEqual((await repo.authorize('preflight', order)).allowed, []);
+        await assert.rejects(action({ action: 'check', machineId }));
+        const permanent = { scope: 'machine', key: machineId, values: { jpegQuality: 60 } };
+        const plan = (layer: unknown) => action({ action: 'preview', layer });
+        const confirm = (operationId: string, confirmRestart = false) => action({ action: 'confirm', operationId, revision: 1, confirmRestart });
+        await assert.rejects(plan(permanent));
+        current.rights.infrastructure = true;
+        await assert.rejects(plan({ scope: 'room', key: 'unrelated', values: {} }));
+        await assert.rejects(plan({ scope: 'platform', values: {} }));
+        const stored = await plan(permanent);
+        assert.equal(calls.length, 1);
+        assert.equal((await view()).layers.length, 0);
+        await confirm(stored.operationId);
+        assert.equal((await view()).layers[0].values.jpegQuality, 60);
+        current.rights.infrastructure = false;
+        const temp = { scope: 'eventMachine', key: machineId, values: { jpegQuality: 55, 'screen.fps': 5 } };
+        const candidate = await plan(temp);
+        assert.equal((await view()).settingsId, candidate.operationId);
+        assert.equal((await repo.read(domainId, eventId, 8)).settingsId, undefined);
+        await client.db('runtime').collection<{ _id: string }>('vigil.runtimeOperations').updateOne(
+            { _id: candidate.operationId }, { $set: { 'edit.previewUntil': Date.now() - 1 } },
+        );
+        assert.equal((await view()).settingsId, undefined);
+        await assert.rejects(confirm(candidate.operationId, true));
+        assert.equal(calls.at(-1)?.path, 'settings/preview');
+        await assert.rejects(confirm(candidate.operationId));
+        assert.equal(calls.length, 2);
+        await action({ action: 'cancel', operationId: candidate.operationId, revision: 1 });
+        assert.equal((await view()).layers.length, 1);
+        await assert.rejects(confirm(candidate.operationId, true));
+        const next = await plan(temp);
+        current.rights.adjust = false;
+        await assert.rejects(confirm(next.operationId, true));
+        current.rights.adjust = true;
+        current.seats[0].sitting = { ...seat(1).sitting, sessionId: 'other' };
+        await assert.rejects(confirm(next.operationId, true));
+        current.seats[0] = seat(1);
+        const approved = await plan(temp);
+        const proof = { policyRev: calls.at(-1)!.data.policyRev, operationId: approved.operationId, tid, eventId, domainId,
+            actorUid: 4, targets: [current.seats[0].sitting] };
+        assert.deepEqual((await repo.authorize('settings', proof)).allowed, []);
+        await assert.rejects(confirm(approved.operationId));
+        await confirm(approved.operationId, true);
+        assert.equal((await repo.read(domainId, eventId, 8)).settingsId, approved.operationId);
+        assert.deepEqual((await repo.authorize('settings', proof)).allowed, ['m1']);
+        assert.deepEqual((await repo.authorize('settings', { ...proof, targets: [seat(2).sitting] })).allowed, []);
+        const clear = await plan({ scope: 'eventMachine', key: machineId, values: {} });
+        current.rights.system = true;
+        const limit = await plan({ scope: 'platform', values: {}, bounds: { jpegQuality: { min: 60, max: 90 } } });
+        await confirm(limit.operationId);
+        await assert.rejects(confirm(clear.operationId, true));
+        assert.deepEqual((await repo.authorize('settings', proof)).allowed, []);
+        current.rights.adjust = false;
+        current.rights.system = false;
+        await assert.rejects(view());
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});
+
+it('blocks disabling required recordings, permits archives and rebinds policy after an intentional contest change', async () => {
+    const mongo = await MongoMemoryServer.create();
+    const client = await MongoClient.connect(mongo.getUri());
+    try {
+        const db = client.db('reverse');
+        const eventId = new ObjectId();
+        const schoolId = new ObjectId();
+        const tid = new ObjectId();
+        const domainId = 'lab';
+        const events = db.collection('exam.events');
+        await events.insertOne({ _id: eventId, domainId, type: 'krypton', schoolId, lifecycle: 'scheduled', contestId: tid });
+        const gates = new ReadinessRepository(db, async () => null, async () => null);
+        const input = { domainId, eventId, tid, schoolId, actorUid: 4, expectedRevision: 0, required: ['recording' as const] };
+        await gates.policy(input);
+        const media = { vigilEnabled: true, liveEnabled: true, recordEnabled: true };
+        await assertVigilMediaChange(db, domainId, tid, media);
+        await assert.rejects(assertVigilMediaChange(db, domainId, tid, { ...media, recordEnabled: false }));
+        await events.updateOne({ _id: eventId }, { $set: { lifecycle: 'archived' } });
+        await assertVigilMediaChange(db, domainId, tid, { ...media, liveEnabled: false });
+        const next = new ObjectId();
+        await events.updateOne({ _id: eventId }, { $set: { lifecycle: 'draft', contestId: next } });
+        const swapped = await gates.policy({ ...input, tid: next, required: [] });
+        assert.ok(swapped.revision > 1);
+        await assert.rejects(gates.policy({ ...input, tid: next }));
+    } finally {
+        await client.close();
+        await mongo.stop();
+    }
+});

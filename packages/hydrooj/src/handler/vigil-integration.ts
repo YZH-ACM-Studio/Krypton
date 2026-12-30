@@ -12,6 +12,7 @@
  *   - vigil-bridge.verifyAccessTokenWithVigil (outbound)
  */
 import {
+    buildContestMediaSyncPayload,
     effectiveRoundDeadline,
     examAttemptsUsed,
     examPaperBasePersonalEnd,
@@ -99,27 +100,6 @@ import {
     ExamNetworkExecutionError,
     examNetworkExecutionService,
 } from '../model/exam-network-execution';
-
-function parseStringList(value: any): string[] {
-    if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
-    return String(value || '')
-        .split(/[\s,;]+/)
-        .map((item) => item.trim())
-        .filter(Boolean);
-}
-
-function vigilMediaFields(tdoc: any) {
-    const processWhitelist = Array.from(
-        new Set([...parseStringList(system.get('vigil.processWhitelistGlobal')), ...parseStringList(tdoc?.vigilProcessWhitelist || [])]),
-    );
-    return {
-        liveEnabled: tdoc?.liveEnabled !== false,
-        recordEnabled: !!tdoc?.recordEnabled,
-        cameraEnabled: tdoc?.cameraEnabled !== false,
-        screenshotJitterMs: tdoc?.screenshotJitterMs ?? 30000,
-        processWhitelist,
-    };
-}
 
 export interface VigilStudentControlSyncProjection {
     syncStatus: 'not_required' | 'synced' | 'pending' | 'failed';
@@ -1587,12 +1567,11 @@ class VigilLookupStudentHandler extends VigilApiHandler {
                     approvalMode: t.approvalMode || 'strict',
                     lockdownMode: !!t.lockdownMode,
                     ...buildContestNetworkSyncPayload(t),
-                    pauseOnDisconnect: !!t.pauseOnDisconnect,
                     screenshotIntervalMs: t.screenshotIntervalMs || 60000,
                     exclusive: false,
                     clientLoginBlockBeforeMinutes: t.clientLoginBlockBeforeMinutes ?? 60,
                     clientLoginBlockAfterMinutes: t.clientLoginBlockAfterMinutes ?? 30,
-                    ...vigilMediaFields(t),
+                    ...buildContestMediaSyncPayload(t, system.get('vigil.processWhitelistGlobal')),
                     personalEndAt: studentControl.effectiveDeadlineAt,
                     baseDeadlineAt: studentControl.baseDeadlineAt,
                     paused: studentControl.paused,
@@ -2244,6 +2223,13 @@ async function findOtherActiveVigilContestIdsForLaunch(
         remainingIds.push(candidateHex);
     }
     return remainingIds;
+}
+
+class VigilFinishStatusHandler extends VigilApiHandler {
+    async post() {
+        const { lookupClientFinishes } = require('./exam-finish-intent') as typeof import('./exam-finish-intent');
+        this.response.body = await lookupClientFinishes(this.request.body);
+    }
 }
 
 class VigilStudentFinishHandler extends VigilApiHandler {
@@ -3181,6 +3167,7 @@ export async function apply(ctx: Context) {
         '/api/vigil/exam-network/window-projection',
         VigilExamNetworkWindowProjectionHandler,
     );
+    ctx.Route('vigil_finish_status', '/api/vigil/finish-status', VigilFinishStatusHandler);
     ctx.Route('vigil_student_finish', '/api/vigil/student-finish', VigilStudentFinishHandler);
     ctx.Route('vigil_reset_student_finish', '/api/vigil/reset-student-finish', VigilResetStudentFinishHandler);
     ctx.Route('vigil_exchange_access_token', '/api/vigil/exchange-access-token', VigilExchangeAccessTokenHandler);

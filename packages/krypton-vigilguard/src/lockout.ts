@@ -220,6 +220,7 @@ const EXAM_MODE_API_PATHS = new Set([
     '/api/exam-mode/select',
     '/api/exam-mode/select-status',
     '/api/exam-mode/visible',
+    '/api/exam-mode/finish',
 ]);
 
 function isExamModeSelectorPath(path: string): boolean {

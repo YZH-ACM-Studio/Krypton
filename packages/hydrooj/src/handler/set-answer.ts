@@ -295,6 +295,7 @@ class SetRoundAnswersHandler extends SetRoundHandler {
 
 class SetRoundHandInHandler extends SetRoundHandler {
     async post() {
+        if (this.session?.examSessionId) throw new ValidationError('finish_confirmation_required');
         const rawBody = requestBody(this);
         const roundId = requestedRound(rawBody);
         const expectedControlVersion = parseOptionalExpectedControlVersion(rawBody, this.request.query);

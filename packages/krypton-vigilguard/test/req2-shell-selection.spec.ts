@@ -1366,6 +1366,7 @@ describe('REQ-2 slice 1: lockout.ts selector & exam-mode API allowance without W
             { path: '/exam-mode/', domainId: 'schoolA' },
             { path: '/d/schoolA/exam-mode', domainId: 'schoolA' },
             { path: '/api/exam-mode/select', method: 'POST', json: true, domainId: 'schoolA' },
+            { path: '/d/schoolA/api/exam-mode/finish', method: 'POST', json: true, domainId: 'schoolA' },
             { path: '/d/schoolA/api/exam-mode/select', method: 'POST', json: true, domainId: 'schoolA' },
             { path: '/api/exam-mode/select-status', method: 'GET', json: true, query: { requestId: 'r1' }, domainId: 'schoolA' },
             { path: '/vigil-launch', method: 'GET', domainId: 'schoolA' },
@@ -1395,6 +1396,8 @@ describe('REQ-2 slice 1: lockout.ts selector & exam-mode API allowance without W
             { path: '/api/exam-mode/', domainId: 'schoolA' },
             { path: '/api/exam-mode/../admin', domainId: 'schoolA' },
             { path: '/api/exam-mode/unknown', domainId: 'schoolA' },
+            { path: '/api/exam-mode/finish/extra', method: 'POST', json: true, domainId: 'schoolA' },
+            { path: '/d/otherDomain/api/exam-mode/finish', method: 'POST', json: true, domainId: 'otherDomain' },
             { path: '/api/exam-mode/select/extra', method: 'POST', json: true, domainId: 'schoolA' },
             { path: '/api/exam-mode/select-status/extra', domainId: 'schoolA' },
             { path: '/d/schoolA/api/exam-mode/debug', domainId: 'schoolA' },
@@ -1462,6 +1465,8 @@ describe('REQ-2 slice 1: lockout.ts selector & exam-mode API allowance without W
             { path: '/' },
             { path: '/p/100/submit', method: 'POST', query: { tid: cidB }, json: true },
             { path: '/api/exam-mode/unknown', json: true },
+            { path: '/api/exam-mode/finish/extra', method: 'POST', json: true, domainId: 'schoolA' },
+            { path: '/d/otherDomain/api/exam-mode/finish', method: 'POST', json: true, domainId: 'otherDomain' },
             { path: '/api/exam-mode/select/extra', method: 'POST', json: true },
         ]) {
             const req = buildCtx(spec.path, {

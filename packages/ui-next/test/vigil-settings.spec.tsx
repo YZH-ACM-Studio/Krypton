@@ -1,0 +1,163 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { VigilOperation, VigilRuntimeView } from '@hydrooj/common';
+import { VigilSettings } from '@/components/exam/vigil-settings';
+import { apiObject, postJson } from '@/lib/exam-infra-api';
+
+vi.mock('@/lib/exam-infra-api', () => ({ apiObject: vi.fn(), postJson: vi.fn() }));
+afterEach(() => vi.resetAllMocks());
+const view: VigilRuntimeView = {
+  legacyMs: 1000, live: true, record: true, version: 'v1', rights: { adjust: true, prepare: true, system: false, infrastructure: false },
+  policy: { revision: 1, required: [] }, layers: [], seats: [
+    { machineId: 'pc1', roomId: 'r', label: 'A 区 · 01', occupied: true },
+    { machineId: 'pc2', roomId: 'r', label: 'A 区 · 02', occupied: false },
+  ],
+};
+const single: VigilOperation = {
+  operationId: 'test', state: 'preflight', revision: 1, machines: [],
+  seats: [{ machineId: 'pc1', state: 'finished', items: { cameraFrame: { state: 'failed', reason: 'camera_no_frame' } } }],
+};
+const pilot: VigilOperation = {
+  operationId: 'video', state: 'preview', revision: 1, seats: [], layer: { scope: 'event', values: { 'screen.fps': 10 } },
+  machines: [{ machineId: 'pc1', batch: 0, state: 'pending', restart: ['screen'], actual: { 'screen.fps': 15 },
+    requested: { 'screen.fps': 10 }, source: { 'screen.fps': 'event' }, lastVerified: ['screen'], denied: [] }],
+};
+const setup = (data = view) => {
+  vi.mocked(apiObject).mockResolvedValue({ ...data });
+  vi.mocked(postJson).mockImplementation(async (_url, body) => {
+    if (body.action === 'preview') return { ...pilot };
+    if (body.action === 'confirm') return { ...pilot, state: 'confirmed', revision: 2 };
+    if (body.action === 'pause') return { ...pilot, state: 'paused', revision: 3 };
+    if (body.action === 'resume') return { ...pilot, state: 'running', revision: 4 };
+    if (body.action === 'policy') return { ...single, state: 'saved' };
+    if (body.action === 'cancel') return { ...pilot, state: 'cancelled', revision: 2 };
+    return { ...single };
+  });
+  return userEvent.setup();
+};
+const bodies = () => vi.mocked(postJson).mock.calls.map((call) => call[1]);
+
+describe('考前设备与性能', () => {
+  it('keeps failed self-checks at the seat and sends only explicitly required checks', async () => {
+    const user = setup();
+    render(<VigilSettings eventId="exam" />);
+    await user.click(await screen.findByRole('button', { name: '全场自检' }));
+    expect(await screen.findByText(/摄像头未取得有效画面/)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: '摄像头取帧' })).not.toBeChecked();
+    await user.click(screen.getByRole('button', { name: '复测 A 区 · 01' }));
+    expect(bodies()).toContainEqual(expect.objectContaining({ action: 'check', machineId: 'pc1', version: 'v1' }));
+    await user.click(screen.getByRole('checkbox', { name: '摄像头取帧' }));
+    await user.click(screen.getByRole('button', { name: '保存必过项' }));
+    await waitFor(() => expect(bodies()).toContainEqual(expect.objectContaining({ action: 'policy', required: ['cameraFrame'] })));
+    expect(apiObject).toHaveBeenCalledWith('/api/admin/exam-events/exam/runtime', expect.anything(), expect.anything());
+  });
+
+  it('prevents an impossible recording gate and never grants tuning rights through event management', async () => {
+    setup({ ...view, record: false, rights: { ...view.rights, adjust: false } });
+    render(<VigilSettings eventId="exam" />);
+    expect(await screen.findByRole('checkbox', { name: '录像就绪' })).toBeDisabled();
+    expect(screen.getByText(/先开启实时监看和候考录像/)).toBeInTheDocument();
+    expect(screen.queryByText('节省带宽')).not.toBeInTheDocument();
+  });
+
+  it('surfaces old values, requests a scoped preview, separately confirms stream restart and exposes pause/resume', async () => {
+    const user = setup({ ...view, rights: { ...view.rights, prepare: false } });
+    render(<VigilSettings eventId="exam" />);
+    expect(await screen.findByText(/1000 毫秒.*5 至 600 秒/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '全场自检' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '节省带宽' }));
+    await user.click(screen.getByRole('button', { name: '预览调整' }));
+    expect(bodies()).toContainEqual(expect.objectContaining({ action: 'preview', layer: { scope: 'event',
+      values: expect.objectContaining({ 'screen.fps': 10, screenshotSec: 90 }) } }));
+    expect(await screen.findByText(/将重启 1 路视频/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认应用' })).toBeDisabled();
+    await user.click(screen.getByRole('checkbox', { name: '确认允许重启所列视频流' }));
+    await user.click(screen.getByRole('button', { name: '确认应用' }));
+    expect(bodies()).toContainEqual(expect.objectContaining({ action: 'confirm', confirmRestart: true, operationId: 'video', revision: 1 }));
+    await user.click(await screen.findByRole('button', { name: '暂停后续批次' }));
+    await user.click(await screen.findByRole('button', { name: '继续分批' }));
+    expect(bodies()).toContainEqual(expect.objectContaining({ action: 'resume', revision: 3 }));
+  });
+
+  it('resets confirmation after cancelling, never promotes a rejected preview', async () => {
+    const user = setup();
+    render(<VigilSettings eventId="exam" machineId="pc1" />);
+    await user.click(await screen.findByRole('button', { name: '标准' }));
+    await user.click(screen.getByRole('button', { name: '预览调整' }));
+    expect(bodies()).toContainEqual(expect.objectContaining({ layer: expect.objectContaining({ scope: 'eventMachine', key: 'pc1' }) }));
+    await user.click(await screen.findByRole('button', { name: '取消预览' }));
+    expect(bodies().some((body) => body.action === 'confirm')).toBe(false);
+    vi.mocked(postJson).mockResolvedValueOnce({ ...pilot, machines: [{ ...pilot.machines[0], denied: ['screen.fps:empty_range'] }] });
+    await user.click(await screen.findByRole('button', { name: '预览调整' }));
+    expect(await screen.findByText(/屏幕帧率.*没有可用范围/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认应用' })).toBeDisabled();
+  });
+
+  it('takes a manual pause during a slow status refresh and ignores its late response', async () => {
+    const user = setup();
+    const polling = vi.spyOn(window, 'setInterval');
+    render(<VigilSettings eventId="exam" />);
+    await user.click(await screen.findByRole('button', { name: '预览调整' }));
+    await user.click(await screen.findByRole('checkbox', { name: '确认允许重启所列视频流' }));
+    await user.click(screen.getByRole('button', { name: '确认应用' }));
+    const pause = await screen.findByRole('button', { name: '暂停后续批次' });
+    await waitFor(() => expect(pause).toBeEnabled());
+    let finish!: () => void;
+    vi.mocked(postJson).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ...pilot, state: 'confirmed', revision: 2 });
+    }));
+    const tick = polling.mock.calls.filter(([, delay]) => delay === 5000).at(-1)?.[0];
+    polling.mockRestore();
+    if (typeof tick !== 'function') throw new Error('missing refresh');
+    tick();
+    await user.click(pause);
+    finish();
+    expect(bodies()).toContainEqual(expect.objectContaining({ action: 'pause', revision: 2 }));
+    expect(await screen.findByRole('button', { name: '继续分批' })).toBeEnabled();
+  });
+
+  it('keeps the current check response when a faster rollout refresh completes first', async () => {
+    const polling = vi.spyOn(window, 'setInterval');
+    const user = setup({ ...view, settingsId: 'video', preflightId: 'test' });
+    let finish!: () => void;
+    let count = 0;
+    vi.mocked(postJson).mockImplementation(async (_url, body) => {
+      if (body.action === 'status') return { ...pilot, state: 'running', revision: 3 };
+      if (body.action === 'cancel') {
+        return { ...single, state: 'cancelled', seats: [{
+          machineId: 'pc1', state: 'cancelled', items: { cameraFrame: { state: 'passed' } },
+        }] };
+      }
+      count += 1;
+      if (count === 1) return { ...single };
+      return new Promise((resolve) => {
+        finish = () => resolve({ ...single, seats: [{
+          machineId: 'pc1', state: 'finished', items: { cameraFrame: { state: 'passed' } },
+        }] });
+      });
+    });
+    render(<VigilSettings eventId="exam" />);
+    await screen.findByRole('button', { name: '暂停后续批次' });
+    const tick = polling.mock.calls.filter(([, delay]) => delay === 5000).at(-1)?.[0];
+    polling.mockRestore();
+    if (typeof tick !== 'function') throw new Error('missing refresh');
+    tick();
+    await waitFor(() => expect(finish).toBeDefined());
+    finish();
+    await screen.findByText('设备检查通过');
+    await user.click(screen.getByRole('button', { name: '取消最近自检' }));
+    await waitFor(() => expect(screen.queryByText('设备检查通过')).toBeNull());
+    expect(screen.getByText('已取消')).toBeInTheDocument();
+  });
+
+  it('rejects malformed role responses and displays a retry', async () => {
+    setup();
+    vi.mocked(apiObject).mockResolvedValueOnce({ ...view, rights: { ...view.rights, system: 'false' } });
+    const user = userEvent.setup();
+    render(<VigilSettings eventId="exam" />);
+    expect(await screen.findByText(/配置响应格式不正确/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByRole('button', { name: '全场自检' })).toBeInTheDocument();
+  });
+});

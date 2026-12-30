@@ -92,6 +92,7 @@ import {
     usesAcmScoring,
 } from './contest-participation';
 import type { ContestTeamDoc } from './contest-team';
+import { assertVigilMediaChange } from './exam-readiness-store';
 import { withContestTeamBoundary, withContestTeamReadBoundary } from './contest-team-gate';
 import * as contestTeamStatus from './contest-team-status';
 import * as document from './document';
@@ -218,11 +219,13 @@ export async function markClientFinished(
         studentIdInput?: string;
         realNameInput?: string;
         finishedAt?: Date;
+        operationId?: string;
     } = {},
 ) {
     const finishedAt = payload.finishedAt || new Date();
     return await setStatus(domainId, tid, uid, {
         clientFinishedAt: finishedAt,
+        clientFinishedOperationId: payload.operationId ?? '',
         clientFinishedReason: payload.reason || 'student_exit',
         clientFinishedSessionId: payload.sessionId || '',
         clientFinishedMachineId: payload.machineId || '',
@@ -237,6 +240,7 @@ export async function clearClientFinished(domainId: string, tid: ObjectId, uid: 
         {
             $unset: {
                 clientFinishedAt: '',
+                clientFinishedOperationId: '',
                 clientFinishedReason: '',
                 clientFinishedSessionId: '',
                 clientFinishedMachineId: '',
@@ -1112,7 +1116,7 @@ const homework = buildContestRule({
  * Additional tdoc fields used by exam rule (set on contest create):
  *   - approvalMode       : 'strict' | 'auto'  — Vigil proctor flow
  *   - lockdownMode       : boolean             — Qt Client locks system hotkeys
- *   - pauseOnDisconnect  : boolean             — clock pauses on network drop
+ *   - pauseOnDisconnect  : boolean             — retired field, always false on save
  *   - screenshotIntervalMs : number            — Vigil periodic capture cadence
  *   - participantGroupIds: ObjectId[]          — userbind UserGroup ids
  */
@@ -1442,7 +1446,8 @@ export async function edit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>,
     const changesRetake = $set.score !== undefined || $set.statusRecalcToken !== undefined
         || $set.examPassScore !== undefined || $set.examAttemptLimit !== undefined || $set.examPaperQuotas !== undefined
         || options.unset?.examPassScore !== undefined || options.unset?.examAttemptLimit !== undefined || options.unset?.examPaperQuotas !== undefined;
-    return editsPaperStructure($set) || changesRetake ? withContestTeamBoundary(domainId, tid, write) : write();
+    const changesMedia = $set.vigilEnabled !== undefined || $set.liveEnabled !== undefined || $set.recordEnabled !== undefined;
+    return editsPaperStructure($set) || changesRetake || changesMedia ? withContestTeamBoundary(domainId, tid, write) : write();
 }
 
 async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<Tdoc>, options: ContestEditOptions) {
@@ -1461,6 +1466,9 @@ async function applyContestEdit(domainId: string, tid: ObjectId, $set: Partial<T
     const previousMode = getParticipationMode(current);
     const next = normalizeParticipationConfig({ ...current, ...$set });
     const nextMode = getParticipationMode(next);
+    if (current.recordEnabled && (!next.vigilEnabled || !next.recordEnabled || !next.liveEnabled)) {
+        await assertVigilMediaChange(db, domainId, tid, next);
+    }
     if (current.vigilEnabled && !next.vigilEnabled) $set.vigilDeletePending = true;
     if (previousMode === 'individual' && nextMode === 'individual' && current.participationMode === undefined) {
         delete $set.participationMode;

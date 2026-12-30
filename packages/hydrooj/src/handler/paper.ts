@@ -2843,6 +2843,7 @@ export async function finalizePaperForUser(
         markClientFinished?: () => Promise<void>;
         closeReason?: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'>;
         source?: string;
+        finishOperationId?: string;
         expectedControlVersion?: number;
     } = {},
 ): Promise<ObjectId[]> {
@@ -2862,6 +2863,7 @@ export async function finalizePaperForUser(
             options.markClientFinished,
             {
                 closeReason: effectiveCloseReason,
+                ...(options.finishOperationId && { finishOperationId: options.finishOperationId }),
                 expectedControlVersion: options.expectedControlVersion,
             },
         );
@@ -2899,7 +2901,9 @@ export async function finalizePaperForUser(
             effectiveCloseReason === 'student_hand_in' && requestedAt.getTime() >= deadline.getTime()
                 ? 'timeout'
                 : effectiveCloseReason;
-        const rids = await finalizeLegacyExam(domainId, tid, uid, current, existing, options.meta, finalCloseReason);
+        const rids = await finalizeLegacyExam(
+            domainId, tid, uid, current, existing, options.meta, finalCloseReason, options.finishOperationId,
+        );
         await options.markClientFinished?.();
         return rids;
     });
@@ -2913,6 +2917,7 @@ async function finalizeLegacyExam(
     existing: LegacyExamStatus,
     meta?: unknown,
     closeReason: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'> = 'student_hand_in',
+    finishOperationId?: string,
 ): Promise<ObjectId[]> {
     if (existing?.paperFinalizedAt instanceof Date && !Number.isNaN(existing.paperFinalizedAt.getTime())) {
         return [];
@@ -2942,6 +2947,8 @@ async function finalizeLegacyExam(
         if (!pdoc) continue;
         const config = parsedProblemConfig(pdoc);
         const type = config?.type || 'default';
+        // A confirmed client exit grades saved answers. Code requires its own explicit submission.
+        if (finishOperationId && type !== 'objective') continue;
 
         if (type === 'objective') {
             const isSubjective = effectiveProblemKind(pdoc) === 'subjective';
@@ -3010,7 +3017,10 @@ async function finalizeLegacyExam(
             examDraftsClearing: { $exists: false },
             paperFinalizedAt: { $exists: false },
         },
-        { $set: { paperFinalizedAt, examAttemptsUsed: examAttemptsUsedNext, closeReason } },
+        { $set: {
+            paperFinalizedAt, examAttemptsUsed: examAttemptsUsedNext, closeReason,
+            ...(finishOperationId && { finishOperationId }),
+        } },
         { returnDocument: 'after' },
     );
     if (!written || !isExamPaperFinalized(written) || written.examAttemptsUsed !== examAttemptsUsedNext) {
@@ -3031,6 +3041,7 @@ async function finalizeLegacyExam(
 
 class PaperFinalizeHandler extends PaperBaseHandler {
     async post({ domainId }: { domainId: string }) {
+        if (this.session?.examSessionId) throw new ValidationError('finish_confirmation_required');
         if (this.examPaperAdminPreview) {
             throw new ValidationError('contest', null, localizedErrorText`预览考试不能交卷`);
         }

@@ -152,6 +152,17 @@ test('D2: push sync (contest-sync) and lazy sync (VigilLookupStudentHandler) pro
 
         const eligible = (lookupHandler.response.body?.eligibleContests as Array<Record<string, unknown>>) || [];
         assert.equal(eligible.length, 1);
+        assert.equal(pushedPayloads[0].reviewProcessStarts, false);
+        assert.equal(eligible[0].reviewProcessStarts, false);
+        Object.assign(tdoc, { reviewProcessStarts: true });
+        await syncContestMirror('schoolA', contestId, tdoc);
+        await lookupHandler.post({ domainId: 'system', studentId: '2026001', realName: '测试考生' });
+        const reviewed = lookupHandler.response.body?.eligibleContests as Array<Record<string, unknown>>;
+        for (const payload of [pushedPayloads[1], reviewed[0]]) {
+            assert.equal(payload.reviewProcessStarts, true);
+            assert.equal(payload.pauseOnDisconnect, false);
+            assert.deepEqual(payload.processWhitelist, ['code.exe', 'gcc.exe', 'gdb.exe']);
+        }
 
         const pickNetwork = (payload: Record<string, unknown>) => ({
             networkLockdownMode: payload.networkLockdownMode,
@@ -175,6 +186,14 @@ test('D2: push sync (contest-sync) and lazy sync (VigilLookupStudentHandler) pro
         assert.equal(eligible[0].exclusive, false);
         assert.equal(pushedPayloads[0].lockdownMode, true);
         assert.equal(eligible[0].lockdownMode, true);
+        const bridge = require(bridgePath) as typeof import('../src/service/vigil-bridge');
+        const attempts: string[] = [];
+        global.fetch = async (url) => {
+            attempts.push(String(url));
+            return Response.json({ detail: 'unavailable' }, { status: 503 });
+        };
+        await assert.rejects(bridge.runtimeOnVigil('settings/control', { action: 'confirm' }), bridge.VigilHttpError);
+        assert.deepEqual(attempts, ['https://vigil.example.edu/api/integrations/oj/settings/control']);
     } finally {
         global.fetch = originalFetch;
         Module._load = originalLoad;

@@ -315,6 +315,287 @@
       "expectedOwner": 22,
       "afterUncertainRestore": "unknown",
       "expectedOriginals": 1
+    },
+    "evidence": {
+      "meta": {
+        "version": 1,
+        "kind": "event",
+        "recordId": "event.1",
+        "machineId": "lab.1",
+        "sessionId": "S1",
+        "domainId": "school",
+        "tid": "exam.A",
+        "bindingEpoch": 1,
+        "capturedAt": "2026-12-30T10:00:00.123Z",
+        "event": {
+          "category": "window.changed",
+          "severity": "warning",
+          "message": "changed",
+          "payload": {
+            "count": 1
+          }
+        }
+      },
+      "storeId": "store.1",
+      "ref": "ef865a05-a56f-4aab-b8a1-1806dc7b0a62",
+      "next": {
+        "sessionId": "S1",
+        "tid": "exam.B",
+        "bindingEpoch": 2
+      }
+    },
+    "notice": {
+      "ref": {
+        "operationId": "notice1",
+        "stepId": "delivery1",
+        "commandId": "cmd-31",
+        "target": {
+          "domainId": "school",
+          "eventId": "657c951da351b10698151234",
+          "machineId": "ep_lab_01",
+          "bindingRev": 3,
+          "tid": "exam.A",
+          "sessionId": "S1",
+          "uid": 22,
+          "bindingEpoch": 1
+        },
+        "plane": "gui",
+        "capability": "vigil.notice",
+        "version": 1,
+        "action": "deliver_notice",
+        "revision": 1,
+        "deadlineAt": "2026-12-30T08:02:00.000Z"
+      },
+      "notice": {
+        "noticeId": "notice1",
+        "tid": "exam.A",
+        "kind": "choice",
+        "message": "需要草稿纸吗？",
+        "options": [
+          {
+            "id": "yes",
+            "label": "需要"
+          },
+          {
+            "id": "no",
+            "label": "不用"
+          }
+        ],
+        "audience": "all",
+        "expiresAt": "2026-12-30T08:10:00.000Z",
+        "includeLater": true
+      },
+      "deliveryId": "delivery1"
+    },
+    "diagnostics": {
+      "ref": {
+        "operationId": "diag1",
+        "stepId": "configure_diagnostics",
+        "commandId": "cmd-32",
+        "target": {
+          "domainId": "school",
+          "eventId": "657c951da351b10698151234",
+          "machineId": "ep_lab_01",
+          "bindingRev": 3,
+          "tid": "exam.A",
+          "sessionId": "S1",
+          "uid": 22,
+          "bindingEpoch": 1
+        },
+        "plane": "gui",
+        "capability": "vigil.diagnostics",
+        "version": 1,
+        "action": "configure_diagnostics",
+        "revision": 2,
+        "deadlineAt": "2026-12-30T08:02:00.000Z"
+      },
+      "policy": {
+        "revision": 2,
+        "enabled": [
+          "first_paint_timeout",
+          "stream_failures",
+          "abnormal_exit"
+        ],
+        "firstPaintMs": 10000,
+        "failureCount": 3,
+        "cooldownSec": 300
+      }
+    },
+    "diagnosticReport": {
+      "reportId": "report1",
+      "sessionId": "S1",
+      "bindingEpoch": 1,
+      "trace": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "buildId": "vigil-test",
+      "policyRev": 2,
+      "trigger": "stream_failures",
+      "stage": "screen",
+      "errorCode": "encoder_failed",
+      "durationMs": 3400,
+      "queued": 4,
+      "memoryMiB": 123
+    },
+    "streams": {
+      "version": 1,
+      "sessionId": "S1",
+      "machineId": "ep_lab_01",
+      "contestId": "64b7e2a19c0d4f6e8a1b2c3d",
+      "bindingEpoch": 1,
+      "nodeId": "legacy",
+      "screen": {
+        "fps": 15,
+        "crf": 26,
+        "maxrateKbps": 2500,
+        "maxWidth": 1920,
+        "maxHeight": 0,
+        "audio": false,
+        "streamGeneration": 3318588517168477,
+        "url": "rtmp://127.0.0.1:1935/live-record/64b7e2a19c0d4f6e8a1b2c3d_ep_lab_01_screen_g3318588517168477"
+      },
+      "camera": {
+        "fps": 15,
+        "crf": 28,
+        "maxrateKbps": 1000,
+        "maxWidth": 0,
+        "maxHeight": 720,
+        "audio": true,
+        "streamGeneration": 1224321640777863,
+        "url": "rtmp://127.0.0.1:1935/live-record/64b7e2a19c0d4f6e8a1b2c3d_ep_lab_01_camera_g1224321640777863"
+      },
+      "planId": "f7047e5025b505aff5a23a6f"
+    },
+    "noticeProof": {
+      "envelope": {
+        "type": "command",
+        "schemaVersion": 1,
+        "protocolVersion": 1,
+        "endpointId": "ep_lab_01",
+        "activityId": "exam.A",
+        "commandId": "cmd-31",
+        "revision": 15,
+        "issuedAt": "2026-12-30T08:00:00.000Z",
+        "expiresAt": "2026-12-30T08:02:00.000Z",
+        "command": "deliver_notice",
+        "capability": "vigil.notice",
+        "capabilityVersion": 1,
+        "integrityProof": {
+          "algorithm": "ES256",
+          "keyId": "test-v1",
+          "signature": "MEYCIQC6Atpnf5YfvFfIHSwllf1z2vSCKjy5GROXWR8XY2E4XQIhAIsiqPeVEhcrhDnSFz9HXxrG4zj-gBh7nYaVADTyrTMt"
+        }
+      },
+      "canonicalSha256": "fc5596eeb3d0baf208d71522a24a55e68d01bb0d168c83ce189471ffb5469df5",
+      "testPublic": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnZSpe85dYXpILRlXK6aDMGxv4JoYxWJgU5rLyGgQ+Rc6AGvqIyLuJbD4rL1AqZCJRHYbKyDKOFTg3TPmt2fJsg=="
+    },
+    "capture": {
+      "ref": {
+        "operationId": "settings1",
+        "stepId": "configure_capture",
+        "commandId": "cmd-36",
+        "target": {
+          "domainId": "school",
+          "eventId": "657c951da351b10698151234",
+          "machineId": "ep_lab_01",
+          "bindingRev": 3,
+          "tid": "exam.A",
+          "sessionId": "S1",
+          "uid": 22,
+          "bindingEpoch": 1
+        },
+        "plane": "gui",
+        "capability": "vigil.performance",
+        "version": 1,
+        "action": "configure_capture",
+        "revision": 5,
+        "deadlineAt": "2026-12-30T08:02:00.000Z"
+      },
+      "validUntil": "2026-12-30T10:00:00.000Z",
+      "values": {
+        "screenshotSec": 20,
+        "jpegQuality": 84,
+        "protection": {
+          "enter": 92,
+          "release": 55,
+          "sampleSec": 8,
+          "stableSec": 150
+        }
+      }
+    },
+    "transfer": {
+      "ref": {
+        "operationId": "settings1",
+        "stepId": "configure_transfer",
+        "commandId": "cmd-37",
+        "target": {
+          "domainId": "school",
+          "eventId": "657c951da351b10698151234",
+          "machineId": "ep_lab_01",
+          "bindingRev": 3
+        },
+        "plane": "service",
+        "capability": "vigil.transfer",
+        "version": 1,
+        "action": "configure_transfer",
+        "revision": 5,
+        "deadlineAt": "2026-12-30T08:02:00.000Z"
+      },
+      "validUntil": "2026-12-30T10:00:00.000Z",
+      "values": {
+        "uploadKiBps": 256,
+        "uploadTimeoutMs": 15000,
+        "protection": {
+          "enter": 92,
+          "release": 55,
+          "sampleSec": 8,
+          "stableSec": 150
+        }
+      }
+    },
+    "captureProof": {
+      "envelope": {
+        "type": "command",
+        "schemaVersion": 1,
+        "protocolVersion": 1,
+        "endpointId": "ep_lab_01",
+        "activityId": "exam.A",
+        "commandId": "cmd-36",
+        "revision": 16,
+        "issuedAt": "2026-12-30T08:00:00.000Z",
+        "expiresAt": "2026-12-30T08:02:00.000Z",
+        "command": "configure_capture",
+        "capability": "vigil.performance",
+        "capabilityVersion": 1,
+        "integrityProof": {
+          "algorithm": "ES256",
+          "keyId": "test-v1",
+          "signature": "MEYCIQD7a--wD09rO9NaiCzF8CFZDZQXV1T0WLQ0te_a7XuVsAIhAJMaVT6VzGDrtl58G-_hW5NT9MDzOlcWQPNxoZT0qRFL"
+        }
+      },
+      "canonicalSha256": "99a7e175d6f19b3b0ea96303df3f43d2f15cc899f50f78a65833034e928e4ac6",
+      "testPublic": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjrmftyvfzrCsc40+fiQJRuPcITrbdA7xjpcoRLK8MRN0auyVaooEvWVgPUk11l9IyJIJpCCYfJs4nOARO+dSuQ=="
+    },
+    "transferProof": {
+      "envelope": {
+        "type": "command",
+        "schemaVersion": 1,
+        "protocolVersion": 1,
+        "endpointId": "ep_lab_01",
+        "activityId": "settings1",
+        "commandId": "cmd-37",
+        "revision": 17,
+        "issuedAt": "2026-12-30T08:00:00.000Z",
+        "expiresAt": "2026-12-30T08:02:00.000Z",
+        "command": "configure_transfer",
+        "capability": "vigil.transfer",
+        "capabilityVersion": 1,
+        "integrityProof": {
+          "algorithm": "ES256",
+          "keyId": "test-v1",
+          "signature": "MEQCIEW3g1X34rEGnTv0Oj33gwv6y61YPXrQepCsITCUGtGfAiBB2wyPcnxrk07__Su9C2kR8IZuS0VEaBTI8U5jLDrruA"
+        }
+      },
+      "canonicalSha256": "8f25479667e532587a078dab54840d61302374ff903b372ea093a87b5cace849",
+      "testPublic": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0xP1hTuxRg6josZCVb0Bnu9Klq+olUStBKucA79L2W1DrVuJD1ES/eYEehp3Imzn/9YMrBydRn2qTvvPhcl/iQ=="
     }
   },
   "envelope": {

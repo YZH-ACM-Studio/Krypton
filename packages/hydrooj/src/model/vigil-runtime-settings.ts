@@ -1,0 +1,535 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { type Collection, type Document, MongoServerError, ObjectId } from 'mongodb';
+import { Logger } from '@hydrooj/utils';
+import {
+    isRecord, parseVigilSitting, resolveVigilLayers, validateVigilLayer, VIGIL_CHECKS, vigilScopeMatches,
+    type VigilCheck, type VigilLayer, type VigilOperation, type VigilRuntimeView, type VigilScope,
+} from '@hydrooj/common';
+import { localizedErrorText, PermissionError, ValidationError } from '../error';
+import { parseChecks } from './exam-readiness';
+import { projectChecks, projectVigilOperation, type RuntimeSeat } from './vigil-runtime-projection';
+
+const log = new Logger('vigil-runtime');
+const day = 86400000;
+
+export interface RuntimeSnapshot {
+    domainId: string;
+    eventId: string;
+    eventRev: number;
+    tid: string;
+    schoolId: string;
+    endsAt: number;
+    record: boolean;
+    live: boolean;
+    legacyMs: number;
+    rights: VigilRuntimeView['rights'];
+    seats: RuntimeSeat[];
+    policy: VigilRuntimeView['policy'];
+}
+
+export type RuntimeCall = 'preflight/submit' | 'preflight/status' | 'preflight/current' | 'preflight/cancel'
+    | 'settings/preview' | 'settings/control' | 'settings/status';
+
+interface Database {
+    collection<T extends Document = Document>(name: string): Collection<T>;
+}
+
+interface Profile {
+    _id: string;
+    scope: VigilScope;
+    revision: number;
+    operationId: string;
+    actorUid: number;
+    updatedAt: Date;
+    // Fields such as screen.width are opaque setting names, never MongoDB paths.
+    definition: string;
+}
+
+interface Operation {
+    _id: string;
+    domainId: string;
+    eventId: string;
+    tid: string;
+    eventRev: number;
+    policyRev: number;
+    type: 'settings' | 'preflight' | 'baseline';
+    actorUid: number;
+    reason: string;
+    createdAt: Date;
+    expiresAt: Date;
+    seats: RuntimeSeat[];
+    remote: boolean;
+    requestJson: string;
+    phase: 'new' | 'preview' | 'confirming' | 'active' | 'cancelled';
+    edit?: {
+        key: string;
+        definition: string;
+        previous: number;
+        environment: string;
+        selection: string;
+        restart: boolean;
+        denied: boolean;
+        previewUntil: number;
+    };
+}
+
+interface Loaded extends RuntimeSnapshot {
+    version: string;
+    profiles: Profile[];
+    layers: VigilLayer[];
+}
+
+function invalid(): never {
+    throw new ValidationError('settings', null, localizedErrorText`请核对检查项、作用范围、参数和操作原因。`);
+}
+
+function changed(): never {
+    throw new ValidationError('target_changed', null, localizedErrorText`活动、座位、会话或配置已变化，请刷新后重新预览。`);
+}
+
+function digest(value: unknown): string {
+    return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function id(value: unknown): string {
+    return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(value) ? value : invalid();
+}
+
+function positive(value: unknown): number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : invalid();
+}
+
+function why(body: Record<string, unknown>): string {
+    const reason = body.reason;
+    return typeof reason === 'string' && reason.trim() && reason.length <= 256 && !reason.includes('\0') ? reason.trim() : invalid();
+}
+
+function fields(body: Record<string, unknown>, allowed: string[]) {
+    if (Object.keys(body).some((key) => !['action', 'reason', 'version', ...allowed].includes(key))) invalid();
+}
+
+function permanent(scope: VigilScope) {
+    return scope === 'platform' || scope === 'machine' || scope === 'room';
+}
+
+function mayEdit(s: RuntimeSnapshot, scope: VigilScope) {
+    if (scope === 'platform') return s.rights.system;
+    return permanent(scope) ? s.rights.infrastructure : s.rights.adjust;
+}
+
+function keyOf(s: RuntimeSnapshot, scope: VigilScope, key?: string) {
+    if (scope === 'platform') return 'platform';
+    return JSON.stringify([scope, s.domainId, ...(!permanent(scope) ? [s.eventId, s.tid, s.schoolId] : []), key]);
+}
+
+function profileIds(s: RuntimeSnapshot) {
+    const ids = new Set(['platform', keyOf(s, 'event')]);
+    for (const seat of s.seats) {
+        ids.add(keyOf(s, 'room', seat.roomId));
+        ids.add(keyOf(s, 'machine', seat.machineId));
+        ids.add(keyOf(s, 'eventRoom', seat.roomId));
+        ids.add(keyOf(s, 'eventMachine', seat.machineId));
+    }
+    return Array.from(ids);
+}
+
+function environment(s: RuntimeSnapshot, profiles: Profile[], omit?: string) {
+    return digest([s.eventRev, s.tid, s.schoolId, s.live, s.record, s.legacyMs, s.endsAt,
+        profiles.filter((p) => p._id !== omit).map((p) => [p._id, p.revision])]);
+}
+
+function targetVersion(seats: RuntimeSeat[], sessions: boolean) {
+    return digest(seats.map((s) => [s.machineId, s.roomId, s.seatId, s.bindingRev, sessions && s.sitting]));
+}
+
+function materialize(s: Loaded, layer: VigilLayer) {
+    const key = keyOf(s, layer.scope, layer.key);
+    const layers = s.layers.filter((entry) => entry.scope !== layer.scope || entry.key !== layer.key);
+    const seats = s.seats.filter((seat) => vigilScopeMatches(layer, seat));
+    if (!seats.length && layer.scope !== 'platform' && layer.scope !== 'event') invalid();
+    if (Object.keys(layer.values).length || layer.bounds || layer.protection) layers.push(layer);
+    return { layers, seats, key, previous: s.profiles.find((d) => d._id === key)?.revision ?? 0 };
+}
+
+function orderScope(op: Operation) {
+    return { operationId: op._id, domainId: op.domainId, eventId: op.eventId };
+}
+
+function taskTarget({ machineId, seatId, bindingRev }: RuntimeSeat) {
+    return { machineId, seatId, bindingRev };
+}
+
+export function preflightSteps() {
+    return VIGIL_CHECKS.filter((v) => v !== 'recording').flatMap((item) => [
+        { id: item, item, kind: 'check', when: 'always', attempts: 1, timeoutMs: 15000 },
+        { id: `${item}_retry`, item, kind: 'retry', when: 'failed', attempts: 1, timeoutMs: 15000 },
+    ]);
+}
+
+function planRequest(op: Operation, layers: VigilLayer[]) {
+    const platform = layers.find((l) => l.scope === 'platform');
+    return {
+        ...orderScope(op), tid: op.tid, actorUid: op.actorUid, reason: op.reason, policyRev: op.policyRev,
+        expiresAt: op.expiresAt.toISOString(),
+        targets: op.seats.map(({ machineId, roomId, bindingRev, sitting }) => ({
+            machineId, roomId, bindingRev, expectedSessionId: sitting?.sessionId ?? changed(),
+        })),
+        layers: layers.filter((l) => Object.keys(l.values).length && op.seats.some((t) => vigilScopeMatches(l, t)))
+            .map(({ scope, key, values }) => ({ scope, ...(key && { key }), values })),
+        ...(platform?.bounds && { bounds: platform.bounds }),
+        ...(platform?.protection && { protection: platform.protection }),
+    };
+}
+
+function localPlan(s: Loaded, layer: VigilLayer, op: Operation): VigilOperation {
+    const { seats, layers: all } = materialize(s, layer);
+    const layers = permanent(layer.scope) ? all.filter((l) => permanent(l.scope)) : all;
+    const legacyMs = permanent(layer.scope) ? 60000 : s.legacyMs;
+    const machines = seats.map((seat) => ({
+        machineId: seat.machineId, state: 'deferred', restart: [], batch: 0, actual: {},
+        ...resolveVigilLayers(layers, seat, legacyMs, s.record),
+    }));
+    if (!machines.length) {
+ machines.push({
+        machineId: 'default', state: 'deferred', restart: [], batch: 0, actual: {},
+        ...resolveVigilLayers(layers, { machineId: '', roomId: '' }, legacyMs, s.record),
+    });
+}
+    return {
+        operationId: op._id, state: op.phase === 'active' ? 'saved' : op.phase, revision: 1, layer, machines, seats: [],
+        previewUntil: new Date(op.createdAt.getTime() + 180000).toISOString(), deferred: seats.length,
+    };
+}
+
+type Load = (domain: string, event: string, actor: number) => Promise<RuntimeSnapshot | null>;
+type SavePolicy = (s: RuntimeSnapshot, actor: number, required: VigilCheck[]) => Promise<VigilRuntimeView['policy']>;
+
+export class RuntimeRepository {
+    constructor(
+        private db: Database, private snapshot: Load,
+        private call: (path: RuntimeCall, message: Record<string, unknown>) => Promise<unknown>,
+        private savePolicy?: SavePolicy,
+    ) {}
+
+    private get profiles() { return this.db.collection<Profile>('vigil.runtimeProfiles'); }
+    private get operations() { return this.db.collection<Operation>('vigil.runtimeOperations'); }
+
+    async indexes() {
+        await this.operations.createIndex({ domainId: 1, eventId: 1, tid: 1, type: 1, createdAt: -1 }, { name: 'vigil_operation_history' });
+    }
+
+    private async load(domain: string, event: string, actor: number): Promise<Loaded> {
+        const s = await this.snapshot(domain, event, actor);
+        if (!s || s.domainId !== domain || s.eventId !== event || !Object.values(s.rights).some(Boolean)) throw new PermissionError();
+        if (s.seats.length > 1000 || new Set(s.seats.map((v) => v.machineId)).size !== s.seats.length) changed();
+        const profiles = await this.profiles.find({ _id: { $in: profileIds(s) } }).sort({ _id: 1 }).toArray();
+        const layers = profiles.map((p) => {
+            const layer = validateVigilLayer(JSON.parse(p.definition));
+            if (p._id !== keyOf(s, layer.scope, layer.key)) throw new Error('settings_scope_mismatch');
+            return layer;
+        }).filter((l) => Object.keys(l.values).length || l.protection || l.bounds);
+        const version = digest([environment(s, profiles), s.policy.revision, targetVersion(s.seats, true)]);
+        return { ...s, profiles, layers, version };
+    }
+
+    async read(domainId: string, eventId: string, actor: number): Promise<VigilRuntimeView> {
+        const { tid, version, seats, rights, policy, record, live, legacyMs, layers } = await this.load(domainId, eventId, actor);
+        const last = async (type: Operation['type']) => (await this.operations.findOne({
+            domainId, eventId, tid, type, remote: true, expiresAt: { $gt: new Date() },
+            $or: [
+                { phase: 'active' },
+                { phase: { $in: ['preview', 'confirming'] }, actorUid: actor, 'edit.previewUntil': { $gt: Date.now() } },
+            ],
+        }, { sort: { createdAt: -1 }, projection: { _id: 1 } }))?._id;
+        const [preflightId, settingsId] = await Promise.all([rights.prepare && last('preflight'), rights.adjust && last('settings')]);
+        return {
+            version, rights, policy, record, live, legacyMs,
+            seats: seats.map(({ machineId, label, roomId, sitting }) => ({ machineId, label, roomId, occupied: !!sitting })),
+            layers: rights.adjust || rights.infrastructure || rights.system ? layers : [],
+            ...(preflightId && { preflightId }), ...(settingsId && { settingsId }),
+        };
+    }
+
+    private order(s: Loaded, actorUid: number, reason: string, type: Operation['type']): Operation {
+        const createdAt = new Date();
+        const limit = type === 'preflight' ? day : 7 * day;
+        const expiresAt = new Date(Math.min(createdAt.getTime() + limit - 5000, s.endsAt));
+        if (expiresAt <= createdAt) changed();
+        return {
+            _id: new ObjectId().toHexString(), domainId: s.domainId, eventId: s.eventId, tid: s.tid,
+            eventRev: s.eventRev, policyRev: s.policy.revision, actorUid, reason, type, createdAt, expiresAt,
+            seats: [], remote: true, phase: 'new', requestJson: '{}',
+        };
+    }
+
+    private async check(s: Loaded, actor: number, input: Record<string, unknown>): Promise<VigilOperation> {
+        if (!s.rights.prepare) throw new PermissionError();
+        if (input.action === 'policy') {
+            fields(input, ['required']);
+            if (!this.savePolicy) throw new Error('missing_readiness_writer');
+            let required: VigilCheck[];
+            try {
+                required = parseChecks(input.required, true);
+            } catch (error) {
+                if (error instanceof TypeError) invalid();
+                throw error;
+            }
+            if (required.includes('recording') && (!s.live || !s.record)) {
+                throw new ValidationError('recording', null, localizedErrorText`请先在本场开启实时监看和候考录像，再将录像就绪设为必过。`);
+            }
+            const result = await this.savePolicy(s, actor, required);
+            return { operationId: s.eventId, state: 'saved', revision: result.revision, machines: [], seats: [] };
+        }
+        fields(input, ['machineId', 'roomId']);
+        const op = this.order(s, actor, why(input), 'preflight');
+        const machine = 'machineId' in input && id(input.machineId);
+        const room = 'roomId' in input && id(input.roomId);
+        op.seats = s.seats.filter((seat) => (!machine || seat.machineId === machine) && (!room || seat.roomId === room));
+        if (!op.seats.length || (machine && room)) invalid();
+        if (!s.policy.revision) {
+            if (!this.savePolicy) throw new Error('missing_readiness_writer');
+            op.policyRev = (await this.savePolicy(s, actor, [])).revision;
+        }
+        const message = {
+            ...orderScope(op), actorUid: actor, reason: op.reason, policyRev: op.policyRev, expiresAt: op.expiresAt.toISOString(),
+            targets: op.seats.map(taskTarget), steps: preflightSteps(), force: !!machine,
+            sourceVersions: Object.fromEntries(VIGIL_CHECKS.filter((k) => k !== 'recording').map((k) => [k, s.eventRev])),
+        };
+        op.requestJson = JSON.stringify(message);
+        await this.operations.insertOne(op);
+        const result = projectVigilOperation(await this.call('preflight/submit', message), op);
+        await this.phase(op, 'active');
+        return result;
+    }
+
+    private async phase(op: Operation, phase: Operation['phase']) {
+        const change = await this.operations.updateOne({ _id: op._id, phase: op.phase }, { $set: { phase } });
+        if (!change.matchedCount && !await this.operations.findOne({ _id: op._id, phase })) changed();
+        op.phase = phase;
+        log.info('operation=%s type=%s event=%s actor=%d phase=%s machines=%d', op._id, op.type, op.eventId, op.actorUid, phase, op.seats.length);
+    }
+
+    private async preview(s: Loaded, actor: number, body: Record<string, unknown>) {
+        fields(body, ['layer']);
+        let layer: VigilLayer;
+        try {
+            layer = validateVigilLayer(body.layer);
+        } catch (error) {
+            if (error instanceof TypeError) invalid();
+            throw error;
+        }
+        if (!mayEdit(s, layer.scope)) throw new PermissionError();
+        const { seats, key, layers, previous } = materialize(s, layer);
+        const op = this.order(s, actor, why(body), 'settings');
+        op.seats = seats.filter((t) => t.sitting && !permanent(layer.scope));
+        op.remote = !!op.seats.length;
+        op.phase = 'preview';
+        op.policyRev = previous + 1;
+        const message = op.remote ? planRequest(op, layers) : {};
+        op.requestJson = JSON.stringify(message);
+        const result = op.remote ? projectVigilOperation(await this.call('settings/preview', message), op) : localPlan(s, layer, op);
+        if (result.state !== 'preview' || !result.previewUntil) throw new Error('invalid_settings_preview');
+        result.layer = layer;
+        result.deferred = seats.length - op.seats.length;
+        op.edit = {
+            key, previous, definition: JSON.stringify(layer), selection: targetVersion(seats, !permanent(layer.scope)),
+            environment: environment(s, s.profiles, key),
+            restart: result.machines.some((m) => m.restart.length > 0), denied: result.machines.some((m) => m.denied.length > 0),
+            previewUntil: Date.parse(result.previewUntil),
+        };
+        await this.operations.insertOne(op);
+        log.info('preview operation=%s event=%s actor=%d scope=%s online=%d deferred=%d restart=%s denied=%s',
+            op._id, op.eventId, actor, layer.scope, op.seats.length, result.deferred, op.edit.restart, op.edit.denied);
+        return result;
+    }
+
+    private current(s: Loaded, op: Operation, layer: VigilLayer, before: boolean) {
+        const e = op.edit;
+        if (!e || s.tid !== op.tid || op.expiresAt.getTime() <= Date.now() || s.eventRev !== op.eventRev
+            || e.environment !== environment(s, s.profiles, e.key) || e.key !== keyOf(s, layer.scope, layer.key)) return false;
+        const row = s.profiles.find((p) => p._id === e.key);
+        if (!before) return row?.operationId === op._id;
+        const seats = s.seats.filter((seat) => vigilScopeMatches(layer, seat));
+        return (row?.revision ?? 0) === e.previous && targetVersion(seats, !permanent(layer.scope)) === e.selection;
+    }
+
+    /** A lost response may be settled by the first authenticated dispatch query after confirmation. */
+    private async commit(s: Loaded, op: Operation, layer: VigilLayer) {
+        if (!op.edit || op.phase !== 'confirming') changed();
+        if (!this.current(s, op, layer, false)) {
+            if (!this.current(s, op, layer, true)) changed();
+            const { key, previous, definition } = op.edit;
+            const row = {
+                scope: layer.scope, definition, operationId: op._id, revision: previous + 1, actorUid: op.actorUid, updatedAt: new Date(),
+            };
+            let saved = false;
+            if (previous) {
+                saved = !!(await this.profiles.updateOne({ _id: key, revision: previous }, { $set: row })).matchedCount;
+            } else {
+                try {
+                    await this.profiles.insertOne({ _id: key, ...row });
+                    saved = true;
+                } catch (error) {
+                    if (!(error instanceof MongoServerError) || error.code !== 11000) throw error;
+                }
+            }
+            if (!saved && !await this.profiles.findOne({ _id: key, operationId: op._id })) changed();
+        }
+        await this.phase(op, 'active');
+    }
+
+    private async manage(s: Loaded, actor: number, body: Record<string, unknown>): Promise<VigilOperation> {
+        fields(body, ['operationId', 'revision', 'confirmRestart']);
+        const op = await this.operations.findOne({ _id: id(body.operationId), domainId: s.domainId, eventId: s.eventId, tid: s.tid });
+        if (!op || op.type === 'baseline') changed();
+        const { action } = body;
+        if (op.type === 'preflight') {
+            if (!s.rights.prepare) throw new PermissionError();
+            if (action === 'status') return projectVigilOperation(await this.call('preflight/status', orderScope(op)), op);
+            if (action !== 'cancel') invalid();
+            const request = { ...orderScope(op), actorUid: actor, reason: why(body) };
+            const result = projectVigilOperation(await this.call('preflight/cancel', request), op);
+            if (result.state !== 'cancelled') changed();
+            await this.phase(op, 'cancelled');
+            return result;
+        }
+        const edit = op.edit ?? changed();
+        const layer = validateVigilLayer(JSON.parse(edit.definition));
+        if (!mayEdit(s, layer.scope)) throw new PermissionError();
+        if (op.phase !== 'active' && op.actorUid !== actor) throw new PermissionError();
+        if (action === 'status') {
+            if (!op.remote) return localPlan(s, layer, op);
+            const result = projectVigilOperation(await this.call('settings/status', orderScope(op)), op);
+            result.layer = layer;
+            if (op.phase === 'confirming' && result.state !== 'preview' && result.state !== 'cancelled' && actor === op.actorUid) {
+                await this.commit(s, op, layer);
+            }
+            return result;
+        }
+        if (action !== 'confirm' && action !== 'pause' && action !== 'resume' && action !== 'cancel') invalid();
+        const revision = positive(body.revision);
+        if (op.phase === 'cancelled') changed();
+        const reason = why(body);
+        const confirmRestart = body.confirmRestart === true;
+        if (action === 'confirm' || action === 'resume') {
+            const before = action === 'confirm';
+            if (before ? (revision !== 1 || !['preview', 'confirming'].includes(op.phase) || edit.previewUntil <= Date.now()) : op.phase !== 'active') changed();
+            if (!this.current(s, op, layer, before)) changed();
+            if (edit.denied || (edit.restart && !confirmRestart)) invalid();
+            if (before && op.phase === 'preview') await this.phase(op, 'confirming');
+        }
+        let result: VigilOperation;
+        if (op.remote) {
+            result = projectVigilOperation(await this.call('settings/control', {
+                ...orderScope(op), actorUid: actor, reason, action, revision, confirmRestart,
+            }), op);
+            if (result.revision <= revision || result.state === 'preview' || (result.state === 'cancelled') !== (action === 'cancel')) changed();
+        } else {
+            if (revision !== 1 || (action !== 'cancel' && action !== 'confirm') || op.phase === 'active') invalid();
+            result = localPlan(s, layer, op);
+            result.state = action === 'cancel' ? 'cancelled' : 'saved';
+        }
+        if (action === 'confirm') {
+            const fresh = await this.load(s.domainId, s.eventId, actor);
+            if (!mayEdit(fresh, layer.scope)) throw new PermissionError();
+            await this.commit(fresh, op, layer);
+        } else if (action === 'cancel') await this.phase(op, 'cancelled');
+        return result;
+    }
+
+    async run(domain: string, event: string, actor: number, body: unknown): Promise<VigilOperation> {
+        if (!isRecord(body)) invalid();
+        const s = await this.load(domain, event, actor);
+        const { action } = body;
+        if (action === 'current') {
+            if (!s.rights.prepare) throw new PermissionError();
+            fields(body, []);
+            const raw = await this.call('preflight/current', {
+                domainId: domain, eventId: event, policyRev: s.policy.revision, targets: s.seats.map(taskTarget),
+            });
+            if (!isRecord(raw) || raw.policyRev !== s.policy.revision) changed();
+            return { operationId: event, revision: s.policy.revision, state: 'preflight', seats: projectChecks(raw.seats, s.seats), machines: [] };
+        }
+        if (action !== 'status' && action !== 'pause' && action !== 'cancel' && body.version !== s.version) changed();
+        if (action === 'check' || action === 'policy') return this.check(s, actor, body);
+        if (action === 'preview') return this.preview(s, actor, body);
+        return this.manage(s, actor, body);
+    }
+
+    async authorize(type: 'preflight' | 'settings', raw: unknown) {
+        if (!isRecord(raw) || !Array.isArray(raw.targets) || !raw.targets.length || raw.targets.length > 64) invalid();
+        const operationId = id(raw.operationId);
+        const policyRev = positive(raw.policyRev);
+        const domainId = id(raw.domainId);
+        const eventId = id(raw.eventId);
+        const actor = positive(raw.actorUid);
+        const response = { operationId, policyRev, allowed: [] as string[] };
+        const op = await this.operations.findOne({ _id: operationId, domainId, eventId, policyRev });
+        if (!op || op.phase === 'cancelled' || (op.type === 'baseline' ? type !== 'settings' : op.type !== type)) return response;
+        const command = type === 'settings' ? raw.action ?? 'apply' : 'check';
+        const stopping = command === 'pause' || command === 'cancel';
+        if (!stopping && op.expiresAt.getTime() <= Date.now()) return response;
+        let s: Loaded;
+        try {
+            s = await this.load(domainId, eventId, actor);
+        } catch (error) {
+            if (error instanceof PermissionError) return response;
+            throw error;
+        }
+        if (s.tid !== op.tid || (!stopping && op.eventRev !== s.eventRev)) return response;
+        if (type === 'preflight') {
+            const original = JSON.parse(op.requestJson);
+            if (!s.rights.prepare || op.actorUid !== actor || s.policy.revision !== policyRev
+                || !isDeepStrictEqual({ ...original, targets: raw.targets }, raw)) return response;
+        } else {
+            if (raw.tid !== s.tid || !['apply', 'confirm', 'resume', 'pause', 'cancel'].includes(String(command))) return response;
+            if (op.type === 'baseline') {
+                if (actor !== op.actorUid || op.phase !== 'active' || op.requestJson !== JSON.stringify(planRequest(op, s.layers))) return response;
+            } else {
+                const layer = validateVigilLayer(JSON.parse(op.edit?.definition ?? changed()));
+                if (!mayEdit(s, layer.scope)) return response;
+                if (command === 'confirm') {
+                    if (op.phase !== 'confirming' || actor !== op.actorUid || !this.current(s, op, layer, true)) return response;
+                } else if (!stopping) {
+                    if (command === 'apply' && actor !== op.actorUid) return response;
+                    if (command === 'apply' && op.phase === 'confirming') {
+                        if (!this.current(s, op, layer, true) && !this.current(s, op, layer, false)) return response;
+                        await this.commit(s, op, layer);
+                    } else if (op.phase !== 'active' || !this.current(s, op, layer, false)) return response;
+                }
+            }
+        }
+        const original = new Map(op.seats.map((t) => [t.machineId, t]));
+        const current = new Map(s.seats.map((t) => [t.machineId, t]));
+        for (const item of raw.targets) {
+            if (!isRecord(item)) invalid();
+            const mid = id(item.machineId);
+            const saved = original.get(mid);
+            const now = current.get(mid);
+            if (!saved || response.allowed.includes(mid)) continue;
+            if (type === 'preflight') {
+                if (now && isDeepStrictEqual(item, taskTarget(saved)) && isDeepStrictEqual(item, taskTarget(now))) response.allowed.push(mid);
+            } else if (isDeepStrictEqual(item, saved.sitting) && (stopping || (now && now.roomId === saved.roomId
+                && isDeepStrictEqual(item, now.sitting)))) response.allowed.push(mid);
+        }
+        return response;
+    }
+
+    /** Create a server-owned plan only after the OJ has bound this exact seat to the sitting. */
+    async baseline(target: unknown, owner: number) {
+        const sitting = parseVigilSitting(target);
+        const s = await this.load(sitting.domainId, sitting.eventId, owner);
+        const seat = s.seats.find((v) => isDeepStrictEqual(v.sitting, sitting));
+        if (!seat || s.tid !== sitting.tid) changed();
+        if (!s.layers.some((l) => vigilScopeMatches(l, seat))) return null;
+        const op = this.order(s, owner, '入场时加载已保存的客户端参数', 'baseline');
+        op.seats = [seat];
+        op.policyRev = Math.max(1, ...s.profiles.map((p) => p.revision));
+        op.phase = 'active';
+        const message = planRequest(op, s.layers);
+        op.requestJson = JSON.stringify(message);
+        await this.operations.insertOne(op);
+        return message;
+    }
+}

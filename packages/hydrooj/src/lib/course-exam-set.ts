@@ -67,6 +67,7 @@ export async function finalizeFormalSetForUser(
     options: {
         closeReason?: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'>;
         expectedControlVersion?: number;
+        finishOperationId?: string;
     } = {},
 ): Promise<void> {
     await withContestTeamReadBoundary(domainId, tid, async () => {
@@ -98,6 +99,7 @@ export async function finalizeFormalSetForUser(
             const effectiveCloseReason = options.closeReason ?? (forced ? 'admin_force_hand_in' : 'student_hand_in');
             await handInRound(current, forced ? { ...config.settings, earlyHandIn: true } : config.settings, now, live.endAt, {
                 closeReason: effectiveCloseReason,
+                ...(options.finishOperationId && { finishOperationId: options.finishOperationId }),
                 bypassControlChecks: forced || effectiveCloseReason !== 'student_hand_in',
                 ...(options.expectedControlVersion === undefined ? {} : { expectedControlVersion: options.expectedControlVersion }),
             });

@@ -47,6 +47,7 @@ const VIGIL_FIELD_NAMES = [
   'cameraEnabled',
   'screenshotJitterMs',
   'vigilProcessWhitelist',
+  'reviewProcessStarts',
 ] as const;
 
 type ContestSection =
@@ -415,6 +416,7 @@ describe('vigil entry section', () => {
       lockdownMode: true,
       networkLockdownMode: true,
       pauseOnDisconnect: false,
+      vigilProcessWhitelist: ['Code.exe'],
     }));
     const calls = installFetch(raw);
     renderSection(VigilEntrySection, 'acm', workbench({
@@ -427,20 +429,28 @@ describe('vigil entry section', () => {
     const user = userEvent.setup();
     const lockdown = await screen.findByRole('switch', { name: '启用客户端锁屏 / 热键拦截' });
     const networkLockdown = screen.getByRole('switch', { name: '启用网络锁' });
-    const pause = screen.getByRole('switch', { name: '断线时暂停' });
+    expect(screen.queryByRole('switch', { name: '断线时暂停' })).toBeNull();
+    expect(screen.getByText(/15 秒.*只读.*继续计时/)).toBeInTheDocument();
+    const review = screen.getByRole('switch', { name: '名单外启动待核' });
+    expect(review).not.toBeChecked();
+    await user.click(review);
     expect(lockdown).toBeChecked();
     expect(networkLockdown).toBeChecked();
     expect(screen.queryByRole('switch', { name: /锁定当前比赛工作台|锁定考试/ })).toBeNull();
     expect(document.querySelector('input[name="exclusive"]')).toBeNull();
 
-    await user.click(pause);
+    const cadence = screen.getByRole('spinbutton', { name: '截图间隔 (ms)' });
+    await user.clear(cadence);
+    await user.type(cadence, '10000');
     await waitFor(() => expect(updateBody(calls)).not.toBeNull(), { timeout: 2500 });
     const body = updateBody(calls);
     if (!body) throw new Error('missing contest update');
     expect(body.has('exclusive')).toBe(false);
     expect(body.get('lockdownMode')).toBe('true');
     expect(body.get('networkLockdownMode')).toBe('true');
-    expect(body.get('pauseOnDisconnect')).toBe('true');
+    expect(body.get('pauseOnDisconnect')).toBe('false');
+    expect(body.get('screenshotIntervalMs')).toBe('10000');
+    expect(body.get('reviewProcessStarts')).toBe('true');
   });
 
   it('never submits exclusive when turning Vigil off', async () => {

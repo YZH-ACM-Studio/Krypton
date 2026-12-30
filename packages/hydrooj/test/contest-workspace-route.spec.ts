@@ -997,6 +997,7 @@ const originalLoad = Module._load;
 const cacheBefore = new Set(Object.keys(requireFromTest.cache));
 const vigilSessions = { async deleteClientSessionByVigilSessionId() { return 1; } };
 Module._load = function load(request: string, parent: NodeModule | null | undefined, isMain: boolean) {
+    if (request === '../model/exam-readiness') return originalLoad.call(this, request, parent, isMain);
     if (parent?.filename.endsWith('/lib/teach-paper-statement.ts')) {
         if (request === '../model/system') return { default: { get: () => 'https://school.example' } };
         if (request === '../model/domain') return { default: { get: async () => ({ host: ['course.example'] }) } };
@@ -1012,7 +1013,11 @@ Module._load = function load(request: string, parent: NodeModule | null | undefi
         if (request === 'hydrooj') return { ...paperHydroojStub, post: noopDecorator };
         if (request === '../model/contest') return contestStub;
         if (request === '../model/exam-control') return examControlStub;
-        if (request === '../service/db') return { collection: () => ({}) };
+        if (request === '../service/db') {
+            return { collection: (name: string) => ({
+                findOne: async () => name === 'vigil.client_sessions' ? { domainId: DOMAIN, uid: CLIENT_UID } : null,
+            }) };
+        }
         if (request === '@hydrooj/krypton-vigilguard/src/helpers') return vigilSessions;
         if (request === '../lib/vigil-integration-attendance' || request.startsWith('../model/') || request.startsWith('../service/')) return {};
     }
@@ -1491,6 +1496,16 @@ describe('queued exam finalization', { concurrency: false }, () => {
         });
         expect(currentStatus).to.have.property('examAttemptsUsed', 1);
         expect(currentStatus?.paperFinalizedAt).to.be.instanceOf(Date);
+    });
+
+    it('never turns code buffers into submissions when the client confirms a close', async (t) => {
+        const { exam, first } = bindAttemptChange(t);
+        currentStatus = first;
+        paperDrafts = [{ pid: PROBLEM_PID, code: 'not submitted', createdAt: first.startAt, updatedAt: new Date() }];
+        const added = t.mock.method(recordStub, 'add');
+        await paperModule.finalizePaperForUser(DOMAIN, exam.docId, CLIENT_UID, { finishOperationId: 'confirmed.1' });
+        expect(added.mock.callCount()).to.equal(0);
+        expect(currentStatus).to.have.property('finishOperationId', 'confirmed.1');
     });
 
     it('acknowledges an unstarted Vigil exit without creating an exam attempt', async (t) => {

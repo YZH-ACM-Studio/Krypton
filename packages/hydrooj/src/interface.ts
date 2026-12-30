@@ -718,6 +718,7 @@ export interface Tdoc extends Document {
     cameraEnabled?: boolean;
     screenshotJitterMs?: number;
     vigilProcessWhitelist?: string[];
+    reviewProcessStarts?: boolean;
 
     /**
      * Krypton participant scope — independent of legacy `assign`.
@@ -979,6 +980,8 @@ export interface ContestStat extends Record<string, any> {
     issuedStatements?: Record<number, string>;
     /** Exam-rule paper completion. Written only by `finalizePaperForUser`. */
     paperFinalizedAt?: Date;
+    finishOperationId?: string;
+    clientFinishedOperationId?: string;
     /** Exam-rule finalize count. Survives a retake clear. Missing + finalized = 1. */
     examAttemptsUsed?: number;
     /** Exam-rule journal floor. Minted at start/retake; older Record ids must not re-enter journal. */

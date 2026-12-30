@@ -166,6 +166,8 @@ export interface TeachCapabilities {
     canRejudgeRecords: boolean;
     canOperateRuntime: boolean;
     canManageExamAnswers: boolean;
+    canAdjustClientPerformance: boolean;
+    canApproveOpenException: boolean;
     canEditContent: boolean;
     canManageCollaborators: boolean;
     canTransferOwner: boolean;
@@ -1159,6 +1161,8 @@ export async function buildTeachWorkbenchPayload(
             canRejudgeRecords: access.canRejudgeRecords,
             canOperateRuntime: access.canOperateRuntime,
             canManageExamAnswers: access.canManageExamAnswers,
+            canAdjustClientPerformance: access.canAdjustClientPerformance,
+            canApproveOpenException: access.canApproveOpenException,
             canEditContent: access.canEditContent,
             canManageCollaborators: access.canManageCollaborators,
             canTransferOwner: access.canTransferOwner,

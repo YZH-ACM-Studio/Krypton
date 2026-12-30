@@ -174,6 +174,22 @@ describe('read-only workbench, capability gating, unified collab panel & unified
     vi.unstubAllGlobals();
   });
 
+  it('exposes just the device action for explicitly assigned tuning with no legacy editor request', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ events: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    window.history.replaceState(null, '', `/teach/acm/${CONTEST_ID}`);
+    const payload = readonlyViewerPayload({ canAdjustClientPerformance: true, canViewGrades: false, canViewRoster: false });
+    payload.container.vigilEnabled = true;
+    render(<BootstrapProvider bootstrap={makeBootstrap(payload)}><TeachWorkbenchPage /></BootstrapProvider>);
+    expect(screen.queryByRole('tab', { name: '成绩' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '高级' })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    await userEvent.setup().click(screen.getByRole('button', { name: '调整本场客户端性能' }));
+    expect(await screen.findByText('暂无关联的机房考试活动。')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain(`/api/admin/vigil/exams/${CONTEST_ID}/activities`);
+  });
+
   it('renders read-only viewer workbench without fetching legacy /edit and hides edit/admin tabs & publish button', async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal('fetch', fetchMock);

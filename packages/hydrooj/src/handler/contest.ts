@@ -2514,6 +2514,7 @@ export class ContestEditHandler extends Handler {
     @param('cameraEnabled', Types.Boolean)
     @param('screenshotJitterMs', Types.UnsignedInt, true)
     @param('vigilProcessWhitelist', Types.Content, true)
+    @param('reviewProcessStarts', Types.Boolean, true)
     // ── Krypton: participant scope ──────────────────────────────────────
     @param('participantScopeMode', Types.Range(['none', 'schools', 'groups']), true)
     @param('participantSchoolIds', Types.CommaSeperatedArray, true)
@@ -2566,7 +2567,7 @@ export class ContestEditHandler extends Handler {
         networkWhitelistHosts = '',
         networkWhitelistIps = '',
         networkWhitelistPorts = '',
-        pauseOnDisconnect = false,
+        _pauseOnDisconnect = false,
         screenshotIntervalMs: number = null,
         exclusive: unknown = undefined,
         clientLoginBlockBeforeMinutes: number = null,
@@ -2576,6 +2577,7 @@ export class ContestEditHandler extends Handler {
         cameraEnabled = true,
         screenshotJitterMs: number = null,
         vigilProcessWhitelist = '',
+        reviewProcessStarts = false,
         participantScopeMode: 'none' | 'schools' | 'groups' = 'none',
         participantSchoolIds: string[] = [],
         participantGroupIds: string[] = [],
@@ -2933,11 +2935,20 @@ export class ContestEditHandler extends Handler {
         const beforeMin = clientLoginBlockBeforeMinutes ?? 60;
         const afterMin = clientLoginBlockAfterMinutes ?? 30;
         const shotMs = screenshotIntervalMs ?? 60000;
+        if (vigilEnabled && shotMs !== this.tdoc?.screenshotIntervalMs && (shotMs < 5000 || shotMs > 600000 || shotMs % 1000)) {
+            throw new ValidationError('screenshotIntervalMs', null, localizedErrorText`截图间隔必须是 5 到 600 秒之间的整秒值。`);
+        }
         const jitterMs = screenshotJitterMs ?? 30000;
         const networkHosts = parseStringList(networkWhitelistHosts);
         const networkIps = parseStringList(networkWhitelistIps);
         const networkPorts = parsePortList(networkWhitelistPorts);
         const processWhitelist = parseStringList(vigilProcessWhitelist);
+        if (reviewProcessStarts && vigilEnabled) {
+            const names = new Set([...parseStringList(system.get('vigil.processWhitelistGlobal')), ...processWhitelist]);
+            if (!names.size || names.size > 256 || [...names].some((name) => name.length > 260)) {
+                throw new ValidationError('vigilProcessWhitelist', null, localizedErrorText`请填写待核程序白名单。合并全局配置后需要 1 至 256 个名称，每个最多 260 个字符。`);
+            }
+        }
 
         // recordEnabled implies liveEnabled (cannot record without streaming).
         // If admin set recordEnabled=true but liveEnabled=false, force liveEnabled.
@@ -2980,7 +2991,7 @@ export class ContestEditHandler extends Handler {
             networkWhitelistHosts: networkHosts,
             networkWhitelistIps: networkIps,
             networkWhitelistPorts: networkPorts,
-            pauseOnDisconnect,
+            pauseOnDisconnect: false,
             screenshotIntervalMs: shotMs,
             clientLoginBlockBeforeMinutes: beforeMin,
             clientLoginBlockAfterMinutes: afterMin,
@@ -2989,6 +3000,7 @@ export class ContestEditHandler extends Handler {
             cameraEnabled,
             screenshotJitterMs: jitterMs,
             vigilProcessWhitelist: processWhitelist,
+            reviewProcessStarts: vigilEnabled && reviewProcessStarts === true,
         }, {
             ...(unsetExamPassScore || unsetExamAttemptLimit || unsetExamPassOnRuleChange || unsetExamLimitOnRuleChange || unsetExamShowVerdictOnRuleChange || unsetLegacyDeadlineOnRuleChange
                 ? {

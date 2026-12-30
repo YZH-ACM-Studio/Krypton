@@ -19,7 +19,7 @@ interface Page {
 const issued = new Map<string, { view: Page; machine: string; expires: number; started: number }>();
 const tag = (s: string) => createHash('sha256').update(s).digest('hex');
 
-function binding(identity: Identity, row: unknown) {
+export function clientPageBinding(identity: Identity, row: unknown) {
     if (!identity.sid || !identity.vigilSessionId || !identity.uid || !isRecord(row)
         || row.vigilSessionId !== identity.vigilSessionId || row.domainId !== identity.domainId || row.uid !== identity.uid
         || row.active !== true || !(row.expiresAt instanceof Date) || !(row.expiresAt.getTime() > Date.now())
@@ -34,7 +34,7 @@ function binding(identity: Identity, row: unknown) {
 
 /** One rendered document per launch. A new document supersedes late callbacks from its predecessor. */
 export function pendingVigilPage(identity: Identity, workspace: unknown, row: unknown, started = Date.now()): Page | null {
-    const target = binding(identity, row);
+    const target = clientPageBinding(identity, row);
     if (!target) return null;
     let stage: Stage = 'selectorVisible';
     let tid = '';
@@ -63,7 +63,7 @@ export function pendingVigilPage(identity: Identity, workspace: unknown, row: un
 }
 
 export function resolveVigilPage(raw: unknown, identity: Identity, row: unknown) {
-    const target = binding(identity, row);
+    const target = clientPageBinding(identity, row);
     if (!target || !isRecord(raw)) return null;
     const pending = issued.get(target.trace);
     if (!pending || pending.expires <= Date.now() || pending.machine !== tag(target.machineId)) return null;

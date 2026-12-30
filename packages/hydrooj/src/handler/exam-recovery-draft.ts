@@ -72,7 +72,7 @@ interface Issued {
     lockedKinds?: Set<string>;
 }
 
-async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId | null, selected?: number[]): Promise<Issued> {
+export async function issuedFor(handler: Handler, tdoc: Tdoc, teamId: ObjectId | null, selected?: number[]): Promise<Issued> {
     const { domainId, docId: tid } = tdoc;
     const uid = handler.user._id;
     const config = storedSetConfigOrNull(tdoc);

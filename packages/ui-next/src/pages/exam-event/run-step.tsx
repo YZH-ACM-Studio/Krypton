@@ -2,6 +2,7 @@ import { useState, type JSX } from 'react';
 import { AlertTriangle, CircleDashed, CloudOff, Copy, Play, RefreshCw, ShieldCheck, Square } from 'lucide-react';
 import { ActionBar } from '@/components/admin/action-bar';
 import { FactGrid, TechDetails, type FactItem } from '@/components/admin/fact-grid';
+import { VigilSettings } from '@/components/exam/vigil-settings';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -353,6 +354,9 @@ export function RunStep({
   const unresolvedTitle = currentRequestUnresolved ? '请先重试当前请求或刷新到完整执行事实' : undefined;
   const notices = (
     <>
+      {event.type === 'krypton' && event.contestId && event.lifecycle !== 'archived' ? (
+        <VigilSettings eventId={event.eventId} />
+      ) : null}
       <MutationNotice error={error} />
       {updatePreviewWarning ? (
         <MutationNotice error={lookupInfraLabel(updatePreviewWarning) || '当前执行引用的策略或目标已变化，热更新预览暂不可用。'} />

@@ -1,18 +1,10 @@
 import type { ObjectId, Tdoc } from 'hydrooj';
+import { buildContestMediaSyncPayload } from '@hydrooj/common';
 import system from 'hydrooj/src/model/system';
 import { buildContestNetworkSyncPayload, deleteExamFromVigilStrict, pushExamToVigilStrict } from 'hydrooj/src/service/vigil-bridge';
 
-function parseList(value: unknown): string[] {
-    return String(value || '')
-        .split(/[\s,;]+/)
-        .map((item) => item.trim())
-        .filter(Boolean);
-}
-
 export async function syncContestMirror(domainId: string, tid: ObjectId, tdoc: Tdoc): Promise<void> {
     if (!tdoc.vigilEnabled) return deleteExamFromVigilStrict(tid.toString());
-    const globalWhitelist = parseList(system.get('vigil.processWhitelistGlobal'));
-    const processWhitelist = [...new Set([...globalWhitelist, ...(tdoc.vigilProcessWhitelist || [])])];
     await pushExamToVigilStrict({
         ojContestId: tid.toString(),
         ojDomainId: domainId,
@@ -24,15 +16,10 @@ export async function syncContestMirror(domainId: string, tid: ObjectId, tdoc: T
         approvalMode: tdoc.approvalMode || 'strict',
         lockdownMode: !!tdoc.lockdownMode,
         ...buildContestNetworkSyncPayload(tdoc),
-        pauseOnDisconnect: !!tdoc.pauseOnDisconnect,
         screenshotIntervalMs: tdoc.screenshotIntervalMs || 60000,
         exclusive: false,
         clientLoginBlockBeforeMinutes: tdoc.clientLoginBlockBeforeMinutes ?? 60,
         clientLoginBlockAfterMinutes: tdoc.clientLoginBlockAfterMinutes ?? 30,
-        liveEnabled: tdoc.liveEnabled !== false,
-        recordEnabled: !!tdoc.recordEnabled,
-        cameraEnabled: tdoc.cameraEnabled !== false,
-        screenshotJitterMs: tdoc.screenshotJitterMs ?? 30000,
-        processWhitelist,
+        ...buildContestMediaSyncPayload(tdoc, system.get('vigil.processWhitelistGlobal')),
     });
 }

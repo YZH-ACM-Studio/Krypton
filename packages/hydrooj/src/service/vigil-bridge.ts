@@ -391,6 +391,7 @@ export interface OjContestPayload {
     cameraEnabled?: boolean;
     screenshotJitterMs?: number;
     processWhitelist?: string[];
+    reviewProcessStarts?: boolean;
 }
 
 export async function pushExamToVigilStrict(payload: OjContestPayload): Promise<void> {
@@ -1451,10 +1452,24 @@ export async function executeRecordingDelete(
     });
 }
 
+export function runtimeOnVigil(path: import('../model/vigil-runtime-settings').RuntimeCall, body: Record<string, unknown>) {
+    return fetchVigilJson(`${baseUrl()}/api/integrations/oj/${path}`, {
+        method: 'POST', body, timeout: 12000, retries: 1,
+    });
+}
+
 export function readinessOnVigil(target: import('@hydrooj/common').VigilSitting, policyRev: number) {
     return fetchVigilJson(`${baseUrl()}/api/integrations/oj/readiness`, {
         method: 'POST', body: { target, policyRev }, retries: 1, timeout: 2000,
     });
+}
+
+export async function mirrorVigilFinish(message: import('../model/exam-finish-intent').MirrorRequest) {
+    const { parseMirror } = require('../model/exam-finish-intent') as typeof import('../model/exam-finish-intent');
+    const raw = await fetchVigilJson(`${baseUrl()}/api/integrations/oj/exam-sessions/finish-intents`, {
+        method: 'POST', body: message, timeout: 4000, retries: 1,
+    });
+    return parseMirror(raw, message.intent.operationId);
 }
 
 export async function confirmVisiblePageOnVigil(page: NonNullable<ReturnType<typeof import('../lib/vigil-page').resolveVigilPage>>) {

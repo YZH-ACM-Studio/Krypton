@@ -2,7 +2,9 @@ import { isRecord } from '@hydrooj/common';
 import { useEffect } from 'react';
 import { domainPath } from '@/lib/domain-path';
 
-function visibleTarget(raw: unknown, domainId: string, uid: number, tid: string, path: string) {
+export function visibleTarget(raw: unknown, domainId: string, uid: number, tid: string, path: string): raw is {
+  sessionTag: string; bindingEpoch: number; page: number; trace: string;
+} {
   if (!isRecord(raw) || raw.domainId !== domainId || raw.uid !== uid || raw.tid !== tid
       || typeof raw.sessionTag !== 'string' || !/^[a-f0-9]{64}$/.test(raw.sessionTag)
       || typeof raw.trace !== 'string' || !/^[a-f0-9]{16}$/.test(raw.trace)

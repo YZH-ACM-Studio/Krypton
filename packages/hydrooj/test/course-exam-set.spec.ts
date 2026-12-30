@@ -199,7 +199,15 @@ describe('configured course rounds', () => {
         assert.equal(denied.entry.windowClosed, true);
     });
 
-    it('course cards use the configured feedback channel instead of exposing raw examScore', async () => {
+    it('course cards use the configured feedback channel instead of exposing raw examScore', async (t) => {
+        const Module = require('module');
+        const load = Module._load;
+        t.mock.method(Module, '_load', (request: string, parent: NodeModule, isMain: boolean) => {
+            if (parent?.filename.endsWith('/lib/set-round-score-visible.ts') && request === '../model/exam-control') {
+                return { resolveContestAfterDeadlineState: async (_domain: string, _tid: ObjectId, at: Date) => ({ open: at >= endAt }) };
+            }
+            return load.call(Module, request, parent, isMain);
+        });
         rounds = [round(1, 88)];
         const state = await loadFormalCourseExamState('course-test', tid, 9, now);
         assert.equal(await canShowFormalCourseScore(state.tdoc, config, state.chosen, 9, now), false);

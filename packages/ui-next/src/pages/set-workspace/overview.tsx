@@ -11,6 +11,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Progress, StatusDot } from '@/components/ui/display';
 import { Input } from '@/components/ui/input';
 import { DescriptionList, Panel } from '@/components/ui/panel';
+import { requestVigilFinish } from '@/components/layout/vigil-finish';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
 import {
@@ -426,7 +427,8 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
     const buttons: ActionLink[] = [
       { label: '查看我的答卷', variant: 'secondary', href: problemsHome(ws) },
     ];
-    if (ws.action.canRetake) buttons.unshift({ label: ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
+    if (ws.mode === 'client') buttons.push({ label: '退出客户端', variant: 'secondary', onClick: requestVigilFinish });
+    if (ws.action.canRetake) buttons.unshift({ label: ws.mode !== 'client' && ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
     return {
       tone: 'success',
       status: '进行中',
@@ -439,7 +441,8 @@ function paperAction(ws: SetWorkspace, now: number, handlers: ActionHandlers): A
     const retake = ws.action.canRetake;
     const practice = postDeadlinePracticeHref(ws);
     const buttons: ActionLink[] = [];
-    if (retake) buttons.push({ label: ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
+    if (ws.mode === 'client') buttons.push({ label: '退出客户端', variant: 'secondary', onClick: requestVigilFinish });
+    if (retake) buttons.unshift({ label: ws.mode !== 'client' && ws.officialRound !== undefined ? '重新作答' : '再考一次', variant: 'primary', onClick: handlers.onRetake });
     if (practice) buttons.push({ label: '去补题', variant: retake ? 'secondary' : 'primary', href: practice });
     buttons.push({ label: '查看答卷', variant: retake || practice ? 'secondary' : 'primary', href: problemsHome(ws) });
     return {
@@ -894,9 +897,9 @@ function ActionCardBody({
       ) : null}
       {dialog === 'retake' ? (
         <ConfirmDialog
-          title={ws.officialRound !== undefined ? '重新作答？' : '再考一次？'}
+          title={ws.mode !== 'client' && ws.officialRound !== undefined ? '重新作答？' : '再考一次？'}
           description={retakeDialogText(ws)}
-          confirmLabel={ws.officialRound !== undefined ? '重新作答' : '再考一次'}
+          confirmLabel={ws.mode !== 'client' && ws.officialRound !== undefined ? '重新作答' : '再考一次'}
           pending={pending}
           error={dialogError}
           onClose={() => { if (!pending) setDialog(null); }}

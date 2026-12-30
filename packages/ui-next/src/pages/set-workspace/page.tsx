@@ -2,6 +2,7 @@ import { isOnePerPageKind, isRecord, resolveAutoSaveAction } from '@hydrooj/comm
 import { Lock, Monitor, PenLine, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode, RefObject } from 'react';
+import { requestVigilFinish, VigilFinishDialog } from '@/components/layout/vigil-finish';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import {
@@ -88,18 +89,13 @@ interface ProgramFocus {
 
 type ProblemFocus = ObjectiveFocus | ProgramFocus;
 
-function resolveSafeSameOriginPath(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
-  return domainPath(trimmed);
-}
-
-function resolveFinalizeRedirect(ws: SetWorkspace, result: Record<string, unknown> | undefined): string {
-  if (result && result.unboundToSelector === true) {
-    return resolveSafeSameOriginPath(result.redirect) ?? domainPath('/exam-mode');
+function clientRound(ws: SetWorkspace) {
+  if (ws.officialRound) {
+    return { id: ws.officialRound.id, mode: isSupplementMode(ws) ? 'supplement' as const : 'regular' as const };
   }
-  return domainPath(sectionHref(ws, 'overview'));
+  if (ws.officialRound !== undefined || !ws.urls.finalize) return null;
+  const attempt = new URL(ws.urls.finalize, window.location.href).searchParams.get('examAttempt');
+  return attempt ? { id: `legacy.${attempt}`, mode: 'regular' as const } : null;
 }
 
 function pageRecord(raw: unknown): Record<string, unknown> {
@@ -1154,19 +1150,18 @@ export function SetWorkspacePage(): ReactElement {
           return;
         }
         setFinalizeUnsaved(false);
-        let result: Record<string, unknown>;
         if (ws.officialRound !== undefined) {
           if (!ws.officialRound) throw new Error('当前作答轮次已变化，请刷新页面。');
           const body: Record<string, unknown> = expectedControlVersion === undefined
             ? { roundId: ws.officialRound.id }
             : { roundId: ws.officialRound.id, expectedControlVersion };
-          result = await postJson(url, body, FINALIZE_FALLBACK);
+          await postJson(url, body, FINALIZE_FALLBACK);
         } else {
           const body = new URLSearchParams();
           if (expectedControlVersion !== undefined) body.set('expectedControlVersion', String(expectedControlVersion));
-          result = await postForm(url, body, FINALIZE_FALLBACK);
+          await postForm(url, body, FINALIZE_FALLBACK);
         }
-        window.location.assign(resolveFinalizeRedirect(ws, result));
+        window.location.assign(domainPath(sectionHref(ws, 'overview')));
       } catch (error) {
         triggerControlSync();
         finalizeLock.current = false;
@@ -1346,7 +1341,7 @@ export function SetWorkspacePage(): ReactElement {
       practicePid={practicePid}
       onNavigate={navigateProblem}
       column={column}
-      onFinalize={waitingForDrafts || controlReadOnly ? undefined : openFinalize}
+      onFinalize={waitingForDrafts || controlReadOnly ? undefined : ws.mode === 'client' ? requestVigilFinish : openFinalize}
     >
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -1452,6 +1447,21 @@ export function SetWorkspacePage(): ReactElement {
           onConfirm={confirmStart}
         />
       ) : null}
+      {ws.mode === 'client' && (
+        <VigilFinishDialog
+          page={isRecord(bootstrap.page.data) ? bootstrap.page.data.vigilPage : null}
+          uid={bootstrap.user.id}
+          domainId={bootstrap.domain.id}
+          tid={ws.tid}
+          round={clientRound(ws)}
+          edit={`${expectedControlVersion}:${paperSyncKey(controlSnapshot?.status)}:${ws.phase}`}
+          blocked={ws.phase === 'answering' && (waitingForDrafts || controlReadOnly)}
+          onContinue={() => {
+            objectiveAnswers.current?.discard();
+            window.location.assign(domainPath(sectionHref(ws, 'overview')));
+          }}
+        />
+      )}
       {finalizeOpen ? (
         <ConfirmDialog
           title={supplementMode ? '交回新增题？' : '交卷？'}

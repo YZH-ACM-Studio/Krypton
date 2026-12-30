@@ -33,3 +33,4 @@ export * from './teach-student-export';
 export * from './teacher-capabilities';
 export * from './types';
 export * from './vigil-runtime';
+export * from './vigil-settings';

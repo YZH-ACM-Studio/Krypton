@@ -29,6 +29,7 @@ export interface ContestVigilFields {
   cameraEnabled: boolean;
   screenshotJitterMs: number;
   vigilProcessWhitelist: string;
+  reviewProcessStarts?: boolean;
 }
 
 export interface ContestFormState {
@@ -223,6 +224,7 @@ const VIGIL_DEFAULTS: ContestVigilFields = {
   cameraEnabled: true,
   screenshotJitterMs: 30000,
   vigilProcessWhitelist: '',
+  reviewProcessStarts: false,
 };
 
 function invalid(path: string): TypeError {
@@ -469,6 +471,7 @@ function readVigil(tdoc: Record<string, unknown> | null): ContestVigilFields {
     cameraEnabled: readBoolean(tdoc, 'cameraEnabled', true),
     screenshotJitterMs: readCountDefault(tdoc.screenshotJitterMs, VIGIL_DEFAULTS.screenshotJitterMs, 'screenshotJitterMs'),
     vigilProcessWhitelist: readListText(tdoc.vigilProcessWhitelist, 'vigilProcessWhitelist'),
+    reviewProcessStarts: readBoolean(tdoc, 'reviewProcessStarts', false),
   };
 }
 
@@ -1091,6 +1094,7 @@ export function contestFormBody(state: ContestFormState, audienceOnly = false): 
   body.set('cameraEnabled', flag(vigil.cameraEnabled));
   body.set('screenshotJitterMs', String(vigil.screenshotJitterMs));
   body.set('vigilProcessWhitelist', vigil.vigilProcessWhitelist);
+  body.set('reviewProcessStarts', flag(vigil.reviewProcessStarts === true));
   body.set('participantScopeMode', state.participantScopeMode);
   body.set('participantSchoolIds', joinCsv(state.participantSchoolIds));
   body.set('participantGroupIds', joinCsv(state.participantGroupIds));

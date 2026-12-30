@@ -96,6 +96,26 @@ function stalePolicy(): never {
 type FrameSource = (target: VigilSitting, revision: number) => Promise<unknown>;
 type LegacySource = (domainId: string, tid: ObjectId, uid: number) => Promise<GateIntent | null>;
 
+/** Run alongside contest edits and policy writes inside the same contest boundary. */
+export async function assertVigilMediaChange(
+    db: Database, domainId: string, tid: ObjectId,
+    media: { vigilEnabled?: boolean; liveEnabled?: boolean; recordEnabled?: boolean },
+) {
+    if (media.vigilEnabled && media.recordEnabled && media.liveEnabled) return;
+    const policies = await db.collection<PolicyRow>('exam.readiness.policies').find({
+        domainId, tid, required: 'recording',
+    }, { projection: { eventId: 1, schoolId: 1 } }).toArray();
+    if (!policies.length) return;
+    const active = await db.collection<ExamEventDoc>('exam.events').findOne({
+        domainId, type: 'krypton', contestId: tid, lifecycle: { $in: ['draft', 'scheduled'] },
+        $or: policies.map((p) => ({ _id: p.eventId, schoolId: p.schoolId })),
+    }, { projection: { _id: 1 } });
+    if (active) {
+        throw new ValidationError('recordEnabled', null,
+            localizedErrorText`关联考试要求录像就绪。请先取消这项必过要求，再关闭监看或录像。`);
+    }
+}
+
 export class ReadinessRepository {
     constructor(private db: Database, private facts: FrameSource, private legacy: LegacySource) {}
 
@@ -129,8 +149,15 @@ export class ReadinessRepository {
             try {
                 await this.policies.insertOne({ _id: eventId, ...values });
             } catch (error) {
-                if (error instanceof MongoServerError && error.code === 11000) stalePolicy();
-                throw error;
+                if (!(error instanceof MongoServerError) || error.code !== 11000) throw error;
+                const old = await this.policies.findOne({ _id: eventId, domainId });
+                if (!old || (old.tid.equals(tid) && old.schoolId.equals(schoolId))) stalePolicy();
+                // Rebinding an event starts with an empty policy; old grants retain an earlier revision.
+                values.revision = old.revision + 1;
+                const replaced = await this.policies.updateOne({
+                    _id: eventId, domainId, tid: old.tid, schoolId: old.schoolId, revision: old.revision,
+                }, { $set: values });
+                if (!replaced.matchedCount) stalePolicy();
             }
         } else {
             const result = await this.policies.updateOne({ _id: eventId, domainId, tid, schoolId, revision: expectedRevision }, { $set: values });

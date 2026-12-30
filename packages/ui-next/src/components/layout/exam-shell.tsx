@@ -14,6 +14,7 @@
 import { isRecord } from '@hydrooj/common';
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { Bell, ClipboardList, Code2, ListOrdered, MessageSquare, Monitor, Moon, Printer, Sun, Swords, Trophy, type LucideIcon } from 'lucide-react';
+import { VigilFinishDialog } from '@/components/layout/vigil-finish';
 import { useBootstrap } from '@/lib/bootstrap';
 import { domainPath } from '@/lib/domain-path';
 import { fetchHydroResponse, formatHydroErrorResponse } from '@/lib/error-presenter';
@@ -683,11 +684,13 @@ function ExamSectionNav({
 /**
  * Home shell: just a top bar + content area. No sidebar.
  */
-export function ExamHomeShell({ children }: { children: ReactNode }) {
+export function ExamHomeShell({ children, tid = '' }: { children: ReactNode; tid?: string }) {
+  const { page, user, domain } = useBootstrap();
   return (
     <ToastProvider>
       <div className="flex h-dvh min-w-0 flex-col bg-bg text-fg">
         <ExamTopBar showSwitcher={false} />
+        <VigilFinishDialog page={isRecord(page.data) ? page.data.vigilPage : null} domainId={domain.id} uid={user.id} tid={tid} />
         <ScrollArea className="min-w-0 flex-1" viewportClassName="p-4 sm:p-6 xl:p-8">
           {children}
         </ScrollArea>
@@ -826,6 +829,7 @@ export function ExamContestShell({ children }: { children: ReactNode }) {
   return (
     <ToastProvider>
       <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-bg text-fg">
+        <VigilFinishDialog page={isRecord(data) ? data.vigilPage : null} domainId={bs.domain.id} uid={bs.user.id} tid={tid} />
         <ExamTopBar
           title={title}
           subtitle={subtitle}

@@ -594,65 +594,40 @@ describe('set workspace page', () => {
     });
   });
 
-  it('redirects to selector when finalize returns unboundToSelector=true and blocks external open redirects', async () => {
-    const user = userEvent.setup();
-    const wsRound = await openAt('?section=overview', {
-      kind: 'paper',
-      phase: 'answering',
-      mode: 'client',
-      codePolicy: 'highest',
+  it('keeps a confirmed client hand-in on the current overview, ignoring selector and external redirects', async () => {
+    const ws = workspace({
+      kind: 'paper', mode: 'client', phase: 'answering', codePolicy: 'highest', canFinalize: true, finalize: PAPER_FINALIZE,
       officialRound: { id: 'round-multi', roundNo: 1, startedAt: STARTED_AT, closedAt: null },
-      canFinalize: true,
-      finalize: PAPER_FINALIZE,
     });
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          rids: ['r1'],
-          count: 1,
-          closedVigilSession: false,
-          unboundToSelector: true,
-          redirect: '/d/lab2/exam-mode',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
-
+    restoreLocation();
+    restoreLocation = () => undefined;
+    const location = window.location;
+    history.replaceState({}, '', `/exam-mode/${TID}`);
+    const operationId = 'original.1';
+    const preview = { operationId, revision: 'f'.repeat(64), action: 'handIn', tid: TID, roundId: 'round-multi', mode: 'regular' };
+    const vigilPage = { sessionTag: 'e'.repeat(64), bindingEpoch: 3, trace: 'a'.repeat(16), page: 4, domainId: 'system',
+      uid: 7, tid: TID, stage: 'roundOpened' };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/visible')) return Response.json({ confirmed: true, trace: vigilPage.trace, page: 4 });
+      expect(String(input)).toBe('/api/exam-mode/finish');
+      return String(init?.body).includes('"preview"') ? Response.json({ preview })
+        : Response.json({ result: { operationId, state: 'accepted', next: 'overview' },
+          unboundToSelector: true, redirect: 'https://external.invalid/not-current' });
+    });
     try {
-      await user.click(await screen.findByRole('button', { name: '交卷' }));
-      const dialog1 = await screen.findByRole('dialog');
-      fireEvent.click(within(dialog1).getByRole('button', { name: '交卷' }));
-      await waitFor(() => {
-        expect(locationAssign()).toHaveBeenCalledWith('/d/lab2/exam-mode');
-      });
-      expect(locationAssign()).not.toHaveBeenCalledWith(sectionHref(wsRound, 'overview'));
+      show(SetWorkspacePage, { ...pageData(ws), vigilPage }, '?section=overview');
+      fireEvent.click(await screen.findByRole('button', { name: '交卷' }));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(await within(dialog).findByRole('button', { name: '确认交卷' }));
+      await waitFor(() => expect(locationAssign()).toHaveBeenCalledWith(sectionHref(ws, 'overview')));
+      expect(transport.postForm).not.toHaveBeenCalled();
+      expect(fetchSpy.mock.calls.filter(([path]) => String(path).endsWith('/finish'))).toHaveLength(2);
     } finally {
       fetchSpy.mockRestore();
+      restoreLocation();
+      restoreLocation = () => undefined;
+      history.replaceState({}, '', location.origin);
     }
-
-    // Anti-case: untrusted external redirect URL must fall back safely to /exam-mode
-    cleanup();
-    await openAt('?section=overview', {
-      kind: 'paper',
-      phase: 'answering',
-      mode: 'client',
-      canFinalize: true,
-      finalize: PAPER_FINALIZE,
-    });
-    transport.postForm.mockResolvedValueOnce({
-      rids: [],
-      count: 0,
-      closedVigilSession: false,
-      unboundToSelector: true,
-      redirect: 'https://evil.example/steal',
-    });
-
-    await user.click(await screen.findByRole('button', { name: '交卷' }));
-    const dialog2 = await screen.findByRole('dialog');
-    fireEvent.click(within(dialog2).getByRole('button', { name: '交卷' }));
-    await waitFor(() => {
-      expect(locationAssign()).toHaveBeenCalledWith('/exam-mode');
-    });
   });
 
   it('does not leave the page when finalize fails', async () => {

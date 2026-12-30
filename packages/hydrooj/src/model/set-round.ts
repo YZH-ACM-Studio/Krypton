@@ -61,6 +61,7 @@ export interface MidExamAppendBatchDoc {
 }
 
 export interface RoundDoc extends ScoredSetRound {
+    finishOperationId?: string;
     domainId: string;
     tid: ObjectId;
     participantKey: string;
@@ -923,6 +924,7 @@ export async function handInRound(
         closeReason?: Extract<RoundCloseReason, 'timeout' | 'student_hand_in' | 'admin_force_hand_in'>;
         expectedControlVersion?: number;
         bypassControlChecks?: boolean;
+        finishOperationId?: string;
     } = {},
 ): Promise<void> {
     return withSetParticipantBoundary(round.domainId, round.tid, round.participantKey, async () => {
@@ -930,6 +932,7 @@ export async function handInRound(
         if (!current) deny('set_round_closed');
         const deadline = roundEffectiveEnd(settings, finalEnd, current);
         const requestedReason = options.closeReason ?? 'student_hand_in';
+        const proof = options.finishOperationId ? { finishOperationId: options.finishOperationId } : {};
         if (current.state === 'closed') {
             if (!Array.isArray(current.supplementPids) || current.supplementPids.length === 0) return;
             const currentReason = resolveRoundCloseReason(current.closeReason);
@@ -973,7 +976,7 @@ export async function handInRound(
             await finishPending(current);
             const updated = await rounds.updateOne(
                 { _id: current._id, state: 'closed' },
-                { $unset: { supplementPids: '' }, $set: { statusDirty: true, scoreDirty: true } },
+                { $unset: { supplementPids: '' }, $set: { statusDirty: true, scoreDirty: true, ...proof } },
             );
             if (updated.matchedCount !== 1) deny('set_round_conflict');
             logger.info('problem set supplement closed domain=%s tid=%s round=%s',
@@ -1011,6 +1014,7 @@ export async function handInRound(
                     state: 'closed',
                     closedAt,
                     closeReason: effectiveCloseReason,
+                    ...proof,
                     statusDirty: true,
                     ...(latchedFeedback ? { feedbackOpenedFacts: latchedFeedback } : {}),
                 },

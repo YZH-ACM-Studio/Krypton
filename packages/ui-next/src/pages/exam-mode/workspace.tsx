@@ -25,6 +25,7 @@ import { DateTime } from '@/components/ui/datetime';
 import { StatusDot } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Panel } from '@/components/ui/panel';
+import { useVigilPage } from '@/lib/vigil-page';
 import { useBootstrap } from '@/lib/bootstrap';
 import { getContestProblemStatus } from '@/lib/contest-exam-display';
 import { domainPath } from '@/lib/domain-path';
@@ -405,8 +406,12 @@ export function ContestWorkspaceContent() {
 }
 
 export function ContestWorkspacePage() {
+  const { page, domain, user } = useBootstrap();
+  const { tdoc } = page.data as WorkspaceData;
+  const tid = String(tdoc._id || tdoc.docId);
+  useVigilPage(page.data, domain.id, user.id, tid);
   return (
-    <ExamHomeShell>
+    <ExamHomeShell tid={tid}>
       <ContestWorkspaceContent />
     </ExamHomeShell>
   );

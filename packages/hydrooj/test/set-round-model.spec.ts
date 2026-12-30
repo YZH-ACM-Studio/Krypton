@@ -900,3 +900,25 @@ it('rechecks required device and recording facts before issuing a configured ind
     assert.equal(coll('contest.rounds').docs.length, 1);
     assert.equal(coll('contest.rounds').docs[0].startedAt.getTime(), first.startedAt.getTime());
 });
+
+it('persists the confirming operation with the closure and replaces it only on a real supplement hand-in', async () => {
+    const opened = round(1, 'open');
+    const now = new Date(Date.now() + 1000);
+    const until = new Date(+now + 180000);
+    opened.startedAt = now;
+    const raw = coll('contest.rounds').docs[0];
+    const finish = (operationId: string) => model.handInRound(opened, config.settings, now, until, {
+        closeReason: 'student_hand_in', finishOperationId: operationId,
+    });
+    await finish('op-confirm');
+    assert.equal(raw.finishOperationId, 'op-confirm');
+    assert.equal(raw.state, 'closed');
+    const stamp = raw.closedAt;
+    await finish('op-later');
+    assert.equal(raw.finishOperationId, 'op-confirm');
+    raw.supplementPids = [98];
+    await finish('op-supplement');
+    assert.equal(raw.finishOperationId, 'op-supplement');
+    assert.equal(raw.closedAt, stamp);
+    assert.equal(raw.supplementPids, undefined);
+});

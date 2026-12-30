@@ -585,6 +585,20 @@ describe('workspace overview', () => {
     expect(document.querySelectorAll('[data-slot="button"][data-variant="primary"]')).toHaveLength(1);
   });
 
+  it('offers a separate login exit alongside a client retake', async () => {
+    const user = await renderOverview({ ...submittedPaper(true), mode: 'client', officialRound: null });
+    const finish = vi.fn();
+    document.addEventListener('vigil:finish-request', finish);
+    try {
+      expect(controlByName('再考一次')).toHaveAttribute('data-variant', 'primary');
+      await user.click(controlByName('退出客户端'));
+      expect(finish).toHaveBeenCalledOnce();
+      expect(screen.queryByRole('dialog')).toBeNull();
+    } finally {
+      document.removeEventListener('vigil:finish-request', finish);
+    }
+  });
+
   it('keeps retake primary when both retake and practice are present on an ended paper', async () => {
     const href = '/sets/example/practice';
     await renderOverview(workspace({

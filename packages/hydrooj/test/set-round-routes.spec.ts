@@ -244,6 +244,12 @@ describe('registered formal-round route boundaries', () => {
         await handler('set_round_start_paper').post();
         expect(calls).to.deep.equal(['open', 'attend', 'status']);
     });
+    it('requires an explicit confirmed operation for a Vigil hand-in', async () => {
+        const endpoint = handler('set_round_hand_in_paper', { roundId: round._id.toHexString() });
+        endpoint.session.examSessionId = 'vigil.3';
+        await denied(() => endpoint.post());
+    });
+
     it('rejects a stale tab hand-in and does not return hidden scores on success', async () => {
         await denied(() => handler('set_round_hand_in_paper', { roundId: new ObjectId().toHexString() }).post());
         const handInArgs: unknown[] = [];

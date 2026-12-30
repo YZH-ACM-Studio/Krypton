@@ -67,6 +67,7 @@ const VIGIL_FIELDS = [
   'cameraEnabled',
   'screenshotJitterMs',
   'vigilProcessWhitelist',
+  'reviewProcessStarts',
 ] as const;
 
 const TEAM_BATCH_FIELDS = ['plannedTeamBatchId'] as const;
@@ -77,7 +78,7 @@ const VIGIL_FLAGS = [
   'vigilEnabled',
   'lockdownMode',
   'networkLockdownMode',
-  'pauseOnDisconnect',
+  'reviewProcessStarts',
   'liveEnabled',
   'recordEnabled',
   'cameraEnabled',
@@ -136,6 +137,7 @@ const VIGIL_WHEN_DISABLED: ContestVigilFields = {
   cameraEnabled: false,
   screenshotJitterMs: 30000,
   vigilProcessWhitelist: '',
+  reviewProcessStarts: false,
 };
 
 const sectionDirtyCounts = new Map<string, number>();
@@ -421,8 +423,8 @@ function vigilFromForm(form: FormData, participationMode: ContestFormState['part
     networkWhitelistHosts: readText(form, 'networkWhitelistHosts', '附加域名'),
     networkWhitelistIps: readText(form, 'networkWhitelistIps', '附加 IP'),
     networkWhitelistPorts: readText(form, 'networkWhitelistPorts', '附加端口'),
-    pauseOnDisconnect: readFlag(form, 'pauseOnDisconnect'),
-    screenshotIntervalMs: readCount(form, 'screenshotIntervalMs', 1000, '截图间隔'),
+    pauseOnDisconnect: false,
+    screenshotIntervalMs: readCount(form, 'screenshotIntervalMs', 5000, '截图间隔'),
     clientLoginBlockBeforeMinutes: readCount(form, 'clientLoginBlockBeforeMinutes', 0, '封锁开始'),
     clientLoginBlockAfterMinutes: readCount(form, 'clientLoginBlockAfterMinutes', 0, '考后封锁与缓冲'),
     liveEnabled: readFlag(form, 'liveEnabled'),
@@ -430,6 +432,7 @@ function vigilFromForm(form: FormData, participationMode: ContestFormState['part
     cameraEnabled: readFlag(form, 'cameraEnabled'),
     screenshotJitterMs: readCount(form, 'screenshotJitterMs', 0, '截图抖动'),
     vigilProcessWhitelist: readText(form, 'vigilProcessWhitelist', '进程白名单'),
+    reviewProcessStarts: readFlag(form, 'reviewProcessStarts'),
   }, participationMode);
 }
 
@@ -693,14 +696,12 @@ function VigilEntryForm({
           >
             启用客户端锁屏 / 热键拦截
           </FlagSwitch>
-          <FlagSwitch name="pauseOnDisconnect" checked={vigil.pauseOnDisconnect} onCheckedChange={(checked) => update({ pauseOnDisconnect: checked })}>
-            断线时暂停
-          </FlagSwitch>
+          <p className="text-xs text-fg-subtle">连续 15 秒无法向 OJ 确认作答状态时进入只读，保留本地编辑并继续计时。重连后按最新状态恢复。仅视频中断不影响作答。</p>
         </div>
         <div className="space-y-3 rounded-md bg-surface-sunken p-4">
           <h3 className="text-sm font-medium">实时媒体</h3>
           <p className="text-xs text-fg-subtle">
-            推流到 SRS 媒体服务器；老师在反作弊详情页可看实时画面。<strong>失败不影响考试</strong>。
+            在监考台查看实时画面。若将录像就绪设为必过，学生须等候考录像正常写入后才能开卷。
           </p>
           <div className="flex flex-wrap gap-4">
             <FlagSwitch name="liveEnabled" checked={vigil.liveEnabled} onCheckedChange={(checked) => update({ liveEnabled: checked })}>
@@ -721,11 +722,16 @@ function VigilEntryForm({
               id="screenshotIntervalMs"
               type="number"
               name="screenshotIntervalMs"
-              min={1000}
+              min={5000}
+              max={600000}
               step={1000}
               value={counts.screenshotIntervalMs}
               onChange={(event) => setCounts((current) => ({ ...current, screenshotIntervalMs: event.target.value }))}
             />
+            {Number(counts.screenshotIntervalMs) < 5000 || Number(counts.screenshotIntervalMs) > 600000
+              || Number(counts.screenshotIntervalMs) % 1000 ? (
+                <p className="text-xs text-fg-subtle">当前间隔为 {counts.screenshotIntervalMs} 毫秒。请改为 5000 至 600000 毫秒之间的整秒值。</p>
+              ) : null}
           </div>
           <div className="min-w-0 space-y-1.5">
             <label className="text-sm font-medium" htmlFor="screenshotJitterMs">截图抖动 (ms)</label>
@@ -778,6 +784,13 @@ function VigilEntryForm({
           )}
         </div>
         <div className="space-y-1.5">
+          <FlagSwitch
+            name="reviewProcessStarts"
+            checked={vigil.reviewProcessStarts === true}
+            onCheckedChange={(checked) => update({ reviewProcessStarts: checked })}
+          >
+            名单外启动待核
+          </FlagSwitch>
           <label className="text-sm font-medium" htmlFor="vigilProcessWhitelist">进程白名单（每行一个，加在服务器全局默认之上）</label>
           <Textarea
             id="vigilProcessWhitelist"
@@ -789,7 +802,7 @@ function VigilEntryForm({
             placeholder={'Code.exe\npython.exe\nmsedge.exe'}
           />
           <p className="text-2xs text-fg-subtle">
-            不在白名单的进程启动会触发 <code>process_started_unauthorized</code> 事件
+            开启后，名单外启动的程序按首次、末次和次数合并记录为待核，默认不截图。命中禁用规则时单独告警并首次截图。
           </p>
         </div>
         <div className="space-y-4 rounded-md bg-surface-sunken p-4">

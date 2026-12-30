@@ -244,6 +244,8 @@ export interface TeachCapabilities {
   canRejudgeRecords?: boolean;
   canOperateRuntime?: boolean;
   canManageExamAnswers?: boolean;
+  canAdjustClientPerformance?: boolean;
+  canApproveOpenException?: boolean;
   canEditContent?: boolean;
   canManageCollaborators?: boolean;
   canTransferOwner?: boolean;
@@ -270,6 +272,8 @@ export interface EffectiveTeachCapabilities {
   canRejudgeRecords: boolean;
   canOperateRuntime: boolean;
   canManageExamAnswers: boolean;
+  canAdjustClientPerformance: boolean;
+  canApproveOpenException: boolean;
   canEditContent: boolean;
   canManageCollaborators: boolean;
   canTransferOwner: boolean;
@@ -300,6 +304,8 @@ export function effectiveTeachCapabilities(capabilities: TeachCapabilities | und
     canRejudgeRecords: capabilities?.canRejudgeRecords ?? true,
     canOperateRuntime: capabilities?.canOperateRuntime ?? true,
     canManageExamAnswers: capabilities?.canManageExamAnswers === true,
+    canAdjustClientPerformance: capabilities?.canAdjustClientPerformance === true,
+    canApproveOpenException: capabilities?.canApproveOpenException === true,
     canEditContent: capabilities?.canEditContent ?? true,
     canManageCollaborators: capabilities?.canManageCollaborators ?? true,
     canTransferOwner: capabilities?.canTransferOwner ?? false,
@@ -1113,6 +1119,8 @@ function readCapabilities(record: JsonRecord, key: string, parent: string): Teac
     'canRejudgeRecords',
     'canOperateRuntime',
     'canManageExamAnswers',
+    'canAdjustClientPerformance',
+    'canApproveOpenException',
     'canEditContent',
     'canManageCollaborators',
     'canTransferOwner',

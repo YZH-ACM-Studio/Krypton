@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useVigilPage } from '../../src/lib/vigil-page';
+import { useVigilPage, visibleTarget } from '../../src/lib/vigil-page';
 import { EntryForm, VigilEntryPage } from '../../src/pages/exam-mode/entry';
 
 const nonce = 'b'.repeat(32);
@@ -116,4 +116,15 @@ it('shows every upcoming exam with its entry time when no room is open yet', asy
   await screen.findByText('模拟考');
   expect(screen.getByText('程序设计')).toBeDefined();
   expect(screen.getAllByRole('listitem')).toHaveLength(2);
+});
+
+it('keeps content and finish markers scoped to the bound exam across section navigation', () => {
+  const base = `/d/lab/exam-mode/${target.tid}`;
+  for (const path of ['discussion', 'discussion/create', 'print', 'problem/324', 'record/ab7', 'ranking/live']) {
+    expect(visibleTarget(target, 'lab', 42, target.tid, `${base}/${path}`)).toBe(true);
+  }
+  for (const path of [`${base}/../admin`, `${base}//print`, `${base}/%2fprint`, `${base}a/print`,
+    `/d/other/exam-mode/${target.tid}/print`, `/paper/${target.tid}/draft`, '/record/xyz']) {
+    expect(visibleTarget(target, 'lab', 42, target.tid, path)).toBe(false);
+  }
 });

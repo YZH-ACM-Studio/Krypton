@@ -11,6 +11,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Progress, StatusDot } from '@/components/ui/display';
 import { Input } from '@/components/ui/input';
 import { DescriptionList, Panel } from '@/components/ui/panel';
+import { domainPath } from '@/lib/domain-path';
 import { requestVigilFinish } from '@/components/layout/vigil-finish';
 import { useBootstrap } from '@/lib/bootstrap';
 import { cn } from '@/lib/cn';
@@ -239,7 +240,7 @@ function teamProblemHref(ws: SetWorkspace): string | null {
   if (!template) return null;
   const pid = ws.groups[0]?.items[0]?.pid;
   if (pid === undefined) throw new TypeError('team problem link is missing a problem');
-  return template.replace('__PID__', String(pid));
+  return domainPath(template.replace('__PID__', String(pid)));
 }
 
 function errorText(error: unknown): string {
@@ -1215,7 +1216,7 @@ export function WorkspaceOverview({
     <div className="min-h-0 flex-1 overflow-y-auto bg-surface-sunken">
       <div className="mx-auto grid w-full max-w-5xl gap-4 p-4">
         <ActionCard ws={ws} clock={clock} expectedControlVersion={expectedControlVersion} onControlRejected={onControlRejected} />
-        {ws.urls.discussion ? <div><Button asChild variant="secondary"><a href={ws.urls.discussion}>进入讨论区</a></Button></div> : null}
+        {ws.urls.discussion ? <div><Button asChild variant="secondary"><a href={domainPath(ws.urls.discussion)}>进入讨论区</a></Button></div> : null}
         <OverviewBody ws={ws} clock={clock} controlObscured={controlObscured} />
       </div>
     </div>

@@ -67,6 +67,19 @@ export function pendingVigilPage(identity: Identity, workspace: unknown, row: un
     return { ...view };
 }
 
+/** Only an authorized exam template may replace the active document.
+ * A print or discussion view alone never establishes that a round has opened. */
+export function pendingVigilSection(identity: Identity, section: unknown, row: unknown, started = Date.now()) {
+    if (!isRecord(section) || section.enabled !== true || section.previewMode !== false
+        || typeof section.contentTemplate !== 'string' || !section.contentTemplate) return null;
+    const control = isRecord(section.examControl) && section.examControl.tid === section.tid
+        ? section.examControl : null;
+    return pendingVigilPage(identity, {
+        mode: 'client', tid: section.tid, locked: null, examControl: control,
+        window: { startAt: control?.roundState === 'open' && control.obscurePaper === false ? control.startedAt : null },
+    }, row, started);
+}
+
 export function resolveVigilPage(raw: unknown, identity: Identity, row: unknown) {
     const target = clientPageBinding(identity, row);
     if (!target || !isRecord(raw)) return null;

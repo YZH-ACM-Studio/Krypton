@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { it } from 'node:test';
 import { ObjectId } from 'mongodb';
-import { pendingVigilPage, resolveVigilPage } from '../src/lib/vigil-page';
+import { pendingVigilPage, pendingVigilSection, resolveVigilPage } from '../src/lib/vigil-page';
 
 const tid = new ObjectId();
 const row = {
@@ -45,4 +45,21 @@ it('a selector cannot signal a directed waiting room and previews never report',
     assert.equal(pendingVigilPage(identity, { ...workspace, mode: 'preview' }, row), null);
     assert.equal(pendingVigilPage(identity, { ...workspace, tid: String(new ObjectId()) }, row), null);
     assert.equal(pendingVigilPage(identity, { ...workspace, locked: { reason: 'client_only' } }, row), null);
+});
+
+it('issues a new proof for a rendered bound exam section without opening a round', () => {
+    const mode = { tid: String(tid), enabled: true, contentTemplate: 'contest_print.html', previewMode: false };
+    const before = pendingVigilPage(identity, workspace, row);
+    const print = pendingVigilSection(identity, mode, row);
+    assert.ok(print && before && print.page > before.page);
+    assert.equal(print.stage, 'waitingVisible');
+    assert.equal(resolveVigilPage(before, identity, row), null);
+    assert.ok(resolveVigilPage(print, identity, row));
+    const opened = pendingVigilSection(identity, { ...mode, examControl: {
+        tid: String(tid), roundState: 'open', obscurePaper: false, startedAt: new Date().toISOString(),
+    } }, row);
+    assert.equal(opened?.stage, 'roundOpened');
+    assert.equal(pendingVigilSection(identity, { ...mode, tid: 'other' }, row), null);
+    assert.equal(pendingVigilSection(identity, { ...mode, previewMode: true }, row), null);
+    assert.equal(pendingVigilSection(identity, mode, { ...row, active: false }), null);
 });

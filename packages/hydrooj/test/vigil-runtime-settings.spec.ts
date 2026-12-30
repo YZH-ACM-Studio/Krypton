@@ -4,7 +4,7 @@ import { MongoClient, ObjectId } from 'mongodb';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { parseVigilTask, resolveVigilLayers, validateVigilLayer, type VigilLayer } from '@hydrooj/common';
 import { ReadinessRepository, assertVigilMediaChange } from '../src/model/exam-readiness-store';
-import { RuntimeRepository, type RuntimeSnapshot, type RuntimeCall } from '../src/model/vigil-runtime-settings';
+import { preflightSources, preflightSteps, RuntimeRepository, type RuntimeSnapshot, type RuntimeCall } from '../src/model/vigil-runtime-settings';
 
 it('keeps each layer sparse, restores inherited values and shows the original 1s interval', () => {
     const layers: VigilLayer[] = [
@@ -221,4 +221,14 @@ it('blocks disabling required recordings, permits archives and rebinds policy af
         await client.close();
         await mongo.stop();
     }
+});
+
+it('versions only the self-check whose input changed', () => {
+    const steps = preflightSteps();
+    const same = preflightSources(steps);
+    const changed = preflightSources(steps.map((s) => s.item === 'cameraFrame' ? { ...s, timeoutMs: 8000 } : s));
+    assert.notEqual(same.cameraFrame, changed.cameraFrame);
+    assert.equal(same.build, changed.build);
+    assert.equal(same.microphone, changed.microphone);
+    assert.ok(Object.values(same).every((v) => Number.isSafeInteger(v) && v > 0));
 });

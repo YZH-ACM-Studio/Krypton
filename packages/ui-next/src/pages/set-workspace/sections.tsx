@@ -1,3 +1,4 @@
+import { domainPath } from '@/lib/domain-path';
 import { practiceScoreText } from '@/lib/scoreboard-practice';
 import { isAcmWorkspace } from '@/pages/set-workspace/model';
 import { isRecord, homeworkKindRevealsVerdict } from '@hydrooj/common';
@@ -147,7 +148,7 @@ function problemText(ws: SetWorkspace, pid: number): { label: string; title: str
 
 function detailHref(template: string, id: string): string {
   if (!template.includes('__RID__')) throw new TypeError('记录详情地址缺少 __RID__');
-  return template.replace('__RID__', id);
+  return domainPath(template.replace('__RID__', id));
 }
 
 function plainPiece(value: string | number): string {
@@ -1231,7 +1232,7 @@ export function PrintSection({ ws }: { ws: SetWorkspace }) {
           <p className="text-sm text-fg">打印件由监考老师送到座位。</p>
           {ws.urls.print ? (
             <Button asChild variant="secondary" size="sm">
-              <a href={ws.urls.print}>打开打印</a>
+              <a href={domainPath(ws.urls.print)}>打开打印</a>
             </Button>
           ) : null}
         </div>

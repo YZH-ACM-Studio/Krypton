@@ -1,0 +1,226 @@
+[
+  {
+    "accessToken": "example-only",
+    "bindingEpoch": 3,
+    "cameraEnabled": true,
+    "contestTitle": "Contest",
+    "domainId": "system",
+    "liveEnabled": true,
+    "lockdownMode": false,
+    "networkLockdownFailurePolicy": "off",
+    "networkLockdownMode": false,
+    "networkPolicy": {
+      "enabled": false,
+      "failurePolicy": "off",
+      "hosts": [
+        "oj.example.test"
+      ],
+      "ips": [
+        "127.0.0.0/8",
+        "::1"
+      ],
+      "leaseTtlMs": 45000,
+      "ports": [
+        53,
+        67,
+        68,
+        80,
+        443,
+        1935,
+        8765
+      ],
+      "renewEveryMs": 15000,
+      "reportOnly": false
+    },
+    "ojContestId": "66b700000000000000000005",
+    "ojUserId": 42,
+    "pauseOnDisconnect": false,
+    "processWhitelist": [],
+    "recordEnabled": false,
+    "reviewProcessStarts": false,
+    "rtmpHost": "media.example.test",
+    "rtmpPort": 1935,
+    "screenshotIntervalMs": 60000,
+    "screenshotJitterMs": 30000,
+    "sessionId": "ses_prelogin_test",
+    "webviewUrl": "https://oj.example.test/vigil-launch"
+  },
+  {
+    "accessToken": "example-only",
+    "bindingEpoch": 3,
+    "cameraEnabled": true,
+    "contestTitle": "Contest",
+    "domainId": "system",
+    "liveEnabled": true,
+    "lockdownMode": false,
+    "networkLockdownFailurePolicy": "off",
+    "networkLockdownMode": false,
+    "networkPolicy": {
+      "enabled": false,
+      "failurePolicy": "off",
+      "hosts": [
+        "oj.example.test"
+      ],
+      "ips": [
+        "127.0.0.0/8",
+        "::1"
+      ],
+      "leaseTtlMs": 45000,
+      "ports": [
+        53,
+        67,
+        68,
+        80,
+        443,
+        1935,
+        8765
+      ],
+      "renewEveryMs": 15000,
+      "reportOnly": false
+    },
+    "ojContestId": "66b700000000000000000005",
+    "ojUserId": 42,
+    "pauseOnDisconnect": false,
+    "processWhitelist": [],
+    "recordEnabled": false,
+    "reviewProcessStarts": false,
+    "rtmpHost": "media.example.test",
+    "rtmpPort": 1935,
+    "screenshotIntervalMs": 60000,
+    "screenshotJitterMs": 30000,
+    "sessionId": "ses_prelogin_test",
+    "teamPolicy": {
+      "capabilities": {
+        "canBrowseProblems": true,
+        "canEditCode": true,
+        "canMinimize": true,
+        "canRun": true,
+        "canSubmit": true,
+        "canUseVirtualPrint": true,
+        "canViewTeamRecords": true
+      },
+      "eligible": true,
+      "minClientProtocolVersion": 2,
+      "participationMode": "team",
+      "protocolVersion": 2,
+      "role": "captain",
+      "teamId": "team_alpha_01",
+      "teamRevision": 7
+    },
+    "webviewUrl": "https://oj.example.test/vigil-launch"
+  },
+  {
+    "accessToken": "example-only",
+    "bindingEpoch": 3,
+    "cameraEnabled": true,
+    "contestTitle": "Contest",
+    "domainId": "system",
+    "liveEnabled": true,
+    "lockdownMode": false,
+    "networkLockdownFailurePolicy": "off",
+    "networkLockdownMode": false,
+    "networkPolicy": {
+      "enabled": false,
+      "failurePolicy": "off",
+      "hosts": [
+        "oj.example.test"
+      ],
+      "ips": [
+        "127.0.0.0/8",
+        "::1"
+      ],
+      "leaseTtlMs": 45000,
+      "ports": [
+        53,
+        67,
+        68,
+        80,
+        443,
+        1935,
+        8765
+      ],
+      "renewEveryMs": 15000,
+      "reportOnly": false
+    },
+    "ojContestId": "66b700000000000000000005",
+    "ojUserId": 42,
+    "pauseOnDisconnect": false,
+    "processWhitelist": [
+      "sample.exe"
+    ],
+    "recordEnabled": false,
+    "reviewProcessStarts": true,
+    "rtmpHost": "media.example.test",
+    "rtmpPort": 1935,
+    "screenshotIntervalMs": 60000,
+    "screenshotJitterMs": 30000,
+    "sessionId": "ses_prelogin_test",
+    "webviewUrl": "https://oj.example.test/vigil-launch"
+  },
+  {
+    "accessToken": "example-only",
+    "bindingEpoch": 3,
+    "cameraEnabled": true,
+    "contestTitle": "Contest",
+    "domainId": "system",
+    "liveEnabled": true,
+    "lockdownMode": false,
+    "networkLockdownFailurePolicy": "off",
+    "networkLockdownMode": false,
+    "networkPolicy": {
+      "enabled": false,
+      "failurePolicy": "off",
+      "hosts": [
+        "oj.example.test"
+      ],
+      "ips": [
+        "127.0.0.0/8",
+        "::1"
+      ],
+      "leaseTtlMs": 45000,
+      "ports": [
+        53,
+        67,
+        68,
+        80,
+        443,
+        1935,
+        8765
+      ],
+      "renewEveryMs": 15000,
+      "reportOnly": false
+    },
+    "ojContestId": "66b700000000000000000005",
+    "ojUserId": 42,
+    "pauseOnDisconnect": false,
+    "processWhitelist": [
+      "sample.exe"
+    ],
+    "recordEnabled": false,
+    "reviewProcessStarts": true,
+    "rtmpHost": "media.example.test",
+    "rtmpPort": 1935,
+    "screenshotIntervalMs": 60000,
+    "screenshotJitterMs": 30000,
+    "sessionId": "ses_prelogin_test",
+    "teamPolicy": {
+      "capabilities": {
+        "canBrowseProblems": true,
+        "canEditCode": true,
+        "canMinimize": true,
+        "canRun": true,
+        "canSubmit": true,
+        "canUseVirtualPrint": true,
+        "canViewTeamRecords": true
+      },
+      "eligible": true,
+      "minClientProtocolVersion": 2,
+      "participationMode": "team",
+      "protocolVersion": 2,
+      "role": "captain",
+      "teamId": "team_alpha_01",
+      "teamRevision": 7
+    },
+    "webviewUrl": "https://oj.example.test/vigil-launch"
+  }
+]

@@ -10,6 +10,7 @@ import { FormField } from '@/components/ui/form';
 import { Panel } from '@/components/ui/panel';
 import { SimpleSelect } from '@/components/ui/select';
 import { useBootstrap } from '@/lib/bootstrap';
+import { useVigilPage } from '@/lib/vigil-page';
 import {
   controlBannerInfo,
   ExamControlContext,
@@ -76,6 +77,7 @@ interface ClarificationDocument {
 interface ExamContestPageData {
   canSubmitClarification?: boolean;
   examMode?: {
+    tid?: string;
     contentTemplate?: string;
     examControl?: unknown;
   };
@@ -327,10 +329,17 @@ function renderExamContestContent(template: string) {
   }
 }
 
+function VisibleExamContent({ tid }: { tid: string }) {
+  const bs = useBootstrap();
+  useVigilPage(tid ? bs.page.data : null, bs.domain.id, bs.user.id, tid);
+  return null;
+}
+
 export function ExamContestPage() {
   const bs = useBootstrap();
   const data = readPageData(bs.page.data);
   const template = String(data.examMode?.contentTemplate || 'contest_workspace.html');
+  const marker = <VisibleExamContent tid={data.examMode?.tid || ''} />;
   const initialControl = useMemo(
     () => (data.previewMode === true ? null : parseInitialExamControl(data.examMode?.examControl)),
     [data.examMode?.examControl, data.previewMode],
@@ -382,10 +391,11 @@ export function ExamContestPage() {
         <LiveExamControlCountdown snapshot={snapshot} clock={anchoredClock} />
       ) : null}
       {obscureSubpage ? (
-        <ExamControlObscuredPanel snapshot={snapshot} />
+        <><ExamControlObscuredPanel snapshot={snapshot} />{marker}</>
       ) : (
         <Suspense key={template} fallback={<div className="min-h-48" aria-busy="true" />}>
           {renderExamContestContent(template)}
+          {marker}
         </Suspense>
       )}
     </div>

@@ -95,7 +95,7 @@ import { setWorkspaceResponse } from '../lib/set-workspace-response';
 import { projectAndAbsolutizeStudentPdict } from '../lib/workspace-files';
 import { buildExamModeRecordCodePayload } from '../lib/exam-mode-record';
 import { logExamWorkspace, readExamLoad } from '../lib/exam-load';
-import { pendingVigilPage, resolveVigilPage } from '../lib/vigil-page';
+import { pendingVigilPage, pendingVigilSection, resolveVigilPage } from '../lib/vigil-page';
 import {
     asExamPaperDate,
     canRetakeExamPaper,
@@ -1974,6 +1974,7 @@ async function decorateExamMode(
         ? []
         : await loadExamSwitchContests(handler, String(tdoc?.domainId || handler.domain?._id || ''), String(ctx.tid || ''), view);
     handler.response.body.examMode = ctx;
+    if (section !== 'overview') await describeClientPage(handler);
 }
 
 async function loadExamSwitchContests(handler: Handler, domainId: string, currentTid: string, view?: ExamModeView) {
@@ -2222,10 +2223,13 @@ function pageIdentity(handler: Handler, sid: string) {
 
 async function describeClientPage(handler: Handler) {
     const workspace = handler.response.body?.workspace;
+    const section = handler.response.body?.examMode;
     if (handler.request.method !== 'get' || handler.request.json || handler.response.redirect
-        || workspace?.mode !== 'client' || !handler.session?.examSessionId) return;
+        || (workspace ? workspace.mode !== 'client' : !section?.enabled) || !handler.session?.examSessionId) return;
     const { session, sid } = await loadActiveClientSessionForHandler(handler, handler.domain._id);
-    const view = pendingVigilPage(pageIdentity(handler, sid), workspace, session, handler.args.__start);
+    const identity = pageIdentity(handler, sid);
+    const view = workspace ? pendingVigilPage(identity, workspace, session, handler.args.__start)
+        : pendingVigilSection(identity, section, session, handler.args.__start);
     if (view) handler.response.body.vigilPage = view;
 }
 

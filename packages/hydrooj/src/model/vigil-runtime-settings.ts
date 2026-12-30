@@ -234,6 +234,14 @@ export function preflightSteps() {
     ]);
 }
 
+// The activity revision guards dispatch. Measurement reuse follows each check's
+// inputs, plus the live build, boot and hardware counters evaluated by Vigil.
+export function preflightSources(steps: ReturnType<typeof preflightSteps>) {
+    return Object.fromEntries(VIGIL_CHECKS.filter((item) => item !== 'recording').map((item) => [
+        item, Number.parseInt(digest(steps.filter((step) => step.item === item)).slice(0, 12), 16) + 1,
+    ]));
+}
+
 function planRequest(op: Operation, layers: VigilLayer[]) {
     const platform = layers.find((l) => l.scope === 'platform');
     return {
@@ -361,10 +369,10 @@ export class RuntimeRepository {
             if (!this.savePolicy) throw new Error('missing_readiness_writer');
             op.policyRev = (await this.savePolicy(s, actor, [])).revision;
         }
+        const steps = preflightSteps();
         const message = {
             ...orderScope(op), actorUid: actor, reason: op.reason, policyRev: op.policyRev, expiresAt: op.expiresAt.toISOString(),
-            targets: op.seats.map(taskTarget), steps: preflightSteps(), force: !!machine,
-            sourceVersions: Object.fromEntries(VIGIL_CHECKS.filter((k) => k !== 'recording').map((k) => [k, s.eventRev])),
+            targets: op.seats.map(taskTarget), steps, force: !!machine, sourceVersions: preflightSources(steps),
         };
         op.requestJson = JSON.stringify(message);
         await this.operations.insertOne(op);

@@ -6,7 +6,7 @@ import type { SendCommandInput, SendCommandOutcome } from '../src/hooks/use-proc
 import type { VigilStudentCard, VigilStudentEvent, VigilStudentStatus } from '../src/lib/vigil-api.ts';
 import { ConfirmActionDialog } from '../src/pages/vigil/confirm-action-dialog.tsx';
 import { EventDetailDialog, ScreenshotLightbox } from '../src/pages/vigil/event-detail-dialog.tsx';
-import { SendMessageDialog } from '../src/pages/vigil/send-message-dialog.tsx';
+import { ScreenPromptDialog } from '../src/pages/vigil/send-message-dialog.tsx';
 import { StatusPill, statusLabel, StudentCard } from '../src/pages/vigil/student-card.tsx';
 import { normalizeVigilTimestamp, parseVigilTimestamp, VigilDateTime } from '../src/pages/vigil/timestamp.tsx';
 
@@ -15,7 +15,7 @@ import { normalizeVigilTimestamp, parseVigilTimestamp, VigilDateTime } from '../
 function makeStudent(overrides: Partial<VigilStudentCard> = {}): VigilStudentCard {
   return {
     machineId: 'a1b2c3d4e5f6',
-    examSessionId: 'sess-1',
+    examSessionId: 'sess-1', bindingEpoch: 3,
     uid: 42,
     name: '张三',
     studentId: '20231001',
@@ -151,6 +151,18 @@ describe('the StatusPill badge', () => {
 });
 
 describe('the StudentCard tile', () => {
+  it('distinguishes upload backlog and gaps from anomaly counts', () => {
+    const observed = '2026-11-19T04:30:00.000Z';
+    const student = makeStudent({ eventCount: 0, evidence: {
+      pending: 7, oldestAt: observed, reportedAt: observed, gapCount: 1, lowSpace: true, reviewSince: null, reviewUntil: null,
+    } });
+    render(<StudentCard student={student} onClick={vi.fn()} onDoubleClick={vi.fn()} />);
+    screen.getByText(/待传 7/);
+    screen.getByText(/缺口 1/);
+    screen.getByText(/空间不足/);
+    expect(screen.queryByText(/异常/)).toBeNull();
+  });
+
   it('renders identity, machine short hash, exam time and anomaly count', () => {
     render(
       <StudentCard
@@ -435,11 +447,11 @@ describe('the ScreenshotLightbox', () => {
 
 /* ─── send-message-dialog.tsx ──────────────────────────────────────────── */
 
-describe('the SendMessageDialog', () => {
+describe('the ScreenPromptDialog', () => {
   const bodyBox = () => screen.getByPlaceholderText('发送给学生的消息内容…') as HTMLTextAreaElement;
 
   it('fixes the audience to the student and hides audience radios in single mode', () => {
-    render(<SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent()} sendCommand={makeSendCommand()} />);
+    render(<ScreenPromptDialog open onOpenChange={vi.fn()} student={makeStudent()} sendCommand={makeSendCommand()} />);
     expect(screen.getByText('向 张三 发送消息')).to.not.equal(null);
     expect(screen.getByText('张三 20231001')).to.not.equal(null);
     expect(screen.queryByRole('radio', { name: /全员/ })).to.equal(null);
@@ -451,7 +463,7 @@ describe('the SendMessageDialog', () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand();
     const onOpenChange = vi.fn();
-    render(<SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
 
     await user.type(bodyBox(), '请注意屏幕');
     expect(screen.getByText('5/500')).to.not.equal(null);
@@ -462,7 +474,7 @@ describe('the SendMessageDialog', () => {
     });
     expect(sendCommand.mock.calls[0][0]).to.deep.equal({
       targetMachineId: 'a1b2c3d4e5f6',
-      expectedSessionId: 'sess-1',
+      expectedSessionId: 'sess-1', bindingEpoch: 3,
       command: 'show_message',
       payload: { severity: 'info', title: '', body: '请注意屏幕' },
       reason: undefined,
@@ -475,7 +487,7 @@ describe('the SendMessageDialog', () => {
   it('carries severity, trimmed title and audit reason into the payload', async () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand();
-    render(<SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent()} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={vi.fn()} student={makeStudent()} sendCommand={sendCommand} />);
 
     await user.click(screen.getByRole('radio', { name: /通知/ }));
     await user.type(screen.getByPlaceholderText('例如：监考通知'), '  监考通知  ');
@@ -488,7 +500,7 @@ describe('the SendMessageDialog', () => {
     });
     expect(sendCommand.mock.calls[0][0]).to.deep.equal({
       targetMachineId: 'a1b2c3d4e5f6',
-      expectedSessionId: 'sess-1',
+      expectedSessionId: 'sess-1', bindingEpoch: 3,
       command: 'show_message',
       payload: { severity: 'warning', title: '监考通知', body: '距离结束还有 10 分钟' },
       reason: '例行提醒',
@@ -497,7 +509,7 @@ describe('the SendMessageDialog', () => {
 
   it('single-target critical messages need no extra confirmation checkbox', async () => {
     const user = userEvent.setup();
-    render(<SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent()} sendCommand={makeSendCommand()} />);
+    render(<ScreenPromptDialog open onOpenChange={vi.fn()} student={makeStudent()} sendCommand={makeSendCommand()} />);
 
     await user.click(screen.getByRole('radio', { name: /强制/ }));
     await user.type(bodyBox(), '立即停止操作');
@@ -510,7 +522,7 @@ describe('the SendMessageDialog', () => {
     const sendCommand = makeSendCommand({ pushed: 2, result: null });
     const onOpenChange = vi.fn();
     render(
-      <SendMessageDialog
+      <ScreenPromptDialog
         open
         onOpenChange={onOpenChange}
         audienceCounts={{ all: 30, online: 25, anomaly: 2 }}
@@ -546,7 +558,7 @@ describe('the SendMessageDialog', () => {
     const sendCommand = makeSendCommand({ pushed: 1, result: null });
     sendCommand.mockResolvedValueOnce({ pushed: 2, result: null, retryCommandIds: ['unreached'] });
     const onOpenChange = vi.fn();
-    render(<SendMessageDialog open onOpenChange={onOpenChange} audienceCounts={{ all: 3, online: 2, anomaly: 1 }} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={onOpenChange} audienceCounts={{ all: 3, online: 2, anomaly: 1 }} sendCommand={sendCommand} />);
     await user.type(bodyBox(), '还有十分钟');
     await user.click(screen.getByRole('button', { name: '发送给全员 3 人' }));
     const retry = await screen.findByRole('button', { name: '仅重试未推送的 1 人' });
@@ -565,7 +577,7 @@ describe('the SendMessageDialog', () => {
   it('preserves the text and blocks a second click after a lost response', async () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand({ pushed: 0, result: null, unconfirmed: true });
-    render(<SendMessageDialog open onOpenChange={vi.fn()} audienceCounts={{ all: 3, online: 2, anomaly: 1 }} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={vi.fn()} audienceCounts={{ all: 3, online: 2, anomaly: 1 }} sendCommand={sendCommand} />);
     await user.type(bodyBox(), '还有十分钟');
     await user.click(screen.getByRole('button', { name: '发送给全员 3 人' }));
     expect(await screen.findByText(/推送结果未知/)).toBeInTheDocument();
@@ -579,7 +591,7 @@ describe('the SendMessageDialog', () => {
   it('requires the explicit acknowledgement before a critical group send', async () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand({ pushed: 30, result: null });
-    render(<SendMessageDialog open onOpenChange={vi.fn()} audienceCounts={{ all: 30, online: 25, anomaly: 2 }} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={vi.fn()} audienceCounts={{ all: 30, online: 25, anomaly: 2 }} sendCommand={sendCommand} />);
 
     await user.click(screen.getByRole('radio', { name: /强制/ }));
     await user.type(bodyBox(), '全体注意：立即停止作答');
@@ -607,7 +619,7 @@ describe('the SendMessageDialog', () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand();
     const onOpenChange = vi.fn();
-    render(<SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
 
     await user.type(bodyBox(), '不发了');
     await user.click(screen.getByRole('button', { name: '取消' }));
@@ -619,7 +631,7 @@ describe('the SendMessageDialog', () => {
     const user = userEvent.setup();
     const sendCommand = vi.fn<SendCommandFn>().mockRejectedValue(new Error('vigil offline'));
     const onOpenChange = vi.fn();
-    render(<SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
 
     await user.type(bodyBox(), '请注意屏幕');
     await user.click(screen.getByRole('button', { name: '发送' }));
@@ -636,7 +648,7 @@ describe('the SendMessageDialog', () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand({ pushed: 0, result: null });
     render(
-      <SendMessageDialog
+      <ScreenPromptDialog
         open
         onOpenChange={onOpenChange}
         sendCommand={sendCommand}
@@ -661,7 +673,7 @@ describe('the SendMessageDialog', () => {
       return (
         <>
           <button type="button" onClick={() => setOpen(true)}>重新打开</button>
-          <SendMessageDialog open={open} onOpenChange={setOpen} student={makeStudent()} sendCommand={sendCommand} />
+          <ScreenPromptDialog open={open} onOpenChange={setOpen} student={makeStudent()} sendCommand={sendCommand} />
         </>
       );
     }
@@ -682,7 +694,7 @@ describe('the SendMessageDialog', () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand();
     const { rerender } = render(
-      <SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent({ status: 'locked', lockedAt: '2026-07-01T03:00:00Z' })} sendCommand={sendCommand} />,
+      <ScreenPromptDialog open onOpenChange={vi.fn()} student={makeStudent({ status: 'locked', lockedAt: '2026-07-01T03:00:00Z' })} sendCommand={sendCommand} />,
     );
 
     expect(screen.getByText(/该生当前已锁屏.*已禁用「强制 \(全屏\)」/)).toBeInTheDocument();
@@ -697,12 +709,12 @@ describe('the SendMessageDialog', () => {
 
     // Unlocked student selects critical, then gets locked while dialog stays open → auto-falls back to warning.
     const online = makeStudent({ status: 'online' });
-    rerender(<SendMessageDialog open onOpenChange={vi.fn()} student={online} sendCommand={sendCommand} />);
+    rerender(<ScreenPromptDialog open onOpenChange={vi.fn()} student={online} sendCommand={sendCommand} />);
     await user.click(screen.getByRole('radio', { name: /强制/ }));
     expect((screen.getByRole('radio', { name: /强制/ }) as HTMLInputElement).checked).toBe(true);
 
     rerender(
-      <SendMessageDialog open onOpenChange={vi.fn()} student={makeStudent({ status: 'locked', lockedAt: '2026-07-01T03:01:00Z' })} sendCommand={sendCommand} />,
+      <ScreenPromptDialog open onOpenChange={vi.fn()} student={makeStudent({ status: 'locked', lockedAt: '2026-07-01T03:01:00Z' })} sendCommand={sendCommand} />,
     );
     await waitFor(() => {
       expect(screen.getByRole('radio', { name: /强制/ })).toBeDisabled();
@@ -714,7 +726,7 @@ describe('the SendMessageDialog', () => {
     const user = userEvent.setup();
     const sendCommand = makeSendCommand({ pushed: 1, pendingAck: true, result: null });
     const onOpenChange = vi.fn();
-    render(<SendMessageDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
+    render(<ScreenPromptDialog open onOpenChange={onOpenChange} student={makeStudent()} sendCommand={sendCommand} />);
 
     await user.click(screen.getByRole('radio', { name: /通知/ }));
     await user.type(bodyBox(), '请立即关闭无关窗口');
@@ -863,12 +875,14 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
           open
           onOpenChange={vi.fn()}
           contestId="64b7c3a2e4b0f96d1a2c3d88"
-          student={makeStudent({ examSessionId: 'sess-1', uid: 42 })}
+          student={makeStudent({ examSessionId: 'sess-1', uid: 42, bindingEpoch: 1 })}
           recordEnabled={false}
           examControlContext={{
             contestType: 'exam',
             contestDomainId: 'system',
             contestTitle: '期末机考',
+            canApproveOpenException: true,
+            canAdjustClientPerformance: true,
             canManageExamAnswers: true,
           }}
         />
@@ -878,6 +892,8 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
     await user.click(await screen.findByRole('button', { name: '暂停作答' }));
     await waitFor(() => expect(postedBodies).toHaveLength(1));
     expect(postedBodies[0]?.expectedSessionId).toBe('sess-1');
+    screen.getByRole('button', { name: '开卷检查与例外审批' });
+    screen.getByRole('button', { name: '本机配置与复测' });
 
     // Same machine switches to another student/session -> blocks actions and warns proctor (A41)
     view.rerender(
@@ -886,12 +902,14 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
           open
           onOpenChange={vi.fn()}
           contestId="64b7c3a2e4b0f96d1a2c3d88"
-          student={makeStudent({ examSessionId: 'sess-2', uid: 99, name: '换机后考生' })}
+          student={makeStudent({ examSessionId: 'sess-2', uid: 99, bindingEpoch: 2, name: '换机后考生' })}
           recordEnabled={false}
           examControlContext={{
             contestType: 'exam',
             contestDomainId: 'system',
             contestTitle: '期末机考',
+            canApproveOpenException: true,
+            canAdjustClientPerformance: true,
             canManageExamAnswers: true,
           }}
         />
@@ -899,6 +917,8 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
     );
 
     expect(await screen.findByText(/目标考生或机位会话已变更/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '开卷检查与例外审批' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '本机配置与复测' })).toBeNull();
     vi.unstubAllGlobals();
   });
 
@@ -1006,7 +1026,7 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
           items: [
             {
               machineId: 'm1',
-              examSessionId: 'sess-1',
+              examSessionId: 'sess-1', bindingEpoch: 3,
               uid: 42,
               name: '张三',
               studentId: '2026001',
@@ -1085,7 +1105,7 @@ describe('studentCard control badges and StudentDetailSheet shared exam control 
         items: [
           {
             machineId: 'm1',
-            examSessionId: 'sess-1',
+            examSessionId: 'sess-1', bindingEpoch: 3,
             uid: 42,
             name: '张三',
             studentId: '2026001',

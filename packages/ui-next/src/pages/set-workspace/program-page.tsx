@@ -18,6 +18,7 @@ import {
 } from '@/pages/set-workspace/model';
 import { parseDraftList, saveRejection, saveRejectionControlCode, validateSaveItems } from './answers';
 import type { DraftMap, WsDraft } from './model';
+import { edited, useRecovery, type RecoveryValue } from './recovery-drafts';
 import type { ObjectiveAnswerActions } from './objective-page';
 import { homeworkKindRevealsVerdict, type ClientStructuredCodeSegment, type ProblemKind } from '@hydrooj/common';
 import { History, Send, X } from 'lucide-react';
@@ -629,6 +630,13 @@ function defaultPracticeLang(options: readonly LangOption[]): string {
   return options.some((option) => option.value === 'cc') ? 'cc' : options[0]!.value;
 }
 
+function recoveryValue(source: string, language: string, textFill: boolean, ids: string[]): RecoveryValue {
+  if (!textFill) return { kind: 'program', body: source, language };
+  const body = parseStructuredRegionDraft(source, ids, true);
+  if (!body) throw new Error('程序填空的作答区与试卷不一致。');
+  return { kind: 'answer', body };
+}
+
 function structuredLanguage(kind: ProblemKind, config: Record<string, unknown>, options: readonly LangOption[]): string {
   if (kind === 'program_fill' && config.mode === 'text') return '_';
   const template = config.template;
@@ -895,7 +903,24 @@ function classifySubmit(body: Record<string, unknown>): { kind: 'rid'; rid: stri
   throw new TypeError('提交响应缺少记录编号');
 }
 
+interface TextSave {
+  operationId: string;
+  roundId: string;
+  kind: 'program_fill';
+  items: Array<{ pid: number; body: Record<string, string>; baseVersion: number }>;
+}
+
+// Kept by the paper only while this round is open. Obscuring must unmount the editor.
+export interface TextFillMemory {
+  key: string;
+  code: string | null;
+  request: TextSave | null;
+  saving?: Promise<boolean>;
+  settled?: (code: string | null) => void;
+}
+
 interface ProgramProblemPageProps {
+  preservedTextRef?: RefObject<TextFillMemory | null>;
   ws: SetWorkspace;
   clock?: ExamServerClock;
   item: WsItem;
@@ -913,6 +938,7 @@ function ProgramProblemPageImpl({
   ws,
   clock,
   item: initialItem,
+  preservedTextRef,
   problems,
   langRange,
   draftKey,
@@ -949,7 +975,7 @@ function ProgramProblemPageImpl({
   );
   function readCode() {
     if (practiceKey) return structured ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, sessionStorage.getItem(`${practiceKey}/${id}`) ?? '']))) : '';
-    return formalText ? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(`ws-code:${draftKey}`) ?? '');
+    return formalText ? textMemory.code ?? JSON.stringify(drafts?.get(item.pid)?.answers ?? {}) : memoryGrade ? '' : (localStorage.getItem(`ws-code:${draftKey}`) ?? '');
   }
   const contestPostPractice = isContestPostPractice(ws);
   const recordDetailTemplate = contestPostPractice ? withPracticeQuery(ws.urls.recordDetail) : ws.urls.recordDetail;
@@ -975,6 +1001,11 @@ function ProgramProblemPageImpl({
   const latestRequest = useRef(0);
   const settledRid = useRef<string | null>(null);
   const practiceOperation = useRef<{ payload: string; id: string } | null>(null);
+  const textKey = JSON.stringify([draftKey, supplementMode, regionIds]);
+  const textMemory = useMemo<TextFillMemory>(() => {
+    if (formalText && preservedTextRef?.current?.key === textKey) return preservedTextRef.current;
+    return { key: textKey, code: null, request: null };
+  }, [formalText, preservedTextRef, textKey]);
   const ephemeralCode = formalText || memoryGrade || verifyUrl !== null;
   const [columnCollapsed, setColumnCollapsed] = useState(() => localStorage.getItem(columnStorageKey(ws.tid)) === COLUMN_COLLAPSED);
   const [code, setCode] = useState(readCode);
@@ -992,7 +1023,7 @@ function ProgramProblemPageImpl({
   const [deferred, setDeferred] = useState(false);
   const [error, setError] = useState('');
   const [cacheWarning, setCacheWarning] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState(!!textMemory.saving);
   const reveal = showVerdict(ws, item);
   const hasHistory = (!textFill || !!ws.practice) && reveal && face !== null;
   const canRestore = !textFill && face !== null && (reveal || item.feedback?.score === true)
@@ -1017,7 +1048,7 @@ function ProgramProblemPageImpl({
   const pidRef = useRef(item.pid);
   pidRef.current = item.pid;
   const mounted = useRef(true);
-  const submittingRef = useRef(false);
+  const submittingRef = useRef(!!textMemory.saving);
 
   const showSubmission = useCallback((nextRid: string, immediate: JudgeResult | null, sequence: number) => {
     if (requestOrder.current.has(nextRid)) return;
@@ -1051,8 +1082,12 @@ function ProgramProblemPageImpl({
     ? JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, regionValues[id] || ''])))
     : code;
   const submitLang = structured ? structuredLanguage(item.kind, config, options) : lang;
+  const recovery = useRecovery();
+  const applyingCopy = useRef(false);
   const interaction = {
     canEdit,
+    textFill,
+    regionIds,
     formalText,
     contestPostPractice,
     practiceKey,
@@ -1142,7 +1177,7 @@ function ProgramProblemPageImpl({
     setVerifyAttempts((current) => (current.length === 0 ? current : []));
     setRegionGrades((current) => (Object.keys(current).length === 0 ? current : {}));
     regionStamp.current = {};
-  }, [draftKey, item.submits, optionKey, memoryGrade, practiceKey, flushLocalCodeDraft]);
+  }, [draftKey, item.submits, optionKey, memoryGrade, practiceKey, textMemory, flushLocalCodeDraft]);
 
   useLayoutEffect(() => {
     mounted.current = true;
@@ -1205,7 +1240,11 @@ function ProgramProblemPageImpl({
     const current = interactionRef.current;
     if (!current.canEdit || (!current.formalText && submittingRef.current) || next === codeRef.current) return;
     codeRef.current = next;
+    if (current.formalText) textMemory.code = next;
     setCode(next);
+    if (!applyingCopy.current && !current.practiceKey && !current.contestPostPractice && (!current.ephemeralCode || current.formalText)) {
+      edited(recovery, current.pid, recoveryValue(next, current.submitLang, current.textFill, current.regionIds));
+    }
     if (current.practiceKey || current.ephemeralCode) return;
     scheduleLocalCodeDraft({ key: `ws-code:${current.draftKey}`, value: next, tid: current.ws.tid, pid: current.pid });
     if (!current.contestPostPractice) {
@@ -1216,7 +1255,7 @@ function ProgramProblemPageImpl({
         if (mounted.current) setError('结束前代码草稿未保存到本机，请手动提交。');
       });
     }
-  }, [scheduleLocalCodeDraft]);
+  }, [scheduleLocalCodeDraft, recovery, textMemory]);
 
   function updateRegion(id: string, value: string) {
     if (!regionIds.includes(id)) throw new Error(`structured region ${id} is not part of the current problem`);
@@ -1244,7 +1283,11 @@ function ProgramProblemPageImpl({
 
   const chooseLang = useCallback((next: string) => {
     const current = interactionRef.current;
-    if (!current.options.some((option) => option.value === next)) return;
+    if (!current.canEdit || submittingRef.current || !current.options.some((option) => option.value === next)) return;
+    if (next !== current.submitLang && !applyingCopy.current && !current.practiceKey && !current.contestPostPractice && !current.ephemeralCode) {
+      edited(recovery, current.pid, { kind: 'program', language: next, body: codeRef.current });
+    }
+    current.submitLang = next;
     setLang(next);
     try {
       localStorage.setItem(`ws-lang:${current.draftKey}`, next);
@@ -1253,7 +1296,7 @@ function ProgramProblemPageImpl({
       console.error('Failed to store language', { tid: current.ws.tid, pid: current.pid, cause });
       setError('语言选择无法保存在本机。');
     }
-  }, []);
+  }, [recovery]);
 
   const toggleColumn = useCallback(() => {
     const key = columnStorageKey(interactionRef.current.ws.tid);
@@ -1262,37 +1305,88 @@ function ProgramProblemPageImpl({
     setColumnCollapsed(nextCollapsed);
   }, []);
 
-  const textRequest = useRef<{ operationId: string; roundId: string; kind: 'program_fill'; items: Array<{ pid: number; body: Record<string, string>; baseVersion: number }> } | null>(null);
+  useEffect(() => {
+    if (!recovery || verifyUrl || memoryGrade || practiceKey || contestPostPractice || lockedBySupplement || item.excluded) return undefined;
+    return recovery.register(item.pid, {
+      current: () => {
+        const current = interactionRef.current;
+        return recoveryValue(current.answerCode, current.submitLang, current.textFill, current.regionIds);
+      },
+      restore: (draft) => {
+        const current = interactionRef.current;
+        if (!current.canEdit || submittingRef.current || textMemory.request || current.pid !== item.pid
+          || (draft.kind === 'answer') !== current.textFill) throw new Error('当前无法恢复作答。');
+        const next = draft.kind === 'answer' ? JSON.stringify(draft.body) : draft.body;
+        if (structured && (!parseStructuredRegionDraft(next, current.regionIds, item.kind === 'program_fill')
+          || (draft.kind === 'program' && draft.language !== current.submitLang))) throw new Error('作答区或语言已经变化。');
+        applyingCopy.current = true;
+        try {
+          if (!structured && draft.kind === 'program' && draft.language !== current.submitLang) {
+            if (!current.options.some((option) => option.value === draft.language)) throw new Error('无法恢复该语言。');
+            chooseLang(draft.language);
+          }
+          updateCode(next);
+        } finally {
+          applyingCopy.current = false;
+        }
+      },
+    });
+  }, [recovery, item.pid, item.kind, item.excluded, lockedBySupplement, verifyUrl, memoryGrade, practiceKey,
+    contestPostPractice, structured, updateCode, chooseLang]);
+
   const acceptedText = savedTextRef.current ?? drafts?.get(item.pid);
   const savedTextCode = JSON.stringify(Object.fromEntries(regionIds.map((id) => [id, acceptedText?.answers?.[id] ?? ''])));
-  const textUnsaved = formalText && (textRequest.current !== null || answerCode !== savedTextCode);
+  const textUnsaved = formalText && (textMemory.request !== null || answerCode !== savedTextCode);
   const textUnsavedRef = useRef(textUnsaved);
   textUnsavedRef.current = textUnsaved;
 
-  async function saveTextAnswers(): Promise<boolean> {
+  useLayoutEffect(() => {
+    if (!formalText) return undefined;
+    if (preservedTextRef) preservedTextRef.current = textMemory;
+    textMemory.settled = (value) => {
+      submittingRef.current = false;
+      setSubmitting(false);
+      if (value !== null) {
+        codeRef.current = value;
+        setCode(value);
+      }
+    };
+    return () => { delete textMemory.settled; };
+  }, [textMemory, formalText, preservedTextRef]);
+
+  function saveTextAnswers(): Promise<boolean> {
+    if (textMemory.saving) return textMemory.saving;
+    textMemory.saving = commitTextAnswers().finally(() => {
+      delete textMemory.saving;
+      textMemory.settled?.(textMemory.code);
+    });
+    return textMemory.saving;
+  }
+
+  async function commitTextAnswers(): Promise<boolean> {
     if (!formalText || !canEdit || !ws.officialRound || !ws.urls.saveAnswers || !onDraftsChange) throw new Error('当前不能保存答案。');
     if (submittingRef.current) throw new Error('正在保存答案，请稍后再操作。');
     submittingRef.current = true;
     setSubmitting(true);
     setError('');
     try {
-      if (!textRequest.current) {
+      if (!textMemory.request) {
         const current = parseStructuredRegionDraft(codeRef.current, regionIds, true) ?? createEmptyStructuredRegionDraft(regionIds);
         const body = Object.fromEntries(regionIds.map((id) => [id, current[id] || '']));
         const official = savedTextRef.current ?? draftsRef.current?.get(item.pid);
         if (JSON.stringify(body) === textAnswerCode(regionIds, official?.answers)) return true;
         validateSaveItems([{ body }]);
-        textRequest.current = { operationId: createRequestId(), roundId: ws.officialRound.id, kind: 'program_fill', items: [{ pid: item.pid, body, baseVersion: official?.version ?? 0 }] };
+        textMemory.request = { operationId: createRequestId(), roundId: ws.officialRound.id, kind: 'program_fill', items: [{ pid: item.pid, body, baseVersion: official?.version ?? 0 }] };
       }
-      const request = textRequest.current;
+      const request = textMemory.request;
       const savePayload: Record<string, unknown> = expectedControlVersion === undefined
-        ? request
+        ? { ...request }
         : { ...request, expectedControlVersion };
       const response = await postJson(ws.urls.saveAnswers, savePayload, '保存答案失败。');
       const rejected = saveRejection(response);
       if (rejected !== null) {
         if (saveRejectionControlCode(response) !== null) onControlRejected?.();
-        textRequest.current = null;
+        textMemory.request = null;
         throw new Error(rejected);
       }
       if (!isRecord(response.versions)) throw new Error('保存响应缺少答案版本。');
@@ -1304,24 +1398,28 @@ function ProgramProblemPageImpl({
       if (!body) throw new Error('保存请求缺少答案。');
       const official = saved ?? { answers: body, submittedAnswers: body, version };
       savedTextRef.current = official;
-      textRequest.current = null;
+      recovery?.official(item.pid, { kind: 'answer', body }, `answer.${version}`);
+      textMemory.request = null;
       const next = new Map(draftsRef.current);
       next.set(item.pid, official);
       draftsRef.current = next;
       onDraftsChange(next);
       const savedCode = textAnswerCode(regionIds, official.answers);
-      const currentCode = textAnswerCode(regionIds, parseStructuredRegionDraft(codeRef.current, regionIds, true));
+      const currentCode = textAnswerCode(regionIds, parseStructuredRegionDraft(textMemory.code ?? codeRef.current, regionIds, true));
       if (currentCode === JSON.stringify(body)) {
-        codeRef.current = savedCode;
-        setCode(savedCode);
+        textMemory.code = null;
+        if (mounted.current) {
+          codeRef.current = savedCode;
+          setCode(savedCode);
+        }
       }
-      textUnsavedRef.current = textAnswerCode(regionIds, parseStructuredRegionDraft(codeRef.current, regionIds, true)) !== savedCode;
+      textUnsavedRef.current = textMemory.code !== null && currentCode !== savedCode;
       return !textUnsavedRef.current;
     } catch (cause) {
       onControlRejected?.();
       setError(failureText(cause, '保存答案失败。'));
       throw cause;
-    } finally { submittingRef.current = false; setSubmitting(false); }
+    }
   }
 
   useEffect(() => {
@@ -1330,8 +1428,10 @@ function ProgramProblemPageImpl({
       hasUnsaved: () => submittingRef.current || textUnsavedRef.current,
       save: saveTextAnswers,
       discard: () => {
-        if (submittingRef.current || textRequest.current) throw new Error('请先确认上次保存结果。');
+        if (submittingRef.current || textMemory.request) throw new Error('请先确认上次保存结果。');
+        recovery?.discard([item.pid]);
         textUnsavedRef.current = false;
+        textMemory.code = null;
         codeRef.current = savedTextCode;
         setCode(savedTextCode);
       },
@@ -1445,6 +1545,10 @@ function ProgramProblemPageImpl({
         posted = await submitProgram(source, nextLang);
       }
       const outcome = classifySubmit(posted);
+      if (!ws.practice && !contestPostPractice && !verifyUrl && !memoryGrade) {
+        const rev = ws.officialRound && outcome.kind === 'rid' ? `code.${outcome.rid}` : undefined;
+        recovery?.official(item.pid, recoveryValue(source, nextLang, textFill, regionIds), rev);
+      }
       if (!mounted.current) return;
       const immediateResult = ws.practice && isRecord(posted.result) && posted.result.done === true && typeof posted.result.status === 'number'
         ? parseRecord(posted.result)

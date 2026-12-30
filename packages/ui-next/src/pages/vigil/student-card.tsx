@@ -174,6 +174,15 @@ export function StudentCard({ student, onClick, onDoubleClick }: StudentCardProp
             ) : null}
           </div>
         ) : null}
+        {student.evidence && (student.evidence.pending > 0 || student.evidence.gapCount > 0
+          || student.evidence.lowSpace || student.evidence.reviewSince) ? (
+          <div className="flex flex-wrap gap-x-2 text-2xs text-warning-fg">
+            {student.evidence.pending > 0 && <span>待传 {student.evidence.pending}，暂缓重启</span>}
+            {student.evidence.gapCount > 0 && <span>缺口 {student.evidence.gapCount}</span>}
+            {student.evidence.lowSpace && <span>空间不足</span>}
+            {student.evidence.reviewSince && <span>存在待核时段</span>}
+          </div>
+        ) : null}
         <div className="flex items-center justify-between gap-2 text-2xs">
           {student.examSeconds != null ? (
             <span className="inline-flex min-w-0 items-center gap-1 text-fg-subtle tabular">

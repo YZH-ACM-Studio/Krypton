@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getMediaNodes,
+  listStudentEvents,
   invalidateVigilTokenCache,
   releaseStudentStream,
   renewStudentStream,
@@ -84,15 +85,25 @@ beforeEach(() => {
   invalidateVigilTokenCache();
 });
 
+describe('student detail binding', () => {
+  it('requests the exact card and rejects a response for a later sitting', async () => {
+    const fn = stubVigilFetch(() => mockResponse({ json: [{ machineId: 'm1', examSessionId: 's1', bindingEpoch: 4 }] }));
+    await expect(listStudentEvents('c1', 'm1', { expectedSessionId: 's1', bindingEpoch: 2 })).rejects.toThrow(VigilSessionChangedError);
+    const { searchParams } = new URL(String(fn.mock.calls[1][0]));
+    expect(searchParams.get('expectedSessionId')).toBe('s1');
+    expect(searchParams.get('bindingEpoch')).toBe('2');
+  });
+});
+
 describe('watchStudentStream', () => {
   it('posts the contest, machine, and actor and returns the response json', async () => {
     const fn = stubVigilFetch(() => mockResponse({ json: WATCH_STATE }));
-    const result = await watchStudentStream('c1', 'm1', 'sess-1', ACTOR);
+    const result = await watchStudentStream('c1', 'm1', 'sess-1', 3, ACTOR);
     expect(String(fn.mock.calls[0]?.[0])).toBe(TOKEN_ENDPOINT);
     const [url, init] = fn.mock.calls[1];
     expect(url).toBe(`${BASE_URL}/api/admin/vigil/proctor/streams/watch`);
     expect(init?.method).toBe('POST');
-    expect(JSON.parse(String(init?.body))).toEqual({ contestId: 'c1', machineId: 'm1', expectedSessionId: 'sess-1', actor: ACTOR });
+    expect(JSON.parse(String(init?.body))).toEqual({ contestId: 'c1', machineId: 'm1', expectedSessionId: 'sess-1', bindingEpoch: 3, actor: ACTOR });
     expect(result).toEqual(WATCH_STATE);
   });
 });
@@ -238,7 +249,7 @@ describe('setManualRecording', () => {
   it('posts the contest, machine, enabled flag, and actor to the record url', async () => {
     const payload = { ok: true, requested: true };
     const fn = stubVigilFetch(() => mockResponse({ json: payload }));
-    const result = await setManualRecording('c1', 'm1', 'sess-1', true, ACTOR);
+    const result = await setManualRecording('c1', 'm1', 'sess-1', 3, true, ACTOR);
     const [url, init] = fn.mock.calls[1];
     expect(String(url).endsWith('/streams/record')).toBe(true);
     expect(url).toBe(`${BASE_URL}/api/admin/vigil/proctor/streams/record`);
@@ -246,7 +257,7 @@ describe('setManualRecording', () => {
     expect(JSON.parse(String(init?.body))).toEqual({
       contestId: 'c1',
       machineId: 'm1',
-      expectedSessionId: 'sess-1',
+      expectedSessionId: 'sess-1', bindingEpoch: 3,
       enabled: true,
       actor: ACTOR,
     });
@@ -256,14 +267,14 @@ describe('setManualRecording', () => {
   it('posts enabled false when manual recording is turned off', async () => {
     const payload = { ok: true, requested: false };
     const fn = stubVigilFetch(() => mockResponse({ json: payload }));
-    const result = await setManualRecording('c1', 'm1', 'sess-1', false, ACTOR);
+    const result = await setManualRecording('c1', 'm1', 'sess-1', 3, false, ACTOR);
     const [url, init] = fn.mock.calls[1];
     expect(String(url).endsWith('/streams/record')).toBe(true);
     expect(init?.method).toBe('POST');
     expect(JSON.parse(String(init?.body))).toEqual({
       contestId: 'c1',
       machineId: 'm1',
-      expectedSessionId: 'sess-1',
+      expectedSessionId: 'sess-1', bindingEpoch: 3,
       enabled: false,
       actor: ACTOR,
     });
@@ -274,7 +285,7 @@ describe('setManualRecording', () => {
     'asks the proctor to select the student again on %d %s',
     async (status, detail) => {
       stubVigilFetch(() => mockResponse({ status, json: { detail } }));
-      const err = await captureError(setManualRecording('c1', 'm1', 'sess-1', false, ACTOR));
+      const err = await captureError(setManualRecording('c1', 'm1', 'sess-1', 3, false, ACTOR));
       expect(err).toBeInstanceOf(VigilSessionChangedError);
       expect((err as Error).message).toContain('重新选择考生');
     },
@@ -282,7 +293,7 @@ describe('setManualRecording', () => {
 
   it('rejects a 409 from the record endpoint instead of reporting success', async () => {
     stubVigilFetch(() => mockResponse({ status: 409, json: { detail: 'record_contest' } }));
-    const err = await captureError(setManualRecording('c1', 'm1', 'sess-1', true, ACTOR));
+    const err = await captureError(setManualRecording('c1', 'm1', 'sess-1', 3, true, ACTOR));
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toBe(
       'Vigil POST /api/admin/vigil/proctor/streams/record: 409 record_contest',

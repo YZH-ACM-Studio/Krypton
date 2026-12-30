@@ -185,6 +185,18 @@ describe('vigil dashboard token', () => {
     expect(creds.vigilWsUrl).to.equal('ws://vigil.example/ws');
   });
 
+  it('discards an outstanding dashboard request after leaving the viewer', async () => {
+    const pending = Promise.withResolvers<Response>();
+    vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(mockResponse({
+      json: tokenBody({ token: 'current' }),
+    })));
+    const previous = ensureVigilToken();
+    invalidateVigilTokenCache();
+    pending.resolve(mockResponse({ json: tokenBody({ token: 'previous' }) }));
+    await expect(previous).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await ensureVigilToken()).toBe('current');
+  });
+
   it('clears inFlightToken on failure and on invalidateVigilTokenCache, and isolates per-caller aborts', async () => {
     let calls = 0;
     const fn = vi.fn(async () => {
@@ -401,6 +413,17 @@ describe('payload shaping', () => {
       sort: 'name',
     });
   });
+
+  it.each([{ pending: -1 }, { pending: 1 }, { reportedAt: 'yesterday' }, { reviewSince: '2026-11-19T04:30:00.000Z' }])(
+    'rejects inconsistent evidence inventory %j', async (patch) => {
+      const evidence = {
+        pending: 0, oldestAt: null, reportedAt: '2026-11-19T04:30:00.000Z', gapCount: 1,
+        lowSpace: false, reviewSince: null, reviewUntil: null, ...patch,
+      };
+      stubVigilFetch(() => mockResponse({ json: { items: [{ evidence }], audienceCounts: { all: 1, online: 1, anomaly: 0 } } }));
+      await expect(listContestStudents('c1')).rejects.toThrow('证据上传状态无效');
+    },
+  );
 
   it('omits the query string entirely when no list params are set', async () => {
     const fn = stubVigilFetch(() => mockResponse({

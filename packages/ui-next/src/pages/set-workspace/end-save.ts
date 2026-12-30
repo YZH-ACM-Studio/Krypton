@@ -338,6 +338,7 @@ export function hasPendingEndCodeDrafts(ws: SetWorkspace, owner: DraftOwner): bo
 }
 
 export interface SaveEndCodeDraftsOptions {
+  onAccepted?: (row: EndCodeDraft, rid: string) => void;
   expectedControlVersion?: number;
   onControlRejected?: () => void;
 }
@@ -385,6 +386,7 @@ export async function saveEndCodeDrafts(
         );
         if (!result || typeof result !== 'object' || !('rid' in result) || typeof result.rid !== 'string' || !result.rid.trim()) throw new Error('保存代码响应缺少提交记录。');
         acknowledgeCodeSubmission(ws, owner, row.pid, row.autoSaveId);
+        options.onAccepted?.(row, result.rid);
         for (const listener of endCodeListeners) listener(codeDraftScope(ws, owner), row.pid, result.rid, sequence);
       } catch (cause) {
         options.onControlRejected?.();

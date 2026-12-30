@@ -6,7 +6,13 @@ import { VigilHttpError, VigilOfflineError } from '@/lib/vigil-api';
 import { AdminVigilExamDetailPage, AdminVigilOverviewPage } from '@/pages/vigil';
 import type { VigilEventMessage } from '@/hooks/use-vigil-socket';
 
+const notice = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/vigil-proctor-api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/vigil-proctor-api')>(),
+  proctorNotice: notice,
+}));
 const api = vi.hoisted(() => ({
+  invalidateVigilTokenCache: vi.fn(),
   approveRequest: vi.fn(),
   fetchApprovals: vi.fn(),
   fetchEvents: vi.fn(),
@@ -22,8 +28,9 @@ vi.mock('@/lib/vigil-api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/vigil-api')>(),
   ...api,
 }));
+const viewer = vi.hoisted(() => ({ id: 2 }));
 vi.mock('@/lib/bootstrap', () => ({
-  useBootstrap: () => ({ page: { data: { examId: 'current' } }, user: { id: 2 } }),
+  useBootstrap: () => ({ page: { data: { examId: 'current' } }, user: viewer }),
 }));
 vi.mock('@/components/admin/admin-page', () => ({ AdminPage: ({ children }: { children: ReactNode }) => children }));
 const socket = vi.hoisted(() => ({ subscribeContest: vi.fn(), emit: (_msg: VigilEventMessage) => {}, reconnect: () => {} }));
@@ -49,6 +56,9 @@ async function openDetail() {
 describe('contest views in Vigil', () => {
   beforeEach(() => {
     window.history.replaceState(null, '', '/admin/vigil/exams/current');
+    viewer.id = 2;
+    api.invalidateVigilTokenCache.mockReset();
+    notice.mockReset().mockRejectedValue(new Error('pending'));
     api.listContestStudents.mockReset().mockResolvedValue({
       page: 1, total: 0, items: [], counters: {}, audienceCounts: { all: 0, online: 0, anomaly: 0 },
     });
@@ -59,6 +69,44 @@ describe('contest views in Vigil', () => {
     api.listContestRecordings.mockResolvedValue([]);
     api.listStudentEvents.mockResolvedValue([]);
     api.sendProctorCommandV2.mockResolvedValue({ command_ids: ['cmd1'], targets: ['m1'], pushed: [], offline: ['m1'], failed: [], unknown: [], skipped: 0 });
+  });
+
+  it('releases the credential cache when the desk changes viewer or unmounts', async () => {
+    const mounted = render(<AdminVigilExamDetailPage />);
+    await screen.findByText('此比赛暂无学生客户端会话接入。');
+    viewer.id = 3;
+    mounted.rerender(<AdminVigilExamDetailPage />);
+    expect(api.invalidateVigilTokenCache).toHaveBeenCalledTimes(1);
+    mounted.unmount();
+    expect(api.invalidateVigilTokenCache).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps newer socket facts across an overlapping list refresh, without carrying them into a later binding', async () => {
+    const page = {
+      page: 1, total: 1, counters: { total: 1, online: 1, anomaly: 1, locked: 0 },
+      audienceCounts: { all: 1, online: 1, anomaly: 1 },
+    };
+    const card = { machineId: 'm1', examSessionId: 's1', bindingEpoch: 2, name: '张三', status: 'online', eventCount: 5 };
+    const refresh = Promise.withResolvers<unknown>();
+    api.listContestStudents.mockResolvedValueOnce({ ...page, items: [card] }).mockReturnValueOnce(refresh.promise)
+      .mockResolvedValue({ ...page, items: [{ ...card, bindingEpoch: 3 }] });
+    render(<AdminVigilExamDetailPage />);
+    await screen.findByText('5 异常');
+    act(() => socket.reconnect());
+    await waitFor(() => expect(api.listContestStudents).toHaveBeenCalledTimes(2));
+    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1', status: 'online' } as const;
+    act(() => socket.emit({ ...msg, bindingEpoch: 2, eventCount: 9 }));
+    act(() => socket.emit({ ...msg, bindingEpoch: 2 }));
+    const shot = { type: 'screenshot_added', contestId: 'current', machineId: 'm1', examSessionId: 's1', bindingEpoch: 2 } as const;
+    act(() => socket.emit({ ...shot, screenshotId: 'new', thumbUrl: 'https://media.local/new', ts: '2026-12-30T01:30:00Z' }));
+    act(() => socket.emit({ ...shot, screenshotId: 'late', thumbUrl: 'https://media.local/late', ts: '2026-12-30T01:10:00Z' }));
+    await act(async () => refresh.resolve({ ...page, items: [card] }));
+    expect(screen.getByText('9 异常')).toBeInTheDocument();
+    expect(screen.getByAltText('张三 截屏')).toHaveAttribute('src', 'https://media.local/new');
+    act(() => socket.reconnect());
+    await screen.findByText('5 异常');
+    act(() => socket.emit({ ...msg, bindingEpoch: 2, eventCount: 12 }));
+    expect(screen.getByText('5 异常')).toBeInTheDocument();
   });
 
   it('shows whole-exam recipients when the filtered page has no cards', async () => {
@@ -77,6 +125,56 @@ describe('contest views in Vigil', () => {
     expect(screen.getByRole('radio', { name: '全员 42 人' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: '仅在线 39 人' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: '仅异常 7 人' })).toBeInTheDocument();
+  });
+
+  it('does not replay an obsolete offline batch over a recovered seat or a newer list', async () => {
+    const card = { machineId: 'm1', examSessionId: 's1', bindingEpoch: 2, name: '测试同学', status: 'online', eventCount: 5 };
+    const page = {
+      page: 1, total: 1, items: [card],
+      counters: { total: 1, online: 1, offline: 0, anomaly: 1 },
+      audienceCounts: { all: 1, online: 1, anomaly: 1 },
+    };
+    const read = Promise.withResolvers<unknown>();
+    api.listContestStudents.mockResolvedValueOnce(page).mockReturnValueOnce(read.promise);
+    render(<AdminVigilExamDetailPage />);
+    await screen.findByText('5 异常');
+    act(() => socket.reconnect());
+    await waitFor(() => expect(api.listContestStudents).toHaveBeenCalledTimes(2));
+    const msg = { type: 'student_status_update', contestId: 'current', bindingEpoch: 2, machineId: 'm1', examSessionId: 's1' } as const;
+    const old = { ...msg, status: 'offline', lastHeartbeat: '2026-12-30T03:30:00.010000', eventCount: 1 } as const;
+    act(() => socket.emit({ ...msg, status: 'online', lastHeartbeat: '2026-12-30T03:31:00.125000', eventCount: 6 }));
+    act(() => socket.emit(old));
+    expect(screen.getByText('6 异常')).toBeInTheDocument();
+    await act(async () => read.resolve({ ...page, items: [{ ...card, lastHeartbeat: '2026-12-30T03:31:30.400000' }] }));
+    act(() => socket.emit(old));
+    expect(screen.getByText('5 异常')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: '全员消息' }));
+    expect(await screen.findByRole('radio', { name: '仅在线 1 人' })).toBeVisible();
+  });
+
+  it('coalesces off-page events while a slow first list is in flight', async () => {
+    const first = Promise.withResolvers<unknown>();
+    const second = Promise.withResolvers<unknown>();
+    api.listContestStudents.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    vi.useFakeTimers();
+    try {
+      render(<AdminVigilExamDetailPage />);
+      for (let i = 0; i < 10; i++) {
+        await act(async () => {
+          socket.emit({ type: 'student_status_update', contestId: 'current', machineId: 'other',
+            examSessionId: 's2', status: 'offline' });
+          await vi.advanceTimersByTimeAsync(500);
+        });
+      }
+      expect(api.listContestStudents).toHaveBeenCalledTimes(1);
+      await act(async () => first.resolve({ page: 1, total: 1, items: [
+        { machineId: 'm1', examSessionId: 's1', name: '李同学', status: 'online', eventCount: 4 },
+      ], counters: { online: 1 }, audienceCounts: { all: 1, online: 1, anomaly: 1 } }));
+      expect(api.listContestStudents).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('4 异常')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('preserves anomaly counts during status changes until the server sends an explicit count', async () => {
@@ -123,32 +221,42 @@ describe('contest views in Vigil', () => {
   it('keeps the open student sheet in sync without reloading events on every lock update', async () => {
     api.listContestStudents.mockResolvedValue({
       page: 1, total: 1,
-      items: [{ machineId: 'm1', examSessionId: 's1', name: '张三', status: 'online', eventCount: 0 }],
+      items: [{ machineId: 'm1', examSessionId: 's1', bindingEpoch: 2, name: '张三', status: 'online', eventCount: 0 }],
       counters: { total: 1, online: 1, anomaly: 0, locked: 0 },
       audienceCounts: { all: 1, online: 1, anomaly: 0 },
     });
-    render(<AdminVigilExamDetailPage />);
+    const monitor = render(<AdminVigilExamDetailPage />);
     await userEvent.click(await screen.findByText('张三'));
     await screen.findByRole('button', { name: '锁屏' });
-    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1' } as const;
+    const msg = { type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1', bindingEpoch: 2 } as const;
     act(() => socket.emit({ ...msg, status: 'locked', examSessionId: 'previous' }));
     expect(screen.getByRole('button', { name: '锁屏' })).toBeInTheDocument();
     act(() => socket.emit({ ...msg, status: 'locked' }));
     await userEvent.click(screen.getByRole('button', { name: '解锁屏幕' }));
     expect(api.sendProctorCommandV2).toHaveBeenCalledWith({
-      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', command: 'unlock_screen',
-    });
+      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'unlock_screen',
+    }, expect.any(AbortSignal));
     act(() => socket.emit({ ...msg, status: 'online' }));
     expect(screen.getByRole('button', { name: '锁屏' })).toBeInTheDocument();
     expect(api.listStudentEvents).toHaveBeenCalledTimes(1);
+    expect(api.listStudentEvents).toHaveBeenCalledWith('current', 'm1', expect.objectContaining({
+      expectedSessionId: 's1', bindingEpoch: 2,
+    }));
+    api.sendProctorCommandV2.mockResolvedValueOnce({
+      command_ids: ['cmd2'], targets: ['m1'], pushed: ['m1'], offline: [], failed: [], unknown: [], skipped: 0,
+    });
     await userEvent.click(screen.getByRole('button', { name: '实时截屏' }));
     expect(api.sendProctorCommandV2).toHaveBeenCalledWith(expect.objectContaining({
-      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', command: 'capture_screenshot',
-    }));
+      contestId: 'current', targetMachineId: 'm1', expectedSessionId: 's1', bindingEpoch: 2, command: 'capture_screenshot',
+    }), expect.any(AbortSignal));
+    const signal = api.sendProctorCommandV2.mock.calls.at(-1)?.[1];
+    expect(signal.aborted).toBe(false);
+    monitor.unmount();
+    expect(signal.aborted).toBe(true);
   });
 
   it('drops the old selection and its draft when the same machine changes sessions', async () => {
-    const card = { machineId: 'm1', status: 'online', eventCount: 0 };
+    const card = { machineId: 'm1', bindingEpoch: 1, status: 'online', eventCount: 0 };
     const page = {
       page: 1, total: 1, counters: { total: 1, online: 1, anomaly: 0 },
       audienceCounts: { all: 1, online: 1, anomaly: 0 },
@@ -171,9 +279,9 @@ describe('contest views in Vigil', () => {
     expect(box).toHaveValue('');
     await userEvent.type(box, '只发给乙');
     await userEvent.click(screen.getByRole('button', { name: '发送' }));
-    expect(api.sendProctorCommandV2).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      targetMachineId: 'm1', expectedSessionId: 's2', payload: expect.objectContaining({ body: '只发给乙' }),
-    }));
+    expect(notice).toHaveBeenCalledExactlyOnceWith('current', expect.objectContaining({
+      machineId: 'm1', expectedSessionId: 's2', bindingEpoch: 1, notice: expect.objectContaining({ message: '只发给乙', audience: 'one' }),
+    }), expect.any(AbortSignal));
   });
 
   it('disables commands for an ended session but keeps access to its evidence', async () => {
@@ -186,7 +294,7 @@ describe('contest views in Vigil', () => {
     act(() => socket.emit({
       type: 'student_status_update', contestId: 'current', machineId: 'm1', examSessionId: 's1', status: 'online',
     }));
-    for (const name of ['锁屏', '发消息', '导出日志', '实时截屏', '查看实时画面']) {
+    for (const name of ['锁屏', '发消息', '获取诊断报告', '实时截屏', '查看实时画面']) {
       expect(await screen.findByRole('button', { name })).toBeDisabled();
     }
     expect(screen.getByRole('button', { name: '录屏回放' })).toBeEnabled();
@@ -468,7 +576,7 @@ describe('contest views in Vigil', () => {
       total: 1,
       counters: { total: 1, online: 1, anomaly: 1 },
       audienceCounts: { all: 1, online: 1, anomaly: 1 },
-      items: [{ machineId: 'm1', examSessionId: 's1', name: '张三', status: 'online', eventCount: 4 }],
+      items: [{ machineId: 'm1', examSessionId: 's1', bindingEpoch: 2, name: '张三', status: 'online', eventCount: 4 }],
     });
     api.listContestEvents.mockResolvedValue({
       items: [

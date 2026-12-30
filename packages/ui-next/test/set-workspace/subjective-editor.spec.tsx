@@ -101,3 +101,18 @@ describe('subjective workspace editor', () => {
     expect(input.selectionStart).toBe(4);
   });
 });
+
+it('preserves the last local paragraph when a chosen remote draft arrives before the snapshot timer', async () => {
+  const user = userEvent.setup();
+  const changed = vi.fn();
+  const { rerender } = render(<WorkspaceSubjectiveEditor value="原稿" onChange={changed} />);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '刚写的推导' } });
+  rerender(<WorkspaceSubjectiveEditor value="刚写的推导" onChange={changed} />);
+  rerender(<WorkspaceSubjectiveEditor value="恢复的推导" onChange={changed} />);
+  expect(screen.getByRole('textbox')).toHaveValue('恢复的推导');
+  await user.click(screen.getByRole('combobox', { name: '恢复草稿快照' }));
+  const before = screen.getByRole('option', { name: /编辑快照/ });
+  expect(before).toHaveTextContent('刚写的推导');
+  await user.click(before);
+  expect(changed).toHaveBeenLastCalledWith('刚写的推导');
+});

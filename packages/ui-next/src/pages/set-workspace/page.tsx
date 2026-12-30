@@ -48,6 +48,9 @@ import type {
   DraftMap, OpenTarget, SectionQuery, SetWorkspace, WorkspaceProblem, WsDraft, WsGroup, WsItem, WsPhase,
 } from './model';
 import type { ObjectiveAnswerActions, ObjectivePreservedState } from './objective-page';
+import type { TextFillMemory } from './program-page';
+import { useWorkspaceRecovery } from './recovery-dialog';
+import { useRecovery } from './recovery-drafts';
 import { SetWorkspaceShell } from './shell';
 import { postWorkspaceStart } from './start';
 
@@ -565,6 +568,7 @@ function ProblemBodyImpl({
   controlReadOnlyNote,
   onControlRejected,
   preservedObjectiveRef,
+  preservedTextRef,
 }: {
   ws: SetWorkspace;
   clock: ExamServerClock;
@@ -579,6 +583,7 @@ function ProblemBodyImpl({
   controlReadOnlyNote: string | null;
   onControlRejected?: () => void;
   preservedObjectiveRef: RefObject<ObjectivePreservedState | null>;
+  preservedTextRef: RefObject<TextFillMemory | null>;
 }): ReactElement {
   if (focus.mode === 'objective') {
     return (
@@ -600,6 +605,7 @@ function ProblemBodyImpl({
   }
   return (
     <LazyProgramProblemPage
+      preservedTextRef={preservedTextRef}
       ws={ws}
       clock={clock}
       item={focus.item}
@@ -647,7 +653,8 @@ function StartConfirmDialog({
   );
 }
 
-function hasPreservedObjectiveUnsaved(preserved: ObjectivePreservedState | null): boolean {
+function hasPreservedUnsaved(preserved: ObjectivePreservedState | null, text: TextFillMemory | null): boolean {
+  if (text && (text.request || text.code !== null || text.saving)) return true;
   if (!preserved) return false;
   if (preserved.unconfirmedDrafts.size > 0) return true;
   for (const keys of preserved.touchedKeys.values()) {
@@ -663,6 +670,7 @@ function EndSaveBanner({
   draftsLoaded,
   objectiveAnswers,
   preservedObjectiveRef,
+  preservedTextRef,
   objectiveRegSeq,
   controlSnapshot,
   onControlRejected,
@@ -673,6 +681,7 @@ function EndSaveBanner({
   draftsLoaded: boolean;
   objectiveAnswers: RefObject<ObjectiveAnswerActions | null>;
   preservedObjectiveRef: RefObject<ObjectivePreservedState | null>;
+  preservedTextRef: RefObject<TextFillMemory | null>;
   objectiveRegSeq: number;
   controlSnapshot: ExamControlSnapshot | null;
   onControlRejected?: () => void;
@@ -680,6 +689,7 @@ function EndSaveBanner({
   const completedDeadlineRef = useRef<string | null>(null);
   const attemptedWindowKeyRef = useRef<string | null>(null);
   const endSaving = useRef(false);
+  const recovery = useRecovery();
   const [endSaveState, setEndSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
   const [endSaveError, setEndSaveError] = useState('');
   const [retryClosed, setRetryClosed] = useState(false);
@@ -714,9 +724,9 @@ function EndSaveBanner({
 
   const hasPendingChanges = useCallback((): boolean => {
     if (objectiveAnswers.current?.hasUnsaved()) return true;
-    if (hasPreservedObjectiveUnsaved(preservedObjectiveRef.current)) return true;
+    if (hasPreservedUnsaved(preservedObjectiveRef.current, preservedTextRef.current)) return true;
     return hasPendingEndCodeDrafts(ws, owner);
-  }, [ws, owner, objectiveAnswers, preservedObjectiveRef]);
+  }, [ws, owner, objectiveAnswers, preservedObjectiveRef, preservedTextRef]);
 
   const saveBeforeEnd = useCallback(async () => {
     if (endSaving.current || pausedOrBlocked || !endSaveDue(ws, clock.now())) return;
@@ -737,6 +747,9 @@ function EndSaveBanner({
         saveEndCodeDrafts(ws, owner, postJson, {
           ...(expectedControlVersion === undefined ? {} : { expectedControlVersion }),
           onControlRejected,
+          onAccepted: (row, rid) => {
+            recovery?.official(row.pid, { kind: 'program', language: row.lang, body: row.code }, `code.${rid}`);
+          },
         }),
       ]);
       for (const [index, result] of results.entries()) {
@@ -766,7 +779,7 @@ function EndSaveBanner({
     } finally {
       endSaving.current = false;
     }
-  }, [ws, clock, owner, objectiveAnswers, pausedOrBlocked, expectedControlVersion, deadlineIso, onControlRejected]);
+  }, [ws, clock, owner, objectiveAnswers, pausedOrBlocked, expectedControlVersion, deadlineIso, onControlRejected, recovery]);
 
   const endSaveRef = useRef(saveBeforeEnd);
   endSaveRef.current = saveBeforeEnd;
@@ -795,9 +808,8 @@ function EndSaveBanner({
     if (decision.action === 'none' || decision.action === 'suppress') return undefined;
     const attemptKey = `${deadlineIso}:${expectedControlVersion ?? 'legacy'}:${pausedOrBlocked ? 'blocked' : 'open'}`;
     if (decision.action === 'trigger_now') {
-      // Wait for remounting LazyObjectiveKindPage to register its save action when
-      // preserved unsaved objective edits were held across an obscurePaper unmount.
-      if (hasPreservedObjectiveUnsaved(preservedObjectiveRef.current) && objectiveAnswers.current === null) {
+      // Wait for the remounted answer editor to register its save action.
+      if (hasPreservedUnsaved(preservedObjectiveRef.current, preservedTextRef.current) && objectiveAnswers.current === null) {
         return undefined;
       }
       if (attemptedWindowKeyRef.current === attemptKey) return undefined;
@@ -807,7 +819,7 @@ function EndSaveBanner({
     }
     return scheduleClockTarget(clock, decision.triggerAt.getTime(), () => {
       if (completedDeadlineRef.current === deadlineIso) return;
-      if (hasPreservedObjectiveUnsaved(preservedObjectiveRef.current) && objectiveAnswers.current === null) {
+      if (hasPreservedUnsaved(preservedObjectiveRef.current, preservedTextRef.current) && objectiveAnswers.current === null) {
         return;
       }
       const fireDecision = resolveAutoSaveAction({
@@ -835,6 +847,7 @@ function EndSaveBanner({
     objectiveRegSeq,
     objectiveAnswers,
     preservedObjectiveRef,
+    preservedTextRef,
   ]);
 
   useEffect(() => {
@@ -1059,6 +1072,7 @@ export function SetWorkspacePage(): ReactElement {
   const switchLock = useRef(false);
   const objectiveAnswers = useRef<ObjectiveAnswerActions | null>(null);
   const preservedObjectiveRef = useRef<ObjectivePreservedState | null>(null);
+  const preservedTextRef = useRef<TextFillMemory | null>(null);
   const [objectiveRegSeq, setObjectiveRegSeq] = useState(0);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const prevControlReadOnlyRef = useRef(controlReadOnly);
@@ -1092,6 +1106,14 @@ export function SetWorkspacePage(): ReactElement {
   }, []);
   const draftUrl = shouldLoadDrafts(ws) ? ws.urls.draftList : null;
   const waitingForDrafts = draftUrl !== null && !draftsLoaded;
+  const recovery = useWorkspaceRecovery(
+    isRecord(bootstrap.page.data) ? bootstrap.page.data.vigilPage : null,
+    bootstrap.domain.id, bootstrap.user.id, ws.tid,
+    ws.mode === 'client' && !ws.practice && ws.team?.role !== 'member' && !ws.locked ? clientRound(ws) : null,
+    ws.phase === 'answering' && ws.action.canSubmit && !controlReadOnly && !controlObscured && !paperSyncError
+      && !waitingForDrafts && !draftError && activePaperKey === syncedPaperKeyRef.current,
+    expectedControlVersion, activePaperKey,
+  );
 
   useEffect(() => {
     if (!draftUrl) return undefined;
@@ -1172,13 +1194,29 @@ export function SetWorkspacePage(): ReactElement {
   };
 
   const navigateProblem = useCallback((href: string) => {
-    if (!objectiveAnswers.current?.hasUnsaved()) {
+    if (switchLock.current) return;
+    setSwitchError(null);
+    if (objectiveAnswers.current?.hasUnsaved()) {
+      setSwitchHref(href);
+      return;
+    }
+    if (!recovery?.needsSettlement()) {
       window.location.assign(href);
       return;
     }
-    setSwitchError(null);
-    setSwitchHref(href);
-  }, []);
+    switchLock.current = true;
+    setSwitchPending(true);
+    void recovery.beforeNavigation().then(() => {
+      if (objectiveAnswers.current?.hasUnsaved()) setSwitchHref(href);
+      else window.location.assign(href);
+    }).catch((error: unknown) => {
+      setSwitchError(errorText(error));
+      setSwitchHref(href);
+    }).finally(() => {
+      switchLock.current = false;
+      setSwitchPending(false);
+    });
+  }, [recovery]);
 
   const confirmSwitch = (save: boolean) => {
     if (switchLock.current || !switchHref) return;
@@ -1193,13 +1231,20 @@ export function SetWorkspacePage(): ReactElement {
     void (async () => {
       try {
         const actions = objectiveAnswers.current;
-        if (!actions) throw new Error('答题状态已变化，请继续作答后重试。');
-        if (save) {
+        if (!actions && !recovery?.needsSettlement()) throw new Error('答题状态已变化，请继续作答后重试。');
+        if (save && actions?.hasUnsaved()) {
           if (!await actions.save()) {
             setSwitchError(SAVE_HAS_NEW_EDITS);
             return;
           }
-        } else actions.discard();
+        } else if (!save) actions?.discard();
+        if (recovery?.needsSettlement()) {
+          await recovery.beforeNavigation();
+          if (objectiveAnswers.current?.hasUnsaved()) {
+            setSwitchError('切换期间又有新的修改，请确认后再切换。');
+            return;
+          }
+        }
         window.location.assign(href);
       } catch (error) {
         triggerControlSync();
@@ -1320,6 +1365,7 @@ export function SetWorkspacePage(): ReactElement {
         controlReadOnlyNote={controlReadOnly ? '当前只读，修改已保留' : null}
         onControlRejected={pollerEnabled ? triggerControlSync : undefined}
         preservedObjectiveRef={preservedObjectiveRef}
+        preservedTextRef={preservedTextRef}
       />
     );
   }
@@ -1337,6 +1383,7 @@ export function SetWorkspacePage(): ReactElement {
       ws={ws}
       clock={clock}
       controlBanner={controlBannerNode}
+      recovery={ws.phase === 'answering' ? recovery : null}
       section={query.section}
       practicePid={practicePid}
       onNavigate={navigateProblem}
@@ -1415,6 +1462,7 @@ export function SetWorkspacePage(): ReactElement {
             draftsLoaded={draftsLoaded}
             objectiveAnswers={objectiveAnswers}
             preservedObjectiveRef={preservedObjectiveRef}
+            preservedTextRef={preservedTextRef}
             objectiveRegSeq={objectiveRegSeq}
             controlSnapshot={controlSnapshot}
             onControlRejected={pollerEnabled ? triggerControlSync : undefined}

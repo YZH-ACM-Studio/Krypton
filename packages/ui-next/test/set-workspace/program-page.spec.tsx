@@ -1,3 +1,4 @@
+import { RecoveryContext, RecoverySync } from '@/pages/set-workspace/recovery-drafts';
 import type { ProblemKind } from '@hydrooj/common';
 import { EditorView } from '@codemirror/view';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -390,6 +391,39 @@ function fetchTarget(input: RequestInfo | URL): string {
 }
 
 describe('program problem page', () => {
+  it('loads a selected private program copy into the editor and consumes only the accepted code', async () => {
+    const current = item(1001);
+    const ws = deadlinePaper(current);
+    ws.mode = 'client';
+    const target = { bindingEpoch: 1, roundId: 'round-2', mode: 'regular' as const };
+    const read = vi.fn(async () => ({
+      ...target, sessionId: 's', paperRev: 'p', controlVersion: 0,
+      items: [{ pid: 1001, answerRev: 'none', problemRev: 'q', revision: 1, status: 'saved', kind: 'program',
+        updatedAt: '2026-10-18T06:01:00Z', language: 'cc.cc17', body: CODE }],
+    }));
+    const sync = new RecoverySync({ ...target, tag: 'a'.repeat(64), url: '/unused' }, { read, write: vi.fn() });
+    await sync.configure(true);
+    const edit = vi.spyOn(sync, 'edit');
+    const accepted = vi.spyOn(sync, 'official');
+    const data = bootstrap();
+    window.__KRYPTON_BOOTSTRAP__ = data;
+    render(<BootstrapProvider bootstrap={data}><RecoveryContext.Provider value={sync}>
+      <ProgramProblemPage ws={ws} item={current} problems={new Map([[1001, problemOf(1001, STATEMENT)]])} langRange={BOTH_LANGS} />
+    </RecoveryContext.Provider></BootstrapProvider>);
+    const choice = await sync.inspect(1001);
+    expect(choice.local).toMatchObject({ kind: 'program' });
+    await act(async () => sync.decide(choice, 'restore'));
+    expect(document.querySelector('.cm-content')?.textContent).toContain('main');
+    expect(transport.postJson).not.toHaveBeenCalled();
+    const next = 'int main(){return 77;}';
+    act(() => replaceEditor(next));
+    expect(edit).toHaveBeenCalledWith(1001, { kind: 'program', language: 'cc.cc17', body: next });
+    transport.postJson.mockResolvedValue({ rid: RID });
+    await act(async () => clickSubmit());
+    expect(accepted).toHaveBeenCalledWith(1001, { kind: 'program', language: 'cc.cc17', body: next }, `code.${RID}`);
+    sync.dispose();
+  });
+
   it.each(['browser', 'client'] as const)('restores only the latest formal record in this round on %s without resubmitting', async (mode) => {
     const current = item(1001, { feedback: { score: true, verdict: true, details: true } });
     const recordDetail = mode === 'client' ? `/exam-mode/${TID}/record/__RID__` : `/record/__RID__?tid=${TID}`;
@@ -1151,6 +1185,36 @@ describe('program problem page', () => {
     expect(languageTrigger()).toHaveTextContent('C++17');
     expect(transport.postJson).not.toHaveBeenCalled();
     expect(transport.postForm).not.toHaveBeenCalled();
+  });
+
+  it.each(['compile', 'text'])('round trips %s fill regions through recovery without submitting', async (mode) => {
+    const current = item(1001, { kind: 'program_fill', label: '5-1' });
+    const ws = { ...deadlinePaper(current), groups: [groupOf('program_fill', '程序填空题', [current], 5)] };
+    const problem = problemOf(1001, '填空', { type: 'program_fill', mode, template: {
+      lang: 'py.py3', surface: [{ type: 'code', code: 'print(' }, { type: 'region', id: 'expr', title: '表达式' }, { type: 'code', code: ')' }],
+    } });
+    const target = { bindingEpoch: 1, roundId: 'round-2', mode: 'regular' as const };
+    const value = (expr: string) => mode === 'text' ? { kind: 'answer', body: { expr } }
+      : { kind: 'program', language: 'py.py3', body: JSON.stringify({ expr }) };
+    const read = async () => ({
+      ...target, sessionId: 's', paperRev: 'p', controlVersion: 0,
+      items: [{ pid: 1001, answerRev: 'none', problemRev: 'q', revision: 1, status: 'saved',
+        updatedAt: '2026-10-18T06:01:00Z', ...value('2') }],
+    });
+    const sync = new RecoverySync({ ...target, tag: 'a'.repeat(64), url: '/unused' }, { read, write: vi.fn() });
+    await sync.configure(true);
+    const edit = vi.spyOn(sync, 'edit');
+    render(<BootstrapProvider bootstrap={bootstrap()}><RecoveryContext.Provider value={sync}>
+      <ProgramProblemPage ws={ws} item={current} problems={new Map([[1001, problem]])} langRange={BOTH_LANGS} />
+    </RecoveryContext.Provider></BootstrapProvider>);
+    const choice = await sync.inspect(1001);
+    await act(async () => sync.decide(choice, 'restore'));
+    const input = screen.getByRole('textbox', { name: '表达式' });
+    expect(input).toHaveValue('2');
+    fireEvent.change(input, { target: { value: '17' } });
+    expect(edit).toHaveBeenLastCalledWith(1001, value('17'));
+    expect(transport.postJson).not.toHaveBeenCalled();
+    sync.dispose();
   });
 
   it('restores and explicitly saves text program-fill answers with their version', async () => {

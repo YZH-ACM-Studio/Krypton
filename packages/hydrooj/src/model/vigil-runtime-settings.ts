@@ -8,7 +8,7 @@ import {
 } from '@hydrooj/common';
 import { localizedErrorText, PermissionError, ValidationError } from '../error';
 import { parseChecks } from './exam-readiness';
-import { projectChecks, projectVigilOperation, type RuntimeSeat } from './vigil-runtime-projection';
+import { projectChecks, projectMachines, projectVigilOperation, type RuntimeSeat } from './vigil-runtime-projection';
 
 const log = new Logger('vigil-runtime');
 const day = 86400000;
@@ -29,7 +29,7 @@ export interface RuntimeSnapshot {
 }
 
 export type RuntimeCall = 'preflight/submit' | 'preflight/status' | 'preflight/current' | 'preflight/cancel'
-    | 'settings/preview' | 'settings/control' | 'settings/status';
+    | 'settings/preview' | 'settings/control' | 'settings/status' | 'settings/current';
 
 interface Database {
     collection<T extends Document = Document>(name: string): Collection<T>;
@@ -442,6 +442,18 @@ export class RuntimeRepository {
         if (!isRecord(body)) invalid();
         const s = await this.load(domain, event, actor);
         const { action } = body;
+        if (action === 'effective') {
+            fields(body, ['machineId', 'expectedSessionId', 'bindingEpoch']);
+            if (!s.rights.adjust) throw new PermissionError();
+            const mid = id(body.machineId);
+            const seat = s.seats.find((item) => item.machineId === mid);
+            if (!seat?.sitting || seat.sitting.sessionId !== id(body.expectedSessionId)
+                || seat.sitting.bindingEpoch !== positive(body.bindingEpoch)) changed();
+            const raw = await this.call('settings/current', { target: seat.sitting });
+            const fresh = await this.load(domain, event, actor);
+            if (!fresh.rights.adjust || !isDeepStrictEqual(fresh.seats.find((item) => item.machineId === mid), seat)) changed();
+            return { operationId: event, revision: s.policy.revision, state: 'effective', seats: [], machines: projectMachines([raw], [seat]) };
+        }
         if (action === 'current') {
             if (!s.rights.prepare) throw new PermissionError();
             fields(body, []);

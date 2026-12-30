@@ -35,6 +35,7 @@ export class VigilHttpError extends Error {
         readonly detail?: string | null,
         readonly detailReason?: string | null,
         readonly detailMessage?: string | null,
+        readonly remaining?: number,
     ) {
         super(`Vigil request failed with HTTP ${status}`);
         this.name = 'VigilHttpError';
@@ -242,10 +243,17 @@ async function fetchWithRetry<T>(
             let detail: string | null = null;
             let detailReason: string | null = null;
             let detailMessage: string | null = null;
+            let remaining: number | undefined;
             if (String(res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
                 try {
                     const errBody = await readVigilJson(res, controller.signal);
                     ({ detail, detailReason, detailMessage } = extractVigilHttpErrorDetail(errBody));
+                    if (detailReason === 'wall_limit' && errBody && typeof errBody === 'object'
+                        && 'detail' in errBody && errBody.detail && typeof errBody.detail === 'object'
+                        && 'remaining' in errBody.detail && typeof errBody.detail.remaining === 'number'
+                        && Number.isSafeInteger(errBody.detail.remaining) && errBody.detail.remaining >= 0) {
+                        remaining = errBody.detail.remaining;
+                    }
                 } catch {
                     await discardResponseBody(res, controller.signal);
                 }
@@ -255,7 +263,7 @@ async function fetchWithRetry<T>(
             }
             if (res.status >= 400 && res.status < 500) {
                 // Don't retry client errors.
-                throw new VigilHttpError(res.status, false, detail, detailReason, detailMessage);
+                throw new VigilHttpError(res.status, false, detail, detailReason, detailMessage, remaining);
             }
             lastError = new VigilHttpError(res.status, true, detail, detailReason, detailMessage);
         } catch (error: unknown) {
@@ -1449,6 +1457,12 @@ export async function executeRecordingDelete(
         retries: 1,
         timeout: 30_000,
         body: { ...scope, actor, intent, confirmTitle },
+    });
+}
+
+export function proctorOnVigil(path: 'wall' | 'proctor', body: Record<string, unknown>) {
+    return fetchVigilJson(`${baseUrl()}/api/integrations/oj/${path}`, {
+        method: 'POST', body, timeout: path === 'proctor' ? 15000 : 6000, retries: 1,
     });
 }
 

@@ -70,6 +70,19 @@ export class ReadinessViewHandler extends Handler {
 }
 
 export class ReadinessApprovalHandler extends Handler {
+    async get() {
+        const { domainId, tid, authorize } = accessFor(this);
+        await authorize();
+        const { before, uid } = this.request.query;
+        if (before !== undefined && (typeof before !== 'string' || !/^[a-f0-9]{24}$/.test(before))) throw new ValidationError('before');
+        if (uid !== undefined && (typeof uid !== 'string' || !/^[1-9][0-9]*$/.test(uid) || !Number.isSafeInteger(Number(uid)))) {
+            throw new ValidationError('uid');
+        }
+        const page = await readiness.activeCandidates(domainId, tid, before ? new ObjectId(before) : undefined, uid ? Number(uid) : undefined);
+        await authorize();
+        this.response.body = page;
+    }
+
     async post() {
         const { domainId, tid, authorize } = accessFor(this);
         await authorize();

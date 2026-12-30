@@ -149,14 +149,14 @@ export class VigilRuntimeHandler extends Handler {
         const action = isRecord(body) && typeof body.action === 'string' ? body.action : '';
         const work = () => runtime.run(domainId, eventId.toHexString(), this.user._id, body);
         try {
-            const read = action === 'status' || action === 'current';
+            const read = action === 'status' || action === 'current' || action === 'effective';
             const result = await (read ? work() : withExamEventBoundary(domainId, eventId, work));
             if (!read) {
- await OplogModel.log(this, 'exam.runtime', {
-                eventId, action, operationId: result.operationId, state: result.state, revision: result.revision,
-                machines: result.machines.length, seats: result.seats.length,
-            });
-}
+                await OplogModel.log(this, 'exam.runtime', {
+                    eventId, action, operationId: result.operationId, state: result.state, revision: result.revision,
+                    machines: result.machines.length, seats: result.seats.length,
+                });
+            }
             this.response.body = result;
         } catch (error) {
             if (!(error instanceof VigilHttpError)) throw error;

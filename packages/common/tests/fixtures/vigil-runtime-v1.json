@@ -432,7 +432,6 @@
       "stage": "screen",
       "errorCode": "encoder_failed",
       "durationMs": 3400,
-      "queued": 4,
       "memoryMiB": 123
     },
     "streams": {

@@ -26,6 +26,8 @@ import {
   type ExamServerClock,
 } from '@/lib/exam-server-clock';
 import { makeInitials } from '@/lib/format';
+import { RecoveryBar } from './recovery-dialog';
+import { RecoveryContext, type RecoverySync } from './recovery-drafts';
 import {
   isSupplementMode,
   postDeadlinePracticeHref,
@@ -44,6 +46,7 @@ import {
 } from './model';
 
 export interface SetWorkspaceShellProps {
+  recovery?: RecoverySync | null;
   ws: SetWorkspace;
   clock?: ExamServerClock;
   controlBanner?: ReactNode;
@@ -377,6 +380,7 @@ export function SetWorkspaceShell({
   ws,
   clock: providedClock,
   controlBanner,
+  recovery = null,
   section,
   practicePid,
   column,
@@ -418,6 +422,7 @@ export function SetWorkspaceShell({
         <>
           {ws.mode === 'preview' ? <PreviewBanner href={exitPreviewHref(ws)} /> : null}
           {controlBanner ?? null}
+          {recovery && onNavigate ? <RecoveryBar sync={recovery} ws={ws} onNavigate={onNavigate} /> : null}
         </>
       )}
       actions={(
@@ -453,7 +458,7 @@ export function SetWorkspaceShell({
       column={column}
       onNavigate={onNavigate}
     >
-      {children}
+      <RecoveryContext.Provider value={recovery}>{children}</RecoveryContext.Provider>
     </WorkspaceFrame>
   );
 }

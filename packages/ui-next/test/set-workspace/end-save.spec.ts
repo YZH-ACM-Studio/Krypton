@@ -323,7 +323,9 @@ describe('optional end-of-round code saving', () => {
     const autoSaveId = rememberEndCode(ws, owner, 1, 'int main(){}', 'cc');
     expect(hasPendingEndCodeDrafts(ws, owner)).toBe(true);
     const post = vi.fn().mockResolvedValue({ rid: 'rid-cv-1' });
-    await saveEndCodeDrafts(ws, owner, post, { expectedControlVersion: 7 });
+    const onAccepted = vi.fn();
+    await saveEndCodeDrafts(ws, owner, post, { expectedControlVersion: 7, onAccepted });
+    expect(onAccepted).toHaveBeenCalledWith({ pid: 1, code: 'int main(){}', lang: 'cc', autoSaveId }, 'rid-cv-1');
     expect(post).toHaveBeenCalledWith(
       '/paper/set-1/submit/1',
       { code: 'int main(){}', lang: 'cc', autoSaveId, roundId: 'round-1', expectedControlVersion: 7 },

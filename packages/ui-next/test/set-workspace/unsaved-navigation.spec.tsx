@@ -203,12 +203,12 @@ function bootstrapFor(data: Record<string, unknown>): KryptonBootstrap {
 
 let restoreLocation = (): void => undefined;
 
-function installLocation(search: string): () => void {
+function installLocation(search: string, pathname = '/'): () => void {
   const assign = vi.fn();
   const saved = window.location;
   Object.defineProperty(window, 'location', {
     configurable: true,
-    value: { ...saved, search, assign, reload: vi.fn(), replace: vi.fn() },
+    value: { ...saved, pathname, search, assign, reload: vi.fn(), replace: vi.fn() },
   });
   return () => {
     Object.defineProperty(window, 'location', { configurable: true, value: saved });
@@ -278,6 +278,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   restoreLocation();
   restoreLocation = (): void => undefined;
   localStorage.clear();
@@ -285,6 +286,114 @@ afterEach(() => {
 });
 
 describe('unsaved objective kind navigation and hand-in', () => {
+  it('offers a recovered answer in the original client paper and requires an explicit formal save', async () => {
+    const ws = workspace('paper', PAPER_FINALIZE);
+    ws.mode = 'client';
+    restoreLocation();
+    restoreLocation = installLocation('?section=problems&kind=single', `/d/system/paper/${TID}`);
+    const tag = 'e'.repeat(64);
+    const vigilPage = {
+      domainId: 'system', uid: 7, tid: TID, sessionTag: tag, stage: 'roundOpened', trace: 'f'.repeat(16), page: 3, bindingEpoch: 2,
+    };
+    const bootstrap = bootstrapFor({ ...pageData(ws), vigilPage });
+    window.__KRYPTON_BOOTSTRAP__ = bootstrap;
+    const requests: string[] = [];
+    const api = vi.fn(async (path: string, init: RequestInit) => {
+      if (path.endsWith('/visible')) return Response.json({ confirmed: true, page: 3, trace: vigilPage.trace });
+      requests.push(path);
+      if (init.method === 'POST') return new Response('', { status: 503 });
+      return Response.json({
+        sessionId: 'bound', bindingEpoch: 2, roundId: 'round-1', mode: 'regular', paperRev: 'paper', controlVersion: 3,
+        items: [{
+          pid: SINGLE_PID, problemRev: 'question', answerRev: 'none', baseAnswerRev: 'none', revision: 2,
+          status: 'saved', kind: 'answer', updatedAt: NOW_ISO,
+          ...(path.includes('?pid=') && { body: { main: 'B' } }),
+        }],
+      });
+    });
+    vi.stubGlobal('fetch', api);
+    render(<BootstrapProvider bootstrap={bootstrap}><SetWorkspacePage /></BootstrapProvider>);
+    await screen.findByRole('button', { name: /保存本题型答案/ });
+    expect(choiceInput('B')).not.toBeChecked();
+    fireEvent.click(await screen.findByRole('button', { name: /查看暂存/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText(/本机当前内容/)).toBeVisible();
+    expect(choiceInput('B')).not.toBeChecked();
+    fireEvent.click(await within(dialog).findByRole('button', { name: '恢复到编辑器' }));
+    await waitFor(() => expect(choiceInput('B')).toBeChecked());
+    expectNoWrites();
+    const base = `/d/system/paper/${TID}/round/recovery-drafts`;
+    expect(requests).toEqual([base, `${base}?pid=${SINGLE_PID}`]);
+    expect(api).toHaveBeenCalledWith(base, expect.objectContaining({ headers: expect.objectContaining({ 'X-Vigil-Page': `${tag}.2` }) }));
+    transport.postJson.mockResolvedValueOnce({ changed: [SINGLE_PID], unchanged: [], versions: { [SINGLE_PID]: 1 } });
+    fireEvent.click(screen.getByRole('button', { name: /保存本题型答案（1 道）/ }));
+    await waitFor(() => expect(transport.postJson).toHaveBeenCalledTimes(1));
+    expect(transport.postJson.mock.calls[0]?.[1].items).toEqual([{ pid: SINGLE_PID, body: { main: 'B' }, baseVersion: 0 }]);
+  });
+
+  it.each(['drop', 'dropSynced', 'save'] as const)('settles only this paper’s recovery copy before switching (%s)', async (mode) => {
+    const ws = workspace('paper', PAPER_FINALIZE);
+    ws.mode = 'client';
+    restoreLocation();
+    restoreLocation = installLocation('?section=problems&kind=single', `/d/system/paper/${TID}`);
+    const vigilPage = {
+      domainId: 'system', uid: 7, tid: TID, sessionTag: 'e'.repeat(64), stage: 'roundOpened',
+      trace: 'f'.repeat(16), page: 3, bindingEpoch: 2,
+    };
+    const bootstrap = bootstrapFor({ ...pageData(ws), vigilPage });
+    window.__KRYPTON_BOOTSTRAP__ = bootstrap;
+    const receipt = Promise.withResolvers<Response>();
+    const changes: unknown[] = [];
+    let revision = 0;
+    let operation = '';
+    let formal = false;
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init: RequestInit) => {
+      if (path.endsWith('/visible')) return Response.json({ confirmed: true, page: 3, trace: vigilPage.trace });
+      if (init.method === 'POST') {
+        const row = (JSON.parse(String(init.body)) as { items: { action: string; operationId: string }[] }).items[0];
+        changes.push(row);
+        if (row.action === 'discard') return receipt.promise;
+        operation = row.operationId;
+        revision++;
+        return Response.json({ items: [{ pid: SINGLE_PID, revision, updatedAt: NOW_ISO, status: 'saved' }] });
+      }
+      return Response.json({
+        sessionId: 'bound', bindingEpoch: 2, roundId: 'round-1', mode: 'regular', paperRev: 'paper', controlVersion: 3,
+        items: [{
+          pid: SINGLE_PID, problemRev: 'question', answerRev: formal ? 'answer.1' : 'none', revision,
+          ...(revision ? { status: formal ? 'draft_conflict' : 'saved', updatedAt: NOW_ISO, lastOperationId: operation }
+            : { status: 'empty', updatedAt: null }),
+        }],
+      });
+    }));
+    transport.postJson.mockImplementation(async () => {
+      formal = true;
+      return { changed: [SINGLE_PID], unchanged: [], versions: { [SINGLE_PID]: 1 } };
+    });
+    render(<BootstrapProvider bootstrap={bootstrap}><SetWorkspacePage /></BootstrapProvider>);
+    await screen.findByRole('button', { name: /保存本题型答案/ });
+    await screen.findByText(/联网暂存已开启/);
+    fireEvent.click(choiceInput('B'));
+    if (mode !== 'drop') {
+      window.dispatchEvent(new Event('pagehide'));
+      await screen.findByText(/暂存已同步/);
+    }
+    fireEvent.click(kindLink(/判断题/));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: mode === 'save' ? '保存并切换' : '放弃修改并切换' }));
+    if (mode !== 'drop') {
+      await waitFor(() => expect(changes[1]).toMatchObject({
+        action: 'discard', expectedRev: 1, baseAnswerRev: mode === 'save' ? 'answer.1' : 'none',
+      }));
+      expect(locationAssign()).not.toHaveBeenCalled();
+      receipt.resolve(Response.json({ items: [{ pid: SINGLE_PID, revision: 2, updatedAt: NOW_ISO, status: 'discarded' }] }));
+    }
+    await waitFor(() => expect(locationAssign()).toHaveBeenCalledOnce());
+    window.dispatchEvent(new Event('pagehide'));
+    expect(changes).toHaveLength(mode === 'drop' ? 0 : 2);
+    expect(transport.postJson).toHaveBeenCalledTimes(mode === 'save' ? 1 : 0);
+  });
+
   it('keeps the page and blocks hand-in when input changes during save-and-switch', async () => {
     await editSingle('paper', PAPER_FINALIZE);
     const pending = Promise.withResolvers<Record<string, unknown>>();

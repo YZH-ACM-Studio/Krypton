@@ -8,7 +8,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { SimpleSelect } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { type RuntimeControls, VigilPerformance } from './vigil-performance';
+import { MachineDetail, type RuntimeControls, VigilPerformance } from './vigil-performance';
 import { runtimeOperation, runtimeView } from './vigil-runtime-api';
 
 const checkLabels: Record<string, string> = {
@@ -21,7 +21,7 @@ const checkLabels: Record<string, string> = {
 };
 const pageSize = 12;
 
-function label(state: string) {
+export function checkResultLabel(state: string) {
   return checkLabels[state] ?? state;
 }
 
@@ -55,13 +55,13 @@ function Needs({ view, busy, send }: RuntimeControls) {
 
 function seatState(result: VigilSeatResult | undefined, required: VigilCheck[]) {
   if (!result) return '未检测';
-  if (['cancelled', 'cancelling', 'revoked', 'expired', 'superseded'].includes(result.state)) return label(result.state);
+  if (['cancelled', 'cancelling', 'revoked', 'expired', 'superseded'].includes(result.state)) return checkResultLabel(result.state);
   const values = VIGIL_CHECKS.filter((key) => result.items[key]);
   const issues = values.filter((k) => result.items[k]?.state !== 'passed');
   if (issues.some((k) => required.includes(k))) return '必过项待处理';
   if (issues.some((k) => result.items[k]?.state === 'failed')) return '提醒';
   if (values.length && !issues.length) return '设备检查通过';
-  return label(result.state);
+  return checkResultLabel(result.state);
 }
 
 function Preparation({ view, busy, send, checks, task, machineId }: RuntimeControls & {
@@ -141,13 +141,13 @@ function Preparation({ view, busy, send, checks, task, machineId }: RuntimeContr
                         {VIGIL_CHECKS.map((k) => {
                           const fact = r.result?.items[k];
                           if (!fact || fact.state === 'passed') return null;
-                          return <div key={k} className="text-xs">{VIGIL_CHECK_LABEL[k]} · {label(fact.reason || fact.state)}</div>;
+                          return <div key={k} className="text-xs">{VIGIL_CHECK_LABEL[k]} · {checkResultLabel(fact.reason || fact.state)}</div>;
                         })}
                         <details>
                           <summary className="cursor-pointer text-xs">各项结果</summary>
                           {VIGIL_CHECKS.map((k) => {
                             const fact = r.result?.items[k];
-                            return fact ? <p className="text-xs" key={k}>{VIGIL_CHECK_LABEL[k]} · {label(fact.state)}
+                            return fact ? <p className="text-xs" key={k}>{VIGIL_CHECK_LABEL[k]} · {checkResultLabel(fact.state)}
                               {fact.validUntil ? ` · 有效至 ${new Date(fact.validUntil).toLocaleTimeString()}` : ''}</p> : null;
                           })}
                         </details>
@@ -181,13 +181,20 @@ function Preparation({ view, busy, send, checks, task, machineId }: RuntimeContr
   );
 }
 
-interface Props { eventId: string; machineId?: string }
-
-export function VigilSettings(props: Props): ReactElement {
-  return <Console key={`${props.eventId}/${props.machineId ?? ''}`} {...props} />;
+interface Props {
+  eventId: string;
+  machineId?: string;
+  expectedSessionId?: string;
+  bindingEpoch?: number;
+  domainId?: string;
 }
 
-function Console({ eventId, machineId }: Props) {
+export function VigilSettings(props: Props): ReactElement {
+  return <Console key={JSON.stringify([props.domainId, props.eventId, props.machineId, props.expectedSessionId, props.bindingEpoch])} {...props} />;
+}
+
+function Console({ eventId, machineId, expectedSessionId, bindingEpoch, domainId }: Props) {
+  const [effective, setEffective] = useState<VigilOperation['machines'][number]>();
   const [view, setView] = useState<VigilRuntimeView>();
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -205,18 +212,31 @@ function Console({ eventId, machineId }: Props) {
     const { signal } = controller;
     async function load() {
       setError('');
-      const current = await runtimeView(eventId, signal);
+      setView(undefined);
+      setEffective(undefined);
+      const current = await runtimeView(eventId, signal, domainId);
       if (signal.aborted) return;
+      if (machineId && !current.seats.some((seat) => seat.machineId === machineId)) {
+        throw new Error('所选机位不在此活动中，请核对关联机房或重新选择考生。');
+      }
+      if (machineId && current.rights.adjust && expectedSessionId && bindingEpoch) {
+        const report = await runtimeOperation(eventId, { action: 'effective', machineId, expectedSessionId, bindingEpoch }, domainId);
+        if (signal.aborted) return;
+        if (report.state !== 'effective' || report.machines.length !== 1 || report.machines[0].machineId !== machineId) {
+          throw new Error('无法确认当前机位的配置实效，请刷新后核对。');
+        }
+        setEffective(report.machines[0]);
+      }
       setView(current);
       setTask(current.preflightId);
       setChecks([]);
       setOperation(null);
       if (current.preflightId) {
-        const previous = await runtimeOperation(eventId, { action: 'current' });
+        const previous = await runtimeOperation(eventId, { action: 'current' }, domainId);
         if (!signal.aborted) setChecks(previous.seats);
       }
       if (current.settingsId && !machineId) {
-        const result = await runtimeOperation(eventId, { action: 'status', operationId: current.settingsId });
+        const result = await runtimeOperation(eventId, { action: 'status', operationId: current.settingsId }, domainId);
         if (!signal.aborted) setOperation(result);
       }
     }
@@ -230,7 +250,7 @@ function Console({ eventId, machineId }: Props) {
       }
     });
     return () => controller.abort();
-  }, [eventId, machineId, attempt]);
+  }, [eventId, machineId, expectedSessionId, bindingEpoch, domainId, attempt]);
 
   const send = (command: Record<string, unknown>) => {
     if (!view || flight.current) return;
@@ -242,9 +262,9 @@ function Console({ eventId, machineId }: Props) {
     const act = async () => {
       const result = await runtimeOperation(eventId, {
         version: view.version, reason: command.action === 'check' ? '教师发起设备自检' : '教师操作考试设备', ...command,
-      });
+      }, domainId);
       if (command.action === 'policy') {
-        setView(await runtimeView(eventId));
+        setView(await runtimeView(eventId, undefined, domainId));
         setChecks([]);
         setNotice('必过项已保存，请按新规则执行自检。');
       } else if (command.action === 'current' || command.action === 'check' || (command.operationId === task && task)) {
@@ -258,11 +278,11 @@ function Console({ eventId, machineId }: Props) {
           }
           return Array.from(merged.values());
         });
-        if (command.action === 'check' && !view.policy.revision) setView(await runtimeView(eventId));
+        if (command.action === 'check' && !view.policy.revision) setView(await runtimeView(eventId, undefined, domainId));
       } else {
         setOperation(result);
         if (command.action === 'confirm' || result.state === 'saved') {
-          setView(await runtimeView(eventId));
+          setView(await runtimeView(eventId, undefined, domainId));
           setNotice(result.state === 'saved' ? '设置已保存，下次入场时应用。' : '调整已确认，请查看每台机器的实效。');
         }
       }
@@ -286,8 +306,8 @@ function Console({ eventId, machineId }: Props) {
       const usable = () => current && before === generation.current;
       const sync = async () => {
         const [status, seats] = await Promise.all([
-          active ? runtimeOperation(eventId, { action: 'status', operationId: operation.operationId }) : null,
-          task ? runtimeOperation(eventId, { action: 'current' }) : null,
+          active ? runtimeOperation(eventId, { action: 'status', operationId: operation.operationId }, domainId) : null,
+          task ? runtimeOperation(eventId, { action: 'current' }, domainId) : null,
         ]);
         if (!usable()) return;
         if (status) setOperation(status);
@@ -301,7 +321,7 @@ function Console({ eventId, machineId }: Props) {
       current = false;
       window.clearInterval(timer);
     };
-  }, [view, eventId, operation, task, error]);
+  }, [view, eventId, domainId, operation, task, error]);
 
   return (
     <section className="space-y-4" aria-label="考试设备">
@@ -317,6 +337,12 @@ function Console({ eventId, machineId }: Props) {
       {error ? <Alert tone="danger">{error}</Alert> : null}
       {notice ? <p role="status" className="text-sm">{notice}</p> : null}
       {busy && !view ? <p className="text-xs text-fg-subtle">正在读取检查规则和设备…</p> : null}
+      {effective && !operation && (
+        <div className="space-y-2">
+          <h3 className="text-sm font-medium">本机当前配置</h3>
+          <MachineDetail item={effective} />
+        </div>
+      )}
       {view?.rights.prepare ? <Preparation {...{ view, busy, send, checks, task, machineId }} /> : null}
       {view && (view.rights.adjust || view.rights.system || view.rights.infrastructure)
         ? <VigilPerformance {...{ view, busy, send, machineId, operation }} /> : null}

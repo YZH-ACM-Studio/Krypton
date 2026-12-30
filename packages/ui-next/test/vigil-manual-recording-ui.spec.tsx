@@ -17,6 +17,7 @@ const { setManualRecording, listStudentEvents, bootstrapUser } = vi.hoisted(() =
       contestId: string,
       machineId: string,
       expectedSessionId: string,
+      bindingEpoch: number,
       enabled: boolean,
       actor: { uid: number; displayName: string },
     ) => Promise<{ ok: boolean; requested: boolean }>
@@ -41,7 +42,7 @@ vi.mock('@/lib/bootstrap', () => ({
 function makeStudent(overrides: Partial<VigilStudentCard> = {}): VigilStudentCard {
   return {
     machineId: MACHINE_ID,
-    examSessionId: 'sess-1',
+    examSessionId: 'sess-1', bindingEpoch: 3,
     uid: 42,
     name: '张三',
     studentId: '20231001',
@@ -155,7 +156,7 @@ describe('student detail sheet manual recording', () => {
     renderSheet(makeStudent({ manualRecording: true }), false);
     await user.click(screen.getByRole('button', { name: '停止录制' }));
     await waitFor(() => {
-      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', false, ACTOR);
+      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', 3, false, ACTOR);
     });
     expect(setManualRecording).toHaveBeenCalledTimes(1);
   });
@@ -370,7 +371,7 @@ describe('student detail sheet manual recording', () => {
     const view = renderSheet(first, false);
     await user.click(screen.getByRole('button', { name: '停止录制' }));
     await waitFor(() => {
-      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', false, ACTOR);
+      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', 3, false, ACTOR);
     });
     view.rerender(sheetElement(second, false));
     expect(screen.getByRole('button', { name: '停止录制' })).toBeEnabled();
@@ -404,7 +405,7 @@ describe('student detail sheet manual recording', () => {
     renderSheet(makeStudent({ manualRecording: true }), false);
     await user.click(screen.getByRole('button', { name: '停止录制' }));
     await waitFor(() => {
-      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', false, {
+      expect(setManualRecording).toHaveBeenCalledWith(CONTEST_ID, MACHINE_ID, 'sess-1', 3, false, {
         uid: 11,
         displayName: '李老师',
       });

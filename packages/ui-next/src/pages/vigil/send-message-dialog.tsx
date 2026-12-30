@@ -1,4 +1,8 @@
-import { useEffect, useState } from 'react';
+import { type VigilNotice, type VigilNoticeSummary, type VigilProctorRequest } from '@hydrooj/common';
+import { useEffect, useRef, useState } from 'react';
+import { createRequestId } from '@/lib/request-id';
+import { proctorError, proctorNotice, ProctorRefused, selectedSitting } from '@/lib/vigil-proctor-api';
+import { NoticeResults } from './notice-results';
 import { MessageSquare } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -23,7 +27,7 @@ interface SendMessageDialogProps {
   sendCommand: ReturnType<typeof UseProctorCommandsT>['sendCommand'];
 }
 
-export function SendMessageDialog({ open, onOpenChange, student, audienceCounts, sendCommand }: SendMessageDialogProps) {
+export function ScreenPromptDialog({ open, onOpenChange, student, audienceCounts, sendCommand }: SendMessageDialogProps) {
   const [severity, setSeverity] = useState<Severity>('info');
   const [audience, setAudience] = useState<Audience>('all');
   const [title, setTitle] = useState('');
@@ -214,6 +218,215 @@ export function SendMessageDialog({ open, onOpenChange, student, audienceCounts,
             </Button>
           </DialogFooter>
         </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+type NoticeFormProps = SendMessageDialogProps & { contestId: string };
+type NewNotice = Extract<VigilProctorRequest, { action: 'send' }>;
+const noticeKinds = { info: '普通提醒', confirm: '点击确认', choice: '单选回复' } as const;
+
+export function SendMessageDialog(props: NoticeFormProps) {
+  if (!props.open) return null;
+  const { contestId, student } = props;
+  return <NoticeForm key={JSON.stringify([contestId, student?.machineId, student?.examSessionId, student?.bindingEpoch])} {...props} />;
+}
+
+function NoticeForm(props: NoticeFormProps) {
+  const { contestId, student, audienceCounts, onOpenChange } = props;
+  const [prompt, setPrompt] = useState(false);
+  const [kind, setKind] = useState<VigilNotice['kind']>('info');
+  const [audience, setAudience] = useState<Audience>('all');
+  const [message, setMessage] = useState('');
+  const [reason, setReason] = useState('');
+  const [persistent, setPersistent] = useState(false);
+  const [expiry, setExpiry] = useState('');
+  const [later, setLater] = useState(false);
+  const [choices, setChoices] = useState(['', '']);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [unknown, setUnknown] = useState<NewNotice | null>(null);
+  const [view, setView] = useState<VigilNoticeSummary>();
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const label = (key: Audience) => audienceCounts ? `${AUDIENCES[key]} ${audienceCounts[key]} 人` : AUDIENCES[key];
+  const includeLater = !student && persistent && audience === 'all' && later;
+  const targetValid = student ? !!student.bindingEpoch && student.status !== 'ended' : audienceCounts && (audienceCounts[audience] > 0 || includeLater);
+  const labels = choices.map((entry) => entry.trim());
+  const optionsValid = kind !== 'choice' || (labels.every(Boolean) && new Set(labels).size === labels.length);
+  const expiryValid = !persistent || Date.parse(expiry) > Date.now();
+  const canSend = targetValid && optionsValid && expiryValid && message.trim() && !busy && !unknown;
+  const close = () => onOpenChange(false);
+
+  const send = async (request: NewNotice, lookup: boolean) => {
+    if (controller.current) return;
+    const abort = new AbortController();
+    controller.current = abort;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await proctorNotice(contestId, lookup ? { action: 'summary', noticeId: request.notice.noticeId } : request, abort.signal);
+      if (!abort.signal.aborted) setView(result);
+    } catch (cause) {
+      if (abort.signal.aborted) return;
+      if (!lookup && cause instanceof ProctorRefused) {
+        setUnknown(null);
+        setError(proctorError(cause));
+      } else {
+        setUnknown(request);
+        setError(cause instanceof ProctorRefused ? cause.message : '发送结果待核，请先核对本条通知。');
+      }
+    } finally {
+      controller.current = null;
+      if (!abort.signal.aborted) setBusy(false);
+    }
+  };
+
+  const submit = () => {
+    if (!canSend) return;
+    if (persistent && !(Date.parse(expiry) > Date.now())) {
+      setError('请选择将来的时间。');
+      return;
+    }
+    const notice: VigilNotice = {
+      noticeId: createRequestId(), tid: contestId, message: message.trim(), kind, includeLater,
+      audience: student ? 'one' : audience === 'anomaly' ? 'abnormal' : audience,
+      ...(persistent && { expiresAt: new Date(expiry).toISOString() }),
+      ...(kind === 'choice' && { options: labels.map((name, index) => ({ id: `option${index + 1}`, label: name })) }),
+    };
+    void send({
+      action: 'send', notice, reason: reason.trim() || '发送本场监考通知', ...(student && selectedSitting(student)),
+    }, false);
+  };
+
+  if (view) return <NoticeResults contestId={contestId} noticeId={view.notice.noticeId} initial={view} onClose={close} />;
+  if (prompt) return <ScreenPromptDialog {...props} />;
+
+  return (
+    <Dialog open onOpenChange={(next) => { if (!busy && !next) close(); }}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{student ? `向 ${student.name} 发送消息` : '群发消息'}</DialogTitle>
+        </DialogHeader>
+        <DialogBody className="space-y-4">
+          <fieldset disabled={busy || !!unknown} className="space-y-4">
+            {student ? (
+              <p className="text-sm text-fg-muted">
+                {student.studentId} · {student.machineId}
+                {!targetValid && ' · 机位绑定待核，请刷新名单后重新选择'}
+              </p>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-fg-muted">群发面向本场未结束的学生，不受列表筛选和分页影响。发送时按最新名单统计。</p>
+                <RadioGroup orientation="horizontal">
+                  {(['all', 'online', 'anomaly'] as const).map((key) => (
+                    <RadioGroupItem
+                      key={key}
+                      name="notice-audience"
+                      value={key}
+                      label={label(key)}
+                      checked={audience === key}
+                      onChange={() => { setAudience(key); setLater(false); }}
+                    />
+                  ))}
+                </RadioGroup>
+              </div>
+            )}
+            <RadioGroup orientation="horizontal">
+              {(['info', 'confirm', 'choice'] as const).map((key) => (
+                <RadioGroupItem
+                  key={key}
+                  name="notice-kind"
+                  value={key}
+                  label={noticeKinds[key]}
+                  checked={kind === key}
+                  onChange={() => setKind(key)}
+                />
+              ))}
+            </RadioGroup>
+            <label className="block space-y-1 text-sm">
+              通知内容
+              <Textarea
+                value={message}
+                placeholder="发送给学生的消息内容…"
+                rows={3}
+                maxLength={2048}
+                onChange={(event) => setMessage(event.target.value)}
+              />
+            </label>
+            {kind === 'choice' && (
+              <div className="space-y-1.5">
+                {choices.map((value, i) => (
+                  <div className="flex items-center gap-2" key={i}>
+                    <Input
+                      value={value}
+                      maxLength={128}
+                      aria-label={`选项 ${i + 1}`}
+                      placeholder={`选项 ${i + 1}`}
+                      onChange={(e) => setChoices(choices.map((old, index) => i === index ? e.target.value : old))}
+                    />
+                    {choices.length > 2 && (
+                      <Button type="button" variant="secondary" size="sm" onClick={() => setChoices(choices.filter((_, index) => index !== i))}>移除</Button>
+                    )}
+                  </div>
+                ))}
+                <div className="flex items-center gap-2 text-xs text-fg-muted">
+                  <Button type="button" variant="secondary" size="sm" disabled={choices.length === 8} onClick={() => setChoices([...choices, ''])}>添加选项</Button>
+                  <span>{optionsValid ? '每位学生可选一项' : '请填写 2 至 8 个不同的选项'}</span>
+                </div>
+              </div>
+            )}
+            <div className="space-y-2 rounded-lg bg-surface-sunken p-3 text-sm">
+              <label className="flex items-center gap-2">
+                <Checkbox checked={persistent} onCheckedChange={(value) => { setPersistent(value); setLater(false); }} />
+                持续有效
+              </label>
+              <p className="text-xs text-fg-muted">
+                {persistent ? '有效期内，未完成本条通知的学生重连或换机时会补收。' : '立即发送一次，离线学生重连后不补发。'}
+              </p>
+              {persistent && (
+                <>
+                  <label className="flex items-center gap-2">
+                    <span className="shrink-0">有效至</span>
+                    <Input type="datetime-local" value={expiry} onChange={(event) => setExpiry(event.target.value)} />
+                  </label>
+                  {expiry && !expiryValid && <p className="text-xs text-danger">请选择将来的时间</p>}
+                  {!student && audience === 'all' && (
+                    <label className="flex items-center gap-2">
+                      <Checkbox checked={later} onCheckedChange={setLater} />
+                      同时通知后续入场学生
+                    </label>
+                  )}
+                </>
+              )}
+            </div>
+            <Input
+              aria-label="通知原因"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              maxLength={256}
+              placeholder="操作原因（可选，写入审计日志）"
+            />
+          </fieldset>
+          {error && <Alert tone="danger">{error}</Alert>}
+        </DialogBody>
+        <DialogFooter>
+          {!message && !unknown && (
+            <Button type="button" variant="secondary" disabled={busy} onClick={() => setPrompt(true)}>临时屏幕提示</Button>
+          )}
+          <Button type="button" variant="secondary" disabled={busy} onClick={close}>取消</Button>
+          {unknown ? (
+            <>
+              <Button type="button" variant="secondary" disabled={busy} onClick={() => send(unknown, true)}>核对发送结果</Button>
+              <Button type="button" variant="primary" disabled={busy} onClick={() => send(unknown, false)}>沿用原编号重试</Button>
+            </>
+          ) : (
+            <Button type="button" variant="primary" disabled={!canSend} loading={busy} onClick={submit}>
+              {student ? '发送' : `发送给${label(audience).replace('仅', '')}`}
+            </Button>
+          )}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

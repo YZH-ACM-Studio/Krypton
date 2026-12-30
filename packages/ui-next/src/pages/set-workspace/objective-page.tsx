@@ -34,6 +34,7 @@ import {
 } from '@/pages/set-workspace/model';
 import { postForm, postJson } from '@/pages/teach/api';
 import { WorkspaceAttachments } from './problem-layout';
+import { edited as recordEdit, useRecovery } from './recovery-drafts';
 import { WorkspaceSubjectiveEditor } from './subjective-editor';
 
 const SAVE_FALLBACK = '保存答案失败。';
@@ -620,6 +621,7 @@ function ObjectiveKindPageImpl({
   const [collapsed, setCollapsed] = useState(() => window.localStorage.getItem(columnKey(ws.tid)) === COLUMN_COLLAPSED);
   const [lockOpen, setLockOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const recovery = useRecovery();
   const answersRef = useRef(answers);
   answersRef.current = answers;
   const draftsRef = useRef(drafts);
@@ -771,6 +773,7 @@ function ObjectiveKindPageImpl({
         }
         unconfirmedDrafts.current.delete(pid);
         savedAnswersRef.current.set(pid, body);
+        recovery?.official(pid, { kind: 'answer', body });
         if (sameAnswers(answersRef.current.get(pid) ?? {}, body)) touchedKeysRef.current.delete(pid);
         nextDrafts.set(pid, { answers: body, submittedAnswers: nextDrafts.get(pid)?.submittedAnswers ?? null });
         setError(pid, null);
@@ -832,6 +835,7 @@ function ObjectiveKindPageImpl({
         if (officialDrafts && (!official || official.version !== version || !official.answers)) throw new TypeError(SAVE_SHAPE);
         const accepted = official?.answers ?? item.body;
         getVersions().set(item.pid, version);
+        recovery?.official(item.pid, { kind: 'answer', body: item.body }, `answer.${version}`);
         savedAnswersRef.current.set(item.pid, copyAnswers(accepted));
         if (sameAnswers(answersRef.current.get(item.pid) ?? {}, item.body)) {
           const updated = new Map(answersRef.current);
@@ -863,6 +867,7 @@ function ObjectiveKindPageImpl({
   const discardAnswers = () => {
     if (pendingSaveRef.current) throw new Error('上次保存结果尚未确认，请先重试保存。');
     if (savingRef.current) throw new Error(SAVE_PENDING);
+    recovery?.discard(unsavedItems().map(({ pid }) => pid));
     unconfirmedDrafts.current.clear();
     touchedKeysRef.current.clear();
     const restored = new Map(group.items.map((item) => [item.pid, copyAnswers(readSavedAnswer(item.pid))]));
@@ -907,6 +912,7 @@ function ObjectiveKindPageImpl({
     if (inputsDisabledRef.current || isPidLockedInSupplement(wsRef.current, pid) || (submittingStateRef.current && !savingRef.current)) return;
     const current = copyAnswers(answersRef.current.get(pid) ?? {});
     current[key] = value;
+    if (!sameAnswers(current, answersRef.current.get(pid) ?? EMPTY_ANSWERS)) recordEdit(recovery, pid, { kind: 'answer', body: current });
     const next = new Map(answersRef.current);
     next.set(pid, current);
     answersRef.current = next;
@@ -924,7 +930,29 @@ function ObjectiveKindPageImpl({
       });
       setError(pid, null);
     }
-  }, []);
+  }, [recovery]);
+
+  useEffect(() => {
+    if (!recovery || verifyUrl) return undefined;
+    const releases = group.items.filter((item) => !item.excluded && !isItemSupplementLocked(item.pid)).map(({ pid }) => recovery.register(pid, {
+      current: () => ({ kind: 'answer', body: copyAnswers(answersRef.current.get(pid) ?? {}) }),
+      restore: (draft) => {
+        if (draft.kind !== 'answer' || inputsDisabledRef.current || pendingSaveRef.current
+          || savingRef.current || submittingStateRef.current || isPidLockedInSupplement(wsRef.current, pid)) {
+          throw new Error('当前无法恢复答案，请先确认保存结果和作答状态。');
+        }
+        const previous = answersRef.current.get(pid) ?? {};
+        const body = copyAnswers(draft.body);
+        const next = new Map(answersRef.current);
+        next.set(pid, body);
+        answersRef.current = next;
+        touchedKeysRef.current.set(pid, new Set([...Object.keys(previous), ...Object.keys(body)]));
+        setAnswers(next);
+        setError(pid, null);
+      },
+    }));
+    return () => releases.forEach((release) => release());
+  }, [recovery, group.items, isItemSupplementLocked, verifyUrl]);
 
   const gradeAnswered = () => {
     const url = verifyObjectiveUrl(wsRef.current);

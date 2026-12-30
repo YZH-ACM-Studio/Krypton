@@ -16,7 +16,7 @@
  * banner + skeleton instead of throwing.
  */
 import { isRecord } from '@hydrooj/common';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Activity,
@@ -77,6 +77,7 @@ import {
   isAbortError,
   rejectRequest,
   VigilHttpError,
+  invalidateVigilTokenCache,
   VigilOfflineError,
   type VigilApproval,
   type VigilClient,
@@ -100,6 +101,7 @@ import { useProctorCommands, notifyCommandResult } from '@/hooks/use-proctor-com
 import { StudentCard } from '@/pages/vigil/student-card';
 import { StudentDetailSheet } from '@/pages/vigil/student-detail-sheet';
 import { MediaNodeBadge } from '@/pages/vigil/media-node-badge';
+import { NoticeHistory } from './notice-results';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
 import { VigilDateTime, parseVigilTimestamp } from '@/pages/vigil/timestamp';
 import { getVigilSeverityPresentation, translateApprovalActionError } from '@/pages/vigil/i18n';
@@ -108,6 +110,7 @@ import { cn } from '@/lib/cn';
 import { parseVigilSortKey, type VigilSortKey as SortKey } from '@/pages/vigil/sort';
 import { RecordingDeleteDialog } from '@/pages/vigil/recording-delete-dialog';
 
+const VideoWall = lazy(() => import('./video-wall').then((mod) => ({ default: mod.VideoWall })));
 const LivePlayerDialog = lazy(() =>
   import('@/pages/vigil/live-player-dialog').then((m) => ({ default: m.LivePlayerDialog })),
 );
@@ -664,8 +667,11 @@ function AllContestsPage() {
 }
 
 export function AdminVigilOverviewPage() {
+  const bs = useBootstrap();
+  const viewer = JSON.stringify([bs.domain?.id, bs.user.id]);
+  useLayoutEffect(() => invalidateVigilTokenCache, [viewer]);
   const view = new URL(window.location.href).searchParams.get('view');
-  return view === 'all' ? <AllContestsPage /> : <VigilLiveOverviewPage />;
+  return view === 'all' ? <AllContestsPage key={viewer} /> : <VigilLiveOverviewPage key={viewer} />;
 }
 
 function VigilLiveOverviewPage() {
@@ -1047,7 +1053,79 @@ function updateStudentCard(
   return { ...current, items, counters, audienceCounts };
 }
 
+type CardEvent = Extract<VigilEventMessage, { type: 'student_status_update' | 'screenshot_added' | 'stream_status_change' }>;
+
+function matchesBinding(card: VigilStudentCardData, event: CardEvent) {
+  return card.machineId === event.machineId && card.examSessionId === event.examSessionId
+    && (card.bindingEpoch == null || card.bindingEpoch === event.bindingEpoch);
+}
+
+function applyCardEvent(page: VigilStudentListResponse | null, msg: CardEvent) {
+  return updateStudentCard(page, (card) => matchesBinding(card, msg) && card.status !== 'ended', (card) => {
+    if (msg.type === 'student_status_update') {
+      if (card.lastHeartbeat && msg.lastHeartbeat && card.lastHeartbeat > msg.lastHeartbeat) return card;
+      return {
+        ...card, status: msg.status, lastHeartbeat: msg.lastHeartbeat ?? card.lastHeartbeat,
+        eventCount: msg.eventCount ?? card.eventCount,
+        lockedAt: msg.status === 'locked' ? msg.lockedAt ?? card.lockedAt : null,
+        lockedBy: msg.status === 'locked' ? msg.lockedBy ?? card.lockedBy : null,
+      };
+    }
+    if (msg.type === 'screenshot_added') {
+      if (card.recentScreenshotAt && Date.parse(card.recentScreenshotAt) > Date.parse(msg.ts)) return card;
+      return { ...card, recentScreenshotUrl: msg.thumbUrl || card.recentScreenshotUrl, recentScreenshotAt: msg.ts };
+    }
+    return { ...card, streamState: { ...card.streamState, [msg.streamType]: msg.status } };
+  });
+}
+
+function recordCardEvent(buffer: Map<string, CardEvent>, event: CardEvent) {
+  const key = JSON.stringify([event.machineId, event.type, event.type === 'stream_status_change' ? event.streamType : '']);
+  const previous = buffer.get(key);
+  const same = previous?.examSessionId === event.examSessionId && previous?.bindingEpoch === event.bindingEpoch;
+  if (same && previous?.type === 'screenshot_added' && event.type === 'screenshot_added'
+    && Date.parse(previous.ts) > Date.parse(event.ts)) return;
+  const merge = same && previous?.type === 'student_status_update' && event.type === 'student_status_update';
+  if (merge && previous.lastHeartbeat && event.lastHeartbeat && previous.lastHeartbeat > event.lastHeartbeat) return;
+  buffer.set(key, merge ? {
+    ...previous, ...event, eventCount: event.eventCount ?? previous.eventCount,
+    lastHeartbeat: event.lastHeartbeat ?? previous.lastHeartbeat,
+  } : event);
+}
+
+function selectedBinding(card: VigilStudentCardData) {
+  return JSON.stringify([card.examSessionId, card.machineId, card.bindingEpoch, card.uid]);
+}
+
+// A query change still aborts the old effect. Invalidation of the same query
+// requests one trailing read without discarding its in-flight snapshot.
+function useReadRefresh() {
+  const [version, setVersion] = useState(0);
+  const active = useRef<{ signal: AbortSignal; dirty: boolean } | null>(null);
+  const invalidate = useCallback(() => {
+    if (active.current && !active.current.signal.aborted) active.current.dirty = true;
+    else setVersion((v) => v + 1);
+  }, []);
+  const begin = useCallback((signal: AbortSignal) => {
+    const read = { signal, dirty: false };
+    active.current = read;
+    return () => {
+      if (active.current !== read) return;
+      active.current = null;
+      if (!signal.aborted && read.dirty) setVersion((v) => v + 1);
+    };
+  }, []);
+  return { version, begin, invalidate };
+}
+
 export function AdminVigilExamDetailPage() {
+  const bs = useBootstrap();
+  const examId = isRecord(bs.page.data) ? normalizeContestId(bs.page.data.examId) : '';
+  return <ContestMonitor key={JSON.stringify([bs.domain?.id, bs.user.id, examId])} />;
+}
+
+function ContestMonitor() {
+  useLayoutEffect(() => invalidateVigilTokenCache, []);
   const bs = useBootstrap();
   const pageData = isRecord(bs.page.data) ? bs.page.data : null;
   const examId = normalizeContestId(pageData?.examId);
@@ -1077,6 +1155,8 @@ export function AdminVigilExamDetailPage() {
   });
   const [sortKey, setSortKey] = useState<SortKey>(() => parseVigilSortKey(initialUrl.searchParams.get('sort')));
   const [secondary, setSecondary] = useState<SecondaryView | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [wallOpen, setWallOpen] = useState(false);
   const [groupMessageOpen, setGroupMessageOpen] = useState(false);
   const { sendCommand } = useProctorCommands({ contestId: examId });
   const [recordingDeleteScope, setRecordingDeleteScope] = useState<RecordingDeleteScope | null>(null);
@@ -1113,17 +1193,23 @@ export function AdminVigilExamDetailPage() {
       return next ? { examId, resp: next } : null;
     });
   }, [examId]);
-  const [selection, setSelection] = useState<{ sessionId: string; view: 'detail' | 'live' } | null>(null);
+  const [selection, setSelection] = useState<{ sessionId: string; binding: string; view: 'detail' | 'live' } | null>(null);
   const [studentsLoading, setStudentsLoading] = useState(true);
   const [studentErr, setStudentErr] = useState<string | null>(null);
   const [offlineErr, setOfflineErr] = useState<VigilOfflineError | null>(null);
-  const [reloadVer, setReloadVer] = useState(0);
+  const { version: listVersion, begin: beginList, invalidate: invalidateList } = useReadRefresh();
+  const { version: controlVersion, begin: beginControls, invalidate: invalidateControls } = useReadRefresh();
+  const refreshStudents = useCallback(() => {
+    invalidateList();
+    invalidateControls();
+  }, [invalidateList, invalidateControls]);
   const [controlMeta, setControlMeta] = useState<Pick<
     VigilExamStudentControlsResponse,
-    'contestDomainId' | 'contestType' | 'canManageExamAnswers'
+    'contestDomainId' | 'contestType' | 'canManageExamAnswers' | 'canApproveOpenException' | 'canAdjustClientPerformance'
   > | null>(null);
   const [controlMetaError, setControlMetaError] = useState<string | null>(null);
   const cachedProjectionsRef = useRef<Record<string, StudentControlProjectionPatch>>({});
+  const liveDuringRead = useRef<Map<string, CardEvent> | null>(null);
   const recentSwitchOutRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
@@ -1144,6 +1230,9 @@ export function AdminVigilExamDetailPage() {
     }
     const controller = new AbortController();
     const { signal } = controller;
+    const finish = beginList(signal);
+    const events = new Map<string, CardEvent>();
+    liveDuringRead.current = events;
     setStudentsLoading(true);
     setOfflineErr(null);
     setStudentErr(null);
@@ -1160,27 +1249,34 @@ export function AdminVigilExamDetailPage() {
     )
       .then((resp) => {
         if (signal.aborted) return;
-        setStudentResp((prev) => mergeMonotonicStudentListResponse(resp, prev, cachedProjectionsRef.current));
-        setSelection((current) => current && resp.items.some((s) => s.examSessionId === current.sessionId) ? current : null);
+        liveDuringRead.current = null;
+        const received = [...events.values()];
+        setStudentResp((prev) => {
+          let next = mergeMonotonicStudentListResponse(resp, prev, cachedProjectionsRef.current);
+          for (const event of received) next = applyCardEvent(next, event) ?? next;
+          return next;
+        });
+        setSelection((current) => current && resp.items.some((s) => selectedBinding(s) === current.binding) ? current : null);
         setStudentsLoading(false);
       })
       .catch((e: unknown) => {
         if (signal.aborted || isAbortError(e)) return;
+        liveDuringRead.current = null;
         if (e instanceof VigilOfflineError) setOfflineErr(e);
         else setStudentErr(e instanceof Error && e.message ? e.message : '加载学生列表失败');
         setStudentsLoading(false);
-      });
+      }).finally(finish);
     return () => {
       controller.abort();
     };
-  }, [examId, page, queryDebounced, statusFilter, sortKey, reloadVer, setStudentResp]);
+  }, [examId, page, queryDebounced, statusFilter, sortKey, listVersion, beginList, setStudentResp]);
 
   // Refresh the rolling anomaly window even when no new events arrive.
   useEffect(() => {
     if (!examId) return undefined;
-    const id = setInterval(() => setReloadVer((v) => v + 1), 30000);
+    const id = setInterval(refreshStudents, 30000);
     return () => clearInterval(id);
-  }, [examId]);
+  }, [examId, refreshStudents]);
 
   const counters = studentResp?.counters;
   const totalPages = studentResp ? Math.max(1, Math.ceil(studentResp.total / PAGE_SIZE)) : 1;
@@ -1188,10 +1284,16 @@ export function AdminVigilExamDetailPage() {
   const recordEnabled = typeof pageRecordEnabled === 'boolean' ? pageRecordEnabled : students.some((s) => s.recordEnabled === true);
 
   // ─── Selected student (drawer / quick live-player from double-click) ──
-  const selectedStudent = selection && students.find((s) => s.examSessionId === selection.sessionId);
+  const selectedStudent = selection && students.find((s) => selectedBinding(s) === selection.binding);
   // newEventVersion bumps every time a WS event_added matches the open drawer
   // — the drawer keys its event-list reload off this.
   const [newEventVersion, setNewEventVersion] = useState(0);
+
+  const refreshChangedStudent = useCallback(() => {
+    setSelection(null);
+    toast.error('考生绑定已变更，请在更新后的名单中重新选择。');
+    refreshStudents();
+  }, [refreshStudents]);
 
   const closeStudent = useCallback((open: boolean) => {
     if (!open) setSelection(null);
@@ -1225,6 +1327,7 @@ export function AdminVigilExamDetailPage() {
     const uids = studentUidsKey.split(',').map((raw) => Number(raw)).filter((n) => Number.isSafeInteger(n) && n > 0);
     if (uids.length === 0) return undefined;
     const controller = new AbortController();
+    const finish = beginControls(controller.signal);
     void fetchVigilExamStudentControls(examId, uids, { signal: controller.signal })
       .then((resp) => {
         if (controller.signal.aborted) return;
@@ -1232,6 +1335,8 @@ export function AdminVigilExamDetailPage() {
           contestDomainId: resp.contestDomainId,
           contestType: resp.contestType,
           canManageExamAnswers: resp.canManageExamAnswers,
+          canApproveOpenException: resp.canApproveOpenException,
+          canAdjustClientPerformance: resp.canAdjustClientPerformance,
         });
         setControlMetaError(null);
         for (const uidKey of Object.keys(resp.byUid)) {
@@ -1258,12 +1363,13 @@ export function AdminVigilExamDetailPage() {
       })
       .catch((cause: unknown) => {
         if (controller.signal.aborted || isAbortError(cause)) return;
+        setControlMeta(null);
         setControlMetaError(cause instanceof Error && cause.message ? cause.message : '无法加载 OJ 作答控制信息，请刷新后重试。');
-      });
+      }).finally(finish);
     return () => {
       controller.abort();
     };
-  }, [examId, reloadVer, setStudentResp, studentUidsKey]);
+  }, [examId, controlVersion, beginControls, setStudentResp, studentUidsKey]);
 
   const handleControlStateSynced = useCallback((snapshot: StudentControlSnapshot) => {
     const key = String(snapshot.uid);
@@ -1311,7 +1417,7 @@ export function AdminVigilExamDetailPage() {
     reloadTimer.current = window.setTimeout(() => {
       reloadTimer.current = null;
       lastReloadAtRef.current = Date.now();
-      setReloadVer((v) => v + 1);
+      refreshStudents();
     }, wait);
   }
   function queueApprovalsReload() {
@@ -1407,12 +1513,12 @@ export function AdminVigilExamDetailPage() {
       return;
     }
     if (msg.type === 'command_result') {
-      notifyCommandResult(msg);
+      if (msg.contestId === examId) notifyCommandResult(msg);
       return;
     }
     if (msg.type === 'approval_request' || msg.type === 'approval_resolved') {
       const msgContestId = approvalMessageContestId(msg);
-      if (msgContestId !== null && msgContestId !== examId) return;
+      if (msgContestId !== examId) return;
       queueApprovalsReload();
       if (msg.type === 'approval_resolved') queueStudentsReload();
       return;
@@ -1495,56 +1601,37 @@ export function AdminVigilExamDetailPage() {
     }
     if (!('contestId' in msg) || normalizeContestId(msg.contestId) !== examId) return;
 
-    if (msg.type === 'student_status_update') {
-      if (!msg.examSessionId || !machineIdsOnPage.includes(msg.machineId)) {
+    if (msg.type === 'student_status_update' || msg.type === 'screenshot_added' || msg.type === 'stream_status_change') {
+      const card = students.find((item) => item.machineId === msg.machineId);
+      if (!card || !msg.examSessionId || (card.bindingEpoch != null && msg.bindingEpoch == null)) {
         queueStudentsReload();
         return;
       }
-      const displayedCard = students.find((card) => card.machineId === msg.machineId);
-      if (
-        displayedCard
-        && displayedCard.status === 'ended'
-        && displayedCard.examSessionId !== msg.examSessionId
-        && msg.status !== 'ended'
-      ) {
-        queueStudentsReload();
+      if (!matchesBinding(card, msg)) {
+        if (card.status === 'ended' || (card.examSessionId === msg.examSessionId
+          && (msg.bindingEpoch ?? 0) > (card.bindingEpoch ?? 0))) queueStudentsReload();
         return;
       }
-      const matchesSession = (card: VigilStudentCardData) =>
-        card.machineId === msg.machineId && card.examSessionId === msg.examSessionId && card.status !== 'ended';
-      if (statusFilter.size || sortKey === 'status_priority') queueStudentsReload();
-      setStudentResp((prev) => updateStudentCard(prev, matchesSession, (card) => ({
-        ...card,
-        status: msg.status,
-        lastHeartbeat: msg.lastHeartbeat ?? card.lastHeartbeat,
-        eventCount: msg.eventCount ?? card.eventCount,
-        lockedAt: msg.status === 'locked' ? msg.lockedAt ?? card.lockedAt : null,
-        lockedBy: msg.status === 'locked' ? msg.lockedBy ?? card.lockedBy : null,
-      })));
-    } else if (msg.type === 'screenshot_added') {
-      setStudentResp((prev) => updateStudentCard(prev, (item) => item.machineId === msg.machineId, (card) => ({
-        ...card,
-        recentScreenshotUrl: msg.thumbUrl || card.recentScreenshotUrl,
-        recentScreenshotAt: msg.ts,
-      })));
+      if (liveDuringRead.current) recordCardEvent(liveDuringRead.current, msg);
+      if (msg.type === 'student_status_update' && (statusFilter.size || sortKey === 'status_priority')) queueStudentsReload();
+      setStudentResp((prev) => applyCardEvent(prev, msg));
     } else if (msg.type === 'event_added') {
       if (selectedStudent?.machineId === msg.machineId) setNewEventVersion((v) => v + 1);
-      // One stored event can produce several notifications.
       if (isVigilAnomalySeverity(msg.severity)) queueStudentsReload();
-    } else if (msg.type === 'stream_status_change') {
-      setStudentResp((prev) => updateStudentCard(prev, (item) => item.machineId === msg.machineId, (card) => ({
-        ...card,
-        streamState: { ...card.streamState, [msg.streamType]: msg.status },
-      })));
     }
   }
 
   const { subscribeContest } = useVigilSocket({
     enabled: Boolean(examId),
+    contestId: examId,
     onMessage: handleWsMessage,
+    onResync: () => {
+      queueStudentsReload();
+      queueApprovalsReload();
+    },
     onReconnect: () => {
       if (!examId) return;
-      setReloadVer((v) => v + 1);
+      refreshStudents();
       approvalsQ.retry();
     },
   });
@@ -1579,9 +1666,9 @@ export function AdminVigilExamDetailPage() {
   const onSessionChanged = () => {
     sessionsQ.retry();
     approvalsQ.retry();
-    setReloadVer((v) => v + 1);
+    refreshStudents();
   };
-  const retryStudents = () => setReloadVer((v) => v + 1);
+  const retryStudents = () => refreshStudents();
 
   return (
     <AdminPage
@@ -1691,10 +1778,13 @@ export function AdminVigilExamDetailPage() {
           ]}
         />
 
+        {pageData?.liveEnabled === true && (
+          <Button size="sm" variant="secondary" onClick={() => setWallOpen(true)}>视频墙</Button>
+        )}
+        <Button size="sm" variant="secondary" className="ml-auto" onClick={() => setHistoryOpen(true)}>通知回执</Button>
         <Button
           size="sm"
           variant="primary"
-          className="ml-auto"
           disabled={!studentResp?.audienceCounts || Boolean(offline || studentErr)}
           onClick={() => setGroupMessageOpen(true)}
         >
@@ -1740,9 +1830,9 @@ export function AdminVigilExamDetailPage() {
             <div key={s.machineId} className="w-full min-w-0 [&>button]:w-full [&>button]:min-w-0">
               <StudentCard
                 student={s}
-                onClick={() => setSelection({ sessionId: s.examSessionId, view: 'detail' })}
+                onClick={() => setSelection({ sessionId: s.examSessionId, binding: selectedBinding(s), view: 'detail' })}
                 onDoubleClick={() => {
-                  if (s.status !== 'ended') setSelection({ sessionId: s.examSessionId, view: 'live' });
+                  if (s.status !== 'ended') setSelection({ sessionId: s.examSessionId, binding: selectedBinding(s), view: 'live' });
                 }}
               />
             </div>
@@ -1903,9 +1993,10 @@ export function AdminVigilExamDetailPage() {
       {/* Right-side detail sheet */}
       {selectedStudent && selection?.view === 'detail' ? (
         <StudentDetailSheet
-          key={selectedStudent.examSessionId}
+          key={selectedBinding(selectedStudent)}
           open
           onOpenChange={closeStudent}
+          onTargetChanged={refreshChangedStudent}
           contestId={examId}
           student={selectedStudent}
           recordEnabled={selectedStudent.recordEnabled ?? recordEnabled}
@@ -1915,6 +2006,8 @@ export function AdminVigilExamDetailPage() {
             contestDomainId: controlMeta?.contestDomainId ?? null,
             contestTitle: examTitle ?? null,
             canManageExamAnswers: controlMeta?.canManageExamAnswers ?? false,
+            canAdjustClientPerformance: controlMeta?.canAdjustClientPerformance,
+            canApproveOpenException: controlMeta?.canApproveOpenException,
             loadError: controlMeta ? null : controlMetaError,
           } : null}
           onControlStateSynced={handleControlStateSynced}
@@ -1945,8 +2038,16 @@ export function AdminVigilExamDetailPage() {
         />
       ) : null}
 
+      {wallOpen && pageData?.liveEnabled === true && (
+        <Suspense fallback={<p role="status">正在打开视频墙…</p>}>
+          <VideoWall open contestId={examId} cameraEnabled={pageData.cameraEnabled !== false} onOpenChange={setWallOpen} />
+        </Suspense>
+      )}
+      {historyOpen && <NoticeHistory contestId={examId} onClose={() => setHistoryOpen(false)} />}
+
       {/* Top-bar group message */}
       <SendMessageDialog
+        contestId={examId}
         open={groupMessageOpen}
         onOpenChange={setGroupMessageOpen}
         sendCommand={sendCommand}

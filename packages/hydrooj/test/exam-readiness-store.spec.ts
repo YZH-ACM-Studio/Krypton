@@ -19,7 +19,7 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         const identity = { domainId, uid: 7, contestId: tid, active: true, machineId: 'pc7', vigilSessionId: 'ses7',
             bindingEpoch: 4, bindingRevision: 3, expiresAt: new Date(Date.now() + 100000) };
         await db.collection('exam.events').insertOne({ _id: eventId, schoolId, domainId, type: 'krypton', lifecycle: 'scheduled', contestId: tid, revision: 1 });
-        await db.collection('vigil.client_sessions').insertOne(identity);
+        await db.collection('vigil.client_sessions').insertOne({ ...identity });
         await db.collection('exam.endpointSeatBindings').insertOne({ domainId, schoolId, endpointId: 'pc7', revision: 3, status: 'active' });
         const facts = async (target: VigilSitting, policyRev: number) => ({
             schema: 1, target, bootId: 'boot1', processId: 'process1', policyRev, sequence: 3, observedAt: new Date().toISOString(),
@@ -27,6 +27,21 @@ it('rechecks authority, seat, control and policy before an immutable exception a
         });
         const service = new ReadinessRepository(db, facts, async () => null);
         await service.indexes();
+        const candidateId = new ObjectId();
+        const copy = { ...identity, uid: 8, machineId: 'pc8', vigilSessionId: 'ses8', sid: 'private' };
+        await db.collection('vigil.client_sessions').insertMany([
+            { ...copy, domainId: 'other' }, { ...copy, active: false }, { ...copy, contestId: new ObjectId() },
+            { ...copy, expiresAt: new Date(0) }, { ...copy, bindingEpoch: undefined },
+            { ...copy, _id: candidateId },
+        ]);
+        const rows = await service.activeCandidates(domainId, tid);
+        assert.equal(rows.nextBefore, null);
+        assert.deepEqual(rows.items, [
+            { uid: 8, machineId: 'pc8', sessionId: 'ses8', bindingEpoch: 4 },
+            { uid: 7, machineId: 'pc7', sessionId: 'ses7', bindingEpoch: 4 },
+        ]);
+        assert.deepEqual((await service.activeCandidates(domainId, tid, candidateId)).items, rows.items.slice(1));
+        assert.deepEqual((await service.activeCandidates(domainId, tid, undefined, 7)).items, rows.items.slice(1));
         const policy = { domainId, tid, eventId, schoolId, actorUid: 3, expectedRevision: 0, required: ['cameraFrame' as const, 'recording' as const] };
         const changed = await service.policy(policy);
         assert.equal(changed.revision, 1);

@@ -160,21 +160,21 @@ export function WorkspaceSubjectiveEditor({
   }, [value, disabled, remember]);
   useEffect(() => {
     clearTimeout(previewTimer.current);
-    if (mode === 'edit') return undefined;
-    if (previewValueRef.current === value) return undefined;
-    // Sync immediately on external value reset (e.g. switching questions); debounce local typing.
+    // A recovery choice can arrive before the local snapshot timer runs.
     if (value !== lastLocalEdit.current) {
+      if (lastLocalEdit.current !== null) remember(lastLocalEdit.current, '编辑快照');
       lastLocalEdit.current = value;
       previewValueRef.current = value;
       setPreviewValue(value);
       return undefined;
     }
+    if (mode === 'edit' || previewValueRef.current === value) return undefined;
     previewTimer.current = setTimeout(() => {
       previewValueRef.current = value;
       startTransition(() => setPreviewValue(value));
     }, PREVIEW_DEBOUNCE_MS);
     return () => clearTimeout(previewTimer.current);
-  }, [mode, value]);
+  }, [mode, value, remember]);
   useEffect(() => {
     if (savedValue !== undefined && savedVersion !== undefined && savedVersion > 0) remember(savedValue, '已保存');
   }, [savedValue, savedVersion, remember]);

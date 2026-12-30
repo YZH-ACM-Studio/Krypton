@@ -32,14 +32,46 @@ export interface StreamLease {
   recordingBusy: boolean;
 }
 
+/** pagehide can precede a background tab freeze, so release in the event itself. */
+export function useViewingPage(release: () => void) {
+  const epoch = useRef(1);
+  const [visible, setVisible] = useState<number | null>(() => document.hidden ? null : epoch.current);
+  const releaseRef = useRef(release);
+  releaseRef.current = release;
+  useEffect(() => {
+    const hide = () => {
+      releaseRef.current();
+      epoch.current += 1;
+      setVisible(null);
+    };
+    const sync = () => {
+      if (document.hidden) hide();
+      else setVisible(epoch.current);
+    };
+    window.addEventListener('pagehide', hide);
+    window.addEventListener('pageshow', sync);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', sync);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, []);
+  return visible;
+}
+
 export function useStreamLease(args: {
   open: boolean;
   contestId: string;
   machineId: string;
   expectedSessionId: string;
+  bindingEpoch: number | undefined;
   actor: VigilActor;
 }): StreamLease {
-  const { open, contestId, machineId, expectedSessionId, actor } = args;
+  const { contestId, machineId, expectedSessionId, bindingEpoch, actor } = args;
+  const visible = useViewingPage(() => releaseCurrentLease());
+  const open = args.open && !!bindingEpoch && visible !== null;
   const [state, setState] = useState<VigilWatchState | null>(null);
   const [networkError, setNetworkError] = useState<string | null>(null);
   const [recordingBusy, setRecordingBusy] = useState(false);
@@ -110,7 +142,8 @@ export function useStreamLease(args: {
   async function runWatch(generation: number) {
     if (!isActive(generation)) return;
     try {
-      const next = await watchStudentStream(contestId, machineId, expectedSessionId, actorRef.current);
+      if (!bindingEpoch) return;
+      const next = await watchStudentStream(contestId, machineId, expectedSessionId, bindingEpoch, actorRef.current);
       adopt(next, generation);
     } catch {
       if (!isActive(generation)) return;
@@ -168,7 +201,8 @@ export function useStreamLease(args: {
     const generation = generationRef.current;
     setRecordingBusy(true);
     try {
-      await setManualRecording(contestId, machineId, expectedSessionId, enabled, actorRef.current);
+      if (!bindingEpoch) throw new Error('缺少考生绑定，请重新选择');
+      await setManualRecording(contestId, machineId, expectedSessionId, bindingEpoch, enabled, actorRef.current);
     } catch (error) {
       if (!isActive(generation)) return;
       setRecordingBusy(false);
@@ -210,19 +244,7 @@ export function useStreamLease(args: {
       mountedRef.current = false;
       releaseCurrentLease();
     };
-  }, [open, contestId, machineId, expectedSessionId]);
-
-  useEffect(() => {
-    const onPageHide = () => {
-      // Same boundary as close: drop the timer and generation so a fired renew
-      // cannot watch again, and a watch still in flight is released on arrival.
-      releaseCurrentLease();
-    };
-    window.addEventListener('pagehide', onPageHide);
-    return () => {
-      window.removeEventListener('pagehide', onPageHide);
-    };
-  }, []);
+  }, [open, contestId, machineId, expectedSessionId, bindingEpoch, visible]);
 
   return {
     state,

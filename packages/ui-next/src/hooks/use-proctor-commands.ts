@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { sendProctorCommandV2, VigilOfflineError, type ProctorCommand, type ProctorCommandRequest } from '@/lib/vigil-api';
 import type { CommandResultMsg } from '@/hooks/use-vigil-socket';
 import { toast } from '@/components/ui/toast';
@@ -48,23 +48,36 @@ export function notifyCommandResult(msg: CommandResultMsg): void {
 async function sendSingle(
   request: ProctorCommandRequest,
   machineId: string,
+  signal: AbortSignal,
 ): Promise<{ pushed: number; pendingAck?: boolean; result: CommandResultMsg | null }> {
   // The client can respond before the POST returns its command ID. Retain
   // only this machine's results for the lifetime of the request.
   const early = new Map<string, CommandResultMsg>();
-  let accept = (msg: CommandResultMsg) => { early.set(msg.commandId, msg); };
+  let accept = (msg: CommandResultMsg) => {
+    if (early.has(msg.commandId)) return;
+    if (early.size === 64) early.delete(early.keys().next().value!);
+    early.set(msg.commandId, msg);
+  };
   const receive = (msg: CommandResultMsg) => {
-    if (msg.contestId === request.contestId && msg.machineId === machineId) accept(msg);
+    if (msg.contestId === request.contestId && msg.machineId === machineId
+      && (!msg.examSessionId || ('expectedSessionId' in request && msg.examSessionId === request.expectedSessionId))) accept(msg);
   };
   listeners.add(receive);
+  let cancelWait: (() => void) | undefined;
+  const release = () => {
+    listeners.delete(receive);
+    cancelWait?.();
+  };
+  signal.addEventListener('abort', release, { once: true });
   try {
-    const { command_ids: [commandId], failed, offline, unknown: uncertain } = await sendProctorCommandV2(request);
+    const { command_ids: [commandId], failed, offline, unknown: uncertain } = await sendProctorCommandV2(request, signal);
+    signal.throwIfAborted();
     const identity = { type: 'command_result', contestId: request.contestId, commandId, machineId } as const;
     if (offline.length) return { pushed: 0, result: { ...identity, result: 'client_offline' } };
     if (failed.length) return { pushed: 0, result: { ...identity, result: 'error', errorMessage: '命令投递失败，请查看监考服务日志。' } };
 
     const blockingModal = !uncertain.length && isBlockingShowMessage(request);
-    const settled = early.get(commandId) ?? await new Promise<CommandResultMsg | 'pending_ack'>((resolve) => {
+    const settled = early.get(commandId) ?? await new Promise<CommandResultMsg | 'pending_ack'>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (blockingModal) {
           resolve('pending_ack');
@@ -72,6 +85,10 @@ async function sendSingle(
           resolve({ ...identity, result: 'timeout', errorMessage: '客户端在 5 秒内未回执' });
         }
       }, COMMAND_TIMEOUT_MS);
+      cancelWait = () => {
+        clearTimeout(timer);
+        reject(new DOMException('监考请求已结束', 'AbortError'));
+      };
       accept = (msg) => {
         if (msg.commandId !== commandId) return;
         clearTimeout(timer);
@@ -84,15 +101,31 @@ async function sendSingle(
     return { pushed: uncertain.length && settled.result === 'timeout' ? 0 : 1, result: settled };
   } finally {
     listeners.delete(receive);
+    signal.removeEventListener('abort', release);
   }
 }
 
 export function useProctorCommands({ contestId }: { contestId: string }) {
+  const pending = useRef(new Set<AbortController>());
+  useEffect(() => {
+    const requests = pending.current;
+    return () => {
+      for (const controller of requests) controller.abort();
+      requests.clear();
+    };
+  }, [contestId]);
   const sendCommand = useCallback(
     async (input: SendCommandInput): Promise<SendCommandOutcome> => {
       const { label = COMMAND_LABELS[input.command] || input.command, ...body } = input;
       const request = { contestId, ...body };
       const id = toast.loading(`${body.targetMachineId ? '' : '群发'}${label}…`);
+      const controller = new AbortController();
+      pending.current.add(controller);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 25000);
       try {
         if (!body.targetMachineId) {
           const {
@@ -104,7 +137,8 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
             skipped,
             skipped_targets: skippedTargets = [],
             command_ids: commandIds,
-          } = await sendProctorCommandV2(request);
+          } = await sendProctorCommandV2(request, controller.signal);
+          controller.signal.throwIfAborted();
           const count = pushed.length;
           const lockedSkipped = skippedTargets.filter((item) => item.reason === 'target_screen_locked').length;
           const otherSkipped = skippedTargets.length - lockedSkipped;
@@ -134,13 +168,14 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
           return { pushed: count, result: null };
         }
 
-        const { pushed, pendingAck, result } = await sendSingle(request, body.targetMachineId);
+        const { pushed, pendingAck, result } = await sendSingle(request, body.targetMachineId, controller.signal);
+        controller.signal.throwIfAborted();
         if (pendingAck) {
           toast.info(`${label}已送达终端`, { id, description: PENDING_ACK_COPY });
           return { pushed, pendingAck: true, result: null };
         }
         if (result?.result === 'ok') {
-          toast.success(`${label}已完成`, { id });
+          toast.success(body.command === 'capture_screenshot' ? '截屏已进入本机补传队列' : `${label}已完成`, { id });
         } else if (result?.result === 'client_offline') {
           toast.error(`${label}失败`, { id, description: '学生客户端离线' });
         } else if (result?.result === 'timeout') {
@@ -150,12 +185,19 @@ export function useProctorCommands({ contestId }: { contestId: string }) {
         }
         return { pushed, result };
       } catch (error) {
-        if (error instanceof SyntaxError || (error instanceof VigilOfflineError && ['network', 'non_json', 'server_5xx'].includes(error.reason))) {
+        if (controller.signal.aborted && !timedOut) {
+          toast.dismiss(id);
+          return { pushed: 0, result: null, unconfirmed: true };
+        }
+        if (timedOut || error instanceof SyntaxError || (error instanceof VigilOfflineError && ['network', 'non_json', 'server_5xx'].includes(error.reason))) {
           toast.error(`${label}结果未知`, { id, description: '未收到有效的推送结果，请勿重复发送。请先核对监考记录。' });
           return { pushed: 0, result: null, unconfirmed: true };
         }
         toast.error(`${label}失败`, { id, description: error instanceof Error ? error.message : '网络错误' });
         throw error;
+      } finally {
+        clearTimeout(timer);
+        pending.current.delete(controller);
       }
     },
     [contestId],

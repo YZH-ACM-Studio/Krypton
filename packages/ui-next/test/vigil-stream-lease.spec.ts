@@ -30,6 +30,7 @@ interface LeaseArgs {
   contestId: string;
   machineId: string;
   expectedSessionId: string;
+  bindingEpoch: number;
   actor: VigilActor;
 }
 
@@ -97,7 +98,7 @@ async function mountOpen(overrides: Partial<LeaseArgs> = {}) {
     open: true,
     contestId: 'c1',
     machineId: 'm1',
-    expectedSessionId: 'sess-1',
+    expectedSessionId: 'sess-1', bindingEpoch: 3,
     ...overrides,
     actor,
   };
@@ -129,7 +130,7 @@ describe('useStreamLease', () => {
     const { result } = await mountOpen({ actor });
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, actor);
     expect(result.current.state?.status).toBe('starting');
     expect(result.current.networkError).toBe(null);
     expect(result.current.recordingBusy).toBe(false);
@@ -137,7 +138,7 @@ describe('useStreamLease', () => {
 
   it('watches when open flips from false to true and not before', async () => {
     const actor = actorOf();
-    const props: LeaseArgs = { open: false, contestId: 'c1', machineId: 'm1', expectedSessionId: 'sess-1', actor };
+    const props: LeaseArgs = { open: false, contestId: 'c1', machineId: 'm1', expectedSessionId: 'sess-1', bindingEpoch: 3, actor };
     const { result, rerender } = renderLease(props);
     await settle();
     await advance(60_000);
@@ -149,7 +150,7 @@ describe('useStreamLease', () => {
     await settle();
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, actor);
     expect(result.current.state?.status).toBe('starting');
     expect(result.current.networkError).toBe(null);
   });
@@ -202,7 +203,7 @@ describe('useStreamLease', () => {
     expect(api.renewStudentStream).toHaveBeenCalledTimes(1);
     expect(api.renewStudentStream).toHaveBeenCalledWith('lease_1');
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 3, actor);
     expect(result.current.state?.leaseId).toBe('lease_2');
     expect(result.current.state?.status).toBe('starting');
     expect(result.current.networkError).toBe(null);
@@ -222,7 +223,7 @@ describe('useStreamLease', () => {
     const { actor, result } = await mountOpen();
 
     await advance(2000);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 3, actor);
     expect(result.current.state?.reason).toBe('session_changed');
     await advance(60_000);
     expect(api.renewStudentStream).toHaveBeenCalledTimes(1);
@@ -261,7 +262,7 @@ describe('useStreamLease', () => {
     const { result } = await mountOpen({ actor });
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, actor);
     expect(result.current.state).toBe(null);
     expect(result.current.networkError).toBe(NETWORK_ERROR);
 
@@ -270,7 +271,7 @@ describe('useStreamLease', () => {
 
     await advance(1);
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 3, actor);
     expect(result.current.networkError).toBe(null);
     expect(result.current.state).toEqual(recovered);
 
@@ -349,6 +350,36 @@ describe('useStreamLease', () => {
 
     await advance(60_000);
     expect(api.renewStudentStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases while hidden and watches the current student when visible again', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    try {
+      const { result } = await mountOpen();
+      hidden.mockReturnValue(true);
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_1');
+      expect(result.current.state).toBeNull();
+      await advance(30000);
+      expect(api.renewStudentStream).not.toHaveBeenCalled();
+      hidden.mockReturnValue(false);
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      await settle();
+      expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
+  it('rebounds when hide and show are batched in one render', async () => {
+    await mountOpen();
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      window.dispatchEvent(new Event('pageshow'));
+    });
+    await settle();
+    expect(api.releaseStudentStream).toHaveBeenCalledTimes(1);
+    expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
   });
 
   it('releases the current lease on pagehide', async () => {
@@ -448,7 +479,7 @@ describe('useStreamLease', () => {
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_1');
     expect(result.current.state).toBe(null);
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 3, actor);
 
     await advance(60_000);
     expect(api.renewStudentStream).not.toHaveBeenCalled();
@@ -500,7 +531,7 @@ describe('useStreamLease', () => {
     });
 
     expect(api.setManualRecording).toHaveBeenCalledTimes(1);
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', true, actor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, true, actor);
     expect(result.current.recordingBusy).toBe(true);
     expect(api.renewStudentStream).not.toHaveBeenCalled();
 
@@ -679,7 +710,7 @@ describe('useStreamLease', () => {
     await act(async () => {
       await result.current.setRecording(false);
     });
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', false, actor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, false, actor);
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_1');
     expect(result.current.state).toMatchObject({
       leaseId: '', status: 'failed', reason: 'session_changed', recording: false,
@@ -703,7 +734,7 @@ describe('useStreamLease', () => {
       await result.current.setRecording(true);
     });
 
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', true, actor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, true, actor);
     expect(result.current.recordingBusy).toBe(false);
     expect(api.renewStudentStream).not.toHaveBeenCalled();
   });
@@ -718,14 +749,14 @@ describe('useStreamLease', () => {
     await advance(60_000);
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, actor);
 
     await act(async () => {
       await result.current.setRecording(true);
     });
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(1);
-    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', true, nextActor);
+    expect(api.setManualRecording).toHaveBeenCalledWith('c1', 'm1', 'sess-1', 3, true, nextActor);
   });
 
   it('re-watches and releases the previous lease when contestId or machineId changes', async () => {
@@ -736,18 +767,18 @@ describe('useStreamLease', () => {
       .mockResolvedValueOnce(watchState({ leaseId: 'lease_c' }));
     const view = await mountOpen({ actor });
 
-    view.rerender({ open: true, contestId: 'c2', machineId: 'm1', expectedSessionId: 'sess-1', actor });
+    view.rerender({ open: true, contestId: 'c2', machineId: 'm1', expectedSessionId: 'sess-1', bindingEpoch: 3, actor });
     await settle();
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_a');
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm1', 'sess-1', 3, actor);
     expect(view.result.current.state?.leaseId).toBe('lease_b');
 
-    view.rerender({ open: true, contestId: 'c2', machineId: 'm2', expectedSessionId: 'sess-2', actor });
+    view.rerender({ open: true, contestId: 'c2', machineId: 'm2', expectedSessionId: 'sess-2', bindingEpoch: 3, actor });
     await settle();
     expect(api.releaseStudentStream).toHaveBeenCalledWith('lease_b');
     expect(api.watchStudentStream).toHaveBeenCalledTimes(3);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm2', 'sess-2', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c2', 'm2', 'sess-2', 3, actor);
     expect(view.result.current.state?.leaseId).toBe('lease_c');
   });
 
@@ -761,10 +792,10 @@ describe('useStreamLease', () => {
     act(() => { void result.current.setRecording(false); });
     expect(result.current.recordingBusy).toBe(true);
 
-    rerender({ ...initialProps, expectedSessionId: 'sess-2' });
+    rerender({ ...initialProps, bindingEpoch: 5 });
     await settle();
     expect(api.releaseStudentStream).toHaveBeenCalledWith('first');
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-2', actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 5, actor);
     expect(result.current.recordingBusy).toBe(false);
     await act(async () => {
       pending.resolve({ ok: true, requested: false });
@@ -773,7 +804,7 @@ describe('useStreamLease', () => {
     expect(result.current.state?.leaseId).toBe('second');
     expect(api.renewStudentStream).not.toHaveBeenCalled();
     await act(async () => { await result.current.setRecording(true); });
-    expect(api.setManualRecording).toHaveBeenLastCalledWith('c1', 'm1', 'sess-2', true, actor);
+    expect(api.setManualRecording).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 5, true, actor);
     expect(api.renewStudentStream).toHaveBeenCalledWith('second');
   });
 
@@ -833,10 +864,10 @@ describe('useStreamLease', () => {
     const actor = actorOf();
     const { result, rerender } = await mountOpen({ actor });
 
-    rerender({ open: true, contestId: 'c2', machineId: 'm1', expectedSessionId: 'sess-1', actor });
+    rerender({ open: true, contestId: 'c2', machineId: 'm1', expectedSessionId: 'sess-1', bindingEpoch: 3, actor });
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', 'sess-1', actor);
-    expect(api.watchStudentStream).toHaveBeenNthCalledWith(2, 'c2', 'm1', 'sess-1', actor);
+    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', 'sess-1', 3, actor);
+    expect(api.watchStudentStream).toHaveBeenNthCalledWith(2, 'c2', 'm1', 'sess-1', 3, actor);
 
     await act(async () => {
       first.resolve(watchState({ leaseId: 'lease_old', renewAfterMs: 2000, status: 'starting' }));
@@ -872,8 +903,8 @@ describe('useStreamLease', () => {
     await settle();
 
     expect(api.watchStudentStream).toHaveBeenCalledTimes(2);
-    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', 'sess-1', actor);
-    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', nextActor);
+    expect(api.watchStudentStream).toHaveBeenNthCalledWith(1, 'c1', 'm1', 'sess-1', 3, actor);
+    expect(api.watchStudentStream).toHaveBeenLastCalledWith('c1', 'm1', 'sess-1', 3, nextActor);
   });
 
   it('does not set networkError or retry watch when watch rejects after close', async () => {

@@ -126,8 +126,24 @@ export class ReadinessRepository {
     private get sessions() { return this.db.collection<VigilClientSessionDoc>('vigil.client_sessions'); }
 
     async indexes() {
+        await this.sessions.createIndex({ domainId: 1, contestId: 1, active: 1, _id: -1 }, { name: 'exam_gate_candidates' });
         await this.policies.createIndex({ domainId: 1, tid: 1, schoolId: 1 }, { name: 'exam_gate_by_school' });
         await this.approvals.createIndex({ key: 1, policyRev: 1, 'intent.roundNo': 1, approvedAt: -1 }, { name: 'exam_gate_grants' });
+    }
+
+    async activeCandidates(domainId: string, tid: ObjectId, before?: ObjectId, uid?: number) {
+        const rows = await this.sessions.find({
+            domainId, contestId: tid, active: true, expiresAt: { $gt: new Date() },
+            bindingEpoch: { $gt: 0 }, bindingRevision: { $gt: 0 },
+            ...(before && { _id: { $lt: before } }), ...(uid && { uid }),
+        }, { projection: { uid: 1, machineId: 1, vigilSessionId: 1, bindingEpoch: 1 } }).sort({ _id: -1 }).limit(51).toArray();
+        const page = rows.slice(0, 50);
+        return {
+            items: page.map(({ uid: student, machineId, vigilSessionId: sessionId, bindingEpoch }) => ({
+                uid: student, machineId, sessionId, bindingEpoch,
+            })),
+            nextBefore: rows.length > 50 ? page[49]._id.toHexString() : null,
+        };
     }
 
     async readPolicy(target: PolicyTarget): Promise<GatePolicy> {

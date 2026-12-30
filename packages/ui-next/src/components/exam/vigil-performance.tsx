@@ -181,7 +181,7 @@ function entries(items?: Record<string, string>) {
   return Object.entries(items ?? {}).map(([k, v]) => `${label(k)} · ${label(v)}`).join('，');
 }
 
-function MachineDetail({ item }: { item: VigilMachineResult }) {
+export function MachineDetail({ item }: { item: VigilMachineResult }) {
   return (
     <div className="space-y-2">
       {item.denied.length ? <Alert tone="danger">{item.denied.map(rejection).join('，')}</Alert> : null}

@@ -19,6 +19,10 @@ interface Page {
 const issued = new Map<string, { view: Page; machine: string; expires: number; started: number }>();
 const tag = (s: string) => createHash('sha256').update(s).digest('hex');
 
+export function vigilSessionTag(session: string) {
+    return tag(`vigil-page:${session}`);
+}
+
 export function clientPageBinding(identity: Identity, row: unknown) {
     if (!identity.sid || !identity.vigilSessionId || !identity.uid || !isRecord(row)
         || row.vigilSessionId !== identity.vigilSessionId || row.domainId !== identity.domainId || row.uid !== identity.uid
@@ -28,7 +32,7 @@ export function clientPageBinding(identity: Identity, row: unknown) {
     return {
         machineId: row.machineId, bindingEpoch: row.bindingEpoch, trace: examLoadTrace(identity.sid),
         tid: row.contestId instanceof ObjectId ? row.contestId.toHexString() : '',
-        sessionTag: tag(`vigil-page:${identity.vigilSessionId}`),
+        sessionTag: vigilSessionTag(identity.vigilSessionId),
     };
 }
 

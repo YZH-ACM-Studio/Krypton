@@ -3,6 +3,7 @@ import { parseTeachTab, setDrawRounds, teachPath, teachTabsFor, summarizeSetSett
 import type { TeachStatus, TeachTab, TeachType } from '@hydrooj/common';
 import { Eye, MoreHorizontal } from 'lucide-react';
 import { useRef, useState } from 'react';
+import { TeacherReadiness } from '@/components/exam/vigil-readiness';
 import { TeacherDevices } from '@/components/exam/vigil-teacher-devices';
 import type { ReactNode } from 'react';
 import { flushSync } from 'react-dom';
@@ -628,7 +629,10 @@ function WorkbenchView({
       {container.type !== 'practice' && container.vigilEnabled && caps.canAdjustClientPerformance ? (
         <TeacherDevices key={container.id} tid={container.id} />
       ) : null}
-      {caps.role === 'collaborator' && !caps.canEditContent && !caps.canAdjustClientPerformance ? (
+      {container.type !== 'practice' && container.vigilEnabled && caps.canApproveOpenException ? (
+        <TeacherReadiness key={`review-${container.id}`} type={container.type} tid={container.id} />
+      ) : null}
+      {caps.role === 'collaborator' && !caps.canEditContent && !caps.canAdjustClientPerformance && !caps.canApproveOpenException ? (
         <Alert tone="info">
           {caps.canManageExamAnswers
             ? `当前以「${roleBadgeLabel ?? '协作者'}」身份进入此题目集，可管理本场考生作答，但不可修改设置、参与范围、题单或删除题目集。`

@@ -27,10 +27,15 @@
  * Auto-reconnects with exponential backoff. Token comes from the same
  * `/api/admin/vigil/dashboard-token` endpoint used by lib/vigil-api.ts.
  */
+import { isRecord } from '@hydrooj/common';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getVigilDashboardCredentials,
   isAbortError,
+  parseVigilNetworkWindowUpdate,
+  parseVigilStudentControlUpdate,
+  type VigilNetworkWindowUpdateMsg,
+  type VigilStudentControlUpdateMsg,
   VigilOfflineError,
   type VigilEventSeverity,
   type VigilStudentStatus,
@@ -81,6 +86,7 @@ export interface StudentStatusUpdateMsg {
   contestId: string;
   machineId: string;
   examSessionId: string;
+  bindingEpoch?: number;
   status: VigilStudentStatus;
   lastHeartbeat?: string | null;
   eventCount?: number;
@@ -89,6 +95,8 @@ export interface StudentStatusUpdateMsg {
 }
 
 export interface ScreenshotAddedMsg {
+  examSessionId?: string;
+  bindingEpoch?: number;
   type: 'screenshot_added';
   contestId: string;
   machineId: string;
@@ -99,6 +107,8 @@ export interface ScreenshotAddedMsg {
 }
 
 export interface EventAddedMsg {
+  examSessionId?: string;
+  bindingEpoch?: number;
   type: 'event_added';
   contestId: string;
   machineId: string;
@@ -111,6 +121,8 @@ export interface EventAddedMsg {
 }
 
 export interface CommandResultMsg {
+  examSessionId?: string;
+  bindingEpoch?: number;
   type: 'command_result';
   contestId: string;
   commandId: string;
@@ -121,6 +133,8 @@ export interface CommandResultMsg {
 }
 
 export interface StreamStatusChangeMsg {
+  examSessionId?: string;
+  bindingEpoch?: number;
   type: 'stream_status_change';
   contestId: string;
   machineId: string;
@@ -130,6 +144,8 @@ export interface StreamStatusChangeMsg {
 
 export type VigilEventMessage =
   | SnapshotMsg
+  | VigilStudentControlUpdateMsg
+  | VigilNetworkWindowUpdateMsg
   | ApprovalRequestMsg
   | ApprovalResolvedMsg
   | SessionLifecycleMsg
@@ -141,6 +157,37 @@ export type VigilEventMessage =
   | (ContestSubscription & { type: 'subscription_ack' })
   | StreamStatusChangeMsg;
 
+function validMessage(msg: unknown): msg is VigilEventMessage {
+  if (!isRecord(msg) || typeof msg.type !== 'string') return false;
+  const text = (value: unknown) => typeof value === 'string' && value.length > 0;
+  const optional = (value: unknown) => value == null || typeof value === 'string';
+  const oneOf = (value: unknown, choices: string[]) => typeof value === 'string' && choices.includes(value);
+  if (msg.type === 'network_window_update') return parseVigilNetworkWindowUpdate(msg) !== null;
+  if (msg.type === 'student_control_update') return parseVigilStudentControlUpdate(msg) !== null;
+  if (msg.type === 'dashboard.snapshot') {
+    return [msg.clients, msg.recent_events, msg.recent_commands, msg.recent_screenshots].every(Array.isArray) && text(msg.sent_at);
+  }
+  if (msg.type === 'client_event') return isRecord(msg.event);
+  if (msg.type === 'approval_request') return isRecord(msg.approval);
+  if (msg.type === 'approval_resolved') return text(msg.approvalId) && optional(msg.sessionId) && oneOf(msg.status, ['approved', 'rejected']);
+  if (oneOf(msg.type, ['session_opened', 'session_closed', 'session_transferred'])) return text(msg.sessionId) && isRecord(msg.payload);
+  if (!text(msg.contestId) || !text(msg.machineId)) return false;
+  if (msg.bindingEpoch !== undefined && (!Number.isSafeInteger(msg.bindingEpoch) || Number(msg.bindingEpoch) < 1)) return false;
+  if (msg.type === 'student_status_update') {
+    return optional(msg.examSessionId) && optional(msg.lockedAt) && optional(msg.lastHeartbeat)
+      && oneOf(msg.status, ['online', 'anomaly', 'offline', 'disconnected', 'locked', 'ended'])
+      && (msg.lockedBy == null || Number.isSafeInteger(msg.lockedBy))
+      && (msg.eventCount === undefined || (Number.isSafeInteger(msg.eventCount) && Number(msg.eventCount) >= 0));
+  }
+  if (msg.type === 'command_result') {
+    return text(msg.commandId) && optional(msg.examSessionId) && optional(msg.errorMessage)
+      && oneOf(msg.result, ['ok', 'client_offline', 'timeout', 'error']);
+  }
+  if (msg.type === 'screenshot_added') return text(msg.screenshotId) && text(msg.ts) && optional(msg.thumbUrl);
+  if (msg.type === 'stream_status_change') return oneOf(msg.streamType, ['screen', 'camera']) && oneOf(msg.status, ['started', 'stopped', 'failed']);
+  return msg.type === 'event_added' && text(msg.eventId) && oneOf(msg.severity, ['info', 'low', 'medium', 'warning', 'high', 'error', 'critical']);
+}
+
 /* ─── Hook API ─────────────────────────────────────────────────────────── */
 
 export interface ContestSubscription {
@@ -151,6 +198,8 @@ export interface ContestSubscription {
 }
 
 interface UseVigilSocketOptions {
+  contestId?: string;
+  onResync?: () => void;
   onMessage?: (msg: VigilEventMessage) => void;
   onReconnect?: () => void;
   /** Pass false to disable connecting (e.g. on demand). Default true. */
@@ -170,7 +219,7 @@ export interface UseVigilSocket {
 }
 
 export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket {
-  const { enabled = true } = opts;
+  const { enabled = true, contestId } = opts;
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [lastSnapshot, setLastSnapshot] = useState<SnapshotMsg | null>(null);
@@ -208,13 +257,20 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
 
   const subscribeContest = useCallback(
     (sub: ContestSubscription | null) => {
+      const previous = subscriptionRef.current;
+      if (contestId && sub && (sub.contestId !== contestId || (previous?.contestId === sub.contestId
+        && previous.page === sub.page && previous.pageSize === sub.pageSize
+        && previous.machineIds.length === sub.machineIds.length
+        && previous.machineIds.every((machine, i) => machine === sub.machineIds[i])))) return;
       subscriptionRef.current = sub;
       sendSubscription(sub);
     },
-    [sendSubscription],
+    [sendSubscription, contestId],
   );
 
   useEffect(() => {
+    if (contestId && subscriptionRef.current?.contestId !== contestId) subscriptionRef.current = null;
+    setConnected(false);
     if (!enabled) return undefined;
     let cancelled = false;
     let opened = false;
@@ -236,11 +292,14 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
       try {
         const tk = await getVigilDashboardCredentials(signal);
         if (cancelled || signal.aborted) return;
-        const url = `${tk.vigilWsUrl}?token=${encodeURIComponent(tk.token)}`;
-        const ws = new WebSocket(url);
+        const url = new URL(tk.vigilWsUrl);
+        url.searchParams.set('token', tk.token);
+        if (contestId) url.searchParams.set('view', 'contest');
+        const ws = new WebSocket(url.toString());
+        let sequence = 0;
         wsRef.current = ws;
         ws.onopen = () => {
-          if (cancelled || signal.aborted) return;
+          if (cancelled || signal.aborted || wsRef.current !== ws) return;
           setConnected(true);
           reconnectAttempt.current = 0;
           if (subscriptionRef.current) sendSubscription(subscriptionRef.current);
@@ -248,19 +307,57 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
           opened = true;
         };
         ws.onclose = () => {
-          if (cancelled || signal.aborted) return;
+          if (cancelled || signal.aborted || wsRef.current !== ws) return;
+          wsRef.current = null;
           setConnected(false);
           retry();
         };
         ws.onmessage = (ev) => {
-          if (cancelled || signal.aborted) return;
-          let msg: VigilEventMessage;
+          if (cancelled || signal.aborted || wsRef.current !== ws) return;
+          let raw: unknown;
           try {
-            msg = JSON.parse(ev.data) as VigilEventMessage;
+            raw = JSON.parse(String(ev.data));
           } catch {
             console.error('[vigil] 监考连接收到无法解析的消息');
+            if (contestId) handlers.current.onResync?.();
             return;
           }
+          if (!isRecord(raw) || typeof raw.type !== 'string') {
+            console.warn('[vigil] 缺少监考消息类型');
+            if (contestId) handlers.current.onResync?.();
+            return;
+          }
+          if (contestId) {
+            const seq = raw.sequence;
+            if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq <= 0) {
+              console.warn('[vigil] 缺少监考消息序号', { contestId, sequence });
+              handlers.current.onResync?.();
+              return;
+            }
+            if (seq <= sequence) return;
+            const previous = sequence;
+            sequence = seq;
+            if (sequence !== previous + 1) {
+              console.warn('[vigil] 监考消息缺失', { contestId, previous, sequence });
+              handlers.current.onResync?.();
+              return;
+            }
+            const active = subscriptionRef.current;
+            if (active?.contestId !== contestId || raw.type === 'pong' || raw.type === 'dashboard.snapshot') return;
+            if (raw.type === 'subscription_ack') {
+              if (raw.contestId === contestId && raw.page === active.page && Array.isArray(raw.machineIds)
+                && raw.machineIds.length === active.machineIds.length
+                && raw.machineIds.every((id: unknown, index: number) => active.machineIds[index] === id)) handlers.current.onResync?.();
+              return;
+            }
+            if (raw.contestId !== contestId && !raw.type.startsWith('session_')) return;
+          }
+          if (!validMessage(raw)) {
+            console.warn('[vigil] 监考消息内容不完整', { contestId, sequence });
+            if (contestId) handlers.current.onResync?.();
+            return;
+          }
+          const msg = raw;
           if (msg.type === 'dashboard.snapshot') setLastSnapshot(msg);
           handlers.current.onMessage?.(msg);
         };
@@ -291,7 +388,7 @@ export function useVigilSocket(opts: UseVigilSocketOptions = {}): UseVigilSocket
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [enabled, sendSubscription]);
+  }, [enabled, sendSubscription, contestId]);
 
   return { connected, lastSnapshot, subscribeContest };
 }

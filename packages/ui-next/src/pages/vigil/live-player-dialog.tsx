@@ -111,6 +111,7 @@ export function LivePlayerDialog({
     contestId,
     machineId: student.machineId,
     expectedSessionId: student.examSessionId,
+    bindingEpoch: student.bindingEpoch,
     actor: { uid: bs.user.id, displayName: bs.user.name },
   });
   const [recordingSwitch, setRecordingSwitch] = useState<RecordingSwitch>(null);
@@ -151,7 +152,7 @@ export function LivePlayerDialog({
     switchMoved.current = false;
     setRecordingSwitch(null);
     setRecordError(null);
-  }, [open, contestId, student.machineId, student.examSessionId]);
+  }, [open, contestId, student.machineId, student.examSessionId, student.bindingEpoch]);
 
   useEffect(() => {
     if (recordError === null) return undefined;
@@ -434,12 +435,17 @@ function LiveVideoCanvas({
  * An mpegts error destroys the player, shows a reconnect notice, and creates
  * a new player after 2 seconds for as long as the dialog stays open.
  */
-function LiveVideo({ src, kind, className }: { src: string; kind: 'screen' | 'camera'; className?: string }) {
+export function LiveVideo({ src, kind, className, wallGrant }: {
+  src: string;
+  kind: 'screen' | 'camera';
+  className?: string;
+  wallGrant?: string;
+}) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [brokenAttempt, setBrokenAttempt] = useState<number | null>(null);
-  const [muted, setMuted] = useState(kind === 'screen');
-  const mutedRef = useRef(kind === 'screen');
+  const [muted, setMuted] = useState(kind === 'screen' || Boolean(wallGrant));
+  const mutedRef = useRef(muted);
   const [playback, setPlayback] = useState<'starting' | 'playing' | 'blocked'>('starting');
   const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
   const playRef = useRef<((withSound: boolean) => void) | null>(null);
@@ -461,25 +467,12 @@ function LiveVideo({ src, kind, className }: { src: string; kind: 'screen' | 'ca
       const current = player;
       if (current === null) return;
       player = null;
-      try {
-        current.pause();
-      } catch {
-        /* ignore */
-      }
-      try {
-        current.unload();
-      } catch {
-        /* ignore */
-      }
-      try {
-        current.detachMediaElement();
-      } catch {
-        /* ignore */
-      }
-      try {
-        current.destroy();
-      } catch {
-        /* ignore */
+      for (const step of ['pause', 'unload', 'detachMediaElement', 'destroy'] as const) {
+        try {
+          current[step]();
+        } catch (error) {
+          console.warn('[vigil.live] player cleanup failed', { kind, step, reason: playbackErrorName(error) });
+        }
       }
     };
 
@@ -542,13 +535,25 @@ function LiveVideo({ src, kind, className }: { src: string; kind: 'screen' | 'ca
     try {
       player = mpegts.createPlayer(
         { type: 'flv', isLive: true, url: src, hasAudio: kind === 'camera', hasVideo: true },
-        { enableStashBuffer: false, liveBufferLatencyChasing: true, lazyLoad: false },
+        {
+          enableStashBuffer: false,
+          liveBufferLatencyChasing: true,
+          lazyLoad: false,
+          ...(wallGrant && {
+            headers: { 'X-Vigil-Wall': wallGrant },
+            autoCleanupSourceBuffer: true,
+            autoCleanupMaxBackwardDuration: 12,
+            autoCleanupMinBackwardDuration: 4,
+          }),
+        },
       );
       player.on(mpegts.Events.ERROR, onError);
+      video.addEventListener('ended', onError);
       player.attachMediaElement(video);
       player.load();
       void requestPlayback(!mutedRef.current);
-    } catch {
+    } catch (error) {
+      console.warn('[vigil.live] player setup failed', { kind, reason: playbackErrorName(error) });
       onError();
     }
 
@@ -556,16 +561,17 @@ function LiveVideo({ src, kind, className }: { src: string; kind: 'screen' | 'ca
       disposed = true;
       playRef.current = null;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      video.removeEventListener('ended', onError);
       destroyPlayer();
       try {
         video.pause();
-      } catch {
-        /* ignore */
+      } catch (error) {
+        console.warn('[vigil.live] element cleanup failed', { kind, reason: playbackErrorName(error) });
       }
       video.removeAttribute('src');
       video.load();
     };
-  }, [attempt, kind, src, supported]);
+  }, [attempt, kind, src, supported, wallGrant]);
 
   if (!supported) {
     return (
@@ -581,7 +587,7 @@ function LiveVideo({ src, kind, className }: { src: string; kind: 'screen' | 'ca
         ref={videoRef}
         muted={muted}
         playsInline
-        className={cn('w-full', kind === 'camera' ? 'aspect-[4/3] object-cover' : 'h-full object-contain')}
+        className={cn('w-full', !wallGrant && kind === 'camera' ? 'aspect-[4/3] object-cover' : 'h-full object-contain')}
         controls={false}
       />
       {!interrupted && playback === 'blocked' && (
@@ -592,7 +598,7 @@ function LiveVideo({ src, kind, className }: { src: string; kind: 'screen' | 'ca
           </Button>
         </div>
       )}
-      {kind === 'camera' && !interrupted && playback !== 'blocked' && (
+      {!wallGrant && kind === 'camera' && !interrupted && playback !== 'blocked' && (
         <div className="flex cursor-default flex-col items-start gap-1 bg-surface-raised px-2 py-1.5 text-xs text-fg">
           <p role="status">{playback === 'starting' ? '检测到摄像头推流，正在加载画面…' : playbackNotice ?? (muted ? '摄像头已静音' : '摄像头声音已开启')}</p>
           <Button

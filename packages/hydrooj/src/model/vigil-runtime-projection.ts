@@ -63,7 +63,7 @@ export function projectChecks(data: unknown, seats: RuntimeSeat[]): VigilSeatRes
     });
 }
 
-function projectMachines(data: unknown, seats: RuntimeSeat[]): VigilMachineResult[] {
+export function projectMachines(data: unknown, seats: RuntimeSeat[]): VigilMachineResult[] {
     if (!Array.isArray(data) || data.length !== seats.length) broken();
     const current = new Map(seats.map((s) => [s.machineId, s]));
     return data.map((r) => {

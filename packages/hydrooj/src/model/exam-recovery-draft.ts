@@ -111,7 +111,7 @@ export async function readRecovery(scope: RecoveryScope, store = storage, pid?: 
         items: ids.map((id) => {
             const problem = problemFor(scope, id);
             const row = byPid.get(id);
-            const meta = { problemRev: problem.problemRev, answerRev: problem.answerRev };
+            const meta = { problemRev: problem.problemRev, answerRev: problem.answerRev, lastOperationId: row?.operationId };
             if (!row || row.kind === 'discarded') {
                 return { ...state(id, row, row ? 'discarded' : 'empty'), ...meta, body: undefined };
             }

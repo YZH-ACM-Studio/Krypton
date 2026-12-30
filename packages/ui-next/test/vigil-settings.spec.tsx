@@ -161,3 +161,14 @@ describe('考前设备与性能', () => {
     expect(await screen.findByRole('button', { name: '全场自检' })).toBeInTheDocument();
   });
 });
+
+it('requests effective values for the selected sitting and rejects a different machine result', async () => {
+  setup();
+  vi.mocked(postJson).mockResolvedValue({ ...pilot, state: 'effective' });
+  const mounted = render(<VigilSettings eventId="exam" machineId="pc1" expectedSessionId="s1" bindingEpoch={1} />);
+  await screen.findByText('本机当前配置');
+  expect(bodies()).toContainEqual({ action: 'effective', machineId: 'pc1', expectedSessionId: 's1', bindingEpoch: 1 });
+  mounted.rerender(<VigilSettings eventId="exam" machineId="pc2" expectedSessionId="s2" bindingEpoch={2} />);
+  await screen.findByText(/无法确认当前机位/);
+  expect(screen.queryByText('本机当前配置')).toBeNull();
+});

@@ -207,7 +207,7 @@ function makeWorkspace(patch: {
   };
 }
 
-function makeProblems(includeAll = true): Record<string, unknown> {
+function makeProblems(includeAll = true, textFill = false): Record<string, unknown> {
   if (!includeAll) return {};
   return {
     [String(SINGLE_PID)]: {
@@ -237,7 +237,7 @@ function makeProblems(includeAll = true): Record<string, unknown> {
       content: '补全二分查找代码。',
       config: {
         type: 'program_fill',
-        mode: 'compile',
+        mode: textFill ? 'text' : 'compile',
         langs: ['cc.cc17o2'],
         template: {
           lang: 'cc.cc17o2',
@@ -351,6 +351,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   flushEndCodeDrafts();
   restoreLocation();
   restoreLocation = () => {};
@@ -705,6 +706,49 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
     expect(screen.getByText(/还有 1 道题的修改未保存/)).toBeInTheDocument();
   });
 
+  it('rechecks control after pause, resumes recovery only and allows manual save on recovery outage', async () => {
+    let current = makeControl();
+    const ws = makeWorkspace({ autoSaveBeforeEnd: false });
+    const bs = makeBootstrap(ws);
+    Object.assign(bs.page.data as object, { vigilPage: {
+      uid: 42, domainId: 'system', tid: TID, bindingEpoch: 7, page: 2, trace: 'a'.repeat(16), sessionTag: 'b'.repeat(64), stage: 'roundOpened',
+    } });
+    const attempts: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/visible')) return Response.json({ confirmed: true, page: 2, trace: 'a'.repeat(16) });
+      if (options.method === 'POST') {
+        attempts.push(JSON.parse(String(options.body)));
+        return new Response('', { status: 503 });
+      }
+      return Response.json({
+        sessionId: 'session', bindingEpoch: 7, controlVersion: current.controlVersion, paperRev: 'paper.1', roundId: ROUND_ID, mode: 'regular',
+        items: [{ pid: SINGLE_PID, problemRev: 'q1', answerRev: 'none', status: 'empty', revision: 0, updatedAt: null }],
+      });
+    });
+    transport.getJson.mockImplementation(async (path) => path.includes('control-status')
+      ? { ...current, serverNow: new Date(Date.now()).toISOString() } : { roundId: ROUND_ID, drafts: [] });
+    transport.postJson.mockResolvedValue({ accepted: true, changed: [SINGLE_PID], unchanged: [], versions: { [SINGLE_PID]: 1 } });
+    render(<BootstrapProvider bootstrap={bs}><SetWorkspacePage /></BootstrapProvider>);
+    await act(flushMicrotasks);
+    await advance(4000);
+    fireEvent.click(screen.getByRole('radio', { name: /B\. 队列/ }));
+    current = makeControl({ controlVersion: 2, paused: true, canWrite: false, blockReason: 'exam_control_paused' });
+    await advance(1000);
+    expect(screen.getByRole('radio', { name: /B\. 队列/ })).toBeDisabled();
+    await advance(4000);
+    expect(attempts).toEqual([]);
+    current = makeControl({ controlVersion: 3 });
+    await advance(6000);
+    await advance(16000);
+    expect(attempts).toEqual([expect.objectContaining({ controlVersion: 3, bindingEpoch: 7,
+      items: [expect.objectContaining({ pid: SINGLE_PID, body: { q1: 'B' } })] })]);
+    expect(screen.getByText(/暂存失败/)).toBeVisible();
+    expect(transport.postJson).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /保存本题型答案/ }));
+    await act(flushMicrotasks);
+    expect(transport.postJson).toHaveBeenCalledTimes(1);
+  });
+
   it('enforces a50/a51/a52/a53: 30s pre-end auto-save obeys pause suppression, catch-up on resume in last 30s, reschedule on extend, never submits when paused through D or disabled', async () => {
     // A50: paused across D-30s, resumed at D-15s -> triggers ONE catch-up save with new expectedControlVersion!
     const ws = makeWorkspace({ autoSaveBeforeEnd: true });
@@ -898,8 +942,30 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
     );
   });
 
-  it('handles tab sleep/wake, OS clock jump, offline first action sync, and hand-in expectedControlVersion', async () => {
+  it.each(['browser', 'client'] as const)('handles sleep, clock jump, offline save and reconnect before %s hand-in', async (mode) => {
     const ws = makeWorkspace({ autoSaveBeforeEnd: false });
+    ws.mode = mode;
+    const bs = makeBootstrap(ws);
+    const finishes: unknown[] = [];
+    if (mode === 'client') {
+      const proof = { uid: 42, domainId: 'system', tid: TID, bindingEpoch: 9, page: 7,
+        trace: 'a'.repeat(16), sessionTag: 'c'.repeat(64), stage: 'roundOpened' };
+      Object.assign(bs.page.data as object, { vigilPage: proof });
+      vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+        if (url.endsWith('/visible')) return Response.json({ confirmed: true, page: 7, trace: proof.trace });
+        if (url.endsWith('/finish')) {
+          finishes.push(JSON.parse(String(options.body)));
+          return Response.json({
+            preview: { tid: TID, operationId: 'operation.1', revision: 'd'.repeat(64), action: 'handIn', mode: 'regular', roundId: ROUND_ID },
+            result: { operationId: 'operation.1', state: 'accepted', next: 'exit' },
+          });
+        }
+        return Response.json({
+          roundId: ROUND_ID, mode: 'regular', paperRev: 'p1', controlVersion: statusFail ? 1 : 3, bindingEpoch: 9, sessionId: 's1',
+          items: [{ status: 'empty', pid: SINGLE_PID, revision: 0, updatedAt: null, problemRev: 'q1', answerRev: 'none' }],
+        });
+      });
+    }
     let statusFail = false;
     const current = makeControl({ controlVersion: 3, paused: false, canWrite: true });
     transport.getJson.mockImplementation(async (path) => {
@@ -915,7 +981,7 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
       .mockResolvedValueOnce({ accepted: true, changed: [SINGLE_PID], unchanged: [], versions: { [SINGLE_PID]: 1 } })
       .mockResolvedValue({ closed: true, roundId: ROUND_ID });
 
-    render(<BootstrapProvider bootstrap={makeBootstrap(ws)}><SetWorkspacePage /></BootstrapProvider>);
+    render(<BootstrapProvider bootstrap={bs}><SetWorkspacePage /></BootstrapProvider>);
     await act(async () => { await flushMicrotasks(); });
 
     // OS wall-clock jump +10m does NOT prematurely trigger disconnect read-only
@@ -962,6 +1028,17 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
       '保存答案失败。',
     );
     fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+    if (mode === 'client') {
+      await act(flushMicrotasks);
+      fireEvent.click(screen.getByRole('button', { name: '确认交卷' }));
+      await act(flushMicrotasks);
+      expect(finishes).toMatchObject([
+        { phase: 'preview', bindingEpoch: 9 },
+        { phase: 'confirm', bindingEpoch: 9, operationId: 'operation.1', revision: 'd'.repeat(64) },
+      ]);
+      expect(transport.postJson).toHaveBeenCalledTimes(2);
+      return;
+    }
     const handInBtns = screen.getAllByRole('button', { name: '交卷' });
     await act(async () => {
       fireEvent.click(handInBtns[handInBtns.length - 1]);
@@ -1021,6 +1098,78 @@ describe('anchored clock & poller reconnect / pause / auto-save', () => {
       expect(poller.current().status.controlVersion).toBe(2);
     } finally {
       poller.stop();
+    }
+  });
+
+  it.each(['manual', 'end', 'uncertain', 'inflight'] as const)('preserves a formal text fill through obscuring (%s)', async (mode) => {
+    setLocation(`/paper/${TID}`, `?section=problems&q=${FILL_PID}`);
+    const start = '2026-10-18T09:59:20.000Z';
+    vi.setSystemTime(Date.parse(start));
+    const ws = makeWorkspace({
+      control: makeControl({ serverNow: start, controlVersion: 1, effectiveDeadlineAt: END_ISO }),
+      autoSaveBeforeEnd: mode === 'end',
+    });
+    let current = ws.examControl!;
+    transport.getJson.mockImplementation(async (path) => {
+      if (path.includes('/round/answers')) {
+ return { roundId: ROUND_ID,
+        drafts: [{ pid: FILL_PID, answers: { r1: 'A' }, submittedAnswers: { r1: 'A' }, version: 4 }] };
+}
+      if (path.includes('/round/control-status')) return { ...current, serverNow: new Date(Date.now()).toISOString() };
+      throw new Error(`unexpected GET ${path}`);
+    });
+    const pending = Promise.withResolvers<Record<string, unknown>>();
+    if (mode === 'inflight') transport.postJson.mockReturnValueOnce(pending.promise);
+    if (mode === 'uncertain') transport.postJson.mockRejectedValueOnce(new Error('回执未送达'));
+    transport.postJson.mockResolvedValue({ versions: { [FILL_PID]: 5 } });
+    render(<BootstrapProvider bootstrap={makeBootstrap(ws, makeProblems(true, true))}><SetWorkspacePage /></BootstrapProvider>);
+    await act(async () => { await flushMicrotasks(); });
+    expect(screen.getByLabelText('第 1 空')).toHaveValue('A');
+    fireEvent.change(screen.getByLabelText('第 1 空'), { target: { value: 'B' } });
+    if (mode === 'uncertain' || mode === 'inflight') {
+      fireEvent.click(screen.getByRole('button', { name: '保存本题型答案' }));
+      await act(async () => { await flushMicrotasks(); });
+      fireEvent.change(screen.getByLabelText('第 1 空'), { target: { value: 'C' } });
+    }
+    current = makeControl({
+      controlVersion: 2, obscurePaper: true, canWrite: false, blockReason: 'exam_control_network_wait',
+      networkWait: { waiting: true, reason: 'switch_machine_lock_pending', obscurePaper: true, confirmedLockUntil: null },
+    });
+    await advance(5000);
+    expect(screen.queryByLabelText('第 1 空')).toBeNull();
+    await advance(15000);
+    expect(transport.postJson).toHaveBeenCalledTimes(mode === 'uncertain' || mode === 'inflight' ? 1 : 0);
+    current = makeControl({ controlVersion: 3, canWrite: true, effectiveDeadlineAt: END_ISO });
+    await advance(5000);
+    expect(screen.getByLabelText('第 1 空')).toHaveValue(mode === 'uncertain' || mode === 'inflight' ? 'C' : 'B');
+    if (mode === 'inflight') {
+      await act(async () => {
+        pending.resolve({ versions: { [FILL_PID]: 5 } });
+        await flushMicrotasks();
+      });
+      expect(screen.getByLabelText('第 1 空')).toHaveValue('C');
+      expect(screen.getByText('还有 1 道题的修改未保存')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '保存本题型答案' }));
+      await act(async () => { await flushMicrotasks(); });
+      expect(transport.postJson.mock.calls[1]?.[1]).toMatchObject({
+        expectedControlVersion: 3,
+        items: [{ pid: FILL_PID, body: { r1: 'C' }, baseVersion: 5 }],
+      });
+      return;
+    }
+    if (mode !== 'end') {
+      expect(screen.getByText('还有 1 道题的修改未保存')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '保存本题型答案' }));
+      await act(async () => { await flushMicrotasks(); });
+    }
+    expect(transport.postJson.mock.calls.at(-1)?.[1]).toMatchObject({
+      expectedControlVersion: 3, kind: 'program_fill', roundId: ROUND_ID,
+      items: [{ pid: FILL_PID, body: { r1: 'B' }, baseVersion: 4 }],
+    });
+    if (mode === 'uncertain') {
+      expect(transport.postJson.mock.calls[1]?.[1]).toEqual({ ...transport.postJson.mock.calls[0]?.[1], expectedControlVersion: 3 });
+      expect(screen.getByLabelText('第 1 空')).toHaveValue('C');
+      expect(screen.getByText('还有 1 道题的修改未保存')).toBeInTheDocument();
     }
   });
 

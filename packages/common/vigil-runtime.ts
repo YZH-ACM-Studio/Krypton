@@ -1,4 +1,4 @@
-import { isPlainObject } from './object-guards';
+import { bool, choice, dictionary, distinct, fail, id, int, label, list, record, utc } from './vigil-wire';
 
 export const VIGIL_CHECKS = ['build', 'service', 'network', 'display', 'disk', 'ffmpeg', 'cameraFrame', 'microphone', 'recording'] as const;
 export type VigilCheck = typeof VIGIL_CHECKS[number];
@@ -93,65 +93,6 @@ const catalog: Record<VigilPlane, Record<string, readonly string[]>> = {
         'vigil.monitor': ['configure_monitor'],
     },
 };
-
-function fail(reason = 'invalid_vigil_payload'): never {
-    throw new TypeError(reason);
-}
-
-function record(value: unknown, required: string, optional = '') {
-    if (!isPlainObject(value)) return fail();
-    const fields = required.split(' ');
-    const allowed = new Set([...fields, ...optional.split(' ').filter(Boolean)]);
-    if (fields.some((key) => !Object.hasOwn(value, key))
-        || Object.keys(value).some((key) => !allowed.has(key) || value[key] === undefined)) return fail();
-    return value;
-}
-
-function choice<const T extends readonly string[]>(value: unknown, allowed: T): T[number] {
-    if (typeof value !== 'string' || !allowed.includes(value)) return fail();
-    return value;
-}
-
-function int(value: unknown, max = Number.MAX_SAFE_INTEGER, min = 1) {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max ? value : fail();
-}
-
-function bool(value: unknown) {
-    return typeof value === 'boolean' ? value : fail();
-}
-
-function id(value: unknown) {
-    return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(value) ? value : fail();
-}
-
-function label(value: unknown, max: number) {
-    return typeof value === 'string' && value.trim() && value.length <= max && !value.includes('\0') ? value : fail();
-}
-
-function utc(value: unknown, now?: number) {
-    if (typeof value !== 'string' || value.length !== 24 || !Number.isFinite(Date.parse(value))
-        || new Date(value).toISOString() !== value) return fail();
-    if (now !== undefined && (!Number.isFinite(now) || Date.parse(value) <= now)) return fail('expired');
-    return value;
-}
-
-function list<T>(value: unknown, map: (v: unknown) => T, max: number, min = 1) {
-    if (!Array.isArray(value) || value.length < min || value.length > max) return fail();
-    return Array.from(value, map);
-}
-
-function distinct<T>(items: T[], key: (item: T) => string): T[] {
-    if (new Set(items.map(key)).size !== items.length) return fail('duplicate_vigil_item');
-    return items;
-}
-
-function dictionary<T>(value: unknown, parse: (raw: unknown) => T): Record<string, T> {
-    if (!isPlainObject(value) || Object.keys(value).length > 32) return fail();
-    return Object.fromEntries(Object.entries(value).map(([key, raw]) => {
-        if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(key)) return fail();
-        return [key, parse(raw)];
-    }));
-}
 
 const machineFields = 'domainId eventId machineId bindingRev';
 export function parseVigilTarget(value: unknown): VigilTarget {
@@ -330,4 +271,158 @@ export function parseVigilReadinessView(raw: unknown): VigilReadinessView {
     const result = { blocking: items(row.blocking), warnings: items(row.warnings), excepted: items(row.excepted) };
     distinct([...result.blocking, ...result.warnings, ...result.excepted], (item) => item);
     return result;
+}
+
+export function parseVigilCandidates(raw: unknown) {
+    const page = record(raw, 'items nextBefore');
+    const items = list(page.items, (item) => {
+        const row = record(item, 'uid machineId sessionId bindingEpoch');
+        return { uid: int(row.uid), machineId: id(row.machineId), sessionId: id(row.sessionId), bindingEpoch: int(row.bindingEpoch) };
+    }, 50, 0);
+    distinct(items, (item) => item.sessionId);
+    return { items, nextBefore: page.nextBefore === null ? null : id(page.nextBefore) };
+}
+
+export type VigilCandidate = ReturnType<typeof parseVigilCandidates>['items'][number];
+
+export function parseVigilReadinessDetail(raw: unknown, candidate: VigilCandidate, tid: string, domainId?: string) {
+    const row = record(raw, 'target policyRev controlVersion intent required items action blocking warnings excepted');
+    const target = parseVigilSitting(row.target);
+    if (target.tid !== tid || (domainId && target.domainId !== domainId) || target.uid !== candidate.uid
+        || target.machineId !== candidate.machineId || target.sessionId !== candidate.sessionId || target.bindingEpoch !== candidate.bindingEpoch) {
+        return fail('exam_target_changed');
+    }
+    const { blocking, warnings, excepted } = row;
+    const checks = parseVigilReadinessView({ blocking, warnings, excepted });
+    const required = list(row.required, (key) => choice(key, VIGIL_CHECKS), VIGIL_CHECKS.length, 0);
+    const items = list(row.items, parseVigilFact, VIGIL_CHECKS.length, 0);
+    distinct(required, (key) => key);
+    distinct(items, (fact) => fact.item);
+    if ([...checks.blocking, ...checks.excepted].some((key) => !required.includes(key))) return fail('invalid_required_checks');
+    const intent = record(row.intent, 'roundNo roundId');
+    return {
+        target, ...checks, required, items, policyRev: int(row.policyRev), controlVersion: int(row.controlVersion, Number.MAX_SAFE_INTEGER, 0),
+        intent: { roundId: intent.roundId === null ? null : id(intent.roundId), roundNo: int(intent.roundNo) },
+        action: choice(row.action, ['start', 'switch', 'reboot', 'restartGui', 'reconnect']),
+    };
+}
+
+export type VigilReadinessDetail = ReturnType<typeof parseVigilReadinessDetail>;
+
+export const VIGIL_WALL_LIMIT = 50;
+
+export interface VigilWallPick {
+    machineId: string;
+    expectedSessionId: string;
+    bindingEpoch: number;
+    kind: 'screen' | 'camera';
+}
+
+export interface VigilWallItem extends VigilWallPick {
+    state: 'starting' | 'failed' | 'live';
+    reason: string | null;
+    dvr: string | null;
+    play?: { path: string; grant: string; streamGeneration: number };
+}
+
+export interface VigilWallView {
+    revision: string | null;
+    limit: number;
+    remaining: number;
+    local: number;
+    used: number;
+    projected: number;
+    ttlMs: number;
+    renewAfterMs: number;
+    items: VigilWallItem[];
+}
+
+export type VigilWallChange =
+    | { action: 'current' }
+    | { action: 'preview'; selection: VigilWallPick[] }
+    | { action: 'replace'; selection: VigilWallPick[]; revision: string; operationId: string }
+    | { action: 'renew' | 'release'; revision: string };
+
+export function parseVigilWallScope(raw: unknown) {
+    const data = record(raw, 'viewerUid pageId domainId tid');
+    return { viewerUid: int(data.viewerUid), domainId: id(data.domainId), tid: id(data.tid), pageId: id(data.pageId) };
+}
+
+const wallFields = 'machineId expectedSessionId bindingEpoch kind';
+
+function wallPick(data: Record<string, unknown>): VigilWallPick {
+    return {
+        machineId: id(data.machineId),
+        expectedSessionId: id(data.expectedSessionId),
+        bindingEpoch: int(data.bindingEpoch),
+        kind: choice(data.kind, ['screen', 'camera']),
+    };
+}
+
+function wallRows<T extends VigilWallPick>(raw: unknown, read: (entry: unknown) => T): T[] {
+    if (!Array.isArray(raw) || raw.length > VIGIL_WALL_LIMIT) return fail();
+    const parsed = raw.map(read);
+    if (new Set(parsed.map((r) => `${r.machineId}/${r.kind}`)).size !== parsed.length) return fail();
+    return parsed;
+}
+
+export function parseVigilWallRequest(raw: unknown): VigilWallChange & { pageId: string } {
+    const data = record(raw, 'action pageId', 'selection operationId revision');
+    const pageId = id(data.pageId);
+    const action = choice(data.action, ['current', 'preview', 'replace', 'renew', 'release']);
+    switch (action) {
+        case 'current':
+            record(raw, 'action pageId');
+            return { action, pageId };
+        case 'renew':
+        case 'release':
+            record(raw, 'action pageId revision');
+            return { action, pageId, revision: id(data.revision) };
+        case 'preview':
+        case 'replace': {
+            record(raw, action === 'preview' ? 'action pageId selection' : 'action pageId revision operationId selection');
+            const selection = wallRows(data.selection, (item) => wallPick(record(item, wallFields)));
+            return action === 'preview' ? { action, pageId, selection }
+                : { action, pageId, selection, revision: id(data.revision), operationId: id(data.operationId) };
+        }
+        default: return fail();
+    }
+}
+
+function readWallItem(raw: unknown): VigilWallItem {
+    const item = record(raw, `${wallFields} state reason dvr`, 'play');
+    const row: VigilWallItem = {
+        ...wallPick(item),
+        state: choice(item.state, ['starting', 'failed', 'live']),
+        dvr: item.dvr === null ? null : choice(item.dvr, ['notRequired', 'pending', 'writing', 'failed', 'sealed']),
+        reason: item.reason === null ? null : label(item.reason, 256),
+    };
+    if (row.state === 'live') {
+        const play = record(item.play, 'path grant streamGeneration');
+        if (typeof play.path !== 'string' || !/^\/api\/vigil\/wall\/[a-f0-9]{32}$/u.test(play.path)
+            || typeof play.grant !== 'string' || !/^[A-Za-z0-9_-]{32}$/u.test(play.grant)) return fail();
+        row.play = { path: play.path, grant: play.grant, streamGeneration: int(play.streamGeneration) };
+    } else if (item.play !== undefined) return fail();
+    return row;
+}
+
+export function parseVigilWallView(raw: unknown): VigilWallView {
+    const data = record(raw, 'revision used remaining local projected limit items ttlMs renewAfterMs');
+    const items = wallRows(data.items, readWallItem);
+    const limit = int(data.limit, VIGIL_WALL_LIMIT);
+    const used = int(data.used, limit, items.length);
+    const ttlMs = int(data.ttlMs, 300000, 1000);
+    if (limit !== VIGIL_WALL_LIMIT || data.local !== items.length || data.remaining !== limit - used
+        || (items.length && data.revision === null)) return fail();
+    return {
+        revision: data.revision === null ? null : id(data.revision),
+        used,
+        items,
+        limit,
+        ttlMs,
+        local: items.length,
+        remaining: limit - used,
+        projected: int(data.projected, limit, 0),
+        renewAfterMs: int(data.renewAfterMs, ttlMs - 1, 250),
+    };
 }

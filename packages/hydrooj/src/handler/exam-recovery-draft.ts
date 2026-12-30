@@ -15,6 +15,7 @@ import { parseProblemConfigObject } from '../lib/problem-config';
 import { parseRoundTid } from '../lib/set-answer-request';
 import { participantKey, withSetParticipantBoundary, withVigilIdentity } from '../lib/set-participant-boundary';
 import { assertSetAudience, assertSetParticipation } from '../lib/set-participation-access';
+import { vigilSessionTag } from '../lib/vigil-page';
 import { PRIV } from '../model/builtin';
 import * as contest from '../model/contest';
 import { getParticipationMode, isTeamBatchFinalizationPending } from '../model/contest-participation';
@@ -51,13 +52,15 @@ export async function recoveryBinding(handler: Handler, tid: ObjectId, teamId: O
     const doc = teamId
         ? await guard.assertActiveTeamSubmissionSession(key, domainId, tid, uid, teamId)
         : await guard.currentClientSession(key);
-    if (!isRecord(doc) || doc.domainId !== domainId || doc.uid !== uid || doc.active === false
+    if (!isRecord(doc) || doc.domainId !== domainId || doc.uid !== uid || doc.active !== true
         || !(doc.expiresAt instanceof Date) || !(doc.expiresAt.getTime() > Date.now())
         || !(doc.contestId instanceof ObjectId) || !doc.contestId.equals(tid)
         || typeof doc.vigilSessionId !== 'string' || !doc.vigilSessionId
         || typeof doc.machineId !== 'string' || !doc.machineId
         || typeof doc.bindingEpoch !== 'number' || !Number.isSafeInteger(doc.bindingEpoch) || doc.bindingEpoch < 1
         || (doc.participationMode === 'team') !== Boolean(teamId)) refuse('target_changed');
+    // A still-open document must not adopt a different student's new cookie.
+    if (handler.request.headers?.['x-vigil-page'] !== `${vigilSessionTag(doc.vigilSessionId)}.${doc.bindingEpoch}`) refuse('target_changed');
     return { sessionId: doc.vigilSessionId, bindingEpoch: doc.bindingEpoch, machine: doc.machineId };
 }
 
@@ -213,6 +216,7 @@ export async function withRecoveryScope<T>(
 
 class RecoveryHandler extends Handler {
     async get() {
+        this.response.addHeader('Cache-Control', 'private, no-store');
         const raw = this.request.query?.pid;
         if (raw !== undefined && (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(+raw))) refuse('pid');
         const pid = raw === undefined ? undefined : Number(raw);
@@ -220,6 +224,7 @@ class RecoveryHandler extends Handler {
     }
 
     async post() {
+        this.response.addHeader('Cache-Control', 'private, no-store');
         const request = parseRecoveryRequest(this.request.body);
         this.response.body = await withRecoveryScope(this, request.items.map((item) => item.pid), async (scope) => {
             const items = await writeRecovery(scope, request);

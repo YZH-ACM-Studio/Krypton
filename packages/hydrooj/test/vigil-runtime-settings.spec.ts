@@ -67,6 +67,13 @@ it('binds self-checks, approvals, persistent profiles and rollout commits to the
         }, async (path, data) => {
             calls.push({ path, data });
             const { operationId, policyRev } = data;
+            if (path === 'settings/current') {
+                return {
+                    target: current.seats[0].sitting, requested: { jpegQuality: 45 }, source: { jpegQuality: 'machine' },
+                    actual: { jpegQuality: 55 }, desiredRevision: 6, actualRevision: 5, state: 'applying',
+                    denied: [], restart: [], trace: 'private',
+                };
+            }
             if (path === 'preflight/submit') {
                 return { operationId, policyRev, cancelled: false, expiresAt: data.expiresAt,
                     seats: current.seats.map(({ machineId, bindingRev, seatId }, i) => ({
@@ -92,6 +99,22 @@ it('binds self-checks, approvals, persistent profiles and rollout commits to the
         const action = async (body: Record<string, unknown>) => repo.run(domainId, eventId, 4, {
             reason: '考试前检查', version: (await view()).version, ...body,
         });
+        const selected = { machineId: 'm1', expectedSessionId: 's1', bindingEpoch: 1 };
+        const readDevice = () => action({ action: 'effective', ...selected });
+        const effective = await readDevice();
+        assert.equal(effective.machines.length, 1);
+        assert.equal(effective.machines[0].actual.jpegQuality, 55);
+        assert.equal(effective.machines[0].actualRevision, 5);
+        assert.ok(!JSON.stringify(effective).includes('private'));
+        assert.deepEqual(calls[0], { path: 'settings/current', data: { target: seat(1).sitting } });
+        await assert.rejects(action({ action: 'effective', ...selected, bindingEpoch: 2 }));
+        await assert.rejects(action({ action: 'effective', ...selected, expectedSessionId: 's2' }));
+        await assert.rejects(action({ action: 'effective', ...selected, machineId: 'm2', expectedSessionId: 's2' }));
+        current.rights.adjust = false;
+        await assert.rejects(readDevice());
+        assert.deepEqual(calls.map((c) => c.path), ['settings/current', 'settings/current']);
+        calls.length = 0;
+        current.rights.adjust = true;
         const check = await action({ action: 'check' });
         const order = calls.at(-1)!.data;
         assert.equal(check.seats[0].items.cameraFrame.state, 'failed');

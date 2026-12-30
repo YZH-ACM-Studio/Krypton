@@ -26,6 +26,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/display';
 import { EmptyState } from '@/components/ui/empty-state';
+import { ReadinessPanel } from '@/components/exam/vigil-readiness';
+import { TeacherDevices } from '@/components/exam/vigil-teacher-devices';
 import { StudentAnswerControlPanel } from '@/components/exam/student-answer-control-panel';
 import type { StudentControlSnapshot } from '@/lib/exam-control-api';
 // Vigil server returns naive UTC strings (no Z suffix). Use VigilDateTime
@@ -45,6 +47,7 @@ import {
   setManualRecording,
   startBrowserDownload,
   VigilOfflineError,
+  VigilSessionChangedError,
   type VigilStudentCard,
   type VigilStudentEvent,
 } from '@/lib/vigil-api';
@@ -52,6 +55,7 @@ import { useBootstrap } from '@/lib/bootstrap';
 import { useProctorCommands } from '@/hooks/use-proctor-commands';
 import { StatusPill, statusLabel } from '@/pages/vigil/student-card';
 import { ConfirmActionDialog } from '@/pages/vigil/confirm-action-dialog';
+import { DiagnosticDialog, EvidenceSummary } from './device-reports';
 import { SendMessageDialog } from '@/pages/vigil/send-message-dialog';
 import { RecordingPlaybackDialog } from '@/pages/vigil/recording-playback-dialog';
 import { EventDetailDialog } from '@/pages/vigil/event-detail-dialog';
@@ -66,12 +70,15 @@ export interface VigilStudentDetailControlContext {
   contestDomainId?: string | null;
   contestTitle?: string | null;
   canManageExamAnswers: boolean;
+  canAdjustClientPerformance?: boolean;
+  canApproveOpenException?: boolean;
   loadError?: string | null;
 }
 
 interface StudentDetailSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onTargetChanged?: () => void;
   contestId: string;
   student: VigilStudentCard | null;
   /** From AdminVigilExamDetailPage; needed to forward camera/recording UI. */
@@ -87,6 +94,7 @@ interface StudentDetailSheetProps {
 export function StudentDetailSheet({
   open,
   onOpenChange,
+  onTargetChanged,
   contestId,
   student,
   recordEnabled,
@@ -103,13 +111,14 @@ export function StudentDetailSheet({
   // Lock expectedSessionId & uid per opened machine so a same-machine session/student swap
   // immediately blocks exam control actions (A41), while allowing the drawer to navigate
   // cleanly across different machines.
-  const lockedTargetRef = useRef<{ machineId: string; examSessionId: string; uid: number | null } | null>(null);
+  const lockedTargetRef = useRef<{ machineId: string; examSessionId: string; bindingEpoch?: number; uid: number | null } | null>(null);
   if (!open || !student) {
     lockedTargetRef.current = null;
   } else if (lockedTargetRef.current === null || lockedTargetRef.current.machineId !== student.machineId) {
     lockedTargetRef.current = {
       machineId: student.machineId,
       examSessionId: student.examSessionId,
+      bindingEpoch: student.bindingEpoch,
       uid: student.uid ?? null,
     };
   }
@@ -120,12 +129,14 @@ export function StudentDetailSheet({
     && lockedTarget.machineId === student.machineId
     && (
       student.examSessionId !== lockedTarget.examSessionId
-      || (lockedTarget.uid !== null && (student.uid ?? null) !== lockedTarget.uid)
+      || student.bindingEpoch !== lockedTarget.bindingEpoch
+      || (student.uid ?? null) !== lockedTarget.uid
     ),
   );
 
   const [confirmLock, setConfirmLock] = useState(false);
-  const [confirmFlush, setConfirmFlush] = useState(false);
+  const [readinessOpen, setReadinessOpen] = useState(false);
+  const [diagnosticOpen, setDiagnosticOpen] = useState(false);
   const [messageOpen, setMessageOpen] = useState(false);
   const [liveOpen, setLiveOpen] = useState(false);
   const [recordingOpen, setRecordingOpen] = useState(false);
@@ -136,27 +147,41 @@ export function StudentDetailSheet({
   const stopAttemptRef = useRef<Record<string, number>>({});
   const [stopInflight, setStopInflight] = useState<Readonly<Record<string, number>>>({});
   const [stopRecordingErrors, setStopRecordingErrors] = useState<Readonly<Record<string, string>>>({});
-  const stopRecordingBusy = student != null && (stopInflight[student.examSessionId] ?? 0) > 0;
-  const stopRecordingError = student == null ? null : stopRecordingErrors[student.examSessionId] ?? null;
+  const stopKey = JSON.stringify([student?.examSessionId, student?.bindingEpoch]);
+  const stopRecordingBusy = student != null && (stopInflight[stopKey] ?? 0) > 0;
+  const stopRecordingError = student == null ? null : stopRecordingErrors[stopKey] ?? null;
 
   // Reload events whenever the sheet opens for a new student or when a WS
   // `event_added` matching this machineId arrives (newEventVersion bump).
   const eventMachineId = student?.machineId;
   useEffect(() => {
     if (!open || !eventMachineId) return undefined;
-    let cancelled = false;
+    const controller = new AbortController();
+    if (!student?.examSessionId || !student.bindingEpoch || sameMachineSessionChanged) {
+      setEvents([]);
+      setEventsErr('考生绑定已变更，请刷新名单');
+      setEventsLoading(false);
+      return undefined;
+    }
     setEventsLoading(true);
     setEventsErr(null);
     setDownloadError(null);
-    listStudentEvents(contestId, eventMachineId, { limit: 100 })
+    listStudentEvents(contestId, eventMachineId, {
+      limit: 100, expectedSessionId: student.examSessionId, bindingEpoch: student.bindingEpoch, signal: controller.signal,
+    })
       .then((rows) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setEvents(rows);
         setEventsLoading(false);
       })
       .catch((e) => {
-        if (cancelled) return;
-        if (e instanceof VigilOfflineError) {
+        if (controller.signal.aborted) return;
+        setEvents([]);
+        if (e instanceof VigilSessionChangedError) {
+          setSelectedEvent(null);
+          onTargetChanged?.();
+          setEventsErr(e.message);
+        } else if (e instanceof VigilOfflineError) {
           setEventsErr('反作弊服务不可用');
         } else {
           setEventsErr(e?.message || '加载失败');
@@ -164,9 +189,9 @@ export function StudentDetailSheet({
         setEventsLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [open, eventMachineId, student?.examSessionId, contestId, newEventVersion]);
+  }, [open, eventMachineId, student?.examSessionId, student?.bindingEpoch, contestId, newEventVersion, onTargetChanged, sameMachineSessionChanged]);
 
   // Local handlers; all UI confirmations wrap sendCommand.
   const handleImmediate = useCallback((command: 'capture_screenshot' | 'unlock_screen') => {
@@ -182,18 +207,6 @@ export function StudentDetailSheet({
     });
   }, [contestId, sendCommand, student]);
 
-  const handleFlush = useCallback(
-    async (reason: string) => {
-      if (!student || student.status === 'ended') return;
-      await sendCommand({
-        ...proctorTarget(student),
-        command: 'flush_logs',
-        reason: reason || undefined,
-      });
-    },
-    [sendCommand, student],
-  );
-
   const handleLock = useCallback(
     async (reason: string) => {
       if (!student || student.status === 'ended') return;
@@ -208,39 +221,38 @@ export function StudentDetailSheet({
   );
 
   const handleStopRecording = useCallback(async () => {
-    if (!student) return;
-    const sessionId = student.examSessionId;
-    const attempt = (stopAttemptRef.current[sessionId] ?? 0) + 1;
-    stopAttemptRef.current[sessionId] = attempt;
+    if (!student?.bindingEpoch) return;
+    const attempt = (stopAttemptRef.current[stopKey] ?? 0) + 1;
+    stopAttemptRef.current[stopKey] = attempt;
     setStopInflight((current) => ({
       ...current,
-      [sessionId]: (current[sessionId] ?? 0) + 1,
+      [stopKey]: (current[stopKey] ?? 0) + 1,
     }));
-    setStopRecordingErrors((current) => omitStopError(current, sessionId));
-    const latest = () => stopAttemptRef.current[sessionId] === attempt;
+    setStopRecordingErrors((current) => omitStopError(current, stopKey));
+    const latest = () => stopAttemptRef.current[stopKey] === attempt;
     try {
-      await setManualRecording(contestId, student.machineId, sessionId, false, {
+      await setManualRecording(contestId, student.machineId, student.examSessionId, student.bindingEpoch, false, {
         uid: bs.user.id,
         displayName: bs.user.name,
       });
       if (!latest()) return;
-      setStopRecordingErrors((current) => omitStopError(current, sessionId));
+      setStopRecordingErrors((current) => omitStopError(current, stopKey));
     } catch (reason) {
       if (!latest()) return;
       const message = reason instanceof Error ? reason.message : '未知错误';
-      setStopRecordingErrors((current) => ({ ...current, [sessionId]: `停止录制失败：${message}` }));
+      setStopRecordingErrors((current) => ({ ...current, [stopKey]: `停止录制失败：${message}` }));
     } finally {
       setStopInflight((current) => {
-        const left = (current[sessionId] ?? 1) - 1;
+        const left = (current[stopKey] ?? 1) - 1;
         if (left <= 0) {
           const next = { ...current };
-          delete next[sessionId];
+          delete next[stopKey];
           return next;
         }
-        return { ...current, [sessionId]: left };
+        return { ...current, [stopKey]: left };
       });
     }
-  }, [bs.user.id, bs.user.name, contestId, student]);
+  }, [bs.user.id, bs.user.name, contestId, student, stopKey]);
 
   const handleDownloadAll = useCallback(async () => {
     if (!student) return;
@@ -325,6 +337,7 @@ export function StudentDetailSheet({
                     最近心跳 <DateTime value={student.lastHeartbeat} mode="datetime" />
                   </p>
                 )}
+                <EvidenceSummary evidence={student.evidence} />
                 {networkBadge || student.oldEndpointReleasePending ? (
                   <div className="space-y-1 border-t border-line-subtle pt-2 text-2xs">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -372,7 +385,12 @@ export function StudentDetailSheet({
                     }
                   }}
                 />
-                <ActionButton icon={FileText} label="导出日志" disabled={ended} onClick={() => setConfirmFlush(true)} />
+                <ActionButton
+                  icon={FileText}
+                  label="获取诊断报告"
+                  disabled={ended || !student.bindingEpoch || sameMachineSessionChanged}
+                  onClick={() => setDiagnosticOpen(true)}
+                />
                 <ActionButton icon={Film} label="录屏回放" onClick={() => setRecordingOpen(true)} />
                 <ActionButton
                   icon={Download}
@@ -388,6 +406,38 @@ export function StudentDetailSheet({
                   {downloadError && stopRecordingError ? ' ' : null}
                   {stopRecordingError}
                 </Alert>
+              ) : null}
+
+              {open && !ended && !sameMachineSessionChanged && examControlContext?.contestDomainId && student.bindingEpoch ? (
+                <div className="space-y-3">
+                  {examControlContext.canAdjustClientPerformance && (
+                    <TeacherDevices
+                      domainId={examControlContext.contestDomainId}
+                      tid={contestId}
+                      machineId={student.machineId}
+                      expectedSessionId={student.examSessionId}
+                      bindingEpoch={student.bindingEpoch} />
+                  )}
+                  {examControlContext.canApproveOpenException && examControlContext.contestType && student.uid ? (
+                    <>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        aria-expanded={readinessOpen}
+                        onClick={() => setReadinessOpen(!readinessOpen)}>开卷检查与例外审批</Button>
+                      {readinessOpen && (
+                        <ReadinessPanel
+                          type={examControlContext.contestType}
+                          tid={contestId}
+                          domainId={examControlContext.contestDomainId}
+                          candidate={{
+                            uid: student.uid, machineId: student.machineId, sessionId: student.examSessionId, bindingEpoch: student.bindingEpoch,
+                          }} />
+                      )}
+                    </>
+                  ) : null}
+                </div>
               ) : null}
 
               {/* Shared OJ Exam Answer Control Panel (ROOM.3) */}
@@ -509,17 +559,11 @@ export function StudentDetailSheet({
         onConfirm={handleLock}
       />
 
-      <ConfirmActionDialog
-        open={!ended && confirmFlush}
-        onOpenChange={setConfirmFlush}
-        title="导出客户端日志"
-        description="客户端会立即上报缓冲中的事件日志。可能耗时几秒。"
-        confirmLabel="确认导出"
-        requireReason={false}
-        onConfirm={handleFlush}
-      />
+      {open && !ended && !sameMachineSessionChanged && diagnosticOpen && (
+        <DiagnosticDialog contestId={contestId} student={student} onClose={() => setDiagnosticOpen(false)} />
+      )}
 
-      <SendMessageDialog open={!ended && messageOpen} onOpenChange={setMessageOpen} student={student} sendCommand={sendCommand} />
+      <SendMessageDialog contestId={contestId} open={!ended && messageOpen} onOpenChange={setMessageOpen} student={student} sendCommand={sendCommand} />
 
       {!ended && liveOpen ? (
         <Suspense fallback={null}>

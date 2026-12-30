@@ -129,9 +129,8 @@ async function fetchDashboardToken(): Promise<VigilDashboardCredentials> {
     vigilWsUrl,
     expiresAt,
   };
-  if (generation === tokenGeneration) {
-    cached = credentials;
-  }
+  if (generation !== tokenGeneration) throw createAbortError();
+  cached = credentials;
   return credentials;
 }
 
@@ -218,6 +217,7 @@ async function vigilFetch<T = unknown>(path: string, init: RequestInit = {}): Pr
   }
 
   if (!res.ok) {
+    if ((res.status === 401 || res.status === 403) && cached === tk) invalidateVigilTokenCache();
     let bodyMsg = '';
     try {
       const body: unknown = await res.json();
@@ -413,12 +413,38 @@ export function isVigilAnomalySeverity(severity: VigilEventSeverity): boolean {
   );
 }
 
+export interface VigilEvidenceStatus {
+  pending: number;
+  oldestAt: string | null;
+  reportedAt: string;
+  lowSpace: boolean;
+  gapCount: number;
+  reviewSince: string | null;
+  reviewUntil: string | null;
+}
+
+function isReportTime(value: unknown): value is string {
+  return typeof value === 'string' && value.endsWith('Z') && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value;
+}
+
+function validEvidence(status: VigilEvidenceStatus): boolean {
+  return Number.isSafeInteger(status.pending) && status.pending >= 0
+    && Number.isSafeInteger(status.gapCount) && status.gapCount >= 0 && typeof status.lowSpace === 'boolean'
+    && isReportTime(status.reportedAt) && (status.pending === 0 ? status.oldestAt === null : isReportTime(status.oldestAt))
+    && (status.reviewSince === null ? status.reviewUntil === null
+      : isReportTime(status.reviewSince) && isReportTime(status.reviewUntil) && status.reviewUntil >= status.reviewSince);
+}
+
 export interface VigilStudentCard {
+  evidence?: VigilEvidenceStatus | null;
   /** Stable per-machine identity used everywhere else in this API. */
   machineId: string;
   /** Exact Vigil session represented by this card; used for unknown-student evidence scope. */
   examSessionId: string;
-  /** OJ uid resolved by the server when login_request matched a profile. */
+  /** Incremented on each contest binding, including returns to the same contest. */
+  bindingEpoch?: number;
+  /** OJ uid resolved by the server when the student enters. */
   uid?: number;
   /** Display name (real name if available, otherwise login handle). */
   name: string;
@@ -1143,7 +1169,8 @@ export async function executeRecordingDelete(
 }
 
 export function proctorTarget(student: VigilStudentCard) {
-  return { targetMachineId: student.machineId, expectedSessionId: student.examSessionId };
+  if (!student.bindingEpoch) throw new VigilSessionChangedError();
+  return { targetMachineId: student.machineId, expectedSessionId: student.examSessionId, bindingEpoch: student.bindingEpoch };
 }
 
 export type ProctorCommand = {
@@ -1152,7 +1179,7 @@ export type ProctorCommand = {
   reason?: string;
   actor?: { uid?: number; displayName?: string };
 } & (
-  | { targetMachineId: string; expectedSessionId: string; audienceFilter?: never }
+  | { targetMachineId: string; expectedSessionId: string; bindingEpoch: number; audienceFilter?: never }
   | { audienceFilter: 'all' | 'online' | 'anomaly'; targetMachineId?: never }
   | { targetMachineIds: string[]; targetMachineId?: never; audienceFilter?: never }
   | { retryCommandIds: string[]; targetMachineId?: never; audienceFilter?: never }
@@ -1195,9 +1222,10 @@ function parseSkippedTargets(value: unknown): ProctorSkippedTarget[] | undefined
   return parsed;
 }
 
-export async function sendProctorCommandV2(body: ProctorCommandRequest): Promise<ProctorCommandResponse> {
-  if (body.targetMachineId && !body.expectedSessionId) throw new TypeError('缺少学生考试会话，请刷新后重新选择学生');
+export async function sendProctorCommandV2(body: ProctorCommandRequest, signal?: AbortSignal): Promise<ProctorCommandResponse> {
+  if (body.targetMachineId && (!body.expectedSessionId || !body.bindingEpoch)) throw new TypeError('缺少学生考试会话，请刷新后重新选择学生');
   const response = await vigilFetch('/api/admin/vigil/proctor/commands', {
+    signal,
     method: 'POST',
     body: JSON.stringify(body),
   });
@@ -1263,23 +1291,41 @@ export async function listContestStudents(
   if (!counts || ![counts.all, counts.online, counts.anomaly].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= counts.all)) {
     throw new TypeError('监考服务返回的本场群发人数无效');
   }
+  if (!Array.isArray(response.items) || response.items.some((item) => item.evidence != null && !validEvidence(item.evidence))) {
+    throw new TypeError('监考服务返回的证据上传状态无效');
+  }
   return response;
 }
 
 export interface ListStudentEventsParams {
+  expectedSessionId: string;
+  bindingEpoch: number;
+  signal?: AbortSignal;
   /** ISO timestamp; only events with ts > since are returned. */
   since?: string;
   limit?: number;
 }
 
-export async function listStudentEvents(contestId: string, machineId: string, params: ListStudentEventsParams = {}): Promise<VigilStudentEvent[]> {
-  const qs = new URLSearchParams();
+export async function listStudentEvents(contestId: string, machineId: string, params: ListStudentEventsParams): Promise<VigilStudentEvent[]> {
+  if (!params.expectedSessionId || !params.bindingEpoch) throw new VigilSessionChangedError();
+  const qs = new URLSearchParams({ expectedSessionId: params.expectedSessionId, bindingEpoch: String(params.bindingEpoch) });
   if (params.since) qs.set('since', params.since);
   if (params.limit) qs.set('limit', String(params.limit));
-  const suffix = qs.toString() ? `?${qs}` : '';
-  return await vigilFetch<VigilStudentEvent[]>(
-    `/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students/${encodeURIComponent(machineId)}/events${suffix}`,
-  );
+  try {
+    type Row = VigilStudentEvent & { examSessionId: string; bindingEpoch: number };
+    const rows = await vigilFetch<Row[]>(
+      `/api/admin/vigil/proctor/contests/${encodeURIComponent(contestId)}/students/${encodeURIComponent(machineId)}/events?${qs}`,
+      { signal: params.signal },
+    );
+    if (!Array.isArray(rows) || rows.some((row) => row.machineId !== machineId
+      || row.examSessionId !== params.expectedSessionId || row.bindingEpoch !== params.bindingEpoch)) {
+      throw new VigilSessionChangedError();
+    }
+    return rows;
+  } catch (error) {
+    if (error instanceof VigilHttpError && [404, 409].includes(error.status)) throw new VigilSessionChangedError();
+    throw error;
+  }
 }
 
 export interface ListContestRecordingsOptions {
@@ -1442,11 +1488,13 @@ export async function watchStudentStream(
   contestId: string,
   machineId: string,
   expectedSessionId: string,
+  bindingEpoch: number,
   actor: VigilActor,
 ): Promise<VigilWatchState> {
+  if (!bindingEpoch || !expectedSessionId) throw new VigilSessionChangedError();
   return await vigilFetch<VigilWatchState>('/api/admin/vigil/proctor/streams/watch', {
     method: 'POST',
-    body: JSON.stringify({ contestId, machineId, expectedSessionId, actor }),
+    body: JSON.stringify({ contestId, machineId, expectedSessionId, bindingEpoch, actor }),
   });
 }
 
@@ -1482,13 +1530,15 @@ export async function setManualRecording(
   contestId: string,
   machineId: string,
   expectedSessionId: string,
+  bindingEpoch: number,
   enabled: boolean,
   actor: VigilActor,
 ): Promise<{ ok: boolean; requested: boolean }> {
   try {
+    if (!bindingEpoch || !expectedSessionId) throw new VigilSessionChangedError();
     return await vigilFetch<{ ok: boolean; requested: boolean }>('/api/admin/vigil/proctor/streams/record', {
       method: 'POST',
-      body: JSON.stringify({ contestId, machineId, expectedSessionId, enabled, actor }),
+      body: JSON.stringify({ contestId, machineId, expectedSessionId, bindingEpoch, enabled, actor }),
     });
   } catch (error) {
     if (error instanceof VigilHttpError && (

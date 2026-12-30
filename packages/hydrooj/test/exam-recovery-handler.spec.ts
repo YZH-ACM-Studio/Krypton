@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
 import Module from 'node:module';
 import { it } from 'node:test';
 import { ObjectId } from 'mongodb';
@@ -6,8 +7,8 @@ import { createDraftConfig } from '@hydrooj/common';
 import type { RecoveryTarget } from '../src/lib/exam-recovery-contract';
 
 interface Endpoint {
-    request: { body: unknown; query: { pid?: string } };
-    response: { body: RecoveryTarget & { items: Array<{ pid: number; problemRev: string; answerRev: string; body?: unknown; status: string }> } };
+    request: { headers: Record<string, string>; body: unknown; query: { pid?: string } };
+    response: { body: RecoveryTarget & { items: Array<{ pid: number; problemRev: string; answerRev: string; lastOperationId?: string; body?: unknown; status: string }> } };
     get(): Promise<void>;
     post(): Promise<void>;
 }
@@ -105,9 +106,11 @@ for (const legacy of [true, false]) {
             const routes = new Map<string, object>();
             await endpoint.apply({ Route: (_name, route, HandlerClass) => { routes.set(route, HandlerClass.prototype); } });
             assert.equal(routes.size, 2);
+            const pageTag = createHash('sha256').update('vigil-page:s1').digest('hex');
             const handler: Endpoint = Object.assign(Object.create(routes.get('/paper/:tid/round/recovery-drafts')!), {
                 checkPriv() {}, domain: { _id: 'school' }, user: { _id: 202 }, session: {},
-                request: { params: { tid: tid.toHexString() }, query: {} }, response: {},
+                request: { params: { tid: tid.toHexString() }, query: {}, headers: { 'x-vigil-page': `${pageTag}.1` } },
+                response: { addHeader(k: string, v: string) { assert.deepEqual([k, v], ['Cache-Control', 'private, no-store']); } },
             });
             await handler.get();
             const { items, ...target } = handler.response.body;
@@ -126,11 +129,17 @@ for (const legacy of [true, false]) {
             await Promise.all([writing, switched]);
             handler.request.query.pid = '1';
             await handler.get();
+            assert.equal(handler.response.body.items[0].lastOperationId, 'first_edit');
             assert.equal(handler.response.body.items[0].body, 'unsubmitted');
             handler.request.query.pid = '3';
             await assert.rejects(handler.get());
             handler.request.query.pid = '1';
+            machine.vigilSessionId = 'reconnected';
+            await assert.rejects(handler.get());
+            machine.vigilSessionId = 's1';
             machine.bindingEpoch = 3;
+            await assert.rejects(handler.get());
+            handler.request.headers['x-vigil-page'] = `${pageTag}.3`;
             await assert.rejects(handler.post());
             machine.uid = 203;
             await assert.rejects(handler.get());

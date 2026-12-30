@@ -1,6 +1,7 @@
 import {
   isRecord, validateVigilLayer, VIGIL_CHECKS, VIGIL_FIELDS, type VigilOperation, type VigilRuntimeView,
 } from '@hydrooj/common';
+import { examDomainPath } from '@/lib/domain-path';
 import { apiObject, postJson } from '@/lib/exam-infra-api';
 
 function positiveOrZero(value: unknown): value is number {
@@ -61,18 +62,18 @@ function isOperation(value: unknown): value is VigilOperation {
     && (value.previewUntil === undefined || word(value.previewUntil));
 }
 
-function path(eventId: string) {
-  return `/api/admin/exam-events/${encodeURIComponent(eventId)}/runtime`;
+function path(eventId: string, domainId?: string) {
+  return examDomainPath(`/api/admin/exam-events/${encodeURIComponent(eventId)}/runtime`, domainId);
 }
 
-export async function runtimeView(eventId: string, signal?: AbortSignal) {
-  const data: unknown = await apiObject(path(eventId), { signal }, '读取考试设备失败');
+export async function runtimeView(eventId: string, signal?: AbortSignal, domainId?: string) {
+  const data: unknown = await apiObject(path(eventId, domainId), { signal }, '读取考试设备失败');
   if (!isView(data)) throw new Error('设备配置响应格式不正确，请刷新。');
   return data;
 }
 
-export async function runtimeOperation(eventId: string, body: Record<string, unknown>) {
-  const data: unknown = await postJson(path(eventId), body, '设备操作未确认');
+export async function runtimeOperation(eventId: string, body: Record<string, unknown>, domainId?: string) {
+  const data: unknown = await postJson(path(eventId, domainId), body, '设备操作未确认');
   if (!isOperation(data) || (body.operationId && body.operationId !== data.operationId)) {
     throw new Error('设备操作响应格式不正确，请刷新任务状态。');
   }

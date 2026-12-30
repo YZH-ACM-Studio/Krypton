@@ -17,6 +17,7 @@ interface LeaseArgs {
   contestId: string;
   machineId: string;
   expectedSessionId: string;
+  bindingEpoch: number;
   actor: { uid: number; displayName: string };
 }
 
@@ -36,6 +37,7 @@ vi.mock('@/pages/vigil/use-stream-lease', () => ({
       contestId: args.contestId,
       machineId: args.machineId,
       expectedSessionId: args.expectedSessionId,
+      bindingEpoch: args.bindingEpoch,
       actor: { uid: args.actor.uid, displayName: args.actor.displayName },
     });
     return {
@@ -147,7 +149,7 @@ function watchState(overrides: Partial<VigilWatchState> = {}): VigilWatchState {
 function student(overrides: Partial<VigilStudentCard> = {}): VigilStudentCard {
   return {
     machineId: MACHINE_ID,
-    examSessionId: 'sess-1',
+    examSessionId: 'sess-1', bindingEpoch: 3,
     uid: 42,
     name: '张三',
     studentId: '20231001',
@@ -320,7 +322,7 @@ describe('live player dialog on stream leases', () => {
       open: true,
       contestId: CONTEST_ID,
       machineId: MACHINE_ID,
-      expectedSessionId: 'sess-1',
+      expectedSessionId: 'sess-1', bindingEpoch: 3,
       actor: { uid: 7, displayName: 'T' },
     });
   });
@@ -340,7 +342,7 @@ describe('live player dialog on stream leases', () => {
       open: false,
       contestId: CONTEST_ID,
       machineId: MACHINE_ID,
-      expectedSessionId: 'sess-1',
+      expectedSessionId: 'sess-1', bindingEpoch: 3,
       actor: { uid: 7, displayName: 'T' },
     });
   });

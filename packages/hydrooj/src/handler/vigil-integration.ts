@@ -3004,11 +3004,8 @@ class VigilAdminExamStudentControlsHandler extends Handler {
             return;
         }
         const contestDomainId = contest.domainId || domainId;
-        let canManageExamAnswers = false;
-        if (contestSupportsExamAnswerControl(contest)) {
-            const access = await resolveTeachCapabilitiesForContestDoc(contestDomainId, this.user, contest);
-            canManageExamAnswers = access.canManageExamAnswers;
-        }
+        const access = await resolveTeachCapabilitiesForContestDoc(contestDomainId, this.user, contest);
+        const canManageExamAnswers = contestSupportsExamAnswerControl(contest) && access.canManageExamAnswers;
         const seatRoster = await tryLoadPublishedSeatRoster(contestDomainId, tid);
         const requestedUids = new Set<number>(
             (uids || [])
@@ -3033,6 +3030,8 @@ class VigilAdminExamStudentControlsHandler extends Handler {
             entryMode: contest.entryMode || null,
             clientLoginBlockAfterMinutes: contest.clientLoginBlockAfterMinutes ?? 30,
             canManageExamAnswers,
+            canAdjustClientPerformance: access.canAdjustClientPerformance,
+            canApproveOpenException: access.canApproveOpenException,
             seatRosterStatus: seatRoster?.status ?? 'none',
             byUid,
         };
